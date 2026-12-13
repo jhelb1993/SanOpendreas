@@ -133,7 +133,7 @@ test('browser rules preserve the legacy config reference for key selections', as
                       max_seconds: 0, volume: 1}, overrides: [], removed: true}],
         ['audio_streams', 'audio', 'CUTSCENE',
             {params: {sample_rate: 11025, format: 'adpcm',
-                      max_seconds: 0, volume: 1, track_ids: [706, 708]},
+                      max_seconds: 0, volume: 1, track_ids: [703, 704, 705, 706, 708]},
              overrides: [], removed: false}]
     ];
     for (const [section, handler, entry, expected] of cases)

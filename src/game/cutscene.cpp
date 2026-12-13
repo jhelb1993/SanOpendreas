@@ -107,7 +107,7 @@ static bool resolveStockPedFallback(const char* csName, char* out, size_t cap) {
 	struct Map { const char* cs; const char* ped; };
 	static const Map k_map[] = {
 		{ "cstenpenny", "tenpen" }, { "cshernandez", "hern" }, { "cspulaski", "pulaski" },
-		{ "cssmoke", "smoke" }, { "cssweet", "sweet" }, { "csryder", "ryder" },
+		{ "cssmoke", "smoke" }, { "cssweet", "sweet" },
 		{ "cskendl", "kendl" }, { "csogloc", "ogloc" }, { "csbdup", "bdup" },
 		{ "cscesar", "cesar" }, { "cswoozie", "wuzimu" }, { "cstruth", "truth" },
 	};
@@ -123,14 +123,16 @@ static bool resolveStockPedFallback(const char* csName, char* out, size_t cap) {
 static uint32_t audioTrackForScene(const char* name) {
 	if (!strcasecmp(name, "prolog1")) return 706;
 	if (!strcasecmp(name, "prolog3")) return 708;
-	if (!strcasecmp(name, "intro1a")) return 709;
-	if (!strcasecmp(name, "intro1b")) return 710;
+	if (!strcasecmp(name, "intro1a")) return 703;
+	if (!strcasecmp(name, "intro1b")) return 704;
+	if (!strcasecmp(name, "intro2a")) return 705;
 	return 0;
 }
 
 static int defaultAreaForScene(const char* name) {
 	if (!strcasecmp(name, "prolog1")) return 14;
 	if (!strcasecmp(name, "intro1a")) return 3;
+	if (!strcasecmp(name, "intro2a")) return 2;
 	return 0;
 }
 
@@ -236,7 +238,7 @@ void stop() {
 			cj::setCutsceneBlock(animstore::NO_BLOCK);
 			player::teleport(s_return[0], s_return[1], s_return[2], s_return[3]);
 			if (!follow && world::area() != 0) world::setArea(0);
-			if (!follow) s_nextName[0] = '\0';
+			if (!follow) { s_nextName[0] = '\0'; s_haveReturn = false; }
 			col::resetScene();
 			s_ready = s_placed = false;
 			s_next = follow;

@@ -114,6 +114,9 @@
           "audio": {
             "sample_rate": 11025,
             "track_ids": [
+              703,
+              704,
+              705,
               706,
               708
             ]
@@ -138,7 +141,8 @@
         "prolog1",
         "prolog3",
         "intro1a",
-        "intro1b"
+        "intro1b",
+        "intro2a"
       ],
       "out": "",
       "src": [
@@ -169,7 +173,9 @@
         "cscopcarla92",
         "csgizmo",
         "cshandcuff",
-        "csmoneystck"
+        "csmoneystck",
+        "csryder",
+        "cscigrydr3"
       ],
       "pack": "models/cutscene.dspk",
       "rule": [

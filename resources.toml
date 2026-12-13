@@ -201,7 +201,7 @@ out = ""
 kind = "files"
 src = ["anim/cuts/*.ifp", "anim/cuts/*.dat", "anim/cuts/*.cut"]
 from_img = "anim/cuts.img"
-names = ["prolog1", "prolog3", "intro1a", "intro1b"]
+names = ["prolog1", "prolog3", "intro1a", "intro1b", "intro2a"]
 out = ""
 anim = { keep_every = 4, rigid_clips = ["csgizmo", "cshandcuff", "csmoneystck"] }
 
@@ -210,7 +210,7 @@ kind = "files"
 src = ["models/cutscene/*.dff", "models/cutscene/*.txd"]
 from_img = "models/cutscene.img"
 extract_to = "models/cutscene"
-names = ["csbogman", "csstew", "cssuitcase", "cstaxi92", "cspulaski", "cshernandez", "cstenpenny", "cs9mm", "cscopcarla92", "csgizmo", "cshandcuff", "csmoneystck"]
+names = ["csbogman", "csstew", "cssuitcase", "cstaxi92", "cspulaski", "cshernandez", "cstenpenny", "cs9mm", "cscopcarla92", "csgizmo", "cshandcuff", "csmoneystck", "csryder", "cscigrydr3"]
 suffixes = [".dff", ".txd"]
 keep_paths = false
 pack = "models/cutscene.dspk"
@@ -310,7 +310,7 @@ audio = { sample_rate = 16000, format = "adpcm" }
 
 [[audio_streams.rule]]
 match = "CUTSCENE"
-audio = { sample_rate = 11025, track_ids = [706, 708] }
+audio = { sample_rate = 11025, track_ids = [703, 704, 705, 706, 708] }
 
 # Example: enable one radio with a few tracks at lower quality
 # [[audio_streams.rule]]

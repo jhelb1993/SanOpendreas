@@ -70,7 +70,16 @@ bool Vm::allocStorage(uint32_t globalBytes, bool needPages) {
 	return true;
 }
 
+void Vm::releaseLocals(Thread& t) {
+	if (!t.isMission || !t.locals) return;
+	if (t.localsFromHost) m_host->freeBytes(t.locals);
+	else free(t.locals);
+	t.locals = nullptr;
+	t.localCount = 0;
+}
+
 void Vm::shutdown() {
+	stopAllThreads();
 	if (m_file) {
 		fclose(m_file);
 		m_file = nullptr;
@@ -213,6 +222,7 @@ bool Vm::parseHeader() {
 	const uint32_t largestMission = le32(h + 12);
 	const uint16_t numMissions = le16(h + 16);
 	const uint16_t numExcl = le16(h + 18);
+	m_hdr.missionLocals = le32(h + 20);
 	if (seg3 < seg2 + 24 || seg3 > m_hdr.fileSize) return false;
 
 	const uint16_t loadMissions = numMissions < MAX_MISSIONS ? numMissions : (uint16_t)MAX_MISSIONS;
@@ -492,7 +502,7 @@ void Vm::readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx) 
 	if (idxIsGlobal) {
 		idx = globalInt(idxVar);
 	} else {
-		idx = idxVar < MAX_LOCAL_VARS + MAX_TIMERS ? t.locals[idxVar].i : 0;
+		idx = idxVar < t.localCount ? t.locals[idxVar].i : 0;
 	}
 	if (idx < 0) idx = 0;
 	if (!advanceIp) t.ip = savedIp;
@@ -512,7 +522,7 @@ Param* Vm::varPtr(Thread& t, uint32_t accessBytes) {
 	case PARAM_LOCAL_LONG_STR: {
 		const uint16_t idx = readU16(t);
 		const uint32_t slots = (accessBytes + 3) / 4;
-		if (idx + slots > MAX_LOCAL_VARS + MAX_TIMERS) return nullptr;
+		if (idx + slots > t.localCount) return nullptr;
 		return &t.locals[idx];
 	}
 	case PARAM_GLOBAL_ARR:
@@ -535,7 +545,7 @@ Param* Vm::varPtr(Thread& t, uint32_t accessBytes) {
 		                             type == PARAM_LOCAL_SHORT_STR_ARR ? 2u : 1u;
 		const uint32_t slot = base + (uint32_t)idx * strideSlots;
 		const uint32_t need = (accessBytes + 3) / 4;
-		if (slot + need > MAX_LOCAL_VARS + MAX_TIMERS) return nullptr;
+		if (slot >= t.localCount || need > t.localCount - slot) return nullptr;
 		return &t.locals[slot];
 	}
 	default:
@@ -559,7 +569,7 @@ void Vm::collectParams(Thread& t, int count) {
 		}
 		case PARAM_LOCAL_VAR: {
 			const uint16_t idx = readU16(t);
-			if (idx < MAX_LOCAL_VARS + MAX_TIMERS) m_params[i] = t.locals[idx];
+			if (idx < t.localCount) m_params[i] = t.locals[idx];
 			break;
 		}
 		case PARAM_INT8:
@@ -581,7 +591,7 @@ void Vm::collectParams(Thread& t, int count) {
 			uint16_t base = 0; int32_t idx = 0;
 			readArrayInfo(t, true, base, idx);
 			const uint32_t slot = base + (uint32_t)idx;
-			if (slot < MAX_LOCAL_VARS + MAX_TIMERS) m_params[i] = t.locals[slot];
+			if (slot < t.localCount) m_params[i] = t.locals[slot];
 			break;
 		}
 		default:
@@ -648,7 +658,7 @@ void Vm::readTextLabel(Thread& t, char* out, uint8_t outCap) {
 		const uint16_t idx = readU16(t);
 		const uint8_t maxLen = type == PARAM_LOCAL_LONG_STR ? 16 : 8;
 		const uint32_t slots = maxLen / 4;
-		if (idx + slots <= MAX_LOCAL_VARS + MAX_TIMERS) {
+		if (idx + slots <= t.localCount) {
 			const uint8_t n = outCap - 1 < maxLen ? (uint8_t)(outCap - 1) : maxLen;
 			memcpy(out, &t.locals[idx], n);
 			out[n] = '\0';
@@ -674,7 +684,7 @@ void Vm::readTextLabel(Thread& t, char* out, uint8_t outCap) {
 		readArrayInfo(t, true, base, idx);
 		const uint8_t maxLen = type == PARAM_LOCAL_LONG_STR_ARR ? 16 : 8;
 		const uint32_t slot = base + (uint32_t)idx * (maxLen / 4);
-		if (slot + (maxLen / 4) <= MAX_LOCAL_VARS + MAX_TIMERS) {
+		if (slot < t.localCount && (maxLen / 4u) <= t.localCount - slot) {
 			const uint8_t n = outCap - 1 < maxLen ? (uint8_t)(outCap - 1) : maxLen;
 			memcpy(out, &t.locals[slot], n);
 			out[n] = '\0';
@@ -698,7 +708,7 @@ void Vm::readNewThreadParams(Thread& src, Thread& dst) {
 		case PARAM_GLOBAL_VAR: val.i = globalInt(readU16(src)); break;
 		case PARAM_LOCAL_VAR: {
 			const uint16_t idx = readU16(src);
-			if (idx < MAX_LOCAL_VARS + MAX_TIMERS) val = src.locals[idx];
+			if (idx < src.localCount) val = src.locals[idx];
 			break;
 		}
 		case PARAM_INT8: val.i = (int32_t)readS8(src); break;
@@ -713,14 +723,14 @@ void Vm::readNewThreadParams(Thread& src, Thread& dst) {
 		case PARAM_LOCAL_ARR: {
 			uint16_t base = 0; int32_t idx = 0;
 			readArrayInfo(src, true, base, idx);
-			if (base + (uint32_t)idx < MAX_LOCAL_VARS + MAX_TIMERS) val = src.locals[base + idx];
+			if (base + (uint32_t)idx < src.localCount) val = src.locals[base + idx];
 			break;
 		}
 		default:
 			src.faulted = true;
 			return;
 		}
-		if (i < MAX_LOCAL_VARS) dst.locals[i++] = val;
+		if (i < MAX_LOCAL_VARS) dst.inlineLocals[i++] = val;
 	}
 }
 
@@ -739,7 +749,7 @@ bool Vm::skipOneParam(Thread& t, bool zeroIfVar) {
 	}
 	case PARAM_LOCAL_VAR: {
 		const uint16_t idx = readU16(t);
-		if (zeroIfVar && idx < MAX_LOCAL_VARS + MAX_TIMERS) t.locals[idx].i = 0;
+		if (zeroIfVar && idx < t.localCount) t.locals[idx].i = 0;
 		return !t.faulted;
 	}
 	case PARAM_GLOBAL_ARR: {
@@ -751,7 +761,7 @@ bool Vm::skipOneParam(Thread& t, bool zeroIfVar) {
 	case PARAM_LOCAL_ARR: {
 		uint16_t base = 0; int32_t idx = 0;
 		readArrayInfo(t, true, base, idx);
-		if (zeroIfVar && base + (uint32_t)idx < MAX_LOCAL_VARS + MAX_TIMERS) t.locals[base + idx].i = 0;
+		if (zeroIfVar && base + (uint32_t)idx < t.localCount) t.locals[base + idx].i = 0;
 		return !t.faulted;
 	}
 	case PARAM_SHORT_STR: t.ip += 8; return true;
@@ -781,10 +791,33 @@ int Vm::startThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool is
 	const uint32_t limit = (streamSlot >= 0 && streamSlot < MAX_STREAM_SLOTS)
 	                       ? m_streamSlots[streamSlot].size : m_hdr.fileSize;
 	if (!m_ready || entryIp >= limit || !ensureStorage()) return -1;
+	// CRunningScript uses a larger local space for the current mission.
+	// INTRO2 already addresses slot 92 during its opening sequence.
+	uint32_t count = MAX_LOCAL_VARS + MAX_TIMERS;
+	if (isMission) {
+		count = m_hdr.missionLocals ? m_hdr.missionLocals : MAX_MISSION_LOCALS;
+		if (count < MAX_LOCAL_VARS + MAX_TIMERS) count = MAX_LOCAL_VARS + MAX_TIMERS;
+		if (count > MAX_MISSION_LOCALS) return -1;
+	}
 	for (int i = 0; i < MAX_THREADS; i++) {
 		if (!m_threads[i].active) {
 			Thread& t = m_threads[i];
+			releaseLocals(t);
 			t = {};
+			t.localCount = count;
+			t.locals = t.inlineLocals;
+			if (isMission) {
+				// MAIN can launch INITIAL and INITIL2 in the same tick.
+				const size_t bytes = count * sizeof(Param);
+				t.locals = m_host ? (Param*)m_host->allocBytes(bytes) : nullptr;
+				t.localsFromHost = t.locals != nullptr;
+#ifndef ARM9
+				if (!t.locals) t.locals = (Param*)malloc(bytes);
+#endif
+				if (!t.locals) { t.localCount = 0; return -1; }
+				memset(t.locals, 0, bytes);
+				m_missionRunning = true;
+			}
 			copyLowerName(t.name, name ? name : "noname");
 			t.baseIp = baseIp;
 			t.ip = entryIp;
@@ -802,11 +835,11 @@ int Vm::startThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool is
 int Vm::startMission(uint16_t missionId) {
 	const uint32_t off = missionOffset(missionId);
 	if (!off || off >= m_hdr.fileSize) return -1;
-	m_missionRunning = true;
 	return startThread(off, off, "mission", true);
 }
 
 void Vm::stopAllThreads() {
+	for (Thread& t : m_threads) releaseLocals(t);
 	memset(m_threads, 0, sizeof m_threads);
 	m_missionRunning = false;
 	m_stats.activeThreads = 0;
@@ -835,6 +868,7 @@ void Vm::terminateByName(const char* name) {
 		if (t.active && eqNoCase(t.name, name)) {
 			if (t.isMission) m_missionRunning = false;
 			t.active = false;
+			releaseLocals(t);
 		}
 	}
 }
@@ -880,12 +914,25 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 		if (!t.faulted && (int32_t)(m_timeMs - t.wakeTimeMs) >= 0) {
 			uint32_t ops = 0;
 			while (t.active && !t.faulted && ops < maxOpsPerThread) {
+#if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
+				const uint32_t before = t.ip - t.baseIp;
+#endif
 				const int r = stepThread(t);
+#if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
+				if (t.baseIp == missionOffset(12) && before < 13667 && t.ip - t.baseIp >= 13667) {
+					if (FILE* out = fopen("fat:/gtasads_ryder.txt", "a")) {
+						fprintf(out, "branch +%lu -> +%lu condition=%d\n",
+						        (unsigned long)before, (unsigned long)(t.ip - t.baseIp), t.condResult);
+						fclose(out);
+					}
+				}
+#endif
 				ops++;
 				if (r != 0) break;
 			}
 		}
 		if (t.active) activeCount++;
+		else releaseLocals(t);
 	}
 	m_stats.activeThreads = activeCount;
 }

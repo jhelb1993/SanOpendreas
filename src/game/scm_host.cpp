@@ -82,7 +82,9 @@ struct ScriptSphere {
 	float x, y, z, radius;
 };
 
-static scm::Vm s_vm;
+static char s_sceneName[17];
+enum class SceneState { Idle, Staged, Missing, Queued };
+static SceneState s_sceneState;
 static int s_cars[MAX_SCRIPT_CARS];
 static ScriptPed s_peds[MAX_SCRIPT_PEDS];
 static ScriptObj s_objs[MAX_SCRIPT_OBJECTS];
@@ -526,11 +528,39 @@ public:
 	}
 
 	// Cutscenes, Text, Audio & Blips
-	void loadCutscene(const char* name) override { cutscene::preloadOriginal(name); }
-	bool hasCutsceneLoaded() override { return cutscene::originalReady(); }
-	void startCutscene() override { cutscene::startOriginal(); }
-	bool hasCutsceneFinished() override { return !cutscene::active(); }
-	void clearCutscene() override { cutscene::stop(); }
+	// Stage the SCM label here. START schedules the normal loading jobs, so
+	// scripts polling 06B9 can also progress when a scene was not converted.
+	void loadCutscene(const char* name) override {
+		s_sceneState = SceneState::Missing;
+		if (!name || !*name || strlen(name) >= sizeof s_sceneName) return;
+		char label[sizeof s_sceneName] = {};
+		for (int i = 0; name[i]; ++i) {
+			char c = name[i];
+			if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+			if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')) return;
+			label[i] = c;
+		}
+		char path[64];
+		snprintf(path, sizeof path, "game:/anim/cuts/%s.cut", label);
+		FILE* f = fopen(path, "rb");
+		if (!f) {
+			hud::log("scm: skipping missing scene %s", label);
+			return;
+		}
+		fclose(f);
+		memcpy(s_sceneName, label, sizeof label);
+		s_sceneState = SceneState::Staged;
+	}
+	bool hasCutsceneLoaded() override {
+		return s_sceneState == SceneState::Staged || s_sceneState == SceneState::Missing;
+	}
+	void startCutscene() override {
+		if (s_sceneState != SceneState::Staged) return;
+		cutscene::triggerChain(s_sceneName);
+		s_sceneState = SceneState::Queued;
+	}
+	bool hasCutsceneFinished() override { return s_sceneState != SceneState::Queued && !cutscene::active(); }
+	void clearCutscene() override { s_sceneState = SceneState::Idle; cutscene::stop(); }
 
 	void loadMissionText(const char* table) override {
 		TheText.loadMission("game:/text/american.gxt", table);
@@ -621,6 +651,7 @@ public:
 };
 
 static DsHost s_host;
+static scm::Vm s_vm;
 
 static void clearRuntime() {
 	for (int i = 0; i < MAX_SCRIPT_BLIPS; i++)
@@ -638,6 +669,7 @@ static void clearRuntime() {
 	s_textUntil = 0;
 	s_lastVbl = timing::vblanks();
 	s_controlOn = true;
+	s_sceneState = SceneState::Idle;
 }
 
 bool resetForLoad(bool hasGlobals) {
@@ -674,13 +706,15 @@ bool startCampaign() {
 	return tid >= 0;
 }
 
+void sceneTransitionDone() { s_sceneState = SceneState::Idle; }
+
 void shutdown() {
 	clearRuntime();
 	s_vm.shutdown();
 }
 
 void update() {
-	if (!s_vm.ready()) return;
+	if (!s_vm.ready() || s_sceneState == SceneState::Queued) return;
 	const uint32_t vb = timing::vblanks();
 	uint32_t dv = vb - s_lastVbl;
 	if (dv > 6) dv = 6;

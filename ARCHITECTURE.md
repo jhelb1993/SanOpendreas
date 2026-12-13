@@ -355,6 +355,10 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   are running. Loading a save does not start MAIN because its new-game setup moves
   the player and changes the clock. Resuming an executing thread is still pending.
   `scm_host::update()` runs outside cutscenes with a limit of 128 commands per thread.
+  Ambient threads have 34 inline words including the two timers. Each active
+  mission gets its own zeroed local array sized by the script file info chunk
+  (964 words / 3,856 bytes here, capped at 1,024). MAIN starts overlapping
+  initialization scripts. Their arrays are freed on termination or reset.
   The VM can consume unsupported commands using parameter metadata, substituting output
   and condition defaults. See [the gameplay roadmap](GAMEPLAY-TODO.md) for trace limits.
 - New games start from the original `INTRO` police drop at Jefferson (2239,-1262)
@@ -433,10 +437,14 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   a per-sequence `transShift`; v2 remains readable. `make sync`
   extracts selected `.cut/.dat/.ifp` from `anim/cuts.img` and the selected
   DFF/TXD files from `models/cutscene.img`, keeping PC binaries out of git.
-  The extracted CUTSCENE audio streams for PROLOG1 (track 706, ~22.37 s) and
-  PROLOG3 (708, 80 s) become mono ADPCM in `cutscene.dsst`; the converter
+  SCM stages lowercase scene names on LOAD and schedules the existing loading
+  jobs on START. The VM waits through the transition and playback. Missing
+  scene files are logged and skipped so scripts can finish their polling loops.
+  INTRO2A uses area 2 and the scene-specific Ryder model.
+  Audio for INTRO1A, INTRO1B and INTRO2A (tracks 703–705), PROLOG1 (706)
+  and PROLOG3 (708) becomes mono ADPCM in `cutscene.dsst`. The converter
   checks the OGG header and realigns offsets when the source CUTSCENE pack
-  differs from `TrakLkup.dat`. Both voices start with their respective scene,
+  differs from `TrakLkup.dat`. Tracks start with their respective scene,
   and stop on skip/completion. Current assets occupy ~389 MB / 448 MB.
 - Remaining fidelity gaps: prop-to-hand attachments (for later cutscenes that
   use `attach`), cutscene-exclusive cop body meshes, and secondary vehicle/face

@@ -109,12 +109,15 @@ int main() {
 			hud::log("frontend up: %u screens", (unsigned)SCREEN_COUNT);
 			s_state = AppState::MENU;
 		}
+		static bool sceneTransition = false;
 		if (s_state == AppState::LOADING && loadscreen::update()) {
 			loadscreen::end();   // the loading jobs already set up CJ, the HUD and player state
 			hud::setGameActive(true);
 			audio::setGameActive(true);
 			s_state = AppState::INGAME;
-			if (missions::newGame()) cutscene::startOriginal();
+			if (sceneTransition || missions::newGame()) cutscene::startOriginal();
+			if (sceneTransition) scm_host::sceneTransitionDone();
+			sceneTransition = false;
 		}
 		// SELECT toggles the bottom screen: debug UI <-> real game HUD (any state)
 		if ((in.down & KEY_SELECT) && !FrontEndMenuManager.m_bMenuActive && !cutscene::active()) hud::toggleScreen();
@@ -174,6 +177,7 @@ int main() {
 				if (cutscene::takeNextOriginal()) {
 					hud::setGameActive(false);
 					audio::setGameActive(false);
+					sceneTransition = true;
 					loadscreen::beginPrologueTransition();
 					s_state = AppState::LOADING;
 				}

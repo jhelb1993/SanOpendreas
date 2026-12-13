@@ -217,7 +217,8 @@ static bool (*const s_jobs[])() = {
 };
 static constexpr int NUM_JOBS = sizeof(s_jobs) / sizeof(s_jobs[0]);
 static bool jobNextScene() {
-	const char* next = cutscene::nextQueuedName();
+	char next[20];
+	snprintf(next, sizeof next, "%s", cutscene::nextQueuedName());
 	const int area = cutscene::nextQueuedArea();
 	cutscene::queueNext(nullptr, 0);
 	world::setArea(area);

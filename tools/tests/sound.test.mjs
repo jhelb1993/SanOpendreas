@@ -84,6 +84,8 @@ test('real CUTSCENE stream realigns the encrypted Vorbis track', {
         ['audio/config/traklkup.dat', 'audio/CONFIG/TrakLkup.dat']
     ];
     const original = await sources(names);
+    // Keep the single-track reference hash independent of additional scenes.
+    manifest.sections.audio_streams.rule.find(r => r.match === 'CUTSCENE').audio.track_ids = [706];
     const path = resolve(game, 'audio/streams/CUTSCENE');
     const size = (await stat(path)).size;
     const handle = await open(path);

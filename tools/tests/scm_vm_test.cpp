@@ -138,8 +138,8 @@ static void testCoreLanguage() {
 	b.patchI32(sw10, (int32_t)lblFail);
 	b.patchI32(sw99, (int32_t)lbl99);
 
-	scm::Vm vm;
 	MockHost host;
+	scm::Vm vm;
 	vm.setHost(&host);
 	assert(vm.openBuffer(b.buf.data(), (uint32_t)b.buf.size(), 1024, false));
 	assert(vm.startThread(0, 0, "main") >= 0);
@@ -158,6 +158,33 @@ static void testCoreLanguage() {
 	assert(vm.stats().activeThreads == 0);
 	assert(vm.stats().unknownOpcodes == 0);
 	printf("  [PASS] testCoreLanguage (%u ops)\n", vm.stats().commandsExecuted);
+}
+
+static void testMissionLocals() {
+	Builder b;
+	auto array = [&]() {
+		b.u8(scm::PARAM_LOCAL_ARR); b.u16(100); b.u16(90); b.u8(3); b.u8(0);
+	};
+	b.op(0x0006); b.pLocal(90); b.pI8(2);
+	b.op(0x0006); array(); b.pI16(1337);
+	b.op(0x008A); b.pGlobal(12); b.pLocal(102);
+	b.op(0x004F); const uint32_t child = b.pos() + 1; b.pI32(0); array(); b.pEnd();
+	b.op(0x0001); b.pI16(100);
+	b.patchI32(child, (int32_t)b.pos());
+	b.op(0x008A); b.pGlobal(16); b.pLocal(0);
+	b.op(0x0001); b.pI16(100);
+
+	MockHost host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(), (uint32_t)b.buf.size(), 1024, false));
+	assert(vm.startThread(0, 0, "mission", true) == 0);
+	vm.update(16);
+	assert(vm.globalInt(12) == 1337 && vm.globalInt(16) == 1337);
+	assert(vm.thread(0)->locals[32].i == 16 && vm.thread(1)->localCount == 34);
+	vm.terminateByName("mission");
+	assert(!vm.thread(0)->locals && vm.thread(1)->locals[0].i == 1337);
+	printf("  [PASS] testMissionLocals\n");
 }
 
 static void testVerticalMission() {
@@ -183,8 +210,8 @@ static void testVerticalMission() {
 	b.op(0x00D8);                                  // MISSION_HAS_FINISHED
 	b.op(0x004E);                                  // TERMINATE_THIS_SCRIPT
 
-	scm::Vm vm;
 	MockHost host;
+	scm::Vm vm;
 	host.px = 2239.0f; host.py = -1262.0f; host.pz = 23.5f;
 	vm.setHost(&host);
 	assert(vm.openBuffer(b.buf.data(), (uint32_t)b.buf.size(), 1024, false));
@@ -224,8 +251,8 @@ static void testFaultIsolation() {
 	b.op(0x0004); b.pGlobal(0); b.pI16(4242);
 	b.op(0x004E);
 
-	scm::Vm vm;
 	MockHost host;
+	scm::Vm vm;
 	vm.setHost(&host);
 	assert(vm.openBuffer(b.buf.data(), (uint32_t)b.buf.size(), 256, false));
 	assert(vm.startThread(0, 0, "bad") >= 0);
@@ -240,8 +267,8 @@ static void testFaultIsolation() {
 }
 
 static void testRealMainScm() {
-	scm::Vm vm;
 	MockHost host;
+	scm::Vm vm;
 	vm.setHost(&host);
 	const char* path = "nitrofs/data/script/main.scm";
 	if (!vm.openFile(path)) {
@@ -315,8 +342,57 @@ static void testRealMainScm() {
 
 // Isolate each entry so MAIN cannot supply globals or leave threads behind.
 // This diagnoses startup dependencies only. A stopped thread may have aborted.
+struct MissionHost : MockHost {
+	bool deadCar = false, deadPed = false;
+	int chars = 0, cleanups = 0;
+	int createChar(int, int, float, float, float) override { return 100 + chars++; }
+	bool isCharDead(int h) override {
+		return h == 1 ? isPlayerDead() : deadPed || h < 100 || h >= 100 + chars;
+	}
+	bool isCarDead(int h) override { return deadCar || h <= 0 || h > carCount; }
+	int addBlipForCar(int h) override { return isCarDead(h) ? 0 : ++blipCount; }
+	void onMissionCleanup() override { ++cleanups; }
+};
+
+static void testRyderStartup(bool runMain, bool deadCar, bool deadPed) {
+	MissionHost host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	if (!vm.openFile("nitrofs/data/script/main.scm")) return;
+	assert(vm.openScriptImg("nitrofs/data/script/script.img"));
+	if (runMain) {
+		assert(vm.startThread(vm.header().mainEntry, 0, "main") >= 0);
+		for (int i = 0; i < 120; ++i) vm.update(33, 128);
+		assert(vm.globalFloat(0x238) == 2473.53f && vm.globalFloat(0x23c) == -1690.21f);
+		assert(vm.globalFloat(0x240) == 13.f);
+		vm.stopAllThreads(); // Keep MAIN globals, isolate the forced mission launch.
+	}
+	host.deadCar = deadCar;
+	host.deadPed = deadPed;
+	const int cleanups = host.cleanups;
+	const int tid = vm.startMission(12);
+	assert(tid >= 0);
+	const scm::Thread* t = vm.thread(tid);
+	assert(t->localCount == vm.header().missionLocals && t->localCount > 92);
+	for (int i = 0; i < 10; ++i) vm.update(16, 256);
+	assert(!t->faulted && !vm.stats().unknownOpcodes);
+	if (deadCar || deadPed) {
+		assert(!t->active && host.cleanups == cleanups + 1);
+	} else {
+		assert(t->active && host.cleanups == cleanups);
+		assert(!host.isCarDead(vm.globalInt(0x224)) && !host.isCharDead(vm.globalInt(0x210)));
+		assert(t->locals[90].f == 0.05f && t->locals[91].f == 0.12f);
+		assert(t->locals[37].i > 0 && t->locals[34].i > 0);
+		const int other = vm.startMission(11);
+		assert(other >= 0 && vm.thread(other)->locals[90].i == 0 && t->locals[90].f == 0.05f);
+		vm.stopAllThreads();
+		assert(vm.startMission(12) == tid && t->locals[90].i == 0 && t->locals[37].i == 0);
+	}
+	printf("  [PASS] Ryder startup (MAIN=%d deadCar=%d deadPed=%d)\n", runMain, deadCar, deadPed);
+}
+
 static void traceStartup(int mission) {
-	struct TraceHost : MockHost {
+	struct TraceHost : MissionHost {
 		std::map<uint16_t, unsigned> calls;
 		void onStubbedOpcode(uint16_t op) override { ++calls[op]; }
 	} host;
@@ -345,9 +421,14 @@ int main(int argc, char** argv) {
 	}
 	printf("Running SCM VM host tests...\n");
 	testCoreLanguage();
+	testMissionLocals();
 	testVerticalMission();
 	testFaultIsolation();
 	testRealMainScm();
+	testRyderStartup(false, false, false);
+	testRyderStartup(true, false, false);
+	testRyderStartup(false, true, false);
+	testRyderStartup(false, false, true);
 	printf("All SCM VM tests passed!\n");
 	return 0;
 }

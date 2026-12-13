@@ -17,6 +17,7 @@ constexpr int MAX_THREADS = 32;
 constexpr int MAX_STACK_DEPTH = 8;
 constexpr int MAX_LOCAL_VARS = 32;
 constexpr int MAX_TIMERS = 2;
+constexpr int MAX_MISSION_LOCALS = 1024; // upper bound per active mission
 constexpr int MAX_MISSIONS = 200;
 constexpr int MAX_STREAMED_ENTRIES = 96;
 constexpr int MAX_STREAM_SLOTS = 4;
@@ -69,6 +70,7 @@ struct Header {
 	uint32_t largestMission;
 	uint16_t numMissions;
 	uint16_t numExclusiveMissions;
+	uint32_t missionLocals;
 	uint32_t seg3Streamed;
 	uint32_t numStreamed;
 	uint32_t mainEntry;
@@ -82,13 +84,16 @@ struct Thread {
 	uint32_t stack[MAX_STACK_DEPTH];
 	uint8_t stackDepth;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
-	Param locals[MAX_LOCAL_VARS + MAX_TIMERS]; // 32 = timerA, 33 = timerB (ms)
+	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
+	Param* locals; // inline or mission bank, timers at slots 32 and 33
+	uint32_t localCount;
 	uint32_t wakeTimeMs;
 	uint8_t andOrState;       // 0 = none, 1..8 = AND, 21..28 = OR
 	bool active;
 	bool condResult;
 	bool notFlag;
 	bool isMission;
+	bool localsFromHost;
 	bool usesCleanup;
 	bool deathArrestCheck;
 	bool doneDeathArrest;
@@ -372,6 +377,7 @@ private:
 	uint16_t m_imgCount = 0;
 	StreamSlot m_streamSlots[MAX_STREAM_SLOTS]{};
 
+	void releaseLocals(Thread& t);
 	Thread m_threads[MAX_THREADS]{};
 	Param m_params[MAX_PARAMS]{};
 	uint32_t m_timeMs = 0;

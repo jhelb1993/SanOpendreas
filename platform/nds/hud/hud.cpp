@@ -819,6 +819,42 @@ static void swimSaveTest(int f) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
+// Isolate mission startup from campaign progression in a clean QUICKTEST profile.
+static void ryderTest(int f) {
+	if (f == 1) cutscene::stop();
+	static int tid = -1;
+	const bool skip = f > 100 && cutscene::active() && cutscene::elapsed() >= 45;
+	if (!skip && (f < 100 || f > 220 || (f > 108 && f % 20))) return;
+	scm::Vm& vm = scm_host::vm();
+	if (f == 100) {
+		tid = vm.startMission(12);
+		// INITIAL sets these globals before INTRO2 in a new campaign.
+		// Keep this fixture out of release gameplay and saved slots.
+		if (tid >= 0) {
+			vm.setGlobalInt(0x0c, 1);
+			vm.setGlobalFloat(0x238, 2473.53f);
+			vm.setGlobalFloat(0x23c, -1690.21f);
+			vm.setGlobalFloat(0x240, 13.f);
+		}
+	}
+	const scm::Thread* t = tid >= 0 ? vm.thread(tid) : nullptr;
+	const int car = vm.globalInt(0x224), ped = vm.globalInt(0x210);
+	FILE* out = fopen("fat:/gtasads_ryder.txt", f == 100 ? "w" : "a");
+	if (!out) return;
+	fprintf(out, "scene=%lu area=%d ", (unsigned long)cutscene::total(), world::area());
+	if (skip) cutscene::stop();
+	fprintf(out, "frame=%d tid=%d active=%d fault=%d offset=%lu locals=%lu slot90=%.2f "
+	             "car=%d dead=%d ped=%d dead=%d ops=%lu unknown=%lu heap=%d\n",
+	        f, tid, t && t->active, t && t->faulted, t ? (unsigned long)(t->ip - t->baseIp) : 0ul,
+	        t ? (unsigned long)t->localCount : 0ul, t && t->localCount > 90 ? t->locals[90].f : 0.f,
+	        car, scm_host::host().isCarDead(car), ped, scm_host::host().isCharDead(ped),
+	        (unsigned long)vm.stats().commandsExecuted, (unsigned long)vm.stats().unknownOpcodes,
+	        (int)mem::check());
+	fclose(out);
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLOADTEST)
 // Read-only fixtures in an isolated SD profile. Slot 8 duplicates the
 // autosave. Slot 7 has a different set of globals and house access.
@@ -1098,6 +1134,9 @@ void draw() {
 #endif
 #ifdef GTASADS_CUTTEST
 			cutTest(s_gameFrames);
+#endif
+#ifdef GTASADS_RYDERTEST
+			ryderTest(s_gameFrames);
 #endif
 #ifdef GTASADS_SCMLOADTEST
 			scmLoadTest(s_gameFrames);
