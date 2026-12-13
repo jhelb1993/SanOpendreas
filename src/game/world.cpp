@@ -385,9 +385,14 @@ static void cancelCompile() {
 	job = CompileJob{};
 }
 
+static Slot* scratchSource;
+
 static void releaseSource(Slot& s) {
 	mdl::free(s.view);
-	mem::free(s.blob);
+	if (scratchSource == &s) {
+		mem::releaseScratchTail(s.blob);
+		scratchSource = nullptr;
+	} else mem::free(s.blob);
 	s.view = nullptr;
 	s.blob = nullptr;
 }
@@ -450,6 +455,51 @@ static int lruSlot() {
 struct DeferredRead { uint32_t frame, bytes; uint16_t model; };
 static DeferredRead s_deferred[MAX_WANTS];
 
+struct ModelSource {
+	u32 offset, size;
+	uint16_t txd;
+	bool interior;
+	Pack& pack() const { return interior ? streaming::g_interiors : streaming::g_models; }
+};
+
+static bool findSource(uint16_t model, ModelSource& source) {
+	ds::WorldModel wm;
+	if (!readAt(s_hdr.modelsOffset + model * sizeof wm, &wm, sizeof wm)) return false;
+	char name[32];
+	snprintf(name, sizeof name, "%.24s.dff", wm.name);
+	source.interior = (wm.flags & 0x80000000u) != 0;
+	ds::PackEntry pe;
+	if (!source.pack().find(name, pe)) {
+		hud::log("\x1b[33mworld: %s missing\x1b[39m", name);
+		return false;
+	}
+	source.offset = pe.offset;
+	source.size = pe.size;
+	source.txd = wm.txd;
+	return true;
+}
+
+// A single read-ahead buffer borrows the scratch tail until a visible
+// model or the GX builder needs it. It never allocates a model slot.
+struct Prediction {
+	ModelSource source;
+	uint8_t* data;
+	u32 frame, bytes;
+	int dx, dy;
+	uint16_t model;
+};
+static Prediction ahead;
+// The draw scan precedes the physics update. Use the last completed step.
+static int leadDx, leadDy;
+#ifdef GTASADS_PREDICTTEST
+bool disablePrediction;
+#endif
+
+static void dropPrediction() {
+	if (ahead.data) mem::releaseScratchTail(ahead.data);
+	ahead = {};
+}
+
 static bool startLoad(uint16_t model, int32_t priority) {
 	// Keep all eight requests distinct even when model IDs share low bits.
 	// Reuse an empty entry first, then the oldest failed allocation.
@@ -459,7 +509,8 @@ static bool startLoad(uint16_t model, int32_t priority) {
 		if (!r.bytes || (entry->bytes && s_frame - r.frame > s_frame - entry->frame)) entry = &r;
 	}
 	DeferredRead& retry = *entry;
-	if (retry.bytes && retry.model == model && s_frame - retry.frame < 8 &&
+	const bool hit = ahead.data && ahead.model == model;
+	if (!hit && retry.bytes && retry.model == model && s_frame - retry.frame < 8 &&
 	    mem::stats(mem::REGION_STREAM).largestFree < retry.bytes) return false;
 	int si = -1;
 	for (int i = 0; i < WORLD_MODEL_SLOTS && si < 0; i++)
@@ -477,28 +528,34 @@ static bool startLoad(uint16_t model, int32_t priority) {
 	if (s_models[model].loaded) s_stats.reloads++;
 	s_models[model].loaded = 1;
 
-	ds::WorldModel wm;
-	if (fseek(s_file, (long)(s_hdr.modelsOffset + model * sizeof wm), SEEK_SET) || fread(&wm, sizeof wm, 1, s_file) != 1)
-		return true;
-	char name[32];
-	snprintf(name, sizeof name, "%.24s.dff", wm.name);
-	ds::PackEntry pe;
-	Pack& pack = wm.flags & 0x80000000u ? streaming::g_interiors : streaming::g_models;
-	if (!pack.find(name, pe)) {
-		hud::log("\x1b[33mworld: %s missing\x1b[39m", name);
-		return true;
+	ModelSource source{};
+	if (hit) {
+		source = ahead.source;
+		s.blob = ahead.data;
+		scratchSource = &s;
+	} else {
+		if (!findSource(model, source)) return true;
+		s.blob = mem::alloc(source.size, mem::TAG_MODEL);
 	}
-	s.blob = mem::alloc(pe.size, mem::TAG_MODEL);
 	if (!s.blob) {
-		retry = { s_frame, pe.size, model };
+		retry = { s_frame, source.size, model };
 		freeSlot(s);
 		return false;
 	}
 	if (retry.model == model) retry.bytes = 0;
-	s.readOffset = pe.offset;
-	s.readSize = pe.size;
-	s.txd = wm.txd;
-	s.interior = (wm.flags & 0x80000000u) != 0;
+	s.readOffset = source.offset;
+	s.readSize = source.size;
+	s.txd = source.txd;
+	s.interior = source.interior;
+	if (hit) {
+		s.readDone = ahead.bytes;
+#ifdef GTASADS_ASMTEST
+		++s_stats.predictedUsed;
+		s_stats.predictedReady += ahead.bytes == source.size;
+		s_stats.predictedBytes += ahead.bytes;
+#endif
+		ahead = {}; // ownership passes to the slot until releaseSource
+	}
 	s.state = SLOT_READING;
 	return true;
 }
@@ -649,6 +706,10 @@ static Build prepareList(Slot& s, u32 start, u32 budget) {
 	s.scaleExp = (int8_t)e;
 	const u32 cap = job.numIdx * 6 + job.numMats * 8 + 8;
 	job.buf = (u32*)mem::reserveScratchTail(cap * 4);
+	if (!job.buf && ahead.data) {
+		dropPrediction();
+		job.buf = (u32*)mem::reserveScratchTail(cap * 4);
+	}
 	if (!job.buf) {
 		job.buf = (u32*)mem::alloc(cap * 4, mem::TAG_MODEL);
 		job.heap = true;
@@ -1211,10 +1272,11 @@ static inline bool skipLinked(const Inst& in, int32_t d2, int32_t sw) {
 	return linked == NONE || s_slots[linked].state == SLOT_READY;
 }
 
-template<bool direct = false, class Visit>
-static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam& c, uint8_t hidden, Visit visit) {
+template<bool direct = false, int stride = 1, class Visit>
+static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam& c, uint8_t hidden, Visit visit, int first = 0) {
 	HiddenCounts counts{};
-	for (const Sector& sc : s_sectors) {
+	for (int sector = first; sector < WORLD_SECTOR_SLOTS; sector += stride) {
+		const Sector& sc = s_sectors[sector];
 		if (!sc.used || !sc.count) continue;
 		{   // whole sector out of range / behind the camera (and not close)
 			const int32_t dx = sc.c[0] - c.eye[0], dy = sc.c[1] - c.eye[1], dz = sc.c[2] - c.eye[2];
@@ -1226,6 +1288,8 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 		}
 		for (int i = 0; i < sc.count; i++) {
 			const Inst& in = sc.inst[i];
+			if constexpr (stride > 1)
+				if (s_slotOf[in.model] != NONE) continue;
 			const ModelLite& ml = s_models[in.model];
 			const uint8_t skip = ml.detail & hidden;
 			if (skip) {
@@ -1315,8 +1379,12 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		}
 		if (!inView) {
 			if (si == NONE) return;
-			// protected from LRU eviction while close enough to turn around to
-			if (d2 < (40 * 16 + rad) * (40 * 16 + rad)) s_slots[si].lastUse = s_frame;
+			// Keep the normal turn-around margin except behind a moving car.
+			if (d2 < (40 * 16 + rad) * (40 * 16 + rad)) {
+				if (!(leadDx | leadDy) || d2 < (24 * 16 + rad) * (24 * 16 + rad) ||
+				    ((in.pos[0] >> 8) - c.eye[0]) * leadDx + ((in.pos[1] >> 8) - c.eye[1]) * leadDy >= 0)
+					s_slots[si].lastUse = s_frame;
+			}
 			culled++;
 			return;
 		}
@@ -1330,6 +1398,13 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 #endif
 		if (si == NONE) {
 			int32_t want = near;
+			// Advance approaching models without jumping the foreground queue.
+			if ((leadDx | leadDy) && near > 32 * 16) {
+				const int x = (in.pos[0] >> 8) - c.eye[0];
+				const int y = (in.pos[1] >> 8) - c.eye[1];
+				const int future = d2 + leadDx * leadDx + leadDy * leadDy - 2 * (x * leadDx + y * leadDy);
+				if (future < d2) want = std::max<int32_t>(32 * 16, (int)sqrt32(future) - rad);
+			}
 			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels && d2 < sw * sw &&
 			    (s_slotOf[in.linkedModel] == NONE ||
 			     (s_slots[s_slotOf[in.linkedModel]].state != SLOT_READY &&
@@ -1482,11 +1557,54 @@ static Cam makeCam(float ex, float ey, float ez, float yaw, float pitch, bool fr
 	return c;
 }
 
+// Search one quarter of the resident window at a time. Reuse the
+// renderer's hour, detail, frustum, distance and linked LOD checks.
+static void predictModel(int dx, int dy, u32 start, u32 budget) {
+	static unsigned slice;
+	if (!s_viewValid || !dbg::opts.world || s_area || s_boost || s_nearDirty || job.owner || scratchSource) return;
+	if (ahead.data) {
+		if (ahead.bytes == ahead.source.size) return;
+		const u32 bytes = std::min<u32>(4096, ahead.source.size - ahead.bytes);
+		if (!ahead.source.pack().read(ahead.source.offset + ahead.bytes, ahead.data + ahead.bytes, bytes)) {
+			dropPrediction();
+			return;
+		}
+		ahead.bytes += bytes;
+		return;
+	}
+	Cam future = s_cacheCam;
+	future.eye[0] += dx + dx / 2;
+	future.eye[1] += dy + dy / 2;
+	int best = INT_MAX;
+	uint16_t model = NONE;
+	scanGeometry<true, 4>(future, s_lastDetailFilter, [&](const Inst& in, int32_t d2, bool inside) {
+		if (!inside) return;
+		const int32_t x = (in.pos[0] >> 8) - future.eye[0];
+		const int32_t y = (in.pos[1] >> 8) - future.eye[1];
+		if (x * dx + y * dy <= 0) return;
+		for (int i = 0; i < s_numWant; ++i)
+			if (s_want[i].model == in.model) return;
+		const int near = (int)sqrt32(d2) - s_models[in.model].radius * 16;
+		if (near < best) { model = in.model; best = near; }
+	}, slice++ & 3);
+	if (model == NONE || timing::usSince(start) + 500 >= budget) return;
+	ModelSource src{};
+	if (!findSource(model, src) || !src.size || src.size > 24 * 1024) return;
+	auto* data = (uint8_t*)mem::reserveScratchTail(src.size);
+	if (!data) return;
+	ahead = {src, data, s_frame, 0, dx, dy, model};
+#ifdef GTASADS_ASMTEST
+	++s_stats.predicted;
+#endif
+}
+
 // ----------------------------------------------------------------------------
 // Streaming step: finish loads whose textures arrived, then start the nearest
 // wanted models, until the time budget is spent.
 // ----------------------------------------------------------------------------
-static void stream(u32 budgetUs, int maxStarts) {
+static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
+	if (ahead.data && (dx * ahead.dx + dy * ahead.dy <= 0 || s_frame - ahead.frame > 36))
+		dropPrediction();
 	const u32 t0 = timing::ticks();
 	bool worked = false;
 	for (int n = 0; n < 2 && timing::usSince(t0) < budgetUs; n++) {
@@ -1524,8 +1642,7 @@ static void stream(u32 budgetUs, int maxStarts) {
 		s_stats.modelDataUs += pack.lastDataUs();
 #endif
 		if (!readOk) {
-			mem::free(s.blob);
-			s.blob = nullptr;
+			releaseSource(s);
 			s.state = SLOT_FAILED;
 			continue;
 		}
@@ -1601,6 +1718,10 @@ static void stream(u32 budgetUs, int maxStarts) {
 		pendingLoads++;
 		worked = true;
 	}
+	// Only use spare time after serving the visible queue. Even when a
+	// foreground allocation is deferred we can read into the scratch tail.
+	if ((dx || dy) && timing::usSince(t0) + 850 < budgetUs)
+		predictModel(dx, dy, t0, budgetUs);
 	s_numWant = 0;
 	if (!worked && (s_frame & 15)) return;   // stats only when something changed
 	uint16_t ready = 0, loading = 0, texN = 0, texF = 0;
@@ -1620,7 +1741,7 @@ static void stream(u32 budgetUs, int maxStarts) {
 	s_stats.texVram = s_texVram;
 }
 
-void update(float x, float y) {
+void update(float x, float y, float leadX, float leadY) {
 	if (!ready()) return;
 	const u32 t0 = timing::ticks();
 	s_frame++;
@@ -1648,9 +1769,16 @@ void update(float x, float y) {
 #endif
 	// after a suspend (pause menu) the visible set is rebuilt with a bigger
 	// budget for a moment instead of trickling back in over ~10 s; while
-	// driving, limit new reads to one and halve the streaming time budget
+	// driving, start one visible model at most and halve the time budget.
 	const bool fastDrive = player::driving();
-	stream(s_boost ? UPDATE_US * 3 : (fastDrive ? UPDATE_US / 2 : UPDATE_US), fastDrive ? 1 : 2);
+	leadDx = (int)(leadX * 16);
+	leadDy = (int)(leadY * 16);
+	if (leadDx * leadDx + leadDy * leadDy < 16 * 16 || s_area || !fastDrive) leadDx = leadDy = 0;
+#ifdef GTASADS_PREDICTTEST
+	if (disablePrediction) leadDx = leadDy = 0;
+#endif
+	stream(s_boost ? UPDATE_US * 3 : (fastDrive ? UPDATE_US / 2 : UPDATE_US), fastDrive ? 1 : 2,
+	       leadDx, leadDy);
 	if (s_boost) s_boost--;
 	s_stats.updateUs = timing::usSince(t0);
 }
@@ -1876,6 +2004,8 @@ bool releaseRam(uint32_t bytes) {
 
 void suspend() {
 	if (!ready()) return;
+	dropPrediction();
+	leadDx = leadDy = 0;
 	s_boost = 90;
 	memset(s_deferred, 0, sizeof s_deferred);
 	for (int i = 0; i < WORLD_MODEL_SLOTS; i++)

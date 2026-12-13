@@ -102,19 +102,32 @@ void* perm(size_t n, Tag tag, size_t align) {
 	return alloc(n, tag, align);
 }
 
+// A model source and a GX list can overlap in time. Keep both bases so
+// finishing the upper reservation first cannot expose the lower one.
+static uint8_t* s_tail[2];
+
 void* reserveScratchTail(size_t bytes) {
 	init();
-	if (!bytes || s_scrLimit != s_scrEnd || bytes > size_t(s_scrEnd - s_scrTop)) return nullptr;
-	auto* base = (uint8_t*)((uintptr_t)(s_scrEnd - bytes) & ~(uintptr_t)31);
+	if (!bytes || bytes > size_t(s_scrLimit - s_scrTop)) return nullptr;
+	auto* base = (uint8_t*)((uintptr_t)(s_scrLimit - bytes) & ~(uintptr_t)31);
 	if (base < s_scrTop) return nullptr;
-	s_scrLimit = base;
-	uint8_t* used = s_scrTop + (s_scrEnd - base);
-	if (used > s_scrPeak) s_scrPeak = used;
-	return base;
+	for (auto& slot : s_tail) {
+		if (slot) continue;
+		slot = s_scrLimit = base;
+		uint8_t* used = s_scrTop + (s_scrEnd - base);
+		if (used > s_scrPeak) s_scrPeak = used;
+		return base;
+	}
+	return nullptr;
 }
 
 void releaseScratchTail(void* p) {
-	if (p == s_scrLimit) s_scrLimit = s_scrEnd;
+	uint8_t* limit = s_scrEnd;
+	for (auto& slot : s_tail) {
+		if (slot == p) slot = nullptr;
+		if (slot && slot < limit) limit = slot;
+	}
+	s_scrLimit = limit;
 }
 
 Scratch::Scratch() : m_mark(nullptr), m_nspill(0) {

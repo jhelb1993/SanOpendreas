@@ -41,7 +41,7 @@ void free(void* p);   // any pointer from alloc/zalloc/realloc (nullptr ok)
 void* perm(size_t n, Tag tag, size_t align = 4);
 
 #ifdef ARM9
-// Single reservation at the high end of SCRATCH for a resumable job.
+// Two reservations at the high end of SCRATCH, released in either order.
 // Ordinary Scratch scopes can open and close while it is active.
 void* reserveScratchTail(size_t bytes);
 void releaseScratchTail(void* p);

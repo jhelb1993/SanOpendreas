@@ -477,10 +477,23 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   entry is replaced instead of discarding subsequently scanned nearby instances. Not-loaded
   models in the camera frustum go to an 8-entry nearest-first want list (nearby HD
   models precede their LOD counterparts while loading; a LOD is requested without
-  that delay once its HD is ready but may not draw); off-screen
-  models are not loaded until visible. Drawn or visible within 64 m (off-screen
-  within 40 m) = protected from LRU; far models skipped by the polygon budget
-  can be evicted before foreground ones.
+  that delay once its HD is ready but may not draw). Drawn instances and those
+  visible within 64 m are protected from LRU. The off-screen margin is 40 m.
+- **Driving lookahead**: the sector center leads the vehicle by 0.6 s (35 m cap).
+  Steering biases the model search toward the turn. Outside the first 32 m,
+  approaching models get priority based on their projected surface distance.
+  Behind a moving vehicle the off-screen protection radius shrinks to 24 m.
+  The model predictor checks one quarter of the loaded sectors
+  per eligible frame from a camera projected 1.5 times that distance ahead.
+  It reuses the normal time, detail, frustum and LOD filters. Visible requests
+  run first. With over 850 us left in the streaming budget, the predictor can
+  look up one model or read up to 4 KiB from an existing prediction. A single
+  DMDL of at most 24 KiB can occupy the scratch tail. It takes no world slot,
+  texture VRAM or list space until the regular queue requests the model.
+  On a hit the slot takes ownership and resumes reading from the cached byte
+  count. Predictions expire on stop,
+  reversal, suspension, read failure or after 36 frames. The GX builder can
+  discard an unused prediction to reclaim scratch space.
 - **Visibility cache**: the first scan of a new view uses the direct ITCM path.
   A repeated view builds an ordered list of up to 384 instance pointers with squared
   distance and the coarse frustum result (3 KiB on DS). Overflow uses a full scan
@@ -541,7 +554,9 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   up to 3 ms without file I/O. It starts only before scanline 136 and targets
   line 144, leaving 48 lines before VBlank for completion and the GX flush.
   The buffer reserves the high end of SCRATCH across frames, leaving the low end available
-  to scoped allocations. Oversized buffers fall back to STREAM. Slot eviction cancels the job.
+  to scoped allocations. Up to two aligned reservations (model source and
+  list builder) can coexist. Releasing either keeps the lower live bound
+  intact. Oversized buffers fall back to STREAM. Slot eviction cancels the job.
   The compiler frees the source before allocating the final STREAM list. If fragmented,
   it can chain blocks of up to 4 KiB and send consecutive DMA transfers to the GX FIFO.
   A commit can evict at most two LRU slots. Failed source allocations defer retries for
@@ -1351,6 +1366,14 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   to select the shortest path and computes each component as
   `(a * (4096 - f) + b * signed_f) >> 12`. Halfword loads support both 10-byte
   and 16-byte key strides. PC keeps the C++ interpolation.
+- Model read-ahead test: use `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST -DGTASADS_PREDICTTEST"`.
+  This replaces the final ASMTEST timing window and math checks with a 280-frame
+  drive. At frame 890 read `gtasads_prediction.txt` from the profile's SD root.
+  For the control, use the same ROM in a separate profile containing an empty
+  `gtasads_no_prediction.txt` at its SD root. Check `enabled`, `driving`, `pos`
+  and `heap` before comparing totals. `used` counts predictions claimed by the
+  visible queue. `ready` counts complete DMDL reads at that point. Model parsing,
+  texture loading and GX compilation can still be pending.
 - DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
   Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
   animation or radar path independently. After frame 690,

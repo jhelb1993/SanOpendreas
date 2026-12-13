@@ -174,6 +174,9 @@ static void rotationTest(FILE* out) {
 }
 
 namespace world {
+#ifdef GTASADS_PREDICTTEST
+extern bool disablePrediction;
+#endif
 void frustumTest(FILE*);
 void cacheTest(FILE*);
 extern u32 extraUs, extraDone, extraFailed;
@@ -400,7 +403,41 @@ void asmTest(int f) {
 	if (f == 420) input::debugHold(KEY_Y);
 	if (f == 423) input::debugHold(0);
 	if (f == 610) input::debugHold(KEY_UP);
+#ifdef GTASADS_PREDICTTEST
+	if (f == 1) {
+		if (FILE* flag = fopen("fat:/gtasads_no_prediction.txt", "r")) {
+			world::disablePrediction = true;
+			fclose(flag);
+		}
+	}
+	if (f == 890) input::debugHold(0);
+	if (f >= 610 && f <= 890) {
+		static u32 missing, near, frames, peak, driving, initial, cpuTotal;
+		const auto& w = world::stats();
+		if (f == 610) initial = timing::vblanks();
+		if (f > 610) {
+			missing += w.missing;
+			near += w.missingNear;
+			if (w.updateUs > peak) peak = w.updateUs;
+			driving += car >= 0 && player::vehicleId() == car;
+			cpuTotal += timing::frameUs();
+			++frames;
+		}
+		if (f == 890) {
+			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+				fprintf(out, "enabled=%d ", !world::disablePrediction);
+				fprintf(out, "frames=%lu driving=%lu vblanks=%lu cpu=%lu peak=%lu missing=%lu near=%lu "
+				        "starts=%lu used=%lu ready=%lu bytes=%lu pos=%.1f,%.1f heap=%d\n",
+				        frames, driving, timing::vblanks() - initial, cpuTotal / frames, peak, missing, near,
+				        w.predicted, w.predictedUsed, w.predictedReady, w.predictedBytes, player::g.x, player::g.y, (int)mem::check());
+				fclose(out);
+			}
+		}
+	}
+	if (f >= 610) return;
+#else
 	if (f == 690) input::debugHold(0);
+#endif
 	profileDrive(f, car);
 
 	static u32 start, cpu, drawn, poses, poseUs, driving, inView, readyInView;
@@ -469,6 +506,8 @@ void asmTest(int f) {
 		        elapsed / 60, cpu / 60, drawn, poses, poseUs, steps, vs.totalAwake - before.totalAwake,
 		        (vs.totalStepUs - before.totalStepUs) / count, (vs.totalQueryUs - before.totalQueryUs) / count,
 		        (vs.totalPairUs - before.totalPairUs) / count, driving, (int)mem::check());
+		fprintf(out, "predict started=%lu used=%lu ready=%lu\n",
+		        ws.predicted, ws.predictedUsed, ws.predictedReady);
 		fprintf(out, "pedestrians inView=%lu ready=%lu drawn=%lu\n", inView, readyInView, drawn);
 		fprintf(out, "pacing wait=%luus peak=%luus peakCpu=%luus late=%lu/60 extraVBlanks=%lu\n",
 		        timerTicks2usec(wait) / 60, timerTicks2usec(peak), peakCpu, late, extra);

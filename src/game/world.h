@@ -52,6 +52,7 @@ bool detailVisible(int model);
 struct Stats {
 #ifdef GTASADS_ASMTEST
 	uint16_t missing, missingNear;
+	uint32_t predicted, predictedUsed, predictedReady, predictedBytes;
 #endif
 	uint16_t sectors, instances;    // loaded window
 	uint16_t candidates, drawn;     // in range / submitted last frame
@@ -77,7 +78,8 @@ struct Stats {
 bool initStep();
 bool ready();
 // Sector window + model streaming (time-boxed). Once per in-game frame.
-void update(float x, float y);
+// x/y center the sector window. The separate lead vector (metres) biases model requests.
+void update(float x, float y, float leadX = 0, float leadY = 0);
 void finishFrame(); // optional GX work before the next VBlank
 void setArea(int area);
 int area();
