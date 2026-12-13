@@ -825,7 +825,7 @@ static void ryderTest(int f) {
 	if (f == 1) cutscene::stop();
 	static int tid = -1;
 	const bool skip = f > 100 && cutscene::active() && cutscene::elapsed() >= 45;
-	if (!skip && (f < 100 || f > 220 || (f > 108 && f % 20))) return;
+	if (!skip && (f < 100 || f > 360 || (f > 108 && f % 20))) return;
 	scm::Vm& vm = scm_host::vm();
 	if (f == 100) {
 		tid = vm.startMission(12);
@@ -842,7 +842,11 @@ static void ryderTest(int f) {
 	const int car = vm.globalInt(0x224), ped = vm.globalInt(0x210);
 	FILE* out = fopen("fat:/gtasads_ryder.txt", f == 100 ? "w" : "a");
 	if (!out) return;
-	fprintf(out, "scene=%lu area=%d ", (unsigned long)cutscene::total(), world::area());
+	if (f == 240) scm_host::host().warpPlayerIntoCar(car);
+	if (f == 360) scm_host::host().taskLeaveCar(ped, car);
+	fprintf(out, "passengersDrawn=%u cj=%d rider=%d scene=%lu area=%d ", peds::stats().passengers,
+	        scm_host::host().isPlayerInCar(car),
+	        scm_host::host().charInCar(ped, car), (unsigned long)cutscene::total(), world::area());
 	if (skip) cutscene::stop();
 	fprintf(out, "frame=%d tid=%d active=%d fault=%d offset=%lu locals=%lu slot90=%.2f "
 	             "car=%d dead=%d ped=%d dead=%d ops=%lu unknown=%lu heap=%d\n",

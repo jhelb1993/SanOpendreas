@@ -84,6 +84,7 @@ struct Ped {
 	uint32_t needUntil, deathFrame;
 	uint16_t money;
 	uint8_t poseAge, surface;
+	uint8_t passengerCar, seat;    // vehicle pool index + 1, zero on foot
 	bool scriptOwned;             // created by SCM mission script; never auto-despawned
 	const char* clip;             // one-shot reaction clip
 	const char* getup;            // the getup that follows the knock-down clip
@@ -1194,10 +1195,10 @@ static void vehicles(Ped& p) {
 static void separate() {
 	for (int i = 0; i < MAX; i++) {
 		Ped* a = pedAt(i);
-		if (!a || a->task == TASK_DEAD) continue;
+		if (!a || a->passengerCar || a->task == TASK_DEAD) continue;
 		for (int j = i + 1; j < MAX; j++) {
 			Ped* b = pedAt(j);
-			if (!b || b->task == TASK_DEAD) continue;
+			if (!b || b->passengerCar || b->task == TASK_DEAD) continue;
 			const float r = PED_R * 2.0f;
 			const float dx = b->x - a->x;
 			if (fabsf(dx) >= r) continue;
@@ -1214,7 +1215,7 @@ bool pushPlayer(float& x, float& y, float z, float r) {
 	bool touched = false;
 	for (int i = 0; i < MAX; i++) {
 		Ped* p = pedAt(i);
-		if (!p || p->task == TASK_DEAD || fabsf(p->z - z) > 1.5f) continue;
+		if (!p || p->passengerCar || p->task == TASK_DEAD || fabsf(p->z - z) > 1.5f) continue;
 		const float dx = x - p->x, dy = y - p->y, d2 = dx * dx + dy * dy, rr = r + PED_R;
 		if (d2 >= rr * rr || d2 < 1e-6f) continue;
 		const float d = hw_sqrtf(d2), push = (rr - d) / d;
@@ -1638,6 +1639,15 @@ void update(int dt) {
 		if (!p) continue;
 		const float dx = p->x - g.x, dy = p->y - g.y;
 		p->near = dx * dx + dy * dy < COL_RANGE * COL_RANGE;
+		if (p->passengerCar) {
+			const veh::Vehicle* car = veh::get(p->passengerCar - 1);
+			if (car) {
+				p->x = car->pos[0]; p->y = car->pos[1]; p->z = car->pos[2];
+				p->heading = veh::heading(*car);
+				continue;
+			}
+			setScriptPassenger(i, -1, 0);
+		}
 		// AI LOD: peds near CJ or on screen think every frame, the rest every
 		// 2nd / 4th frame with the ticks they missed
 		const float d2p = dx * dx + dy * dy;
@@ -1748,6 +1758,7 @@ void draw(const View& v, const Visible& visible) {
 	u32 poseUs = 0;
 	MATRIX_STORE = pedmodel::SLOT_VIEW;
 	int drivers = 0;
+	s_stats.passengers = 0;
 	if (visible.driverCount) {
 		const pedmodel::Model& m = *pedmodel::get(s_driverModel);
 		const int est = m.tris / 2 + 8;
@@ -1785,6 +1796,23 @@ void draw(const View& v, const Visible& visible) {
 			posed++;
 		}
 		MATRIX_RESTORE = pedmodel::SLOT_VIEW;
+		if (p.passengerCar) {
+			const veh::Vehicle* car = veh::get(p.passengerCar - 1);
+			if (!car || !vehmdl::ready(car->model)) continue;
+			const float* front = vehmdl::get(car->model)->seat;
+			// DVEH only stores the driver dummy. Approximate the rear bench.
+			const float seat[3] = { p.seat == 1 ? front[0] : -front[0],
+			                        front[1] - (p.seat ? 0.85f : 0.f), front[2] };
+			s32 attached[12];
+			veh::attachMatrix(*car, seat, v.originX, v.originY, v.originZ, attached);
+			for (s32 x : attached) MATRIX_MULT4x3 = x;
+			MATRIX_STORE = pedmodel::SLOT_ENTITY;
+			pedmodel::draw(m, p.world);
+			++s_stats.passengers;
+			polys += est;
+			drawn++;
+			continue;
+		}
 		glTranslatef(p.x - v.originX, p.z - v.originZ + m.lift, -(p.y - v.originY));
 		glRotatef(p.heading * 57.2958f, 0.0f, 1.0f, 0.0f);
 		glRotatef(-90.0f, 1.0f, 0.0f, 0.0f);
@@ -1941,6 +1969,39 @@ int spawnScriptPed(int modelId, float x, float y, float z) {
 	return idx;
 }
 
+void setScriptPassenger(int idx, int vehicle, int seat) {
+	Ped* p = pedAt(idx);
+	if (!p || !p->scriptOwned) return;
+	const veh::Vehicle* car = veh::get(vehicle);
+	p->passengerCar = car ? vehicle + 1 : 0;
+	p->seat = seat;
+	p->poseValid = false;
+	p->vx = p->vy = p->vz = 0.f;
+	setTask(*p, TASK_STAND, 300);
+	if (car) {
+		p->x = car->pos[0]; p->y = car->pos[1]; p->z = car->pos[2];
+		const vehmdl::Model* model = vehmdl::get(car->model);
+		oneShot(*p, model && (model->info.modelFlags & 4) ? "CAR_Lsit" : "CAR_sit", true, false, 1);
+		p->still = true;
+	}
+}
+
+// A mission can assign a seat before its asynchronous model request finishes.
+// Retry only the resident lookup, without another reference or a path search.
+int spawnReadyPassenger(int modelId, int vehicle, int seat) {
+	const veh::Vehicle* car = veh::get(vehicle);
+	if (!car || !peddata::ready() || !s_pool.capacity()) return -1;
+	const int mi = peddata::findModel(modelId);
+	if (mi < 0 || !pedmodel::ready(pedmodel::find(mi))) return -1;
+	Ped* p = addPed(mi, car->pos[0], car->pos[1], car->pos[2], veh::heading(*car));
+	if (!p) return -1;
+	p->scriptOwned = true;
+	p->from = p->to = -1;
+	const int i = indexOf(*p);
+	setScriptPassenger(i, vehicle, seat);
+	return i;
+}
+
 void removeScriptPed(int idx, bool releaseOnly) {
 	Ped* p = pedAt(idx);
 	if (!p) return;
@@ -2041,9 +2102,13 @@ bool info(int i, Info& out) {
 int spawnNear(float x, float y, float z, int modelId) {
 	int mi = modelId >= 0 ? peddata::findModel(modelId) : -1;
 	if (mi >= 0 && !pedmodel::ready(pedmodel::find(mi))) {
-		const int h = pedmodel::request(mi);   // held by the population until it rotates out
-		for (int k = 0; k < pedmodel::MAX && h >= 0; k++)
-			if (s_held[k] < 0) { s_held[k] = (int8_t)h; s_heldFrame[k] = s_frame; break; }
+		if (pedmodel::find(mi) >= 0) return -1; // already streaming
+		for (int k = 0; k < pedmodel::MAX; k++) {
+			if (s_held[k] >= 0) continue;
+			s_held[k] = (int8_t)pedmodel::request(mi);
+			s_heldFrame[k] = s_frame;
+			break;
+		}
 		return -1;   // ask again once it streamed in
 	}
 	if (mi < 0) {

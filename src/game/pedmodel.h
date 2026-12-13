@@ -66,6 +66,8 @@ struct Model {
 void init();
 // References (or starts loading) peddata model `pedIndex`. -1 if no slot is free.
 int request(int pedIndex);
+void setSpecialName(int slot, const char* name);
+void clearSpecialNames();
 int requestCutscene(const char* name, bool source = false);
 void release(int h);
 Model* get(int h);

@@ -919,7 +919,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 #endif
 				const int r = stepThread(t);
 #if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
-				if (t.baseIp == missionOffset(12) && before < 13667 && t.ip - t.baseIp >= 13667) {
+				if (t.baseIp == missionOffset(12) && before < 13667 && t.ip - t.baseIp == 13667) {
 					if (FILE* out = fopen("fat:/gtasads_ryder.txt", "a")) {
 						fprintf(out, "branch +%lu -> +%lu condition=%d\n",
 						        (unsigned long)before, (unsigned long)(t.ip - t.baseIp), t.condResult);
@@ -1474,6 +1474,7 @@ int Vm::stepThread(Thread& t) {
 		float x = 0, y = 0, z = 0;
 		if (m_host) m_host->getCarPos(m_params[0].i, x, y, z);
 		const int h = m_host ? m_host->createChar(m_params[1].i, m_params[2].i, x + 1.2f, y, z) : 0;
+		if (h) m_host->taskEnterPassenger(h, m_params[0].i, 0, m_params[3].i);
 		storeGlobalOrLocalInt(h);
 		return 0;
 	}
@@ -1495,9 +1496,11 @@ int Vm::stepThread(Thread& t) {
 		return 0;
 	case 0x05CA: // TASK_ENTER_CAR_AS_PASSENGER char car time seat
 		collectParams(t, 4);
+		if (m_host) m_host->taskEnterPassenger(m_params[0].i, m_params[1].i, m_params[2].i, m_params[3].i);
 		return 0;
 	case 0x05CD: // TASK_LEAVE_CAR char car
 		collectParams(t, 2);
+		if (m_host) m_host->taskLeaveCar(m_params[0].i, m_params[1].i);
 		return 0;
 	case 0x05D1: // TASK_CAR_DRIVE_TO_COORD char car x y z speed mode model style
 		collectParams(t, 9);
@@ -1508,15 +1511,16 @@ int Vm::stepThread(Thread& t) {
 	case 0x00D9: // STORE_CAR_CHAR_IS_IN char -> car
 	case 0x03C0: // STORE_CAR_CHAR_IS_IN_NO_SAVE char -> car
 		collectParams(t, 1);
-		storeGlobalOrLocalInt(m_host && m_params[0].i == 1 ? m_host->getPlayerCarHandle() : 0);
+		storeGlobalOrLocalInt(!m_host ? 0 : m_params[0].i == 1 ? m_host->getPlayerCarHandle()
+		                                                          : m_host->passengerCar(m_params[0].i));
 		return 0;
 	case 0x0449: // IS_CHAR_ON_FOOT char
 		collectParams(t, 1);
-		updateCompareFlag(t, !m_host || m_params[0].i != 1 || !m_host->isPlayerInAnyCar());
+		updateCompareFlag(t, !m_host || !m_host->charInAnyCar(m_params[0].i));
 		return 0;
 	case 0x0448: // IS_CHAR_SITTING_IN_CAR char car
 		collectParams(t, 2);
-		updateCompareFlag(t, m_host && m_params[0].i == 1 && m_host->isPlayerInCar(m_params[1].i));
+		updateCompareFlag(t, m_host && m_host->charInCar(m_params[0].i, m_params[1].i));
 		return 0;
 	case 0x05D3: // TASK_GO_STRAIGHT_TO_COORD char x y z mode time
 		collectParams(t, 6);
@@ -1533,11 +1537,11 @@ int Vm::stepThread(Thread& t) {
 		return 0;
 	case 0x00DF: // IS_CHAR_IN_ANY_CAR char
 		collectParams(t, 1);
-		updateCompareFlag(t, m_host && m_params[0].i == 1 && m_host->isPlayerInAnyCar());
+		updateCompareFlag(t, m_host && m_host->charInAnyCar(m_params[0].i));
 		return 0;
 	case 0x00DB: // IS_CHAR_IN_CAR char car
 		collectParams(t, 2);
-		updateCompareFlag(t, m_host && m_params[0].i == 1 && m_host->isPlayerInCar(m_params[1].i));
+		updateCompareFlag(t, m_host && m_host->charInCar(m_params[0].i, m_params[1].i));
 		return 0;
 	case 0x00DD: // IS_CHAR_IN_MODEL char modelId
 		collectParams(t, 2);
@@ -1733,6 +1737,14 @@ int Vm::stepThread(Thread& t) {
 	case 0x03CB: // LOAD_SCENE x y z
 		collectParams(t, 3);
 		return 0;
+	case 0x023C: { // LOAD_SPECIAL_CHARACTER slot name
+		collectParams(t, 1);
+		const int slot = m_params[0].i;
+		char name[9] = {};
+		readTextLabel(t, name, sizeof name);
+		if (m_host) m_host->loadSpecialCharacter(slot, name);
+		return 0;
+	}
 	case 0x009A: { // CREATE_CHAR pedType modelId x y z -> handle
 		collectParams(t, 5);
 		const int h = m_host ? m_host->createChar(m_params[0].i, m_params[1].i, m_params[2].f, m_params[3].f, m_params[4].f) : 0;

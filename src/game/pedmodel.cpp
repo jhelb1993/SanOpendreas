@@ -43,9 +43,28 @@ Model* get(int h) { return (unsigned)h < (unsigned)MAX && s_models[h].state != S
 bool ready(int h) { const Model* m = get(h); return m && m->state == STATE_READY; }
 void init() {}
 
+// SCM slots 1..10 replace SPECIAL01..10 (IDE 290..299) without changing
+// the ped type, stats or animation group. A live model keeps its own name.
+static char s_specialNames[10][9];
+void clearSpecialNames() { memset(s_specialNames, 0, sizeof s_specialNames); }
+void setSpecialName(int slot, const char* name) {
+	if (slot < 1 || slot > 10) return;
+	char* dst = s_specialNames[slot - 1];
+	int i = 0;
+	for (; i < 8 && name[i]; ++i)
+		dst[i] = name[i] >= 'A' && name[i] <= 'Z' ? name[i] + ('a' - 'A') : name[i];
+	dst[i] = 0;
+}
+static const char* specialName(int index) {
+	const peddata::Model* pm = peddata::model(index);
+	return pm && pm->modelId >= 290 && pm->modelId <= 299 ? s_specialNames[pm->modelId - 290] : "";
+}
+
 int find(int pedIndex) {
+	if (pedIndex < 0) return -1;
 	for (int i = 0; i < MAX; i++)
-		if (s_models[i].state != STATE_FREE && s_models[i].state != STATE_FAILED && s_models[i].pedIndex == pedIndex) return i;
+		if (s_models[i].state != STATE_FREE && s_models[i].state != STATE_FAILED &&
+		    s_models[i].pedIndex == pedIndex && !strcmp(s_models[i].cutsceneName, specialName(pedIndex))) return i;
 	return -1;
 }
 
@@ -168,7 +187,7 @@ static LoadResult readMesh(Model& m) {
 	// Stream the first part directly into the final allocation. Cutscenes
 	// already have a loading screen and a fixed actor preparation timeout.
 	constexpr u32 chunk = 6 * 1024;
-	const u32 bytes = !m.cutsceneName[0] && m.remaining > chunk ? chunk : m.remaining;
+	const u32 bytes = m.pedIndex >= 0 && m.remaining > chunk ? chunk : m.remaining;
 	if (!bytes || !pack.read(m.readOffset, (u8*)m.blob + m.bytesRead, bytes)) return LOAD_RETRY;
 	m.readOffset += bytes;
 	m.bytesRead += bytes;
@@ -435,6 +454,7 @@ int request(int pedIndex) {
 	if (m.state != STATE_FREE) freeModel(m);
 	m = {};
 	m.pedIndex = (int16_t)pedIndex;
+	strcpy(m.cutsceneName, specialName(pedIndex));
 	m.refs = 1;
 	m.state = STATE_PENDING;
 	m.lastUse = s_frame;
@@ -447,7 +467,7 @@ int requestCutscene(const char* name, bool source) {
 	for (int i = 0; i < MAX; i++) {
 		Model& m = s_models[i];
 		if (m.state != STATE_FREE && m.state != STATE_FAILED &&
-		    m.cutsceneSource == source && !strcmp(m.cutsceneName, name)) {
+		    m.pedIndex < 0 && m.cutsceneSource == source && !strcmp(m.cutsceneName, name)) {
 			m.refs++;
 			return i;
 		}

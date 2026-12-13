@@ -12,6 +12,7 @@
 #include "game/hud/chud.h"
 #include "game/hud/radar.h"
 #include "game/peds.h"
+#include "game/pedmodel.h"
 #include "game/player.h"
 #include "game/sfx.h"
 #include "game/text/gxt.h"
@@ -54,6 +55,7 @@ struct ScriptPed {
 	int weapon, ammo;
 	bool hasGoal;
 	float gx, gy, gz;
+	uint8_t car, seat; // SCM car handle, zero when on foot
 };
 
 struct ScriptObj {
@@ -189,10 +191,60 @@ public:
 		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) {
 			if (s_peds[i].used) continue;
 			const int wp = world::area() == 0 ? peds::spawnScriptPed(modelId, x, y, z) : -1;
-			s_peds[i] = { true, (int8_t)wp, pedType, modelId, x, y, z, 0.0f, 100, 0, 0, false, 0, 0, 0 };
+			s_peds[i] = { true, (int8_t)wp, pedType, modelId, x, y, z, 0.0f, 100, 0, 0, false, 0, 0, 0, 0, 0 };
 			return 100 + i;
 		}
 		return 0;
+	}
+	void loadSpecialCharacter(int slot, const char* name) override {
+		pedmodel::setSpecialName(slot, name);
+	}
+	int passengerCar(int handle) override {
+		if (handle < 100 || !doesCharExist(handle)) return 0;
+		const ScriptPed& p = s_peds[handle - 100];
+		return p.car && !isCarDead(p.car) && !isCharDead(handle) ? p.car : 0;
+	}
+	void taskEnterPassenger(int handle, int car, int /*timeout*/, int seat) override {
+		if (handle < 100 || !doesCharExist(handle) || isCharDead(handle) || isCarDead(car) ||
+		    seat < -1 || seat > 2) return;
+		ScriptPed& p = s_peds[handle - 100];
+		if (p.car == car && (seat == -1 || p.seat == seat)) return;
+		unsigned taken = 0;
+		for (const ScriptPed& other : s_peds)
+			if (other.used && other.car == car) taken |= 1u << other.seat;
+		if (seat == -1) {
+			seat = 0;
+			while (seat < 3 && (taken & (1u << seat))) ++seat;
+		}
+		if (seat == 3 || (taken & (1u << seat))) return;
+		p.car = car;
+		p.seat = seat;
+		p.hasGoal = false;
+		getCarPos(car, p.x, p.y, p.z);
+		if (p.worldPed < 0 && world::area() == 0)
+			p.worldPed = peds::spawnScriptPed(p.modelId, p.x, p.y, p.z);
+		if (p.worldPed >= 0) peds::setScriptPassenger(p.worldPed, s_cars[car - 1], seat);
+	}
+	void taskLeaveCar(int handle, int car) override {
+		if (handle < 100 || !doesCharExist(handle) || !car) return;
+		ScriptPed& p = s_peds[handle - 100];
+		if (p.car != car) return;
+		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
+		if (v) {
+			const float local[3] = { p.seat == 1 ? -1.7f : 1.7f, p.seat ? -0.8f : 0.2f, 0 };
+			float w[3];
+			veh::toWorld(*v, local, w);
+			p.x = w[0]; p.y = w[1]; p.z = w[2];
+		}
+		p.car = 0;
+		if (p.worldPed >= 0) {
+			peds::setScriptPassenger(p.worldPed, -1, 0);
+			peds::setScriptPedPos(p.worldPed, p.x, p.y, p.z);
+		}
+	}
+	void clearPassengers(int car) {
+		for (int i = 0; i < MAX_SCRIPT_PEDS; ++i)
+			if (s_peds[i].used && s_peds[i].car == car) taskLeaveCar(100 + i, car);
 	}
 	void deleteChar(int handle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
@@ -205,6 +257,7 @@ public:
 	void releaseChar(int handle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
 			ScriptPed& p = s_peds[handle - 100];
+			if (p.used && p.car) taskLeaveCar(handle, p.car);
 			if (p.used && p.worldPed >= 0) peds::removeScriptPed(p.worldPed, true);
 			p.used = false;
 			p.worldPed = -1;
@@ -232,6 +285,7 @@ public:
 		if (handle == 1) { getPlayerPos(x, y, z); return true; }
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
+			if (p.car) return getCarPos(p.car, x, y, z);
 			float wh, whp;
 			if (p.worldPed >= 0 && peds::getScriptPed(p.worldPed, p.x, p.y, p.z, wh, whp)) {
 				p.heading = wh * RAD_TO_DEG;
@@ -247,6 +301,7 @@ public:
 		if (handle == 1) { setPlayerPos(x, y, z); return; }
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
+			if (p.car) taskLeaveCar(handle, p.car);
 			p.x = x; p.y = y; p.z = z;
 			if (p.worldPed >= 0) peds::setScriptPedPos(p.worldPed, x, y, z);
 		}
@@ -314,6 +369,7 @@ public:
 		(void)mode;
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
+			if (p.car) taskLeaveCar(handle, p.car);
 			p.hasGoal = true;
 			p.gx = x; p.gy = y; p.gz = z;
 			if (p.worldPed >= 0) peds::setScriptPedGoal(p.worldPed, x, y);
@@ -346,11 +402,13 @@ public:
 	}
 	void deleteCar(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
+		clearPassengers(handle);
 		if (s_cars[handle - 1] >= 0) veh::remove(s_cars[handle - 1]);
 		s_cars[handle - 1] = -1;
 	}
 	void releaseCar(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
+		clearPassengers(handle);
 		s_cars[handle - 1] = -1;
 	}
 	bool doesCarExist(int handle) override {
@@ -463,8 +521,9 @@ public:
 			s_carGens[handle - 1].active = amount != 0;
 	}
 	void onMissionCleanup() override {
+		pedmodel::clearSpecialNames();
 		for (int i = 0; i < MAX_SCRIPT_SPHERES; i++) s_spheres[i].used = false;
-		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) s_peds[i].used = false;
+		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) if (s_peds[i].used) deleteChar(100 + i);
 		for (int i = 0; i < MAX_SCRIPT_CARS; i++) {
 			if (s_cars[i] >= 0) s_cars[i] = -1; // release script ownership (cars remain in world naturally)
 		}
@@ -654,6 +713,7 @@ static DsHost s_host;
 static scm::Vm s_vm;
 
 static void clearRuntime() {
+	pedmodel::clearSpecialNames();
 	for (int i = 0; i < MAX_SCRIPT_BLIPS; i++)
 		if (s_blips[i].used) radar::clearBlip(i);
 	for (int& c : s_cars) c = -1;
@@ -725,7 +785,17 @@ void update() {
 	// Advance script NPC walk goals
 	const float dtSec = (float)dv / 60.0f;
 	for (ScriptPed& p : s_peds) {
-		if (!p.used || !p.hasGoal || p.health <= 0) continue;
+		if (!p.used) continue;
+		if (p.car) {
+			const int actor = 100 + (int)(&p - s_peds);
+			if (s_host.passengerCar(actor)) {
+				if (p.worldPed < 0 && world::area() == 0)
+					p.worldPed = peds::spawnReadyPassenger(p.modelId, s_cars[p.car - 1], p.seat);
+				continue;
+			}
+			s_host.taskLeaveCar(actor, p.car);
+		}
+		if (!p.hasGoal || p.health <= 0) continue;
 		const float dx = p.gx - p.x, dy = p.gy - p.y;
 		const float d = sqrtf(dx * dx + dy * dy);
 		if (d < 0.4f) { p.hasGoal = false; continue; }

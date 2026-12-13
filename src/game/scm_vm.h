@@ -141,6 +141,14 @@ struct Host {
 	virtual bool isButtonPressed(int pad, int buttonId) { (void)pad; (void)buttonId; return false; }
 
 	// Script NPCs / Characters
+	virtual void loadSpecialCharacter(int, const char*) {}
+	virtual void taskEnterPassenger(int, int, int, int) {}
+	virtual void taskLeaveCar(int, int) {}
+	virtual int passengerCar(int) { return 0; }
+	bool charInCar(int actor, int car) {
+		return car > 0 && (actor == 1 ? isPlayerInCar(car) : passengerCar(actor) == car);
+	}
+	bool charInAnyCar(int actor) { return actor == 1 ? isPlayerInAnyCar() : passengerCar(actor) != 0; }
 	virtual int createChar(int pedType, int modelId, float x, float y, float z) { (void)pedType; (void)modelId; (void)x; (void)y; (void)z; return 0; }
 	virtual void deleteChar(int handle) { (void)handle; }
 	virtual void releaseChar(int handle) { (void)handle; }

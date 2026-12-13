@@ -396,6 +396,23 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   to zero, including on v2/v3 loads. The record does not contain script stacks,
   instruction pointers or the full set of active world entities.
 
+- **Special actors**. `0x023C` binds the ten SPECIAL slots (IDE IDs
+  290..299) to named models and textures in the main pack. Keep the IDE
+  metadata for the actor. The cache key includes the assigned name so a
+  later mission can reuse the same slot. Streaming starts on model request.
+  Mission cleanup and save loads clear the bindings.
+- **Script passengers**. The SCM host tracks one car handle and seat per
+  mission NPC. `0x05CA` seats the actor immediately and `0x05CD` places
+  them beside the car. Entry currently skips the approach, animation and
+  timeout. Seat -1 picks a free slot from 0..2. Seat 0 mirrors the driver
+  dummy and the two rear positions use an estimated 0.85 m offset. The
+  host does not yet distinguish body-specific passenger capacities.
+  `0x00DB` checks the requested car for either CJ or an NPC. An off-world
+  passenger can participate in the script while their model streams.
+  Resident passengers use the vehicle transform and the existing ped
+  polygon budget. Walking AI, separation and collision pause while seated.
+  Releasing a car clears its seats. Mission cleanup deletes script peds.
+
 ## 6aa. In-game cinematics (`game/cutscene.*`)
 
 - `cutscene::start` accepts a caller-owned, static array of at most 16 timed

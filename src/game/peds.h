@@ -90,6 +90,8 @@ int spawnNear(float x, float y, float z, int modelId = -1);   // a random / give
 // Script-owned 3D mission NPCs (pinned against random despawn)
 int spawnScriptPed(int modelId, float x, float y, float z);
 void removeScriptPed(int idx, bool releaseOnly = false);
+void setScriptPassenger(int idx, int vehicle, int seat);
+int spawnReadyPassenger(int modelId, int vehicle, int seat);
 bool getScriptPed(int idx, float& x, float& y, float& z, float& heading, float& health);
 void setScriptPedPos(int idx, float x, float y, float z);
 void setScriptPedHeading(int idx, float heading);
@@ -106,7 +108,7 @@ void debugPlace(int i, float x, float y, float z, float heading);   // headless 
 void debugAttackPlayer(int i);
 struct Stats {
 	uint16_t live, drawn, posed, polys, spawned, removed, models, wanted;
-	uint16_t drivers;
+	uint16_t drivers, passengers;
 	uint16_t maxPeds, civ, gang, cops, dealers;
 	uint8_t zoneType, weekend, slot;
 #ifdef GTASADS_ASMTEST

@@ -160,6 +160,51 @@ static void testCoreLanguage() {
 	printf("  [PASS] testCoreLanguage (%u ops)\n", vm.stats().commandsExecuted);
 }
 
+static void testPassenger() {
+	struct PassengerHost : MockHost {
+		int car = 0;
+		void taskEnterPassenger(int actor, int vehicle, int timeout, int seat) override {
+			assert(actor == 100 && vehicle == 3 && timeout == -1 && seat == 0);
+			car = vehicle;
+		}
+		void taskLeaveCar(int actor, int vehicle) override {
+			assert(actor == 100 && vehicle == car);
+			car = 0;
+		}
+		int passengerCar(int actor) override { return actor == 100 ? car : 0; }
+		bool isPlayerInCar(int vehicle) override { return vehicle == 2; }
+	} host;
+	Builder b;
+	auto check = [&](int actor, int vehicle, int result, bool negate = false) {
+		b.op(0x00DB, negate); b.pI8(actor); b.pI8(vehicle);
+		b.op(0x004D); const auto skip = b.pos() + 1; b.pI32(0);
+		b.op(0x0004); b.pGlobal(result); b.pI8(1);
+		b.patchI32(skip, b.pos());
+	};
+	check(100, 3, 0);
+	b.op(0x05CA); b.pI8(100); b.pI8(3); b.pI32(-1); b.pI8(0);
+	check(100, 3, 4);
+	check(100, 2, 8);
+	check(101, 3, 12);
+	check(1, 2, 16);
+	check(1, 3, 20);
+	b.op(0x00D9); b.pI8(100); b.pGlobal(24);
+	b.op(0x05CD); b.pI8(100); b.pI8(3);
+	check(100, 3, 28, true);
+	b.op(0x03C0); b.pI8(100); b.pGlobal(32);
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(), b.pos(), 1024, false));
+	assert(vm.startThread(0, 0, "seat") >= 0);
+	vm.update(16);
+	assert(!vm.stats().activeThreads && !vm.stats().unknownOpcodes);
+	assert(vm.globalInt(0) == 0 && vm.globalInt(4) == 1 && vm.globalInt(8) == 0 && vm.globalInt(12) == 0);
+	assert(vm.globalInt(16) == 1 && vm.globalInt(20) == 0 && vm.globalInt(24) == 3);
+	assert(vm.globalInt(28) == 1 && vm.globalInt(32) == 0 && host.car == 0);
+	puts("  [PASS] scripted passenger entry, car checks and exit");
+}
+
 static void testMissionLocals() {
 	Builder b;
 	auto array = [&]() {
@@ -345,6 +390,10 @@ static void testRealMainScm() {
 struct MissionHost : MockHost {
 	bool deadCar = false, deadPed = false;
 	int chars = 0, cleanups = 0;
+	bool ryderModel = false;
+	void loadSpecialCharacter(int slot, const char* name) override {
+		if (slot == 1) ryderModel = !strcmp(name, "RYDER2");
+	}
 	int createChar(int, int, float, float, float) override { return 100 + chars++; }
 	bool isCharDead(int h) override {
 		return h == 1 ? isPlayerDead() : deadPed || h < 100 || h >= 100 + chars;
@@ -379,7 +428,7 @@ static void testRyderStartup(bool runMain, bool deadCar, bool deadPed) {
 	if (deadCar || deadPed) {
 		assert(!t->active && host.cleanups == cleanups + 1);
 	} else {
-		assert(t->active && host.cleanups == cleanups);
+		assert(t->active && host.cleanups == cleanups && host.ryderModel);
 		assert(!host.isCarDead(vm.globalInt(0x224)) && !host.isCharDead(vm.globalInt(0x210)));
 		assert(t->locals[90].f == 0.05f && t->locals[91].f == 0.12f);
 		assert(t->locals[37].i > 0 && t->locals[34].i > 0);
@@ -421,6 +470,7 @@ int main(int argc, char** argv) {
 	}
 	printf("Running SCM VM host tests...\n");
 	testCoreLanguage();
+	testPassenger();
 	testMissionLocals();
 	testVerticalMission();
 	testFaultIsolation();
