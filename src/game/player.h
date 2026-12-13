@@ -175,6 +175,7 @@ void respawn();                    // back to the Grove Street spawn
 void teleport(float x, float y, float z, float heading);
 void setCutsceneAnchor(float x, float y, float z);
 void faceEntry(float heading);
+void positionEntryCamera(float yaw);
 // One-line locomotion state for the debug UI (blend, move state, phase, walk key).
 void locoDebug(char* buf, int n);
 

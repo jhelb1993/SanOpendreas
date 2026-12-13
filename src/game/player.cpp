@@ -539,7 +539,7 @@ void teleport(float x, float y, float z, float heading) {
 	s_teleportWait = 300;
 }
 
-void faceEntry(float heading) { g.heading = s_camYaw = wrap(heading); }
+void faceEntry(float heading) { g.heading = wrap(heading); }
 
 void locoDebug(char* buf, int n) {
 	static const char* const k_state[] = { "none", "walk", "run", "sprint" };
@@ -1362,7 +1362,7 @@ static void collide() {
 
 // CCam::Process_FollowPed's line of sight: CJ's head -> the eye. A wall in
 // between pulls the camera in at once; it eases back out when clear.
-static void updateCamera() {
+static void updateCamera(bool snap = false) {
 	const bool inCar = s_carTask != CT_NONE && s_carTask != CT_GOTO;
 	const float want = inCar ? s_camCarDist : dbg::opts.camDist;
 	float d = want;
@@ -1375,9 +1375,18 @@ static void updateCamera() {
 		const float b[3] = { a[0] + sy * cp * len, a[1] - cy * cp * len, a[2] + sp * len };
 		col::Hit h;
 		if (col::castSegment(a, b, h)) d = h.t * len - CAM_MARGIN;
-		if (d < 0.5f) d = 0.5f;
+		// The eye can be closer than half a metre at an interior threshold.
+		const float minimum = world::area() ? 0.12f : 0.5f;
+		if (d < minimum) d = minimum;
 	}
-	s_camDist = d < s_camDist ? d : s_camDist + (d - s_camDist) * 0.08f;
+	s_camDist = snap || d < s_camDist ? d : s_camDist + (d - s_camDist) * 0.08f;
+}
+
+// Normal player simulation pauses while a door is animated. Resolve the eye
+// against the current area's COL before either side of the fade is visible.
+void positionEntryCamera(float yaw) {
+	s_camYaw = wrap(yaw);
+	updateCamera(true);
 }
 
 // ----------------------------------------------------------------------------

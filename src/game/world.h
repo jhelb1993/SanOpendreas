@@ -83,7 +83,8 @@ void update(float x, float y, float leadX = 0, float leadY = 0);
 void finishFrame(); // optional GX work before the next VBlank
 void setArea(int area);
 int area();
-bool preloadAreaStep(float x, float y, float z);
+bool preloadAreaStep(float x, float y, float z, bool prioritizeExit = false);
+void setExitFloor(uint16_t model);
 bool animateDoorNear(float x, float y, float z, float angle);
 bool doorTarget(float& x, float& y);
 void clearDoorAnimation();

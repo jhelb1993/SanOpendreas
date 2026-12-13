@@ -33,6 +33,32 @@ static inline u16 lit(int r5, int g5, int b5) { return RGB15(r5 * s_lr >> 8, g5 
 // (+-2048), so absolute SA coords (~2500) overflow and clip the whole frame.
 // The view transform only sees deltas, which stay tiny.
 
+// int_barberA12 leaves a recess for the four translucent barbersmir1
+// panels. Back the glass with a shaded surface in place of a reflection pass.
+// Centre the span for v16 and overlap the jambs to seal oblique views.
+static void drawBarberMirror(float px, float py, float pz) {
+	if (fabsf(px - 415.64f) > 12.f || fabsf(py + 18.44f) > 14.f || fabsf(pz - 1002.f) > 6.f) return;
+	glPushMatrix();
+	glTranslatef(415.65f - px, 1002.35f - pz, py + 18.44f);
+	glBindTexture(0, 0);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
+	glBegin(GL_QUADS);
+	static constexpr v16 edges[] = { floattov16(-4.85f), floattov16(-2.04f), 0,
+	                                 floattov16(2.04f), floattov16(4.85f) };
+	for (int i = 0; i < 4; ++i) {
+		const v16 left = edges[i], right = edges[i + 1];
+		glColor(lit(9, 10, 10));
+		glVertex3v16(0, floattov16(-1.35f), left);
+		glVertex3v16(0, floattov16(-1.35f), right);
+		glColor(lit(17, 19, 19));
+		glVertex3v16(0, floattov16(1.3f), right);
+		glColor(lit(21, 23, 22));
+		glVertex3v16(0, floattov16(1.3f), left);
+	}
+	glEnd();
+	glPopMatrix(1);
+}
+
 static void cellQuad(int cx, int cz, u16 color) {
 	// CCW when seen from +y (above) so backface culling keeps it
 	glColor(color);
@@ -153,7 +179,7 @@ void draw() {
 #endif
 	s32 attached[12];
 	if (cutscene::isOriginal()) cutscene::drawPlayer(px, py, vz);
-	else if (sniperZoom || player::hiddenInVehicle() || (player::vehicleId() < 0 && player::camDist() < 0.45f)) {}
+	else if (sniperZoom || player::hiddenInVehicle() || (player::vehicleId() < 0 && dist < (world::area() ? 1.35f : 0.45f))) {}
 	else if (player::attachedMatrix(px, py, vz, attached)) cj::drawBasis(attached);
 	else cj::draw(0.0f, 0.0f, player::g.z - vz, player::g.heading);
 #ifdef GTASADS_PREDICTTEST
@@ -178,6 +204,7 @@ void draw() {
 #ifdef GTASADS_PREDICTTEST
 	reserveUs = timing::usSince(reserveStart);
 #endif
+	if (world::area() == 2 && dbg::opts.world) drawBarberMirror(px, py, vz);
 	world::draw({ px + elx, py + ely, vz + eyeH, yaw, pitch, px, py, vz, pedReserve });
 	// peds after the vehicles (their own polygon budget, nearest first)
 	if (world::area() == 0) peds::draw(pedView, visible);

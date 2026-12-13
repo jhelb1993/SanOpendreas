@@ -149,6 +149,7 @@ static uint32_t s_listBytes, s_texVram;
 static int s_centerX = -9999, s_centerY = -9999, s_windowR;
 static bool s_windowDirty = true;
 static bool s_nearDirty = true;      // a sector of the 3x3 block around the player is missing
+static uint16_t s_exitFloor = NONE;
 static int s_boost;                  // frames of raised streaming budget left (after suspend)
 static int s_preloadStep;
 static u32 s_preloadT0;
@@ -1563,14 +1564,16 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		// Roads and supporting terrain must precede small foreground props.
 		// Use the HD sphere for both halves so the fallback stays in its pass.
 		const int reach = (s_models[base].radius + 32) * 16;
-		const bool ground = (s_models[base].detail & SURFACE) && d2 < reach * reach;
+		// Shop pavements can be part of a block with no road flag.
+		const bool exitFloor = in.model == s_exitFloor && near == 0;
+		const bool ground = exitFloor || ((s_models[base].detail & SURFACE) && d2 < reach * reach);
 		const uint8_t tier = ground ? 4 : near < (was ? 40 : 32) * 16 ? 3 :
 		                     near < (was ? 88 : 80) * 16 ? 2 :
 		                     near < (was ? 128 : 120) * 16 ? 1 : 0;
 		const int32_t apparent = visRad >= near + 64 ? 1023 : div32(visRad << 10, near + 64);
 		const int32_t distance = near < c.view ? c.view - near : 0;
 		const int32_t distClamped = distance < 8000 ? distance : 8000;
-		const int32_t key = (int32_t)tier * 32768 + (was ? 1024 : 0) +
+		const int32_t key = (int32_t)tier * 32768 + (exitFloor ? 4096 : 0) + (was ? 1024 : 0) +
 		                    ((in.lodSwitch & 0x8000) ? 0 : 256) +
 		                    distClamped * 3 + apparent;
 		const uint8_t inside = near == 0 ? 1 : 0;
@@ -1964,6 +1967,8 @@ void setArea(int area) {
 	memset(s_drawn, 0, sizeof s_drawn);
 }
 
+void setExitFloor(uint16_t model) { s_exitFloor = model; }
+
 bool animateDoorNear(float x, float y, float z, float angle) {
 	s_doorAngle = angle * s_doorSign;
 	if (s_door) return true;
@@ -2010,13 +2015,40 @@ bool doorTarget(float& x, float& y) {
 
 void clearDoorAnimation() { s_door = nullptr; s_doorAngle = 0.0f; s_doorSign = 1; }
 
-bool preloadAreaStep(float x, float y, float z) {
+// The general preload threshold can be reached by distant roads and props.
+// Before revealing a shop exit, load the actual pavement and facade around
+// the player, including large blocks whose model origins are far away.
+static bool queueExitModels(float x, float y, float z) {
+	int count;
+	const col::Near* near = col::nearInstances(count);
+	if (!near) return false;
+	const int32_t p[3] = { int32_t(x * 128), int32_t(y * 128), int32_t(z * 128) };
+	bool ready = true;
+	for (int i = 0; i < count; ++i) {
+		const auto& n = near[i];
+		int32_t gap = 0;
+		for (int k = 0; k < 3; ++k)
+			gap = std::max(gap, std::max(n.lo[k] - p[k], p[k] - n.hi[k]));
+		if (gap > 6 * 128) continue;
+		const auto& m = s_models[n.model];
+		if (m.on != m.off) continue;
+		const uint16_t slot = s_slotOf[n.model];
+		if (slot == NONE) addWant(n.model, -96 * 16 + (gap >> 3));
+		else if (s_slots[slot].state == SLOT_READY || s_slots[slot].state == SLOT_FAILED) continue;
+		ready = false;
+	}
+	return ready;
+}
+
+bool preloadAreaStep(float x, float y, float z, bool prioritizeExit) {
 	if (!ready()) return false;
 	s_frame++;
 	s_readEvictions = 0;
 	updateSectors(x, y, 8);
 	scan(makeCam(x, y, z + 1.5f, 0.0f, 0.0f, false));
+	const bool exitReady = !prioritizeExit || queueExitModels(x, y, z);
 	stream(PRELOAD_US, 4);
+	if (!exitReady) return false;
 	int near = 0, loaded = 0;
 	for (const Sector& sc : s_sectors)
 		for (int i = 0; sc.used && i < sc.count; i++) {
@@ -2153,6 +2185,7 @@ void suspend() {
 	if (!ready()) return;
 	dropPrediction();
 	leadDx = leadDy = 0;
+	s_exitFloor = NONE;
 	s_boost = 90;
 	memset(s_deferred, 0, sizeof s_deferred);
 	for (int i = 0; i < WORLD_MODEL_SLOTS; i++)

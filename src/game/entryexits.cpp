@@ -142,8 +142,12 @@ static void start(int i) {
 	if (e.sourceArea == 0 && s_dstArea != 0) s_outside = i;
 	s_hasDoor = world::animateDoorNear(e.entrance[0], e.entrance[1], e.entrance[2], 0.0f);
 	float tx, ty;
-	if (s_hasDoor && world::doorTarget(tx, ty))
+	if (s_hasDoor && world::doorTarget(tx, ty)) {
 		s_enterHeading = atan2f(player::g.x - tx, ty - player::g.y);
+		// Keep the eye on the approach side while CJ turns to the handle.
+		const float dx = e.exit[0] - e.entrance[0], dy = e.exit[1] - e.entrance[1];
+		player::positionEntryCamera(dx * dx + dy * dy > 0.25f ? atan2f(dx, -dy) : s_enterHeading);
+	}
 	s_phase = ENTER;
 	s_wait = 0;
 	s_lastVbl = frame_clock::vblanks();
@@ -294,14 +298,18 @@ bool update() {
 		}
 	} else if (s_phase == PRELOAD) {
 		const player::State& p = player::g;
-		const bool worldReady = world::preloadAreaStep(p.x, p.y, p.z);
+		// Fall back to ordinary preload readiness if optional detail cannot fit.
+		const bool exteriorExit = !s_reverting && !s_dstArea && s_srcArea && s_wait < 150;
+		const bool worldReady = world::preloadAreaStep(p.x, p.y, p.z, exteriorExit);
 		const bool colReady = col::preloadAreaStep(p.x, p.y, p.z);
 		s_wait += elapsed > 4 ? 4 : elapsed;
 		col::Hit hit;
 		const bool floorReady = worldReady && colReady &&
 		                        col::groundAt(p.x, p.y, p.z + 4.0f, p.z - 30.0f, hit);
 		if (floorReady || (s_reverting && worldReady && colReady)) {
+			if (floorReady && !world::area()) world::setExitFloor(hit.model);
 			if (floorReady) player::placeOnGround();
+			player::positionEntryCamera(player::camYaw());
 			s_phase = FADE_IN;
 			s_wait = FADE_FRAMES;
 		} else if (s_wait > 600 && !s_reverting) {

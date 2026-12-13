@@ -1128,11 +1128,23 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   walks and plays `Walk_DoorPartial`; separate doors rotate around the verified hinge
   on the world-up axis, away from CJ, synchronized with his partial-door clip.
   The `DOOR_LHinge_O` clip animates a door bone, not CJ's skeleton. A door without
-  a separate hinged object uses CJ's clip and no object rotation. When walls pull
-  the chase camera closer than 1.35 m, CJ is hidden to leave a clear view.
+  a separate hinged object uses CJ's clip and no object rotation. On hinged
+  doors the eye stays on the approach side while CJ turns. The camera
+  tests the loaded collision again before fade-in because the normal player
+  update pauses during the transition. Indoors the minimum distance is 0.12 m
+  and CJ is hidden below 1.35 m to leave a clear view.
+  In the area 2 barber, four shaded quads behind the translucent
+  `barbersmir1` glass cover the mirror opening in `int_barberA12`.
+  This is a static surface without a second scene render.
   The scene then fades
   to black while the area, sectors, display lists, textures and COL records are switched
-  and preloaded before fading back in. If destination streaming/collision/ground cannot
+  and preloaded before fading back in. For up to 150 transition ticks,
+  exterior exits prioritize untimed models whose collision bounds lie within
+  6 m of the arrival point. The regular readiness test then takes over.
+  The ground query also returns the model ID. While its bounding sphere
+  contains the camera, the exit floor gets first choice in the ground pass,
+  including pavements baked into storefronts. Suspending the world clears
+  that preference. If destination streaming/collision/ground cannot
   become ready, the transition returns CJ to the source under black instead of
   dropping him into an unloaded scene. `world::setArea` filters instances to the active
   area plus area 13, and map models/TXDs/COL come from both gta3 and gta_int packs.

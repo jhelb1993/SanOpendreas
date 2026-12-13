@@ -77,7 +77,7 @@ void placeOnGround() {}
 void leaveVehicleNow() { g.inVehicle = false; }
 }
 namespace world {
-bool preloadAreaStep(float, float, float) { return true; }
+bool preloadAreaStep(float, float, float, bool) { return true; }
 static int current;
 void setArea(int a) { current = a; }
 int area() { return current; }

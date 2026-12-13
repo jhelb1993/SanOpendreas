@@ -139,7 +139,7 @@ static void emitDebug(void* ctx) {
 
 void drawDebug(float originX, float originY, float originZ, float px, float py, float pz) {
 	if (!dbg::opts.collision) return;
-	s_near = debugNear(s_numNear);
+	s_near = nearInstances(s_numNear);
 	if (!s_near) return;
 	static DbgCtx d;
 	d.o[0] = (int32_t)(originX * 4096.0f);

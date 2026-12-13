@@ -60,7 +60,7 @@ const Stats& stats() { return s_stats; }
 const Model* residentModel(uint16_t model) {
 	return s_refs && model < s_numModels ? s_refs[model].data : nullptr;
 }
-const Near* debugNear(int& count) {
+const Near* nearInstances(int& count) {
 	count = s_numNear;
 	return s_index ? s_near : nullptr;
 }
@@ -229,6 +229,7 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit) {
 	toWorldDir(*bestN, nl, hit.n);
 	hit.surface = best.surface;
 	hit.light = best.light;
+	hit.model = bestN->model;
 	return true;
 }
 
@@ -246,6 +247,7 @@ bool castSegment(const float a[3], const float b[3], Hit& hit) {
 	hit.nz = (float)h.n[2] * (1.0f / 4096.0f);
 	hit.surface = h.surface;
 	hit.light = h.light;
+	hit.model = h.model;
 	return true;
 }
 
