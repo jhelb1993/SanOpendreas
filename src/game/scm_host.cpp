@@ -622,8 +622,9 @@ public:
 
 static DsHost s_host;
 
-bool init() {
-	shutdown();
+static void clearRuntime() {
+	for (int i = 0; i < MAX_SCRIPT_BLIPS; i++)
+		if (s_blips[i].used) radar::clearBlip(i);
 	for (int& c : s_cars) c = -1;
 	memset(s_peds, 0, sizeof s_peds);
 	memset(s_objs, 0, sizeof s_objs);
@@ -637,6 +638,21 @@ bool init() {
 	s_textUntil = 0;
 	s_lastVbl = timing::vblanks();
 	s_controlOn = true;
+}
+
+bool resetForLoad(bool hasGlobals) {
+	if (!s_vm.ready()) return !hasGlobals;
+	if (!s_vm.resetForLoad(hasGlobals)) return false;
+	for (int i = 0; i < MAX_SCRIPT_PEDS; ++i)
+		if (s_peds[i].used) s_host.deleteChar(100 + i);
+	for (int i = 0; i < MAX_SCRIPT_CARS; ++i)
+		if (s_cars[i] >= 0) s_host.deleteCar(i + 1);
+	clearRuntime();
+	return true;
+}
+
+bool init() {
+	shutdown();
 	s_vm.setHost(&s_host);
 	const bool ok = s_vm.openFile("game:/data/script/main.scm");
 	if (ok) {
@@ -659,15 +675,7 @@ bool startCampaign() {
 }
 
 void shutdown() {
-	for (int i = 0; i < MAX_SCRIPT_BLIPS; i++) {
-		if (s_blips[i].used) radar::clearBlip(i);
-		s_blips[i].used = false;
-	}
-	for (int& c : s_cars) c = -1;
-	memset(s_peds, 0, sizeof s_peds);
-	memset(s_objs, 0, sizeof s_objs);
-	memset(s_pickups, 0, sizeof s_pickups);
-	memset(s_spheres, 0, sizeof s_spheres);
+	clearRuntime();
 	s_vm.shutdown();
 }
 

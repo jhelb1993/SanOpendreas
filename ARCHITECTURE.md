@@ -171,7 +171,7 @@ not the shared world contract; world loading/rendering still need separation.
 | `game/world.*` | streamed map: DWLD sector window, map model/texture streaming, GX list compile, culling + draw (section 6b) |
 | `game/entryexits.*` | IPL entry/exit table (DENX v3), marker, session-only unlock bit and area transitions with fade/preload |
 | `game/missions.*` | Limited translation of stock SCM mission IDs 2 (`INTRO`) and 11 (`INTRO1`), objective radar blip, authored house gate, versioned SD progress |
-| `game/scm_vm.*`, `game/scm_host.*`, `game/scm_opcodes_table.inc` | Complete compact GTA SA SCM bytecode VM (6-chunk `main.scm` + `VER2` `script.img` streamed scripts, 44 KB lazy globals, 16/32 KB LRU page cache, 32 threads, all 20 SA param/array/string types, 230+ core opcodes + 5.2 KB ROM metadata table covering all 2,637 stock SA opcodes `0x0000..0x0A4E`) and DS runtime host bridge (peds, vehicles, objects, collectible pickups, red 3D mission spheres, entry-exits, stats, cutscenes, blips, GXT/Mission Passed) |
+| `game/scm_vm.*`, `game/scm_host.*`, `game/scm_opcodes_table.inc` | Partial GTA SA SCM bytecode VM (6-chunk `main.scm` + `VER2` `script.img` streamed scripts, 44 KB lazy globals, 16/32 KB LRU page cache, 32 threads, all 20 SA param/array/string types, 230+ core opcodes + 5.2 KB ROM parameter table for opcode IDs `0x0000..0x0A4E`) and DS runtime host bridge (peds, vehicles, objects, collectible pickups, red 3D mission spheres, entry-exits, stats, cutscenes, blips, GXT/Mission Passed) |
 | `game/cutscene.*` | In-game cinematic timeline: bounded camera shots, fades, captions, skipping and simulation/audio pause; callable from missions |
 | `game/vehicledata.*`, `game/vehiclemodel.*`, `game/vehicle.*`, `game/vehphys.cpp`, `game/vehicleint.h`, `game/fx.*` | vehicles (section 6d): logical handling/selection, still-DS-specific model streaming + lit GX lists, shared-intent fixed-point physics, damage / fire / explosion / debris / lights |
 | `game/peddata.*`, `game/pedmodel.*`, `game/pedanim.*`, `game/peds.*` | random peds (section 6e): logical zone/path lookup and anim slots, still-DS-specific model streaming, CPopulation / CPopCycle / ped tasks / interactions |
@@ -346,10 +346,17 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 
 - The prior invented three-mission chain is removed. The loading job validates the
   actual `data/script/main.scm` SA header/mission table and script names at mission
-  offsets 2 (`INTRO`) and 11 (`INTRO1`) before enabling gameplay. No generic opcode VM
-  exists yet: this is a **partial native translation**, not execution of the original
-  mission bytecode and not the complete campaign. Unsupported mission 12 (`INTRO2`,
-  Ryder) is explicitly marked as such and cannot be completed.
+  IDs 2 (`INTRO`) and 11 (`INTRO1`) before enabling gameplay. The native mission
+  controller still owns the prologue. Mission 12 (`INTRO2`, Ryder) is marked unsupported.
+- `jobScm` opens `main.scm` and attempts to open `script.img` before `jobMissions`.
+  A save containing globals allocates VM storage before the first thread. Loading
+  a slot stops threads, clears prior script state and applies saved words. The native
+  Big Smoke completion explicitly requests MAIN outside QUICKTEST when no threads
+  are running. Loading a save does not start MAIN because its new-game setup moves
+  the player and changes the clock. Resuming an executing thread is still pending.
+  `scm_host::update()` runs outside cutscenes with a limit of 128 commands per thread.
+  The VM can consume unsupported commands using parameter metadata, substituting output
+  and condition defaults. See [the gameplay roadmap](GAMEPLAY-TODO.md) for trace limits.
 - New games start from the original `INTRO` police drop at Jefferson (2239,-1262)
   at 06:30 with $350, and spawn its BMX at (2246,-1263). The authored Johnson house
   destination advances the prologue. `INTRO1` (Big Smoke) starts at the Johnson house,
@@ -363,10 +370,15 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 - `sd:/gtasads_missions.dat` (autosave slot 0) and `sd:/gtasads_slot1.dat`..`gtasads_slot8.dat`
   (pause-menu slots 1..8) store a CRC32-checksummed version-4 snapshot (mission progress,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
-  slots + equipped slot, and up to 64 non-zero SCM global variable deltas) with
+  slots + equipped slot, and up to 256 non-zero SCM global words) with
   backwards-compatible v2 and v3 reading. The wire layout, CRC32 and SD/FAT access belong
   to `platform/nds/platform/save.cpp`; pause-menu Save and Load screens call
   `missions::saveSlot(slot)` / `missions::loadSlot(slot)` directly.
+  The mission flag at byte offset `0x0664` has priority. Remaining slots take
+  non-zero words in ascending offset order, skipping the two SCM header words.
+  Older v4 records containing the header remain readable. Unsaved words reset
+  to zero, including on v2/v3 loads. The record does not contain script stacks,
+  instruction pointers or the full set of active world entities.
 
 ## 6aa. In-game cinematics (`game/cutscene.*`)
 

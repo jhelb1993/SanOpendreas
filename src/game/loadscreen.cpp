@@ -201,8 +201,8 @@ static bool (*const s_jobs[])() = {
 	jobHud,
 	jobZones,
 	jobEntryExits,
+	jobScm,       // saved globals need the script header before missions::init
 	jobMissions,
-	jobScm,
 	jobPrologueText,
 	jobCutscene,
 	jobRadar,

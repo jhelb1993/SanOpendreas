@@ -54,7 +54,13 @@ bool Vm::allocStorage(uint32_t globalBytes, bool needPages) {
 		m_pageMem = (uint8_t*)(m_host ? m_host->allocBytes(total) : nullptr);
 		m_pagesFromHost = m_pageMem != nullptr;
 		if (!m_pageMem) m_pageMem = (uint8_t*)malloc(total);
-		if (!m_pageMem) return false;
+		if (!m_pageMem) {
+			if (m_globalsFromHost) m_host->freeBytes(m_globals);
+			else free(m_globals);
+			m_globals = nullptr;
+			m_globalsFromHost = false;
+			return false;
+		}
 		for (int i = 0; i < PAGE_COUNT; i++) {
 			m_pages[i].block = UINT32_MAX;
 			m_pages[i].lastUse = 0;
@@ -804,6 +810,23 @@ void Vm::stopAllThreads() {
 	memset(m_threads, 0, sizeof m_threads);
 	m_missionRunning = false;
 	m_stats.activeThreads = 0;
+}
+
+bool Vm::resetForLoad(bool hasGlobals) {
+	if (!m_ready || (hasGlobals && !ensureStorage())) return false;
+	stopAllThreads();
+	for (const StreamSlot& slot : m_streamSlots)
+		if (slot.data) unloadStreamedScript(slot.scriptId);
+	m_timeMs = 0;
+	m_rng = 0x12345678u;
+	m_switchVal = m_switchCasesLeft = 0;
+	m_hasMissionFlag = false;
+	m_missionFlagOff = 0;
+	// File-backed v4 saves store non-zero words. Missing words are zero,
+	// except for the initial GOTO header belonging to the current main.scm.
+	const uint32_t first = m_hdr.seg1UsedObjects ? 8u : 0u;
+	if (m_globals && m_globalBytes > first) memset(m_globals + first, 0, m_globalBytes - first);
+	return true;
 }
 
 void Vm::terminateByName(const char* name) {

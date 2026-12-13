@@ -3,7 +3,9 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <map>
 #include <vector>
 
 struct Builder {
@@ -251,8 +253,19 @@ static void testRealMainScm() {
 	assert(h.globalBytes == 43808);
 	assert(h.numMissions == 135);
 	assert(h.numUsedObjects == 389);
-	assert(vm.missionOffset(2) == 274916);
-	assert(vm.missionOffset(11) == 455277);
+	// Script builds can move the byte offsets. Check that each table entry
+	// actually starts with the expected SCRIPT_NAME, before any mission logic.
+	auto checkEntry = [&](uint16_t id, const char* expected) {
+		const int tid = vm.startMission(id);
+		assert(tid >= 0);
+		vm.update(0, 1);
+		const scm::Thread* t = vm.thread(tid);
+		assert(t && !t->faulted && strcmp(t->name, expected) == 0);
+		vm.stopAllThreads();
+	};
+	checkEntry(2, "intro");
+	checkEntry(11, "intro1");
+	checkEntry(12, "intro2");
 
 	char objName[25] = {};
 	assert(vm.usedObjectName(-1, objName) && objName[0] != '\0');
@@ -300,7 +313,36 @@ static void testRealMainScm() {
 	       vm.stats().pageHits, vm.stats().pageMisses);
 }
 
-int main() {
+// Isolate each entry so MAIN cannot supply globals or leave threads behind.
+// This diagnoses startup dependencies only. A stopped thread may have aborted.
+static void traceStartup(int mission) {
+	struct TraceHost : MockHost {
+		std::map<uint16_t, unsigned> calls;
+		void onStubbedOpcode(uint16_t op) override { ++calls[op]; }
+	} host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	if (!vm.openFile("nitrofs/data/script/main.scm") ||
+	    !vm.openScriptImg("nitrofs/data/script/script.img")) {
+		fprintf(stderr, "SCM trace requires main.scm and script.img in nitrofs/data/script/\n");
+		exit(1);
+	}
+	const int tid = mission < 0 ? vm.startThread(vm.header().mainEntry, 0, "main") : vm.startMission(mission);
+	assert(tid >= 0);
+	for (int tick = 0; tick < 10; ++tick) vm.update(16, 256);
+	const scm::Stats& stats = vm.stats();
+	const scm::Thread& entry = *vm.thread(tid);
+	printf("%s commands=%u stubbed=%u distinct=%zu unknown=%u active=%u entryFaulted=%d\n",
+	       entry.name, stats.commandsExecuted, stats.stubbedOpcodes, host.calls.size(),
+	       stats.unknownOpcodes, stats.activeThreads, entry.faulted);
+	for (const auto& call : host.calls) printf("  0x%04X %u\n", (unsigned)call.first, call.second);
+}
+
+int main(int argc, char** argv) {
+	if (argc == 2 && !strcmp(argv[1], "--trace")) {
+		for (int mission : {-1, 2, 11, 12}) traceStartup(mission);
+		return 0;
+	}
 	printf("Running SCM VM host tests...\n");
 	testCoreLanguage();
 	testVerticalMission();

@@ -819,6 +819,26 @@ static void swimSaveTest(int f) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLOADTEST)
+// Read-only fixtures in an isolated SD profile. Slot 8 duplicates the
+// autosave. Slot 7 has a different set of globals and house access.
+static void scmLoadTest(int f) {
+	if (f != 30 && f != 60 && f != 90 && f != 120) return;
+	const int slot = f == 30 ? 0 : f == 60 ? 7 : 8;
+	const bool loaded = !slot || missions::loadSlot(slot);
+	const scm::Vm& vm = scm_host::vm();
+	FILE* out = fopen("fat:/gtasads_scmload.txt", f == 30 ? "w" : "a");
+	if (!out) return;
+	fprintf(out, "slot=%d ok=%d passed=%u house=%d cash=%d pos=%.2f,%.2f,%.2f clock=%u:%02u "
+	             "globals=%ld,%ld,%ld threads=%u heap=%d\n",
+	        slot, loaded, missions::completed(), missions::entryAllowed("carls", 0, 0),
+	        player::g.money, player::g.x, player::g.y, player::g.z, player::g_clockH, player::g_clockM,
+	        (long)vm.globalInt(0x664), (long)vm.globalInt(0x720), (long)vm.globalInt(0x724),
+	        vm.stats().activeThreads, (int)mem::check());
+	fclose(out);
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTEST)
 static void scmTest(int f) {
 	if (f == 1) cutscene::stop();
@@ -1078,6 +1098,9 @@ void draw() {
 #endif
 #ifdef GTASADS_CUTTEST
 			cutTest(s_gameFrames);
+#endif
+#ifdef GTASADS_SCMLOADTEST
+			scmLoadTest(s_gameFrames);
 #endif
 #ifdef GTASADS_SCMTEST
 			scmTest(s_gameFrames);

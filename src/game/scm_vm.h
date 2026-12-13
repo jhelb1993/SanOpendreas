@@ -282,6 +282,8 @@ public:
 	int startThread(uint32_t entryIp, uint32_t baseIp = 0, const char* name = "noname", bool isMission = false, int8_t streamSlot = -1);
 	int startMission(uint16_t missionId);
 	void stopAllThreads();
+	// Prepare a sparse save snapshot without executing MAIN or retaining old threads.
+	bool resetForLoad(bool hasGlobals);
 	void terminateByName(const char* name);
 
 	// Advances all active threads by dtMs milliseconds (bounded per thread).

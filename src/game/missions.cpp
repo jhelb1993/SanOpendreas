@@ -52,7 +52,7 @@ static bool saveToSlot(int slot) {
 		const uint32_t maxOff = vm.globalSpaceSize() > 65532u ? 65532u : vm.globalSpaceSize();
 		if (0x0664u + 4 <= maxOff && vm.globalInt(0x0664) != 0)
 			p.globals[p.numGlobals++] = { 0x0664, vm.globalInt(0x0664) };
-		for (uint32_t off = 0; off + 4 <= maxOff && p.numGlobals < save::MAX_SAVED_GLOBALS; off += 4) {
+		for (uint32_t off = 8; off + 4 <= maxOff && p.numGlobals < save::MAX_SAVED_GLOBALS; off += 4) {
 			if (off == 0x0664u) continue;
 			const int32_t v = vm.globalInt(off);
 			if (v != 0) p.globals[p.numGlobals++] = { (uint16_t)off, v };
@@ -63,7 +63,21 @@ static bool saveToSlot(int slot) {
 	return ok;
 }
 
-static void applyLoaded(const save::Progress& progress, bool applyPos) {
+static void clearBike();
+
+static bool applyLoaded(const save::Progress& progress, bool applyPos) {
+	scm::Vm& vm = scm_host::vm();
+	for (uint16_t i = 0; i < progress.numGlobals; ++i) {
+		const uint32_t offset = progress.globals[i].offset;
+		if ((offset & 3u) || offset + 4 > vm.globalSpaceSize()) return false;
+	}
+	if (!scm_host::resetForLoad(progress.numGlobals != 0)) return false;
+	clearBike();   // dismount before restoring the saved position
+	for (uint16_t i = 0; i < progress.numGlobals; ++i) {
+		const auto& word = progress.globals[i];
+		// Older v4 saves included the two words of main.scm's file header.
+		if (word.offset >= 8) vm.setGlobalInt(word.offset, word.value);
+	}
 	s_passed = progress.missionsPassed;
 	player::g.money = progress.money;
 	if (applyPos && progress.hasState) {
@@ -78,11 +92,7 @@ static void applyLoaded(const save::Progress& progress, bool applyPos) {
 		entryexits::importSaveState(progress.outsideEntry, progress.entryOn, progress.entryOff);
 		player::importWeapons(progress.weaponType, progress.weaponAmmo, progress.equippedSlot);
 	}
-	if (progress.numGlobals && scm_host::ready()) {
-		scm::Vm& vm = scm_host::vm();
-		for (uint16_t i = 0; i < progress.numGlobals; i++)
-			vm.setGlobalInt(progress.globals[i].offset, progress.globals[i].value);
-	}
+	return true;
 }
 
 static bool save() { return saveToSlot(0); }
@@ -92,7 +102,8 @@ bool saveSlot(int slot) { return saveToSlot(slot); }
 bool loadSlot(int slot) {
 	save::Progress p{};
 	if (save::read(p, slot) != save::ReadStatus::OK) return false;
-	applyLoaded(p, true);
+	if (!applyLoaded(p, true)) return false;
+	s_objective = 0;
 	s_newGame = false;
 	s_active = s_warping = s_failed = false;
 	target();
@@ -110,12 +121,8 @@ static void celebratePassed(const char* sub, int cash, int respect) {
 }
 
 static void target() {
-	if (!s_ready || s_failed || s_warping || s_passed == 2) {
+	if (!s_ready || s_failed || s_warping || s_passed >= 2) {
 		radar::clearBlip(BLIP);
-#ifndef GTASADS_QUICKTEST
-		if (s_ready && s_passed >= 2 && scm_host::ready() && scm_host::vm().stats().activeThreads == 0)
-			scm_host::startCampaign();
-#endif
 		return;
 	}
 	if (!s_active) {
@@ -144,12 +151,18 @@ void init() {
 	const int loadIdx = s_pendingLoadSlot >= 1 && s_pendingLoadSlot <= save::MAX_SLOTS ? s_pendingLoadSlot : 0;
 	s_pendingLoadSlot = -1;
 	const save::ReadStatus status = save::read(progress, loadIdx);
-	if (status == save::ReadStatus::OK) {
-#ifdef GTASADS_QUICKTEST
-		applyLoaded(progress, false);
+#if defined(GTASADS_QUICKTEST) && !defined(GTASADS_SCMLOADTEST)
+	const bool applyPos = false;
 #else
-		applyLoaded(progress, true);
+	const bool applyPos = true;
 #endif
+	if (status == save::ReadStatus::OK) {
+		if (!applyLoaded(progress, applyPos)) {
+			hud::log("missions: slot %d SCM restore failed", loadIdx);
+			s_ready = false;
+			radar::clearBlip(BLIP);
+			return;
+		}
 	} else {
 		if (status == save::ReadStatus::INVALID)
 			hud::log("missions: invalid save; starting prologue");
@@ -180,7 +193,7 @@ const char* instruction() {
 	if (s_failed) return "Mission failed - retrying";
 	if (s_warping) return "Loading Jefferson";
 	if (s_passed == 0) return "Get to Grove Street";
-	if (s_passed == 2) return "Next SCM mission: INTRO2";
+	if (s_passed >= 2) return "Next SCM mission: INTRO2";
 	if (!s_active) return "Visit CJ's house";
 	static const char* const text[] = {
 		"Get on the BMX (Y)", "Ride to East LS", "Follow the gang home", "Reach Grove Street"
@@ -306,6 +319,11 @@ void update() {
 			clearBike();
 			save();
 			hud::log("SCM INTRO1 passed: CJ's house unlocked");
+#ifndef GTASADS_QUICKTEST
+			// MAIN performs new-game setup. Never replay that setup on a slot load.
+			if (scm_host::ready() && scm_host::vm().stats().activeThreads == 0)
+				scm_host::startCampaign();
+#endif
 		}
 	}
 	target();
