@@ -57,6 +57,9 @@ static Stats s_stats;
 static world::SectorView s_sv[WORLD_SECTOR_SLOTS];
 
 const Stats& stats() { return s_stats; }
+const Model* residentModel(uint16_t model) {
+	return s_refs && model < s_numModels ? s_refs[model].data : nullptr;
+}
 const Near* debugNear(int& count) {
 	count = s_numNear;
 	return s_index ? s_near : nullptr;
@@ -439,14 +442,16 @@ static bool evictOne() {
 	return true;
 }
 
-static bool load(uint16_t model) {
+static bool load(uint16_t model, bool close) {
 	const ModelIndex& ix = s_index[model];
 	if (s_refs[model].data || !ix.offset) return true;
 	while (s_bytes + ix.size > COL_CACHE_BYTES)
 		if (!evictOne()) return false;
 	Model* c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
+	// Reclaim stale collision data before displacing visible geometry.
+	if (!c && evictOne()) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 	// collision under CJ matters more than a far map model
-	if (!c && world::releaseRam(ix.size)) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
+	if (!c && world::releaseRam(ix.size, close)) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 	if (!c) {
 		logging::message("\x1b[33mcol: no RAM for model %u (%luB)\x1b[39m", model, (unsigned long)ix.size);
 		return false;
@@ -528,7 +533,7 @@ static void stream(u32 budgetUs) {
 	for (int i = 0; i < s_numWant; i++) {
 		// anything the player can touch right now loads even past the budget
 		if (perf::usSince(t0) >= budgetUs && s_want[i].key >= GATHER_M * 16) break;
-		if (!load(s_want[i].model)) break;
+		if (!load(s_want[i].model, s_want[i].key < GATHER_M * 16)) break;
 	}
 	s_stats.wants = (uint16_t)s_numWant;
 }

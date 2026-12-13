@@ -591,6 +591,12 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   can evict at most two LRU slots across all frames. Failed source allocations defer retries for
   up to eight frames unless a large enough block becomes available. The eight
   retry entries match full model IDs and replace the oldest on overflow.
+  Sector instances, nearby model reads, texture staging and optional actor
+  requests share a limit of three stale slot evictions per streaming step.
+  Script allocations and active cutscenes retain access to visible slots.
+  Models with negative queue priority can retry immediately and use an idle
+  scratch tail for up to 24 KiB of source data. The same ownership rules
+  apply as for a prediction hit.
   Vehicle blobs and lists request map evictions for the actual allocation size.
   The parsed vehicle view can request memory separately. World model vertices
   also produce a tighter model-space sphere for frustum culling once the list is ready (used
@@ -599,6 +605,18 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   the tighter bound changes the center, and uses the hardware divider for the
   apparent-size term below its saturation threshold. A rejected resident model
   can still get its LRU protection when close to the camera.
+- **Road coverage**: at load time, model names identify likely roads, bridges
+  and supporting terrain. This is a heuristic. Linked LODs use the HD name
+  even when their own names are abbreviated. Requests within 80 m of queue
+  distance move up by 48 m. The draw pass gives both variants a shared
+  foreground band when the HD sphere comes within 32 m of the camera.
+  Ordinary props then compete for the remaining polygon budget.
+  For up to 12 nearby road instances missing both forms, `drawGround`
+  borrows resident collision geometry for this frame. It draws up to 80
+  upward-facing triangles in a local box extending 24 m per axis from the draw origin,
+  using a neutral shade modulated by world light. It does no disk I/O.
+  The triangles count against the map budget and disappear as soon as
+  HD or LOD is ready. Missing collision data cannot provide a fallback.
 - **Draw**: visible instances sorted by foreground distance bands (surface distance
   0-32 m, 32-80 m, 80-120 m, then background), then continuous surface distance,
   recent visibility and projected size. HD models get a small priority over LODs
@@ -693,7 +711,9 @@ CCollision / CColStore / CWorld::ProcessLineOfSight reduced to an on-foot player
   near list every 8 frames / 2 m moved / cache change: instances within `GATHER_M` 14 m, their
   transform copied (sectors may be freed by world::update) + a world AABB of the record bbox.
   Records within `STREAM_M` 48 m stream in nearest first (1.5 ms/frame, anything within 14 m
-  even past the budget), LRU over `COL_CACHE_BYTES` 192 KB. `pending()` = something near still
+  even past the budget), LRU over `COL_CACHE_BYTES` 192 KB. Under memory
+  pressure, try a stale collision record first. Outside cutscenes, only requests
+  within 14 m may displace recently drawn models, with roads evicted later. `pending()` = something near still
   missing or the sector window still loading: the player must not start falling then.
 - **Queries** (integer, model space, entry AABB -> model bbox -> BVH -> face bbox): `castSegment`
   (single sided: hits faces it crosses from the front, boxes by slabs, spheres in float),
@@ -1402,6 +1422,15 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - Model read-ahead test: use `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST -DGTASADS_PREDICTTEST"`.
   This replaces the final ASMTEST timing window and math checks with a 280-frame
   drive. At frame 890 read `gtasads_prediction.txt` from the profile's SD root.
+  Place an empty `gtasads_bike.txt` in a separate SD profile to ride model
+  522 for 500 frames. This bypasses the entry animation and writes at frame
+  1110. Check that the bike actually moved along the route. `empty` counts
+  frames with zero map instances and `sparse` counts frames with fewer than
+  ten. `patches` counts frames with temporary road triangles. The roads line
+  restricts the LOD counters to classified surfaces. A temporary triangle
+  does not count as a submitted HD or LOD model.
+  Inspect the road in screenshots too, since a frame can contain street
+  furniture even when the ground is missing.
   For the control, use the same ROM in a separate profile containing an empty
   `gtasads_no_prediction.txt` at its SD root. Check `enabled`, `driving`, `pos`
   and `heap` before comparing totals. `used` counts predictions claimed by the

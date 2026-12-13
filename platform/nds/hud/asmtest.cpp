@@ -180,6 +180,7 @@ namespace world {
 #ifdef GTASADS_PREDICTTEST
 extern bool disablePrediction, legacyLod;
 extern u32 storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
+extern u32 patchFrames, roadSamples, roadGaps, roadMissing;
 extern u32 lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
 #endif
 void frustumTest(FILE*);
@@ -380,6 +381,7 @@ static void writeDriveProfile() {
 // Same scripted inputs for both builds. Keep SD writes outside the sample windows.
 void asmTest(int f) {
 	static int car = -1;
+	static bool bike;
 	static u32 hits, misses;
 	if (f == 1) {
 		cutscene::stop();
@@ -403,9 +405,18 @@ void asmTest(int f) {
 		player::respawn();
 		player::g.heading = 0;
 		player::debugSetView(0, 0.3f);
-		car = veh::spawnInFront(vehdata::findModel(492));
+#ifdef GTASADS_PREDICTTEST
+		if (FILE* flag = fopen("fat:/gtasads_bike.txt", "r")) {
+			bike = true;
+			fclose(flag);
+		}
+#endif
+		car = veh::spawnInFront(vehdata::findModel(bike ? 522 : 492));
 	}
-	if (f == 420) input::debugHold(KEY_Y);
+	if (f == 420) {
+		if (bike) player::enterVehicleNow(car);
+		else input::debugHold(KEY_Y);
+	}
 	if (f == 423) input::debugHold(0);
 	if (f == 610) input::debugHold(KEY_UP);
 #ifdef GTASADS_PREDICTTEST
@@ -419,11 +430,12 @@ void asmTest(int f) {
 			fclose(flag);
 		}
 	}
-	if (f == 890) input::debugHold(0);
-	if (f >= 610 && f <= 890) {
+	const int finish = bike ? 1110 : 890;
+	if (f == finish) input::debugHold(0);
+	if (f >= 610 && f <= finish) {
 		static u32 missing, near, frames, peak, driving, initial, cpuTotal;
 		static u32 render, sky, cj, vehicles, reserve, map, scan, pedestrians, polygons, vertices, models, worst;
-		static u32 loads, reloads, evictions;
+		static u32 loads, reloads, evictions, emptyFrames, sparseFrames;
 		const auto& w = world::stats();
 		if (f == 610) {
 			initial = timing::vblanks();
@@ -431,6 +443,7 @@ void asmTest(int f) {
 			reloads = w.reloads;
 			evictions = w.evictions;
 			world::storePeak = world::storeCalls = world::storeYields = world::storeOverrun = world::storeFailures = 0;
+			world::patchFrames = world::roadSamples = world::roadGaps = world::roadMissing = 0;
 			world::lodSamples = world::lodMissing = world::lodGaps = world::lodDraws = world::lodOverflow = 0;
 		}
 		if (f > 610) {
@@ -447,6 +460,8 @@ void asmTest(int f) {
 			polygons += renderer::polyCount();
 			vertices += renderer::vertCount();
 			models += w.drawn;
+			emptyFrames += w.drawn == 0;
+			sparseFrames += w.drawn < 10;
 			missing += w.missing;
 			near += w.missingNear;
 			if (w.updateUs > peak) peak = w.updateUs;
@@ -454,8 +469,10 @@ void asmTest(int f) {
 			cpuTotal += timing::frameUs();
 			++frames;
 		}
-		if (f == 890) {
+		if (f == finish) {
 			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+				fprintf(out, "empty=%lu sparse=%lu patches=%lu\n", emptyFrames, sparseFrames, world::patchFrames);
+				fprintf(out, "roads=%lu gaps=%lu missing=%lu\n", world::roadSamples, world::roadGaps, world::roadMissing);
 				fprintf(out, "loads=%lu reloads=%lu evictions=%lu readyModels=%u freeBlock=%lu\n",
 				        w.loads - loads, w.reloads - reloads, w.evictions - evictions, w.modelsReady,
 				        (u32)mem::stats(mem::REGION_STREAM).largestFree);

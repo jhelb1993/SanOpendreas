@@ -11,7 +11,10 @@
 #include "assets/ds_formats.h"
 #include "assets/model.h"
 #include "assets/texture.h"
+#include "game/collision.h"
+#include "game/collision_internal.h"
 #include "game/cutscene.h"
+#include "game/timecycle.h"
 #include "game/debugopts.h"
 #include "game/player.h"
 #include "game/streaming.h"
@@ -46,13 +49,16 @@ static constexpr u32 NORMAL_UP = 0x1FFu << 10;
 
 struct ModelLite { uint16_t drawDist, radius; uint8_t on, off, loaded, detail; };
 
-enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4 };
+enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8 };
 
 static bool starts(const char* name, const char* prefix) {
 	return strncmp(name, prefix, strlen(prefix)) == 0;
 }
 
 static uint8_t detailKind(const char* name) {
+	if ((strstr(name, "road") || strstr(name, "landhub") || strstr(name, "freeway") ||
+	     strstr(name, "highway") || strstr(name, "bridg") || strstr(name, "pavement")) &&
+	    !strstr(name, "alpha") && !strstr(name, "sign")) return SURFACE;
 	if (((strstr(name, "wire") && !strstr(name, "fence") &&
 	      !starts(name, "scumwires") && !starts(name, "induswire") && !starts(name, "lawnwires")) ||
 	     starts(name, "cables") || starts(name, "des_powercable_")))
@@ -158,6 +164,9 @@ static int s_doorSign;
 struct Vis { const Inst* inst; uint16_t slot; uint8_t wasDrawn, inside, tier; int32_t key; };
 static Vis* s_vis;
 static int s_numVis;
+static constexpr int MAX_GROUND_PATCHES = 12;
+static const Inst* s_ground[MAX_GROUND_PATCHES];
+static int s_numGround;
 
 static inline int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
 
@@ -461,6 +470,22 @@ static int lruSlot() {
 	return best;
 }
 
+// A full heap must not stall sector, texture or model reads forever.
+// Retry from stale slots only and share the eviction cap across all reads.
+static constexpr int MAX_READ_EVICTIONS = 3;
+static int s_readEvictions;
+static void* streamAlloc(size_t bytes, mem::Tag tag) {
+	void* p = mem::alloc(bytes, tag);
+	while (!p && s_readEvictions < MAX_READ_EVICTIONS) {
+		const int victim = lruSlot();
+		if (victim < 0) break;
+		freeSlot(s_slots[victim]);
+		++s_readEvictions;
+		p = mem::alloc(bytes, tag);
+	}
+	return p;
+}
+
 // A failed source allocation used to restart the same lookup every frame.
 // Let other requests through while the heap is fragmented, with a bounded
 // retry even if the largest block does not change.
@@ -509,6 +534,7 @@ bool legacyLod;
 // Keep the actual LOD instances so coverage is measured after polygon culling.
 static const Inst* lodProbe[WORLD_VISIBLE_MAX];
 static int probeCount;
+uint32_t roadSamples, roadGaps, roadMissing;
 uint32_t lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
 #else
 static constexpr bool legacyLod = false;
@@ -529,7 +555,7 @@ static bool startLoad(uint16_t model, int32_t priority) {
 	}
 	DeferredRead& retry = *entry;
 	const bool hit = ahead.data && ahead.model == model;
-	if (!hit && retry.bytes && retry.model == model && s_frame - retry.frame < 8 &&
+	if (!hit && priority >= 0 && retry.bytes && retry.model == model && s_frame - retry.frame < 8 &&
 	    mem::stats(mem::REGION_STREAM).largestFree < retry.bytes) return false;
 	int si = -1;
 	for (int i = 0; i < WORLD_MODEL_SLOTS && si < 0; i++)
@@ -554,7 +580,13 @@ static bool startLoad(uint16_t model, int32_t priority) {
 		scratchSource = &s;
 	} else {
 		if (!findSource(model, source)) return true;
-		s.blob = mem::alloc(source.size, mem::TAG_MODEL);
+		// Keep a short-lived road source out of the fragmented model heap.
+		if (priority < 0 && !scratchSource && !ahead.data && !job.buf && source.size <= 24 * 1024) {
+			s.blob = mem::reserveScratchTail(source.size);
+			if (s.blob) scratchSource = &s;
+		}
+		if (!s.blob) s.blob = priority < 64 * 16 ? streamAlloc(source.size, mem::TAG_MODEL)
+		                                       : mem::alloc(source.size, mem::TAG_MODEL);
 	}
 	if (!s.blob) {
 		retry = { s_frame, source.size, model };
@@ -1038,7 +1070,7 @@ static bool loadSector(int sx, int sy) {
 		    fread(source, sizeof(Inst), ws.count, s_file) != ws.count) return false;
 		for (int i = 0; i < ws.count; i++)
 			if (source[i].area == s_area || source[i].area == 13) count++;
-		if (count) inst = (Inst*)mem::alloc(sizeof(Inst) * count, mem::TAG_WORLD);
+		if (count) inst = (Inst*)streamAlloc(sizeof(Inst) * count, mem::TAG_WORLD);
 		if (count && !inst) return false;
 		int n = 0;
 		for (int i = 0; i < ws.count; i++) {
@@ -1426,6 +1458,7 @@ static __attribute__((noinline)) int32_t lodPriority(const Inst& in, int32_t d2,
 template<bool cached>
 static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t hidden) {
 	s_numVis = 0;
+	s_numGround = 0;
 	s_numWant = 0;
 #ifdef GTASADS_ASMTEST
 	s_stats.missing = s_stats.missingNear = 0;
@@ -1442,6 +1475,9 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		}
 		candidates++;
 		const uint16_t si = s_slotOf[in.model];
+		// Match LODs through the HD name, including abbreviated LOD names.
+		const uint16_t base = (in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels ?
+		                      in.linkedModel : in.model;
 #ifdef GTASADS_PREDICTTEST
 		if (inView && c.frustum && (in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels) {
 			if (probeCount < WORLD_VISIBLE_MAX) lodProbe[probeCount++] = &in;
@@ -1487,6 +1523,10 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 			if (near < 64 * 16) ++s_stats.missingNear;
 		}
 #endif
+		if (c.frustum && near < 24 * 16 && !(in.lodSwitch & 0x8000) &&
+		    (s_models[in.model].detail & SURFACE) && (si == NONE || s_slots[si].state != SLOT_READY) &&
+		    s_numGround < MAX_GROUND_PATCHES)
+			s_ground[s_numGround++] = &in;
 		if (si == NONE) {
 			int32_t want = near;
 			// Advance approaching models without jumping the foreground queue.
@@ -1498,6 +1538,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 			}
 			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels)
 				want = lodPriority(in, d2, sw, want);
+			if ((s_models[base].detail & SURFACE) && want < 80 * 16) want -= 48 * 16;
 			addWant(in.model, want);
 			return;
 		}
@@ -1519,7 +1560,11 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		// ahead even when a distant object was drawn in the last frame.
 		const uint8_t was = wasDrawn(&in);
 		if (was) s.lastUse = s_frame;
-		const uint8_t tier = near < (was ? 40 : 32) * 16 ? 3 :
+		// Roads and supporting terrain must precede small foreground props.
+		// Use the HD sphere for both halves so the fallback stays in its pass.
+		const int reach = (s_models[base].radius + 32) * 16;
+		const bool ground = (s_models[base].detail & SURFACE) && d2 < reach * reach;
+		const uint8_t tier = ground ? 4 : near < (was ? 40 : 32) * 16 ? 3 :
 		                     near < (was ? 88 : 80) * 16 ? 2 :
 		                     near < (was ? 128 : 120) * 16 ? 1 : 0;
 		const int32_t apparent = visRad >= near + 64 ? 1023 : div32(visRad << 10, near + 64);
@@ -1764,7 +1809,7 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 #ifdef GTASADS_DEBUG
 		const u32 readT0 = timing::ticks();
 #endif
-		void* buf = mem::alloc(t.size, mem::TAG_TEXTURE);
+		void* buf = streamAlloc(t.size, mem::TAG_TEXTURE);
 		if (!buf) break;
 		Pack& pack = s_txds[t.txd].pad ? streaming::g_interiors : streaming::g_models;
 		const bool readOk = pack.read(t.offset, buf, t.size);
@@ -1831,6 +1876,7 @@ void update(float x, float y, float leadX, float leadY) {
 	if (!ready()) return;
 	const u32 t0 = timing::ticks();
 	s_frame++;
+	s_readEvictions = 0;
 	const uint8_t hidden = detailFilter();
 	if (hidden != s_lastDetailFilter) {
 		s_lastDetailFilter = hidden;
@@ -1967,6 +2013,7 @@ void clearDoorAnimation() { s_door = nullptr; s_doorAngle = 0.0f; s_doorSign = 1
 bool preloadAreaStep(float x, float y, float z) {
 	if (!ready()) return false;
 	s_frame++;
+	s_readEvictions = 0;
 	updateSectors(x, y, 8);
 	scan(makeCam(x, y, z + 1.5f, 0.0f, 0.0f, false));
 	stream(PRELOAD_US, 4);
@@ -2056,6 +2103,7 @@ bool initStep() {
 	// without frustum culling, before the first in-game frame
 	const float px = player::g.x, py = player::g.y;
 	s_frame++;
+	s_readEvictions = 0;
 	updateSectors(px, py, 64);
 	scan(makeCam(px, py, player::g.z + 2.0f, 0.0f, 0.0f, false));
 	const bool idle = s_numWant == 0;
@@ -2073,23 +2121,29 @@ bool initStep() {
 	return false;
 }
 
-bool releaseRam(uint32_t bytes) {
+bool releaseRam(uint32_t bytes, bool critical) {
+	critical = critical || cutscene::active();
 	if (!ready()) return false;
 	bool freed = false;
-	while (mem::stats(mem::REGION_STREAM).largestFree < bytes + 64) {
+	while ((critical || s_readEvictions < MAX_READ_EVICTIONS) && mem::stats(mem::REGION_STREAM).largestFree < bytes + 64) {
 		int slot = lruSlot();   // prefer undrawn slots first
 		if (slot < 0) {
-			// Fallback: evict the FARTHEST ready map slot (largest s.priority), never close HD buildings/streets!
-			int32_t farthest = -1;
+			// Only essential allocations may displace the visible set.
+			if (!critical) break;
+			int32_t farthest = INT_MIN;
 			for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
-				if (s_slots[i].state == SLOT_READY && s_slots[i].priority > farthest) {
-					farthest = s_slots[i].priority;
+				const Slot& s = s_slots[i];
+				if (s.state != SLOT_READY) continue;
+				const int priority = s.priority - ((s_models[s.model].detail & SURFACE) ? 48 * 16 : 0);
+				if (priority > farthest) {
+					farthest = priority;
 					slot = i;
 				}
 			}
 		}
 		if (slot < 0) break;
 		freeSlot(s_slots[slot]);
+		if (!critical) ++s_readEvictions;
 		freed = true;
 	}
 	return freed;
@@ -2114,6 +2168,62 @@ void suspend() {
 // ----------------------------------------------------------------------------
 // Draw
 // ----------------------------------------------------------------------------
+// Cover missing road sections with the actual walkable COL triangles.
+// No plane beneath the map: bridges retain their slope and height, and
+// holes in the collision mesh remain open. Never overlay a ready LOD.
+#ifdef GTASADS_PREDICTTEST
+uint32_t patchFrames;
+#endif
+static int drawGround(int32_t ox, int32_t oy, int32_t oz, int budget) {
+	const int cap = std::min(budget, 80);
+	int faces = 0;
+	for (int i = 0; i < s_numGround && faces < cap; ++i) {
+		const Inst& in = *s_ground[i];
+		const uint16_t lod = in.linkedModel < s_hdr.numModels ? s_slotOf[in.linkedModel] : NONE;
+		if (lod != NONE && s_slots[lod].state == SLOT_READY) continue;
+		const col::Model* m = col::residentModel(in.model);
+		if (!m || !m->numFaces) continue;
+		// GL basis in the sector, collision vertices in local 1/128 m.
+		const int32_t dx = (ox - in.pos[0]) >> 5, dy = (oz - in.pos[2]) >> 5, dz = (in.pos[1] - oy) >> 5;
+		int32_t lo[3], hi[3];
+		for (int k = 0; k < 3; ++k) {
+			const int16_t* row = in.m + k * 3;
+			const int32_t local = (dx * row[0] + dy * row[1] + dz * row[2]) >> 12;
+			lo[k] = local - 24 * 128;
+			hi[k] = local + 24 * 128;
+		}
+		bool started = false;
+		col::internal::forFaces(m, col::internal::view(m), lo, hi, [&](const col::Face& f, const int16_t* const tri[3]) {
+			if (faces >= cap) return;
+			const int nz = f.n[0] * in.m[1] + f.n[1] * in.m[4] + f.n[2] * in.m[7];
+			if (nz < col::internal::WALL_NZ * 4096) return;
+			if (!started) {
+				if (!faces) {
+					u8 r, g, b;
+					timecycle::worldLight(r, g, b);
+					glBindTexture(GL_TEXTURE_2D, 0);
+					glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK | POLY_FOG);
+					glColor(RGB15(r >> 4, g >> 4, b >> 4));
+				}
+				MATRIX_RESTORE = VIEW_SLOT;
+				for (int k = 0; k < 9; ++k) MATRIX_MULT4x3 = (s32)in.m[k] * 32;
+				MATRIX_MULT4x3 = in.pos[0] - ox;
+				MATRIX_MULT4x3 = in.pos[2] - oz;
+				MATRIX_MULT4x3 = oy - in.pos[1];
+				glBegin(GL_TRIANGLES);
+				started = true;
+			}
+			for (int k = 0; k < 3; ++k) glVertex3v16(tri[k][0], tri[k][1], tri[k][2]);
+			++faces;
+		});
+		if (started) glEnd();
+	}
+#ifdef GTASADS_PREDICTTEST
+	patchFrames += faces != 0;
+#endif
+	return faces;
+}
+
 void draw(const DrawView& v) {
 	if (!ready() || !dbg::opts.world) return;
 	const u32 t0 = timing::ticks();
@@ -2141,9 +2251,9 @@ void draw(const DrawView& v) {
 	glStoreMatrix(VIEW_SLOT);
 	// A triangle occupies at most one slot. Only synchronise with the
 	// geometry engine if that upper bound could change the budget decision.
-	int uncounted = 0;
+	int uncounted = s_numGround ? drawGround(ox, oy, oz, budget - polys - 64) : 0;
 	int tierStart = 0;
-	for (int tier = 3; tier >= 0 && tierStart < s_numVis; tier--) {
+	for (int tier = 4; tier >= 0 && tierStart < s_numVis; tier--) {
 		int tierEnd = tierStart;
 		while (tierEnd < s_numVis && s_vis[tierEnd].tier >= tier) tierEnd++;
 		if (tierEnd == tierStart) continue;
@@ -2219,7 +2329,13 @@ void draw(const DrawView& v) {
 		lodMissing += !ready(in.model) && !ready(in.linkedModel);
 		const bool drawnLod = wasDrawn(&in);
 		lodDraws += drawnLod;
-		lodGaps += !drawnLod && !hdDrawnFor(in);
+		const bool gap = !drawnLod && !hdDrawnFor(in);
+		lodGaps += gap;
+		if (s_models[in.linkedModel].detail & SURFACE) {
+			++roadSamples;
+			roadGaps += gap;
+			roadMissing += !ready(in.model) && !ready(in.linkedModel);
+		}
 	}
 #endif
 	s_stats.drawn = drawn;

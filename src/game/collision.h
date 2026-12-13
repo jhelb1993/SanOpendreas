@@ -16,6 +16,9 @@
 namespace col {
 
 struct Near;
+struct Model;
+// Borrow a loaded record until the next collision update. Never reads from disk.
+const Model* residentModel(uint16_t model);
 
 // CTempColModels::ms_colModelPed1: three 0.35 m spheres at -0.2 / 0.2 / 0.6
 // around the ped origin, which sits 1 m above the feet.

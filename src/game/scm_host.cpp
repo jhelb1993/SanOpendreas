@@ -125,7 +125,7 @@ public:
 	void* allocBytes(size_t bytes) override {
 		if (!bytes) return nullptr;
 		void* p = mem::alloc(bytes, mem::TAG_WORLD);
-		if (!p && world::releaseRam((uint32_t)bytes)) p = mem::alloc(bytes, mem::TAG_WORLD);
+		if (!p && world::releaseRam((uint32_t)bytes, true)) p = mem::alloc(bytes, mem::TAG_WORLD);
 		return p;
 	}
 	void freeBytes(void* p) override { mem::free(p); }
