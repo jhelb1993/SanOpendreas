@@ -1385,7 +1385,7 @@ static void updateCamera() {
 // Bikes / BMX / quads (CTaskSimpleCarGetIn with the bike anim group): the
 // vehicle block's jumpon / getoff clips with the root extracted while the ped
 // origin slides from the side point to the seat; riding = <group>_Ride +
-// Left / Right by the steer (+ the pedal cycle on bicycles). Boats, aircraft,
+// Left / Right by steer, or Ride / pedal on bicycles. Boats, aircraft,
 // trains: CJ walks to the side and sits down at once (Drive_boat / CAR_sit).
 // RC toys (CVehicle::IsRCVehicle): driven from outside, CJ is hidden.
 // ----------------------------------------------------------------------------
@@ -1393,6 +1393,7 @@ enum EntryStyle : uint8_t { ES_CAR, ES_BIKE, ES_DIRECT };
 static EntryStyle s_style;
 static char s_animPrefix[12];     // bike group clip prefix ("BIKEs_", "BMX_", "QUAD_"...)
 static bool s_remote;             // RC: CJ hidden while driving
+static unsigned s_pedalTicks;
 static bool s_pedalBike;          // BMX / MTB / choppa: the pedal cycle while accelerating
 
 int vehicleId() { return s_carTask == CT_NONE ? -1 : s_car; }
@@ -1537,6 +1538,7 @@ void leaveVehicleNow() { endCarTask(true); }
 
 static void startDriving() {
 	s_carTask = CT_DRIVE;
+	s_pedalTicks = 0;
 	s_wantExit = false;
 	g.inVehicle = true;
 	veh::setDriver(s_car, true);
@@ -1621,9 +1623,24 @@ static void driveStep(veh::Vehicle& v, u32 held) {
 	veh::setControls(s_car, c);
 	const float s = v.rawSteer;
 	const float ws = fabsf(s) > 1.0f ? 1.0f : fabsf(s);
-	if (s_style == ES_BIKE) {
+	if (s_style == ES_BIKE && s_pedalBike) {
+		// CBmx: attachMatrix already leans the rider with the frame. The short
+		// Left/Right clips move both legs and snap back if played on a loop.
+		// Keep the crank cycle independent of steering, even at full lock.
+		constexpr unsigned fade = 8;
+		if (v.gas > 0.1f) {
+			if (s_pedalTicks < fade) ++s_pedalTicks;
+		} else if (s_pedalTicks) --s_pedalTicks;
+		const float weight = (float)s_pedalTicks / fade;
+		char ride[24], pedal[24];
+		snprintf(ride, sizeof ride, "%sRide", s_animPrefix);
+		snprintf(pedal, sizeof pedal, "%spedal", s_animPrefix);
+		const cj::Clip cl[2] = { { ride, 1.0f - weight, true, false, false, false, 0.0f },
+		                         { pedal, weight, true, false, false, false, 0.0f } };
+		cj::pose(cl, 2);
+	} else if (s_style == ES_BIKE) {
 		char ride[24], turn[24];
-		snprintf(ride, sizeof ride, "%s%s", s_animPrefix, s_pedalBike && v.gas > 0.1f ? "pedal" : "Ride");
+		snprintf(ride, sizeof ride, "%sRide", s_animPrefix);
 		snprintf(turn, sizeof turn, "%s%s", s_animPrefix, s > 0.0f ? "Left" : "Right");
 		const cj::Clip cl[2] = { { ride, 1.0f - ws * 0.999f, true, false, false, false, 0.0f },
 		                         { turn, ws * 0.999f + 0.001f, true, false, false, false, 0.0f } };

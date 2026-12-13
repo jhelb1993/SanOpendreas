@@ -846,8 +846,10 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
 - **Player** (`player.cpp`, `chooseStyle`): cars: Y -> walk to door -> CAR_open/[pullout if occupied]/getin/closedoor -> CAR_sit + Drive_L/R
   (IS_LOW = L variants), exit with getout/close. Bikes / BMX / quads: the IDE anim group's block is opened
   (`cj::setVehicleBlock`, bikes/bikev/bikeh/biked/bmx/choppa/mtb/wayfarer/quad.ifp), jumponL / getoffLHS (quad
-  geton_LHS / getoff_LHS) with the root extracted while the origin slides side point <-> seat, riding =
-  `<P>Ride` + Left/Right (bicycles: `<P>pedal` while pedalling). Boats / aircraft / trains: walk next to the hull and
+  geton_LHS / getoff_LHS) with the root extracted while the origin slides side point <-> seat.
+  Motorcycles and quads blend `<P>Ride` with Left/Right. Bicycles blend Ride and pedal over
+  eight simulation ticks. Steering leans the rider through `attachMatrix` and leaves the
+  pedal cycle uninterrupted. Boats / aircraft / trains: walk next to the hull and
   sit at once (Drive_boat(_L/_R) or CAR_sit); exit steps off on a side with ground above the water. RC toys
   (`veh::isRemote`): CJ is hidden while driving (`player::hiddenInVehicle`). Controls: cars/bikes/boats d-pad L/R
   steer, UP/A gas, DOWN/B brake/reverse, R handbrake, L horn; helis/planes A throttle, B descend/brake, d-pad up/down
