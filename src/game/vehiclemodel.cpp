@@ -520,6 +520,8 @@ static bool finishLoad(Model& m) {
 			if (c != COMP_NONE && comp == COMP_NONE) comp = c;
 			if (v != VAR_ANY && var == VAR_ANY) var = v;
 		}
+		// Cutscene cars have a separate mesh per wheel under its own node.
+		if (comp == COMP_WHEEL && m.cutsceneName[0] && wheelFrame[WHEEL_FL] < 0) comp = COMP_NONE;
 		if (comp == COMP_WHEEL) hinge = -1;
 		const bool moving = comp >= COMP_DOOR_LF && comp <= COMP_BOOT && hinge >= 0;
 		// animated frames on the way to the root: inner (nearest) and outer

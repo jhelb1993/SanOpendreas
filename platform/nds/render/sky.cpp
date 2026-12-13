@@ -346,16 +346,18 @@ static const Flare k_sunFlare[] = {   // SunFlareDef (ColorMult x256)
 	{ -6.00f, 38.4f, 42, 42, 30 }, { -9.00f, 22.4f, 42, 30, 36 },
 };
 
-static void renderSun(const timecycle::Colours& c) {
+static void renderSun(const timecycle::Colours& c, bool cinematic) {
 	const float* s = timecycle::vectorToSun();
 	if (s[2] <= -0.1f) return;
 	const float dist = (c.farClip > 10 ? c.farClip : 10) * 0.95f;
 	const float scale = 1.0f + weather::g.foggyness;   // min(40, z) * Foggyness / 40 + 1
-	const float sz = c.sunSize / dist;                  // m_fSunSize keeps the x10 storage, like the original
+	// Scripted cameras can face the sunrise directly. Undo the timecyc
+	// x10 encoding and omit the unoccluded halo and lens sprites there.
+	const float sz = c.sunSize / dist * (cinematic ? 0.1f : 1.0f);
 	// corona 1: core colour, 2.7335x, no LOS test
 	additive(s, sz * 2.7335f, sz * 2.7335f * scale, (int)(c.sunCoreR / scale), (int)(c.sunCoreG / scale),
 	         (int)(c.sunCoreB / scale), s_star);
-	if (s[2] <= 0.0f) return;
+	if (cinematic || s[2] <= 0.0f) return;
 	// corona 2: corona colour, 6x, with the sun flare
 	additive(s, sz * 6.0f, sz * 6.0f * scale, (int)(c.sunCoronaR / scale), (int)(c.sunCoronaG / scale),
 	         (int)(c.sunCoronaB / scale), s_star);
@@ -425,7 +427,7 @@ static void setupFog(const timecycle::Colours& c) {
 
 // ---- frame -------------------------------------------------------------------------
 
-void draw(const View& v) {
+void draw(const View& v, bool cinematic) {
 	const timecycle::Colours& c = timecycle::current();
 	video::setManualSort(true);
 	video::setClearColor(rgb(c.skyBotR, c.skyBotG, c.skyBotB));
@@ -453,7 +455,7 @@ void draw(const View& v) {
 		renderLowClouds(v, c, colorBalance > w.extraSunnyness ? colorBalance : w.extraSunnyness);
 		renderRainbow();
 		renderStreaks(c);
-		renderSun(c);
+		renderSun(c, cinematic);
 	}
 
 	glMatrixMode(GL_PROJECTION);

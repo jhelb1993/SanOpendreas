@@ -1009,6 +1009,7 @@ static void cutTest(int f) {
 	};
 	if (cutscene::stage() == 0) {
 		if (phase == 0 && ++wait == 50) {
+			player::setClock(6, 30);
 			cutscene::debugSeek(90);
 			phase = 1; wait = 0;
 		} else if (phase == 1 && ++wait == 15) {
@@ -1028,6 +1029,8 @@ static void cutTest(int f) {
 		}
 	} else {
 		if (phase < 6) {
+			if (++wait < 32) return;
+			dump("prolog3_street", "fat:/gtasads_cut_street.dscr");
 			cutscene::debugSeek(240);
 			phase = 6; wait = 0;
 		} else if (phase == 6 && ++wait == 45) {

@@ -325,6 +325,8 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
     12 low clouds, rainbow, shooting star (0-5 AM, extra sunny), sun core + corona (sizes from
     timecyc x10 values / (farClip*0.95)) and the 26-sprite sun lens flare. Sizes convert from
     CSprite::CalcScreenCoors units with `SPRITE_K = 2*tan(hfov/2)*dist`.
+    Scripted cameras decode the x10 sun size and draw just the core to avoid
+    large unoccluded flares in low-angle sunrise shots.
   - Fog: linear fogStart..farClip scaled to the DS view distance `dbg::opts.fogView` (default
     140 m), colour = sky bottom, 32-entry table built in depth15 space only when inputs change.
   - Weather FX: fixed-point (1/256 m) world-space drops in a box wrapping around the camera,
@@ -478,13 +480,20 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   full root track without `IDLE_stance` crossfade drift while the GL/streaming anchor
   follows the active shot target. `PROLOG1` loads the cutscene-specific `csstew`,
   `csbogman` and two `cssuitcase` instances from `models/cutscene.dspk`; `PROLOG3` plays
-  Tenpenny, Hernandez and Pulaski using stock ped meshes, plus original `cs9mm`,
+  Tenpenny, Hernandez and Pulaski using the smaller converted cutscene meshes
+  (stock ped fallback for missing files). CJ's animation advances while the taxi
+  hides him in the first two shots. His mesh is submitted from the overhead cut
+  at camera key 6 to leave room for the street. The scene also uses the original `cs9mm`,
   `cshandcuff`, `csmoneystck` and `csgizmo` prop meshes. Rigid props are converted to
   skinned HAnim nodes offline, with their nameless ANPK bone tracks assigned in original
   node order. Actors outside the active camera FOV cone are not posed/submitted, leaving
   DS polygons for the scene backdrop. The original `cstaxi92` and `cscopcarla92` DFF/TXD
   models render through the vehicle model streamer with full 3D root orientation and
-  neutral wheel height; wheel/door/body sub-tracks are not applied. Large interior/facade
+  the wheel meshes at their individual frame transforms. The two cars retain
+  normals and up to 210 target triangles per geometry. Wheel, door and body
+  animation sub-tracks are not applied. `GTASADS_CUTTEST` sets 06:30 and records
+  `prolog3_street` and `prolog3_arrival` in `gtasads_cuttest.txt` to check that
+  both shots draw map geometry before polygon RAM fills. Large interior/facade
   shells (`airport_int2`, `airport_front`) fall back to STREAM during GX list compilation
   when exceeding the 128 KB scratch cap and remain eligible to draw when the camera sits
   inside their bounding sphere.

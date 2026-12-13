@@ -195,9 +195,10 @@
             "*/cscopcarla92.dff"
           ],
           "model": {
-            "max_tris": 96,
+            "max_tris": 210,
             "min_tris": 16,
-            "ratio": 0.24
+            "normals": true,
+            "ratio": 0.42
           }
         }
       ],

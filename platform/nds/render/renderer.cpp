@@ -118,7 +118,7 @@ void draw() {
 #ifdef GTASADS_PREDICTTEST
 	const u32 skyStart = timing::ticks();
 #endif
-	sky::draw(view);
+	sky::draw(view, inCutscene);
 #ifdef GTASADS_PREDICTTEST
 	skyUs = timing::usSince(skyStart);
 #endif

@@ -17,6 +17,7 @@
 #include "game/peds.h"
 #include "game/pedmodel.h"
 #include "game/player.h"
+#include "game/streaming.h"
 #include "game/text/gxt.h"
 #include "game/vehicle.h"
 #include "game/vehicledata.h"
@@ -43,7 +44,7 @@ static char s_chainAfter[20];
 static int s_nextArea;
 static int s_animBlock;
 static float s_offset[3], s_root[3], s_return[4];
-static uint32_t s_animTick;
+static uint32_t s_animTick, s_playerVisibleFrom;
 static constexpr int MAX_CAM_KEYS = 128;
 static constexpr int MAX_ACTORS = 12;
 static constexpr int MAX_CARS = 4;
@@ -456,6 +457,7 @@ bool preloadOriginal(const char* name) {
 	if (!name || strlen(name) > 16) return false;
 	for (const char* p = name; *p; p++)
 		if (!(*p >= 'a' && *p <= 'z') && !(*p >= '0' && *p <= '9')) return false;
+	const bool prologueStreet = !strcmp(name, "prolog3");
 	snprintf(s_curName, sizeof s_curName, "%s", name);
 	s_stage = strcmp(name, "prolog1") == 0 ? 0 : 1;
 	s_cutArea = defaultAreaForScene(name);
@@ -490,7 +492,15 @@ bool preloadOriginal(const char* name) {
 					Actor& a = s_actors[s_numActors++];
 					a = {};
 					char stockPed[24];
-					if (resolveStockPedFallback(mdlName, stockPed, sizeof stockPed)) {
+					bool stock = resolveStockPedFallback(mdlName, stockPed, sizeof stockPed);
+					// The converted scene meshes cost fewer polygons than the street peds.
+					if (prologueStreet && stock) {
+						ds::PackEntry entry;
+						char file[32];
+						snprintf(file, sizeof file, "%s.dff", mdlName);
+						stock = !streaming::g_cutscene.find(file, entry);
+					}
+					if (stock) {
 						snprintf(a.model, sizeof a.model, "%s", stockPed);
 						a.cutsceneModel = false;
 					} else {
@@ -525,6 +535,10 @@ bool preloadOriginal(const char* name) {
 	for (int i = 0; camera && i < 4; i++) camera = readTrack(f, i);
 	if (f) fclose(f);
 	if (!camera || !s_camCount[0] || !s_camCount[1]) return false;
+	// In PROLOG3 the taxi obscures CJ in the two opening shots. Keep
+	// advancing his pose clock, then submit him from the overhead cut.
+	constexpr int overheadKey = 6;
+	s_playerVisibleFrom = prologueStreet && s_camCount[0] > overheadKey ? s_camera[0][overheadKey].time : 0;
 	s_total = s_camera[0][s_camCount[0] - 1].time;
 	if (s_total < 60 || s_total > 60 * 120) return false;
 	snprintf(path, sizeof path, "game:/anim/cuts/%s.ifp", name);
@@ -661,7 +675,7 @@ bool startOriginal() {
 }
 
 void drawPlayer(float x, float y, float z) {
-	if (!s_original) return;
+	if (!s_original || s_animTick < s_playerVisibleFrom) return;
 	cj::drawCutscene(s_offset[0] - x, s_offset[1] - y, s_offset[2] + OBJ_Z_OFFSET - z);
 }
 

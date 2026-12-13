@@ -223,7 +223,7 @@ model = { rigid_skin = true }
 
 [[cutscene_models.rule]]
 match = ["*/cstaxi92.dff", "*/cscopcarla92.dff"]
-model = { ratio = 0.24, min_tris = 16, max_tris = 96 }
+model = { ratio = 0.42, min_tris = 16, max_tris = 210, normals = true }
 
 [models_loose]            # HUD, fonts, frontend, particles, generic, grass, base collisions
 kind = "files"
