@@ -366,7 +366,8 @@ void physSetup(Car& c) {
 	float r = fminf(W * 0.42f, H * 0.45f);
 	r = r < 0.3f ? 0.3f : r > 1.4f ? 1.4f : r;
 	const float xo = W * 0.5f - r > 0.1f ? W * 0.5f - r : 0.0f;
-	const float zLow = m->bmin[2] + r + (v.cls == CLS_BOAT ? 0.0f : 0.2f);
+	const float belly = m->bmin[2] + (v.cls == CLS_BOAT ? 0.0f : 0.2f);
+	const float zLow = belly + r;
 	// long vehicles (buses, planes, trains) get more rows
 	const int rows = L > 9.0f ? 4 : 3;
 	c.numSph = 0;
@@ -378,8 +379,11 @@ void physSetup(Car& c) {
 			c.sphR[c.numSph++] = fx::fromFloat(r);
 		}
 	}
-	const float rt = fminf(fmaxf(W * 0.35f, 0.3f), 0.9f);
-	for (int k = 0; k < 2 && L > 2.5f && c.numSph < NUM_SPH && v.cls != CLS_BIKE; k++) {
+	// Cabin spheres touch the roof. On wide, low cars (Fortune) a
+	// width-only diameter extends below the tyres and lifts all four wheels.
+	float rt = fminf(fmaxf(W * 0.35f, 0.3f), 0.9f);
+	if (v.cls == CLS_AUTOMOBILE) rt = fminf(rt, (m->bmax[2] - belly) * 0.5f);
+	for (int k = 0; k < 2 && rt > 0.0f && L > 2.5f && c.numSph < NUM_SPH && v.cls != CLS_BIKE; k++) {
 		const float sp[3] = { 0.0f, (m->bmin[1] + m->bmax[1]) * 0.5f + (k ? -0.15f : 0.15f) * L, m->bmax[2] - rt };
 		c.sph[c.numSph] = fx::fromFloat3(sp);
 		c.sphR[c.numSph++] = fx::fromFloat(rt);

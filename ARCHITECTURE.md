@@ -824,6 +824,8 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
     ProcessCarWheelPair / ProcessWheel (surface adhesion, wet roads, traction bias, handbrake, burst tyre grip x0.4
     and the line raised by 0.4 r), cTransmission gears + CalculateDriveAcceleration, air resistance, Apply{Move,Turn}Speed,
     body spheres vs the map (e=0.05 + friction), vehicle vs vehicle sphere pairs.
+    Cabin sphere diameters are capped at roof height minus the chassis underside.
+    A width-only fit can lift the tyres off the road on low cars such as the Fortune (526).
   - BIKE: the same wheel code on two line pairs 0.22 m either side of the centre line, the lock shrinks with speed
     (SpeedSteer), a roll stabiliser keeps the body upright; the lean (MaxLean x steer x speed) is visual only: body,
     rider (`attachMatrix`) rotate about the ground line.
@@ -887,25 +889,34 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   from random traffic spawn/routes (the SCM mission road switches are not implemented). `cargrp.dat` groups (18 civilian, 10 gang, dealers)
   are resolved against `vehicles.ide` at build time; each traffic spawn samples its own `info.zon` zone,
   gang strength and the weekday/time `popcycle.dat` row. Only cars/trucks are eligible (no bike riders yet).
-  `veh::update` attempts an offscreen spawn 22..65 m away every 90 frames, searching road
-  nodes within 72 m; if that yields none, a distant visible road beyond 48 m can seed
-  traffic where every road is already in view. Up to two traffic cars leave two pool slots
-  free. Removing a traffic car clears its NPC driver flag so freed slots cannot
+  Every 24 frames outdoors, `veh::update` samples up to 24 distinct road nodes from
+  nearby cells (72 m search). Spawns must be 22..65 m away, at least 9 m from other
+  vehicles and at least 48 m away if in view. Candidates rank by projected visibility
+  20 m along the lane, approach toward the player and offscreen start, in that order.
+  Up to five traffic cars share the pool, always leaving two vehicle slots free at spawn.
+  Civilian traffic reuses ready models with independent colour choices once it has two
+  models or three of the four model slots are referenced and a civilian model is available.
+  Distant traffic starts at road height without waiting for the player's collision window.
+  Removing a traffic car clears its NPC driver flag so freed slots cannot
   permanently block future spawns. `veh::step` steers each
   NPC driver along connected links in the normal fixed-point physics inside the 10 m collision range;
   outside it moves along the route kinematically. Drivers look ahead to the next link and slow before
-  bends and vehicles ahead. Each car stores lane targets and look-ahead geometry in
+  bends and vehicles ahead. The lateral braking threshold narrows from 3.2 m to
+  2.3 m for oncoming vehicles so opposite lanes 2.7 m apart can pass. Each car stores lane targets and look-ahead geometry in
   `game/traffic_route.h` (48 bytes). The cache compares XY coordinates on every
   step so road paging cannot leave stale pointers. A missing next node disables
   look-ahead. Only distances from 3 to 12 m need the blend calculation.
   NPC skid audio requires actual wheel slip, not merely a transient wheel state. A driver car
   despawns after 120 frames offscreen and >48 m away (or beyond 80 m); unseen
-  new spawns have at most 360 frames to enter view. Empty, unclaimed cars
+  new spawns beyond 22 m are recycled after 180 frames outside the view. Empty, unclaimed cars
   despawn only when both offscreen and >45 m away; any car entered by
   CJ is marked player-owned and never distance-despawned. `peds::initStep` retains an already resident
   civilian ped model and samples `CAR_sit` / `CAR_Lsit` once during loading. `peds::draw` draws that skinned
   model at the vehicle's `ped_frontseat` dummy with `veh::attachMatrix` for up to two visible drivers within
-  35 m, charged against the ped polygon budget; no pose evaluation or new model streaming occurs per frame.
+  20 m, charged against the ped polygon budget. No pose evaluation or new model streaming occurs per frame.
+  Beyond 20 m from the camera, ambient traffic uses 15 untextured quads derived from
+  vehicle bounds, wheel positions and paint colour. The asset pack omits `*_vlo`.
+  This leaves polygon RAM for the map. Player, scripted and cutscene cars keep their full models.
   During the approach the targeted traffic car brakes and ignores its last steering and throttle
   commands. After the door opens, the driver leaves the seat and CJ plays the matching pullout
   animation. The driver becomes a pedestrian using the resident model and a CAR_jacked clip,

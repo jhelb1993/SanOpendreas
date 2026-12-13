@@ -34,6 +34,7 @@
 namespace veh {
 
 constexpr int MAX = 8;   // budget::MAX_VEHICLES
+constexpr float TRAFFIC_DETAIL_DIST = 20.0f;
 
 enum Status : uint8_t { STATUS_FREE, STATUS_PHYSICS, STATUS_PLAYER, STATUS_WRECKED };
 enum CompState : uint8_t { DMG_OK, DMG_DAMAGED, DMG_MISSING };

@@ -24,6 +24,7 @@
 #include "game/vehiclemodel.h"
 #include "game/waterlevel.h"
 #include "game/weaponmodel.h"
+#include "game/world.h"
 #include "hud/hud.h"
 #include "platform/timing.h"
 #include "render/gxlist.h"
@@ -716,8 +717,11 @@ static void driveTraffic(Car& c, bool physics) {
 		if (&other == &c || other.v.status == STATUS_FREE || !other.placed) continue;
 		const float dx = other.v.pos[0] - v.pos[0], dy = other.v.pos[1] - v.pos[1];
 		const float ahead = dx * v.fwd[0] + dy * v.fwd[1];
-		if (ahead > 0.0f && ahead < gap && fabsf(dx * v.right[0] + dy * v.right[1]) < 3.2f)
-			gap = ahead;
+		if (ahead <= 0.0f || ahead >= gap) continue;
+		// Opposing lane centres are 2 * 1.35 m apart. Do not deadlock
+		// passing cars, but still brake for oncoming traffic in our lane.
+		const bool opposing = v.fwd[0] * other.v.fwd[0] + v.fwd[1] * other.v.fwd[1] < -0.75f;
+		if (fabsf(dx * v.right[0] + dy * v.right[1]) < (opposing ? 2.3f : 3.2f)) gap = ahead;
 	}
 	const float dist = sqrtf(tx * tx + ty * ty);
 	const float turnSpeed = dist < 14.0f ? 0.09f - 0.055f * fminf(corner, 1.0f) : 0.09f;
@@ -834,10 +838,17 @@ void step() {
 static uint32_t s_trafficFrame;
 
 static void spawnTraffic() {
-	if (!peddata::numRoadNodes() || count() >= MAX - 2) return;
+	if (world::area() || !peddata::numRoadNodes() || count() >= MAX - 2) return;
 	int traffic = 0;
-	for (const Car& c : g_cars) traffic += c.v.status != STATUS_FREE && c.v.npcDriver;
-	if (traffic >= 2) return;
+	// CCarCtrl::GenerateOneRandomCar: share civilian models across instances.
+	// Keep two vehicle slots free and limit civilian traffic to two model slots.
+	bool civilian[MAX_MODELS] = {};
+	for (const Car& c : g_cars) {
+		const Vehicle& v = c.v;
+		if (v.status == STATUS_FREE || !v.npcDriver) continue;
+		if (++traffic >= 5) return;
+		if (!v.policePursuit) civilian[v.model] = true;
+	}
 	s_stats.trafficAttempts++;
 	int cand[64], nc = 0;
 	peddata::forRoadNodesNear(player::g.x, player::g.y, 72.0f, [&](int i) {
@@ -853,61 +864,92 @@ static void spawnTraffic() {
 	});
 	s_stats.trafficCandidates = (uint16_t)nc;
 	const int attempts = nc < 24 ? nc : 24;
-	for (int pass = 0; pass < 2; pass++)
+	// Prefer roads feeding into the view. Keep a fallback for sparse networks.
+	int best = -1, from = -1, to = -1;
+	float x = 0, y = 0, z = 0, headingX = 0, headingY = 0;
 	for (int tryNode = 0; tryNode < attempts; tryNode++) {
-		const int from = cand[rand() % (nc < 64 ? nc : 64)];
-		const peddata::PathNode* a = peddata::roadNode(from);
-		const int to = peddata::roadLink(a, rand() % a->numLinks);
-		const peddata::PathNode* b = peddata::roadNode(to);
+		const int remaining = (nc < 64 ? nc : 64) - tryNode;
+		const int pick = rand() % remaining;
+		const int start = cand[pick];
+		cand[pick] = cand[remaining - 1];
+		const peddata::PathNode* a = peddata::roadNode(start);
+		const int end = peddata::roadLink(a, rand() % a->numLinks);
+		const peddata::PathNode* b = peddata::roadNode(end);
 		if (!roadOpen(b) || !(b->flags >> 4)) continue;
 		const float sx = roadX(b) - roadX(a), sy = roadY(b) - roadY(a);
 		const float length = sqrtf(sx * sx + sy * sy);
 		if (length < 8.0f || fabsf(b->z - a->z) > length * 4.0f) continue;
 		const float t = frand(0.2f, 0.8f);
-		const float x = roadX(a) + sx * t + sy * 1.35f / length;
-		const float y = roadY(a) + sy * t - sx * 1.35f / length;
-		const float z = (a->z + (b->z - a->z) * t) * 0.125f;
-		const float dx = x - player::g.x, dy = y - player::g.y;
+		const float px = roadX(a) + sx * t + sy * 1.35f / length;
+		const float py = roadY(a) + sy * t - sx * 1.35f / length;
+		const float pz = (a->z + (b->z - a->z) * t) * 0.125f;
+		const float dx = px - player::g.x, dy = py - player::g.y;
 		const float d2 = dx * dx + dy * dy;
-		if (d2 < 22.0f * 22.0f || d2 > 65.0f * 65.0f || fabsf(z - player::g.z) > 12.0f) continue;
-		const bool seen = peds::visible(x, y, z + 1.0f, 2.5f);
-		if (pass == 0 ? seen : !seen || d2 < 48.0f * 48.0f) continue;
+		if (d2 < 22.0f * 22.0f || d2 > 65.0f * 65.0f || fabsf(pz - player::g.z) > 12.0f) continue;
+		const bool seen = peds::visible(px, py, pz + 1.0f, 2.5f);
+		if (seen && d2 < 48.0f * 48.0f) continue;
 		bool clear = true;
 		for (const Car& c : g_cars) {
 			if (c.v.status == STATUS_FREE) continue;
-			const float cx = x - c.v.pos[0], cy = y - c.v.pos[1];
+			const float cx = px - c.v.pos[0], cy = py - c.v.pos[1];
 			if (cx * cx + cy * cy < 9.0f * 9.0f) { clear = false; break; }
 		}
 		if (!clear) continue;
-		s_stats.trafficSpots++;
-		bool spawnCop = false;
-		int index = -1;
-		if (player::g.wantedLevel > 0) {
-			int copCars = 0;
-			for (const Car& ec : g_cars) copCars += ec.v.status != STATUS_FREE && ec.v.policePursuit;
-			if (copCars < 1) {
-				const int w = player::g.wantedLevel;
-				const int copModel = w >= 6 ? 432 : w >= 4 ? 490 : w == 3 ? 427 : 596;
-				index = vehdata::findModel(copModel);
-				if (index < 0) index = vehdata::findModel(596);
-				spawnCop = index >= 0;
-			}
-		}
-		if (index < 0) index = trafficModel(peddata::zoneAt(x, y));
-		if (index < 0) { s_stats.trafficModelMiss++; continue; }
-		const int id = spawn(index, x, y, z, atan2f(-sx, sy));
-		if (id < 0) { s_stats.trafficSpawnFail++; return; }
-		Car& c = g_cars[id];
-		c.roadFrom = (int16_t)from;
-		c.roadTo = (int16_t)to;
-		c.roadNext = -1;
-		c.v.npcDriver = true;
-		c.v.policePursuit = spawnCop;
-		c.trafficBorn = s_trafficFrame;
-		c.trafficSeen = false;
-		s_stats.spawned++;
-		return;
+		const bool approaching = dx * sx + dy * sy < 0;
+		const float lead = 20.0f / length;
+		const bool ahead = peds::visible(px + sx * lead, py + sy * lead, pz + 1.0f, 2.5f);
+		const int score = (ahead ? 4 : 0) + (approaching ? 2 : 0) + (!seen ? 1 : 0);
+		if (score <= best) continue;
+		best = score;
+		from = start; to = end;
+		x = px; y = py; z = pz;
+		headingX = sx; headingY = sy;
+		if (best == 7) break;
 	}
+	if (best < 0) return;
+	s_stats.trafficSpots++;
+	bool spawnCop = false;
+	int index = -1;
+	if (player::g.wantedLevel > 0) {
+		int copCars = 0;
+		for (const Car& ec : g_cars) copCars += ec.v.status != STATUS_FREE && ec.v.policePursuit;
+		if (copCars < 1) {
+			const int w = player::g.wantedLevel;
+			const int copModel = w >= 6 ? 432 : w >= 4 ? 490 : w == 3 ? 427 : 596;
+			index = vehdata::findModel(copModel);
+			if (index < 0) index = vehdata::findModel(596);
+			spawnCop = index >= 0;
+		}
+	}
+	if (index < 0) index = trafficModel(peddata::zoneAt(x, y));
+	if (index < 0) { s_stats.trafficModelMiss++; return; }
+	if (!spawnCop) {
+		int busy = 0, numModels = 0, ready[MAX_MODELS], numReady = 0;
+		for (int i = 0; i < MAX_MODELS; ++i) {
+			const Model* m = vehmdl::get(i);
+			if (!m || !m->refs) continue;
+			++busy;
+			if (!civilian[i]) continue;
+			++numModels;
+			if (m->state == STATE_READY) ready[numReady++] = m->vehIndex;
+		}
+		// Avoid queuing several cars behind a pending model under RAM pressure.
+		if (numModels >= 2 || (numModels && busy >= MAX_MODELS - 1)) {
+			if (!numReady) return;
+			index = ready[rand() % numReady];
+		}
+	}
+	const int id = spawn(index, x, y, z, atan2f(-headingX, headingY));
+	if (id < 0) { s_stats.trafficSpawnFail++; return; }
+	Car& c = g_cars[id];
+	c.roadFrom = (int16_t)from;
+	c.roadTo = (int16_t)to;
+	c.roadNext = -1;
+	c.v.npcDriver = true;
+	c.v.policePursuit = spawnCop;
+	c.trafficBorn = s_trafficFrame;
+	c.trafficSeen = false;
+	s_stats.spawned++;
 }
 
 // a floor under the vehicle close to where it was asked for (the record under
@@ -968,7 +1010,7 @@ void advanceCutsceneWheels(int id, float distMoved) {
 void update() {
 	vehmdl::update();
 	++s_trafficFrame;
-	if (s_trafficFrame % 90 == 0) spawnTraffic();
+	if (s_trafficFrame % 24 == 0) spawnTraffic();
 	// Pay 'n' Spray garages (Idlewood, Temple, Santa Maria, SF Juniper, LV Redsands):
 	// driving inside when damaged or wanted repairs, resprays & clears wanted level!
 	if (player::driving()) {
@@ -1019,7 +1061,8 @@ void update() {
 			const float dx = v.pos[0] - player::g.x, dy = v.pos[1] - player::g.y;
 			if ((v.npcDriver && ((c.trafficSeen && c.trafficOffscreen > 120 &&
 			                      dx * dx + dy * dy > 48.0f * 48.0f) ||
-			                     (!c.trafficSeen && s_trafficFrame - c.trafficBorn > 360))) ||
+			                     (!c.trafficSeen && s_trafficFrame - c.trafficBorn > 180 &&
+			                      dx * dx + dy * dy > 22.0f * 22.0f))) ||
 			    dx * dx + dy * dy > (v.npcDriver ? 80.0f * 80.0f : 45.0f * 45.0f)) { remove(i); continue; }
 		}
 		active++;
@@ -1030,7 +1073,9 @@ void update() {
 			// placed once the ground under it is resident: waiting for the
 			// whole collision / sector window to go idle left a spawn hanging
 			// (invisible, not enterable) for as long as anything streamed
-			if (m->state == STATE_READY && (!col::nearPending() || groundReady(v) || (++c.placeWait > 240 && !inRange(v))))
+			// Distant traffic already has a road height and follows its route kinematically.
+			if (m->state == STATE_READY && ((v.npcDriver && !inRange(v)) || !col::nearPending() ||
+			    groundReady(v) || (++c.placeWait > 240 && !inRange(v))))
 				setupFromModel(c);
 			continue;
 		}
@@ -1172,6 +1217,63 @@ static void animRot(const Car& c, uint8_t anim) {
 	case ANIM_AILERON_R: rotAxis(0, -v.rollIn * 0.35f); break;
 	default: break;
 	}
+}
+
+// The DS pack omits *_vlo. Build a small silhouette from the handling bounds
+// and wheel dummies so distant cars don't exhaust polygon RAM before the map.
+static int drawTrafficLod(const Car& c, const View& w) {
+	const Vehicle& v = c.v;
+	const Model& m = *vehmdl::get(v.model);
+	s32 body[12];
+	bodyMatrix(v.right, v.fwd, v.up, v.pos, w, body);
+	MATRIX_RESTORE = VIEW_SLOT;
+	mult4x3(body);
+	GFX_TEX_FORMAT = 0;
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_FOG);
+	u8 r, g, b;
+	vehdata::colour(v.colPrim, r, g, b);
+	const u16 paint = RGB15(r >> 3, g >> 3, b >> 3);
+	const u16 side = RGB15((r * 3) >> 5, (g * 3) >> 5, (b * 3) >> 5);
+	const int width = (c.bmax.x - c.bmin.x) / 2;
+	const int rear = c.bmin.y, nose = c.bmax.y, length = nose - rear;
+	const int floor = c.bmin.z, roof = c.bmax.z, belt = floor + (roof - floor) * 5 / 9;
+	const int back = rear + length / 6, front = nose - length / 4;
+	const int top = width * 4 / 5;
+	const int inset = length / 10;
+	auto vertex = [](int x, int y, int z) {
+		constexpr int shift = fx::SH - 12;
+		glVertex3v16(x >> shift, y >> shift, z >> shift);
+	};
+	glBegin(GL_QUADS);
+	for (int sign : {-1, 1}) {
+		const int x = sign * width, y = sign < 0 ? rear : nose;
+		const int glass = sign < 0 ? back : front;
+		glColor(side);
+		vertex(x, rear, floor); vertex(x, nose, floor); vertex(x, nose, belt); vertex(x, rear, belt);
+		vertex(-width, y, floor); vertex(width, y, floor); vertex(width, y, belt); vertex(-width, y, belt);
+		glColor(RGB15(5, 7, 9));
+		vertex(x, back, belt); vertex(x, front, belt);
+		vertex(sign * top, front - inset, roof); vertex(sign * top, back + inset, roof);
+		glColor(RGB15(8, 11, 14));
+		vertex(-width, glass, belt); vertex(width, glass, belt);
+		vertex(top, glass - sign * inset, roof); vertex(-top, glass - sign * inset, roof);
+		glColor(paint);
+		vertex(-width, y, belt); vertex(width, y, belt); vertex(width, glass, belt); vertex(-width, glass, belt);
+	}
+	glColor(paint);
+	vertex(-top, back + inset, roof); vertex(top, back + inset, roof);
+	vertex(top, front - inset, roof); vertex(-top, front - inset, roof);
+	glColor(RGB15(2, 2, 2));
+	for (int i = 0; i < 4; ++i) {
+		const int x = m.wheelPos[i][0] < 0 ? -width - fx::F(0.02) : width + fx::F(0.02);
+		const int y = fx::fromFloat(m.wheelPos[i][1]);
+		const int z = fx::fromFloat(m.wheelPos[i][2]) + c.k.suspLower;
+		const int rad = c.wheelR[i == WHEEL_FL || i == WHEEL_FR ? 0 : 1];
+		vertex(x, y - rad, z - rad); vertex(x, y + rad, z - rad);
+		vertex(x, y + rad, z + rad); vertex(x, y - rad, z + rad);
+	}
+	glEnd();
+	return 15;
 }
 
 static int drawCar(Car& c, const View& w) {
@@ -1353,6 +1455,12 @@ void draw(const View& w) {
 		const float sidePad = c.cutscene ? 2.0f : 5.0f;
 		if (front < -backPad - rad || fabsf(dx * fy_ - dy * fx_) > fmaxf(front, 0.0f) * 1.15f + rad + sidePad)
 			continue;
+		if (v.npcDriver && !c.cutscene && !v.scriptOwned &&
+		    dx * dx + dy * dy > TRAFFIC_DETAIL_DIST * TRAFFIC_DETAIL_DIST) {
+			tris += drawTrafficLod(c, w);
+			drawn++;
+			continue;
+		}
 		const bool wreck = v.status == STATUS_WRECKED;
 		if (wreck != wreckLight) {
 			wreckLight = wreck;

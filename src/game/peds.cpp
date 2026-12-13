@@ -1850,7 +1850,7 @@ int reservePolys(const View& v, Visible& visible) {
 			if (!car || !car->npcDriver || !vehmdl::ready(car->model) ||
 			    !onScreen(car->pos[0], car->pos[1], car->pos[2] + 1.0f, 2.0f)) continue;
 			const float dx = car->pos[0] - v.eyeX, dy = car->pos[1] - v.eyeY;
-			if (dx * dx + dy * dy > 35.0f * 35.0f) continue;
+			if (dx * dx + dy * dy > veh::TRAFFIC_DETAIL_DIST * veh::TRAFFIC_DETAIL_DIST) continue;
 			reserve += cost;
 			visible.drivers[drivers++] = i;
 		}
