@@ -451,7 +451,14 @@ struct DeferredRead { uint32_t frame, bytes; uint16_t model; };
 static DeferredRead s_deferred[MAX_WANTS];
 
 static bool startLoad(uint16_t model, int32_t priority) {
-	DeferredRead& retry = s_deferred[model % MAX_WANTS];
+	// Keep all eight requests distinct even when model IDs share low bits.
+	// Reuse an empty entry first, then the oldest failed allocation.
+	DeferredRead* entry = s_deferred;
+	for (DeferredRead& r : s_deferred) {
+		if (r.bytes && r.model == model) { entry = &r; break; }
+		if (!r.bytes || (entry->bytes && s_frame - r.frame > s_frame - entry->frame)) entry = &r;
+	}
+	DeferredRead& retry = *entry;
 	if (retry.bytes && retry.model == model && s_frame - retry.frame < 8 &&
 	    mem::stats(mem::REGION_STREAM).largestFree < retry.bytes) return false;
 	int si = -1;
@@ -1274,6 +1281,9 @@ template<bool cached>
 static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t hidden) {
 	s_numVis = 0;
 	s_numWant = 0;
+#ifdef GTASADS_ASMTEST
+	s_stats.missing = s_stats.missingNear = 0;
+#endif
 	uint16_t candidates = 0, culled = 0;
 	auto visit = [&](const Inst& in, int32_t d2, bool inView) __attribute__((always_inline)) {
 		const int32_t rad = s_models[in.model].radius * 16;
@@ -1312,6 +1322,12 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		}
 		const int32_t d = visD2 > INT_MAX ? c.view + visRad : (int32_t)sqrt32((uint32_t)visD2);
 		const int32_t near = d - visRad > 0 ? d - visRad : 0;
+#ifdef GTASADS_ASMTEST
+		if (si == NONE || s_slots[si].state != SLOT_READY) {
+			++s_stats.missing;
+			if (near < 64 * 16) ++s_stats.missingNear;
+		}
+#endif
 		if (si == NONE) {
 			int32_t want = near;
 			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels && d2 < sw * sw &&
@@ -1637,6 +1653,34 @@ void update(float x, float y) {
 	stream(s_boost ? UPDATE_US * 3 : (fastDrive ? UPDATE_US / 2 : UPDATE_US), fastDrive ? 1 : 2);
 	if (s_boost) s_boost--;
 	s_stats.updateUs = timing::usSince(t0);
+}
+
+// After the HUD, only resume an existing GX job. Never issue a file
+// read here. Leave time for the final allocation/copy and glFlush.
+#ifdef GTASADS_ASMTEST
+uint32_t extraUs, extraDone, extraFailed;
+#endif
+void finishFrame() {
+#ifdef GTASADS_ASMTEST
+	extraUs = extraDone = extraFailed = 0;
+#endif
+	if (!job.owner) return;
+	const int line = REG_VCOUNT;
+	// DS scanlines take ~63.5 us. Avoid VBlank itself and the last 48 lines.
+	if (line >= 136) return;
+	const u32 budget = std::min<u32>((144 - line) * 63, UPDATE_US);
+	const u32 start = timing::ticks();
+#ifdef GTASADS_ASMTEST
+	const u32 done = compileCount, failed = compileFailures;
+#endif
+	finishLoad(*job.owner, start, budget);
+	const u32 elapsed = timing::usSince(start);
+	s_stats.updateUs += elapsed;
+#ifdef GTASADS_ASMTEST
+	extraUs = elapsed;
+	extraDone = compileCount - done;
+	extraFailed = compileFailures - failed;
+#endif
 }
 
 int area() { return s_area; }

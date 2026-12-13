@@ -1724,11 +1724,20 @@ void draw(const View& v) {
 	const u32 t0 = timing::ticks();
 	struct Vis { Ped* p; float d; };
 	Vis vis[MAX];
+#ifdef GTASADS_ASMTEST
+	s_stats.inView = 0;
+#endif
 	int n = 0;
 	for (int i = 0; i < MAX; i++) {
 		Ped* p = pedAt(i);
 		if (!p) continue;
 		p->onScreen = onScreen(p->x, p->y, p->z + 1.0f, 1.2f);
+#ifdef GTASADS_ASMTEST
+		if (p->onScreen) {
+			const float dx = p->x - v.eyeX, dy = p->y - v.eyeY, dz = p->z - v.eyeZ;
+			if (dx * dx + dy * dy + dz * dz <= DRAW_DIST * DRAW_DIST) ++s_stats.inView;
+		}
+#endif
 		if (!p->onScreen || !pedmodel::ready(p->model)) continue;
 		const float dx = p->x - v.eyeX, dy = p->y - v.eyeY, dz = p->z - v.eyeZ;
 		const float d = hw_sqrtf(dx * dx + dy * dy + dz * dz);
@@ -1809,6 +1818,9 @@ void draw(const View& v) {
 	}
 	MATRIX_RESTORE = pedmodel::SLOT_VIEW;
 	pedmodel::endDraw();
+#ifdef GTASADS_ASMTEST
+	s_stats.readyInView = (uint16_t)n;
+#endif
 	s_stats.drawn = (uint16_t)drawn;
 	s_stats.drivers = (uint16_t)drivers;
 	s_stats.posed = (uint16_t)posed;

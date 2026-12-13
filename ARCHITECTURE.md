@@ -537,13 +537,19 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   One active job holds the builder, bounds and material cursors across frames. It checks
   the remaining streaming budget every 64 vertices during bounds calculation and every
   16 face groups during emission. The deadline is soft because final storage runs in one pass.
+  After the HUD, `world::finishFrame()` can resume an unfinished GX list for
+  up to 3 ms without file I/O. It starts only before scanline 136 and targets
+  line 144, leaving 48 lines before VBlank for completion and the GX flush.
   The buffer reserves the high end of SCRATCH across frames, leaving the low end available
   to scoped allocations. Oversized buffers fall back to STREAM. Slot eviction cancels the job.
   The compiler frees the source before allocating the final STREAM list. If fragmented,
   it can chain blocks of up to 4 KiB and send consecutive DMA transfers to the GX FIFO.
   A commit can evict at most two LRU slots. Failed source allocations defer retries for
-  up to eight frames unless a large enough block becomes available. The vertices also
-  produce a tighter model-space sphere for frustum culling once the list is ready (used
+  up to eight frames unless a large enough block becomes available. The eight
+  retry entries match full model IDs and replace the oldest on overflow.
+  Vehicle blobs and lists request map evictions for the actual allocation size.
+  The parsed vehicle view can request memory separately. World model vertices
+  also produce a tighter model-space sphere for frustum culling once the list is ready (used
   only when the original origin-centred radius overestimates the bound by more than 8 m).
 - **Culling**: `scan` runs in ITCM, reuses the original squared distance unless
   the tighter bound changes the center, and uses the hardware divider for the
@@ -593,6 +599,11 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   texture-read, list-compile, model-start and vblank-upload times in microseconds, with separate
   FAT seek/data times for the model and texture reads. The world update/draw/scan counters are
   32-bit so frames longer than 65 ms do not wrap.
+  The ASMTEST driving CSV counts in-frustum instance requests without a ready
+  model (`missing`) and the subset within 64 m of the model surface (`missingNear`).
+  These counts can include instances covered by an alternate LOD. The ASMTEST
+  summary also counts pedestrians within range and in view before checking
+  model readiness and polygon limits, so changes in scene load can be identified.
   Adding `-DGTASADS_GROVESHOT` alongside `-DGTASADS_FLICKERTEST` holds CJ at
   `(2495,-1664)` and captures `gtasads_grove_west.dscr` at frame 180 and
   `gtasads_grove_east.dscr` at frame 290 to check the houses behind Grove Street's fence.
@@ -1107,7 +1118,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - PERM is never freed: allocate there only once per boot (guard with a pointer, e.g. timecycle).
 - `mem::init` uses BlocksDS `reduceHeapSize()` to reserve SCRATCH, PERM and STREAM,
   leaving a separate 192 KB picolibc heap for stdio/FAT/libstdc++. `tlsf.cpp`
-  is portable and passed a 400k-op host stress test (git history); keep it portable.
+  is portable. If TLSF finds no fit in the rounded class or above, ordinary
+  allocations check up to four blocks in the original class before failing.
+  `tools/tests/tlsf_fit_test.cpp` covers a fit behind an undersized block
+  and 100,000 randomized operations, including aligned allocations.
 - Pool budgets for peds/vehicles/objects are already declared in `budget.h`, plus the world ones
   (`WORLD_*`: 192 model slots, 720 KB lists, 320 texture entries, 280 KB map VRAM (rest: vehicles), 96 sectors),
   collision `COL_CACHE_BYTES` 192 KB / `COL_NEAR_MAX` 48 (tag `col`).

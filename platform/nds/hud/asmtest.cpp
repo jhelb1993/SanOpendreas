@@ -176,6 +176,7 @@ static void rotationTest(FILE* out) {
 namespace world {
 void frustumTest(FILE*);
 void cacheTest(FILE*);
+extern u32 extraUs, extraDone, extraFailed;
 extern u32 slowestCompileUs, slowestModel, compileCount, compileFailures, compileSlices;
 extern u32 cacheHits, cacheMisses, cacheChecks, cacheErrors, cacheInvalidations;
 }
@@ -255,7 +256,7 @@ struct DriveFrame {
 	u32 steps, physicsUs, trafficUs, poses, poseUs, radarUs, uploadUs, uploadBytes;
 	u32 traffic, models, polys, inCar, colUs, playerUs, pedUs, statsUs, missionUs;
 	u32 compileCount, failures, slowestModel, slowestUs, evictions, reloads, slices, failReason, failBytes, largestFree;
-	u32 pedModelUs, pedPopUs, pedSpawnUs, pedTaskUs, pedPhysUs, pedLive;
+	u32 pedModelUs, pedPopUs, pedSpawnUs, pedTaskUs, pedPhysUs, pedLive, missing, missingNear;
 };
 static constexpr int firstDrive = 630, endDrive = 690;
 static DriveFrame driveFrames[endDrive - firstDrive];
@@ -268,6 +269,11 @@ static void profileDrive(int f, int car) {
 		last.frameUs = timerTicks2usec(video::presentTicks - tick);
 		last.blanks = video::presentVBlanks - blank;
 		last.cpuUs = timing::frameUs();
+		last.updateUs += world::extraUs;
+		last.compileUs += world::extraUs;
+		last.compileCount += world::extraDone;
+		last.failures += world::extraFailed;
+		last.slices += world::extraUs != 0;
 		last.waitUs = timerTicks2usec(video::waitTicks);
 		last.hudUs = timing::sectionUs(timing::SEC_HUD);
 	}
@@ -323,6 +329,8 @@ static void profileDrive(int f, int car) {
 		row.missionUs = chud::missionUs;
 		row.traffic = v.traffic;
 		row.models = w.drawn;
+		row.missing = w.missing;
+		row.missingNear = w.missingNear;
 		row.polys = renderer::polyCount();
 		row.inCar = car >= 0 && player::vehicleId() == car;
 	}
@@ -344,7 +352,7 @@ static void writeDriveProfile() {
 	FILE* out = fopen("fat:/gtasads_drive.csv", "w");
 	if (!out) return;
 	fprintf(out, "frame,frameUs,blanks,cpuUs,waitUs,renderUs,simUs,hudUs,audioUs,worldUs,scanUs,updateUs,sectorsUs,compileUs,"
-	             "reads,bytes,readUs,seeks,seekUs,steps,physicsUs,trafficUs,poses,poseUs,radarUs,uploadUs,uploadBytes,traffic,models,polys,inCar,colUs,playerUs,pedUs,statsUs,missionUs,compileCount,failures,slowestModel,slowestUs,evictions,reloads,slices,failReason,failBytes,largestFree,pedModelUs,pedPopUs,pedSpawnUs,pedTaskUs,pedPhysUs,pedLive\n");
+	             "reads,bytes,readUs,seeks,seekUs,steps,physicsUs,trafficUs,poses,poseUs,radarUs,uploadUs,uploadBytes,traffic,models,polys,inCar,colUs,playerUs,pedUs,statsUs,missionUs,compileCount,failures,slowestModel,slowestUs,evictions,reloads,slices,failReason,failBytes,largestFree,pedModelUs,pedPopUs,pedSpawnUs,pedTaskUs,pedPhysUs,pedLive,missing,missingNear\n");
 	int f = firstDrive;
 	for (const auto& r : driveFrames) {
 		fprintf(out, "%d", f++);
@@ -354,7 +362,7 @@ static void writeDriveProfile() {
 		                  r.uploadUs, r.uploadBytes, r.traffic, r.models, r.polys, r.inCar,
 		                  r.colUs, r.playerUs, r.pedUs, r.statsUs, r.missionUs, r.compileCount, r.failures,
 		                  r.slowestModel, r.slowestUs, r.evictions, r.reloads, r.slices, r.failReason, r.failBytes, r.largestFree,
-		                  r.pedModelUs, r.pedPopUs, r.pedSpawnUs, r.pedTaskUs, r.pedPhysUs, r.pedLive})
+		                  r.pedModelUs, r.pedPopUs, r.pedSpawnUs, r.pedTaskUs, r.pedPhysUs, r.pedLive, r.missing, r.missingNear})
 			fprintf(out, ",%lu", value);
 		fputc('\n', out);
 	}
@@ -395,7 +403,7 @@ void asmTest(int f) {
 	if (f == 690) input::debugHold(0);
 	profileDrive(f, car);
 
-	static u32 start, cpu, drawn, poses, poseUs, driving;
+	static u32 start, cpu, drawn, poses, poseUs, driving, inView, readyInView;
 	static u32 lastTick, lastVBlank, wait, peak, peakCpu, late, extra;
 #ifdef GTASADS_RADAR_BG2
 	static u32 frames, copies, ticksBG, deferred, overruns;
@@ -409,7 +417,7 @@ void asmTest(int f) {
 			start = lastTick = video::presentTicks;
 			lastVBlank = video::presentVBlanks;
 			wait = peak = peakCpu = late = extra = 0;
-			cpu = drawn = poses = poseUs = driving = 0;
+			cpu = drawn = poses = poseUs = driving = inView = readyInView = 0;
 #ifdef GTASADS_RADAR_BG2
 			frames = radar::bgFrames;
 			copies = radar::bgCopies;
@@ -443,6 +451,8 @@ void asmTest(int f) {
 		models += ws.drawn;
 		candidates += ws.candidates;
 		culled += ws.culledFrustum;
+		inView += peds::stats().inView;
+		readyInView += peds::stats().readyInView;
 		drawn += peds::stats().drawn;
 		poses += peds::stats().posed;
 		poseUs += peds::stats().poseUs;
@@ -459,6 +469,7 @@ void asmTest(int f) {
 		        elapsed / 60, cpu / 60, drawn, poses, poseUs, steps, vs.totalAwake - before.totalAwake,
 		        (vs.totalStepUs - before.totalStepUs) / count, (vs.totalQueryUs - before.totalQueryUs) / count,
 		        (vs.totalPairUs - before.totalPairUs) / count, driving, (int)mem::check());
+		fprintf(out, "pedestrians inView=%lu ready=%lu drawn=%lu\n", inView, readyInView, drawn);
 		fprintf(out, "pacing wait=%luus peak=%luus peakCpu=%luus late=%lu/60 extraVBlanks=%lu\n",
 		        timerTicks2usec(wait) / 60, timerTicks2usec(peak), peakCpu, late, extra);
 		const auto& up = subfb::uploads;

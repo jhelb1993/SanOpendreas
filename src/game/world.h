@@ -50,6 +50,9 @@ uint8_t detailFilter();
 bool detailVisible(int model);
 
 struct Stats {
+#ifdef GTASADS_ASMTEST
+	uint16_t missing, missingNear;
+#endif
 	uint16_t sectors, instances;    // loaded window
 	uint16_t candidates, drawn;     // in range / submitted last frame
 	uint16_t culledFrustum, culledBudget;
@@ -75,6 +78,7 @@ bool initStep();
 bool ready();
 // Sector window + model streaming (time-boxed). Once per in-game frame.
 void update(float x, float y);
+void finishFrame(); // optional GX work before the next VBlank
 void setArea(int area);
 int area();
 bool preloadAreaStep(float x, float y, float z);

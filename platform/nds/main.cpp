@@ -147,6 +147,7 @@ int main() {
 		if (s_state == AppState::INGAME && !FrontEndMenuManager.m_bMenuActive &&
 		    FrontEndMenuManager.m_bTexturesLoaded) closePauseMenu();
 
+		bool streamed = false;
 		video::beginFrame();
 		u32 t = timing::ticks();
 		if (FrontEndMenuManager.m_bMenuActive) {
@@ -222,6 +223,7 @@ int main() {
 						worldY = cv->pos[1] + wy;
 					}
 				}
+				streamed = true;
 				world::update(worldX, worldY);                    // velocity-led sectors + model streaming
 				if (!scene && world::area() == 0) veh::update();             // vehicle models, timers, audio
 				const u32 vb = timing::vblanks();
@@ -238,6 +240,7 @@ int main() {
 		t = timing::ticks();
 		hud::draw();
 		timing::setSection(timing::SEC_HUD, timing::usSince(t));
+		if (streamed) world::finishFrame();
 		timing::frameEnd();   // cpu = everything the frame did (3D + sim + HUD)
 		video::endFrame();
 		world::vblank();      // texture uploads while the 3D engine is idle

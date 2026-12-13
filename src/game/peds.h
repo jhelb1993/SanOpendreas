@@ -105,6 +105,7 @@ struct Stats {
 	uint8_t zoneType, weekend, slot;
 #ifdef GTASADS_ASMTEST
 	uint32_t modelUs, populationUs, spawnUs;
+	uint16_t inView, readyInView;
 #endif
 	uint32_t updateUs, drawUs;
 	uint32_t poseUs, taskUs, physUs;   // parts of drawUs / updateUs

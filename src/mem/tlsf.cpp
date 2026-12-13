@@ -145,6 +145,18 @@ void* Tlsf::alloc(size_t n, uint8_t tag) {
 	int fl, sl;
 	mapping(search, fl, sl);
 	Block* b = findSuitable(fl, sl);
+	// Rounding can skip the only usable block. Before triggering streaming
+	// evictions, probe the original class with a bounded IRQ-off cost.
+	if (!b && size >= SMALL) {
+		mapping(size, fl, sl);
+		Block* candidate = m_heads[fl][sl];
+		for (int i = 0; i < 4 && candidate; ++i, candidate = candidate->nextFree) {
+			if (sizeOf(candidate) >= size) {
+				b = candidate;
+				break;
+			}
+		}
+	}
 	if (!b) { m_failures++; return nullptr; }
 	removeFree(b);
 	split(b, size);
