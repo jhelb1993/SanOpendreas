@@ -1474,7 +1474,8 @@ int Vm::stepThread(Thread& t) {
 		float x = 0, y = 0, z = 0;
 		if (m_host) m_host->getCarPos(m_params[0].i, x, y, z);
 		const int h = m_host ? m_host->createChar(m_params[1].i, m_params[2].i, x + 1.2f, y, z) : 0;
-		if (h) m_host->taskEnterPassenger(h, m_params[0].i, 0, m_params[3].i);
+		// Creation has no timeout. The vehicle may still be streaming its seat layout.
+		if (h) m_host->taskEnterPassenger(h, m_params[0].i, -1, m_params[3].i);
 		storeGlobalOrLocalInt(h);
 		return 0;
 	}

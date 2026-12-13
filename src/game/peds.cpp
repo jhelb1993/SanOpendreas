@@ -1799,10 +1799,8 @@ void draw(const View& v, const Visible& visible) {
 		if (p.passengerCar) {
 			const veh::Vehicle* car = veh::get(p.passengerCar - 1);
 			if (!car || !vehmdl::ready(car->model)) continue;
-			const float* front = vehmdl::get(car->model)->seat;
-			// DVEH only stores the driver dummy. Approximate the rear bench.
-			const float seat[3] = { p.seat == 1 ? front[0] : -front[0],
-			                        front[1] - (p.seat ? 0.85f : 0.f), front[2] };
+			float seat[3];
+			if (!vehmdl::passengerPosition(*vehmdl::get(car->model), p.seat, seat)) continue;
 			s32 attached[12];
 			veh::attachMatrix(*car, seat, v.originX, v.originY, v.originZ, attached);
 			for (s32 x : attached) MATRIX_MULT4x3 = x;

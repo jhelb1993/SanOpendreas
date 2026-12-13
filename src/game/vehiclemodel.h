@@ -76,6 +76,8 @@ struct Model {
 	float wheelRadius[2];       // front, rear (IDE wheel scale / 2)
 	float wheelScale[2];        // geometry scale so the wheel mesh matches the IDE size
 	float seat[3];              // driver seat (ped_frontseat mirrored to the left)
+	float rearSeat[3];          // ped_backseat in model space
+	bool hasRearSeat;
 	float exhaust[3], engine[3];
 	// CVehicleModelInfo light dummies (right side; the left one is x mirrored,
 	// a centred one (bikes, boat_lights) is drawn once)
@@ -97,6 +99,35 @@ struct Model {
 	void* blob;                 // DMDL while loading
 	void* view;                 // mdl::Model* while loading
 };
+
+// SCM passenger indices exclude the driver. A centred driver's dummy has
+// no mirrored front passenger. A tandem seat behind it uses index zero.
+inline bool hasFrontPassenger(const Model& m) {
+	return m.seat[0] <= -0.05f || m.seat[0] >= 0.05f;
+}
+
+inline int passengerCount(const Model& m) {
+	if (!hasFrontPassenger(m)) return m.hasRearSeat ? 1 : 0;
+	return m.hasRearSeat ? 3 : 1;
+}
+
+inline int choosePassengerSeat(const Model& m, int requested, unsigned taken) {
+	const int count = passengerCount(m);
+	for (int i = 0; i < count; ++i)
+		if ((requested == -1 || requested == i) && !(taken & (1u << i))) return i;
+	return -1;
+}
+
+inline bool passengerPosition(const Model& m, int seat, float out[3]) {
+	const int count = passengerCount(m);
+	if (seat < 0 || seat >= count) return false;
+	const bool front = seat == 0 && hasFrontPassenger(m);
+	const float* pos = front ? m.seat : m.rearSeat;
+	out[0] = front || seat == 1 ? -pos[0] : pos[0];
+	out[1] = pos[1];
+	out[2] = pos[2];
+	return true;
+}
 
 void init();
 // Starts (or references) the model of vehdata record `vehIndex`. -1 if no slot.

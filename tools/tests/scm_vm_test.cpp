@@ -162,6 +162,7 @@ static void testCoreLanguage() {
 
 static void testPassenger() {
 	struct PassengerHost : MockHost {
+		int createChar(int, int, float, float, float) override { return 100; }
 		int car = 0;
 		void taskEnterPassenger(int actor, int vehicle, int timeout, int seat) override {
 			assert(actor == 100 && vehicle == 3 && timeout == -1 && seat == 0);
@@ -192,6 +193,9 @@ static void testPassenger() {
 	b.op(0x05CD); b.pI8(100); b.pI8(3);
 	check(100, 3, 28, true);
 	b.op(0x03C0); b.pI8(100); b.pGlobal(32);
+	b.op(0x01C8); b.pI8(3); b.pI8(4); b.pI8(7); b.pI8(0); b.pGlobal(36);
+	check(100, 3, 40);
+	b.op(0x05CD); b.pI8(100); b.pI8(3);
 	b.op(0x004E);
 	scm::Vm vm;
 	vm.setHost(&host);
@@ -202,7 +206,8 @@ static void testPassenger() {
 	assert(vm.globalInt(0) == 0 && vm.globalInt(4) == 1 && vm.globalInt(8) == 0 && vm.globalInt(12) == 0);
 	assert(vm.globalInt(16) == 1 && vm.globalInt(20) == 0 && vm.globalInt(24) == 3);
 	assert(vm.globalInt(28) == 1 && vm.globalInt(32) == 0 && host.car == 0);
-	puts("  [PASS] scripted passenger entry, car checks and exit");
+	assert(vm.globalInt(36) == 100 && vm.globalInt(40) == 1);
+	puts("  [PASS] scripted passenger creation, entry, car checks and exit");
 }
 
 static void testMissionLocals() {

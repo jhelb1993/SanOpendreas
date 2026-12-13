@@ -416,11 +416,16 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   later mission can reuse the same slot. Streaming starts on model request.
   Mission cleanup and save loads clear the bindings.
 - **Script passengers**. The SCM host tracks one car handle and seat per
-  mission NPC. `0x05CA` seats the actor immediately and `0x05CD` places
-  them beside the car. Entry currently skips the approach, animation and
-  timeout. Seat -1 picks a free slot from 0..2. Seat 0 mirrors the driver
-  dummy and the two rear positions use an estimated 0.85 m offset. The
-  host does not yet distinguish body-specific passenger capacities.
+  mission NPC. `0x05CA` waits for the vehicle model within the script timeout
+  before assigning a seat. A negative timeout waits indefinitely, including
+  creation via `0x01C8`. Leaving, clearing tasks or releasing the car cancels pending entry. Approach and
+  door animations are pending. `0x05CD` places the actor beside the seat row.
+  Seat -1 picks the first free position. The loader reads `ped_frontseat`
+  and `ped_backseat` from the DMDL frame hierarchy. An off-centre driver
+  gets a mirrored passenger seat (0) and a rear dummy adds left (1) and
+  right (2) positions. For centred drivers (within 5 cm), only a rear
+  dummy provides a passenger position (0). This covers up to three
+  passengers, without special layouts for buses or other large vehicles.
   `0x00DB` checks the requested car for either CJ or an NPC. An off-world
   passenger can participate in the script while their model streams.
   Resident passengers use the vehicle transform and the existing ped
@@ -793,7 +798,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   handlebars (steer), wheel_front / wheel_rear (bike wheel spin), moving/static_rotor(2) (heli; moving_* shown
   above 60% rotor speed, static_* below), moving/static_prop(2), rudder, elevator(_l/_r), aileron_l/r. Rotors and
   props are left out of the body bounds. Dummies: wheels (bikes: wheel_front / wheel_rear frames), ped_frontseat
-  (driver = mirrored x), engine, exhaust, headlights / taillights / boat_lights (corona positions).
+  (driver = mirrored x), ped_backseat, engine, exhaust, headlights / taillights / boat_lights (corona positions).
 - **Physics** (`game/vehphys.cpp`, fixed point `game/fx.h`: Q8.24 `fx::q` for velocities / axes / offsets /
   coefficients, world positions Q24 in s64; `normalise` divides per component (1/len overflows for force vectors);
   sin/cos Taylor, asin A&S, ln/exp for the flying resistance powers; hardware divider / sqrt). Every force is per

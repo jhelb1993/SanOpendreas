@@ -455,6 +455,7 @@ static bool finishLoad(Model& m) {
 		else if (!strcmp(n, "wheel_rf_dummy")) wheelFrame[WHEEL_FR] = i;
 		else if (!strcmp(n, "wheel_rb_dummy")) wheelFrame[WHEEL_RR] = i;
 		else if (!strcmp(n, "ped_frontseat")) { m.seat[0] = -p[0]; m.seat[1] = p[1]; m.seat[2] = p[2]; }
+		else if (!strcmp(n, "ped_backseat")) { memcpy(m.rearSeat, p, sizeof m.rearSeat); m.hasRearSeat = true; }
 		else if (!strcmp(n, "exhaust")) memcpy(m.exhaust, p, 12);
 		else if (!strcmp(n, "engine")) memcpy(m.engine, p, 12);
 		else if (!strcmp(n, "headlights") || (!strcmp(n, "boat_lights") && !m.hasHead)) { memcpy(m.headlight, p, 12); m.hasHead = true; }
