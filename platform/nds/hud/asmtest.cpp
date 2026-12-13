@@ -175,7 +175,8 @@ static void rotationTest(FILE* out) {
 
 namespace world {
 #ifdef GTASADS_PREDICTTEST
-extern bool disablePrediction;
+extern bool disablePrediction, legacyLod;
+extern u32 lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
 #endif
 void frustumTest(FILE*);
 void cacheTest(FILE*);
@@ -405,6 +406,10 @@ void asmTest(int f) {
 	if (f == 610) input::debugHold(KEY_UP);
 #ifdef GTASADS_PREDICTTEST
 	if (f == 1) {
+		if (FILE* flag = fopen("fat:/gtasads_legacy_lod.txt", "r")) {
+			world::legacyLod = true;
+			fclose(flag);
+		}
 		if (FILE* flag = fopen("fat:/gtasads_no_prediction.txt", "r")) {
 			world::disablePrediction = true;
 			fclose(flag);
@@ -414,7 +419,10 @@ void asmTest(int f) {
 	if (f >= 610 && f <= 890) {
 		static u32 missing, near, frames, peak, driving, initial, cpuTotal;
 		const auto& w = world::stats();
-		if (f == 610) initial = timing::vblanks();
+		if (f == 610) {
+			initial = timing::vblanks();
+			world::lodSamples = world::lodMissing = world::lodGaps = world::lodDraws = world::lodOverflow = 0;
+		}
 		if (f > 610) {
 			missing += w.missing;
 			near += w.missingNear;
@@ -425,6 +433,8 @@ void asmTest(int f) {
 		}
 		if (f == 890) {
 			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+				fprintf(out, "legacy=%d samples=%lu missingBoth=%lu gaps=%lu lodDraws=%lu overflow=%lu\n",
+				        world::legacyLod, world::lodSamples, world::lodMissing, world::lodGaps, world::lodDraws, world::lodOverflow);
 				fprintf(out, "enabled=%d ", !world::disablePrediction);
 				fprintf(out, "frames=%lu driving=%lu vblanks=%lu cpu=%lu peak=%lu missing=%lu near=%lu "
 				        "starts=%lu used=%lu ready=%lu bytes=%lu pos=%.1f,%.1f heap=%d\n",

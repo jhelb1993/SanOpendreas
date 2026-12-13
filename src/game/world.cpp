@@ -493,6 +493,13 @@ static Prediction ahead;
 static int leadDx, leadDy;
 #ifdef GTASADS_PREDICTTEST
 bool disablePrediction;
+bool legacyLod;
+// Keep the actual LOD instances so coverage is measured after polygon culling.
+static const Inst* lodProbe[WORLD_VISIBLE_MAX];
+static int probeCount;
+uint32_t lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
+#else
+static constexpr bool legacyLod = false;
 #endif
 
 static void dropPrediction() {
@@ -1266,10 +1273,20 @@ static bool sameView(const Cam& c, uint8_t hidden) {
 }
 
 // Linked model readiness can change during streaming even with a fixed camera.
-static inline bool skipLinked(const Inst& in, int32_t d2, int32_t sw) {
-	if (!sw || (in.lodSwitch & 0x8000) || in.linkedModel >= s_hdr.numModels || d2 < sw * sw) return false;
+static __attribute__((noinline)) bool skipDistantHd(const Inst& in) {
 	const uint16_t linked = s_slotOf[in.linkedModel];
-	return linked == NONE || s_slots[linked].state == SLOT_READY;
+	if (linked != NONE && s_slots[linked].state == SLOT_READY) return true;
+	if (legacyLod) return linked == NONE;
+	// Keep resident HD until its fallback arrives. Only start a distant
+	// HD load when the linked LOD failed.
+	const uint16_t hd = s_slotOf[in.model];
+	if (hd != NONE && s_slots[hd].state == SLOT_READY) return false;
+	return linked == NONE || s_slots[linked].state != SLOT_FAILED;
+}
+
+static inline bool skipLinked(const Inst& in, int32_t d2, int32_t sw) {
+	return sw && !(in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels &&
+	       d2 >= sw * sw && skipDistantHd(in);
 }
 
 template<bool direct = false, int stride = 1, class Visit>
@@ -1340,6 +1357,29 @@ static void checkCache(const Cam& c, uint8_t hidden) {
 }
 #endif
 
+// Only missing LOD models need this calculation. Keep it out of ITCM.
+static __attribute__((noinline)) int32_t lodPriority(const Inst& in, int32_t d2, int32_t sw, int32_t want) {
+	const uint16_t hd = s_slotOf[in.linkedModel];
+	const bool ready = hd != NONE && s_slots[hd].state == SLOT_READY;
+	if (legacyLod) {
+		if (d2 < sw * sw && !ready && (hd == NONE || s_slots[hd].state != SLOT_FAILED)) {
+			const ModelLite& detail = s_models[in.linkedModel];
+			const int32_t reach = std::min<int32_t>(0x6000, std::max<int32_t>(detail.drawDist * 16, sw) + detail.radius * 16);
+			if (d2 < reach * reach) want += 48 * 16;
+		}
+	} else if (ready && d2 < sw * sw && hdDrawnFor(in)) {
+		// A drawn HD counterpart covers this instance. Keep the LOD
+		// eligible but spend this frame's budget on holes first.
+		want += 48 * 16;
+	} else if (!ready && d2 < (48 * 16) * (48 * 16) &&
+	           (hd == NONE || s_slots[hd].state != SLOT_FAILED)) {
+		want += 48 * 16;
+	} else if (want > 32 * 16) {
+		want = std::max<int32_t>(32 * 16, want - 32 * 16);
+	}
+	return want;
+}
+
 // The moving path stays in ITCM. Only build a list once a view repeats.
 template<bool cached>
 static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t hidden) {
@@ -1347,6 +1387,9 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 	s_numWant = 0;
 #ifdef GTASADS_ASMTEST
 	s_stats.missing = s_stats.missingNear = 0;
+#endif
+#ifdef GTASADS_PREDICTTEST
+	probeCount = 0;
 #endif
 	uint16_t candidates = 0, culled = 0;
 	auto visit = [&](const Inst& in, int32_t d2, bool inView) __attribute__((always_inline)) {
@@ -1357,6 +1400,12 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		}
 		candidates++;
 		const uint16_t si = s_slotOf[in.model];
+#ifdef GTASADS_PREDICTTEST
+		if (inView && c.frustum && (in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels) {
+			if (probeCount < WORLD_VISIBLE_MAX) lodProbe[probeCount++] = &in;
+			else ++lodOverflow;
+		}
+#endif
 		int32_t visRad = rad;
 		int64_t visD2 = d2;
 		if (inView && c.frustum && si != NONE && s_slots[si].state == SLOT_READY &&
@@ -1405,15 +1454,8 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 				const int future = d2 + leadDx * leadDx + leadDy * leadDy - 2 * (x * leadDx + y * leadDy);
 				if (future < d2) want = std::max<int32_t>(32 * 16, (int)sqrt32(future) - rad);
 			}
-			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels && d2 < sw * sw &&
-			    (s_slotOf[in.linkedModel] == NONE ||
-			     (s_slots[s_slotOf[in.linkedModel]].state != SLOT_READY &&
-			      s_slots[s_slotOf[in.linkedModel]].state != SLOT_FAILED))) {
-				const ModelLite& hd = s_models[in.linkedModel];
-				const int32_t hdDistance = (hd.drawDist * 16 > sw ? hd.drawDist * 16 : sw) + hd.radius * 16;
-				const int32_t hdReach = hdDistance < 0x6000 ? hdDistance : 0x6000;
-				if (d2 < hdReach * hdReach) want += 48 * 16;
-			}
+			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels)
+				want = lodPriority(in, d2, sw, want);
 			addWant(in.model, want);
 			return;
 		}
@@ -2061,11 +2103,15 @@ void draw(const DrawView& v) {
 			Slot& s = s_slots[vi.slot];
 			const uint16_t hd = lod && in.linkedModel < s_hdr.numModels ? s_slotOf[in.linkedModel] : NONE;
 			const bool fallback = hd != NONE && s_slots[hd].state == SLOT_READY;
+			// Small linked LODs can fill remaining space without displacing
+			// the foreground. Keep the full-triangle hardware limit below.
+			const bool cheapLod = !legacyLod && lod && in.linkedModel < s_hdr.numModels && s.tris <= 96;
+			const int margin = vi.wasDrawn ? 0 : cheapLod ? 48 : fallback ? 96 : NEW_MARGIN;
 			// backface culling removes roughly half of a closed model; a model that
 			// was not on screen last frame only comes in with room to spare, so the
 			// set at the edge of the budget does not flip every frame
 			const bool budgetOk = vi.inside ? (polys < budget - 64) :
-			                      (polys + s.tris / 2 + (vi.wasDrawn ? 0 : fallback ? 96 : NEW_MARGIN) <= budget &&
+			                      (polys + s.tris / 2 + margin <= budget &&
 			                       polys + s.tris <= 2048 - 64);
 			if (!budgetOk) {
 				dropped++;
@@ -2104,6 +2150,20 @@ void draw(const DrawView& v) {
 	GFX_TEX_FORMAT = 0;
 	GFX_PAL_FORMAT = 0;
 	glBindTexture(0, 0);
+#ifdef GTASADS_PREDICTTEST
+	for (int i = 0; i < probeCount; ++i) {
+		const Inst& in = *lodProbe[i];
+		const auto ready = [](uint16_t model) {
+			const uint16_t slot = s_slotOf[model];
+			return slot != NONE && s_slots[slot].state == SLOT_READY;
+		};
+		++lodSamples;
+		lodMissing += !ready(in.model) && !ready(in.linkedModel);
+		const bool drawnLod = wasDrawn(&in);
+		lodDraws += drawnLod;
+		lodGaps += !drawnLod && !hdDrawnFor(in);
+	}
+#endif
 	s_stats.drawn = drawn;
 	s_stats.culledBudget = dropped;
 	s_stats.polysAfter = (uint16_t)polys;

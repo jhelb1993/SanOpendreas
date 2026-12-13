@@ -475,9 +475,13 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   products because their offsets can exceed the signed halfword range.
   When the visible array is full, its least important
   entry is replaced instead of discarding subsequently scanned nearby instances. Not-loaded
-  models in the camera frustum go to an 8-entry nearest-first want list (nearby HD
-  models precede their LOD counterparts while loading; a LOD is requested without
-  that delay once its HD is ready but may not draw). Drawn instances and those
+  models in the camera frustum go to an 8-entry nearest-first want list.
+  A linked LOD gets a 48 m penalty if its HD drew at the same position last
+  frame inside the switch distance, or if the center is within 48 m and HD
+  is still needed and has not failed. Other linked LODs move up by up to
+  32 m without overtaking foreground requests inside 32 m. Beyond the
+  switch, resident HD stays eligible until the LOD is ready. A new distant
+  HD load starts only if the LOD failed. Drawn instances and those
   visible within 64 m are protected from LRU. The off-screen margin is 40 m.
 - **Driving lookahead**: the sector center leads the vehicle by 0.6 s (35 m cap).
   Steering biases the model search toward the turn. Outside the first 32 m,
@@ -580,7 +584,8 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   polygon budget yields up to 320 estimated polygons so they can draw after it;
   no reserve is made when there are no eligible actors. A model is skipped when the hardware polygon count +
   tris/2 passes `dbg::opts.worldPolys` (+ `NEW_MARGIN` 192 for instances not drawn last frame,
-  reduced to 96 for a LOD backing up a ready but undrawn HD model);
+  reduced to 48 for linked LODs of up to 96 triangles and to 96 for larger
+  LODs backing up a ready but undrawn HD model);
   a separate worst-case full-triangle check reserves 64 of the hardware's 2048 polygon
   slots so a model cannot overflow the GX polygon RAM when backface culling removes few faces.
   The budget drops what looks smallest and the drawn set has hysteresis; movement can
@@ -1374,6 +1379,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   and `heap` before comparing totals. `used` counts predictions claimed by the
   visible queue. `ready` counts complete DMDL reads at that point. Model parsing,
   texture loading and GX compilation can still be pending.
+  To compare LOD policies, keep prediction enabled in both profiles and place
+  an empty `gtasads_legacy_lod.txt` in the control SD root. Check `legacy` and
+  verify `overflow=0`. Each linked LOD in the coarse frustum contributes one
+  sample per frame. Divide `missingBoth` (neither model ready) and `gaps`
+  (neither instance submitted) by `samples`. The latter includes tighter
+  culling and polygon budget skips, so it can overstate visible holes.
 - DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
   Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
   animation or radar path independently. After frame 690,
