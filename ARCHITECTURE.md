@@ -886,7 +886,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   a 12×12 pointer table with RGB15 texels at offset zero in each tile.
   Unsigned local coordinates detect tile exits in either direction. Missing
   tiles use the sea color. Host builds and `GTASADS_RADAR_CPP` use C++.
-  The [affine radar experiment](SPEED.md#affine-radar-evaluation) models a
+  The affine radar experiment  models a
   128×128 sub BG2 in the unused 32 KiB after the visible BG3 rows. A single
   matrix changes sampling at tile and color boundaries. The game keeps BG3
   as the sole HUD bitmap and blends icons over the map in RAM.
@@ -1319,8 +1319,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   and 16-byte key strides. PC keeps the C++ interpolation.
 - DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
   Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
-  animation or radar path independently. See `SPEED.md` for the pre-optimization
-  comparison. After frame 690,
+  animation or radar path independently. After frame 690,
   interrupt melonDS with SIGINT and inspect `gtasads_matrix.txt` and
   `gtasads_asm.txt` in the profile's SD root. The former compares 1024 matrices
   and 2053 quaternion cases and times 128 calls (best of eight batches).
