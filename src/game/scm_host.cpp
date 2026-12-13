@@ -993,7 +993,9 @@ void drawWorldEffects(float ox, float oy, float oz) {
 		const float dx = sp.x - ox, dy = sp.z - oz, dz = -(sp.y - oy);
 		if (dx * dx + dz * dz > 60.0f * 60.0f) continue;
 		const float r = sp.radius > 3.5f ? 3.5f : sp.radius;
-		drawRing(dx, dy, dz, r, 1.6f, RGB15(31, 4, 4), 16, id++);
+		// Keep the service marker below CJ's knees in tight shop cameras.
+		const float height = entryexits::insideMissionEntrance() ? 0.18f : 1.6f;
+		drawRing(dx, dy, dz, r, height, RGB15(31, 4, 4), 16, id++);
 	}
 	// Glowing pickup beacons (gold/green spinning diamond ring)
 	for (const ScriptPickup& pk : s_pickups) {

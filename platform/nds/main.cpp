@@ -202,13 +202,15 @@ int main() {
 					}
 				}
 				col::update(colX, colY, colZ);        // collision near list + streaming
+				// Player simulation consumes button edges on its first fixed step.
+				const bool interact = (in.down & input::INTERACT) && scm_host::controlOn();
 				if (!scene && !missions::busy()) {
 					const u32 pt = timing::ticks();
 					player::update(scm_host::controlOn());
 					timing::setSection(timing::SEC_PLAYER, timing::usSince(pt));
 				}
 				if (!scene) {
-					missions::update();
+					missions::update(interact);
 					scm_host::update();
 					weaponmodel::update();
 				}

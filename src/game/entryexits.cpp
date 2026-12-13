@@ -22,6 +22,7 @@ static bool s_unlocked;
 enum Phase : uint8_t { IDLE, ENTER, FADE_OUT, PRELOAD, FADE_IN };
 static Phase s_phase;
 static int s_outside = -1, s_wait;
+static int s_missionDoor = -1;
 static bool s_armed = true;
 static bool s_reverting;
 static uint8_t s_failed[128];
@@ -56,6 +57,14 @@ static bool inRange(const Entry& e, float x, float y, float z) {
 }
 
 static bool scriptAllows(int i, const Entry& e) {
+	// Shared interiors must still let CJ leave if scripts lock the store.
+	if (s_outside >= 0 && s_entries[s_outside].link == i && e.sourceArea) return true;
+	if (!e.sourceArea && e.timeOn != e.timeOff) {
+		const unsigned hour = player::g_clockH;
+		if (e.timeOn < e.timeOff ? (hour < e.timeOn || hour >= e.timeOff)
+		                         : (hour < e.timeOn && hour >= e.timeOff)) return false;
+	}
+	if (i == s_missionDoor) return true;
 	if (i >= 0 && i < 512) {
 		if (s_scriptOff[i >> 3] & (1u << (i & 7))) return false;
 		if (s_scriptOn[i >> 3] & (1u << (i & 7))) return true;
@@ -142,6 +151,7 @@ static void start(int i) {
 }
 
 bool init() {
+	s_missionDoor = -1;
 	s_unlocked = false;
 	s_phase = IDLE;
 	s_outside = -1;
@@ -156,6 +166,7 @@ bool init() {
 }
 
 void reset() {
+	s_missionDoor = -1;
 	s_unlocked = false;
 	s_phase = IDLE;
 	s_armed = true;
@@ -179,12 +190,31 @@ void exportSaveState(int16_t& outsideIdx, uint8_t on[64], uint8_t off[64]) {
 	memcpy(off, s_scriptOff, 64);
 }
 void importSaveState(int16_t outsideIdx, const uint8_t on[64], const uint8_t off[64]) {
+	s_missionDoor = -1;
+	s_armed = true;
 	s_outside = outsideIdx >= 0 && outsideIdx < (int)s_count ? outsideIdx : -1;
 	memcpy(s_scriptOn, on, 64);
 	memcpy(s_scriptOff, off, 64);
 	s_anyScriptOn = false;
 	for (uint8_t b : s_scriptOn) if (b) { s_anyScriptOn = true; break; }
 }
+// Scoped override for one storefront. Never serialize it with SCM 07FB flags.
+void setMissionEntrance(const char* name, float x, float y) {
+	s_missionDoor = -1;
+	if (!name) return;
+	for (int i = 0; i < s_count; ++i) {
+		const Entry& e = s_entries[i];
+		if (e.sourceArea || strncmp(e.name, name, 8) || fabsf(e.entrance[0] - x) > 0.5f ||
+		    fabsf(e.entrance[1] - y) > 0.5f) continue;
+		s_missionDoor = i;
+		s_failed[i >> 3] &= ~(1u << (i & 7));
+		break;
+	}
+}
+bool insideMissionEntrance() {
+	return s_missionDoor >= 0 && s_outside == s_missionDoor && world::area() != 0 && s_phase == IDLE;
+}
+
 void setScriptEnabled(const char* name, bool enable) {
 	if (!s_entries || !name || !name[0]) return;
 	for (int i = 0; i < s_count && i < 512; i++) {
@@ -201,6 +231,7 @@ void setScriptEnabled(const char* name, bool enable) {
 		}
 		if (!match) continue;
 		if (enable) {
+			s_failed[i >> 3] &= ~(1u << (i & 7));
 			s_scriptOn[i >> 3] |= (uint8_t)(1u << (i & 7));
 			s_scriptOff[i >> 3] &= (uint8_t)~(1u << (i & 7));
 			s_anyScriptOn = true;
@@ -221,15 +252,16 @@ bool busy() { return s_phase != IDLE; }
 
 bool update() {
 	if (s_phase == IDLE) {
-		if (!world::ready() || (!s_unlocked && !s_anyScriptOn && !missions::completed())) return true;
+		if (!world::ready() || (!s_unlocked && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed())) return true;
 		const player::State& p = player::g;
 		if (!s_armed) {
 			const float dx = p.x - s_rearmPos[0], dy = p.y - s_rearmPos[1];
-			s_armed = dx * dx + dy * dy >= 3.5f * 3.5f || fabsf(p.z - s_rearmPos[2]) >= 2.5f;
+			const float distance = s_missionDoor >= 0 ? 0.75f : 3.5f;
+			s_armed = dx * dx + dy * dy >= distance * distance || fabsf(p.z - s_rearmPos[2]) >= 2.5f;
 			if (!s_armed) return true;
 		}
 		const int i = closest(p.x, p.y, p.z, false);
-		if (i >= 0 && !p.inVehicle && p.health > 0.0f) start(i);
+		if (i >= 0 && player::vehicleId() < 0 && !p.inVehicle && p.health > 0.0f) start(i);
 		return s_phase == IDLE;
 	}
 	input::consumeEdges();
@@ -274,8 +306,9 @@ bool update() {
 			s_wait = FADE_FRAMES;
 		} else if (s_wait > 600 && !s_reverting) {
 			logging::message("Entry %d: area %d not ready; returning", s_from, s_dstArea);
-			if (s_from >= 0) s_failed[s_from >> 3] |= 1u << (s_from & 7);
+			if (s_from >= 0 && s_srcArea == 0 && s_from != s_missionDoor) s_failed[s_from >> 3] |= 1u << (s_from & 7);
 			s_outside = s_prevOutside;
+			memcpy(s_rearmPos, s_src, sizeof s_rearmPos);
 			s_virtual = false;
 			s_reverting = true;
 			world::setArea(s_srcArea);
@@ -288,14 +321,14 @@ bool update() {
 		if (s_wait <= 0) {
 			s_phase = IDLE;
 			s_wait = 0;
-			if (s_dstArea == 0) s_outside = -1;
+			if (world::area() == 0) s_outside = -1;
 		}
 	}
 	return false;
 }
 
 bool marker(Marker& out) {
-	if ((!s_unlocked && !s_anyScriptOn && !missions::completed()) || s_phase != IDLE || !s_armed) return false;
+	if ((!s_unlocked && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed()) || s_phase != IDLE || !s_armed) return false;
 	const player::State& p = player::g;
 	const int i = closest(p.x, p.y, p.z, true);
 	if (i < 0) return false;

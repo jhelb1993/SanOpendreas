@@ -116,6 +116,7 @@ static Part s_parts[NUM_PARTS];
 static mdl::Model* s_skel;        // vest.dff parsed view: the shared skeleton
 static void* s_skelBlob;
 static tex::Texture* s_torsoTex;
+static tex::Texture* s_highFade;
 static int s_loadStep;
 
 static constexpr int SLOTS = 4;
@@ -302,6 +303,8 @@ void shutdown() {
 		if (p.tex && p.tex != s_torsoTex) tex::unload(p.tex);
 		p = {};
 	}
+	if (s_highFade) tex::unload(s_highFade);
+	s_highFade = nullptr;
 	if (s_torsoTex) tex::unload(s_torsoTex);
 	s_torsoTex = nullptr;
 	mdl::free(s_skel);
@@ -357,7 +360,7 @@ static const char* const k_resident[] = {
 	"gunmove_fwd", "gunmove_bwd", "gunmove_l", "gunmove_r",
 };
 static constexpr int NUM_RESIDENT = sizeof(k_resident) / sizeof(k_resident[0]);
-static constexpr int STEP_PIN = NUM_PARTS + 1;
+static constexpr int STEP_PIN = NUM_PARTS + 2;
 static constexpr int STEP_FINAL = STEP_PIN + NUM_RESIDENT;
 
 bool initStep() {
@@ -372,6 +375,14 @@ bool initStep() {
 			s_loadStep = STEP_FINAL + 1;   // no skeleton: give up, draw nothing
 			return true;
 		}
+	} else if (s_loadStep == NUM_PARTS + 1) {
+		// Both styles use head.dff. Its display list stores UVs in texels.
+		mem::Scratch scratch;
+		const auto* face = s_parts[1].tex;
+		const auto* fade = findOrFirst(loadTemp(scratch, "highfade.txd"), "face");
+		if (face && fade && face->w == fade->width && face->h == fade->height)
+			s_highFade = tex::load(fade, tex::GROUP_GAME);
+		if (!s_highFade) hud::log("cj highfade unavailable");
 	} else if (s_loadStep < STEP_FINAL) {
 		s_pedBlock = animstore::findBlock("ped");
 		const char* name = k_resident[s_loadStep - STEP_PIN];
@@ -873,7 +884,8 @@ static void drawPose(const m4x3* entity, float x, float y, float z, float headin
 			glMultMatrix4x3((const m4x3*)p.invBone[k]);
 			glStoreMatrix(SLOT_TOP - k);
 		}
-		glBindTexture(GL_TEXTURE_2D, p.tex ? p.tex->id : 0);
+		const auto* skin = i == 1 && player::g.highFade && s_highFade ? s_highFade : p.tex;
+		glBindTexture(GL_TEXTURE_2D, skin ? skin->id : 0);
 		gx::callList(p.list);
 		s_vertCount += p.verts;
 	}

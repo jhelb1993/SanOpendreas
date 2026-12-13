@@ -36,6 +36,7 @@ void asmTest(int f);
 #include "game/scm_host.h"
 #include "game/weaponmodel.h"
 #include "game/world.h"
+#include "game/entryexits.h"
 #include "platform/save.h"
 #include "game/vehicle.h"
 #include "game/vehicledata.h"
@@ -822,7 +823,7 @@ static void swimSaveTest(int f) {
 #if defined(GTASADS_DEBUG) && defined(GTASADS_CAMPAIGNTEST)
 // Isolated post-Smoke autosave. Exercise the normal marker, never force an IP.
 static void campaignTest(int f) {
-	if (f < 60 || f > 1200) return;
+	if (f < 60 || f > 2200) return;
 	if (cutscene::active() && cutscene::elapsed() >= 45) cutscene::stop();
 	static int last = -1, since, attempts, reloads;
 	const int stage = missions::objective();
@@ -832,10 +833,11 @@ static void campaignTest(int f) {
 	const int car = vm.globalInt(0x224);
 	if (last != state || f % 90 == 0) {
 		if (FILE* out = fopen("fat:/gtasads_campaign.txt", f == 60 ? "w" : "a")) {
-			fprintf(out, "f=%d state=%d control=%d cash=%d respect=%u car=%d rider=%d threads=%u heap=%d unknown=%lu reloads=%d\n",
+			fprintf(out, "f=%d state=%d control=%d cash=%d respect=%u car=%d rider=%d threads=%u heap=%d unknown=%lu reloads=%d area=%d fade=%d xyz=%.1f,%.1f,%.1f %s\n",
 			        f, state, scm_host::controlOn(), player::g.money, player::g.missionRespect,
 			        host.doesCarExist(1), host.doesCharExist(100), vm.stats().activeThreads,
-			        (int)mem::check(), (unsigned long)vm.stats().unknownOpcodes, reloads);
+			        (int)mem::check(), (unsigned long)vm.stats().unknownOpcodes, reloads, world::area(),
+			        player::g.highFade, player::g.x, player::g.y, player::g.z, missions::instruction());
 			fclose(out);
 		}
 	}
@@ -854,8 +856,23 @@ static void campaignTest(int f) {
 			veh::positionCutscene(id, state == 23 ? 2077.84f : 2473.88f, state == 23 ? -1792.59f : -1692.81f,
 			                      13.4f, v->right, v->fwd, v->up);
 	}
-	if (age == 12 && state == 24) player::teleport(2072.11f, -1793.8f, 13.5f, 0);
-	if (age == 12 && state == 25) player::teleport(2102.21f, -1806.65f, 13.5f, 0);
+	if (state == 24 || state == 25) {
+		static int insideFrames;
+		const bool hair = state == 24;
+		if (age == 12) {
+			insideFrames = 0;
+			if (hair) player::teleport(2070.86f, -1793.84f, 12.66f, 0);
+			else player::teleport(2105.32f, -1806.49f, 12.69f, 0);
+		}
+		if (world::area() == (hair ? 2 : 5) && !entryexits::busy()) {
+			++insideFrames;
+			const float x = hair ? 411.63f : 372.35f, z = hair ? 1000.8f : 1000.45f;
+			if (insideFrames == 20) player::teleport(hair ? 413.64f : 372.f, hair ? -19.94f : -120.1f, z, 0);
+			if (insideFrames == 50) input::debugHold(KEY_Y);
+			if (insideFrames == 53) input::debugHold(0);
+			if (insideFrames == 75) player::teleport(x, hair ? -23.33f : -133.55f, z, 0);
+		}
+	}
 	if (state == 30 && reloads < 2 && age % 30 == 15 && missions::loadSlot(0)) ++reloads;
 }
 #endif

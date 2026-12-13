@@ -10,6 +10,7 @@ static constexpr uint32_t MAGIC = 0x53494d47; // 'GMIS'
 static constexpr uint16_t VERSION_V2 = 2;
 static constexpr uint16_t VERSION_V3 = 3;
 static constexpr uint16_t VERSION_V4 = 4;
+static constexpr uint16_t VERSION_V5 = 5;
 
 struct RecordV2 {
 	uint32_t magic;
@@ -49,7 +50,7 @@ struct RecordV4 {
 	int32_t money;
 	float x, y, z, heading;
 	uint8_t area, clockH, clockM, clockDay;
-	uint8_t clockMonth, wantedLevel, equippedSlot, pad0;
+	uint8_t clockMonth, wantedLevel, equippedSlot, highFade; // reserved in v4
 	uint16_t health, armour;
 	int16_t outsideEntry;
 	uint16_t pad2;
@@ -141,7 +142,7 @@ ReadStatus read(Progress& out, int slot) {
 	if (n == sizeof(RecordV4)) {
 		RecordV4 r{};
 		memcpy(&r, buf, sizeof r);
-		if (r.magic != MAGIC || r.version != VERSION_V4 || r.passed > 150 ||
+		if (r.magic != MAGIC || (r.version != VERSION_V4 && r.version != VERSION_V5) || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
 		    r.clockH >= 24 || r.clockM >= 60 || r.numGlobals > MAX_SAVED_GLOBALS ||
 		    r.crc != crc32(&r, sizeof(RecordV4) - sizeof(uint32_t)))
@@ -156,6 +157,7 @@ ReadStatus read(Progress& out, int slot) {
 		out.clockH = r.clockH; out.clockM = r.clockM;
 		out.clockDay = r.clockDay ? r.clockDay : 1;
 		out.clockMonth = r.clockMonth ? r.clockMonth : 1;
+		out.highFade = r.version >= VERSION_V5 && r.highFade != 0;
 		out.wantedLevel = r.wantedLevel <= 6 ? r.wantedLevel : 0;
 		out.equippedSlot = r.equippedSlot < NUM_WEAPON_SLOTS ? r.equippedSlot : 0;
 		out.health = r.health ? r.health : 100;
@@ -178,7 +180,8 @@ ReadStatus read(Progress& out, int slot) {
 bool write(const Progress& progress, int slot) {
 	RecordV4 r{};
 	r.magic = MAGIC;
-	r.version = VERSION_V4;
+	r.version = VERSION_V5;
+	r.highFade = progress.highFade;
 	r.passed = progress.missionsPassed;
 	r.flags = progress.hasState ? 1u : 0u;
 	r.money = progress.money;

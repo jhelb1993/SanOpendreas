@@ -74,6 +74,7 @@ struct State {
 	float breath;         // 0..maxBreath; hidden on the HUD while full
 	float maxBreath;
 	int money;
+	bool highFade;
 	uint8_t missionRespect; // derived from completed native story milestones
 	int wantedLevel;      // 0..6, CWanted. Stays 0 until a crime is reported.
 	Weapon weapon;
@@ -169,6 +170,7 @@ void giveAllWeapons();             // one weapon per slot, generous ammo
 int weaponTypeAt(int index);       // weapon.dat table walk (-1 past the end)
 void setBodyStats(float fat, float muscle);  // STAT_FAT / STAT_MUSCLE (0..1000)
 void refillSprint();
+void eatMeal(float health);
 void respawn();                    // back to the Grove Street spawn
 void teleport(float x, float y, float z, float heading);
 void setCutsceneAnchor(float x, float y, float z);

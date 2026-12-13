@@ -385,10 +385,15 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   starts mission 12 in an idle VM. The original script runs through INTRO2A,
   spawning the Picador and boarding Ryder. Once the host confirms the passenger
   and player control, the controller stops this isolated script and runs the
-  exterior route. Drive to the barber, walk to both storefronts, get back in
-  the mission vehicle and return to Grove Street. The route uses radar blips,
-  world markers and six timed INTRO2 GXT lines. Store transactions, the interior
-  scenes and the remainder of the scripted conversation are pending.
+  route with radar blips, world markers and six timed INTRO2 GXT lines.
+  Visit the Idlewood barber and pizzeria in order. Press Y within 1.5 m of
+  each service marker and leave through the linked door. Only that branch
+  advances the objective. HIGHFAD costs $150 and switches the head texture
+  preloaded by CJ's loading job. PIZHEAL costs $10, restores up to 40 health
+  and resets hunger. An existing fade gets a free touch-up. If CJ cannot
+  afford a service, it is free for this mission. Each purchase counts once
+  per stage. Return to the Picador and drive home. Shop scenes, the remaining
+  conversation and free-roam shopping menus are pending.
   Death, arrest, loss of the actor or vehicle and script startup failure restore
   control and clear mission targets. The marker returns after 180 vblanks.
   The return awards three story respect points, enables the shop entrances
@@ -398,10 +403,10 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   Script button queries, pause, scene skipping and the simulation still run.
   Script-owned cars are exempt from distance removal until released.
 - `sd:/gtasads_missions.dat` (autosave slot 0) and `sd:/gtasads_slot1.dat`..`gtasads_slot8.dat`
-  (pause-menu slots 1..8) store a CRC32-checksummed version-4 snapshot (mission progress,
+  (pause-menu slots 1..8) store a CRC32-checksummed version-5 snapshot (mission progress, haircut,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
   slots + equipped slot, and up to 256 non-zero SCM global words) with
-  backwards-compatible v2 and v3 reading. The wire layout, CRC32 and SD/FAT access belong
+  backwards-compatible v2, v3 and v4 reading. The haircut uses a reserved v4 byte. The wire layout, CRC32 and SD/FAT access belong
   to `platform/nds/platform/save.cpp`; pause-menu Save and Load screens call
   `missions::saveSlot(slot)` / `missions::loadSlot(slot)` directly.
   Saving during Ryder records a restart point near the marker with pre-mission
@@ -1119,7 +1124,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   an origin record for returning from reused interior layouts. Unpaired area-changing
   or distant warps get a session-only reverse marker at the destination. The entry/exit marker
   uses the original oriented rectangle and height; on arrival, the destination marker
-  remains hidden until CJ moves 3.5 m away. CJ turns toward a nearby hinged door,
+  remains hidden until CJ moves 3.5 m away (0.75 m for Ryder’s shop visits). CJ turns toward a nearby hinged door,
   walks and plays `Walk_DoorPartial`; separate doors rotate around the verified hinge
   on the world-up axis, away from CJ, synchronized with his partial-door clip.
   The `DOOR_LHinge_O` clip animates a door bone, not CJ's skeleton. A door without
@@ -1131,7 +1136,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   become ready, the transition returns CJ to the source under black instead of
   dropping him into an unloaded scene. `world::setArea` filters instances to the active
   area plus area 13, and map models/TXDs/COL come from both gta3 and gta_int packs.
-  No SCM-created enex or save state yet.
+  SCM 0x07FB toggles named doors. Exterior doors honor opening hours,
+  including overnight ranges. The linked exit stays usable after closing.
+  Saves retain named door overrides and the exterior origin. Ryder uses a
+  temporary per-branch override. Creating new enex records at runtime is pending.
   The overview is freed on exiting the map; resuming invalidates the dirty-region HUD before it draws again.
   The top screen has no background art or control footer. Spaces in both font
   renderers advance the cursor without drawing the atlas's nonblank space cell. Menu art is

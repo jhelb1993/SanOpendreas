@@ -70,6 +70,8 @@ void exportWeapons(int16_t*, int16_t*, uint8_t&) {}
 bool driving() { return g.inVehicle; }
 bool isBusted() { return false; }
 int vehicleId() { return driving() ? 1 : -1; }
+int meals;
+void eatMeal(float health) { assert(health == 40.f); ++meals; }
 void respawn() {}
 void placeOnGround() {}
 void leaveVehicleNow() { g.inVehicle = false; }
@@ -81,6 +83,11 @@ void setArea(int a) { current = a; }
 int area() { return current; }
 }
 namespace entryexits {
+static int shop;
+void setMissionEntrance(const char* name, float, float) {
+	shop = !name ? 0 : !strcmp(name, "barbers") ? 2 : 5;
+}
+bool insideMissionEntrance() { return shop && shop == world::area(); }
 void importSaveState(int16_t, const uint8_t*, const uint8_t*) {}
 void exportSaveState(int16_t&, uint8_t*, uint8_t*) {}
 }
@@ -168,7 +175,33 @@ static void testRyder() {
 	go(2078, -1793, true);
 	assert(missions::objective() == 4);
 	go(2072, -1794, false);
+	assert(missions::objective() == 4 && entryexits::shop == 2);
+	world::setArea(5); // wrong shop
+	missions::update(true);
+	assert(player::g.money == 600);
+	world::setArea(2);
+	missions::update();
+	world::setArea(0);
+	missions::update(); // left without buying
+	assert(missions::objective() == 4);
+	auto purchase = [](int area, float x, float y, int cash) {
+		world::setArea(area);
+		missions::update();
+		missions::update(true);
+		assert(player::g.money == cash);
+		player::teleport(x, y, 1000.5f, 0);
+		missions::update(true);
+		missions::update(true);
+		assert(missions::objective() == (area == 2 ? 4 : 5));
+		world::setArea(0);
+		missions::update();
+	};
+	purchase(2, 413.64f, -19.94f, 600);
+	assert(player::g.highFade && player::g.money == 450 && entryexits::shop == 5);
 	go(2102, -1807, false);
+	assert(missions::objective() == 5);
+	purchase(5, 372.f, -120.1f, 450);
+	assert(player::meals == 1 && missions::objective() == 6 && !entryexits::shop);
 	for (int i = 0; i < 7; ++i) { timing::now += 210; missions::update(); }
 	assert(story.lines == 6);
 	go(2078, -1793, true);
@@ -184,13 +217,14 @@ static void testRyder() {
 	assert(story.control && !story.car && !story.rider && story.cleanups == 1);
 	for (int i = 0; i < 2; ++i) {
 		assert(missions::completed() == 3 && player::g.missionRespect == 5);
-		assert(player::g.money == 600 && vm.globalInt(0x700) == 2 && !vm.globalInt(0x664));
+		assert(player::g.highFade && player::g.money == 440 && vm.globalInt(0x700) == 2 && !vm.globalInt(0x664));
+		player::g.highFade = false;
 		assert(missions::loadSlot(0));
 		go(2459.55f, -1687.75f, false);
 		assert(!vm.thread(0)->active);
 	}
 	vm.setHost(nullptr);
-	puts("Ryder launch, failed car, retry, active save, completion and repeated reload passed");
+	puts("Ryder launch, failed car, retry, active save, shop purchases, completion and repeated reload passed");
 }
 
 static void checkRestored() {
@@ -254,13 +288,18 @@ int main(int argc, char** argv) {
 		FILE* f = save::openSlot(5, "wb");
 		assert(f && fwrite(&record, sizeof record, 1, f) == 1);
 		fclose(f);
-		assert(missions::loadSlot(5) && player::g.money == record.money);
+		assert(missions::loadSlot(5) && player::g.money == record.money && !player::g.highFade);
 		assert(!vm.globalInt(0x664) && !vm.globalInt(0x720));
 		assert(missions::loadSlot(8));
 		checkRestored();
 	};
 	legacy(v2);
 	legacy(v3);
+	save::RecordV4 v4{};
+	v4.magic = save::MAGIC; v4.version = 4; v4.money = 340;
+	v4.highFade = 1; // Reserved in v4, must be ignored.
+	v4.crc = save::crc32(&v4, sizeof v4 - sizeof v4.crc);
+	legacy(v4);
 	assert(vm.openFile("game:/data/script/main.scm") && !vm.globalSpace());
 	missions::setPendingLoadSlot(8);
 	missions::init();

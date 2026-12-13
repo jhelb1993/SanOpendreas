@@ -39,8 +39,11 @@ struct Point { float x, y, z; };
 static constexpr Point RYDER = {2459.55f, -1687.75f, 12.56f};
 static constexpr Point SWEET = {2515.07f, -1673.98f, 12.71f};
 static constexpr Point BARBER = {2077.84f, -1792.59f, 12.38f};
-static constexpr Point SHOP = {2072.11f, -1793.8f, 12.56f};
-static constexpr Point PIZZA = {2102.21f, -1806.65f, 12.4f};
+static constexpr Point SHOP = {2070.86f, -1793.84f, 12.661f};
+static constexpr Point PIZZA = {2105.32f, -1806.49f, 12.694f};
+static constexpr Point CHAIR = {413.64f, -19.94f, 1000.8f};
+static constexpr Point COUNTER = {372.f, -120.1f, 1000.45f};
+static bool s_inShop, s_served;
 static constexpr Point HOME = {2473.88f, -1692.81f, 12.52f};
 enum RyderStage : uint8_t { START, INTRO, GET_CAR, DRIVE_OUT, HAIRCUT, FOOD, RETURN_CAR, DRIVE_HOME, DROP_OFF };
 static int s_thread = -1, s_car, s_ryder;
@@ -68,6 +71,7 @@ static bool saveToSlot(int slot) {
 	save::Progress p{};
 	p.missionsPassed = s_passed;
 	p.money = player::g.money;
+	p.highFade = player::g.highFade;
 	p.hasState = true;
 	p.x = player::g.x; p.y = player::g.y; p.z = player::g.z; p.heading = player::g.heading;
 	p.area = (uint8_t)world::area();
@@ -126,6 +130,8 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 	campaignGlobals();
 	player::g.missionRespect = s_passed >= 3 ? 5 : s_passed;
 	player::g.money = progress.money;
+	player::g.highFade = progress.highFade;
+	s_inShop = s_served = false;
 	if (applyPos && progress.hasState) {
 		world::setArea(progress.area);
 		player::teleport(progress.x, progress.y, progress.z, progress.heading);
@@ -183,13 +189,19 @@ static void target() {
 			radar::clearBlip(BLIP);
 			return;
 		case DRIVE_OUT: point = &BARBER; break;
-		case HAIRCUT: point = &SHOP; break;
-		case FOOD: point = &PIZZA; break;
+		case HAIRCUT: case FOOD:
+			if (s_inShop && s_served) {
+				radar::clearBlip(BLIP);
+				return; // The normal exit marker takes over.
+			}
+			point = s_objective == HAIRCUT ? (s_inShop ? &CHAIR : &SHOP) : (s_inShop ? &COUNTER : &PIZZA);
+			break;
 		case DRIVE_HOME: point = &HOME; break;
 		}
 		radar::setBlip(BLIP, point->x, point->y, "", 255, 220, 40);
-		if (s_passed == 2)
-			s_ring = scm_host::host().addSphere(point->x, point->y, point->z, s_active ? 2.5f : 1.7f);
+		// Exterior shop doors already have an entrance marker.
+		if (s_passed == 2 && (s_inShop || (s_objective != HAIRCUT && s_objective != FOOD)))
+			s_ring = scm_host::host().addSphere(point->x, point->y, point->z, s_inShop ? 1.5f : (s_active ? 2.5f : 1.7f));
 		return;
 	}
 	if (!s_active) {
@@ -206,6 +218,7 @@ static void target() {
 void init() {
 	s_passed = s_objective = 0;
 	player::g.missionRespect = 0;
+	player::g.highFade = s_inShop = s_served = false;
 	s_thread = -1;
 	s_car = s_ryder = 0;
 	s_bike = -1;
@@ -258,6 +271,18 @@ const char* title() {
 	if (!s_ready) return "SCM NOT AVAILABLE";
 	return s_passed == 0 ? "IN THE BEGINNING" : s_passed == 1 ? "BIG SMOKE" : s_passed == 2 ? "RYDER" : "SWEET";
 }
+static bool atService() {
+	const Point& p = s_objective == HAIRCUT ? CHAIR : COUNTER;
+	const float dx = player::g.x - p.x, dy = player::g.y - p.y;
+	return fabsf(player::g.z - p.z) < 2.f && dx * dx + dy * dy <= 1.5f * 1.5f;
+}
+
+// shopping.dat HIGHFAD and PIZHEAL. Ryder covers the cost if CJ is broke.
+static int servicePrice() {
+	if (s_objective == HAIRCUT) return player::g.highFade ? 0 : 150;
+	return 10;
+}
+
 const char* instruction() {
 	if (!s_ready) return "Check main.scm";
 	if (s_failed) return s_passed == 2 ? "Failed - return to Ryder" : "Mission failed - retrying";
@@ -265,6 +290,14 @@ const char* instruction() {
 	if (s_passed == 0) return "Get to Grove Street";
 	if (s_passed >= 3) return "Sweet unlocked";
 	if (s_passed == 2) {
+		if (s_inShop) {
+			const bool hair = s_objective == HAIRCUT;
+			if (s_served) return hair ? "Leave the barber" : "Leave the pizzeria";
+			if (!atService()) return hair ? "Walk to the chair" : "Walk to the counter";
+			if (player::g.money < servicePrice()) return hair ? "Y  Free haircut" : "Y  Free meal";
+			if (hair) return player::g.highFade ? "Y  Free touch-up" : "Y  High fade $150";
+			return "Y  Healthy meal $10";
+		}
 		static const char* const hints[] = {
 			"Visit Ryder on foot", "Meet Ryder", "Get in Ryder's car", "Drive to the barber",
 			"Walk to the barber", "Walk to the pizzeria", "Return to Ryder's car", "Stop at Ryder's home",
@@ -322,6 +355,10 @@ static bool closeTo(const Point& p, float radius) {
 
 static void ryderStage(RyderStage stage) {
 	s_objective = stage;
+	s_inShop = s_served = false;
+	if (stage == HAIRCUT) entryexits::setMissionEntrance("barbers", SHOP.x, SHOP.y);
+	if (stage == FOOD) entryexits::setMissionEntrance("fdpiza", PIZZA.x, PIZZA.y);
+	if (stage == RETURN_CAR) entryexits::setMissionEntrance(nullptr, 0, 0);
 	scm_host::clearMissionUi();
 	auto& host = scm_host::host();
 	if (stage == GET_CAR || stage == RETURN_CAR) host.addBlipForCar(s_car);
@@ -343,6 +380,7 @@ static void finishRyder(bool passed) {
 	s_car = s_ryder = 0;
 	s_active = false;
 	s_objective = START;
+	s_inShop = s_served = false;
 	entryexits::importSaveState(s_outside, s_on, s_off);
 	if (passed) {
 		s_passed = 3;
@@ -362,7 +400,7 @@ static void finishRyder(bool passed) {
 	if (passed) save();
 }
 
-static void updateRyder() {
+static void updateRyder(bool interact) {
 	auto& vm = scm_host::vm();
 	auto& host = scm_host::host();
 	if (s_failed) {
@@ -422,12 +460,24 @@ static void updateRyder() {
 			}
 		}
 		break;
-	case HAIRCUT:
-		if (player::vehicleId() < 0 && closeTo(SHOP, 3.f)) ryderStage(FOOD);
+	case HAIRCUT: case FOOD: {
+		const bool inside = entryexits::insideMissionEntrance();
+		if (s_inShop != inside) {
+			s_inShop = inside;
+			if (!s_inShop && s_served && !world::area())
+				ryderStage(s_objective == HAIRCUT ? FOOD : RETURN_CAR);
+			else target();
+		} else if (s_inShop && !s_served && interact && atService()) {
+			const int price = servicePrice();
+			if (player::g.money >= price) player::g.money -= price;
+			if (s_objective == HAIRCUT) player::g.highFade = true;
+			else player::eatMeal(40.f);
+			s_served = true;
+			sfx::select_();
+			target();
+		}
 		break;
-	case FOOD:
-		if (player::vehicleId() < 0 && closeTo(PIZZA, 3.f)) ryderStage(RETURN_CAR);
-		break;
+	}
 	case RETURN_CAR: if (driving) ryderStage(DRIVE_HOME); break;
 	case DRIVE_HOME:
 		if (!driving) ryderStage(RETURN_CAR);
@@ -443,9 +493,9 @@ static void updateRyder() {
 	}
 }
 
-void update() {
+void update(bool interact) {
 	if (!s_ready || s_passed > 2) return;
-	if (s_passed == 2) { updateRyder(); return; }
+	if (s_passed == 2) { updateRyder(interact); return; }
 	if (s_failed) {
 		if (player::g.health <= 0.0f || (int32_t)(timing::vblanks() - s_retryAt) < 0) return;
 		clearBike();

@@ -17,6 +17,7 @@ struct ScmGlobalDelta {
 struct Progress {
 	uint8_t missionsPassed;
 	int32_t money;
+	bool highFade;
 	bool hasState;
 	float x, y, z, heading;
 	uint8_t area;

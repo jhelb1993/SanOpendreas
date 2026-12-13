@@ -498,6 +498,12 @@ static void exitSwim() {
 	poseOne(cj::motion().idle, true, false, true);
 }
 
+void eatMeal(float health) {
+	s_hoursNoEat = 0;
+	s_hungryTold = false;
+	g.health = fminf(g.health + health, g.maxHealth);
+}
+
 void respawn() {
 	if (s_carTask != CT_NONE) endCarTask(false);
 	if (s_action == ACT_SWIM || s_action == ACT_PARACHUTE) exitSwim();

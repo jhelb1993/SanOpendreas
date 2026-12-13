@@ -5,7 +5,7 @@
 namespace missions {
 
 void init();
-void update();
+void update(bool interact = false);
 uint8_t completed();
 bool newGame();
 uint8_t objective();
