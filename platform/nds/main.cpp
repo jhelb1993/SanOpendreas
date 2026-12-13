@@ -67,6 +67,10 @@ static void boot() {
 	hud::log("fs: %s", fs::backend());
 #ifndef GTASADS_QUICKTEST
 	// boot sequence: rockstar logo + SA intro cinematic (skippable)
+	// Keep the GX layer black while the bitmap player switches movies.
+	video::beginFrame();
+	video::setClearColor(0);
+	video::endFrame();
 	intro::play("game:/movies/logo.dvid");
 	intro::play("game:/movies/gtatitles.dvid");
 #endif

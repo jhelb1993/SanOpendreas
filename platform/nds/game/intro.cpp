@@ -5,12 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "assets/ds_formats.h"
-#include "assets/texture.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
 #include "platform/input.h"
-#include "render/sprite2d.h"
+#include "platform/timing.h"
 
 namespace intro {
 
@@ -21,89 +19,129 @@ struct DvidHeader {
 	u16 palette[256];
 };
 
+static constexpr u32 RING_BYTES = 65536;
+static constexpr u32 VBLANK_TICKS = 263 * 2130; // bus cycles per DS refresh
 
+static bool queueAudio(FILE* f, u8* ring, u32& pos, u32 frameBytes) {
+	u32 bytes;
+	if (fread(&bytes, sizeof bytes, 1, f) != 1 || bytes > frameBytes) return false;
+	// Pad the last short PCM block so looping DMA never replays old samples.
+	while (frameBytes) {
+		const u32 space = RING_BYTES - pos;
+		const u32 n = frameBytes < space ? frameBytes : space;
+		const u32 read = bytes < n ? bytes : n;
+		if (fread(ring + pos, 1, read, f) != read) return false;
+		if (read < n) memset(ring + pos + read, 0, n - read);
+		DC_FlushRange(ring + pos, n);
+		pos = (pos + n) % RING_BYTES;
+		bytes -= read;
+		frameBytes -= n;
+	}
+	return true;
+}
 
 static bool playDvid(const char* path) {
 	FILE* f = fopen(path, "rb");
 	if (!f) return false;
 	DvidHeader dh;
-	if (fread(&dh, sizeof dh, 1, f) != 1 || memcmp(&dh.magic, "DVID", 4)) {
+	if (fread(&dh, sizeof dh, 1, f) != 1 || memcmp(&dh.magic, "DVID", 4) ||
+	    dh.version != 1 || dh.w != 256 || dh.h != 256 || !dh.numFrames ||
+	    !dh.fps || dh.fps > 60 || !dh.audioRate || dh.audioRate > 65535) {
 		fclose(f);
 		return false;
 	}
 	hud::log("intro %s: %uf %ufps %uHz", path, (unsigned)dh.numFrames, (unsigned)dh.fps, (unsigned)dh.audioRate);
 	const u32 frameBytes = (u32)dh.w * dh.h;
-	// both buffers only live while the movie plays: scratch, released on return.
-	// Frames are read straight into the DTEX blob (header + pixels + palette).
-	mem::Scratch scratch;
-	u8* dtex = (u8*)scratch.alloc(16 + frameBytes + 512);
-	u8* ring = (u8*)scratch.alloc(65536); // ~1.5s @ 22050Hz
-	if (!dtex || !ring) {
+	// The ARM7 sound timer runs at half the bus clock. Match its rounded
+	// reload value so picture deadlines follow actual PCM playback.
+	const u32 period = -TIMER_FREQ_SHIFT((int)dh.audioRate, 1, 1);
+	const u32 frameTicks = (2 * period * dh.audioRate + dh.fps / 2) / dh.fps;
+	const u32 pcmBytes = 2 * ((dh.audioRate + dh.fps - 1) / dh.fps);
+	if (pcmBytes * 3 > RING_BYTES) {
 		fclose(f);
 		return false;
 	}
-	memset(ring, 0, 65536);
-
+	// both buffers only live while the movie plays: scratch, released on return.
+	mem::Scratch scratch;
+	u8* pixels = (u8*)scratch.alloc(frameBytes);
+	u8* ring = (u8*)scratch.alloc(RING_BYTES); // ~1.5s @ 22050Hz
+	if (!pixels || !ring) {
+		fclose(f);
+		return false;
+	}
+	// Silence any unread tail if the first storage read stalls.
+	memset(ring, 0, RING_BYTES);
+	u32 wr = 0;
+	if (!queueAudio(f, ring, wr, pcmBytes)) {
+		fclose(f);
+		return false;
+	}
 	soundEnable();
-	u8* wr = ring;
-	// looped PCM16 ring on a libnds-managed channel; we refill behind the playhead
-	int achan = soundPlaySample(ring, SoundFormat_16Bit, 65536, (u16)dh.audioRate,
-	                            127, 64, true, 0);
+	int achan = -1;
 
-	// frames are already 256x256 letterboxed -> texture is the frame verbatim
-	ds::TexHeader* th = (ds::TexHeader*)dtex;
-	th->magic = DS_FOURCC('D', 'T', 'E', 'X');
-	th->width = dh.w;
-	th->height = dh.h;
-	th->format = 4; // GL_RGB256
-	th->flags = 0;
-	th->numColors = 256;
-	th->texelBytes = frameBytes;
-	memcpy(dtex + 16 + frameBytes, dh.palette, 512);
+	// Boot only, before any GX textures are resident. Bank A holds two
+	// 256x256 indexed BG3 pages. Never remap the bank during scanout.
+	const u32 savedDisplay = REG_DISPCNT;
+	swiWaitForVBlank();
+	vramSetBankA(VRAM_A_MAIN_BG);
+	REG_BG3PA = 1 << 8;
+	REG_BG3PB = REG_BG3PC = 0;
+	REG_BG3PD = (dh.h << 8) / 192;
+	REG_BG3X = 0;
+	REG_BG3Y = REG_BG3PD / 2;
+	memcpy(BG_PALETTE, dh.palette, sizeof dh.palette);
 
-	const int framesPerVblank = 60 / (dh.fps ? dh.fps : 10);
-	bool done = false;
-	// rotate through 3 texture slots: the upload for frame i lands in a slot
-	// that was last drawn 2 frames ago (fully rendered by then), and the slot
-	// drawn last frame stays allocated so it can't be reused for the upload
-	tex::Texture* t[3] = { nullptr, nullptr, nullptr };
-	u32 audioLeft = 0;
-	for (u32 i = 0; i < dh.numFrames && !done; i++) {
-		if (fread(&audioLeft, 4, 1, f) != 1) audioLeft = 0;
-		u32 left = audioLeft;
-		while (left) {
-			u32 space = ring + 65536 - wr;
-			u32 n = left < space ? left : space;
-			if (fread(wr, 1, n, f) != n) memset(wr, 0, n);
-			DC_FlushRange(wr, n);   // the sound DMA reads RAM, not the D-cache
-			wr += n;
-			if (wr >= ring + 65536) wr = ring;
-			left -= n;
+	// The DVID order is PCM[i], picture[i], PCM[i+1]. Read one block
+	// ahead so the channel starts with two blocks already visible to DMA.
+	u32 deadline = 0;
+	bool start = true;
+	bool ok = true;
+	for (u32 i = 0; i < dh.numFrames; i++) {
+		if (fread(pixels, 1, frameBytes, f) != frameBytes) { ok = false; break; }
+		const bool more = i + 1 < dh.numFrames;
+		// If storage stalled beyond the buffered audio, restart at the next
+		// block instead of writing behind DMA and waiting a full ring turn.
+		const u32 refillBy = deadline + frameTicks - VBLANK_TICKS;
+		const bool stalled = !start && more && (s32)(timing::ticks() - refillBy) >= 0;
+		if (stalled) {
+			if (achan >= 0) soundKill(achan);
+			achan = -1;
+			wr = 0;
 		}
-		if (fread(dtex + 16, 1, frameBytes, f) != frameBytes) break;
-		int cur = i % 3;
-		tex::unload(t[(cur + 2) % 3]); // free the slot drawn 2 frames ago
-		t[cur] = tex::load(dtex);
+		if (more && !queueAudio(f, ring, wr, pcmBytes)) { ok = false; break; }
 
-		sprite::beginFrame();
-		sprite::rect({ 0, 0, 640, 480 }, { 0, 0, 0, 255 });
-		sprite::draw(t[cur], { 0, 0, 640, 480 }, { 255, 255, 255, 255 });
-		sprite::endFrame();
-		glFlush(0);
+		// Copy to the hidden page, then flip only the bitmap base at VBlank.
+		const u32 page = i & 1;
+		DC_FlushRange(pixels, frameBytes);
+		dmaCopyWords(3, pixels, BG_GFX + page * (frameBytes / sizeof(u16)), frameBytes);
+		do {
+			swiWaitForVBlank();
+		} while (!start && (s32)(deadline - timing::ticks()) > (s32)(VBLANK_TICKS / 2));
+		REG_BG3CNT = BG_BMP8_256x256 | BG_BMP_BASE(page * 4);
+		if (!i) videoSetMode(MODE_5_2D | DISPLAY_BG3_ACTIVE);
+		if (start) {
+			achan = soundPlaySample(ring, SoundFormat_16Bit, RING_BYTES, (u16)dh.audioRate,
+			                        127, 64, true, 0);
+			deadline = timing::ticks();
+		}
+		deadline += frameTicks;
+		start = stalled;
 
 		input::poll();
 		if (i > 10 && (input::get().down & (input::PRIMARY | input::SECONDARY | input::PAUSE | input::JUMP | input::INTERACT |
 		                                  input::WALK | input::AIM | input::UP | input::DOWN | input::LEFT | input::RIGHT)))
-			done = true;
-		for (int v = 0; v < framesPerVblank; v++) swiWaitForVBlank();
+			break;
+		if (!more)
+			while ((s32)(deadline - timing::ticks()) > (s32)(VBLANK_TICKS / 2))
+				swiWaitForVBlank();
 	}
 
-	soundKill(achan);
-	tex::unload(t[0]);
-	tex::unload(t[1]);
-	tex::unload(t[2]);
+	if (achan >= 0) soundKill(achan);
+	swiWaitForVBlank();
+	vramSetBankA(VRAM_A_TEXTURE);
+	REG_DISPCNT = savedDisplay;
 	fclose(f);
-	return true;
+	return ok;
 }
 
 bool play(const char* path) { return playDvid(path); }

@@ -1118,8 +1118,14 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   textures (+ first timecycle update), HUD init, zones, radar prefetch, world (open + preload),
   collision (index + records around CJ, then `player::placeOnGround`), mem report.
   **New heavy init work must be a job.**
-- Intro: DVID (pal8 256x256 @10 fps + PCM16) on a bitmap BG (libnds `soundPlaySample`, before
-  the audio engine starts). Frontend SFX: `game/sfx` on the engine below.
+- Intro: DVID (pal8 256x256 @10 fps + PCM16) runs before GX textures are loaded.
+  VRAM A holds two 64 KiB BG3 pages. DMA fills the hidden page, then VBlank switches
+  the bitmap base. The affine background scales 256 rows to 192. On exit or skip the
+  player restores bank A to texture slot 0 and the previous main display mode.
+  The player primes two PCM blocks in a 64 KiB ring before
+  `soundPlaySample` at the first picture swap. Absolute frame deadlines follow the
+  rounded ARM7 sample timer, so file reads do not accumulate as playback drift.
+  Frontend SFX: `game/sfx` on the engine below.
 
 ## 8b. Audio (`src/audio/`, CAudioEngine & co)
 
