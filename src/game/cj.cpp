@@ -18,6 +18,7 @@
 #include "hud/hud.h"
 #include "mem/mem.h"
 #include "render/gxlist.h"
+#include "render/strips.h"
 #include "render/overlay.h"
 
 namespace cj {
@@ -244,9 +245,7 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 				p.colorAt[p.numColors] = (uint16_t)(dl.words() - 1);
 				p.colorBase[p.numColors++] = mat.color;
 			}
-			dl.cmd(gx::CMD_BEGIN_VTXS, GL_TRIANGLES);
-			for (uint32_t i = mat.firstIndex; i < mat.firstIndex + mat.numIndices; i++) {
-				const int v = geo.idx[i] < nv ? geo.idx[i] : 0;
+			auto emit = [&](int v) {
 				int slot = SLOT_BASE;
 				if (geo.bone) {
 					for (int k = 0; k < p.numBones; k++)
@@ -267,7 +266,20 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 				const s32 z = geo.h->offset[2] + (pe >= 0 ? (s32)geo.pos[v][2] << pe : (s32)geo.pos[v][2] >> -pe);
 				// f32 and v16 share the 12-bit fraction; CJ fits in +-8 units
 				dl.cmd(gx::CMD_VTX_16, vtxXY(x, y), (u32)(u16)(s16)z);
+			};
+			// A vertex index includes UV and bone. Preserve source order for
+			// translucent materials, where blending depends on submission order.
+			const bool opaque = !p.tex || p.tex == s_torsoTex || p.tex->format == GL_RGB4 ||
+			                    p.tex->format == GL_RGB16 || p.tex->format == GL_RGB256;
+			if (opaque && mat.alpha >= 248 && mat.numIndices >= 6 && mat.numIndices < UINT16_MAX) {
+				mem::Scratch work;
+				auto begin = [&](bool strip) { dl.cmd(gx::CMD_BEGIN_VTXS, strip ? GL_TRIANGLE_STRIP : GL_TRIANGLES); };
+				if (gx::emitStrips(geo.idx + mat.firstIndex, mat.numIndices, nv,
+				                   work.alloc(gx::stripBytes(nv, mat.numIndices)), begin, emit)) continue;
 			}
+			dl.cmd(gx::CMD_BEGIN_VTXS, GL_TRIANGLES);
+			for (uint32_t i = mat.firstIndex; i < mat.firstIndex + mat.numIndices; i++)
+				emit(geo.idx[i] < nv ? geo.idx[i] : 0);
 		}
 	}
 	const u32 n = dl.finish();
@@ -671,23 +683,30 @@ static void findShoulderBones(const mdl::Model* m) {
 // the original uses here: Tait-Bryan, ORDER_ZYX (index order 2,1,0, which
 // negates the angles) | SWAP_XZ. f is a row matrix (right, up, at).
 static constexpr int E1 = 2, E2 = 1, E3 = 0;
-static void toEulerZYXSwap(const float (&f)[3][3], float& x, float& y, float& z) {
-	const float cy = sqrtf(f[E1][E1] * f[E1][E1] + f[E2][E1] * f[E2][E1]);
-	if (cy > 1.0f / 524288.0f) {
-		x = atan2f(f[E3][E2], f[E3][E3]);
-		y = atan2f(-f[E3][E1], cy);
-		z = atan2f(f[E2][E1], f[E1][E1]);
-	} else {
-		x = atan2f(-f[E2][E3], f[E2][E2]);
-		y = atan2f(-f[E3][E1], cy);
-		z = 0.0f;
+// The two SWAP_XZ conversions cancel apart from halving the ZYX
+// twist. Get sine and cosine directly from each atan2 pair. For the
+// half-angle use the larger component to avoid cancellation near 0/pi.
+static void halveTwist(float (&f)[3][3]) {
+	const float horizontal = sqrtf(f[E1][E1] * f[E1][E1] + f[E2][E1] * f[E2][E1]);
+	const bool regular = horizontal > 1.0f / 524288.0f;
+	const float a = regular ? f[E3][E2] : -f[E2][E3];
+	const float b = regular ? f[E3][E3] : f[E2][E2];
+	const float lenX = sqrtf(a * a + b * b);
+	const float sx = lenX ? a / lenX : 0.0f, cx = lenX ? b / lenX : 1.0f;
+	const float lenY = sqrtf(f[E3][E1] * f[E3][E1] + horizontal * horizontal);
+	const float sy = lenY ? -f[E3][E1] / lenY : 0.0f, cy = lenY ? horizontal / lenY : 1.0f;
+	float sz = 0.0f, cz = 1.0f;
+	if (regular) {
+		const float large = sqrtf(0.5f * (1.0f + fabsf(f[E1][E1]) / horizontal));
+		const float small = (0.5f * f[E2][E1]) / (horizontal * large);
+		if (f[E1][E1] >= 0.0f) {
+			cz = large;
+			sz = small;
+		} else {
+			cz = fabsf(small);
+			sz = copysignf(large, f[E2][E1]);
+		}
 	}
-	const float t = x; x = -z; y = -y; z = -t;
-}
-
-static void fromEulerZYXSwap(float x, float y, float z, float (&f)[3][3]) {
-	const float t = x; x = -z; y = -y; z = -t;
-	const float sx = sinf(x), cx = cosf(x), sy = sinf(y), cy = cosf(y), sz = sinf(z), cz = cosf(z);
 	f[E1][E1] = cy * cz;
 	f[E1][E2] = -(cx * sz) + cz * sx * sy;
 	f[E1][E3] = sx * sz + cx * cz * sy;
@@ -713,9 +732,7 @@ static void shoulderBoneRotation(s32* world) {
 			for (int k = 0; k < 3; k++)
 				rel[r][k] = ((float)U[r * 3] * c[k][0] + (float)U[r * 3 + 1] * c[k][1] +
 				             (float)U[r * 3 + 2] * c[k][2]) * (1.0f / 4096.0f);
-		float x, y, z;
-		toEulerZYXSwap(rel, x, y, z);
-		fromEulerZYXSwap(x * 0.5f, y, z, rel);
+		halveTwist(rel);
 		// back into hierarchy space: B = rel * C, position = the upper arm's
 		for (int r = 0; r < 3; r++)
 			for (int k = 0; k < 3; k++)

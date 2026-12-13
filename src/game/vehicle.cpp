@@ -1218,7 +1218,9 @@ static int drawCar(Car& c, const View& w) {
 			const float wr = fx::toFloat(c.wheelRot[i]);
 			const float spin = left ? wr : -wr;
 			const float st = (front ? v.steer : 0.0f) + (left ? 3.14159265f : 0.0f);
-			const float cx = cosf(spin), sx = sinf(spin), cz = cosf(st), sz = sinf(st);
+			float cx, sx, cz, sz;
+			trig::sincos(spin, sx, cx);
+			trig::sincos(st, sz, cz);
 			// rows: Rx(spin) * Rz(st), then scale; a burst tyre is squashed flat
 			const float R[9] = { cz, sz, 0.0f, -cx * sz, cx * cz, sx, sx * sz, -sx * cz, cx };
 			const float rad = m.wheelRadius[front ? 0 : 1];
@@ -1241,10 +1243,23 @@ static int drawCar(Car& c, const View& w) {
 }
 
 // camera-facing sprite at SA point p (size m), glow / puff textures
-static void sprite(const View& w, const float p[3], float size, u16 col, int alpha, const tex::Texture* t, int id) {
+struct Billboard {
+	bool ready = false;
+	v16 corner[4][3];
+};
+
+static void sprite(Billboard& billboard, const View& w, const float p[3], float size, u16 col, int alpha,
+                   const tex::Texture* t, int id) {
 	if (!t || alpha <= 0) return;
-	const float sy = sinf(w.yaw), cy = cosf(w.yaw), sp = sinf(w.pitch), cp = cosf(w.pitch);
-	const float R[3] = { cy, 0.0f, -sy }, U[3] = { -sp * sy, cp, -sp * cy };
+	static const s8 k[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+	if (!billboard.ready) {
+		const float sy = sinf(w.yaw), cy = cosf(w.yaw), sp = sinf(w.pitch), cp = cosf(w.pitch);
+		const float R[3] = { cy, 0.0f, -sy }, U[3] = { -sp * sy, cp, -sp * cy };
+		for (int i = 0; i < 4; ++i)
+			for (int axis = 0; axis < 3; ++axis)
+				billboard.corner[i][axis] = floattov16(R[axis] * k[i][0] + U[axis] * k[i][1]);
+		billboard.ready = true;
+	}
 	glPushMatrix();
 	glTranslatef(p[0] - w.originX, p[2] - w.originZ, -(p[1] - w.originY));
 	glScalef(size, size, size);
@@ -1252,12 +1267,11 @@ static void sprite(const View& w, const float p[3], float size, u16 col, int alp
 	glBindTexture(GL_TEXTURE_2D, t->id);
 	glColor(col);
 	const t16 tw = inttot16(t->w), th = inttot16(t->h);
-	static const s8 k[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
 	glBegin(GL_QUADS);
 	for (int i = 0; i < 4; i++) {
 		glTexCoord2t16(k[i][0] > 0 ? tw : 0, k[i][1] > 0 ? 0 : th);
-		glVertex3v16(floattov16(R[0] * k[i][0] + U[0] * k[i][1]), floattov16(R[1] * k[i][0] + U[1] * k[i][1]),
-		             floattov16(R[2] * k[i][0] + U[2] * k[i][1]));
+		const v16* corner = billboard.corner[i];
+		glVertex3v16(corner[0], corner[1], corner[2]);
 	}
 	glEnd();
 	glPopMatrix(1);
@@ -1362,6 +1376,7 @@ void draw(const View& w) {
 	// fire on burning cars, smoke on damaged ones, explosion fireballs, lights
 	const tex::Texture* glow = sky::glowTexture();
 	const tex::Texture* puff = sky::puffTexture();
+	Billboard billboard;
 	int id = 40;
 	const uint32_t now = timing::vblanks();
 	for (Car& c : g_cars) {
@@ -1389,8 +1404,8 @@ void draw(const View& w) {
 			float wL[3], wR[3];
 			toWorld(v, lL, wL);
 			toWorld(v, lR, wR);
-			sprite(w, wL, 0.55f, phase ? RGB15(31, 3, 3) : RGB15(4, 10, 31), 30, glow, id++);
-			sprite(w, wR, 0.55f, phase ? RGB15(4, 10, 31) : RGB15(31, 3, 3), 30, glow, id++);
+			sprite(billboard, w, wL, 0.55f, phase ? RGB15(31, 3, 3) : RGB15(4, 10, 31), 30, glow, id++);
+			sprite(billboard, w, wR, 0.55f, phase ? RGB15(4, 10, 31) : RGB15(31, 3, 3), 30, glow, id++);
 		}
 		// CCoronas::RegisterCorona for the head / tail lights (+ NPC/player brake lights)
 		const bool braking = v.brake > 0.1f || (v.npcDriver && c.pad.brake > 0.1f);
@@ -1401,7 +1416,7 @@ void draw(const View& w) {
 					const float l[3] = { s ? -p[0] : p[0], p[1] + (front ? 0.05f : -0.05f), p[2] };
 					float q3[3];
 					toWorld(v, l, q3);
-					sprite(w, q3, size, col, a, glow, id++);
+					sprite(billboard, w, q3, size, col, a, glow, id++);
 					lights++;
 				}
 			};
@@ -1410,6 +1425,7 @@ void draw(const View& w) {
 			if (v.lights && m->hasHead && v.cls != CLS_BOAT && v.cls != CLS_HELI && v.cls != CLS_PLANE) headlightPool(c, w, glow, id++);
 		}
 		const bool fire = (v.status != STATUS_WRECKED && v.health < 250.0f) || (v.status == STATUS_WRECKED && c.wreckBurn > 0.0f);
+		if (!fire && v.health >= 390.0f) continue;
 		float e[3];
 		const float el[3] = { m->engine[0], m->engine[1], m->bmax[2] * 0.6f };
 		toWorld(v, el, e);
@@ -1417,14 +1433,14 @@ void draw(const View& w) {
 			for (int k = 0; k < 3; k++) {
 				float q3[3] = { e[0], e[1], e[2] + 0.25f + 0.3f * k };
 				const float flick = 0.45f + 0.15f * (float)((now * 7 + k * 13) % 5) / 4.0f;
-				sprite(w, q3, flick * (v.status == STATUS_WRECKED ? 1.4f : 1.0f), RGB15(31, 18 - k * 5, 4), 26 - k * 5, glow, id++);
+				sprite(billboard, w, q3, flick * (v.status == STATUS_WRECKED ? 1.4f : 1.0f), RGB15(31, 18 - k * 5, 4), 26 - k * 5, glow, id++);
 			}
 		}
 		if (v.health < 390.0f || fire) {
 			const float t = (float)(now % 90) / 90.0f;
 			float q3[3] = { e[0], e[1], e[2] + 0.6f + t * 2.0f };
 			const int shade = v.health < 250.0f || v.status == STATUS_WRECKED ? 6 : 16;
-			sprite(w, q3, 0.5f + t * 0.8f, RGB15(shade, shade, shade), (int)(18.0f * (1.0f - t)) + 2, puff, id++);
+			sprite(billboard, w, q3, 0.5f + t * 0.8f, RGB15(shade, shade, shade), (int)(18.0f * (1.0f - t)) + 2, puff, id++);
 		}
 	}
 	for (Fx& f : s_fx) {
@@ -1433,12 +1449,12 @@ void draw(const View& w) {
 		if (t < 1.2f) {
 			const float s = 1.0f + 3.5f * fminf(t / 0.35f, 1.0f);
 			const int a = (int)(31.0f * (1.0f - t / 1.2f));
-			sprite(w, f.pos, s, RGB15(31, 26, 10), a, glow, id++);
+			sprite(billboard, w, f.pos, s, RGB15(31, 26, 10), a, glow, id++);
 			const float q3[3] = { f.pos[0], f.pos[1], f.pos[2] + 0.8f };
-			sprite(w, q3, s * 0.8f, RGB15(31, 12, 2), a, glow, id++);
+			sprite(billboard, w, q3, s * 0.8f, RGB15(31, 12, 2), a, glow, id++);
 		}
 		const float q3[3] = { f.pos[0], f.pos[1], f.pos[2] + 1.0f + t * 2.5f };
-		sprite(w, q3, 1.5f + t * 1.5f, RGB15(4, 4, 4), (int)(24.0f * (1.0f - t / 3.0f)), puff, id++);
+		sprite(billboard, w, q3, 1.5f + t * 1.5f, RGB15(4, 4, 4), (int)(24.0f * (1.0f - t / 3.0f)), puff, id++);
 	}
 	glBindTexture(GL_TEXTURE_2D, 0);
 	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK);

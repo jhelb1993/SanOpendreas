@@ -239,16 +239,28 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
    `col::drawDebug` (REND collision overlay, before the map so the map budget yields to it),
    light0 = world light, `world::draw` (section 6b), placeholder ground grid + boxes only if there
    is no world, then `sky::drawWeatherFx`.
+   The pedestrian reservation and draw passes share one sorted list of visible
+   pedestrians and up to two driver indices on the renderer stack. The map
+   draw between those passes does not update the population.
+   Clouds share a tint and use one reciprocal distance for size and direction.
+   Vehicle light and smoke sprites reuse one set of billboard corners per view.
 
 ### GX display lists (CJ)
 - Each CJ part is compiled once (`cj.cpp buildPart`) into a packed list: POLY_ATTR, COLOR,
   BEGIN, then per vertex MTX_RESTORE (when the bone slot changes), TEXCOORD, VTX_16.
+- `render/strips.h` builds triangle strips for opaque CJ materials during
+  loading. Temporary directed edge lists use the original indices to preserve
+  UV and bone seams. Strip parity determines which edge to follow. Isolated
+  triangles, translucent materials and allocation failures use triangle lists.
+  `tools/tests/gx_strips_test.cpp` checks winding and face multiplicity.
 - Matrix stack slots: bones from slot 30 down (max 16 per part), entity matrix in slot 14,
   `glPushMatrix` uses the bottom. Per frame the CPU only computes `entity*world*invBone` per bone
   and stores it; the list is DMA'd (`gx::callList`, FIFO DMA, waits for other DMA channels).
 - `gx::ListBuilder::words()` gives the index of the last parameter -> lists can be patched in place
   (CJ material colours for lighting: `colorAt[]`, then `DC_FlushRange` of the word).
 - Skinning = one dominant bone per vertex. After the pose blend, `shoulderBoneRotation` is applied.
+  Normalized matrix components and half-angle identities recover the shoulder
+  twist without a round trip through Euler angles.
 - CJ (and the map) are CCW-front like RW (checked on the dffs): `POLY_CULL_BACK`, which halved CJ
   from ~1200 to ~450 drawn polys. Sky/sprites stay `CULL_NONE`.
 - Vehicles: slot 11 = view, slot 10 = car body (section 6d).
@@ -523,7 +535,9 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   at ~30 FPS: hardware polygon limits and changing peds/traffic complicate
   comparisons, so these are indicative per-frame timings, not an FPS gain.
 - **Model streaming** (`world::update`, ~3 ms budget, 2 starts/frame, including the
-  short post-suspend boost): `startLoad` allocates
+  short post-suspend boost): driving allows one start and 1.5 ms by default.
+  With pending requests and less than 14 ms spent on 3D, the driving budget
+  grows by the unused portion of that time, up to 3 ms total. `startLoad` allocates
   the DMDL buffer in STREAM, then reads at most two 16 KiB chunks per update in nearest-visible
   order (READING -> LOADING); a finished read is parsed in that frame only if the budget allows,
   otherwise it stays pending for the next update. Parsing starts with the highest-priority
@@ -542,6 +556,11 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   more than once), bakes each atomic's parented DFF frame transform into the display-list
   vertices (a 128-entry per-atomic position cache avoids transforming shared triangle vertices
   repeatedly). The function is in ITCM; its list buffer remains in SCRATCH/STREAM for DMA.
+  Map and vehicle lists start with a full VTX_16. When one coordinate
+  repeats, VTX_XY, VTX_XZ or VTX_YZ transmits only the other two. The last
+  position survives compiler yields and split DMA transfers within a list.
+  Power-of-two texture sizes allow masking to the whole repeat origin even
+  for negative UVs.
   Model-wide s16 positions (scale 2^e folded into the instance matrix), per
   material POLY_ATTR (alpha, cull back, fog, light0) + texture registers. Adjacent
   triangles within one material can use a four-vertex strip when their shared
@@ -594,6 +613,9 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   LODs backing up a ready but undrawn HD model);
   a separate worst-case full-triangle check reserves 64 of the hardware's 2048 polygon
   slots so a model cannot overflow the GX polygon RAM when backface culling removes few faces.
+  Between polygon RAM reads the renderer adds the full submitted triangle
+  counts as an upper bound. It reads the hardware count when that bound could
+  reject the next instance and after the last outstanding submission.
   The budget drops what looks smallest and the drawn set has hysteresis; movement can
   still drop a previously drawn instance when the fixed 2048-polygon hardware limit is
   reached. The map draws before peds so a changing ped count does not change its
@@ -1394,6 +1416,16 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   The GX storage counters report the longest storage call (`storePeak`, us),
   total calls including resumptions, budget yields, maximum additional time
   beyond the streaming budget (`overrun`, us) and failed list commits.
+  The render line reports mean times in us and peak 3D time (`worst`).
+  `scan` is included in `map`. `reserve` covers pedestrian visibility and sorting.
+  Compare models, polygons, vertices and streaming counters alongside timings
+  because CPU cost and traffic can change the distance covered in 280 frames.
+  In melonDS DS SD, the 280-frame drive before and after the renderer changes
+  took 597 and 571 VBlanks. Mean 3D time fell from 15.12 to 12.28 ms with
+  39 and 40 map instances drawn per frame. At frame 120 the stationary view
+  drew 60 map instances in both runs and used 349 and 324 KiB of map lists.
+  Peak world update time rose from 4.53 to 9.46 ms and failed list commits
+  rose from one to two. These emulator measurements include debug probes.
 - DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
   Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
   animation or radar path independently. After frame 690,

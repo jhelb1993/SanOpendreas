@@ -15,6 +15,9 @@ enum : u8 {
 	CMD_NORMAL = 0x21,
 	CMD_TEXCOORD = 0x22,
 	CMD_VTX_16 = 0x23,
+	CMD_VTX_XY = 0x25,
+	CMD_VTX_XZ = 0x26,
+	CMD_VTX_YZ = 0x27,
 	CMD_POLYGON_ATTR = 0x29,
 	CMD_TEXIMAGE_PARAM = 0x2A,
 	CMD_PLTT_BASE = 0x2B,
@@ -70,6 +73,25 @@ private:
 	u32 m_cap, m_n, m_hdr;
 	int m_slot;
 	bool m_overflow;
+};
+
+// GX tracks the last object-space coordinates. The first vertex of
+// each independent list must initialise all three, even after a DMA split.
+struct VertexState {
+	s32 x = 0, y = 0, z = 0;
+	bool valid = false;
+
+	void emit(ListBuilder& dl, s32 a, s32 b, s32 c) {
+		const u32 xy = (u16)a | ((u32)(u16)b << 16);
+		if (valid && c == z) dl.cmd(CMD_VTX_XY, xy);
+		else if (valid && b == y) dl.cmd(CMD_VTX_XZ, (u16)a | ((u32)(u16)c << 16));
+		else if (valid && a == x) dl.cmd(CMD_VTX_YZ, (u16)b | ((u32)(u16)c << 16));
+		else dl.cmd(CMD_VTX_16, xy, (u16)c);
+		x = a;
+		y = b;
+		z = c;
+		valid = true;
+	}
 };
 
 // DMA a finished list into the geometry FIFO and wait for it to drain into

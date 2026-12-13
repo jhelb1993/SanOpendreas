@@ -274,6 +274,7 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 	u32* buf = (u32*)scratch.alloc(cap * 4);
 	if (!buf) return false;
 	gx::ListBuilder dl(buf, cap);
+	gx::VertexState previous;
 	dl.cmd(gx::CMD_SPE_EMI, 0);
 	const int nv = geo.h->numVerts, ue = geo.h->uvExp;
 	uint32_t tris = 0;
@@ -321,8 +322,8 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 					if (tu[k] < mu) mu = tu[k];
 					if (tv[k] < mv) mv = tv[k];
 				}
-				su = (mu >= 0 ? mu / pu : -((-mu + pu - 1) / pu)) * pu;
-				sv = (mv >= 0 ? mv / pv : -((-mv + pv - 1) / pv)) * pv;
+				su = mu & -pu;  // power-of-two DS texture sizes, floor even for negative UVs
+				sv = mv & -pv;
 			}
 			for (int k = 0; k < 3; k++) {
 				const int v = vi[k];
@@ -334,7 +335,7 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 				}
 				dl.cmd(gx::CMD_NORMAL, geo.normal ? geo.normal[v] : 0x1FFu << 20);
 				const s32 x = posAt(geo, v, 0) >> e, y = posAt(geo, v, 1) >> e, z = posAt(geo, v, 2) >> e;
-				dl.cmd(gx::CMD_VTX_16, (u32)(u16)(s16)x | ((u32)(u16)(s16)y << 16), (u32)(u16)(s16)z);
+				previous.emit(dl, x, y, z);
 			}
 			tris++;
 		}

@@ -379,6 +379,7 @@ struct CompileJob {
 	bool triangles{}, heap{};
 	u32 lastCol{}, *buf{};
 	gx::ListBuilder dl{nullptr, 0};
+	gx::VertexState previous;
 };
 static CompileJob job;
 
@@ -899,8 +900,8 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 						if (tu[k] < mu) mu = tu[k];
 						if (tv[k] < mv) mv = tv[k];
 					}
-					su = (mu >= 0 ? mu / pu : -((-mu + pu - 1) / pu)) * pu;
-					sv = (mv >= 0 ? mv / pv : -((-mv + pv - 1) / pv)) * pv;
+					su = mu & -pu;  // power-of-two DS texture sizes, floor even for negative UVs
+					sv = mv & -pv;
 				}
 				int rotation = i + 5 < end ? stripPair(vi, geo.idx + i + 3, nv) : -1;
 				if (rotation >= 0 && uv) {
@@ -937,7 +938,7 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 						for (int axis = 0; axis < 3; axis++) cp.p[axis] = atomicPos(geo, v, axis, frame);
 					}
 					const s32 x = cp.p[0] >> e, y = cp.p[1] >> e, z = cp.p[2] >> e;
-					dl.cmd(gx::CMD_VTX_16, (u32)(u16)(s16)x | ((u32)(u16)(s16)y << 16), (u32)(u16)(s16)z);
+					job.previous.emit(dl, x, y, z);
 				}
 				if (pair) { i += 3; ++tris; }
 				++tris;
@@ -1854,7 +1855,8 @@ void update(float x, float y, float leadX, float leadY) {
 #endif
 	// after a suspend (pause menu) the visible set is rebuilt with a bigger
 	// budget for a moment instead of trickling back in over ~10 s; while
-	// driving, start one visible model at most and halve the time budget.
+	// driving, start one visible model at most. Spend up to 1.5 ms of
+	// spare 3D time on visible requests when the renderer finishes early.
 	const bool fastDrive = player::driving();
 	leadDx = (int)(leadX * 16);
 	leadDy = (int)(leadY * 16);
@@ -1862,8 +1864,14 @@ void update(float x, float y, float leadX, float leadY) {
 #ifdef GTASADS_PREDICTTEST
 	if (disablePrediction) leadDx = leadDy = 0;
 #endif
-	stream(s_boost ? UPDATE_US * 3 : (fastDrive ? UPDATE_US / 2 : UPDATE_US), fastDrive ? 1 : 2,
-	       leadDx, leadDy);
+	u32 budget = UPDATE_US;
+	if (s_boost) budget *= 3;
+	else if (fastDrive) {
+		budget /= 2;
+		const u32 renderUs = timing::sectionUs(timing::SEC_3D);
+		if (s_numWant && renderUs < 14000) budget += std::min<u32>(UPDATE_US / 2, 14000 - renderUs);
+	}
+	stream(budget, fastDrive ? 1 : 2, leadDx, leadDy);
 	if (s_boost) s_boost--;
 	s_stats.updateUs = timing::usSince(t0);
 }
@@ -2131,6 +2139,9 @@ void draw(const DrawView& v) {
 	                   maxBudget : 2048 - 32 - v.pedReserve;
 	uint16_t drawn = 0, dropped = 0;
 	glStoreMatrix(VIEW_SLOT);
+	// A triangle occupies at most one slot. Only synchronise with the
+	// geometry engine if that upper bound could change the budget decision.
+	int uncounted = 0;
 	int tierStart = 0;
 	for (int tier = 3; tier >= 0 && tierStart < s_numVis; tier--) {
 		int tierEnd = tierStart;
@@ -2153,10 +2164,13 @@ void draw(const DrawView& v) {
 			// backface culling removes roughly half of a closed model; a model that
 			// was not on screen last frame only comes in with room to spare, so the
 			// set at the edge of the budget does not flip every frame
-			const bool budgetOk = vi.inside ? (polys < budget - 64) :
-			                      (polys + s.tris / 2 + margin <= budget &&
-			                       polys + s.tris <= 2048 - 64);
-			if (!budgetOk) {
+			const int limit = vi.inside ? budget - 65 :
+			                  std::min(budget - s.tris / 2 - margin, 2048 - 64 - s.tris);
+			if (uncounted && polys + uncounted > limit) {
+				glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
+				uncounted = 0;
+			}
+			if (polys > limit) {
 				dropped++;
 				if (vi.wasDrawn) s_stats.budgetPops++;
 				continue;
@@ -2183,10 +2197,11 @@ void draw(const DrawView& v) {
 			markDrawn(vi.inst);
 			if (!lod && in.linkedModel != NONE) markHdDrawn(in);
 			drawn++;
-			glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
+			uncounted += s.tris;
 		}
 		tierStart = tierEnd;
 	}
+	if (uncounted) glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
 	MATRIX_RESTORE = VIEW_SLOT;
 	// the lists wrote the texture registers behind libnds' back: leave both in
 	// the "no texture" state glBindTexture expects

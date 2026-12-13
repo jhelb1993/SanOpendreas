@@ -86,13 +86,16 @@ static void quad(const float* d, float hw, float hh, u16 color, int alpha, const
 	glBindTexture(GL_TEXTURE_2D, t->id);
 	glColor(color);
 	const t16 tw = inttot16(t->w), th = inttot16(t->h);
-	static const s8 k_corner[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+	// Camera right has no vertical component. Form the two columns
+	// once, then offset both by the same vertical half-axis.
+	const float rx = s_r[0] * hw, rz = s_r[2] * hw;
+	const float ux = s_u[0] * hh, uy = s_u[1] * hh, uz = s_u[2] * hh;
+	const float lx = c[0] - rx, lz = c[2] - rz, hx = c[0] + rx, hz = c[2] + rz;
 	glBegin(GL_QUADS);
-	for (int i = 0; i < 4; i++) {
-		const float sx = k_corner[i][0] * hw, sy = k_corner[i][1] * hh;
-		glTexCoord2t16(k_corner[i][0] > 0 ? tw : 0, k_corner[i][1] > 0 ? 0 : th);
-		vtx(c[0] + s_r[0] * sx + s_u[0] * sy, c[1] + s_r[1] * sx + s_u[1] * sy, c[2] + s_r[2] * sx + s_u[2] * sy);
-	}
+	glTexCoord2t16(0, th);  vtx(lx - ux, c[1] - uy, lz - uz);
+	glTexCoord2t16(tw, th); vtx(hx - ux, c[1] - uy, hz - uz);
+	glTexCoord2t16(tw, 0);  vtx(hx + ux, c[1] + uy, hz + uz);
+	glTexCoord2t16(0, 0);   vtx(lx + ux, c[1] + uy, lz + uz);
 	glEnd();
 }
 
@@ -149,7 +152,7 @@ static void skyPoly(const float* v1, const float* v2, const float* v3, const flo
 }
 
 static void renderSkyPolys(const View& v, const timecycle::Colours& c) {
-	const float norm[2] = { -sinf(v.yaw), cosf(v.yaw) };   // camera forward, horizontal
+	const float norm[2] = { s_r[2], s_r[0] };   // camera forward, horizontal
 	float blendF = (v.camZ - 25.0f) * (1.0f / 80.0f);
 	blendF = blendF < 0.0f ? 0.0f : blendF > 1.0f ? 1.0f : blendF;
 	if (blendF < weather::g.foggyness) blendF = weather::g.foggyness;
@@ -268,11 +271,18 @@ static void renderLowClouds(const View& v, const timecycle::Colours& c, float co
 		{ 0.8f, 0.4f, 1.3f }, { -0.8f, 0.4f, 1.4f }, { 0.4f, -0.8f, 1.2f }, { -0.4f, -0.8f, 1.7f } };
 	const int r = balance(c.lowCloudR, colorBalance), g = balance(c.lowCloudG, colorBalance),
 	          b = balance(c.lowCloudB, colorBalance);
+	const int m = r > g ? (r > b ? r : b) : (g > b ? g : b);
+	if (!s_cloud || m < 8) return;
+	const u16 color = RGB15(r * 31 / m, g * 31 / m, b * 31 / m);
+	const int alpha = (m * 31 + 127) / 255;
 	for (const auto& o : k_coords) {
-		// camPos.z is zeroed before CalcScreenCoors: clouds hang at 40..142 m absolute
-		const float off[3] = { o[0] * 800.0f, o[1] * 800.0f, o[2] * 60.0f + 40.0f - v.camZ };
-		const float dist = length3(off);
-		additive(off, 320.0f / dist, 40.0f / dist, r, g, b, s_cloud);
+		// Centre and extents use the same distance. Skip clouds behind
+		// the eye before normalising, keeping quad's near-plane test.
+		float d[3] = { o[0] * 800.0f, o[2] * 60.0f + 40.0f - v.camZ, -o[1] * 800.0f };
+		if (dot(d, s_f) <= 0.0f) continue;
+		const float inv = 1.0f / sqrtf(dot(d, d));
+		for (float& x : d) x *= inv;
+		quad(d, (320.0f * SPRITE_K) * inv, (40.0f * SPRITE_K) * inv, color, alpha, s_cloud);
 	}
 }
 

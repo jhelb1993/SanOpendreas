@@ -1690,20 +1690,38 @@ static inline void storeCam(const View& v) {
 	s_cam.valid = true;
 }
 
-int reservePolys(const View& v) {
-	if (!s_pool.capacity()) return 0;
+int reservePolys(const View& v, Visible& visible) {
 	storeCam(v);
+	visible.count = visible.driverCount = 0;
+	if (!s_pool.capacity()) return 0;
 	int reserve = 0;
+#ifdef GTASADS_ASMTEST
+	s_stats.inView = 0;
+#endif
 	for (int i = 0; i < MAX; i++) {
-		const Ped* p = pedAt(i);
-		if (!p || !pedmodel::ready(p->model) || !onScreen(p->x, p->y, p->z + 1.0f, 1.2f)) continue;
+		Ped* p = pedAt(i);
+		if (!p) continue;
+		p->onScreen = onScreen(p->x, p->y, p->z + 1.0f, 1.2f);
+		if (!p->onScreen) continue;
 		const float dx = p->x - v.eyeX, dy = p->y - v.eyeY, dz = p->z - v.eyeZ;
-		if (dx * dx + dy * dy + dz * dz > DRAW_DIST * DRAW_DIST) continue;
+		const float d2 = dx * dx + dy * dy + dz * dz;
+		if (d2 > DRAW_DIST * DRAW_DIST) continue;
+#ifdef GTASADS_ASMTEST
+		++s_stats.inView;
+#endif
+		if (!pedmodel::ready(p->model)) continue;
 		reserve += pedmodel::get(p->model)->tris / 2 + 8;
+		const float d = hw_sqrtf(d2);
+		int k = visible.count++;
+		while (k > 0 && visible.peds[k - 1].d > d) {
+			visible.peds[k] = visible.peds[k - 1];
+			--k;
+		}
+		visible.peds[k] = { i, d };
 	}
 	if (s_driverModel >= 0 && pedmodel::ready(s_driverModel)) {
 		const int cost = pedmodel::get(s_driverModel)->tris / 2 + 8;
-		int drivers = 0;
+		int& drivers = visible.driverCount;
 		for (int i = 0; i < veh::MAX && drivers < 2; i++) {
 			const veh::Vehicle* car = veh::get(i);
 			if (!car || !car->npcDriver || !vehmdl::ready(car->model) ||
@@ -1711,41 +1729,18 @@ int reservePolys(const View& v) {
 			const float dx = car->pos[0] - v.eyeX, dy = car->pos[1] - v.eyeY;
 			if (dx * dx + dy * dy > 35.0f * 35.0f) continue;
 			reserve += cost;
-			drivers++;
+			visible.drivers[drivers++] = i;
 		}
 	}
 	if (reserve > dbg::opts.pedPolys) reserve = dbg::opts.pedPolys;
 	return reserve < 320 ? reserve : 320;
 }
 
-void draw(const View& v) {
-	storeCam(v);
+void draw(const View& v, const Visible& visible) {
 	if (!s_pool.capacity()) return;
 	const u32 t0 = timing::ticks();
-	struct Vis { Ped* p; float d; };
-	Vis vis[MAX];
-#ifdef GTASADS_ASMTEST
-	s_stats.inView = 0;
-#endif
-	int n = 0;
-	for (int i = 0; i < MAX; i++) {
-		Ped* p = pedAt(i);
-		if (!p) continue;
-		p->onScreen = onScreen(p->x, p->y, p->z + 1.0f, 1.2f);
-#ifdef GTASADS_ASMTEST
-		if (p->onScreen) {
-			const float dx = p->x - v.eyeX, dy = p->y - v.eyeY, dz = p->z - v.eyeZ;
-			if (dx * dx + dy * dy + dz * dz <= DRAW_DIST * DRAW_DIST) ++s_stats.inView;
-		}
-#endif
-		if (!p->onScreen || !pedmodel::ready(p->model)) continue;
-		const float dx = p->x - v.eyeX, dy = p->y - v.eyeY, dz = p->z - v.eyeZ;
-		const float d = hw_sqrtf(dx * dx + dy * dy + dz * dz);
-		if (d > DRAW_DIST) continue;
-		int k = n++;
-		while (k > 0 && vis[k - 1].d > d) { vis[k] = vis[k - 1]; k--; }
-		vis[k] = { p, d };
-	}
+	const int n = visible.count;
+	const auto* vis = visible.peds;
 	int occupied = 0;
 	glGetInt(GL_GET_POLYGON_RAM_COUNT, &occupied);
 	const int available = 2048 - 32 - occupied;
@@ -1753,16 +1748,12 @@ void draw(const View& v) {
 	u32 poseUs = 0;
 	MATRIX_STORE = pedmodel::SLOT_VIEW;
 	int drivers = 0;
-	if (s_driverModel >= 0 && pedmodel::ready(s_driverModel)) {
+	if (visible.driverCount) {
 		const pedmodel::Model& m = *pedmodel::get(s_driverModel);
 		const int est = m.tris / 2 + 8;
-		for (int i = 0; i < veh::MAX && drivers < 2; i++) {
-			const veh::Vehicle* car = veh::get(i);
-			if (!car || !car->npcDriver || !vehmdl::ready(car->model) ||
-			    !onScreen(car->pos[0], car->pos[1], car->pos[2] + 1.0f, 2.0f)) continue;
-			const float dx = car->pos[0] - v.eyeX, dy = car->pos[1] - v.eyeY;
-			if (dx * dx + dy * dy > 35.0f * 35.0f || polys + est > dbg::opts.pedPolys ||
-			    polys + est > available) continue;
+		for (int i = 0; i < visible.driverCount; i++) {
+			if (polys + est > dbg::opts.pedPolys || polys + est > available) break;
+			const veh::Vehicle* car = veh::get(visible.drivers[i]);
 			const vehmdl::Model* carModel = vehmdl::get(car->model);
 			s32 attached[12];
 			veh::attachMatrix(*car, carModel->seat, v.originX, v.originY, v.originZ, attached);
@@ -1775,7 +1766,7 @@ void draw(const View& v) {
 		}
 	}
 	for (int k = 0; k < n; k++) {
-		Ped& p = *vis[k].p;
+		Ped& p = *pedAt(vis[k].index);
 		const pedmodel::Model& m = *pedmodel::get(p.model);
 		const int est = m.tris / 2 + 8;   // back faces culled: about half reach the polygon RAM
 		if (polys + est > dbg::opts.pedPolys || polys + est > available) continue;

@@ -173,6 +173,9 @@ static void rotationTest(FILE* out) {
 	        errors, cases, norm, convert, cpp, assembly);
 }
 
+#ifdef GTASADS_PREDICTTEST
+namespace renderer { extern u32 skyUs, playerUs, reserveUs; }
+#endif
 namespace world {
 #ifdef GTASADS_PREDICTTEST
 extern bool disablePrediction, legacyLod;
@@ -419,13 +422,31 @@ void asmTest(int f) {
 	if (f == 890) input::debugHold(0);
 	if (f >= 610 && f <= 890) {
 		static u32 missing, near, frames, peak, driving, initial, cpuTotal;
+		static u32 render, sky, cj, vehicles, reserve, map, scan, pedestrians, polygons, vertices, models, worst;
+		static u32 loads, reloads, evictions;
 		const auto& w = world::stats();
 		if (f == 610) {
 			initial = timing::vblanks();
+			loads = w.loads;
+			reloads = w.reloads;
+			evictions = w.evictions;
 			world::storePeak = world::storeCalls = world::storeYields = world::storeOverrun = world::storeFailures = 0;
 			world::lodSamples = world::lodMissing = world::lodGaps = world::lodDraws = world::lodOverflow = 0;
 		}
 		if (f > 610) {
+			const u32 elapsed = timing::sectionUs(timing::SEC_3D);
+			render += elapsed;
+			if (elapsed > worst) worst = elapsed;
+			sky += renderer::skyUs;
+			cj += renderer::playerUs;
+			vehicles += veh::stats().drawUs;
+			reserve += renderer::reserveUs;
+			map += w.drawUs;
+			scan += w.scanUs;
+			pedestrians += peds::stats().drawUs;
+			polygons += renderer::polyCount();
+			vertices += renderer::vertCount();
+			models += w.drawn;
 			missing += w.missing;
 			near += w.missingNear;
 			if (w.updateUs > peak) peak = w.updateUs;
@@ -435,6 +456,12 @@ void asmTest(int f) {
 		}
 		if (f == 890) {
 			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+				fprintf(out, "loads=%lu reloads=%lu evictions=%lu readyModels=%u freeBlock=%lu\n",
+				        w.loads - loads, w.reloads - reloads, w.evictions - evictions, w.modelsReady,
+				        (u32)mem::stats(mem::REGION_STREAM).largestFree);
+				fprintf(out, "render=%lu worst=%lu sky=%lu cj=%lu vehicles=%lu reserve=%lu map=%lu scan=%lu peds=%lu polys=%lu verts=%lu models=%lu\n",
+				        render / frames, worst, sky / frames, cj / frames, vehicles / frames, reserve / frames,
+				        map / frames, scan / frames, pedestrians / frames, polygons / frames, vertices / frames, models / frames);
 				fprintf(out, "storePeak=%lu calls=%lu yields=%lu overrun=%lu failures=%lu\n",
 				        world::storePeak, world::storeCalls, world::storeYields, world::storeOverrun, world::storeFailures);
 				fprintf(out, "legacy=%d samples=%lu missingBoth=%lu gaps=%lu lodDraws=%lu overflow=%lu\n",

@@ -19,6 +19,7 @@
 #include "game/weather.h"
 #include "game/world.h"
 #include "platform/video.h"
+#include "platform/timing.h"
 #include "render/sky.h"
 
 namespace renderer {
@@ -74,6 +75,10 @@ void init() {
 	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK);
 }
 
+#ifdef GTASADS_PREDICTTEST
+u32 skyUs, playerUs, reserveUs;
+#endif
+
 void draw() {
 	const float px = player::g.x, py = player::g.y;
 	float yaw = player::camYaw();
@@ -110,7 +115,13 @@ void draw() {
 	}
 	// sky first (constant far depth), it also latches the frame's fog/clear
 	const sky::View view{ px + elx, py + ely, vz + eyeH, yaw, pitch };
+#ifdef GTASADS_PREDICTTEST
+	const u32 skyStart = timing::ticks();
+#endif
 	sky::draw(view);
+#ifdef GTASADS_PREDICTTEST
+	skyUs = timing::usSince(skyStart);
+#endif
 	const bool customProj = (inCutscene || sniperZoom) && fabsf(fovY - video::FOV_Y) > 0.25f;
 	if (customProj) {
 		glMatrixMode(GL_PROJECTION);
@@ -137,11 +148,17 @@ void draw() {
 	// emitted unit is one ground cell (8 SA units). Anchor delta stays small.
 	const int ax = (int)floorf(px * 0.125f), ay = (int)floorf(py * 0.125f);
 	const float adx = ax * 8.0f - px, adz = -(ay * 8.0f - py);
+#ifdef GTASADS_PREDICTTEST
+	const u32 playerStart = timing::ticks();
+#endif
 	s32 attached[12];
 	if (cutscene::isOriginal()) cutscene::drawPlayer(px, py, vz);
 	else if (sniperZoom || player::hiddenInVehicle() || (player::vehicleId() < 0 && player::camDist() < 0.45f)) {}
 	else if (player::attachedMatrix(px, py, vz, attached)) cj::drawBasis(attached);
 	else cj::draw(0.0f, 0.0f, player::g.z - vz, player::g.heading);
+#ifdef GTASADS_PREDICTTEST
+	playerUs = timing::usSince(playerStart);
+#endif
 	// vehicles right after CJ (their own light0: the sun), then the map's budget
 	if (world::area() == 0 || cutscene::active())
 		veh::draw({ px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch });
@@ -153,10 +170,17 @@ void draw() {
 	// light0 = world light (see world.cpp compile(): ambient * light colour)
 	glLight(0, RGB15(s_lr >> 3, s_lg >> 3, s_lb >> 3), 0, floattov10(-0.99f), 0);
 	const peds::View pedView = { px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch };
-	const int pedReserve = world::area() == 0 ? peds::reservePolys(pedView) : 0;
+#ifdef GTASADS_PREDICTTEST
+	const u32 reserveStart = timing::ticks();
+#endif
+	peds::Visible visible;
+	const int pedReserve = world::area() == 0 ? peds::reservePolys(pedView, visible) : 0;
+#ifdef GTASADS_PREDICTTEST
+	reserveUs = timing::usSince(reserveStart);
+#endif
 	world::draw({ px + elx, py + ely, vz + eyeH, yaw, pitch, px, py, vz, pedReserve });
 	// peds after the vehicles (their own polygon budget, nearest first)
-	if (world::area() == 0) peds::draw(pedView);
+	if (world::area() == 0) peds::draw(pedView, visible);
 	weaponmodel::drawEffects(px, py, vz, yaw, pitch);
 	scm_host::drawWorldEffects(px, py, vz);
 	entryexits::drawMarker(px, py, vz);

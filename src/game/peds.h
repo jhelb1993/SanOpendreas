@@ -50,8 +50,14 @@ void update(int dt60);
 // Inside renderer::draw after the vehicles (view matrix loaded, player-local
 // GL space with `origin` at the GL origin).
 struct View { float originX, originY, originZ; float eyeX, eyeY, eyeZ, yaw, pitch; };
-int reservePolys(const View& v);
-void draw(const View& v);
+// Prepared and consumed in the same frame, on either side of world::draw.
+struct Visible {
+	struct Entry { int index; float d; };
+	Entry peds[MAX];
+	int count, drivers[2], driverCount;
+};
+int reservePolys(const View& v, Visible& visible);
+void draw(const View& v, const Visible& visible);
 void vblank();            // ped model texture uploads
 
 // --- interactions (the player / vehicles call these) ---
