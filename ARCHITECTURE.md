@@ -812,7 +812,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   cache, z = 0 outside the map square), one translucent timecyc-water-coloured quad per polygon clipped to the view
   square (`dbg::opts.water`). In the Grove box there is only a pond at (2310, -1416); the debug spawn moves CJ to
   the nearest water / track.
-- **Player** (`player.cpp`, `chooseStyle`): cars: Y -> walk to door -> CAR_open/getin/closedoor -> CAR_sit + Drive_L/R
+- **Player** (`player.cpp`, `chooseStyle`): cars: Y -> walk to door -> CAR_open/[pullout if occupied]/getin/closedoor -> CAR_sit + Drive_L/R
   (IS_LOW = L variants), exit with getout/close. Bikes / BMX / quads: the IDE anim group's block is opened
   (`cj::setVehicleBlock`, bikes/bikev/bikeh/biked/bmx/choppa/mtb/wayfarer/quad.ifp), jumponL / getoffLHS (quad
   geton_LHS / getoff_LHS) with the root extracted while the origin slides side point <-> seat, riding =
@@ -859,8 +859,13 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   civilian ped model and samples `CAR_sit` / `CAR_Lsit` once during loading. `peds::draw` draws that skinned
   model at the vehicle's `ped_frontseat` dummy with `veh::attachMatrix` for up to two visible drivers within
   35 m, charged against the ped polygon budget; no pose evaluation or new model streaming occurs per frame.
-  Drivers have no independent ped AI/collision; carjacking/traffic lights and full CCarCtrl routing are
-  still absent. The DEBUG hudok markers include a `veh:` line with active/traffic/spawned/removed counts
+  During the approach the targeted traffic car brakes and ignores its last steering and throttle
+  commands. After the door opens, the driver leaves the seat and CJ plays the matching pullout
+  animation. The driver becomes a pedestrian using the resident model and a CAR_jacked clip,
+  then gets up and flees or reacts to CJ. A full pool can recycle the farthest ambient ped.
+  If all slots are reserved by scripts or no driver model is ready, the seat still clears.
+  Closing the door hands control to CJ. Direct entry clears the seat immediately.
+  Traffic lights and full CCarCtrl routing are still absent. The DEBUG hudok markers include a `veh:` line with active/traffic/spawned/removed counts
   and `peds:` reports `drivers`.
 - **Cost** (DEBUG -Og, melonDS, Greenwood + a second awake car): `veh::step` ~2 ms per call (was 3.5 ms in soft
   float), ~1 ms of it collision queries (`step=..us(qN)` in the vehtest log). Still 15-25 fps while driving: see the
@@ -1422,6 +1427,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - Model read-ahead test: use `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST -DGTASADS_PREDICTTEST"`.
   This replaces the final ASMTEST timing window and math checks with a 280-frame
   drive. At frame 890 read `gtasads_prediction.txt` from the profile's SD root.
+  For occupied entry, place an empty `gtasads_carjack.txt` in the profile instead of the bike
+  marker. The Greenwood starts with a driver and a pending steering and throttle command.
+  Check that `cleared` and `fallen` are positive and precede `drivingAt`, with `player=1 npc=0`
+  and displacement after acceleration. The driving counter requires actual control of the car.
   Place an empty `gtasads_bike.txt` in a separate SD profile to ride model
   522 for 500 frames. This bypasses the entry animation and writes at frame
   1110. Check that the bike actually moved along the route. `empty` counts

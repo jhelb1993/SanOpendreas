@@ -1891,18 +1891,35 @@ bool bulletHit(const float a[3], float b[3], int weaponType) {
 	return true;
 }
 
-void carjackEject(float x, float y, float z, bool isCopPed) {
-	const int idx = spawnNear(x, y, z, isCopPed ? 280 : -1);
-	if (idx < 0) return;
-	Ped* p = pedAt(idx);
-	if (!p) return;
-	p->x = x; p->y = y; p->z = z;
-	if (isCopPed || p->gang != 0xFF) {
-		startAttack(*p, TARGET_PLAYER);
-	} else {
-		p->thx = player::g.x; p->thy = player::g.y;
-		setTask(*p, TASK_FLEE, 480);
+void carjackEject(float x, float y, float z, float heading, bool low, bool cop) {
+	// Reuse the seated model. No path node or new model I/O required.
+	if (!s_pool.capacity() || !pedmodel::ready(s_driverModel)) return;
+	if (s_pool.full()) {
+		Ped* victim = nullptr;
+		float farthest = 0.0f;
+		for (int i = 0; i < MAX; ++i) {
+			Ped* p = pedAt(i);
+			if (!p || p->scriptOwned) continue;
+			const float dx = p->x - x, dy = p->y - y;
+			const float d2 = dx * dx + dy * dy;
+			if (!victim || d2 > farthest) { victim = p; farthest = d2; }
+		}
+		if (!victim) return;
+		removePed(*victim);
 	}
+	const int officer = cop ? peddata::findModel(280) : -1;
+	const int model = officer >= 0 && pedmodel::ready(pedmodel::find(officer))
+	                  ? officer : pedmodel::get(s_driverModel)->pedIndex;
+	Ped* p = addPed(model, x, y, z, heading);
+	if (!p) return;
+	p->from = p->to = -1;
+	p->clip = low ? "CAR_LjackedLHS" : "CAR_jackedLHS";
+	p->getup = "getup";
+	p->thx = player::g.x;
+	p->thy = player::g.y;
+	p->after = cop || p->gang != 0xFF ? TASK_ATTACK : TASK_FLEE;
+	if (p->after == TASK_ATTACK) p->target = TARGET_PLAYER;
+	setTask(*p, TASK_FALL);
 }
 
 int spawnScriptPed(int modelId, float x, float y, float z) {

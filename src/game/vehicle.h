@@ -109,6 +109,7 @@ struct Controls {
 	bool handbrake, horn;
 };
 void setControls(int id, const Controls& c);
+void ejectDriver(int id);
 void setDriver(int id, bool player);   // STATUS_PLAYER / STATUS_PHYSICS (+ engine)
 // World transforms of model-space points / vectors.
 void toWorld(const Vehicle& v, const float l[3], float w[3]);

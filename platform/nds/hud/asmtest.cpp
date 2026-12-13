@@ -413,6 +413,33 @@ void asmTest(int f) {
 #endif
 		car = veh::spawnInFront(vehdata::findModel(bike ? 522 : 492));
 	}
+#ifdef GTASADS_PREDICTTEST
+	static bool occupied;
+	static int cleared, fallen, drivingAt;
+	static float startX, startY;
+	if (f == 420 && !bike && veh::get(car)) {
+		if (FILE* flag = fopen("fat:/gtasads_carjack.txt", "r")) {
+			fclose(flag);
+			occupied = true;
+			veh::Vehicle* v = veh::get(car);
+			v->npcDriver = true;
+			startX = v->pos[0];
+			startY = v->pos[1];
+			veh::setControls(car, { 0.4f, 1.0f, 0, 0, 0, false, false });
+		}
+	}
+	if (occupied && f > 420 && f <= 890 && veh::get(car)) {
+		const auto& v = *veh::get(car);
+		if (!cleared && !v.npcDriver) cleared = f;
+		if (!drivingAt && player::driving() && player::vehicleId() == car) drivingAt = f;
+		if (cleared && !fallen && !drivingAt) {
+			peds::Info p;
+			for (int i = 0; i < peds::MAX; ++i)
+				if (peds::info(i, p) && p.task == peds::TASK_FALL &&
+				    fabsf(p.x - v.pos[0]) < 4 && fabsf(p.y - v.pos[1]) < 4) fallen = f;
+		}
+	}
+#endif
 	if (f == 420) {
 		if (bike) player::enterVehicleNow(car);
 		else input::debugHold(KEY_Y);
@@ -465,12 +492,18 @@ void asmTest(int f) {
 			missing += w.missing;
 			near += w.missingNear;
 			if (w.updateUs > peak) peak = w.updateUs;
-			driving += car >= 0 && player::vehicleId() == car;
+			driving += car >= 0 && player::driving() && player::vehicleId() == car;
 			cpuTotal += timing::frameUs();
 			++frames;
 		}
 		if (f == finish) {
 			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+				if (occupied && veh::get(car)) {
+					const auto& v = *veh::get(car);
+					fprintf(out, "cleared=%d fallen=%d drivingAt=%d player=%d npc=%d gas=%.2f dx=%.2f dy=%.2f\n",
+					        cleared, fallen, drivingAt, v.status == veh::STATUS_PLAYER, v.npcDriver,
+					        v.gas, v.pos[0] - startX, v.pos[1] - startY);
+				}
 				fprintf(out, "empty=%lu sparse=%lu patches=%lu\n", emptyFrames, sparseFrames, world::patchFrames);
 				fprintf(out, "roads=%lu gaps=%lu missing=%lu\n", world::roadSamples, world::roadGaps, world::roadMissing);
 				fprintf(out, "loads=%lu reloads=%lu evictions=%lu readyModels=%u freeBlock=%lu\n",

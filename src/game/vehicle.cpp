@@ -240,33 +240,37 @@ void setControls(int id, const Controls& ctl) {
 	g_cars[id].pad = ctl;
 }
 
+void ejectDriver(int id) {
+	Vehicle* v = get(id);
+	if (!v || !v->npcDriver) return;
+	const bool cop = v->policePursuit || (v->modelId >= 596 && v->modelId <= 599);
+	v->npcDriver = v->policePursuit = false;
+	g_cars[id].pad = {};
+	const Model* m = vehmdl::get(v->model);
+	if (m) {
+		const float door[3] = { m->bmin[0] - 0.6f, m->seat[1] - 0.5f, 0.0f };
+		float w[3];
+		toWorld(*v, door, w);
+		peds::carjackEject(w[0], w[1], w[2], heading(*v), m->info.modelFlags & 4, cop);
+	}
+	player::registerCrime(cop ? player::CRIME_DAMAGED_COP : player::CRIME_DAMAGED_PED);
+}
+
 void setDriver(int id, bool isPlayer) {
 	Vehicle* v = get(id);
 	if (!v || v->status == STATUS_WRECKED) return;
-	const bool wasNpc = v->npcDriver;
-	const bool wasCop = v->policePursuit || v->modelId == 596 || v->modelId == 597 || v->modelId == 598 || v->modelId == 599;
+	if (isPlayer && v->npcDriver) ejectDriver(id); // direct entry
 	v->status = isPlayer ? STATUS_PLAYER : STATUS_PHYSICS;
-	v->npcDriver = false;
-	v->policePursuit = false;
-	if (isPlayer) {
-		v->playerOwned = true;
-		if (wasNpc) {
-			// Carjacking: pull NPC driver out beside driver door and report crime
-			const float dl[3] = { -1.6f, 0.2f, 0.0f };
-			float dw[3];
-			toWorld(*v, dl, dw);
-			peds::carjackEject(dw[0], dw[1], dw[2], wasCop);
-			player::registerCrime(wasCop ? player::CRIME_DAMAGED_COP : player::CRIME_DAMAGED_PED);
-		}
-	}
+	v->npcDriver = v->policePursuit = false;
+	if (isPlayer) v->playerOwned = true;
 	if (isPlayer && !v->engineOn) {
 		v->engineOn = v->type != vehdata::VEH_BMX;   // CAEVehicleAudioEntity::JustGotInVehicleAsDriver -> AE_START_ENGINE
 		if (v->engineOn) aeveh::event(v->audio, aeveh::EV_START_ENGINE, v->pos[0], v->pos[1], v->pos[2]);
 		if (v->type == vehdata::VEH_BMX) v->engineOn = true;   // pedals: "engine" = the rider
 	}
 	Car& c = g_cars[id];
+	c.pad = {};
 	if (!isPlayer) {
-		c.pad = {};
 		c.pad.handbrake = true;
 		v->engineOn = false;
 	}
@@ -748,7 +752,13 @@ void step() {
 		Vehicle& v = c.v;
 		if (v.status == STATUS_FREE || !c.placed) continue;
 		const bool remote = player::vehicleId() == i;   // driven / remote-controlled: always simulated
-		if (v.npcDriver && !remote) {
+		if (v.npcDriver && remote) {
+			// The approach already owns this car. Stop instead of replaying
+			// the last traffic input. Brake becomes reverse near zero speed.
+			c.pad = {};
+			c.pad.handbrake = true;
+			if (v.speedFwd > 0.02f) c.pad.brake = 1.0f;
+		} else if (v.npcDriver) {
 			const bool physics = inRange(v) && col::available();
 #ifdef GTASADS_ASMTEST
 			const u32 start = timing::ticks();

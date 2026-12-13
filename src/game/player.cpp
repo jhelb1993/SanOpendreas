@@ -223,7 +223,7 @@ static bool s_saidFall;          // CTX_GLOBAL_PAIN_CJ_HIGH_FALL said during thi
 static float s_viewZ = SPAWN_Z;  // smoothed feet z: render / camera reference
 static float s_camDist = 3.6f;   // chase distance after the camera collision
 // vehicle tasks (see the Vehicles section below)
-enum CarTask : uint8_t { CT_NONE, CT_GOTO, CT_OPEN, CT_GETIN, CT_CLOSE, CT_DRIVE, CT_GETOUT, CT_CLOSEOUT };
+enum CarTask : uint8_t { CT_NONE, CT_GOTO, CT_OPEN, CT_PULL, CT_GETIN, CT_CLOSE, CT_DRIVE, CT_GETOUT, CT_CLOSEOUT };
 static CarTask s_carTask;
 static int s_car = -1;
 static int s_taskSteps;
@@ -1412,6 +1412,7 @@ static const char* carClip(CarTask t) {
 	}
 	switch (t) {
 	case CT_OPEN: return "CAR_open_LHS";
+	case CT_PULL: return s_low ? "CAR_pulloutL_LHS" : "CAR_pullout_LHS";
 	case CT_GETIN: return s_low ? "CAR_getinL_LHS" : "CAR_getin_LHS";
 	case CT_CLOSE: return s_low ? "CAR_closedoorL_LHS" : "CAR_closedoor_LHS";
 	case CT_GETOUT: return s_low ? "CAR_getoutL_LHS" : "CAR_getout_LHS";
@@ -1645,7 +1646,7 @@ static void driveStep(veh::Vehicle& v) {
 static bool carStep() {
 	veh::Vehicle* v = veh::get(s_car);
 	float seat[3], door[3];
-	if (!v || !carPoints(*v, seat, door)) {
+	if (!v || (v->status == veh::STATUS_WRECKED && s_carTask != CT_DRIVE) || !carPoints(*v, seat, door)) {
 		endCarTask(true);
 		return false;
 	}
@@ -1722,6 +1723,7 @@ static bool carStep() {
 	}
 	switch (s_carTask) {
 	case CT_OPEN: veh::setDoor(s_car, veh::DOOR_LF, smooth01(ph, 0.2f, 0.65f)); break;
+	case CT_PULL:
 	case CT_GETIN: if (s_style == ES_CAR) veh::setDoor(s_car, veh::DOOR_LF, 1.0f); break;
 	case CT_CLOSE: veh::setDoor(s_car, veh::DOOR_LF, 1.0f - smooth01(ph, 0.15f, 0.6f)); break;
 	case CT_GETOUT: if (s_style == ES_CAR) veh::setDoor(s_car, veh::DOOR_LF, smooth01(ph, 0.0f, 0.3f)); break;
@@ -1732,7 +1734,14 @@ static bool carStep() {
 	const bool done = cj::clipEnded(clip) || (ph < 0.0f && s_taskSteps > 10) || s_taskSteps > 240;
 	if (done) {
 		switch (s_carTask) {
-		case CT_OPEN: startCarTask(CT_GETIN); break;
+		case CT_OPEN:
+			// CTaskComplexEnterCarAsDriver: clear the seat before getting in.
+			if (v->npcDriver) {
+				veh::ejectDriver(s_car);
+				startCarTask(CT_PULL);
+			} else startCarTask(CT_GETIN);
+			break;
+		case CT_PULL: startCarTask(CT_GETIN); break;
 		case CT_GETIN:
 			if (s_style == ES_BIKE) startDriving();
 			else startCarTask(CT_CLOSE);

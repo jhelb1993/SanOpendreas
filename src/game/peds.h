@@ -99,7 +99,7 @@ void setScriptPedGoal(int idx, float x, float y);
 void setScriptPedAttackPlayer(int idx);
 void clearScriptPedTasks(int idx);
 // Ejects a fleeing/hostile NPC driver beside a carjacked vehicle.
-void carjackEject(float x, float y, float z, bool isCop);
+void carjackEject(float x, float y, float z, float heading, bool low, bool isCop);
 void removeAll();
 void suspendForCutscene();
 void debugPlace(int i, float x, float y, float z, float heading);   // headless tests
