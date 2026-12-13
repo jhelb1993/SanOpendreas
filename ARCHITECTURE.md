@@ -449,7 +449,11 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   instance: tobj hour, distance (`d - radius < view && d < drawDist + radius`), linked HD/LOD
   switch at 100 m (linked HD can draw up to the switch even when its IDE draw distance is
   shorter; LOD remains a fallback until the HD actually draws), sphere vs frustum
-  (fixed point, 1/16 m), slot state. When the visible array is full, its least important
+  (fixed point, 1/16 m), slot state. ARM9 projects range-checked sector and instance
+  centers with signed halfword DSP instructions. Each camera axis occupies four halfwords
+  so the first two components load as one word. Shifted model centers use 32-bit
+  products because their offsets can exceed the signed halfword range.
+  When the visible array is full, its least important
   entry is replaced instead of discarding subsequently scanned nearby instances. Not-loaded
   models in the camera frustum go to an 8-entry nearest-first want list (nearby HD
   models precede their LOD counterparts while loading; a LOD is requested without
@@ -457,6 +461,14 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   models are not loaded until visible. Drawn or visible within 64 m (off-screen
   within 40 m) = protected from LRU; far models skipped by the polygon budget
   can be evicted before foreground ones.
+- **Visibility cache**: the first scan of a new view uses the direct ITCM path.
+  A repeated view builds an ordered list of up to 384 instance pointers with squared
+  distance and the coarse frustum result (3 KiB on DS). Overflow uses a full scan
+  until the view changes. The key compares eye coordinates at 1/16 m, all nine Q12
+  basis components, view distance, hour and detail filter. Preloads bypass reuse.
+  Sector loads and frees invalidate the view before storage changes, including area
+  transitions. Each replay rechecks linked model readiness, tighter bounds, stream
+  requests, LRU activity, previous-frame visibility and priority.
 - **Urban detail**: `dbg::opts.worldWires` and `worldClutter` default off (overhead
   wire-only models and loose boxes/bins/rubbish); `worldPoles` defaults on for
   telegraph poles. REND exposes all three toggles and the skipped-instance counts.
@@ -494,15 +506,29 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   vertices (a 128-entry per-atomic position cache avoids transforming shared triangle vertices
   repeatedly). The function is in ITCM; its list buffer remains in SCRATCH/STREAM for DMA.
   Model-wide s16 positions (scale 2^e folded into the instance matrix), per
-  material POLY_ATTR (alpha, cull back, fog, light0) + texture registers, triangle list with
-  TEXCOORD (shifted per triangle by whole repeats so 12.4 texcoords stay in range) and the
+  material POLY_ATTR (alpha, cull back, fog, light0) + texture registers. Adjacent
+  triangles within one material can use a four-vertex strip when their shared
+  edge runs in opposite directions and both faces use the same UV repeat origin.
+  The compiler preserves face order, winding and polygon accounting. Other faces
+  use triangle lists. Both paths use TEXCOORD (shifted per triangle by whole repeats so 12.4 texcoords stay in range) and the
   lighting trick: vertex colour (prelit * material colour) as AMBIENT + constant NORMAL with
   diffuse/specular/emission 0 -> GE outputs prelit * light0, light0 = world light per frame (no
   per-vertex CPU pass for the time of day). Emitted only when the colour changes. ~2.5 KB/model.
-  The worst-case list is assembled in `mem::Scratch`; only its actual size is copied to STREAM,
-  so building one list no longer requires two large STREAM allocations. Its vertices also
+  One active job holds the builder, bounds and material cursors across frames. It checks
+  the remaining streaming budget every 64 vertices during bounds calculation and every
+  16 face groups during emission. The deadline is soft because final storage runs in one pass.
+  The buffer reserves the high end of SCRATCH across frames, leaving the low end available
+  to scoped allocations. Oversized buffers fall back to STREAM. Slot eviction cancels the job.
+  The compiler frees the source before allocating the final STREAM list. If fragmented,
+  it can chain blocks of up to 4 KiB and send consecutive DMA transfers to the GX FIFO.
+  A commit can evict at most two LRU slots. Failed source allocations defer retries for
+  up to eight frames unless a large enough block becomes available. The vertices also
   produce a tighter model-space sphere for frustum culling once the list is ready (used
   only when the original origin-centred radius overestimates the bound by more than 8 m).
+- **Culling**: `scan` runs in ITCM, reuses the original squared distance unless
+  the tighter bound changes the center, and uses the hardware divider for the
+  apparent-size term below its saturation threshold. A rejected resident model
+  can still get its LRU protection when close to the camera.
 - **Draw**: visible instances sorted by foreground distance bands (surface distance
   0-32 m, 32-80 m, 80-120 m, then background), then continuous surface distance,
   recent visibility and projected size. HD models get a small priority over LODs
@@ -644,6 +670,13 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   unit mass (`kTurn` = mass / turnMass); `publish()` writes the float `veh::Vehicle` view after every step, `pull()`
   imports it after a debug edit. One `col::focus()` broad phase per step (the swept box) restricts the wheel line
   casts (`col::castSegmentCu`) and body spheres (`col::sphereContactCu`) to the near instances under the vehicle.
+  On DS, focus stores up to 48 pointers (192 bytes of DTCM) into the stable near array
+  until unfocus. Local segment casts, triangle containment, the common physics step,
+  wheel and suspension routines run from ITCM. Aircraft, boat and train helpers stay
+  out of line to keep the ITCM footprint within 32 KiB. Cached wheel-plane fractions use the hardware divider when
+  the denominator fits signed 32 bits. Slow vehicles rotate only the selected body
+  spheres unless a contact triggers the full pass. Straight wheels skip the steering
+  angle correction and identity rotation.
   - AUTOMOBILE: ProcessControlInputs, ApplyGravity, 4 suspension lines, ApplySpringCollisionAlt + Dampening,
     ProcessCarWheelPair / ProcessWheel (surface adhesion, wet roads, traction bias, handbrake, burst tyre grip x0.4
     and the line raised by 0.4 r), cTransmission gears + CalculateDriveAcceleration, air resistance, Apply{Move,Turn}Speed,
@@ -670,6 +703,8 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   bursts the tyre (CAutomobile::BurstTyre: pop sound, squashed wheel, less grip), the body loses health.
 - **Lights / marks**: at night (20-7 h, engine on) head + tail coronas (glow sprites at the light dummies, mirrored),
   brake lights brighter, a glow pool on the road ahead (CShadows car light, cars / bikes); `dbg::opts.vehLights`.
+  Pedal bicycles (`VEH_BMX`, models 481, 509 and 510) use `engineOn` for pedalling.
+  They skip lamp materials, headlight pools and brake light glows. Motorcycles keep their lights.
   Skidmarks (`game/skidmarks`, CSkidmarks: 24 marks x 16 parts, new part every 100 ms, fade 2.5..20 s, colour by
   surface type, <= 140 polys/frame, `dbg::opts.skidmarks`) registered by locked tyres, wheelspin
   or wheels sliding while the body actually moves sideways (>0.08 game units/step). Ordinary
@@ -713,7 +748,11 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   permanently block future spawns. `veh::step` steers each
   NPC driver along connected links in the normal fixed-point physics inside the 10 m collision range;
   outside it moves along the route kinematically. Drivers look ahead to the next link and slow before
-  bends and vehicles ahead; NPC skid audio requires actual wheel slip, not merely a transient wheel state. A driver car
+  bends and vehicles ahead. Each car stores lane targets and look-ahead geometry in
+  `game/traffic_route.h` (48 bytes). The cache compares XY coordinates on every
+  step so road paging cannot leave stale pointers. A missing next node disables
+  look-ahead. Only distances from 3 to 12 m need the blend calculation.
+  NPC skid audio requires actual wheel slip, not merely a transient wheel state. A driver car
   despawns after 120 frames offscreen and >48 m away (or beyond 80 m); unseen
   new spawns have at most 360 frames to enter view. Empty, unclaimed cars
   despawn only when both offscreen and >45 m away; any car entered by
@@ -746,10 +785,17 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   cells yield no spawn candidates. Road spawns iterate local
   cells rather than the entire graph. No global node/link arrays are resident.
 - **Models** (`pedmodel`, 6 slots, refcounted, LRU reuse): DMDL (wedge decimation to ~270 tris: clustering averaged
-  UVs across islands, qem stalls at ~700) + TXD staged, uploaded in `peds::vblank` (map textures evicted when VRAM is
-  full), compiled into lists of <= 24 dominant bones each (`SEG_BONES`, usually 1 segment); per draw a segment stores
+  UVs across islands, qem stalls at ~700). Each `pedmodel::update` advances one stage.
+  Read the DMDL in chunks of up to 6 KiB into its STREAM allocation and parse on the last
+  chunk. Cutscene actors read the whole mesh during preload. Stage the TXD in a separate
+  update, then measure the foot offset using the source skeleton. Textures upload in
+  `peds::vblank` (map textures evicted when VRAM is full). Once uploads finish, compact
+  the skeleton and compile lists of <= 24 dominant bones each (`SEG_BONES`, usually 1 segment); per draw a segment stores
   entity * world * invBone per bone in slots 30-k (entity 6, view 5) and DMAs its list. Texture registers in the list
   (+ repeat: RW UVs pass 1.0), COLOR words tinted by the ped light (patched on change). Only a compact skeleton stays.
+  The compiler checks distinct new bones only when fewer than three slots remain.
+  `gx::ListBuilder::texturedVertex` emits a texture coordinate and vertex together,
+  preserving packed command order across header boundaries.
   The feet lift is the lowest skinned vertex in IDLE_stance: a ped DFF's bind pose is neither upright nor
   pelvis-relative like CJ's parts (raw vertices gave 0.46 m instead of 0.97 and sank the legs).
 - **Anim** (`pedanim`): cj.cpp's association rules per ped (4 slots keyed by name hash, blend-out, root extraction),
@@ -813,16 +859,44 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 ## 7. Bottom screen
 
 - `game/hud/subfb.*`: 96 KB RAM backbuffer DMA'd to sub BG3 (B16 bitmap, VRAM C) in vblank.
+  Each group of four scanlines tracks one dirty horizontal span aligned to pixel pairs.
+  During VBlank, flush and copy each affected row, merging adjacent full-width bands.
+  Direct writers use `frame(x, y, w, h)` to mark their bounds. Unbounded `frame()`, clears
+  and display initialization request a full copy on the next presentation.
   CPU never writes VRAM mid-frame (no tearing). Debug console printf is the only exception.
 - `chud.*` (CHud): clock, money, wanted stars, weapon icon/ammo, bars, zone/vehicle names.
   Dirty-region drawing: the radar repaints when `radar::signature()` changes (0.5 m position, ~0.35 deg heading,
   range, blips, tile loads, fps once per second; `radar::update()` eases the range and streams tiles every frame),
-  stat blocks repaint on a hash change, `subfb::present()` skips the 96 KB DMA when nothing drew (HUD standing still
+  and when a changing zone or vehicle name overlaps the radar. Names retain their GXT
+  pointer, left anchor and opacity. Both fade timers advance every frame. A radar repaint
+  also redraws labels crossing its edge, including their two-pixel outline. The legend
+  repaints when either the names or the mission panel clears its pixels.
+  The clock and money use independent dirty regions. Clock changes repaint only rows 0–29
+  of the stats column. Money changes also invalidate the bars because the amount sets their
+  width. The bar and wanted region overlaps the mission panel, so clearing it triggers a
+  mission repaint. `subfb::present()` skips DMA when nothing drew (HUD standing still
   ~0.1 ms instead of ~8.7 ms). The frontend bottom screen (`CMenuManager::drawBottom`) is cached the same way by screen /
   map position / tile loads; `invalidateBottom()` when the menu takes the framebuffer back.
-  (note: clockRate x60 changes the clock every frame -> HUD ~24 ms/frame while testing).
+  `tools/tests/hud_clock_test.cpp` checks incremental stat drawing against full redraws using the converted fonts.
 - `radar.*` (CRadar): pre-baked RGB15 tiles from `models/radar.dsrt`, two pools around the player,
-  max 12 KB reads/frame, texel-space inner loop.
+  max 12 KB reads/frame. The minimap uses 51 compile-time half-widths for
+  its symmetric disc. Each row advances in Q12 texel space with a specialized
+  loop for each mip level and looks up a new tile only at a tile boundary.
+  ARM9 uses `platform/nds/backend/radar_row.S` in ITCM. Both routines read
+  a 12×12 pointer table with RGB15 texels at offset zero in each tile.
+  Unsigned local coordinates detect tile exits in either direction. Missing
+  tiles use the sea color. Host builds and `GTASADS_RADAR_CPP` use C++.
+  The [affine radar experiment](SPEED.md#affine-radar-evaluation) models a
+  128×128 sub BG2 in the unused 32 KiB after the visible BG3 rows. A single
+  matrix changes sampling at tile and color boundaries. The game keeps BG3
+  as the sole HUD bitmap and blends icons over the map in RAM.
+  For the optional ROM benchmark add `-DGTASADS_RADAR_BG2` to the
+  `GTASADS_ASMTEST` flags. This variant clears the BG3 disc to transparent
+  and enables a 128×128 B16 BG2 at base 6. It stages a new bitmap on tile
+  loads, mip changes or motion beyond four texels from the cached center.
+  During VBlank, `hud::present` submits the affine matrix after BG3 and
+  defers pending bitmap DMA past line 238. The `bg2` log line counts enabled
+  frames, copies, presentation µs, deferrals and overruns per window.
 - `hudtex`, `hudfont` (CFont on the framebuffer). `tools/hosthud/` compiles the HUD sources on the
   host with an nds.h stub (`shim.cpp`) and dumps PPMs (`./hosthud [frames] [out.ppm]`,
   `./hosthud shots <prefix>`). Glyph quads are 32*sw wide but advance prop*sw: right-anchored text
@@ -882,7 +956,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   become ready, the transition returns CJ to the source under black instead of
   dropping him into an unloaded scene. `world::setArea` filters instances to the active
   area plus area 13, and map models/TXDs/COL come from both gta3 and gta_int packs.
-  No SCM-created enex or save state yet (`TODO.md`).
+  No SCM-created enex or save state yet.
   The overview is freed on exiting the map; resuming invalidates the dirty-region HUD before it draws again.
   The top screen has no background art or control footer. Spaces in both font
   renderers advance the cursor without drawing the atlas's nonblank space cell. Menu art is
@@ -1226,6 +1300,76 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   `trig::atan2` (BlocksDS `atan2_f32`, falling back to `atan2f` if nonzero inputs quantize
   to zero); CJ's Euler extraction retains float precision and pedestrian AI retains its
   more accurate polynomial. Byte-array integer lerps blend tables.
+- On ARM9, `anim::matMul` calls the ITCM routine in
+  `platform/nds/backend/anim_matmul.S` for bone composition and skin matrices.
+  It holds each local row in registers and shifts every signed 64-bit product
+  separately by 12 before summing, preserving the C++ result for negative
+  fractions. Output must be distinct from both inputs. PC keeps the C++ path.
+- Both paths in `anim::blendWorld` use `platform/nds/backend/anim_rotation.S`
+  on ARM9. The ITCM routine keeps a quaternion in registers from the two
+  Newton steps through the rotation matrix. It checks that all four inputs
+  fit signed halfwords before using SMULBB. The Newton path requires the sum
+  of individually shifted squares to be in (3277, 5120). Wider inputs and
+  lengths outside this interval use `animRotationCpp`, also used on PC.
+- On ARM9, `anim::seqRot` clamps the time fraction before using the DS divider
+  for intermediate values. The ITCM routine `platform/nds/backend/anim_lerp.S`
+  copies the first key at zero weight. Otherwise it uses the dot product sign
+  to select the shortest path and computes each component as
+  `(a * (4096 - f) + b * signed_f) >> 12`. Halfword loads support both 10-byte
+  and 16-byte key strides. PC keeps the C++ interpolation.
+- DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
+  Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
+  animation or radar path independently. See `SPEED.md` for the pre-optimization
+  comparison. After frame 690,
+  interrupt melonDS with SIGINT and inspect `gtasads_matrix.txt` and
+  `gtasads_asm.txt` in the profile's SD root. The former compares 1024 matrices
+  and 2053 quaternion cases and times 128 calls (best of eight batches).
+  It also checks 1024 ARM radar rows against a per-pixel reference, including
+  guard pixels, missing tiles and negative steps. It compares 4156 frustum
+  decisions and 8193 quaternion interpolations against C++. The interpolation
+  timings include the fraction calculation at time 3 between keys at 0 and 7.
+  The dot and cross tests compare 4132 Q8.24 vector pairs per operation,
+  including extreme signed components. Each timing uses the same fixed pair
+  in separately compiled C++ and ARM functions with inlining disabled at
+  the call boundary. All checks run after the driving window. The rotation benchmark uses one near-unit quaternion, with C++ copy
+  plus normalization and conversion timed separately as well as together.
+  The latter file records three
+  60-frame windows (walking, eight attempted NPC spawns, driving). Frame and
+  CPU times are means, pose time and counts are totals. Frame intervals run
+  between returns from `swiWaitForVBlank`. The pacing line gives mean time
+  in that wait, longest frame and CPU times, frames spanning more than two
+  refreshes (`late`) and total refreshes beyond that budget (`extraVBlanks`).
+  Compare drawn counts
+  and verify `inCar=60` before interpreting differences. Vehicle counters cover
+  all fixed steps in each window. `awake` counts simulated vehicles summed across
+  steps. `step`, `query` (wheel casts and body contacts) and `pair` (vehicle pair
+  loop) are means per step in microseconds. Both subtimings are part of `step`.
+  The same run buffers 60 driving samples (frames 630–689) and writes
+  `fat:/gtasads_drive.csv` at frame 690. The interval begins at the previous
+  VBlank return, so it includes the previous HUD transfer, the current CPU
+  work and the wait ending this frame. The HUD callback records live counters
+  first and fills in latched times on the next callback. The `game:` device
+  times read and seek calls during the window, including cached calls.
+  Run `python3 tools/drive_profile.py path/to/gtasads_drive.csv` for
+  nearest-rank p95, late-frame comparisons and the slowest intervals.
+  Times overlap. World drawing includes scanning, world updates include GX
+  compilation, player time includes vehicle steps, and game I/O can occur
+  inside any section. HUD text timers cover the stats and mission blocks.
+  The cache line gives hits and misses per window. A build counts as a miss.
+  For validation add `-DGTASADS_CACHECHECK` to the ASMTEST flags. This recomputes
+  each hit and compares ordered instances, squared distances, frustum flags and
+  hidden detail counts. Check cumulative errors and sector invalidations in
+  `gtasads_asm.txt` and the final `view` line in `gtasads_matrix.txt`. Use a
+  separate run without CACHECHECK for timings.
+  The traffic line totals driver calls, calls with nearby physics enabled and
+  microseconds inside `driveTraffic` for each window.
+  The HUD line totals presentations with DMA, bytes copied, upload time in µs and
+  uploads ending on a visible scanline (`overruns`) per window.
+  The render line reports mean scan and world draw times per frame, including
+  scan in draw, plus mean radar map time per actual repaint (all in µs).
+  Model, candidate, frustum rejection and repaint counts are window totals.
+  Finish all builds before launching a ROM test and wait for melonDS to exit
+  and sync the SD image before running `make` again.
 - Build once, replay many: GX display lists DMA'd per frame; CPU only touches matrices.
 - Patch instead of rebuild: change a few list words (CJ colours) only when the value changes.
 - Recompute on change: fog table, HUD blocks (hash), radar only region every frame.

@@ -3,6 +3,7 @@
 // Internals shared by game/vehicle.cpp (pool, damage, drawing) and
 // game/vehphys.cpp (the fixed-point physics). Not for other modules.
 #include "game/fx.h"
+#include "game/traffic_route.h"
 #include "game/vehicle_types.h"
 #include "game/vehicle.h"
 
@@ -90,6 +91,7 @@ struct Car {
 	int8_t track;
 	float trackDist, trackSpeed;
 	int16_t roadFrom, roadTo, roadNext;
+	TrafficRoute route;
 	uint32_t trafficBorn;
 	uint16_t trafficOffscreen;
 	bool trafficSeen;

@@ -1198,8 +1198,10 @@ static void separate() {
 		for (int j = i + 1; j < MAX; j++) {
 			Ped* b = pedAt(j);
 			if (!b || b->task == TASK_DEAD) continue;
-			const float dx = b->x - a->x, dy = b->y - a->y, d2 = dx * dx + dy * dy;
 			const float r = PED_R * 2.0f;
+			const float dx = b->x - a->x;
+			if (fabsf(dx) >= r) continue;
+			const float dy = b->y - a->y, d2 = dx * dx + dy * dy;
 			if (d2 >= r * r || d2 < 1e-6f || fabsf(a->z - b->z) > 1.5f) continue;
 			const float d = hw_sqrtf(d2), push = (r - d) * 0.5f / d;
 			a->x -= dx * push; a->y -= dy * push;
@@ -1355,10 +1357,13 @@ static bool creationCoors(bool start, float& x, float& y, float& z, int& from, i
 		z = peddata::nodeZ(na) + (peddata::nodeZ(nb) - peddata::nodeZ(na)) * t;
 		if (fabsf(z - pz) > 25.0f) continue;
 		const float dx = x - px, dy = y - py, d = hw_sqrtf(dx * dx + dy * dy);
-		const bool vis = onScreen(x, y, z + 1.0f, 1.0f);
-		const bool ok = start ? d >= 10.0f && d <= SPAWN_ON_MAX
-		                      : vis ? d >= SPAWN_ON_MIN && d <= SPAWN_ON_MAX : d >= SPAWN_OFF_MIN && d <= SPAWN_OFF_MAX;
-		if (!ok) continue;
+		// The two spawn bands are disjoint. Only project candidates that
+		// could pass one of them. Initial population ignores visibility.
+		if (d < SPAWN_OFF_MIN || d > SPAWN_ON_MAX) continue;
+		if (!start) {
+			if (d > SPAWN_OFF_MAX && d < SPAWN_ON_MIN) continue;
+			if (onScreen(x, y, z + 1.0f, 1.0f) != (d >= SPAWN_ON_MIN)) continue;
+		}
 		const peddata::Zone* zone = peddata::zoneAt(x, y);
 		if (zone != s_pop.zone && (!zone || !s_pop.zone || zone->popType != s_pop.zone->popType ||
 		                            zone->races != s_pop.zone->races || memcmp(zone->gang, s_pop.zone->gang, 10))) continue;
@@ -1608,12 +1613,23 @@ void update(int dt) {
 	if (dt > 4) dt = 4;
 	s_frame++;
 	pedmodel::update();
+#ifdef GTASADS_ASMTEST
+	s_stats.modelUs = timing::usSince(t0);
+	const u32 populationStart = timing::ticks();
+#endif
 	if (s_frame % 60 == 1) updatePopCycle();
 	if (s_frame % 90 == 7) streamModels();
 	countPeds();
 	for (int i = 0; i < MAX; i++)
 		if (Ped* p = pedAt(i)) manage(*p);
+#ifdef GTASADS_ASMTEST
+	s_stats.populationUs = timing::usSince(populationStart);
+	const u32 spawnStart = timing::ticks();
+#endif
 	if (dbg::opts.peds && s_frame % 6 == 0) addToPopulation(false);
+#ifdef GTASADS_ASMTEST
+	s_stats.spawnUs = timing::usSince(spawnStart);
+#endif
 
 	const player::State& g = player::g;
 	u32 taskUs = 0, physUs = 0;

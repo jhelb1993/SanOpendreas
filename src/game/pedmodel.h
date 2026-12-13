@@ -37,14 +37,16 @@ struct Segment {
 	uint16_t tris;
 };
 
-enum State : uint8_t { STATE_FREE, STATE_PENDING, STATE_TEXTURES, STATE_READY, STATE_FAILED };
+enum State : uint8_t { STATE_FREE, STATE_PENDING, STATE_READING, STATE_MATERIALS, STATE_LIFT, STATE_TEXTURES, STATE_READY, STATE_FAILED };
 
 struct Model {
 	uint8_t state, refs;
 	uint8_t retries;           // DMDL reads that found no STREAM block for it
+	uint32_t readOffset, bytesRead, remaining;
 	uint32_t retryAt;          // frame of the next attempt
 	int16_t pedIndex;          // peddata model index
 	char cutsceneName[24];
+	char txdName[24];           // saved across the mesh and texture reads
 	bool cutsceneSource;
 	mdl::Model* skel;          // compact skeleton (one STREAM block, never mdl::free'd)
 	Segment segs[MAX_SEGS];

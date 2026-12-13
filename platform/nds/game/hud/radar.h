@@ -9,6 +9,10 @@
 namespace radar {
 
 constexpr int MAP_TYPE_COUNT = 15;
+#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+void presentAffine();
+extern u32 bgFrames, bgCopies, bgTicks, bgDeferred, bgOverruns;
+#endif
 bool init();
 void prefetch();      // load every tile around the player now (loading screen)
 void update();        // every frame: range easing + tile streaming within a byte budget

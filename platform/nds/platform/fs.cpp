@@ -1,4 +1,7 @@
 #include "platform/fs.h"
+#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#include "platform/timing.h"
+#endif
 
 #include <filesystem.h>
 #include <fat.h>
@@ -13,6 +16,9 @@
 
 namespace fs {
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+IoProfile profile;
+#endif
 static bool s_ready;
 static bool s_fat;
 
@@ -60,10 +66,29 @@ static int gameClose(int fd) {
 }
 static ssize_t gameRead(int fd, void* ptr, size_t len) {
 	const int real = file(fd);
+#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+	if (profile.active && real >= 0) {
+		const uint32_t start = timing::ticks();
+		const ssize_t result = read(real, ptr, len);
+		profile.readTicks += timing::ticks() - start;
+		++profile.reads;
+		if (result > 0) profile.bytes += result;
+		return result;
+	}
+#endif
 	return real < 0 ? -1 : read(real, ptr, len);
 }
 static off_t gameSeek(int fd, off_t pos, int whence) {
 	const int real = file(fd);
+#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+	if (profile.active && real >= 0) {
+		const uint32_t start = timing::ticks();
+		const off_t result = lseek(real, pos, whence);
+		profile.seekTicks += timing::ticks() - start;
+		++profile.seeks;
+		return result;
+	}
+#endif
 	return real < 0 ? -1 : lseek(real, pos, whence);
 }
 static int gameFstat(int fd, struct stat* st) {

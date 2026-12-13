@@ -103,6 +103,9 @@ struct Stats {
 	uint16_t drivers;
 	uint16_t maxPeds, civ, gang, cops, dealers;
 	uint8_t zoneType, weekend, slot;
+#ifdef GTASADS_ASMTEST
+	uint32_t modelUs, populationUs, spawnUs;
+#endif
 	uint32_t updateUs, drawUs;
 	uint32_t poseUs, taskUs, physUs;   // parts of drawUs / updateUs
 	uint32_t posePeakUs;               // slowest single pose evaluation so far

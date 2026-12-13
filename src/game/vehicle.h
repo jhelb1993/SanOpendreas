@@ -152,6 +152,11 @@ void burstTyre(int id, int wheel);   // -1 = all
 struct Stats {
 	uint16_t active, awake, drawn, polys;
 	uint32_t stepUs, drawUs, queryUs;
+#ifdef GTASADS_ASMTEST
+	// Cumulative so the benchmark counts every fixed step between HUD samples.
+	uint32_t steps, totalStepUs, totalQueryUs, totalPairUs, totalAwake;
+	uint32_t trafficCalls, trafficPhysics, trafficTicks;
+#endif
 	uint16_t skids, lights, traffic, spawned, removed, trafficCandidates;
 	uint32_t trafficAttempts, trafficSpots, trafficModelMiss, trafficSpawnFail;
 };

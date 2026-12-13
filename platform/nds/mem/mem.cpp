@@ -20,7 +20,7 @@ namespace mem {
 
 static Tlsf s_stream;
 static uint8_t *s_permBase, *s_permTop, *s_permEnd;
-static uint8_t *s_scrBase, *s_scrTop, *s_scrEnd, *s_scrPeak;
+static uint8_t *s_scrBase, *s_scrTop, *s_scrEnd, *s_scrPeak, *s_scrLimit;
 static uint32_t s_permTag[TAG_COUNT];
 static uint32_t s_permFallback, s_scrSpills;
 static size_t s_total;
@@ -47,7 +47,7 @@ void init() {
 	hi = (uint8_t*)((uintptr_t)hi & ~(uintptr_t)31);
 	s_total = hi - lo;
 	s_scrBase = s_scrTop = s_scrPeak = lo;
-	s_scrEnd = lo + budget::SCRATCH_BYTES;
+	s_scrLimit = s_scrEnd = lo + budget::SCRATCH_BYTES;
 	lo = s_scrEnd;
 	s_permBase = s_permTop = lo;
 	s_permEnd = lo + budget::PERM_BYTES;
@@ -102,6 +102,21 @@ void* perm(size_t n, Tag tag, size_t align) {
 	return alloc(n, tag, align);
 }
 
+void* reserveScratchTail(size_t bytes) {
+	init();
+	if (!bytes || s_scrLimit != s_scrEnd || bytes > size_t(s_scrEnd - s_scrTop)) return nullptr;
+	auto* base = (uint8_t*)((uintptr_t)(s_scrEnd - bytes) & ~(uintptr_t)31);
+	if (base < s_scrTop) return nullptr;
+	s_scrLimit = base;
+	uint8_t* used = s_scrTop + (s_scrEnd - base);
+	if (used > s_scrPeak) s_scrPeak = used;
+	return base;
+}
+
+void releaseScratchTail(void* p) {
+	if (p == s_scrLimit) s_scrLimit = s_scrEnd;
+}
+
 Scratch::Scratch() : m_mark(nullptr), m_nspill(0) {
 	init();
 	m_mark = s_scrTop;
@@ -114,9 +129,10 @@ Scratch::~Scratch() {
 
 void* Scratch::alloc(size_t n, size_t align) {
 	uint8_t* p = alignUp(s_scrTop, align < 4 ? 4 : align);
-	if (p + n <= s_scrEnd) {
+	if (p + n <= s_scrLimit) {
 		s_scrTop = p + n;
-		if (s_scrTop > s_scrPeak) s_scrPeak = s_scrTop;
+		uint8_t* used = s_scrTop + (s_scrEnd - s_scrLimit);
+		if (used > s_scrPeak) s_scrPeak = used;
 		return p;
 	}
 	if (m_nspill >= (int)(sizeof m_spill / sizeof m_spill[0])) return nullptr;
@@ -144,8 +160,8 @@ RegionStats stats(Region r) {
 #endif
 	case REGION_STREAM: return tlsfStats(s_stream);
 	case REGION_SCRATCH:
-		return { (size_t)(s_scrEnd - s_scrBase), (size_t)(s_scrTop - s_scrBase), (size_t)(s_scrPeak - s_scrBase),
-		         (size_t)(s_scrEnd - s_scrTop), 0, s_scrSpills };
+		return { (size_t)(s_scrEnd - s_scrBase), (size_t)(s_scrTop - s_scrBase + (s_scrEnd - s_scrLimit)), (size_t)(s_scrPeak - s_scrBase),
+		         (size_t)(s_scrLimit - s_scrTop), 0, s_scrSpills };
 	default:
 		return { (size_t)(s_permEnd - s_permBase), (size_t)(s_permTop - s_permBase), (size_t)(s_permTop - s_permBase),
 		         (size_t)(s_permEnd - s_permTop), 0, s_permFallback };

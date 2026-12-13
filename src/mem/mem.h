@@ -40,6 +40,13 @@ void free(void* p);   // any pointer from alloc/zalloc/realloc (nullptr ok)
 // PERM arena: loaded once, never freed.
 void* perm(size_t n, Tag tag, size_t align = 4);
 
+#ifdef ARM9
+// Single reservation at the high end of SCRATCH for a resumable job.
+// Ordinary Scratch scopes can open and close while it is active.
+void* reserveScratchTail(size_t bytes);
+void releaseScratchTail(void* p);
+#endif
+
 // SCRATCH stack: temporaries released when the Scratch goes out of scope.
 // Nested scopes are fine; release order must be LIFO (it is, with RAII).
 // If the stack is full the allocation falls back to STREAM and is still

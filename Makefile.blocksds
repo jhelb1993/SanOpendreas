@@ -34,6 +34,7 @@ endif
 rwildcard = $(foreach d,$(wildcard $(1:=/*)),$(call rwildcard,$d,$2) $(filter $(subst *,%,$2),$d))
 SOURCES := $(call rwildcard,src,*.cpp) $(call rwildcard,platform/nds,*.cpp)
 OBJECTS := $(patsubst %.cpp,$(OUT)/%.o,$(SOURCES))
+OBJECTS += $(OUT)/platform/nds/backend/anim_matmul.o $(OUT)/platform/nds/backend/anim_rotation.o $(OUT)/platform/nds/backend/anim_lerp.o $(OUT)/platform/nds/backend/radar_row.o
 NITRO_FILES := $(if $(filter rom,$(STORAGE)),$(call rwildcard,nitrofs,*))
 ELF := $(OUT)/gtasads.elf
 ROM := $(if $(ROM_OUT),$(ROM_OUT),build/$(if $(filter rom,$(STORAGE)),fat-,)gtasads.$(if $(filter dsi,$(MODE)),dsi,nds))
@@ -126,6 +127,9 @@ $(OUT)/src/%.o: src/%.cpp $(OUT)/.optsig
 $(OUT)/platform/nds/%.o: platform/nds/%.cpp $(OUT)/.optsig
 	@mkdir -p $(dir $@)
 	$(CXX) $(FLAGS) -std=gnu++17 -fno-rtti -fno-exceptions -Wall -Wextra -MMD -MP -c $< -o $@
+$(OUT)/platform/nds/%.o: platform/nds/%.S $(OUT)/.optsig
+	@mkdir -p $(dir $@)
+	$(CXX) $(FLAGS) -c $< -o $@
 $(ELF): $(OBJECTS)
 	$(CXX) $(OBJECTS) -marm -mcpu=arm946e-s+nofp -specs=$(SPECS) -L$(BLOCKSDS)/libs/libnds/lib -Wl,-Map,$(OUT)/gtasads.map -Wl,-u,gettimeofday -Wl,--start-group -lnds9 -lstdc++ -lc -lm -Wl,--end-group -o $@
 $(ROM): $(ELF) icon.bmp $(if $(filter rom,$(STORAGE)),nitrofs/.stamp $(NITRO_FILES))

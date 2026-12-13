@@ -694,26 +694,12 @@ static void driveTraffic(Car& c, bool physics) {
 	const peddata::PathNode* a = peddata::roadNode(c.roadFrom);
 	const peddata::PathNode* b = peddata::roadNode(c.roadTo);
 	if (!roadOpen(a) || !roadOpen(b)) { v.npcDriver = false; return; }
-	float sx = roadX(b) - roadX(a), sy = roadY(b) - roadY(a);
-	const float length = sqrtf(sx * sx + sy * sy);
-	if (length < 1.0f) { nextRoad(c); return; }
-	const float laneX = sy * 1.35f / length, laneY = -sx * 1.35f / length;
-	float tx = roadX(b) + laneX - v.pos[0], ty = roadY(b) + laneY - v.pos[1];
-	if (tx * tx + ty * ty < 9.0f) { nextRoad(c); return; }
+	if (!c.route.segment(*a, *b)) { nextRoad(c); return; }
+	float tx = c.route.targetX - v.pos[0], ty = c.route.targetY - v.pos[1];
+	const float distance2 = tx * tx + ty * ty;
+	if (distance2 < 9.0f) { nextRoad(c); return; }
 	if (c.roadNext < 0) c.roadNext = (int16_t)chooseRoad(c.roadFrom, c.roadTo);
-	float corner = 0.0f;
-	const peddata::PathNode* next = peddata::roadNode(c.roadNext);
-	if (next) {
-		const float nx = roadX(next) - roadX(b), ny = roadY(next) - roadY(b);
-		const float nl = sqrtf(nx * nx + ny * ny);
-		if (nl > 1.0f) {
-			corner = clampf(1.0f - (sx * nx + sy * ny) / (length * nl), 0.0f, 2.0f);
-			const float dist = sqrtf(tx * tx + ty * ty);
-			const float blend = clampf((12.0f - dist) / 9.0f, 0.0f, 1.0f);
-			tx += ((nx * 4.0f + ny * 1.35f) / nl - laneX) * blend;
-			ty += ((ny * 4.0f - nx * 1.35f) / nl - laneY) * blend;
-		}
-	}
+	const float corner = c.route.lookAhead(peddata::roadNode(c.roadNext), distance2, tx, ty);
 	const float cross = v.fwd[0] * ty - v.fwd[1] * tx;
 	const float along = v.fwd[0] * tx + v.fwd[1] * ty;
 	const float angle = trig::atan2(-cross, along);
@@ -726,8 +712,8 @@ static void driveTraffic(Car& c, bool physics) {
 		if (&other == &c || other.v.status == STATUS_FREE || !other.placed) continue;
 		const float dx = other.v.pos[0] - v.pos[0], dy = other.v.pos[1] - v.pos[1];
 		const float ahead = dx * v.fwd[0] + dy * v.fwd[1];
-		const float side = fabsf(dx * v.right[0] + dy * v.right[1]);
-		if (ahead > 0.0f && ahead < gap && side < 3.2f) gap = ahead;
+		if (ahead > 0.0f && ahead < gap && fabsf(dx * v.right[0] + dy * v.right[1]) < 3.2f)
+			gap = ahead;
 	}
 	const float dist = sqrtf(tx * tx + ty * ty);
 	const float turnSpeed = dist < 14.0f ? 0.09f - 0.055f * fminf(corner, 1.0f) : 0.09f;
@@ -764,7 +750,15 @@ void step() {
 		const bool remote = player::vehicleId() == i;   // driven / remote-controlled: always simulated
 		if (v.npcDriver && !remote) {
 			const bool physics = inRange(v) && col::available();
+#ifdef GTASADS_ASMTEST
+			const u32 start = timing::ticks();
+#endif
 			driveTraffic(c, physics);
+#ifdef GTASADS_ASMTEST
+			s_stats.trafficTicks += timing::ticks() - start;
+			++s_stats.trafficCalls;
+			s_stats.trafficPhysics += physics;
+#endif
 			if (!v.npcDriver || !physics) continue;
 		}
 		if (!remote && v.cls != CLS_TRAIN && (!inRange(v) || !col::available())) continue;
@@ -772,6 +766,9 @@ void step() {
 		physStep(c);
 		awake++;
 	}
+#ifdef GTASADS_ASMTEST
+	const u32 pairStart = timing::ticks();
+#endif
 	for (int a = 0; a < MAX; a++)
 		for (int b = a + 1; b < MAX; b++) {
 			Car& A = g_cars[a];
@@ -781,6 +778,9 @@ void step() {
 			if ((A.v.asleep || !inRange(A.v)) && (B.v.asleep || !inRange(B.v))) continue;
 			physPair(A, B);
 		}
+#ifdef GTASADS_ASMTEST
+	s_stats.totalPairUs += timing::usSince(pairStart);
+#endif
 	// debris (CObject flying panels): gravity, tumble, bounce on the ground
 	for (Debris& d : s_debris) {
 		if (!d.used) continue;
@@ -812,6 +812,12 @@ void step() {
 	s_stats.awake = awake;
 	s_stats.stepUs = timing::usSince(t0);
 	s_stats.queryUs = timerTicks2usec(g_colTicks);
+#ifdef GTASADS_ASMTEST
+	++s_stats.steps;
+	s_stats.totalStepUs += s_stats.stepUs;
+	s_stats.totalQueryUs += s_stats.queryUs;
+	s_stats.totalAwake += awake;
+#endif
 	g_colTicks = 0;
 }
 
@@ -1288,6 +1294,11 @@ static void headlightPool(const Car& c, const View& w, const tex::Texture* t, in
 	glPopMatrix(1);
 }
 
+// Bicycles use engineOn for pedalling and share CLS_BIKE with motorcycles.
+static inline bool lightsPowered(const Vehicle& v) {
+	return v.type != vehdata::VEH_BMX && v.engineOn && v.status != STATUS_WRECKED;
+}
+
 void draw(const View& w) {
 	const u32 t0 = timing::ticks();
 	uint16_t drawn = 0, lights = 0;
@@ -1308,7 +1319,7 @@ void draw(const View& w) {
 	for (Car& c : g_cars) {
 		Vehicle& v = c.v;
 		if (v.status == STATUS_FREE || !c.placed || !vehmdl::ready(v.model)) continue;
-		v.lights = v.engineOn && night && v.status != STATUS_WRECKED;
+		v.lights = night && lightsPowered(v);
 		const float dx = v.pos[0] - w.eyeX, dy = v.pos[1] - w.eyeY;
 		if (dx * dx + dy * dy > (float)(dbg::opts.fogView * dbg::opts.fogView)) continue;
 		// behind the camera (and not right next to it)
@@ -1383,7 +1394,7 @@ void draw(const View& w) {
 		}
 		// CCoronas::RegisterCorona for the head / tail lights (+ NPC/player brake lights)
 		const bool braking = v.brake > 0.1f || (v.npcDriver && c.pad.brake > 0.1f);
-		if (dbg::opts.vehLights && near && v.status != STATUS_WRECKED && (v.lights || (v.engineOn && braking))) {
+		if (dbg::opts.vehLights && near && (night || braking) && lightsPowered(v)) {
 			auto lamp = [&](const float* p, bool front, float size, u16 col, int a) {
 				const bool pair = fabsf(p[0]) > 0.15f;
 				for (int s = 0; s < (pair ? 2 : 1); s++) {

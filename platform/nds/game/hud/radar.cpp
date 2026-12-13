@@ -1,5 +1,12 @@
 #include "game/hud/radar.h"
+#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#include "backend/radar_row.h"
+#include <stddef.h>
+#endif
 
+#ifdef GTASADS_ASMTEST
+#include "platform/timing.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -78,7 +85,7 @@ static u16 rgb(int r, int g, int b) { return subfb::rgb(r, g, b); }
 static u16 s_sea;
 
 // integer sqrt for the circle-row half-width (Q24 -> Q12)
-static int isqrt(u32 v) {
+static constexpr int isqrt(u32 v) {
 	u32 r = 0, bit = 1 << 30;
 	while (bit > v) bit >>= 2;
 	while (bit) {
@@ -299,14 +306,126 @@ u32 signature() {
 }
 
 // The map proper: for each fb row of the disc, march across in world space.
+// Preserve the Q12 rounding of the disc once at compile time.
+struct Disc {
+	u8 half[R + 1]{};
+	constexpr Disc() {
+		for (int y = 0; y <= R; ++y) {
+			const int v = y * 4096 / R;
+			half[y] = (isqrt((1 << 24) - v * v) * R) >> 12;
+		}
+	}
+};
+static constexpr Disc disc;
+static_assert(CX >= R && CY >= R && CX + R < subfb::W && CY + R < subfb::H);
+
+#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+static_assert(TILES == 12 && offsetof(FullTile, px) == 0 && offsetof(MipTile, px) == 0);
+
+template<int Shift>
+static inline void drawRow(u16* dst, int count, int U, int V, int dU, int dV) {
+	if constexpr (Shift == 5) radarRow32(dst, count, U, V, dU, dV, s_mip, s_sea);
+	else radarRow64(dst, count, U, V, dU, dV, s_full, s_sea);
+}
+#else
+// Walk a tile at a time. A negative step crossing zero wraps the unsigned
+// local coordinate, so the same high-bit test handles all four edges.
+template<int Shift>
+static void drawRow(u16* dst, int count, int U, int V, int dU, int dV) {
+	constexpr int bits = 12 + Shift;
+	constexpr unsigned mask = (1u << bits) - 1;
+	while (count) {
+		const u16* px = tile(U >> bits, V >> bits, Shift == 5);
+		unsigned u = U & mask, v = V & mask;
+		const unsigned startU = u, startV = v;
+		do {
+			*dst++ = px ? px[((v >> 12) << Shift) | (u >> 12)] : s_sea;
+			u += dU;
+			v += dV;
+		} while (--count && ((u | v) >> bits) == 0);
+		U += (int)(u - startU);
+		V += (int)(v - startV);
+	}
+}
+
+#endif
+
+#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+// Benchmark only. The visible 192 BG3 rows stop at BG2 bitmap base 6.
+static_assert(subfb::W * subfb::H * 2 == 6 * 0x4000);
+alignas(32) static u16 bitmap[128][128];
+static int centerU, centerV, pa, pb, originX, originY;
+static bool staged, pending, mipLevel;
+static u32 generation;
+u32 bgFrames, bgCopies, bgTicks, bgDeferred, bgOverruns;
+
+static void affineMap(int px, int py, int k, int c, int s, int shift, s64 scale, u16* fb) {
+	const int u = int((((3000LL << 12) + px) * scale + (1 << 19)) >> 20);
+	const int v = int((((3000LL << 12) - py) * scale + (1 << 19)) >> 20);
+	const bool mip = shift == 5;
+	// A radius of 50 covers at most 58 texels at maximum range.
+	if (!staged || mipLevel != mip || generation != s_tileLoads ||
+	    abs((u >> 8) - centerU) > 4 || abs((v >> 8) - centerV) > 4) {
+		centerU = u >> 8;
+		centerV = v >> 8;
+		mipLevel = mip;
+		generation = s_tileLoads;
+		const int size = 1 << shift;
+		for (int y = 0; y < 128; ++y) {
+			const int ty = centerV + y - 64;
+			for (int x = 0; x < 128;) {
+				const int tx = centerU + x - 64;
+				const int col = tx & (size - 1);
+				const int n = size - col < 128 - x ? size - col : 128 - x;
+				const u16* src = tile(tx >> shift, ty >> shift, mip);
+				if (src) memcpy(bitmap[y] + x, src + (ty & (size - 1)) * size + col, n * 2);
+				else for (int i = 0; i < n; ++i) bitmap[y][x+i] = s_sea;
+				x += n;
+			}
+		}
+		DC_FlushRange(bitmap, sizeof bitmap);
+		staged = pending = true;
+	}
+	pa = int((k * scale * c + (1LL << 31)) >> 32);
+	pb = int((k * scale * s + (1LL << 31)) >> 32);
+	originX = u + (64 - centerU) * 256 - pa * CX - pb * CY;
+	originY = v + (64 - centerV) * 256 + pb * CX - pa * CY;
+	for (int y = -R; y <= R; ++y) {
+		const int half = disc.half[abs(y)];
+		memset(fb + (CY+y) * subfb::STRIDE + CX - half, 0, (half * 2 + 1) * sizeof(u16));
+	}
+}
+
+void presentAffine() {
+	if (!staged) return;
+	const u32 start = timing::ticks();
+	if (pending) {
+		// Leave headroom after a full 96 KiB HUD upload.
+		if (REG_VCOUNT < 192 || REG_VCOUNT > 238) { ++bgDeferred; return; }
+		dmaCopy(bitmap, BG_BMP_RAM_SUB(6), sizeof bitmap);
+		pending = false;
+		++bgCopies;
+	}
+	REG_BG2CNT_SUB = BG_BMP16_128x128 | BG_BMP_BASE(6) | BG_PRIORITY_1;
+	REG_BG2PA_SUB = pa;
+	REG_BG2PB_SUB = pb;
+	REG_BG2PC_SUB = -pb;
+	REG_BG2PD_SUB = pa;
+	REG_BG2X_SUB = originX;
+	REG_BG2Y_SUB = originY;
+	REG_DISPCNT_SUB |= DISPLAY_BG2_ACTIVE;
+	bgTicks += timing::ticks() - start;
+	if (REG_VCOUNT < 192) ++bgOverruns;
+	if (REG_DISPCNT_SUB & DISPLAY_BG2_ACTIVE) ++bgFrames;
+}
+#endif
+
 static void drawMap() {
 	const player::State& p = player::g;
 	// mip when a texel would cover more than ~1.4 fb pixels
 	const bool mip = s_range > (float)MIP_RANGE;
 
 	const int tileShift = mip ? 5 : 6;
-	const int tileMask = (1 << tileShift) - 1;
-	const int texelShift = 12 + tileShift;           // Q12 texel coord -> tile index
 	// world units -> texels of the current level (64 or 32 per 500 units), Q16
 	const s64 texPerUnit = ((s64)(1 << tileShift) << 16) / 500;
 
@@ -317,8 +436,11 @@ static void drawMap() {
 
 	const int kQ = (int)(s_range * 4096.0f / R);           // world units/px, Q12
 	const int pxQ = (int)(p.x * 4096.0f), pyQ = (int)(p.y * 4096.0f);
-	u16* fb = subfb::frame();
+	u16* fb = subfb::frame(CX - R, CY - R, 2 * R + 1, 2 * R + 1);
 
+#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+	affineMap(pxQ, pyQ, kQ, c, s, tileShift, texPerUnit, fb);
+#else
 	// incremental marching: world coords step by (dwx,dwy) per screen pixel.
 	// u,v are raw px offsets from the disc centre; kQ is already units/px —
 	// normalizing by R once more put the radar ~50x too zoomed in (flat map).
@@ -330,30 +452,20 @@ static void drawMap() {
 	const int dV = (int)(((s64)-dwy * texPerUnit) >> 16);
 
 	for (int j = CY - R; j <= CY + R; j++) {
-		if ((unsigned)j >= (unsigned)subfb::H) continue;
-		const int vN = ((CY - j) << 12) / R;                // normalized v, Q12
-		if (vN * vN > (1 << 24)) continue;
-		const int umax = isqrt((1 << 24) - vN * vN);        // Q12
-		const int xs = CX - ((umax * R) >> 12) < 0 ? 0 : CX - ((umax * R) >> 12);
-		const int x1 = CX + ((umax * R) >> 12);
+		const int half = disc.half[j < CY ? CY - j : j - CY];
+		const int xs = CX - half;
 		// world coords at the row's left edge (radar -> world by heading)
 		const int u0 = xs - CX, v = CY - j;                 // px offsets
 		const int wx = pxQ + (int)(((s64)kQ * (c * u0 - s * v)) >> 12);
 		const int wy = pyQ + (int)(((s64)kQ * (s * u0 + c * v)) >> 12);
 		int U = (int)((((s64)wx + (3000 << 12)) * texPerUnit) >> 16);
 		int V = (int)((((s64)(3000 << 12) - wy) * texPerUnit) >> 16);
-		const u16* t = nullptr;
-		int tkey = -1;
 		u16* dst = fb + j * subfb::STRIDE + xs;
-		const int xe = x1 < subfb::W ? x1 : subfb::W - 1;
-		for (int i = xs; i <= xe; i++, U += dU, V += dV) {
-			const int tx = U >> texelShift, ty = V >> texelShift;
-			const int key = (ty << 8) | (tx & 0xFF);
-			if (key != tkey) { t = tile(tx, ty, mip); tkey = key; }
-			*dst++ = t ? t[(((V >> 12) & tileMask) << tileShift) | ((U >> 12) & tileMask)] : s_sea;
-		}
+		if (mip) drawRow<5>(dst, 2 * half + 1, U, V, dU, dV);
+		else drawRow<6>(dst, 2 * half + 1, U, V, dU, dV);
 	}
 
+#endif
 	// rim: dark outline + inner shadow, like the PC radardisc border
 	subfb::circle(CX, CY, R + 1, rgb(0, 0, 0));
 	subfb::circle(CX, CY, R, rgb(40, 40, 40));
@@ -491,8 +603,19 @@ static void drawPoints() {
 	}
 }
 
+#ifdef GTASADS_ASMTEST
+u32 mapUs, mapDraws;
+#endif
+
 void draw() {
+#ifdef GTASADS_ASMTEST
+	const u32 start = timing::ticks();
+#endif
 	drawMap();
+#ifdef GTASADS_ASMTEST
+	mapUs += timing::usSince(start);
+	++mapDraws;
+#endif
 	drawPoints();
 	// north indicator on the rim (world-north direction -> radar space)
 	if (s_north.col) {

@@ -7,6 +7,13 @@
 // NitroFS access. Paths are relative to the nitrofs/ root (e.g. "data/gta.dat").
 namespace fs {
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+struct IoProfile {
+	uint32_t reads, bytes, readTicks, seeks, seekTicks;
+	bool active;
+};
+extern IoProfile profile;
+#endif
 bool init();
 bool ready();
 // "nitrofs" (embedded in .nds) | "fat:/gtasads" (loose files on SD) | "none".

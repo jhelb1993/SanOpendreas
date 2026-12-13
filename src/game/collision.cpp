@@ -90,7 +90,7 @@ static inline int32_t cu(float m) { return (int32_t)(m * 128.0f); }
 
 // Point h on the plane of CCW triangle (v0, v1, v2) with normal n: inside
 // every edge, with ~1 cu of slack so shared edges never leak.
-static bool inside(const int16_t* const v[3], const int16_t n[3], const int32_t h[3]) {
+static PERF_HOT_CODE bool inside(const int16_t* const v[3], const int16_t n[3], const int32_t h[3]) {
 	for (int e = 0; e < 3; e++) {
 		const int16_t* p = v[e];
 		const int16_t* q = v[e == 2 ? 0 : e + 1];
@@ -113,7 +113,7 @@ static bool inside(const int16_t* const v[3], const int16_t n[3], const int32_t 
 // ----------------------------------------------------------------------------
 struct LocalHit { int32_t t; int16_t n[3]; uint8_t surface, light; };
 
-static void castLocal(const Model* c, const int32_t O[3], const int32_t E[3], LocalHit& best) {
+static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const int32_t E[3], LocalHit& best) {
 	int32_t lo[3], hi[3];
 	for (int k = 0; k < 3; k++) {
 		lo[k] = O[k] < E[k] ? O[k] : E[k];
@@ -180,13 +180,15 @@ static void castLocal(const Model* c, const int32_t O[3], const int32_t E[3], Lo
 
 // Near instances the queries walk: all of them, or the subset picked by
 // focus() (a vehicle's swept box: 1-5 instead of up to COL_NEAR_MAX).
-static uint8_t s_sub[COL_NEAR_MAX];
+// The near array is stable until unfocus(). Cache direct pointers so wheel
+// and body queries need no index-to-address conversion for each candidate.
+static PERF_HOT_BSS const Near* s_sub[COL_NEAR_MAX];
 static int s_numSub = -1;
 
 void focus(const int32_t lo[3], const int32_t hi[3]) {
 	s_numSub = 0;
 	for (int i = 0; i < s_numNear; i++)
-		if (aabbHit(s_near[i], lo, hi)) s_sub[s_numSub++] = (uint8_t)i;
+		if (aabbHit(s_near[i], lo, hi)) s_sub[s_numSub++] = &s_near[i];
 }
 void unfocus() { s_numSub = -1; }
 
@@ -195,7 +197,7 @@ static inline void forNear(F&& fn) {
 	if (s_numSub < 0)
 		for (int i = 0; i < s_numNear; i++) fn(s_near[i]);
 	else
-		for (int k = 0; k < s_numSub; k++) fn(s_near[s_sub[k]]);
+		for (int k = 0; k < s_numSub; k++) fn(*s_sub[k]);
 }
 
 bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit) {

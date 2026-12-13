@@ -1,4 +1,7 @@
 #include "platform/video.h"
+#ifdef GTASADS_ASMTEST
+#include "platform/timing.h"
+#endif
 
 #include <nds.h>
 #include <stdio.h>
@@ -98,9 +101,21 @@ static void stepCapture() {
 }
 #endif
 
+#ifdef GTASADS_ASMTEST
+u32 waitTicks, presentTicks, presentVBlanks;
+#endif
+
 void endFrame() {
 	glFlush(s_manualSort ? GL_TRANS_MANUALSORT : 0);
+#ifdef GTASADS_ASMTEST
+	const u32 waitStart = timing::ticks();
+#endif
 	swiWaitForVBlank();
+#ifdef GTASADS_ASMTEST
+	presentTicks = timing::ticks();
+	presentVBlanks = timing::vblanks();
+	waitTicks = presentTicks - waitStart;
+#endif
 	if (s_appliedBrightness != s_brightness) {
 		::setBrightness(3, s_brightness);
 		s_appliedBrightness = s_brightness;

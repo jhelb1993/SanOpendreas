@@ -120,17 +120,23 @@ void vblank() {
 // ----------------------------------------------------------------------------
 // Load
 // ----------------------------------------------------------------------------
+static void releaseSource(Model& m) {
+	mdl::free(m.view);
+	mem::free(m.blob);
+	m.view = nullptr;
+	m.blob = nullptr;
+}
+
 static void freeModel(Model& m) {
 	for (int i = 0; i < m.numSegs; i++) mem::free(m.segs[i].list);
 	for (int k = 0; k < m.numTex; k++) freeTex(m.tex[k]);
 	mem::free(m.skel);
-	mdl::free(m.view);
-	mem::free(m.blob);
+	releaseSource(m);
 	s_stats.listBytes -= m.listBytes;
 	m = {};
 }
 
-enum LoadResult { LOAD_FAIL, LOAD_OK, LOAD_RETRY };
+enum LoadResult { LOAD_FAIL, LOAD_OK, LOAD_RETRY, LOAD_MORE };
 
 static LoadResult startLoad(Model& m) {
 	s_stats.loads++;
@@ -147,23 +153,48 @@ static LoadResult startLoad(Model& m) {
 		hud::log("\x1b[33mped %s missing\x1b[39m", file);
 		return LOAD_FAIL;
 	}
-	m.blob = pack.load(de, mem::TAG_MODEL);
-	if (!m.blob && world::releaseRam(de.size)) m.blob = pack.load(de, mem::TAG_MODEL);
-	m.view = m.blob ? mdl::load(m.blob) : nullptr;
+	m.blob = mem::alloc(de.size, mem::TAG_MODEL);
+	if (!m.blob && world::releaseRam(de.size)) m.blob = mem::alloc(de.size, mem::TAG_MODEL);
+	if (!m.blob) return LOAD_RETRY;
+	memcpy(m.txdName, nm.txd, sizeof m.txdName);
+	m.bytesRead = 0;
+	m.readOffset = de.offset;
+	m.remaining = de.size;
+	return LOAD_OK;
+}
+
+static LoadResult readMesh(Model& m) {
+	const Pack& pack = m.cutsceneSource ? streaming::g_cutscene : streaming::g_models;
+	// Stream the first part directly into the final allocation. Cutscenes
+	// already have a loading screen and a fixed actor preparation timeout.
+	constexpr u32 chunk = 6 * 1024;
+	const u32 bytes = !m.cutsceneName[0] && m.remaining > chunk ? chunk : m.remaining;
+	if (!bytes || !pack.read(m.readOffset, (u8*)m.blob + m.bytesRead, bytes)) return LOAD_RETRY;
+	m.readOffset += bytes;
+	m.bytesRead += bytes;
+	m.remaining -= bytes;
+	if (m.remaining) return LOAD_MORE;
+	m.view = mdl::load(m.blob);
 	if (!m.view) return LOAD_RETRY;   // no STREAM block right now (not a broken model)
 	if (!m.view->nodes || m.view->numBones > anim::MAX_NODES || !anim::prepare(m.view)) {
-		hud::log("\x1b[33mped %s unusable\x1b[39m", file);
+		hud::log("\x1b[33mped %d unusable\x1b[39m", (int)m.pedIndex);
 		return LOAD_FAIL;
 	}
-	snprintf(file, sizeof file, "%.23s.txd", nm.txd);
+	return LOAD_OK;
+}
+
+static void loadMaterials(Model& m) {
+	const Pack& pack = m.cutsceneSource ? streaming::g_cutscene : streaming::g_models;
+	char file[40];
+	snprintf(file, sizeof file, "%.23s.txd", m.txdName);
 	ds::PackEntry pe;
 	ds::TxdHeader th;
 	if (!pack.find(file, pe) || !pack.read(pe.offset, &th, sizeof th) ||
 	    th.magic != DS_FOURCC('D', 'T', 'X', 'D') || !th.count)
-		return LOAD_OK;   // untextured
+		return;   // untextured
 	mem::Scratch scratch;
 	ds::TxdEntry* dir = (ds::TxdEntry*)scratch.alloc(sizeof(ds::TxdEntry) * th.count);
-	if (!dir || !pack.read(pe.offset + sizeof th, dir, sizeof(ds::TxdEntry) * th.count)) return LOAD_OK;
+	if (!dir || !pack.read(pe.offset + sizeof th, dir, sizeof(ds::TxdEntry) * th.count)) return;
 	for (int g = 0; g < m.view->numGeoms; g++) {
 		const mdl::Geometry& geo = m.view->geoms[g];
 		for (int mi = 0; mi < geo.h->numMaterials; mi++) {
@@ -175,7 +206,6 @@ static LoadResult startLoad(Model& m) {
 			if (!dup) m.tex[m.numTex++] = stageTex(pack, dir, th.count, pe.offset, tn);
 		}
 	}
-	return LOAD_OK;
 }
 
 static const TexEntry* texFor(const Model& m, const char* name) {
@@ -217,12 +247,12 @@ static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
 }
 
 // invBone * world for IDLE_stance (bind pose when the clip is missing)
-static void standingSkin(const mdl::Model* sk, s32* skin) {
+static bool standingSkin(const mdl::Model* sk, s32* skin) {
 	mem::Scratch scratch;
 	s32* world = (s32*)scratch.alloc(sizeof(s32) * 12 * sk->numBones);
 	anim::Local* loc = (anim::Local*)scratch.alloc(sizeof(anim::Local) * sk->numBones);
 	anim::Player* pl = (anim::Player*)scratch.alloc(sizeof(anim::Player));
-	if (!world || !loc || !pl) return;
+	if (!world || !loc || !pl) return false;
 	const int block = animstore::findBlock("ped");
 	animstore::Clip* c = animstore::acquire(block, "IDLE_stance");
 	if (c && anim::play(*pl, sk, animstore::entry(c))) {
@@ -235,6 +265,29 @@ static void standingSkin(const mdl::Model* sk, s32* skin) {
 	}
 	animstore::release(c);
 	anim::skinForPart(sk, world, skin);
+	return true;
+}
+
+static bool measureLift(Model& m) {
+	const mdl::Model* v = m.view;
+	mem::Scratch scratch;
+	// the feet come from the skinned mesh in IDLE_stance (the ped anims put the
+	// pelvis at the origin; a ped DFF's bind pose is neither upright nor
+	// pelvis-relative like CJ's parts, its raw vertices sank the legs)
+	s32* skin = (s32*)scratch.alloc(sizeof(s32) * 12 * v->numBones);
+	if (!skin || !standingSkin(v, skin)) return false;
+	s32 minZ = 0;
+	for (int g = 0; g < v->numGeoms; g++) {
+		const mdl::Geometry& geo = v->geoms[g];
+		const int nv = geo.h->numVerts;
+		for (int i = 0; i < nv; i++) {
+			const s32* S = skin + (geo.bone && geo.bone[i] < v->numBones ? geo.bone[i] : 0) * 12;
+			const s32 z = mulf32(posAt(geo, i, 0), S[2]) + mulf32(posAt(geo, i, 1), S[5]) + mulf32(posAt(geo, i, 2), S[8]) + S[11];
+			if (z < minZ) minZ = z;
+		}
+	}
+	m.lift = -(float)minZ / 4096.0f;
+	return true;
 }
 
 // Segments: triangles in material order (sorted by bone inside a material so
@@ -249,18 +302,12 @@ static bool compile(Model& m) {
 	mem::Scratch scratch;
 	u32* buf = (u32*)scratch.alloc(cap * 4);
 	uint16_t* order = (uint16_t*)scratch.alloc(sizeof(uint16_t) * (maxIdx / 3 + 1));
-	// the feet come from the skinned mesh in IDLE_stance (the ped anims put the
-	// pelvis at the origin; a ped DFF's bind pose is neither upright nor
-	// pelvis-relative like CJ's parts, its raw vertices sank the legs)
-	s32* skin = (s32*)scratch.alloc(sizeof(s32) * 12 * v->numBones);
-	if (!buf || !order || !skin) return false;
-	standingSkin(m.skel, skin);
+	if (!buf || !order) return false;
 	int8_t slotOf[anim::MAX_NODES];
 	gx::ListBuilder* dl = nullptr;
 	alignas(gx::ListBuilder) uint8_t dlMem[sizeof(gx::ListBuilder)];
 	Segment* seg = nullptr;
 	int lastSlot = -1;
-	s32 minZ = 0;
 	bool ok = true;
 
 	auto closeSeg = [&]() {
@@ -286,11 +333,6 @@ static bool compile(Model& m) {
 	for (int g = 0; g < v->numGeoms && ok; g++) {
 		const mdl::Geometry& geo = v->geoms[g];
 		const int nv = geo.h->numVerts, ue = geo.h->uvExp;
-		for (int i = 0; i < nv; i++) {
-			const s32* S = skin + (geo.bone && geo.bone[i] < v->numBones ? geo.bone[i] : 0) * 12;
-			const s32 z = mulf32(posAt(geo, i, 0), S[2]) + mulf32(posAt(geo, i, 1), S[5]) + mulf32(posAt(geo, i, 2), S[8]) + S[11];
-			if (z < minZ) minZ = z;
-		}
 		auto boneOf = [&](int vi) { return geo.bone && vi < nv && geo.bone[vi] < anim::MAX_NODES ? geo.bone[vi] : 0; };
 		for (int mi = 0; mi < geo.h->numMaterials && ok; mi++) {
 			const ds::GeometryMaterial& mat = geo.mats[mi];
@@ -305,13 +347,13 @@ static bool compile(Model& m) {
 			bool matOpen = false;
 			for (int oi = 0; oi < nt && ok; oi++) {
 				const uint32_t i0 = mat.firstIndex + order[oi] * 3;
+				const int b3[3] = {boneOf(geo.idx[i0]), boneOf(geo.idx[i0 + 1]), boneOf(geo.idx[i0 + 2])};
+				// Only count distinct new bones when a triangle could fill the segment.
 				int need = 0;
-				int b3[3];
-				for (int k = 0; k < 3; k++) {
-					b3[k] = boneOf(geo.idx[i0 + k]);
-					bool dup = false;
-					for (int j = 0; j < k; j++) dup |= b3[j] == b3[k];
-					if (!dup && (!seg || slotOf[b3[k]] < 0)) need++;
+				if (seg && seg->numBones > SEG_BONES - 3) {
+					need = slotOf[b3[0]] < 0;
+					need += b3[1] != b3[0] && slotOf[b3[1]] < 0;
+					need += b3[2] != b3[0] && b3[2] != b3[1] && slotOf[b3[2]] < 0;
 				}
 				if (!seg || seg->numBones + need > SEG_BONES) {
 					closeSeg();
@@ -347,6 +389,8 @@ static bool compile(Model& m) {
 						dl->cmd(gx::CMD_MTX_RESTORE, (u32)slot);
 						lastSlot = slot;
 					}
+					const s32 x = posAt(geo, vi, 0), y = posAt(geo, vi, 1), z = posAt(geo, vi, 2);
+					const u32 xy = (u32)(u16)x | ((u32)(u16)y << 16);
 					if (te && geo.uv) {
 						// t16 = uv * size * 16 = raw * size * 2^ue / 256 (ue < 0 when the UVs stay in 0..1)
 						const int sh = 8 - ue;
@@ -354,10 +398,8 @@ static bool compile(Model& m) {
 						s32 t = sh >= 0 ? ((s32)geo.uv[vi][1] * th) >> sh : ((s32)geo.uv[vi][1] * th) << -sh;
 						u = u > 32767 ? 32767 : u < -32768 ? -32768 : u;
 						t = t > 32767 ? 32767 : t < -32768 ? -32768 : t;
-						dl->cmd(gx::CMD_TEXCOORD, (u32)(u16)(s16)u | ((u32)(u16)(s16)t << 16));
-					}
-					const s32 x = posAt(geo, vi, 0), y = posAt(geo, vi, 1), z = posAt(geo, vi, 2);
-					dl->cmd(gx::CMD_VTX_16, (u32)(u16)(s16)x | ((u32)(u16)(s16)y << 16), (u32)(u16)(s16)z);
+						dl->texturedVertex((u32)(u16)u | ((u32)(u16)t << 16), xy, (u16)z);
+					} else dl->cmd(gx::CMD_VTX_16, xy, (u16)z);
 				}
 				seg->tris++;
 				m.tris++;
@@ -365,17 +407,13 @@ static bool compile(Model& m) {
 		}
 	}
 	if (ok) closeSeg();
-	m.lift = -(float)minZ / 4096.0f;
 	return ok && m.numSegs > 0;
 }
 
 static bool finishLoad(Model& m) {
 	m.skel = compactSkeleton(m, m.view);
 	const bool ok = m.skel && compile(m);
-	mdl::free(m.view);
-	mem::free(m.blob);
-	m.view = nullptr;
-	m.blob = nullptr;
+	releaseSource(m);
 	s_stats.listBytes += m.listBytes;
 	return ok;
 }
@@ -445,15 +483,15 @@ void release(int h) {
 void update() {
 	s_frame++;
 	for (Model& m : s_models) {
-		if (m.state == STATE_PENDING) {
+		if (m.state == STATE_PENDING || m.state == STATE_READING) {
 			if ((int32_t)(s_frame - m.retryAt) < 0) continue;
-			const LoadResult r = startLoad(m);
-			m.state = r == LOAD_OK ? STATE_TEXTURES : STATE_FAILED;
-			if (m.state == STATE_FAILED) {
-				mdl::free(m.view);
-				mem::free(m.blob);
-				m.view = nullptr;
-				m.blob = nullptr;
+			LoadResult r = m.state == STATE_PENDING ? startLoad(m) : LOAD_OK;
+			if (r == LOAD_OK) r = readMesh(m);
+			if (r == LOAD_MORE) m.state = STATE_READING;
+			else if (r == LOAD_OK) m.state = STATE_MATERIALS;
+			else {
+				m.state = STATE_FAILED;
+				releaseSource(m);
 				// out of STREAM: wait and read it again instead of failing the ped
 				if (r == LOAD_RETRY && ++m.retries < 40) {
 					m.state = STATE_PENDING;
@@ -461,6 +499,21 @@ void update() {
 				}
 			}
 			break;   // one DMDL read per frame
+		}
+		if (m.state == STATE_MATERIALS) {
+			loadMaterials(m);
+			m.state = STATE_LIFT;
+			break;
+		}
+		if (m.state == STATE_LIFT) {
+			// The idle pose uses the source skeleton and can run while
+			// texture uploads are still waiting for a VBlank.
+			if (measureLift(m)) m.state = STATE_TEXTURES;
+			else {
+				releaseSource(m);
+				m.state = STATE_FAILED;
+			}
+			break;
 		}
 		if (m.state == STATE_TEXTURES) {
 			bool staged = false;

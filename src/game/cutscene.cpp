@@ -563,7 +563,7 @@ bool preloadActorsStep() {
 	for (int i = 0; i < s_numActors; i++) {
 		const Actor& a = s_actors[i];
 		const pedmodel::Model* m = pedmodel::get(a.handle);
-		waiting |= m && (m->state == pedmodel::STATE_PENDING || m->state == pedmodel::STATE_TEXTURES);
+		waiting |= m && m->state != pedmodel::STATE_READY && m->state != pedmodel::STATE_FAILED;
 	}
 	if (waiting && timing::vblanks() - s_actorWaitAt < 180) return false;
 	for (int i = 0; i < s_numActors; i++) {

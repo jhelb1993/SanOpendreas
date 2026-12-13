@@ -18,10 +18,17 @@ constexpr inline u16 rgb(int r, int g, int b) {
 }
 
 void init();              // MODE_5_2D + B16 256x256 on BG3
-u16* frame();             // RAM backbuffer; frame[y*STRIDE+x]
+// Both return the full backbuffer base. The bounded version marks only
+// the specified rectangle for upload. Unrestricted access marks all rows.
+u16* frame();
+u16* frame(int x, int y, int w, int h);
 // Call once per frame inside vblank: flushes + DMAs the backbuffer into the
 // VRAM C bitmap (~0.6ms). The CPU never touches VRAM -> zero tearing.
 void present();
+#ifdef GTASADS_ASMTEST
+struct UploadStats { u32 count, bytes, ticks, overruns; };
+extern UploadStats uploads;
+#endif
 void clear(u16 c);
 
 void pixel(int x, int y, u16 c);

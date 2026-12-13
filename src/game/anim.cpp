@@ -36,7 +36,8 @@ void quatToMat(const s32* q, s32* m) {
 }
 
 // m = a * b, row-vector convention: R = Ra.Rb, t = ta.Rb + tb (all s32, 4x3).
-static void matMul(const s32* a, const s32* b, s32* m) {
+#if !defined(ARM9) || defined(GTASADS_ASMTEST) || defined(GTASADS_ANIM_CPP)
+void matMulCpp(const s32* a, const s32* b, s32* m) {
 	for (int r = 0; r < 3; r++)
 		for (int c = 0; c < 3; c++)
 			m[r * 3 + c] = qmul(a[r * 3], b[c]) + qmul(a[r * 3 + 1], b[3 + c]) +
@@ -44,6 +45,19 @@ static void matMul(const s32* a, const s32* b, s32* m) {
 	for (int r = 0; r < 3; r++)
 		m[9 + r] = qmul(a[9], b[r]) + qmul(a[10], b[3 + r]) +
 		           qmul(a[11], b[6 + r]) + b[9 + r];
+}
+#endif
+
+#if defined(ARM9)
+extern "C" void animMatMul(const s32*, const s32*, s32*);
+#endif
+
+static inline void matMul(const s32* a, const s32* b, s32* m) {
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	animMatMul(a, b, m);
+#else
+	matMulCpp(a, b, m);
+#endif
 }
 
 // Inverse of quatToMat. The stored matrix is the transpose of the usual
@@ -102,9 +116,30 @@ static void normalize(s32* q) {
 	for (int c = 0; c < 4; c++) q[c] = qmul(q[c], inv);
 }
 
+extern "C" void animRotationCpp(const s32* input, s32* m) {
+	s32 q[4] = { input[0], input[1], input[2], input[3] };
+	normalize(q);
+	quatToMat(q, m);
+}
+
+#if defined(ARM9)
+extern "C" void animRotation(const s32* input, s32* m);
+#ifdef GTASADS_ASMTEST
+void normalizeTest(s32* q) { normalize(q); }
+#endif
+#endif
+
+static inline void blendRotation(const s32* q, s32* m) {
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	animRotation(q, m);
+#else
+	animRotationCpp(q, m);
+#endif
+}
+
 static inline s32 keyFrac(int32_t t, int32_t t0, int32_t t1) {
 	if (t1 <= t0) return 0;
-	s32 f = (s32)(((t - t0) << 12) / (t1 - t0));
+	s32 f = (s32)(((t - t0) * 4096) / (t1 - t0));
 	return f < 0 ? 0 : f > (1 << 12) ? (1 << 12) : f;
 }
 
@@ -122,6 +157,25 @@ static inline int usableFrames(Sequence s) {
 	return frames;
 }
 
+#if !defined(ARM9) || defined(GTASADS_ANIM_CPP) || defined(GTASADS_ASMTEST)
+void lerpKeysCpp(const int16_t* ka, const int16_t* kb, int32_t t, s32* q) {
+	const s32 f = keyFrac(t, ka[4], kb[4]);
+	s32 dot = 0;
+	for (int c = 0; c < 4; c++) dot += (int32_t)ka[c] * kb[c];
+	const int32_t sgn = dot < 0 ? -1 : 1;
+	for (int c = 0; c < 4; c++) q[c] = ka[c] + (((s32)(kb[c] * sgn - ka[c]) * f) >> 12);
+}
+#endif
+
+#if defined(ARM9) && (!defined(GTASADS_ANIM_CPP) || defined(GTASADS_ASMTEST))
+extern "C" void animLerp(const int16_t*, const int16_t*, s32, s32*);
+void lerpKeysArm(const int16_t* ka, const int16_t* kb, int32_t t, s32* q) {
+	const int32_t a = ka[4], b = kb[4];
+	const s32 f = b <= a || t <= a ? 0 : t >= b ? 4096 : math_backend::divide32((t - a) << 12, b - a);
+	animLerp(ka, kb, f, q);
+}
+#endif
+
 // Advances the node's cursor to the key at/before t, then lerps the rotation
 // (shortest path). Left un-normalized: blendWorld normalizes once per bone.
 static void seqRot(Sequence s, uint8_t& cursor, int32_t t, s32* q) {
@@ -133,11 +187,11 @@ static void seqRot(Sequence s, uint8_t& cursor, int32_t t, s32* q) {
 	cursor = (uint8_t)i;
 	const int16_t* ka = (const int16_t*)(k + i * stride);
 	const int16_t* kb = (const int16_t*)(k + (i + 1 < frames ? i + 1 : i) * stride);
-	const s32 f = keyFrac(t, ka[4], kb[4]);
-	s32 dot = 0;
-	for (int c = 0; c < 4; c++) dot += (int32_t)ka[c] * kb[c];
-	const int32_t sgn = dot < 0 ? -1 : 1;
-	for (int c = 0; c < 4; c++) q[c] = ka[c] + (((s32)(kb[c] * sgn - ka[c]) * f) >> 12);
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	lerpKeysArm(ka, kb, t, q);
+#else
+	lerpKeysCpp(ka, kb, t, q);
+#endif
 }
 
 // trans keys are s16 units of 1/1024 -> s32 20.12 is *4
@@ -332,10 +386,8 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 	if (n == 1) {   // one association: no weights, no sign tests
 		for (int b = 0; b < m->numBones; b++) {
 			const Local& L = locals[0][b];
-			s32 q[4] = { L.q[0], L.q[1], L.q[2], L.q[3] };
 			s32* lm = mats + b * 12;
-			normalize(q);
-			quatToMat(q, lm);
+			blendRotation(L.q, lm);
 			lm[9] = L.t[0];
 			lm[10] = L.t[1];
 			lm[11] = L.t[2];
@@ -360,8 +412,7 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 			for (int c = 0; c < 3; c++) t[c] += (s64)L.t[c] * w;
 		}
 		s32* lm = mats + b * 12;
-		normalize(q);
-		quatToMat(q, lm);
+		blendRotation(q, lm);
 		for (int c = 0; c < 3; c++) lm[9 + c] = (s32)((t[c] * invW) >> 36);
 	}
 	compose(m, mats, world);

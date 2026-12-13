@@ -230,7 +230,7 @@ int main() {
 		timing::setSection(timing::SEC_AUDIO, timing::usSince(at));
 		timing::setSection(timing::SEC_SIM, timing::usSince(t));
 		// bottom screen renders into a RAM backbuffer (safe mid-frame), then
-		// a ~0.6ms DMA pushes it to VRAM C inside vblank -> no tearing
+		// DMA copies the dirty HUD regions to VRAM C during VBlank
 		t = timing::ticks();
 		hud::draw();
 		timing::setSection(timing::SEC_HUD, timing::usSince(t));

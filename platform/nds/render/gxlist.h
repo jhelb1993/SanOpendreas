@@ -29,6 +29,34 @@ public:
 	void cmd(u8 id);
 	void cmd(u8 id, u32 a);
 	void cmd(u8 id, u32 a, u32 b);
+	// Common skinned vertex pair. Keep the command stream identical even
+	// when the texture coordinate fills the last slot of a command word.
+	void texturedVertex(u32 uv, u32 xy, u32 z) {
+		if (m_overflow || m_n + 3u + (m_slot >= 3) > m_cap) {
+			m_overflow = true;
+			return;
+		}
+		if (m_slot == 3) {
+			m_buf[m_hdr] |= (u32)CMD_TEXCOORD << 24;
+			m_buf[m_n++] = uv;
+			m_hdr = m_n++;
+			m_buf[m_hdr] = CMD_VTX_16;
+			m_slot = 1;
+		} else {
+			constexpr u32 pair = CMD_TEXCOORD | (CMD_VTX_16 << 8);
+			if (m_slot == 4) {
+				m_hdr = m_n++;
+				m_buf[m_hdr] = pair;
+				m_slot = 2;
+			} else {
+				m_buf[m_hdr] |= pair << (8 * m_slot);
+				m_slot += 2;
+			}
+			m_buf[m_n++] = uv;
+		}
+		m_buf[m_n++] = xy;
+		m_buf[m_n++] = z;
+	}
 	// Finalizes the count word. Returns total words (incl. the count word),
 	// or 0 if the buffer overflowed.
 	u32 finish();

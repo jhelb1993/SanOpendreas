@@ -7,6 +7,9 @@
 #include <time.h>
 #endif
 
+#define PERF_HOT_CODE
+#define PERF_HOT_BSS
+
 namespace perf {
 
 using Tick = uint64_t;

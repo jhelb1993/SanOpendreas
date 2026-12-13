@@ -258,9 +258,9 @@ static int drawBars() {
 	return y + 4;
 }
 
-// Runs both NAME_* state machines; returns true while either name is visible.
+// Keep both NAME_* state machines ticking even when the framebuffer is reused.
 static int s_zoneAlpha, s_vehAlpha;
-static bool updateNames() {
+static void updateNames() {
 	static int s_lastMs;
 	const int now = frameMs();
 	const int dt = now - s_lastMs;
@@ -269,16 +269,34 @@ static bool updateNames() {
 	                      s_zoneLast, s_zoneShow, s_vehicleState, dt);
 	s_vehAlpha = nameFsm(s_vehicleState, s_vehicleTimer, s_vehicleFade, player::g.vehicleName,
 	                     s_vehLast, s_vehShow, s_zoneState, dt);
-	return (s_zoneAlpha > 0 && s_zoneShow) || (s_vehAlpha > 0 && s_vehShow);
 }
 
+// GXT strings are stable for the lifetime of the HUD. Cache the same left
+// anchor as print(RIGHT), including the two-pixel outline in overlap tests.
+struct Label {
+	const GxtChar* text;
+	int x, alpha;
+
+	bool update(const GxtChar* value, int opacity, hudfont::Style style, float scale) {
+		if (opacity <= 0) value = nullptr;
+		if (!value) opacity = 0;
+		if (text == value && alpha == opacity) return false;
+		if (text != value && value) x = RCOL - (int)hudfont::rwidth(style, value, scale);
+		text = value;
+		alpha = opacity;
+		return true;
+	}
+};
+static Label s_zoneLabel, s_vehicleLabel;
+static constexpr float ZONE_SW = 0.55f, VEHICLE_SW = 0.5f;
+
 static void drawNames() {
-	if (s_zoneAlpha > 0 && s_zoneShow)
-		hudfont::print(hudfont::STYLE_GOTHIC, RCOL, ZONE_Y, s_zoneShow,
-		               0.55f, 0.9f, c_lightBlue, hudfont::RIGHT, 2, c_black, (u8)s_zoneAlpha);
-	if (s_vehAlpha > 0 && s_vehShow)
-		hudfont::print(hudfont::STYLE_MENU, RCOL, VEHICLE_Y, s_vehShow,
-		               0.5f, 0.75f, c_green, hudfont::RIGHT, 2, c_black, (u8)s_vehAlpha);
+	if (s_zoneLabel.text)
+		hudfont::print(hudfont::STYLE_GOTHIC, s_zoneLabel.x, ZONE_Y, s_zoneLabel.text,
+		               ZONE_SW, 0.9f, c_lightBlue, hudfont::LEFT, 2, c_black, (u8)s_zoneLabel.alpha);
+	if (s_vehicleLabel.text)
+		hudfont::print(hudfont::STYLE_MENU, s_vehicleLabel.x, VEHICLE_Y, s_vehicleLabel.text,
+		               VEHICLE_SW, 0.75f, c_green, hudfont::LEFT, 2, c_black, (u8)s_vehicleLabel.alpha);
 }
 
 // ---- lifecycle ---------------------------------------------------------------
@@ -324,11 +342,33 @@ bool ready() { return s_ok; }
 struct Region { int x, y, w, h; u32 sig; bool valid; };
 static const int RADAR_BOX_X1 = 120;                              // radar box: x < 120, y >= 76
 static Region s_radarBox = { 0, 76, RADAR_BOX_X1, subfb::H - 76, 0, false };
-static Region s_statsBox = { 124, 0, subfb::W - 124, 128, 0, false };
+// Pricedown clock ink ends at row 28. The money outline starts at 30.
+static constexpr int MONEY_TOP = MONEY_Y - 2;
+static Region s_clockBox = { 124, 0, subfb::W - 124, MONEY_TOP, 0, false };
+static Region s_moneyBox = { 100, MONEY_TOP, subfb::W - 100, HEALTH_Y - MONEY_TOP, 0, false };
+static Region s_statsBox = { 124, HEALTH_Y, subfb::W - 124, 128 - HEALTH_Y, 0, false };
 static Region s_weaponBox = { 0, 0, 100, 76, 0, false };
 static Region s_missionBox = { 120, 119, 136, 29, 0, false };
 static Region s_namesBox = { RADAR_BOX_X1, 148, subfb::W - RADAR_BOX_X1, subfb::H - 148, 0, false };
-static bool s_namesShown;
+static bool namesOverlapRadar() {
+	return (s_zoneLabel.text && s_zoneLabel.x - 2 < RADAR_BOX_X1) ||
+	       (s_vehicleLabel.text && s_vehicleLabel.x - 2 < RADAR_BOX_X1);
+}
+
+struct Repaint { bool radar, names; };
+static Repaint planRepaint(u32 rsig) {
+	const bool oldOverlap = namesOverlapRadar();
+	const bool zoneChanged = s_zoneLabel.update(s_zoneShow, s_zoneAlpha, hudfont::STYLE_GOTHIC, ZONE_SW);
+	const bool vehicleChanged = s_vehicleLabel.update(s_vehShow, s_vehAlpha, hudfont::STYLE_MENU, VEHICLE_SW);
+	const bool changed = !s_namesBox.valid || zoneChanged || vehicleChanged;
+	const bool overlap = namesOverlapRadar();
+	// Restore the old background on fade or removal. Reapply overlapping
+	// labels whenever the moving map erases them, even at constant alpha.
+	const bool radar = !s_radarBox.valid || s_radarBox.sig != rsig || (changed && (oldOverlap || overlap));
+	s_radarBox.sig = rsig;
+	s_radarBox.valid = s_namesBox.valid = true;
+	return {radar, changed || (radar && overlap)};
+}
 
 static BannerKind s_bannerKind;
 static char s_bannerTitle[40];
@@ -370,12 +410,54 @@ static bool dirty(Region& r, u32 sig) {
 }
 
 void invalidate() {
+	s_clockBox.valid = s_moneyBox.valid = false;
 	s_radarBox.valid = s_statsBox.valid = s_weaponBox.valid = s_missionBox.valid = s_namesBox.valid = false;
-	s_namesShown = true;
+	s_zoneLabel = s_vehicleLabel = {};
 	if (s_ok) subfb::clear(c_bg);
 }
 
+#ifdef GTASADS_ASMTEST
+u32 statsUs, missionUs;
+#endif
+
+static void drawStats() {
+	// stats column: clock, money, bars, wanted stars
+	const player::State& p = player::g;
+	const int flash = updateWanted();
+	const bool clockDirty = dirty(s_clockBox, player::g_clockH * 60 + player::g_clockM);
+	const bool moneyDirty = dirty(s_moneyBox, (u32)p.money);
+	u32 sig = 0x811C9DC5u;
+	sig = mix(sig, (u32)(p.health * 16.0f)); sig = mix(sig, (u32)p.maxHealth);
+	sig = mix(sig, (u32)(p.armour * 16.0f)); sig = mix(sig, (u32)p.maxArmour);
+	sig = mix(sig, (u32)(p.breath * 16.0f)); sig = mix(sig, (u32)p.maxBreath);
+	sig = mix(sig, (u32)p.wantedLevel); sig = mix(sig, (u32)flash);
+	// The width of the money string sets the bar width. Only the lower
+	// region can erase mission text when all bars and stars are visible.
+	if (moneyDirty) s_statsBox.valid = false;
+	const bool statsDirty = dirty(s_statsBox, sig);
+	if (statsDirty) {
+		// A wide balance can push health left of the stats column. Only
+		// clear the extension above the radar and to the right of ammo.
+		subfb::rect(s_moneyBox.x, HEALTH_Y, s_statsBox.x - s_moneyBox.x, BAR_H, c_bg);
+		s_missionBox.valid = false;
+	}
+	if (clockDirty || moneyDirty || statsDirty) {
+#ifdef GTASADS_ASMTEST
+		const u32 start = timing::ticks();
+#endif
+		if (clockDirty) drawClock();
+		if (moneyDirty) drawMoney();
+		if (statsDirty) drawWanted(drawBars());
+#ifdef GTASADS_ASMTEST
+		statsUs = timing::usSince(start);
+#endif
+	}
+}
+
 void draw() {
+#ifdef GTASADS_ASMTEST
+	statsUs = missionUs = 0;
+#endif
 	if (cutscene::active()) {
 		subfb::clear(c_black);
 		const char* text = cutscene::caption();
@@ -408,37 +490,17 @@ void draw() {
 		               0.46f, 0.66f, c_gold, hudfont::CENTER, 1, c_black);
 		return;
 	}
-	// radar: map + rim + sprites, repainted when what it shows changes (it
-	// was ~half of the HUD's cost every frame, even standing still). Zone /
-	// vehicle names spill into the box while they show, so they force it.
 	radar::update();
-	const bool shown = updateNames();
-	const u32 fps = timing::fps();   // once per second: part of the radar box
-	const u32 rsig = mix(radar::signature(), fps);
-	const bool radarDirty = !s_radarBox.valid || s_radarBox.sig != rsig || shown || s_namesShown;
-	if (radarDirty) {
-		s_radarBox.sig = rsig;
-		s_radarBox.valid = true;
+	updateNames();
+	const u32 fps = timing::fps();
+	const Repaint repaint = planRepaint(mix(radar::signature(), fps));
+	if (repaint.radar) {
 		subfb::rect(s_radarBox.x, s_radarBox.y, s_radarBox.w, s_radarBox.h, c_bg);
 		radar::draw();
 	}
 
-	// stats column: clock, money, bars, wanted stars
+	drawStats();
 	const player::State& p = player::g;
-	const int flash = updateWanted();
-	u32 sig = 0x811C9DC5u;
-	sig = mix(sig, player::g_clockH * 60 + player::g_clockM);
-	sig = mix(sig, (u32)p.money);
-	sig = mix(sig, (u32)(p.health * 16.0f)); sig = mix(sig, (u32)p.maxHealth);
-	sig = mix(sig, (u32)(p.armour * 16.0f)); sig = mix(sig, (u32)p.maxArmour);
-	sig = mix(sig, (u32)(p.breath * 16.0f)); sig = mix(sig, (u32)p.maxBreath);
-	sig = mix(sig, (u32)p.wantedLevel); sig = mix(sig, (u32)flash);
-	const bool statsDirty = dirty(s_statsBox, sig);
-	if (statsDirty) {
-		drawClock();
-		drawMoney();
-		drawWanted(drawBars());
-	}
 
 	// weapon icon + ammo (tapping the icon box cycles owned weapons immediately)
 	const input::State& in = input::get();
@@ -449,26 +511,24 @@ void draw() {
 		sfx::highlight();
 	}
 	const subfb::Sprite& icon = updateWeaponSprite();
-	sig = mix(mix(mix(0x811C9DC5u, (u32)(uintptr_t)icon.col), (u32)p.weapon.total), (u32)p.weapon.clip);
+	u32 sig = mix(mix(mix(0x811C9DC5u, (u32)(uintptr_t)icon.col), (u32)p.weapon.total), (u32)p.weapon.clip);
 	sig = mix(sig, (u32)(uintptr_t)p.weapon.txd);
 	if (dirty(s_weaponBox, sig)) drawWeapon(icon);
 
-	// zone / vehicle names: repainted every frame while fading or shown (long
-	// names spill into the radar box, which was just cleared), once more to
-	// erase them
-	if (shown || s_namesShown) {
+	if (repaint.names) {
 		subfb::rect(s_namesBox.x, s_namesBox.y, s_namesBox.w, s_namesBox.h, c_bg);
 		drawNames();
 	}
-	s_namesShown = shown;
 
-	if (statsDirty) s_missionBox.valid = false;
 	const char* scmLine = scm_host::activeText();
 	const char* instrStr = scmLine ? scmLine : missions::instruction();
 	sig = mix(missions::completed() * 4 + missions::objective(),
 	          (u32)(uintptr_t)instrStr ^ (scmLine ? (u32)scmLine[0] * 131u : 0u));
 	const bool missionDirty = dirty(s_missionBox, sig);
 	if (missionDirty) {
+#ifdef GTASADS_ASMTEST
+		const u32 start = timing::ticks();
+#endif
 		const GxtChar* title = (const GxtChar*)missions::title();
 		const GxtChar* instruction = (const GxtChar*)instrStr;
 		float titleScale = 0.58f, instructionScale = 0.52f;
@@ -480,11 +540,14 @@ void draw() {
 		               titleScale, 0.7f, c_gold, hudfont::LEFT, 1, c_black);
 		hudfont::print(hudfont::STYLE_GOTHIC, 124, 133, instruction,
 		               instructionScale, 0.65f, c_lightGray, hudfont::LEFT, 1, c_black);
+#ifdef GTASADS_ASMTEST
+		missionUs = timing::usSince(start);
+#endif
 	}
 
 	// fps counter in the empty corner the round radar leaves (radar box,
 	// left of the disc): only when it changes or the box was repainted
-	if (radarDirty) {
+	if (repaint.radar) {
 		char fb[8];
 		snprintf(fb, sizeof fb, "%lu", (unsigned long)fps);
 		hudfont::print(hudfont::STYLE_GOTHIC, 5, 178, (const GxtChar*)fb,
@@ -498,17 +561,18 @@ void draw() {
 		u32 lsig = mix(0x811C9DC5u, (u32)page * 32 + (u32)count);
 		for (int k = 0; k < count; k++) lsig = mix(lsig, types[k]);
 		// the panel overlaps the mission and names boxes: repainted with them
-		if (!radarDirty && !missionDirty && lsig == s_legendSig) return;
-		s_legendSig = lsig;
-		subfb::rect(120, 128, 136, 30, c_black);
-		for (int row = 0; row < 2 && page * 2 + row < count; row++) {
-			const int type = types[page * 2 + row], y = 128 + row * 15;
-			radar::drawLegendIcon(type, 122, y, 13);
-			const GxtChar* label = TheText.get(radar::typeLabelKey(type));
-			float scale = 0.45f;
-			const float width = hudfont::width(hudfont::STYLE_GOTHIC, label, scale);
-			if (width > 117.0f) scale *= 117.0f / width;
-			hudfont::print(hudfont::STYLE_GOTHIC, 138, y, label, scale, 0.7f, c_lightBlue);
+		if (repaint.names || missionDirty || lsig != s_legendSig) {
+			s_legendSig = lsig;
+			subfb::rect(120, 128, 136, 30, c_black);
+			for (int row = 0; row < 2 && page * 2 + row < count; row++) {
+				const int type = types[page * 2 + row], y = 128 + row * 15;
+				radar::drawLegendIcon(type, 122, y, 13);
+				const GxtChar* label = TheText.get(radar::typeLabelKey(type));
+				float scale = 0.45f;
+				const float width = hudfont::width(hudfont::STYLE_GOTHIC, label, scale);
+				if (width > 117.0f) scale *= 117.0f / width;
+				hudfont::print(hudfont::STYLE_GOTHIC, 138, y, label, scale, 0.7f, c_lightBlue);
+			}
 		}
 	}
 	// Big WASTED / BUSTED / MISSION PASSED! banner overlay on bottom screen

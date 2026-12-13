@@ -1,4 +1,7 @@
 #include "hud/hud.h"
+#ifdef GTASADS_ASMTEST
+void asmTest(int f);
+#endif
 
 #include <nds.h>
 #include <stdarg.h>
@@ -1040,6 +1043,9 @@ void draw() {
 			// the SD so headless test runs can confirm the full path rendered
 			static int s_gameFrames;
 			++s_gameFrames;
+#ifdef GTASADS_ASMTEST
+			asmTest(s_gameFrames);
+#endif
 #ifdef GTASADS_COLTEST
 			colTest(s_gameFrames);
 #endif
@@ -1200,7 +1206,11 @@ void draw() {
 // After endFrame()'s vblank wait: DMA the software-rendered HUD into VRAM C.
 // DEBUG mode writes console tiles directly (tiny, no present needed).
 void present() {
-	if (s_screen == Screen::GAME) subfb::present();
+	if (s_screen != Screen::GAME) return;
+	subfb::present();
+#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+	radar::presentAffine();
+#endif
 }
 
 Screen screen() { return s_screen; }

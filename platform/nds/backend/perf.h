@@ -2,6 +2,9 @@
 
 #include "platform/timing.h"
 
+#define PERF_HOT_CODE ITCM_CODE
+#define PERF_HOT_BSS DTCM_BSS
+
 namespace perf {
 
 using Tick = u32;
