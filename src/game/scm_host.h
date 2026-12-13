@@ -23,6 +23,9 @@ void clearMissionUi();
 scm::Vm& vm();
 scm::Host& host();
 const char* activeText();
+#ifdef GTASADS_RYDERTEST
+void passengerTrace(int handle, char* buf, int n);
+#endif
 void statsLine(char* buf, int n);
 
 } // namespace scm_host

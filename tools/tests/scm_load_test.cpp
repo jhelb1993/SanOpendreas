@@ -14,7 +14,13 @@ namespace scm_host {
 int starts;
 struct StoryHost : scm::Host {
 	bool control = true, car = false, rider = false, boarded = false, driving = false;
-	int cleanups = 0, lines = 0;
+	int cleanups = 0, lines = 0, exits = 0;
+	float speed = 0;
+	float getCarSpeed(int) override { return speed; }
+	void taskLeaveCar(int id, int vehicle) override {
+		assert(id == 100 && vehicle == 1 && boarded);
+		++exits;
+	}
 	void printText(const char* key, int, int) override {
 		if (!strncmp(key, "INT2_B", 6)) ++lines;
 	}
@@ -166,7 +172,15 @@ static void testRyder() {
 	for (int i = 0; i < 7; ++i) { timing::now += 210; missions::update(); }
 	assert(story.lines == 6);
 	go(2078, -1793, true);
+	story.speed = 8.f;
 	go(2474, -1693, true);
+	assert(!story.exits && story.control);
+	story.speed = 0.f;
+	missions::update();
+	missions::update();
+	assert(story.exits == 1 && story.rider && story.car && !story.control && missions::completed() == 2);
+	story.boarded = false;
+	missions::update();
 	assert(story.control && !story.car && !story.rider && story.cleanups == 1);
 	for (int i = 0; i < 2; ++i) {
 		assert(missions::completed() == 3 && player::g.missionRespect == 5);

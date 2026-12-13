@@ -866,7 +866,7 @@ static void ryderTest(int f) {
 	if (f == 1) cutscene::stop();
 	static int tid = -1;
 	const bool skip = f > 100 && cutscene::active() && cutscene::elapsed() >= 45;
-	if (!skip && (f < 100 || f > 360 || (f > 108 && f % 20))) return;
+	if (!skip && (f < 100 || f > 600 || (f > 108 && f % 5))) return;
 	scm::Vm& vm = scm_host::vm();
 	if (f == 100) {
 		tid = vm.startMission(12);
@@ -883,8 +883,16 @@ static void ryderTest(int f) {
 	const int car = vm.globalInt(0x224), ped = vm.globalInt(0x210);
 	FILE* out = fopen("fat:/gtasads_ryder.txt", f == 100 ? "w" : "a");
 	if (!out) return;
-	if (f == 240) scm_host::host().warpPlayerIntoCar(car);
-	if (f == 360) scm_host::host().taskLeaveCar(ped, car);
+	// Observe the passenger side before putting CJ in the driver seat.
+	if (f == 140) player::teleport(2475.8f, -1693.0f, 13.5f, 0.55f);
+	if (f == 320) scm_host::host().warpPlayerIntoCar(car);
+	if (f == 440) scm_host::host().taskLeaveCar(ped, car);
+	// Expire a second entry during opening, then reuse the released seat.
+	if (f == 510) scm_host::host().taskEnterPassenger(ped, car, 700, 0);
+	if (f == 560) scm_host::host().warpPassenger(ped, car, 0);
+	char trace[112];
+	scm_host::passengerTrace(ped, trace, sizeof trace);
+	fputs(trace, out);
 	fprintf(out, "passengersDrawn=%u cj=%d rider=%d scene=%lu area=%d ", peds::stats().passengers,
 	        scm_host::host().isPlayerInCar(car),
 	        scm_host::host().charInCar(ped, car), (unsigned long)cutscene::total(), world::area());

@@ -47,6 +47,8 @@ struct BlipSlot {
 	uint8_t r, g, b;
 };
 
+using Stage = peds::PassengerStage;
+
 struct ScriptPed {
 	bool used;
 	int8_t worldPed; // real 3D ped index in peds.cpp (-1 if off-world/fallback)
@@ -56,7 +58,9 @@ struct ScriptPed {
 	int weapon, ammo;
 	bool hasGoal;
 	float gx, gy, gz;
-	uint8_t car, seat; // SCM car handle, zero when on foot
+	uint8_t car, seat; // reserved through the end of the exit animation
+	Stage stage;
+	bool instant;
 	uint8_t waitingCar;
 	int8_t requestedSeat;
 	int waitMs;
@@ -213,47 +217,20 @@ public:
 	int passengerCar(int handle) override {
 		if (handle < 100 || !doesCharExist(handle)) return 0;
 		const ScriptPed& p = s_peds[handle - 100];
-		return p.car && !isCarDead(p.car) && !isCharDead(handle) ? p.car : 0;
+		// The script keeps the seat until the exit door has closed.
+		const bool inside = p.stage == Stage::Seated || p.stage == Stage::GetOut || p.stage == Stage::CloseOut;
+		return inside && !isCarDead(p.car) && !isCharDead(handle) ? p.car : 0;
 	}
-	void taskEnterPassenger(int handle, int car, int timeout, int seat) override {
-		if (handle < 100 || !doesCharExist(handle) || isCharDead(handle) || isCarDead(car) ||
-		    seat < -1 || seat > 2) return;
-		ScriptPed& p = s_peds[handle - 100];
-		p.waitingCar = 0;
-		if (p.car == car && (seat == -1 || p.seat == seat)) return;
-		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
-		const vehmdl::Model* m = vehmdl::get(v->model);
-		if (!m || m->state == vehmdl::STATE_FAILED || veh::isRemote(v->modelId)) return;
-		// CREATE_CAR can be followed immediately by TASK_ENTER_CAR_AS_PASSENGER.
-		// Wait for the model dummies before claiming a seat or reporting success.
-		if (m->state != vehmdl::STATE_READY) {
-			if (timeout != 0) {
-				p.waitingCar = car;
-				p.requestedSeat = seat;
-				p.waitMs = timeout;
-			}
-			return;
+
+	// Cancellation and cleanup must release the reservation synchronously.
+	void detach(ScriptPed& p) {
+		if (!p.car) return;
+		const veh::Vehicle* v = veh::get(s_cars[p.car - 1]);
+		if (p.worldPed >= 0) {
+			float heading, health;
+			peds::getScriptPed(p.worldPed, p.x, p.y, p.z, heading, health);
 		}
-		unsigned taken = 0;
-		for (const ScriptPed& other : s_peds)
-			if (other.used && other.car == car) taken |= 1u << other.seat;
-		seat = vehmdl::choosePassengerSeat(*m, seat, taken);
-		if (seat < 0) return;
-		p.car = car;
-		p.seat = seat;
-		p.hasGoal = false;
-		getCarPos(car, p.x, p.y, p.z);
-		if (p.worldPed < 0 && world::area() == 0)
-			p.worldPed = peds::spawnScriptPed(p.modelId, p.x, p.y, p.z);
-		if (p.worldPed >= 0) peds::setScriptPassenger(p.worldPed, s_cars[car - 1], seat);
-	}
-	void taskLeaveCar(int handle, int car) override {
-		if (handle < 100 || !doesCharExist(handle) || !car) return;
-		ScriptPed& p = s_peds[handle - 100];
-		if (p.waitingCar == car) p.waitingCar = 0;
-		if (p.car != car) return;
-		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
-		if (v) {
+		if (v && (p.stage == Stage::Seated || p.stage == Stage::GetOut)) {
 			float local[3] = {};
 			const vehmdl::Model* m = vehmdl::get(v->model);
 			if (m) vehmdl::passengerPosition(*m, p.seat, local);
@@ -264,18 +241,108 @@ public:
 			p.x = w[0]; p.y = w[1]; p.z = w[2];
 		}
 		p.car = 0;
+		p.stage = Stage::None;
 		if (p.worldPed >= 0) {
 			peds::setScriptPassenger(p.worldPed, -1, 0);
 			peds::setScriptPedPos(p.worldPed, p.x, p.y, p.z);
 		}
 	}
+
+	void taskEnterPassenger(int handle, int car, int timeout, int seat) override {
+		requestSeat(handle, car, timeout, seat, false);
+	}
+	void warpPassenger(int handle, int car, int seat) override {
+		requestSeat(handle, car, -1, seat, true);
+	}
+	void requestSeat(int handle, int car, int timeout, int seat, bool instant) {
+		if (handle < 100 || !doesCharExist(handle) || isCharDead(handle) || isCarDead(car) ||
+		    seat < -1 || seat > 2) return;
+		ScriptPed& p = s_peds[handle - 100];
+		p.waitingCar = 0;
+		if (p.car == car && (seat == -1 || p.seat == seat)) return;
+		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
+		const vehmdl::Model* m = vehmdl::get(v->model);
+		if (!m || m->state == vehmdl::STATE_FAILED || veh::isRemote(v->modelId)) return;
+		if (m->state != vehmdl::STATE_READY) {
+			if (timeout != 0) {
+				detach(p);
+				p.waitMs = timeout;
+				p.waitingCar = car;
+				p.requestedSeat = seat;
+				p.instant = instant;
+			}
+			return;
+		}
+		unsigned taken = 0;
+		for (const ScriptPed& other : s_peds)
+			if (other.used && other.car == car) taken |= 1u << other.seat;
+		seat = vehmdl::choosePassengerSeat(*m, seat, taken);
+		if (seat < 0) return;
+		detach(p);
+		p.waitMs = timeout;
+		p.car = car;
+		p.seat = seat;
+		p.hasGoal = false;
+		const bool animate = !instant && world::area() == 0 &&
+		                     (v->type == vehdata::VEH_CAR || v->type == vehdata::VEH_MTRUCK);
+		p.stage = animate ? Stage::Walk : Stage::Seated;
+		if (!animate) getCarPos(car, p.x, p.y, p.z);
+		if (p.worldPed < 0 && world::area() == 0)
+			p.worldPed = peds::spawnScriptPed(p.modelId, p.x, p.y, p.z);
+		if (!animate && p.worldPed >= 0) peds::setScriptPassenger(p.worldPed, s_cars[car - 1], seat);
+	}
+
+	void taskLeaveCar(int handle, int car) override {
+		if (handle < 100 || !doesCharExist(handle) || !car) return;
+		ScriptPed& p = s_peds[handle - 100];
+		if (p.waitingCar == car) p.waitingCar = 0;
+		if (p.car != car || p.stage == Stage::GetOut || p.stage == Stage::CloseOut) return;
+		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
+		if (p.stage == Stage::Seated && p.worldPed >= 0 && v && !isCarDead(car) &&
+		    (v->type == vehdata::VEH_CAR || v->type == vehdata::VEH_MTRUCK))
+			p.stage = Stage::GetOut;
+		else detach(p);
+	}
+
+	void updatePassenger(ScriptPed& p, int actor, int dt, int ms) {
+		if (p.waitingCar) {
+			const int car = p.waitingCar;
+			p.waitingCar = 0;
+			if (p.waitMs < 0 || p.waitMs > ms)
+				requestSeat(actor, car, p.waitMs < 0 ? -1 : p.waitMs - ms, p.requestedSeat, p.instant);
+			return;
+		}
+		if (!p.car) return;
+		if (isCarDead(p.car) || isCharDead(actor)) { detach(p); return; }
+		if (p.stage >= Stage::Walk && p.stage <= Stage::CloseIn && p.waitMs >= 0) {
+			p.waitMs -= ms;
+			if (p.waitMs <= 0) { detach(p); return; }
+		}
+		const int vehicle = s_cars[p.car - 1];
+		if (p.worldPed < 0) {
+			if (world::area() != 0) return;
+			p.worldPed = peds::spawnReadyScriptPed(p.modelId, p.x, p.y, p.z);
+			if (p.worldPed < 0) return;
+			if (p.stage == Stage::Seated) peds::setScriptPassenger(p.worldPed, vehicle, p.seat);
+		}
+		if (p.stage == Stage::Seated || !dt) return;
+		const Stage next = peds::stepPassenger(p.worldPed, vehicle, p.seat, p.stage, dt);
+		if (next == Stage::None) { detach(p); return; }
+		p.stage = next;
+		if (next == Stage::Seated) peds::setScriptPassenger(p.worldPed, vehicle, p.seat);
+	}
+
 	void clearPassengers(int car) {
-		for (int i = 0; i < MAX_SCRIPT_PEDS; ++i)
-			if (s_peds[i].used) taskLeaveCar(100 + i, car);
+		for (ScriptPed& p : s_peds) {
+			if (!p.used) continue;
+			if (p.waitingCar == car) p.waitingCar = 0;
+			if (p.car == car) detach(p);
+		}
 	}
 	void deleteChar(int handle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
 			ScriptPed& p = s_peds[handle - 100];
+			if (p.used) detach(p);
 			if (p.used && p.worldPed >= 0) peds::removeScriptPed(p.worldPed, false);
 			p.used = false;
 			p.worldPed = -1;
@@ -284,7 +351,7 @@ public:
 	void releaseChar(int handle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
 			ScriptPed& p = s_peds[handle - 100];
-			if (p.used && p.car) taskLeaveCar(handle, p.car);
+			if (p.used) detach(p);
 			if (p.used && p.worldPed >= 0) peds::removeScriptPed(p.worldPed, true);
 			p.used = false;
 			p.worldPed = -1;
@@ -312,7 +379,7 @@ public:
 		if (handle == 1) { getPlayerPos(x, y, z); return true; }
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
-			if (p.car) return getCarPos(p.car, x, y, z);
+			if (p.stage == Stage::Seated) return getCarPos(p.car, x, y, z);
 			float wh, whp;
 			if (p.worldPed >= 0 && peds::getScriptPed(p.worldPed, p.x, p.y, p.z, wh, whp)) {
 				p.heading = wh * RAD_TO_DEG;
@@ -329,7 +396,7 @@ public:
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
 			p.waitingCar = 0;
-			if (p.car) taskLeaveCar(handle, p.car);
+			detach(p);
 			p.x = x; p.y = y; p.z = z;
 			if (p.worldPed >= 0) peds::setScriptPedPos(p.worldPed, x, y, z);
 		}
@@ -398,7 +465,7 @@ public:
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
 			p.waitingCar = 0;
-			if (p.car) taskLeaveCar(handle, p.car);
+			detach(p);
 			p.hasGoal = true;
 			p.gx = x; p.gy = y; p.gz = z;
 			if (p.worldPed >= 0) peds::setScriptPedGoal(p.worldPed, x, y);
@@ -406,15 +473,19 @@ public:
 	}
 	void taskKillChar(int handle, int targetHandle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used && targetHandle == 1) {
-			s_peds[handle - 100].waitingCar = 0;
-			if (s_peds[handle - 100].worldPed >= 0) peds::setScriptPedAttackPlayer(s_peds[handle - 100].worldPed);
+			ScriptPed& p = s_peds[handle - 100];
+			p.waitingCar = 0;
+			if (p.stage != Stage::Seated) detach(p);
+			if (p.worldPed >= 0) peds::setScriptPedAttackPlayer(p.worldPed);
 		}
 	}
 	void taskClear(int handle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
-			s_peds[handle - 100].waitingCar = 0;
-			s_peds[handle - 100].hasGoal = false;
-			if (s_peds[handle - 100].worldPed >= 0) peds::clearScriptPedTasks(s_peds[handle - 100].worldPed);
+			ScriptPed& p = s_peds[handle - 100];
+			p.waitingCar = 0;
+			if (p.stage != Stage::Seated) detach(p);
+			p.hasGoal = false;
+			if (p.worldPed >= 0) peds::clearScriptPedTasks(p.worldPed);
 		}
 	}
 
@@ -830,20 +901,9 @@ void update() {
 	const float dtSec = (float)dv / 60.0f;
 	for (ScriptPed& p : s_peds) {
 		if (!p.used) continue;
-		const int actor = 100 + (int)(&p - s_peds);
-		if (p.waitingCar) {
-			const int car = p.waitingCar;
-			p.waitingCar = 0;
-			if (p.waitMs < 0 || p.waitMs > (int)dtMs)
-				s_host.taskEnterPassenger(actor, car, p.waitMs < 0 ? -1 : p.waitMs - (int)dtMs, p.requestedSeat);
-		}
-		if (p.car) {
-			if (s_host.passengerCar(actor)) {
-				if (p.worldPed < 0 && world::area() == 0)
-					p.worldPed = peds::spawnReadyPassenger(p.modelId, s_cars[p.car - 1], p.seat);
-				continue;
-			}
-			s_host.taskLeaveCar(actor, p.car);
+		if (p.waitingCar || p.car) {
+			s_host.updatePassenger(p, 100 + (int)(&p - s_peds), dv, dtMs);
+			if (p.car || p.waitingCar) continue;
 		}
 		if (!p.hasGoal || p.health <= 0) continue;
 		const float dx = p.gx - p.x, dy = p.gy - p.y;
@@ -950,6 +1010,20 @@ void drawWorldEffects(float ox, float oy, float oz) {
 bool ready() { return s_vm.ready(); }
 scm::Vm& vm() { return s_vm; }
 scm::Host& host() { return s_host; }
+#ifdef GTASADS_RYDERTEST
+void passengerTrace(int handle, char* buf, int n) {
+	buf[0] = 0;
+	if (handle < 100 || !s_host.doesCharExist(handle)) return;
+	const ScriptPed& p = s_peds[handle - 100];
+	// Inspect the Picador even after a timeout released the reservation.
+	const int car = s_vm.globalInt(0x224);
+	const veh::Vehicle* v = s_host.doesCarExist(car) ? veh::get(s_cars[car - 1]) : nullptr;
+	float x = 0, y = 0, z = 0;
+	s_host.getCharPos(handle, x, y, z);
+	snprintf(buf, n, "stage=%d world=%d pos=%.2f,%.2f,%.2f door=%.2f wait=%d ",
+	         (int)p.stage, p.worldPed, x, y, z, v ? v->door[veh::DOOR_RF] : 0.f, p.waitMs);
+}
+#endif
 const char* activeText() { return s_text[0] ? s_text : nullptr; }
 
 void statsLine(char* buf, int n) {

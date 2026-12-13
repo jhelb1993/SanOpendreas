@@ -85,6 +85,7 @@ struct Ped {
 	uint16_t money;
 	uint8_t poseAge, surface;
 	uint8_t passengerCar, seat;    // vehicle pool index + 1, zero on foot
+	bool approaching, atDoor;
 	bool scriptOwned;             // created by SCM mission script; never auto-despawned
 	const char* clip;             // one-shot reaction clip
 	const char* getup;            // the getup that follows the knock-down clip
@@ -1607,6 +1608,117 @@ bool initStep() {
 	return true;
 }
 
+// The CAR_* clips contain root motion relative to the door. The final
+// get-in translation lands at the passenger dummy, mirrored for the RHS.
+static bool passengerAnchor(const vehmdl::Model& m, int seat, bool door, float out[3]) {
+	if (!vehmdl::passengerPosition(m, seat, out)) return false;
+	if (door) {
+		const bool low = m.info.modelFlags & 4;
+		const bool left = seat == 1;
+		out[0] += (left ? -1.f : 1.f) * (low && left ? 0.96f : 0.951f);
+		out[1] -= low ? (left ? 0.51f : 0.50f) : 0.486f;
+		out[2] += low ? (left ? 0.693f : 0.672f) : (left ? 0.35f : 0.358f);
+	}
+	return true;
+}
+
+static int passengerDoor(int seat) {
+	return seat == 0 ? veh::DOOR_RF : seat == 1 ? veh::DOOR_LR : veh::DOOR_RR;
+}
+
+static float doorProgress(float phase, float a, float b) {
+	const float t = phase <= a ? 0.f : phase >= b ? 1.f : (phase - a) / (b - a);
+	return t * t * (3.f - 2.f * t);
+}
+
+// CTaskComplexEnterCarAsPassenger. Go around the nearer end of the body
+// when starting on the opposite side. Recompute the target as the car moves.
+static bool walkToDoor(Ped& p, const veh::Vehicle& car, const vehmdl::Model& m, float door[3], int dt) {
+	const float pos[3] = {p.x, p.y, p.z};
+	float local[3], goal[3];
+	veh::toLocal(car, pos, local);
+	const bool left = door[0] < 0;
+	const float side = left ? m.bmin[0] - PED_R : m.bmax[0] + PED_R;
+	const bool around = left ? local[0] > side : local[0] < side;
+	if (around) {
+		const bool front = local[1] > (m.bmin[1] + m.bmax[1]) * 0.5f;
+		door[1] = front ? m.bmax[1] + PED_R + 0.3f : m.bmin[1] - PED_R - 0.3f;
+		door[0] = side + (left ? -0.35f : 0.35f);
+	}
+	veh::toWorld(car, door, goal);
+	const float dx = goal[0] - p.x, dy = goal[1] - p.y;
+	const float d2 = dx * dx + dy * dy;
+	if (!around && d2 < 0.32f * 0.32f && fabsf(car.speedFwd) < 0.04f) return true;
+	locomote(p, headingTo(dx, dy), d2 > 4.f ? 1.8f : d2 > 0.05f ? 1.f : 0.f, false, dt);
+	physics(p, dt);
+	veh::pushPed(p.x, p.y, p.z + 1.f, PED_R);
+	footsteps(p);
+	return false;
+}
+
+PassengerStage stepPassenger(int idx, int vehicle, int seat, PassengerStage stage, int dt) {
+	Ped* p = pedAt(idx);
+	const veh::Vehicle* car = veh::get(vehicle);
+	const vehmdl::Model* m = car ? vehmdl::get(car->model) : nullptr;
+	float door[3];
+	if (!p || !p->scriptOwned || !alive(*p) || !m || !passengerAnchor(*m, seat, true, door))
+		return PassengerStage::None;
+	if (stage == PassengerStage::Walk) {
+		if (!p->approaching) {
+			setTask(*p, TASK_STAND);
+			p->approaching = true;
+		}
+		if (!walkToDoor(*p, *car, *m, door, dt)) return stage;
+		stage = PassengerStage::Open;
+	}
+	p->approaching = false;
+	p->passengerCar = vehicle + 1;
+	p->seat = seat;
+	p->atDoor = true;
+	p->heading = veh::heading(*car);
+	float w[3];
+	veh::toWorld(*car, door, w);
+	p->x = w[0]; p->y = w[1]; p->z = w[2] - pedmodel::get(p->model)->lift;
+
+	const bool left = seat == 1, low = m->info.modelFlags & 4;
+	const char* clip;
+	PassengerStage next;
+	float a, b;
+	bool closing = false;
+	switch (stage) {
+	case PassengerStage::Open:
+		clip = left ? "CAR_open_LHS" : "CAR_open_RHS";
+		a = 0.2f; b = 0.65f; next = PassengerStage::GetIn; break;
+	case PassengerStage::GetIn:
+		clip = low ? (left ? "CAR_getinL_LHS" : "CAR_getinL_RHS") : (left ? "CAR_getin_LHS" : "CAR_getin_RHS");
+		a = 0.f; b = 1.f; next = PassengerStage::CloseIn; break;
+	case PassengerStage::CloseIn:
+		clip = low ? (left ? "CAR_closedoorL_LHS" : "CAR_closedoorL_RHS") : (left ? "CAR_closedoor_LHS" : "CAR_closedoor_RHS");
+		a = 0.15f; b = 0.6f; closing = true; next = PassengerStage::Seated; break;
+	case PassengerStage::GetOut:
+		clip = low ? (left ? "CAR_getoutL_LHS" : "CAR_getoutL_RHS") : (left ? "CAR_getout_LHS" : "CAR_getout_RHS");
+		a = 0.f; b = 0.3f; next = PassengerStage::CloseOut; break;
+	case PassengerStage::CloseOut:
+		clip = left ? "CAR_close_LHS" : "CAR_close_RHS";
+		a = 0.25f; b = 0.65f; closing = true; next = PassengerStage::None; break;
+	default: return stage;
+	}
+	if (p->clip != clip) {
+		p->clip = clip;
+		p->t = 0;
+		p->still = false;
+		p->poseValid = false;
+		// Door and seat clips have different origins. Never blend across them.
+		pedanim::reset(p->anim);
+	}
+	oneShot(*p, clip, false, false, dt);
+	p->t += dt;
+	const float phase = pedanim::phase(p->anim, clip);
+	const float ratio = stage == PassengerStage::GetIn || phase < 0 ? 1.f : doorProgress(phase, a, b);
+	veh::setDoor(vehicle, passengerDoor(seat), closing ? 1.f - ratio : ratio);
+	return clipDone(*p, clip) || p->t >= 240 ? next : stage;
+}
+
 void update(int dt) {
 	if (!peddata::ready() || !s_pool.capacity()) return;
 	const u32 t0 = timing::ticks();
@@ -1639,6 +1751,7 @@ void update(int dt) {
 		if (!p) continue;
 		const float dx = p->x - g.x, dy = p->y - g.y;
 		p->near = dx * dx + dy * dy < COL_RANGE * COL_RANGE;
+		if (p->approaching || p->atDoor) continue; // stepped by the SCM passenger task
 		if (p->passengerCar) {
 			const veh::Vehicle* car = veh::get(p->passengerCar - 1);
 			if (car) {
@@ -1800,7 +1913,7 @@ void draw(const View& v, const Visible& visible) {
 			const veh::Vehicle* car = veh::get(p.passengerCar - 1);
 			if (!car || !vehmdl::ready(car->model)) continue;
 			float seat[3];
-			if (!vehmdl::passengerPosition(*vehmdl::get(car->model), p.seat, seat)) continue;
+			if (!passengerAnchor(*vehmdl::get(car->model), p.seat, p.atDoor, seat)) continue;
 			s32 attached[12];
 			veh::attachMatrix(*car, seat, v.originX, v.originY, v.originZ, attached);
 			for (s32 x : attached) MATRIX_MULT4x3 = x;
@@ -1971,6 +2084,10 @@ void setScriptPassenger(int idx, int vehicle, int seat) {
 	Ped* p = pedAt(idx);
 	if (!p || !p->scriptOwned) return;
 	const veh::Vehicle* car = veh::get(vehicle);
+	if (p->atDoor) veh::setDoor(p->passengerCar - 1, passengerDoor(p->seat), 0.f);
+	p->approaching = p->atDoor = false;
+	p->clip = nullptr;
+	pedanim::reset(p->anim);
 	p->passengerCar = car ? vehicle + 1 : 0;
 	p->seat = seat;
 	p->poseValid = false;
@@ -1986,18 +2103,16 @@ void setScriptPassenger(int idx, int vehicle, int seat) {
 
 // A mission can assign a seat before its asynchronous model request finishes.
 // Retry only the resident lookup, without another reference or a path search.
-int spawnReadyPassenger(int modelId, int vehicle, int seat) {
-	const veh::Vehicle* car = veh::get(vehicle);
-	if (!car || !peddata::ready() || !s_pool.capacity()) return -1;
+int spawnReadyScriptPed(int modelId, float x, float y, float z) {
+	if (!peddata::ready() || !s_pool.capacity()) return -1;
 	const int mi = peddata::findModel(modelId);
 	if (mi < 0 || !pedmodel::ready(pedmodel::find(mi))) return -1;
-	Ped* p = addPed(mi, car->pos[0], car->pos[1], car->pos[2], veh::heading(*car));
+	Ped* p = addPed(mi, x, y, z, 0.f);
 	if (!p) return -1;
 	p->scriptOwned = true;
 	p->from = p->to = -1;
-	const int i = indexOf(*p);
-	setScriptPassenger(i, vehicle, seat);
-	return i;
+	setTask(*p, TASK_STAND, 600);
+	return indexOf(*p);
 }
 
 void removeScriptPed(int idx, bool releaseOnly) {

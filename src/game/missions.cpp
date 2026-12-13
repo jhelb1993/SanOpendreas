@@ -42,7 +42,7 @@ static constexpr Point BARBER = {2077.84f, -1792.59f, 12.38f};
 static constexpr Point SHOP = {2072.11f, -1793.8f, 12.56f};
 static constexpr Point PIZZA = {2102.21f, -1806.65f, 12.4f};
 static constexpr Point HOME = {2473.88f, -1692.81f, 12.52f};
-enum RyderStage : uint8_t { START, INTRO, GET_CAR, DRIVE_OUT, HAIRCUT, FOOD, RETURN_CAR, DRIVE_HOME };
+enum RyderStage : uint8_t { START, INTRO, GET_CAR, DRIVE_OUT, HAIRCUT, FOOD, RETURN_CAR, DRIVE_HOME, DROP_OFF };
 static int s_thread = -1, s_car, s_ryder;
 static uint32_t s_started, s_nextLine;
 static uint8_t s_dialogue;
@@ -179,7 +179,7 @@ static void target() {
 	if (s_passed >= 2) {
 		const Point* point = s_passed == 3 ? &SWEET : &RYDER;
 		switch (s_objective) {
-		case INTRO: case GET_CAR: case RETURN_CAR:
+		case INTRO: case GET_CAR: case RETURN_CAR: case DROP_OFF:
 			radar::clearBlip(BLIP);
 			return;
 		case DRIVE_OUT: point = &BARBER; break;
@@ -267,7 +267,8 @@ const char* instruction() {
 	if (s_passed == 2) {
 		static const char* const hints[] = {
 			"Visit Ryder on foot", "Meet Ryder", "Get in Ryder's car", "Drive to the barber",
-			"Walk to the barber", "Walk to the pizzeria", "Return to Ryder's car", "Drive Ryder home"
+			"Walk to the barber", "Walk to the pizzeria", "Return to Ryder's car", "Stop at Ryder's home",
+			"Wait for Ryder to get out"
 		};
 		return hints[s_objective];
 	}
@@ -402,7 +403,8 @@ static void updateRyder() {
 		ryderStage(GET_CAR);
 		return;
 	}
-	if (host.isCarDead(s_car) || host.isCharDead(s_ryder) || !host.charInCar(s_ryder, s_car)) {
+	if (host.isCarDead(s_car) || host.isCharDead(s_ryder) ||
+	    (s_objective != DROP_OFF && !host.charInCar(s_ryder, s_car))) {
 		finishRyder(false);
 		return;
 	}
@@ -429,7 +431,14 @@ static void updateRyder() {
 	case RETURN_CAR: if (driving) ryderStage(DRIVE_HOME); break;
 	case DRIVE_HOME:
 		if (!driving) ryderStage(RETURN_CAR);
-		else if (closeTo(HOME, 6.f)) finishRyder(true);
+		else if (closeTo(HOME, 6.f) && host.getCarSpeed(s_car) < 0.5f) {
+			ryderStage(DROP_OFF);
+			host.setPlayerControl(false);
+			host.taskLeaveCar(s_ryder, s_car);
+		}
+		break;
+	case DROP_OFF:
+		if (!host.charInCar(s_ryder, s_car)) finishRyder(true);
 		break;
 	}
 }

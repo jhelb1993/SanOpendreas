@@ -90,8 +90,10 @@ int spawnNear(float x, float y, float z, int modelId = -1);   // a random / give
 // Script-owned 3D mission NPCs (pinned against random despawn)
 int spawnScriptPed(int modelId, float x, float y, float z);
 void removeScriptPed(int idx, bool releaseOnly = false);
+enum class PassengerStage : uint8_t { None, Walk, Open, GetIn, CloseIn, Seated, GetOut, CloseOut };
+PassengerStage stepPassenger(int idx, int vehicle, int seat, PassengerStage stage, int dt);
 void setScriptPassenger(int idx, int vehicle, int seat);
-int spawnReadyPassenger(int modelId, int vehicle, int seat);
+int spawnReadyScriptPed(int modelId, float x, float y, float z);
 bool getScriptPed(int idx, float& x, float& y, float& z, float& heading, float& health);
 void setScriptPedPos(int idx, float x, float y, float z);
 void setScriptPedHeading(int idx, float heading);

@@ -143,6 +143,7 @@ struct Host {
 	// Script NPCs / Characters
 	virtual void loadSpecialCharacter(int, const char*) {}
 	virtual void taskEnterPassenger(int, int, int, int) {}
+	virtual void warpPassenger(int actor, int car, int seat) { taskEnterPassenger(actor, car, -1, seat); }
 	virtual void taskLeaveCar(int, int) {}
 	virtual int passengerCar(int) { return 0; }
 	bool charInCar(int actor, int car) {

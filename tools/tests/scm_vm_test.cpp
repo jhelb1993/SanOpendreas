@@ -162,6 +162,12 @@ static void testCoreLanguage() {
 
 static void testPassenger() {
 	struct PassengerHost : MockHost {
+		bool warped = false;
+		void warpPassenger(int actor, int vehicle, int seat) override {
+			assert(actor == 100 && vehicle == 3 && seat == 0);
+			warped = true;
+			car = vehicle;
+		}
 		int createChar(int, int, float, float, float) override { return 100; }
 		int car = 0;
 		void taskEnterPassenger(int actor, int vehicle, int timeout, int seat) override {
@@ -206,7 +212,7 @@ static void testPassenger() {
 	assert(vm.globalInt(0) == 0 && vm.globalInt(4) == 1 && vm.globalInt(8) == 0 && vm.globalInt(12) == 0);
 	assert(vm.globalInt(16) == 1 && vm.globalInt(20) == 0 && vm.globalInt(24) == 3);
 	assert(vm.globalInt(28) == 1 && vm.globalInt(32) == 0 && host.car == 0);
-	assert(vm.globalInt(36) == 100 && vm.globalInt(40) == 1);
+	assert(host.warped && vm.globalInt(36) == 100 && vm.globalInt(40) == 1);
 	puts("  [PASS] scripted passenger creation, entry, car checks and exit");
 }
 

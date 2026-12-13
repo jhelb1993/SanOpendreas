@@ -416,10 +416,18 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   later mission can reuse the same slot. Streaming starts on model request.
   Mission cleanup and save loads clear the bindings.
 - **Script passengers**. The SCM host tracks one car handle and seat per
-  mission NPC. `0x05CA` waits for the vehicle model within the script timeout
-  before assigning a seat. A negative timeout waits indefinitely, including
-  creation via `0x01C8`. Leaving, clearing tasks or releasing the car cancels pending entry. Approach and
-  door animations are pending. `0x05CD` places the actor beside the seat row.
+  mission NPC. The SCM host reserves seats for `0x05CA` during approach.
+  Its timeout spans vehicle and actor streaming, walking and boarding.
+  A negative timeout waits indefinitely. `0x01C8` still creates a passenger
+  directly in the seat. For exterior cars and monster trucks, `peds::stepPassenger`
+  walks around the body toward the moving door target, then drives
+  `veh::setDoor` and its sounds from the matching left/right CAR clips.
+  Get-in, close and get-out use the low variants when appropriate. While
+  playing the clips, the ped uses the door origin plus animation root motion.
+  The seated pose uses the model dummy. `0x05CD` reverses the transition.
+  The script sees the actor inside from the end of boarding through exit
+  door closure. Cancellation, timeout and cleanup close the door and free
+  the reservation. Non-car and off-world assignments remain immediate.
   Seat -1 picks the first free position. The loader reads `ped_frontseat`
   and `ped_backseat` from the DMDL frame hierarchy. An off-centre driver
   gets a mirrored passenger seat (0) and a rear dummy adds left (1) and
