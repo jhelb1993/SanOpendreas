@@ -367,7 +367,10 @@ void vblank() {
 // ----------------------------------------------------------------------------
 // Only one compiler can own the tail of SCRATCH. Texture references stay
 // pinned by the loading slot until the list is committed or cancelled.
+struct ListBlock;
 struct CompileJob {
+	u32 words{}, copied{}, evictions{};
+	ListBlock* tail{};
 	Slot* owner{};
 	int atom{}, vertex{}, material{};
 	uint32_t index{}, tris{}, numIdx{}, numMats{};
@@ -423,14 +426,22 @@ static void sendList(const Slot& s) {
 		gx::callList(b->words());
 }
 
+// Even a partial list belongs to its loading slot and counts against the cap.
+static void releaseList(Slot& s) {
+	if (s.segmented) freeBlocks(reinterpret_cast<ListBlock*>(s.list));
+	else mem::free(s.list);
+	s_listBytes -= s.listBytes;
+	s.listBytes = 0;
+	s.list = nullptr;
+	s.segmented = false;
+}
+
 static void freeSlot(Slot& s) {
 	if (job.owner == &s) cancelCompile();
 	if (s.state == SLOT_READY) s_stats.evictions++;
 	for (int i = 0; i < s.numTex; i++) releaseTex(s.tex[i]);
-	if (s.segmented) freeBlocks(reinterpret_cast<ListBlock*>(s.list));
-	else mem::free(s.list);
+	releaseList(s);
 	releaseSource(s);
-	s_listBytes -= s.listBytes;
 	if (s.model < s_hdr.numModels) s_slotOf[s.model] = NONE;
 	s = {};
 }
@@ -728,68 +739,98 @@ static Build prepareList(Slot& s, u32 start, u32 budget) {
 	return Build::Done;
 }
 
-static bool storeBlocks(Slot& s, const u32* src, u32 remaining) {
-	ListBlock* head = nullptr;
-	ListBlock** tail = &head;
-	u32 bytes = 0;
-	while (remaining) {
-		u32 count = std::min<u32>(remaining, 1022);
-		ListBlock* block = nullptr;
-		while (!block) {
-			const u32 size = sizeof(ListBlock) + (count + 1) * sizeof(u32);
-			if (s_listBytes + bytes + size <= WORLD_LIST_BYTES)
-				block = (ListBlock*)mem::alloc(size, mem::TAG_MODEL);
+// Copy one DMA block at a time. Each segment replaces the builder's
+// length word with its own, while contiguous lists keep the original.
+static bool appendBlock(Slot& s) {
+	u32 count = std::min<u32>(job.words - job.copied, 1022);
+	for (;;) {
+		const u32 size = sizeof(ListBlock) + (count + 1) * sizeof(u32);
+		if (s_listBytes + size <= WORLD_LIST_BYTES) {
+			auto* block = (ListBlock*)mem::alloc(size, mem::TAG_MODEL);
 			if (block) {
-				bytes += size;
-				break;
+				block->next = nullptr;
+				if (job.tail) job.tail->next = block;
+				else s.list = reinterpret_cast<u32*>(block);
+				job.tail = block;
+				s.listBytes += size;
+				s_listBytes += size;
+				block->words()[0] = count;
+				memcpy(block->words() + 1, job.buf + job.copied, count * sizeof(u32));
+				gx::flushList(block->words());
+				job.copied += count;
+				return true;
 			}
-			if (count <= 254) {
-				freeBlocks(head);
-				return false;
-			}
-			count = (count - 2) / 2;
 		}
-		block->next = nullptr;
-		*tail = block;
-		tail = &block->next;
-		block->words()[0] = count;
-		memcpy(block->words() + 1, src, count * sizeof(u32));
-		gx::flushList(block->words());
-		src += count;
-		remaining -= count;
+		if (count <= 254) return false;
+		count = (count - 2) / 2;
 	}
-	s.list = reinterpret_cast<u32*>(head);
-	s.segmented = true;
-	s.listBytes = bytes;
-	return true;
 }
 
-static Build commitList(Slot& s) {
-	const u32 n = job.dl.finish();
-	if (!n) return failCompile(s, 2, (job.numIdx * 6 + job.numMats * 8 + 8) * 4);
-	// The source can coalesce with adjacent free memory. Drop it before
-	// asking for a contiguous display list, and bound eviction on failure.
-	releaseSource(s);
-	const u32 bytes = n * sizeof(u32);
-	for (int attempt = 0; ; ++attempt) {
-		if (s_listBytes + bytes <= WORLD_LIST_BYTES) {
+#ifdef GTASADS_PREDICTTEST
+uint32_t storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
+#endif
+static Build commitList(Slot& s, u32 start, u32 budget) {
+	if (!job.words) {
+		job.words = job.dl.finish();
+		if (!job.words) return failCompile(s, 2, (job.numIdx * 6 + job.numMats * 8 + 8) * 4);
+		// Release the source once, before trying a contiguous allocation.
+		releaseSource(s);
+	}
+	const u32 bytes = job.words * sizeof(u32);
+	while (job.copied < job.words) {
+		// Leave room for allocation and cache maintenance, scaled to the
+		// next copy so a small tail can still finish in this frame.
+		const u32 count = std::min<u32>(job.words - job.copied, 1024);
+		const u32 reserveUs = 24 + (count * 3 >> 5);
+		if (timing::usSince(start) + reserveUs >= budget) return Build::Pending;
+		if (!s.list && s_listBytes + bytes <= WORLD_LIST_BYTES) {
 			s.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
 			if (s.list) {
-				memcpy(s.list, job.buf, bytes);
-				gx::flushList(s.list);
 				s.listBytes = bytes;
-				break;
+				s_listBytes += bytes;
+			} else if (bytes > 1024) {
+				s.segmented = true;
+				job.copied = 1;
 			}
-			if (bytes > 1024 && storeBlocks(s, job.buf + 1, n - 1)) break;
 		}
-		if (attempt == 2 || bytes > WORLD_LIST_BYTES) return failCompile(s, 3, bytes);
+		if (s.segmented) {
+			if (appendBlock(s)) continue;
+			releaseList(s);
+			job.tail = nullptr;
+			job.copied = 0;
+		} else if (s.list) {
+			u32* dst = s.list + job.copied;
+			memcpy(dst, job.buf + job.copied, count * sizeof(u32));
+			DC_FlushRange(dst, count * sizeof(u32));
+			job.copied += count;
+			continue;
+		}
+		if (job.evictions == 2 || bytes > WORLD_LIST_BYTES) return failCompile(s, 3, bytes);
 		const int v = lruSlot();
 		if (v < 0) return failCompile(s, 3, bytes);
 		freeSlot(s_slots[v]);
+		++job.evictions;
 	}
-	s_listBytes += s.listBytes;
 	s.tris = (uint16_t)std::min<uint32_t>(job.tris, 65535);
 	return Build::Done;
+}
+
+static __attribute__((noinline)) Build storeList(Slot& s, u32 start, u32 budget) {
+#ifdef GTASADS_PREDICTTEST
+	const u32 before = timing::ticks();
+	const u32 spent = timing::usSince(start);
+#endif
+	const Build result = commitList(s, start, budget);
+#ifdef GTASADS_PREDICTTEST
+	const u32 elapsed = timing::usSince(before);
+	storePeak = std::max(storePeak, elapsed);
+	++storeCalls;
+	storeYields += result == Build::Pending;
+	storeFailures += result == Build::Failed;
+	if (spent + elapsed > budget)
+		storeOverrun = std::max(storeOverrun, spent + elapsed - std::max(spent, budget));
+#endif
+	return result;
 }
 
 // Yield after complete faces only. The builder retains even a partially
@@ -912,7 +953,7 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 		}
 		job.material = 0;
 	}
-	return commitList(s);
+	return storeList(s, start, budget);
 }
 
 #if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
@@ -929,7 +970,7 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 #ifdef GTASADS_DEBUG
 	const u32 compileT0 = timing::ticks();
 #endif
-	const Build result = compile(s, start, budget);
+	const Build result = job.words ? storeList(s, start, budget) : compile(s, start, budget);
 #ifdef GTASADS_DEBUG
 	const u32 elapsed = timing::usSince(compileT0);
 	s_stats.compileUs += elapsed;
@@ -1648,7 +1689,9 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 	if (ahead.data && (dx * ahead.dx + dy * ahead.dy <= 0 || s_frame - ahead.frame > 36))
 		dropPrediction();
 	const u32 t0 = timing::ticks();
-	bool worked = false;
+	// Finish an interrupted copy before file I/O can consume the frame.
+	// This releases the builder and lets another model compile below.
+	bool worked = job.words && finishLoad(*job.owner, t0, budgetUs);
 	for (int n = 0; n < 2 && timing::usSince(t0) < budgetUs; n++) {
 		int parse = -1;
 		for (int i = 0; i < WORLD_MODEL_SLOTS; i++)

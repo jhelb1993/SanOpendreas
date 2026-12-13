@@ -176,6 +176,7 @@ static void rotationTest(FILE* out) {
 namespace world {
 #ifdef GTASADS_PREDICTTEST
 extern bool disablePrediction, legacyLod;
+extern u32 storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
 extern u32 lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
 #endif
 void frustumTest(FILE*);
@@ -421,6 +422,7 @@ void asmTest(int f) {
 		const auto& w = world::stats();
 		if (f == 610) {
 			initial = timing::vblanks();
+			world::storePeak = world::storeCalls = world::storeYields = world::storeOverrun = world::storeFailures = 0;
 			world::lodSamples = world::lodMissing = world::lodGaps = world::lodDraws = world::lodOverflow = 0;
 		}
 		if (f > 610) {
@@ -433,6 +435,8 @@ void asmTest(int f) {
 		}
 		if (f == 890) {
 			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+				fprintf(out, "storePeak=%lu calls=%lu yields=%lu overrun=%lu failures=%lu\n",
+				        world::storePeak, world::storeCalls, world::storeYields, world::storeOverrun, world::storeFailures);
 				fprintf(out, "legacy=%d samples=%lu missingBoth=%lu gaps=%lu lodDraws=%lu overflow=%lu\n",
 				        world::legacyLod, world::lodSamples, world::lodMissing, world::lodGaps, world::lodDraws, world::lodOverflow);
 				fprintf(out, "enabled=%d ", !world::disablePrediction);

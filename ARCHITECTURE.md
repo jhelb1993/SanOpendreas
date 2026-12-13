@@ -553,7 +553,11 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   per-vertex CPU pass for the time of day). Emitted only when the colour changes. ~2.5 KB/model.
   One active job holds the builder, bounds and material cursors across frames. It checks
   the remaining streaming budget every 64 vertices during bounds calculation and every
-  16 face groups during emission. The deadline is soft because final storage runs in one pass.
+  16 face groups during emission. Final storage checks the budget before each
+  copy and cache flush of up to 4 KiB. It reserves 24 to 120 us depending
+  on the size of the next copy. The deadline is soft because allocation and
+  eviction times vary. The next streaming step resumes an interrupted
+  copy before file reads so other models can use the builder sooner.
   After the HUD, `world::finishFrame()` can resume an unfinished GX list for
   up to 3 ms without file I/O. It starts only before scanline 136 and targets
   line 144, leaving 48 lines before VBlank for completion and the GX flush.
@@ -563,7 +567,9 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   intact. Oversized buffers fall back to STREAM. Slot eviction cancels the job.
   The compiler frees the source before allocating the final STREAM list. If fragmented,
   it can chain blocks of up to 4 KiB and send consecutive DMA transfers to the GX FIFO.
-  A commit can evict at most two LRU slots. Failed source allocations defer retries for
+  Partial lists count against the list budget and stay in LOADING until
+  the last flush. Cancellation releases the entire partial list. A commit
+  can evict at most two LRU slots across all frames. Failed source allocations defer retries for
   up to eight frames unless a large enough block becomes available. The eight
   retry entries match full model IDs and replace the oldest on overflow.
   Vehicle blobs and lists request map evictions for the actual allocation size.
@@ -1385,6 +1391,9 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   sample per frame. Divide `missingBoth` (neither model ready) and `gaps`
   (neither instance submitted) by `samples`. The latter includes tighter
   culling and polygon budget skips, so it can overstate visible holes.
+  The GX storage counters report the longest storage call (`storePeak`, us),
+  total calls including resumptions, budget yields, maximum additional time
+  beyond the streaming budget (`overrun`, us) and failed list commits.
 - DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
   Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
   animation or radar path independently. After frame 690,
