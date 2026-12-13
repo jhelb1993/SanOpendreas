@@ -238,10 +238,11 @@ static void playerEngine(Entity& e, const aeveh::Params& p, float base) {
 void update(int h, const aeveh::Params& p) {
 	if ((unsigned)h >= 8 || !s_e[h].used) return;
 	Entity& e = s_e[h];
-	prepare(e);
-	// eAEVehicleAudioType: bmx (2) and no-vehicle (10) have no engine; bikes, boats,
+	const bool bicycle = e.s->type == 2; // eAEVehicleAudioType: BMX, Bike and Mountain Bike
+	if (!bicycle) prepare(e);
+	// Bicycles and no-vehicle (10) have no engine; motorcycles, boats,
 	// aircraft and trains run the dummy engine loops (their rotor / prop / motor banks)
-	if (p.wrecked || !p.engineOn || e.s->type == 2 || e.s->type >= 10 || e.s->dummyBank < 0) {
+	if (p.wrecked || !p.engineOn || bicycle || e.s->type >= 10 || e.s->dummyBank < 0) {
 		for (int k : { S_IDLE, S_REV, S_AC, S_CRZ, S_HORN, S_SKID }) stopSnd(e, k);
 		e.state = ST_OFF;
 	} else {
@@ -258,7 +259,7 @@ void update(int h, const aeveh::Params& p) {
 		else stopSnd(e, S_HORN);
 	}
 	// ProcessVehicleSkidding: one loop, type by contact surface
-	if (!p.wrecked && p.skid > 0.0f) {
+	if (!bicycle && !p.wrecked && p.skid > 0.0f) {
 		const uint16_t id = p.surface == 9 || p.surface == 10 || (p.surface >= 80 && p.surface <= 83) ? SND_GRASS_SKID_A
 		                  : p.surface == 6 ? SND_GRAVEL_SKID_A : SND_TARSKIDTWIN1;
 		if (e.skidId != id) stopSnd(e, S_SKID);

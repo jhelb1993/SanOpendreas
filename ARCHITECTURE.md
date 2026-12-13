@@ -856,7 +856,8 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   pitch (up = nose down), left/right roll, L/R yaw. Camera: Process_FollowCar-ish, aircraft further back + pitch.
 - **Audio** (`aeveh`, settings table `audio/aevehiclesettings.inc` from gVehicleAudioSettings): cars get the player
   engine (ID / AC / CRZ sweeps), every other type (bikes, boats, aircraft by rotor speed, trains) the dummy engine
-  loops of its banks; BMX none. Horn, skid loop by surface, doors, engine start, crash thumps, ped hit, windscreen,
+  loops of its banks. Bicycles (audio type 2) skip engine, horn and motor vehicle skid sounds.
+  Other effects include surface-specific skids, doors, engine start, crash thumps, ped hit, windscreen,
   part off, tyre burst, explosion, fire loop.
 - **Spawn / placement**: `veh::spawnInFront` (debug UI) tries distances / angles in front of CJ for a floor near his
   level under both body ends, no wall / box at body height (`col::pushSphere`) and no vehicle within 5 m; boats / trains
