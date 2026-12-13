@@ -583,6 +583,7 @@ void CMenuManager::drawFrontEnd() {
 	if (m_nCurrentScreenItem == 0 && aScreens[m_nCurrentScreen].m_aItems[0].m_nActionType == MENU_ACTION_TEXT)
 		m_nCurrentScreenItem = 1;
 
+	video::setBlend(true); // A3I5 font coverage
 	sprite::beginFrame();
 	drawBackground();
 	sprite::endFrame();
@@ -652,31 +653,28 @@ void CMenuManager::drawBottom() {
 	const u16 black = subfb::rgb(0, 0, 0);
 	const auto& scr = aScreens[m_nCurrentScreen == SCREEN_INITIAL ? (int)SCREEN_MAIN_MENU : m_nCurrentScreen];
 	const u16 ink = subfb::rgb(224, 236, 255);
+	auto caption = [ink](int y, const GxtChar* text) {
+		const float width = hudfont::width(hudfont::STYLE_GOTHIC, text, 0.5f);
+		const float scale = width > 248 ? 0.5f * 248 / width : 0.5f;
+		hudfont::print(hudfont::STYLE_GOTHIC, 128, y, text, scale, 1.0f, ink, hudfont::CENTER);
+	};
 	if (m_bMainMenuSwitch) {
 		subfb::rect(0, 124, 256, 68, black);
-		hudfont::print(hudfont::STYLE_GOTHIC, 128, 127, TheText.get(scr.m_szTitleName),
-		               0.75f, 1.35f, ink, hudfont::CENTER, 1, black);
-		hudfont::print(hudfont::STYLE_GOTHIC, 128, 163, (const GxtChar*)"PAD  A OK  B Back",
-		               0.55f, 1.0f, ink, hudfont::CENTER, 1, black);
+		caption(131, TheText.get(scr.m_szTitleName));
+		caption(163, (const GxtChar*)"PAD  A OK  B Back");
 	} else {
 		if (m_nCurrentScreen == SCREEN_MAP) {
 			if (m_mapFull && s_globalMap && !s_globalFile) {
 				subfb::rect(0, 169, 256, 23, black);
-				hudfont::print(hudfont::STYLE_GOTHIC, 128, 171,
-				               (const GxtChar*)"X Region  L/R Page  B Back",
-				               0.5f, 0.9f, ink, hudfont::CENTER, 1, black);
+				caption(171, (const GxtChar*)"X Region  L/R Page  B Back");
 			} else {
 				subfb::rect(0, 149, 256, 43, black);
-				hudfont::print(hudfont::STYLE_GOTHIC, 128, 151,
-				               (const GxtChar*)(m_mapFull ? "Loading map" : "PAD Pan  X Full"),
-				               0.5f, 0.9f, ink, hudfont::CENTER, 1, black);
-				hudfont::print(hudfont::STYLE_GOTHIC, 128, 172, (const GxtChar*)"L/R Page  B Back  START",
-				               0.5f, 0.9f, ink, hudfont::CENTER, 1, black);
+				caption(151, (const GxtChar*)(m_mapFull ? "Loading map" : "PAD Pan  X Full"));
+				caption(172, (const GxtChar*)"L/R Page  B Back  START");
 			}
 		} else {
 			subfb::rect(0, 169, 256, 23, black);
-			hudfont::print(hudfont::STYLE_GOTHIC, 128, 171, (const GxtChar*)"A OK  B Back  START Resume",
-			               0.5f, 0.9f, ink, hudfont::CENTER, 1, black);
+			caption(171, (const GxtChar*)"A OK  B Back  START Resume");
 		}
 	}
 }
@@ -719,6 +717,13 @@ void CMenuManager::drawBackground() {
 	drawDsMenus();
 }
 
+// One 16x20 atlas cell per 16x20 DS pixels. Only narrow overflowing rows.
+static void fitMenuText(const GxtChar* label, float available, const GxtChar* value = nullptr) {
+	font::setScale(1.25f, 2.5f);
+	const float width = font::getStringWidth(label) + (value ? font::getStringWidth(value) : 0);
+	if (width > available) font::setScale(1.25f * available / width, 2.5f);
+}
+
 void CMenuManager::drawLegend() {
 	u8 types[radar::MAP_TYPE_COUNT];
 	const int count = radar::legendTypes(m_mapX, m_mapY, m_mapFull, types, radar::MAP_TYPE_COUNT);
@@ -727,9 +732,9 @@ void CMenuManager::drawLegend() {
 	font::setProportional(true);
 	font::setOrientation(ALIGN_CENTER);
 	font::setDropColor(0, 0, 0);
-	font::setEdge(1);
+	font::setEdge(0);
 	font::setFontStyle(FONT_GOTHIC);
-	font::setScale(1.4f, 2.2f);
+	fitMenuText(TheText.get("MAP_LEG"), 600);
 	font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b);
 	font::printString(320, 14, TheText.get("MAP_LEG"));
 	for (int row = 0; row < LEGEND_ROWS; row++) {
@@ -741,18 +746,51 @@ void CMenuManager::drawLegend() {
 			sprite::draw(s_legendTex[type], { 68, y, 108, y + 40 }, { 255, 255, 255, 255 });
 		font::setFontStyle(FONT_SUBTITLES);
 		font::setOrientation(ALIGN_LEFT);
-		font::setScale(1.15f, 1.8f);
+		const auto* name = TheText.get(radar::typeLabelKey(type));
+		fitMenuText(name, 473);
 		font::setColor(220, 233, 249);
-		font::printString(132, y + 2, TheText.get(radar::typeLabelKey(type)));
+		font::printString(132, y - 5, name);
 	}
 	char page[24];
 	snprintf(page, sizeof page, "%d / %d", (int)m_legendPage + 1, pages);
 	font::setFontStyle(FONT_SUBTITLES);
 	font::setOrientation(ALIGN_CENTER);
-	font::setScale(1.05f, 1.6f);
+	font::setScale(1.25f, 2.5f);
 	font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b);
 	font::printString(320, 423, (const GxtChar*)page);
 }
+
+// Keep confirmation text readable above the scrolling list.
+struct MenuPrompt {
+	GxtChar text[256];
+	const GxtChar* lines[5];
+	int count = 0;
+
+	void wrap(const GxtChar* source) {
+		const size_t len = strlen((const char*)source);
+		if (len >= sizeof text) {
+			lines[count++] = source;
+			return;
+		}
+		memcpy(text, source, len + 1);
+		font::setFontStyle(FONT_SUBTITLES);
+		font::setScale(1.25f, 2.5f);
+		lines[count++] = text;
+		GxtChar* space = nullptr;
+		for (auto* p = text; count < 5; ++p) {
+			if (*p && *p != ' ') continue;
+			const bool end = !*p;
+			*p = 0;
+			if (space && font::getStringWidth(lines[count - 1]) > 600) {
+				*space = 0;
+				lines[count++] = space + 1;
+			}
+			if (end) break;
+			*p = ' ';
+			space = p;
+		}
+	}
+};
 
 void CMenuManager::drawDsMenus() {
 	const auto& scr = aScreens[m_nCurrentScreen];
@@ -764,8 +802,12 @@ void CMenuManager::drawDsMenus() {
 		if (i == m_nCurrentScreenItem) selected = count;
 		rows[count++] = i;
 	}
-	const bool hasLabel = scr.m_aItems[0].m_nActionType == MENU_ACTION_TEXT;
-	const float top = (m_bMainMenuSwitch ? 112.0f : 95.0f) + (hasLabel ? 48.0f : 0.0f);
+	font::setProportional(true);
+	MenuPrompt prompt;
+	if (scr.m_aItems[0].m_nActionType == MENU_ACTION_TEXT)
+		prompt.wrap(TheText.get(scr.m_aItems[0].m_szName));
+	const float promptHeight = prompt.count * 48.0f;
+	const float top = (m_bMainMenuSwitch ? 112.0f : 95.0f) + promptHeight;
 	constexpr float pitch = 57, bottom = 410;
 	const float maxScroll = std::max(0.0f, top + (count - 1) * pitch - bottom);
 	float target = 0;
@@ -781,26 +823,20 @@ void CMenuManager::drawDsMenus() {
 	if (target > m_scroll && target - m_scroll < 0.5f) m_scroll = target;
 	if (target < m_scroll && m_scroll - target < 0.5f) m_scroll = target;
 
-	font::setProportional(true);
 	font::setWrapx(620);
 	font::setRightJustifyWrap(20);
 	font::setCentreSize(600);
 	font::setDropColor(0, 0, 0, 255);
 	font::setEdge(0);
-	font::setFontStyle(FONT_GOTHIC);
-	font::setOrientation(ALIGN_CENTER);
-	font::setScale(1.55f, 2.5f);
-	font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b);
 	for (int r = 0; r < count; r++) {
 		const int i = rows[r];
 		const auto& item = scr.m_aItems[i];
 		const float y = top + r * pitch - m_scroll;
-		if (y < 65 || y > 427) continue;
+		if (y < 65 + promptHeight || y > 427) continue;
 		const bool chosen = i == m_nCurrentScreenItem && m_bMapLoaded;
-		const sprite::RGBA color = chosen ? MENU_TEXT_SELECTED : sprite::RGBA{ 182, 195, 210, 255 };
+		const sprite::RGBA color = chosen ? sprite::RGBA{ 248, 250, 255, 255 } : sprite::RGBA{ 206, 219, 235, 255 };
 		if (chosen) sprite::rect({ 18, y - 6, 622, y + 47 }, { 19, 36, 54, 255 });
 		font::setFontStyle(FONT_SUBTITLES);
-		font::setScale(1.15f, 1.9f);
 		font::setColor(color.r, color.g, color.b);
 		font::setOrientation(ALIGN_LEFT);
 		const bool slot = item.m_nType >= FIRST_SAVE_SLOT && item.m_nType <= MAX_SAVE_SLOT;
@@ -811,7 +847,6 @@ void CMenuManager::drawDsMenus() {
 			? (const GxtChar*)(spanish ? "Sensibilidad tactil" : "Touch sensitivity")
 			: item.m_nType == TI_MOUSEJOYPAD
 			? TheText.get("FEJ_TIT") : TheText.get(item.m_szName);
-		font::printString(58, y, label);
 		const GxtChar* value = nullptr;
 		char number[24];
 		const auto onOff = [](bool v) { return TheText.get(v ? "FEM_ON" : "FEM_OFF"); };
@@ -878,26 +913,25 @@ void CMenuManager::drawDsMenus() {
 			if (m_Slots[i - 1] == eSlotState::SLOT_FREE) value = (const GxtChar*)"-";
 			else if (save::slotSummary(i, s_slotBuf, sizeof s_slotBuf)) value = (const GxtChar*)s_slotBuf;
 		}
+		fitMenuText(label, 605 - 58 - (value ? 25 : 0), value);
+		font::printString(58, y - 4, label);
 		if (value) {
-			font::setFontStyle(FONT_SUBTITLES);
-			font::setScale(1.05f, 1.75f);
 			font::setOrientation(ALIGN_RIGHT);
-			font::printString(605, y + 2, value);
+			font::printString(605, y - 4, value);
 		}
 	}
 	{
-		sprite::rect({ 0, 0, 640, m_bMainMenuSwitch ? 82.0f : 72.0f }, MENU_BG);
+		sprite::rect({ 0, 0, 640, (m_bMainMenuSwitch ? 82.0f : 72.0f) + promptHeight }, MENU_BG);
 		font::setFontStyle(FONT_GOTHIC);
-		font::setEdge(1);
 		font::setOrientation(ALIGN_CENTER);
-		font::setScale(1.5f, 2.3f);
+		const auto* title = TheText.get(scr.m_szTitleName);
+		fitMenuText(title, 600);
 		font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b);
-		font::printString(320, m_bMainMenuSwitch ? 24 : 12, TheText.get(scr.m_szTitleName));
-		if (hasLabel) {
-			font::setFontStyle(FONT_SUBTITLES);
-			font::setScale(1.0f, 1.55f);
-			font::setOrientation(ALIGN_CENTER);
-			font::printString(320, m_bMainMenuSwitch ? 83 : 74, TheText.get(scr.m_aItems[0].m_szName));
+		font::printString(320, m_bMainMenuSwitch ? 16 : 11, title);
+		font::setFontStyle(FONT_SUBTITLES);
+		for (int line = 0; line < prompt.count; line++) {
+			fitMenuText(prompt.lines[line], 600);
+			font::printString(320, (m_bMainMenuSwitch ? 83 : 74) + line * 48, prompt.lines[line]);
 		}
 		sprite::rect({ 0, 445, 640, 480 }, MENU_BG);
 		if (maxScroll > 0 && m_scroll < maxScroll - 2)

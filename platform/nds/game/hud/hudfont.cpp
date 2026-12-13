@@ -120,6 +120,11 @@ static void rasterCov(int fi, u8 id, int dstW, int dstH, u8* dst) {
 	const u8* cov = s_cov[fi];
 	const int sx = (id % 16) * 16 + 1;         // ~0.0021 src margin like the original
 	const int sy = (id / 16) * 20;
+	if (dstW == 16 && dstH == 20 && sy + dstH <= 256) {
+		for (int j = 0; j < dstH; j++)
+			memcpy(dst + j * dstW, cov + (sy + j) * 256 + sx - 1, dstW);
+		return;
+	}
 	const int srcW = 15, srcH0 = id < 0xC0 ? 19 : 16;
 	const int srcH = sy >= 256 ? 0 : (srcH0 < 256 - sy ? srcH0 : 256 - sy);
 	if (srcH <= 0) { memset(dst, 0, (size_t)(dstW * dstH)); return; }

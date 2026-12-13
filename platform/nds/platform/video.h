@@ -40,6 +40,7 @@ void setScreenBrightness(int level);
 // Translucent polygons in submission order (GL_TRANS_MANUALSORT) instead of
 // the hardware Y-sort: layered sky sprites need it.
 void setManualSort(bool on);
+void setBlend(bool on);
 
 // 15-bit z-buffer depth (what FOG_OFFSET compares against) of an eye-space
 // distance under the main projection, and its inverse.

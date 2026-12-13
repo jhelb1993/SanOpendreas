@@ -1063,6 +1063,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 
 - Frontend = CMenuManager port (`game/menu/`), PC `aScreens` minus Quit in title/pause, virtual 640x480 through
   sprite2d. Menu textures are GROUP_FRONTEND, freed on Start Game, reloaded on pause.
+  The frontend requests A3I5 alpha blending via video::setBlend at VBlank. Glyphs snap to
+  DS pixels at the native 16x20 atlas size. Labels and values share a horizontal fit
+  when space runs out, and confirmation prompts wrap above the scrolling list.
+  Bottom captions use the software font renderer with a direct copy for native cells.
 - DS frontend draws large, scrollable options on the top screen; the bottom software framebuffer
   shows the panorama/title/control hints on black at boot and a north-up regional map around CJ
   (4 m/pixel, using the existing streamed radar.dsrt tile pool, no global-map allocation) with a small control strip

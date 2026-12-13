@@ -111,27 +111,22 @@ static uint8_t findSubFontChar(uint8_t letter, eFontTextureStyle style) {
 
 static float propValue(uint8_t letter) {
 	const FontData& d = s_data[(int)rs.tex];
-	return (rs.prop ? d.prop[letter] : d.prop[209]) * rs.w;
+	return (rs.prop && letter < 208 ? d.prop[letter] + 1 : d.prop[209]) * rs.w;
 }
 
 void printChar(float x, float y, uint8_t letter) {
 	const tex::Texture* t = s_tex[(int)rs.tex];
-	if (!t) return;
-	const float u1 = (letter % 16) / 16.0f;
-	const float v19 = (letter / 16) / 12.8f;
-	const float u2 = u1 + 0.0615f;
-	sprite::Rect rt;
-	float v1, v3;
-	if (letter < 0xC0) {
-		rt = { x, y + 20.0f * rs.h, x + 32.0f * rs.w, y };
-		v1 = v19 + 0.0021f;
-		v3 = v19 + 0.076025f;
-	} else {
-		rt = { x, y + 16.0f * rs.h, x + 32.0f * rs.w, y };
-		v1 = v19 + 0.0021f;
-		v3 = v19 + 0.078125f - 0.016f;
-	}
-	sprite::drawUV(t, rt, u1, v1, u2, v3, { rs.r, rs.g, rs.b, rs.a });
+	if (!t || letter >= 208) return;
+	// Keep fractional advances, but snap each quad to the 256x192 pixel grid.
+	auto snap = [](float v) { return (int)(v * 0.4f + (v < 0 ? -0.5f : 0.5f)) * 2.5f; };
+	x = snap(x);
+	y = snap(y) + 0.125f; // keep truncated NDC coordinates on the intended scanline
+	const float height = letter < 0xC0 ? 20 : 16;
+	const float u = (letter % 16) * 16 + 0.5f;
+	const float v = (letter / 16) * 20 + 0.5f;
+	const sprite::Rect rt{ x, y + snap(height * rs.h), x + snap(32 * rs.w), y };
+	sprite::drawUV(t, rt, u / 256, v / 256, (u + 16) / 256, (v + height) / 256,
+	               { rs.r, rs.g, rs.b, rs.a });
 }
 
 // ~x~ codes: w/s white, g green, b blue, h highlighted, p purple, o orange, r red, l black, t gray, n default

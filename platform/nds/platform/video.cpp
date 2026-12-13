@@ -15,6 +15,7 @@ static Fog s_fog;
 static bool s_fogOn;
 static u16 s_clear = DEFAULT_CLEAR;
 static bool s_manualSort;
+static bool s_blend;
 static int s_brightness;
 static int s_appliedBrightness = 17;
 
@@ -49,6 +50,7 @@ void beginFrame() {
 	s_fogOn = false;
 	s_clear = DEFAULT_CLEAR;
 	s_manualSort = false;
+	s_blend = false;
 }
 
 void setFog(const Fog* fog) {
@@ -59,7 +61,15 @@ void setClearColor(u16 rgb15) { s_clear = rgb15; }
 void setScreenBrightness(int level) { s_brightness = level; }
 void setManualSort(bool on) { s_manualSort = on; }
 
+void setBlend(bool on) { s_blend = on; }
+
 static void applyEnv() {
+	static bool appliedBlend;
+	if (s_blend != appliedBlend) {
+		if (s_blend) glEnable(GL_BLEND);
+		else glDisable(GL_BLEND);
+		appliedBlend = s_blend;
+	}
 	glClearColor(s_clear & 31, (s_clear >> 5) & 31, (s_clear >> 10) & 31, 31);
 	if (!s_fogOn) {
 		glDisable(GL_FOG);
