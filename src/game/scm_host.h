@@ -18,6 +18,8 @@ void sceneTransitionDone();
 void update();     // once per in-game frame (VM + pickup collection + blip sync)
 void drawWorldEffects(float originX, float originY, float originZ); // pickups + red mission spheres
 bool ready();
+bool controlOn();
+void clearMissionUi();
 scm::Vm& vm();
 scm::Host& host();
 const char* activeText();

@@ -1,5 +1,6 @@
 #include "game/missions.h"
 
+#include <initializer_list>
 #include <math.h>
 #include <string.h>
 
@@ -32,6 +33,37 @@ static int s_pendingLoadSlot = -1;
 static int s_bike = -1;
 static uint32_t s_retryAt, s_warpAt;
 
+// MAIN's INTRO2 trigger and INITIAL globals. Resume at a mission boundary:
+// running MAIN here would replay the new-game clock and spawn setup.
+struct Point { float x, y, z; };
+static constexpr Point RYDER = {2459.55f, -1687.75f, 12.56f};
+static constexpr Point SWEET = {2515.07f, -1673.98f, 12.71f};
+static constexpr Point BARBER = {2077.84f, -1792.59f, 12.38f};
+static constexpr Point SHOP = {2072.11f, -1793.8f, 12.56f};
+static constexpr Point PIZZA = {2102.21f, -1806.65f, 12.4f};
+static constexpr Point HOME = {2473.88f, -1692.81f, 12.52f};
+enum RyderStage : uint8_t { START, INTRO, GET_CAR, DRIVE_OUT, HAIRCUT, FOOD, RETURN_CAR, DRIVE_HOME };
+static int s_thread = -1, s_car, s_ryder;
+static uint32_t s_started, s_nextLine;
+static uint8_t s_dialogue;
+static int s_ring;
+static int16_t s_outside;
+static uint8_t s_on[64], s_off[64];
+
+static void campaignGlobals() {
+	auto& vm = scm_host::vm();
+	if (!vm.ready() || s_passed < 2) return;
+	if (!vm.globalSpace() && !vm.resetForLoad(true)) return;
+	vm.setGlobalInt(0x0c, 1);
+	vm.setGlobalInt(0x700, s_passed == 2 ? 1 : 2);
+	vm.setGlobalFloat(0x238, 2473.53f);
+	vm.setGlobalFloat(0x23c, -1690.21f);
+	vm.setGlobalFloat(0x240, 13.f);
+	vm.setGlobalInt(0x210, 0);
+	vm.setGlobalInt(0x224, 0);
+	vm.setGlobalInt(0x664, 0);
+}
+
 static bool saveToSlot(int slot) {
 	save::Progress p{};
 	p.missionsPassed = s_passed;
@@ -46,14 +78,23 @@ static bool saveToSlot(int slot) {
 	p.wantedLevel = (uint8_t)player::g.wantedLevel;
 	entryexits::exportSaveState(p.outsideEntry, p.entryOn, p.entryOff);
 	player::exportWeapons(p.weaponType, p.weaponAmmo, p.equippedSlot);
+	const bool restartRyder = s_passed == 2 && s_active;
+	if (restartRyder) {
+		// No transient script handles, cutscene interior or door locks in a checkpoint.
+		p.area = 0;
+		p.x = RYDER.x + 4.f; p.y = RYDER.y; p.z = RYDER.z + 1.f;
+		p.outsideEntry = s_outside;
+		memcpy(p.entryOn, s_on, sizeof s_on);
+		memcpy(p.entryOff, s_off, sizeof s_off);
+	}
 	// Snapshot non-zero SCM globals (prioritize $ONMISSION 0x0664, then scan all globals)
 	const scm::Vm& vm = scm_host::vm();
 	if (vm.globalSpace() && vm.globalSpaceSize() >= 4) {
 		const uint32_t maxOff = vm.globalSpaceSize() > 65532u ? 65532u : vm.globalSpaceSize();
-		if (0x0664u + 4 <= maxOff && vm.globalInt(0x0664) != 0)
+		if (!restartRyder && 0x0664u + 4 <= maxOff && vm.globalInt(0x0664) != 0)
 			p.globals[p.numGlobals++] = { 0x0664, vm.globalInt(0x0664) };
 		for (uint32_t off = 8; off + 4 <= maxOff && p.numGlobals < save::MAX_SAVED_GLOBALS; off += 4) {
-			if (off == 0x0664u) continue;
+			if (off == 0x0664u || (restartRyder && (off == 0x210 || off == 0x224))) continue;
 			const int32_t v = vm.globalInt(off);
 			if (v != 0) p.globals[p.numGlobals++] = { (uint16_t)off, v };
 		}
@@ -71,14 +112,19 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		const uint32_t offset = progress.globals[i].offset;
 		if ((offset & 3u) || offset + 4 > vm.globalSpaceSize()) return false;
 	}
-	if (!scm_host::resetForLoad(progress.numGlobals != 0)) return false;
+	if (!scm_host::resetForLoad(progress.numGlobals != 0 || progress.missionsPassed >= 2)) return false;
 	clearBike();   // dismount before restoring the saved position
+	chud::clearBanner();
 	for (uint16_t i = 0; i < progress.numGlobals; ++i) {
 		const auto& word = progress.globals[i];
 		// Older v4 saves included the two words of main.scm's file header.
 		if (word.offset >= 8) vm.setGlobalInt(word.offset, word.value);
 	}
 	s_passed = progress.missionsPassed;
+	s_thread = -1;
+	s_car = s_ryder = 0;
+	campaignGlobals();
+	player::g.missionRespect = s_passed >= 3 ? 5 : s_passed;
 	player::g.money = progress.money;
 	if (applyPos && progress.hasState) {
 		world::setArea(progress.area);
@@ -115,14 +161,35 @@ void setPendingLoadSlot(int slot) { s_pendingLoadSlot = slot; }
 
 static void celebratePassed(const char* sub, int cash, int respect) {
 	if (cash > 0) player::g.money += cash;
+	player::g.missionRespect += respect;
 	chud::showBanner(chud::BANNER_MISSION_PASSED, "MISSION PASSED!", sub, cash, respect, 300);
 	// Play iconic Mission Passed jingle (aa.dsst track 1) or fallback SFX
 	if (!aestream::play(1, 0.0f, false, false)) sfx::select_();
 }
 
 static void target() {
-	if (!s_ready || s_failed || s_warping || s_passed >= 2) {
+	if (s_ring) {
+		scm_host::host().removeSphere(s_ring);
+		s_ring = 0;
+	}
+	if (!s_ready || s_failed || s_warping || s_passed > 3) {
 		radar::clearBlip(BLIP);
+		return;
+	}
+	if (s_passed >= 2) {
+		const Point* point = s_passed == 3 ? &SWEET : &RYDER;
+		switch (s_objective) {
+		case INTRO: case GET_CAR: case RETURN_CAR:
+			radar::clearBlip(BLIP);
+			return;
+		case DRIVE_OUT: point = &BARBER; break;
+		case HAIRCUT: point = &SHOP; break;
+		case FOOD: point = &PIZZA; break;
+		case DRIVE_HOME: point = &HOME; break;
+		}
+		radar::setBlip(BLIP, point->x, point->y, "", 255, 220, 40);
+		if (s_passed == 2)
+			s_ring = scm_host::host().addSphere(point->x, point->y, point->z, s_active ? 2.5f : 1.7f);
 		return;
 	}
 	if (!s_active) {
@@ -138,6 +205,9 @@ static void target() {
 
 void init() {
 	s_passed = s_objective = 0;
+	player::g.missionRespect = 0;
+	s_thread = -1;
+	s_car = s_ryder = 0;
 	s_bike = -1;
 	s_warping = s_active = s_failed = false;
 	s_newGame = false;
@@ -186,14 +256,21 @@ bool newGame() { return s_newGame; }
 uint8_t objective() { return s_objective; }
 const char* title() {
 	if (!s_ready) return "SCM NOT AVAILABLE";
-	return s_passed == 0 ? "IN THE BEGINNING" : s_passed == 1 ? "BIG SMOKE" : "RYDER - NOT PORTED";
+	return s_passed == 0 ? "IN THE BEGINNING" : s_passed == 1 ? "BIG SMOKE" : s_passed == 2 ? "RYDER" : "SWEET";
 }
 const char* instruction() {
 	if (!s_ready) return "Check main.scm";
-	if (s_failed) return "Mission failed - retrying";
+	if (s_failed) return s_passed == 2 ? "Failed - return to Ryder" : "Mission failed - retrying";
 	if (s_warping) return "Loading Jefferson";
 	if (s_passed == 0) return "Get to Grove Street";
-	if (s_passed >= 2) return "Next SCM mission: INTRO2";
+	if (s_passed >= 3) return "Sweet unlocked";
+	if (s_passed == 2) {
+		static const char* const hints[] = {
+			"Visit Ryder on foot", "Meet Ryder", "Get in Ryder's car", "Drive to the barber",
+			"Walk to the barber", "Walk to the pizzeria", "Return to Ryder's car", "Drive Ryder home"
+		};
+		return hints[s_objective];
+	}
 	if (!s_active) return "Visit CJ's house";
 	static const char* const text[] = {
 		"Get on the BMX (Y)", "Ride to East LS", "Follow the gang home", "Reach Grove Street"
@@ -237,8 +314,129 @@ static void beginSmoke() {
 	target();
 }
 
+static bool closeTo(const Point& p, float radius) {
+	const float dx = player::g.x - p.x, dy = player::g.y - p.y;
+	return world::area() == 0 && fabsf(player::g.z - p.z) < 4.f && dx * dx + dy * dy <= radius * radius;
+}
+
+static void ryderStage(RyderStage stage) {
+	s_objective = stage;
+	scm_host::clearMissionUi();
+	auto& host = scm_host::host();
+	if (stage == GET_CAR || stage == RETURN_CAR) host.addBlipForCar(s_car);
+	if (stage == DRIVE_OUT) {
+		host.printText("HOOD2_A", 2500, 1);
+		s_nextLine = timing::vblanks() + 180;
+	}
+	if (stage == DRIVE_HOME) host.printText("INT2_O", 2500, 1);
+	target();
+}
+
+static void finishRyder(bool passed) {
+	auto& host = scm_host::host();
+	scm_host::vm().stopAllThreads();
+	if (s_ryder) host.deleteChar(s_ryder);
+	if (s_car) host.deleteCar(s_car);
+	host.onMissionCleanup();
+	s_thread = -1;
+	s_car = s_ryder = 0;
+	s_active = false;
+	s_objective = START;
+	entryexits::importSaveState(s_outside, s_on, s_off);
+	if (passed) {
+		s_passed = 3;
+		for (const char* shop : { "BARBERS", "BARBER2", "BARBER3", "FDPIZA", "FDCHICK", "FDBURG", "TATTOO" })
+			host.switchEntryExit(shop, true);
+		celebratePassed("RYDER", 0, 3);
+	} else {
+		s_failed = true;
+		s_retryAt = timing::vblanks() + 180;
+		if (world::area() != 0) {
+			world::setArea(0);
+			player::teleport(RYDER.x + 4.f, RYDER.y, RYDER.z + 1.f, 0);
+		}
+	}
+	campaignGlobals();
+	target();
+	if (passed) save();
+}
+
+static void updateRyder() {
+	auto& vm = scm_host::vm();
+	auto& host = scm_host::host();
+	if (s_failed) {
+		if ((int32_t)(timing::vblanks() - s_retryAt) < 0) return;
+		s_failed = false;
+		target();
+		return;
+	}
+	if (!s_active) {
+		if (player::g.health <= 0 || player::isBusted() || player::vehicleId() >= 0 ||
+		    !closeTo(RYDER, 1.7f) || !vm.ready() || vm.stats().activeThreads) return;
+		s_thread = vm.startMission(12);
+		if (s_thread < 0) return;
+		entryexits::exportSaveState(s_outside, s_on, s_off);
+		campaignGlobals();
+		s_active = true;
+		s_started = timing::vblanks();
+		s_dialogue = 0;
+		s_objective = INTRO;
+		host.setPlayerControl(false);
+		target();
+		return;
+	}
+	if (player::g.health <= 0 || player::isBusted()) { finishRyder(false); return; }
+	if (s_objective == INTRO) {
+		const auto* thread = vm.thread(s_thread);
+		s_car = vm.globalInt(0x224);
+		s_ryder = vm.globalInt(0x210);
+		if (!thread || !thread->active || thread->faulted || timing::vblanks() - s_started > 5400) {
+			finishRyder(false);
+			return;
+		}
+		if (!scm_host::controlOn() || !s_car || !s_ryder || !host.charInCar(s_ryder, s_car)) return;
+		// INTRO2 has created the cast and returned control. The native route
+		// owns the outdoor objectives until the two shop scripts are supported.
+		vm.stopAllThreads();
+		s_thread = -1;
+		ryderStage(GET_CAR);
+		return;
+	}
+	if (host.isCarDead(s_car) || host.isCharDead(s_ryder) || !host.charInCar(s_ryder, s_car)) {
+		finishRyder(false);
+		return;
+	}
+	const bool driving = host.isPlayerInCar(s_car);
+	switch (s_objective) {
+	case GET_CAR: if (driving) ryderStage(DRIVE_OUT); break;
+	case DRIVE_OUT:
+		if (!driving) ryderStage(GET_CAR);
+		else if (closeTo(BARBER, 6.f)) ryderStage(HAIRCUT);
+		else if ((int32_t)(timing::vblanks() - s_nextLine) >= 0) {
+			static const char* const lines[] = { "INT2_BA", "INT2_BB", "INT2_BC", "INT2_BD", "INT2_BE", "INT2_BF" };
+			if (s_dialogue < sizeof lines / sizeof lines[0]) {
+				host.printText(lines[s_dialogue++], 3000, 0);
+				s_nextLine = timing::vblanks() + 210;
+			}
+		}
+		break;
+	case HAIRCUT:
+		if (player::vehicleId() < 0 && closeTo(SHOP, 3.f)) ryderStage(FOOD);
+		break;
+	case FOOD:
+		if (player::vehicleId() < 0 && closeTo(PIZZA, 3.f)) ryderStage(RETURN_CAR);
+		break;
+	case RETURN_CAR: if (driving) ryderStage(DRIVE_HOME); break;
+	case DRIVE_HOME:
+		if (!driving) ryderStage(RETURN_CAR);
+		else if (closeTo(HOME, 6.f)) finishRyder(true);
+		break;
+	}
+}
+
 void update() {
-	if (!s_ready || s_passed >= 2) return;
+	if (!s_ready || s_passed > 2) return;
+	if (s_passed == 2) { updateRyder(); return; }
 	if (s_failed) {
 		if (player::g.health <= 0.0f || (int32_t)(timing::vblanks() - s_retryAt) < 0) return;
 		clearBike();
@@ -317,13 +515,9 @@ void update() {
 			player::setWantedLevel(0);
 			celebratePassed("BIG SMOKE", 250, 1);
 			clearBike();
+			campaignGlobals();
 			save();
-			hud::log("SCM INTRO1 passed: CJ's house unlocked");
-#ifndef GTASADS_QUICKTEST
-			// MAIN performs new-game setup. Never replay that setup on a slot load.
-			if (scm_host::ready() && scm_host::vm().stats().activeThreads == 0)
-				scm_host::startCampaign();
-#endif
+			hud::log("SCM INTRO1 passed: Ryder unlocked");
 		}
 	}
 	target();

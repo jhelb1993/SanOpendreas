@@ -939,8 +939,7 @@ static void playFootSteps() {
 	if (crossed(0.5f + 1.0f / 15.0f)) aeped::footstep(false, vol, speed, s_surface, pedPos());
 }
 
-static void updateMove() {
-	const input::State& in = input::get();
+static void updateMove(const input::State& in) {
 	const pad::Pad& pd = pad::get();
 	const bool inAction = s_action != ACT_NONE;
 
@@ -1600,9 +1599,8 @@ static void tryEnter() {
 }
 
 // CTaskSimpleCarDrive per vehicle type: the pad -> veh::Controls and the pose
-static void driveStep(veh::Vehicle& v) {
+static void driveStep(veh::Vehicle& v, u32 held) {
 	const pad::Pad& pd = pad::raw();
-	const u32 held = input::get().held;
 	const bool flying = v.cls == veh::CLS_HELI || v.cls == veh::CLS_PLANE;
 	veh::Controls c = {};
 	c.steer = (float)pd.walkLR / 128.0f;
@@ -1643,7 +1641,7 @@ static void driveStep(veh::Vehicle& v) {
 }
 
 // One 60 Hz step while a car task owns CJ. True = it did (no on-foot step).
-static bool carStep() {
+static bool carStep(u32 held) {
 	veh::Vehicle* v = veh::get(s_car);
 	float seat[3], door[3];
 	if (!v || (v->status == veh::STATUS_WRECKED && s_carTask != CT_DRIVE) || !carPoints(*v, seat, door)) {
@@ -1677,7 +1675,7 @@ static bool carStep() {
 	}
 	pad::setOverride(nullptr);
 	if (s_carTask == CT_DRIVE) {
-		driveStep(*v);
+		driveStep(*v, held);
 		placeAt(*v, seat);
 		g.speed = fabsf(v->speedFwd) * 50.0f;
 		const bool flying = v->cls == veh::CLS_HELI || v->cls == veh::CLS_PLANE;
@@ -1975,8 +1973,12 @@ void init() {
 	hud::log("new game $%d fists wanted %d", g.money, g.wantedLevel);
 }
 
-void update() {
-	pad::update(input::get(), s_carTask == CT_DRIVE || dbg::opts.alwaysRadio);
+void update(bool control) {
+	// Keep simulation and script button polling live while CJ ignores the pad.
+	static const input::State neutral{};
+	const auto& in = control ? input::get() : neutral;
+	pad::update(in, s_carTask == CT_DRIVE || dbg::opts.alwaysRadio);
+	if (!control) pad::consumeEdges();
 	if ((s_carTask == CT_DRIVE || dbg::opts.alwaysRadio) && pad::raw().nextWeaponJustDown) aeradio::nextStation();
 	g.vehicleRequest = pad::get().enterExitJustDown;
 	// inVehicle stays false until a car exists to enter. Y is the edge the
@@ -2023,8 +2025,8 @@ void update() {
 	for (uint32_t i = 0; i < steps; i++) {
 		// Y on foot (not mid-jump / punch): CTaskComplexEnterCarAsDriver
 		if (s_carTask == CT_NONE && s_action == ACT_NONE && pad::raw().enterExitJustDown && g.health > 0.0f) tryEnter();
-		if (!(s_carTask != CT_NONE && carStep())) {
-			updateMove();
+		if (!(s_carTask != CT_NONE && carStep(in.held))) {
+			updateMove(in);
 			collide();
 		}
 		if (world::area() == 0) veh::step();

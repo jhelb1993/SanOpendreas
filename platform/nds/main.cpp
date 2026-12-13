@@ -200,7 +200,7 @@ int main() {
 				col::update(colX, colY, colZ);        // collision near list + streaming
 				if (!scene && !missions::busy()) {
 					const u32 pt = timing::ticks();
-					player::update();
+					player::update(scm_host::controlOn());
 					timing::setSection(timing::SEC_PLAYER, timing::usSince(pt));
 				}
 				if (!scene) {

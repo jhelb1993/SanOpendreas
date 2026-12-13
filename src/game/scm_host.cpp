@@ -396,6 +396,7 @@ public:
 			const int vid = veh::spawn(idx, x, y, z, 0.0f);
 			if (vid < 0) return 0;
 			s_cars[i] = vid;
+			veh::get(vid)->scriptOwned = true;
 			return i + 1;
 		}
 		return 0;
@@ -409,6 +410,7 @@ public:
 	void releaseCar(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
 		clearPassengers(handle);
+		if (auto* v = veh::get(s_cars[handle - 1])) v->scriptOwned = false;
 		s_cars[handle - 1] = -1;
 	}
 	bool doesCarExist(int handle) override {
@@ -522,10 +524,10 @@ public:
 	}
 	void onMissionCleanup() override {
 		pedmodel::clearSpecialNames();
-		for (int i = 0; i < MAX_SCRIPT_SPHERES; i++) s_spheres[i].used = false;
+		clearMissionUi();
 		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) if (s_peds[i].used) deleteChar(100 + i);
 		for (int i = 0; i < MAX_SCRIPT_CARS; i++) {
-			if (s_cars[i] >= 0) s_cars[i] = -1; // release script ownership (cars remain in world naturally)
+			if (s_cars[i] >= 0) releaseCar(i + 1);
 		}
 	}
 	int createPickup(int modelId, int type, float x, float y, float z, int ammo) override {
@@ -626,7 +628,8 @@ public:
 	}
 	void printText(const char* key, int durationMs, int style) override {
 		const char* txt = (const char*)TheText.get(key);
-		const char* show = txt && txt[0] ? txt : key;
+		if (style == 0 && (!txt || !strcmp(txt, "MISSING"))) return;
+		const char* show = txt && txt[0] && strcmp(txt, "MISSING") ? txt : key;
 		if (style == 1 && (!strcmp(key, "M_PASS") || !strcmp(key, "M_PASSD") || !strcmp(key, "M_PASSR"))) {
 			chud::showBanner(chud::BANNER_MISSION_PASSED, "MISSION PASSED!", nullptr, 0, 1,
 			                 (uint32_t)(durationMs > 0 ? durationMs * 60 / 1000 : 240));
@@ -711,6 +714,16 @@ public:
 
 static DsHost s_host;
 static scm::Vm s_vm;
+
+bool controlOn() { return s_controlOn; }
+
+void clearMissionUi() {
+	for (int i = 0; i < MAX_SCRIPT_BLIPS; ++i)
+		if (s_blips[i].used) s_host.removeBlip(i + 1);
+	for (auto& sp : s_spheres) sp.used = false;
+	s_host.clearPrints();
+	s_host.setPlayerControl(true);
+}
 
 static void clearRuntime() {
 	pedmodel::clearSpecialNames();

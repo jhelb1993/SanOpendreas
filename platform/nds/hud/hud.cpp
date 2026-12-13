@@ -819,6 +819,47 @@ static void swimSaveTest(int f) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_CAMPAIGNTEST)
+// Isolated post-Smoke autosave. Exercise the normal marker, never force an IP.
+static void campaignTest(int f) {
+	if (f < 60 || f > 1200) return;
+	if (cutscene::active() && cutscene::elapsed() >= 45) cutscene::stop();
+	static int last = -1, since, attempts, reloads;
+	const int stage = missions::objective();
+	const int state = missions::completed() * 10 + stage;
+	auto& vm = scm_host::vm();
+	auto& host = scm_host::host();
+	const int car = vm.globalInt(0x224);
+	if (last != state || f % 90 == 0) {
+		if (FILE* out = fopen("fat:/gtasads_campaign.txt", f == 60 ? "w" : "a")) {
+			fprintf(out, "f=%d state=%d control=%d cash=%d respect=%u car=%d rider=%d threads=%u heap=%d unknown=%lu reloads=%d\n",
+			        f, state, scm_host::controlOn(), player::g.money, player::g.missionRespect,
+			        host.doesCarExist(1), host.doesCharExist(100), vm.stats().activeThreads,
+			        (int)mem::check(), (unsigned long)vm.stats().unknownOpcodes, reloads);
+			fclose(out);
+		}
+	}
+	if (state != last) { last = state; since = f; }
+	const int age = f - since;
+	if (state == 20 && age % 30 == 0) player::teleport(2459.55f, -1687.75f, 13.5f, 0);
+	if (state == 22 && age == 45) {
+		++attempts;
+		if (attempts == 1) { host.deleteCar(car); return; }
+		if (attempts == 2) { missions::loadSlot(0); return; }
+	}
+	if ((state == 22 || state == 26) && age >= 50) host.warpPlayerIntoCar(car);
+	if ((state == 23 && age == 120) || (state == 27 && age == 10)) {
+		const int id = player::vehicleId();
+		if (const auto* v = veh::get(id))
+			veh::positionCutscene(id, state == 23 ? 2077.84f : 2473.88f, state == 23 ? -1792.59f : -1692.81f,
+			                      13.4f, v->right, v->fwd, v->up);
+	}
+	if (age == 12 && state == 24) player::teleport(2072.11f, -1793.8f, 13.5f, 0);
+	if (age == 12 && state == 25) player::teleport(2102.21f, -1806.65f, 13.5f, 0);
+	if (state == 30 && reloads < 2 && age % 30 == 15 && missions::loadSlot(0)) ++reloads;
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
 // Isolate mission startup from campaign progression in a clean QUICKTEST profile.
 static void ryderTest(int f) {
@@ -1138,6 +1179,9 @@ void draw() {
 #endif
 #ifdef GTASADS_CUTTEST
 			cutTest(s_gameFrames);
+#endif
+#ifdef GTASADS_CAMPAIGNTEST
+			campaignTest(s_gameFrames);
 #endif
 #ifdef GTASADS_RYDERTEST
 			ryderTest(s_gameFrames);

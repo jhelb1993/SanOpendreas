@@ -71,7 +71,7 @@ struct Vehicle {
 	uint8_t burst;              // bit per wheel (eCarWheel): tyre burst
 	bool inWater;               // hull / body in water (boats float, the rest drown)
 	int audio;                  // aevehicle entity handle
-	bool npcDriver, playerOwned, policePursuit;
+	bool npcDriver, playerOwned, policePursuit, scriptOwned;
 	uint8_t radioStation;
 };
 

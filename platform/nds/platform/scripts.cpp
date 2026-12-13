@@ -28,12 +28,13 @@ bool hasPrologue() {
 	}
 	if (ok) {
 		ok = fread(chunk + 8, 1, sizeof chunk - 8, file) == sizeof chunk - 8 &&
-		     chunk[7] == 1 && chunk[16] >= 12;
+		     chunk[7] == 1 && chunk[16] >= 13;
 	}
-	uint32_t offsets[12];
+	uint32_t offsets[13];
 	if (ok) ok = fread(offsets, sizeof offsets, 1, file) == 1 &&
 	             contains(file, offsets[2], "INTRO") &&
-	             contains(file, offsets[11], "INTRO1");
+	             contains(file, offsets[11], "INTRO1") &&
+	             contains(file, offsets[12], "INTRO2");
 	fclose(file);
 	return ok;
 }

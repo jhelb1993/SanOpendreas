@@ -74,6 +74,7 @@ struct State {
 	float breath;         // 0..maxBreath; hidden on the HUD while full
 	float maxBreath;
 	int money;
+	uint8_t missionRespect; // derived from completed native story milestones
 	int wantedLevel;      // 0..6, CWanted. Stays 0 until a crime is reported.
 	Weapon weapon;
 	int weaponType;       // WeaponId of the equipped slot
@@ -99,7 +100,7 @@ float minutesToday();       // CClock::GetMinutesToday (fractional, 0..1440)
 void setClock(unsigned h, unsigned m);   // CClock::SetGameClock (seconds reset)
 
 void init();
-void update();            // once per frame while INGAME and the menu is down
+void update(bool control = true); // once per frame while INGAME and the menu is down
 float camYaw();           // chase camera heading, radians (0 = north, clockwise)
 float camPitch();         // radians above the horizon; positive looks down
 // Render / camera reference height: CJ's feet z (g.z), smoothed so stairs and

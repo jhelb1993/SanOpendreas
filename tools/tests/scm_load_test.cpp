@@ -12,10 +12,46 @@
 
 namespace scm_host {
 int starts;
+struct StoryHost : scm::Host {
+	bool control = true, car = false, rider = false, boarded = false, driving = false;
+	int cleanups = 0, lines = 0;
+	void printText(const char* key, int, int) override {
+		if (!strncmp(key, "INT2_B", 6)) ++lines;
+	}
+	void setPlayerControl(bool on) override { control = on; }
+	int createCar(int model, float x, float y, float z) override {
+		assert(model == 600 && x == 2473.53f && y == -1690.21f && z == 13.f);
+		car = true;
+		return 1;
+	}
+	int createChar(int, int model, float, float, float) override {
+		assert(model == 290);
+		rider = true;
+		return 100;
+	}
+	bool isCharDead(int id) override { return id == 100 && !rider; }
+	bool isCarDead(int id) override { return !car || id != 1; }
+	bool isPlayerInCar(int id) override { return driving && car && id == 1; }
+	void taskEnterPassenger(int id, int vehicle, int, int seat) override {
+		assert(id == 100 && vehicle == 1 && seat == 0);
+		boarded = true;
+	}
+	int passengerCar(int id) override { return id == 100 && boarded ? 1 : 0; }
+	void deleteChar(int) override { rider = boarded = false; }
+	void deleteCar(int) override { car = driving = false; }
+	void onMissionCleanup() override { ++cleanups; control = true; }
+} story;
+scm::Host& host() { return story; }
+bool controlOn() { return story.control; }
+void clearMissionUi() { story.control = true; }
 bool ready() { return vm().ready(); }
 bool startCampaign() { ++starts; return vm().startThread(vm().header().mainEntry) >= 0; }
 scm::Vm& vm() { static scm::Vm instance; return instance; }
-bool resetForLoad(bool saved) { return vm().resetForLoad(saved); }
+bool resetForLoad(bool saved) {
+	if (!vm().resetForLoad(saved)) return false;
+	story = {};
+	return true;
+}
 }
 namespace player {
 State g{};
@@ -26,6 +62,7 @@ void setWantedLevel(int level) { g.wantedLevel = level; }
 void importWeapons(const int16_t*, const int16_t*, uint8_t) {}
 void exportWeapons(int16_t*, int16_t*, uint8_t&) {}
 bool driving() { return g.inVehicle; }
+bool isBusted() { return false; }
 int vehicleId() { return driving() ? 1 : -1; }
 void respawn() {}
 void placeOnGround() {}
@@ -56,13 +93,13 @@ namespace vehdata {
 bool ready() { return true; }
 int findModel(int) { return 1; }
 }
-namespace timing { uint32_t vblanks() { return 0; } }
+namespace timing { static uint32_t now; uint32_t vblanks() { return now; } }
 namespace col {
 void resetScene() {}
 bool preloadAreaStep(float, float, float) { return true; }
 }
 namespace cutscene { void triggerChain(const char*, const char*) {} }
-namespace chud { void showBanner(BannerKind, const char*, const char*, int, int, uint32_t) {} }
+namespace chud { void clearBanner() {} void showBanner(BannerKind, const char*, const char*, int, int, uint32_t) {} }
 namespace aestream { bool play(uint32_t, float, bool, bool, uint32_t) { return true; } }
 namespace sfx { void select_() {} }
 
@@ -81,15 +118,71 @@ static void completePrologue() {
 		missions::update();
 	}
 	missions::update();
-	assert(missions::completed() == 2 && scm_host::starts == 1 && player::g.money == 600);
-	assert(missions::loadSlot(0) && !scm_host::vm().thread(0)->active);
-	assert(scm_host::starts == 1 && player::g.money == 600);
+	assert(missions::completed() == 2 && scm_host::starts == 0 && player::g.money == 600);
+	assert(!scm_host::vm().thread(0)->active && scm_host::vm().globalInt(0x700) == 1);
+	assert(scm_host::vm().globalInt(0xc) == 1 && player::g.missionRespect == 2);
+}
+
+static void testRyder() {
+	auto& vm = scm_host::vm();
+	auto& story = scm_host::story;
+	vm.setHost(&story);
+	auto go = [&](float x, float y, bool driving) {
+		player::g.x = x; player::g.y = y; player::g.z = 13.f;
+		player::g.inVehicle = story.driving = driving;
+		missions::update();
+	};
+	auto start = [&]() {
+		go(2459.55f, -1687.75f, false);
+		assert(!story.control && vm.thread(0)->active);
+		for (int i = 0; i < 20 && !story.boarded; ++i) {
+			vm.update(33, 128);
+			missions::update();
+		}
+		assert(story.control && story.boarded && story.rider && story.car && !vm.thread(0)->active);
+		assert(missions::objective() == 2 && vm.globalInt(0x0c) == 1);
+	};
+	// Start directly after the live bicycle route, before touching a save.
+	start();
+	assert(missions::loadSlot(0) && !vm.thread(0)->active && !story.car && !story.rider);
+	assert(scm_host::starts == 0 && player::g.money == 600);
+	start();
+	story.car = false;
+	missions::update();
+	assert(story.control && !story.rider && !story.car && missions::completed() == 2);
+	timing::now += 181;
+	missions::update();
+	start();
+	assert(missions::saveSlot(3) && missions::loadSlot(3));
+	assert(!story.car && !story.rider && !vm.globalInt(0x664) && missions::completed() == 2);
+	start();
+	go(2474, -1690, true);
+	for (int i = 0; i < 7; ++i) { timing::now += 210; missions::update(); }
+	assert(story.lines == 6);
+	go(2078, -1793, true);
+	assert(missions::objective() == 4);
+	go(2072, -1794, false);
+	go(2102, -1807, false);
+	for (int i = 0; i < 7; ++i) { timing::now += 210; missions::update(); }
+	assert(story.lines == 6);
+	go(2078, -1793, true);
+	go(2474, -1693, true);
+	assert(story.control && !story.car && !story.rider && story.cleanups == 1);
+	for (int i = 0; i < 2; ++i) {
+		assert(missions::completed() == 3 && player::g.missionRespect == 5);
+		assert(player::g.money == 600 && vm.globalInt(0x700) == 2 && !vm.globalInt(0x664));
+		assert(missions::loadSlot(0));
+		go(2459.55f, -1687.75f, false);
+		assert(!vm.thread(0)->active);
+	}
+	vm.setHost(nullptr);
+	puts("Ryder launch, failed car, retry, active save, completion and repeated reload passed");
 }
 
 static void checkRestored() {
 	auto& vm = scm_host::vm();
 	assert(vm.stats().activeThreads == 0 && !vm.thread(0)->active);
-	assert(vm.globalInt(0x664) == 1 && vm.globalInt(0x720) == -77 && !vm.globalInt(0x724));
+	assert(!vm.globalInt(0x664) && vm.globalInt(0xc) == 1 && vm.globalInt(0x720) == -77 && !vm.globalInt(0x724));
 	assert(missions::entryAllowed("carls", 0, 0) && missions::completed() == 2);
 	assert(player::g.money == 4567 && player::g.x == 2495 && player::g.y == -1670);
 	assert(player::g.z == 13.5f && player::g.heading == 1.25f);
@@ -110,6 +203,7 @@ int main(int argc, char** argv) {
 	assert(missions::newGame() && !vm.globalSpace() && player::g.money == 350);
 
 	completePrologue();
+	testRyder();
 	assert(vm.openFile("game:/data/script/main.scm") && !vm.globalSpace());
 	save::Progress p{};
 	p.missionsPassed = 2; p.money = 4567; p.hasState = true;
@@ -157,7 +251,8 @@ int main(int argc, char** argv) {
 	missions::setPendingLoadSlot(8);
 	missions::init();
 	checkRestored();
-	assert(scm_host::starts == 1);
+	assert(scm_host::starts == 0);
+	vm.setGlobalInt(0x664, 1); // exercise priority independently of the campaign checkpoint
 	for (int i = 0; i < save::MAX_SAVED_GLOBALS + 8; ++i) vm.setGlobalInt(8 + 4 * i, i + 1);
 	assert(missions::saveSlot(4));
 	save::Progress full{};
@@ -167,7 +262,7 @@ int main(int argc, char** argv) {
 	vm.shutdown();
 	fs::remove("game:"); // local symlink only
 	missions::init();
-	assert(!missions::newGame() && !missions::completed() && scm_host::starts == 1);
+	assert(!missions::newGame() && !missions::completed() && scm_host::starts == 0);
 	fs::current_path(root);
 	if (argc == 2 && std::string(argv[1]) == "--fixtures") printf("%s/fat:\n", temp);
 	else fs::remove_all(temp);

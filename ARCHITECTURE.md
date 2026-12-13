@@ -356,16 +356,13 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 
 ## 6a. Script mission translation (`game/missions.*`)
 
-- The prior invented three-mission chain is removed. The loading job validates the
-  actual `data/script/main.scm` SA header/mission table and script names at mission
-  IDs 2 (`INTRO`) and 11 (`INTRO1`) before enabling gameplay. The native mission
-  controller still owns the prologue. Mission 12 (`INTRO2`, Ryder) is marked unsupported.
-- `jobScm` opens `main.scm` and attempts to open `script.img` before `jobMissions`.
-  A save containing globals allocates VM storage before the first thread. Loading
-  a slot stops threads, clears prior script state and applies saved words. The native
-  Big Smoke completion explicitly requests MAIN outside QUICKTEST when no threads
-  are running. Loading a save does not start MAIN because its new-game setup moves
-  the player and changes the clock. Resuming an executing thread is still pending.
+- The loading job checks the SA mission table and names at IDs 2 (`INTRO`),
+  11 (`INTRO1`) and 12 (`INTRO2`). `jobScm` opens main.scm and script.img before
+  `jobMissions`. The native prologue hands off at a mission boundary. Completing
+  Big Smoke or loading a post-prologue save establishes the player handle,
+  the INITIAL car coordinates and story stage, then clears the running mission
+  flag and transient handles. MAIN remains available for diagnostics. Its
+  new-game setup would reposition CJ and reset the clock.
   `scm_host::update()` runs outside cutscenes with a limit of 128 commands per thread.
   Ambient threads have 34 inline words including the two timers. Each active
   mission gets its own zeroed local array sized by the script file info chunk
@@ -380,9 +377,24 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   and uses the script's actual bike route via East LS (1644,-1051), Idlewood (1891,-1348),
   back to Grove Street (2494,-1670). Bike destruction/death fails and permits retry;
   after completion, CJ's IPL house and its map icon unlock, as in `INTRO1_18188`.
-  NPC companions, enemy pursuit, scripted cutscenes/animation, voice lines, respect
-  and all later missions remain unported; the route is **not** full mission parity.
-  `QUICKTEST=1` keeps the existing Grove spawn for performance test compatibility.
+  The bicycle route still lacks the companions and pursuit.
+  `QUICKTEST=1` keeps the Grove spawn for performance tests.
+- **Ryder**. Walk to the marker at (2459.55, -1687.75). The native controller
+  starts mission 12 in an idle VM. The original script runs through INTRO2A,
+  spawning the Picador and boarding Ryder. Once the host confirms the passenger
+  and player control, the controller stops this isolated script and runs the
+  exterior route. Drive to the barber, walk to both storefronts, get back in
+  the mission vehicle and return to Grove Street. The route uses radar blips,
+  world markers and six timed INTRO2 GXT lines. Store transactions, the interior
+  scenes and the remainder of the scripted conversation are pending.
+  Death, arrest, loss of the actor or vehicle and script startup failure restore
+  control and clear mission targets. The marker returns after 180 vblanks.
+  The return awards three story respect points, enables the shop entrances
+  and reveals Sweet's marker. Mission 13 is pending. Story respect is derived
+  from completed stages (0, 1, 2, 5) on load and has no effect on gang AI.
+- `SET_PLAYER_CONTROL` (0x01B4) selects live or neutral gameplay input.
+  Script button queries, pause, scene skipping and the simulation still run.
+  Script-owned cars are exempt from distance removal until released.
 - `sd:/gtasads_missions.dat` (autosave slot 0) and `sd:/gtasads_slot1.dat`..`gtasads_slot8.dat`
   (pause-menu slots 1..8) store a CRC32-checksummed version-4 snapshot (mission progress,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
@@ -390,10 +402,12 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   backwards-compatible v2 and v3 reading. The wire layout, CRC32 and SD/FAT access belong
   to `platform/nds/platform/save.cpp`; pause-menu Save and Load screens call
   `missions::saveSlot(slot)` / `missions::loadSlot(slot)` directly.
-  The mission flag at byte offset `0x0664` has priority. Remaining slots take
+  Saving during Ryder records a restart point near the marker with pre-mission
+  door flags. No active actors or threads are serialized. Outside Ryder the
+  mission flag at byte offset `0x0664` has priority. Remaining slots take
   non-zero words in ascending offset order, skipping the two SCM header words.
   Older v4 records containing the header remain readable. Unsaved words reset
-  to zero, including on v2/v3 loads. The record does not contain script stacks,
+  to zero before the campaign globals above are restored. The record does not contain script stacks,
   instruction pointers or the full set of active world entities.
 
 - **Special actors**. `0x023C` binds the ten SPECIAL slots (IDE IDs

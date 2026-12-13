@@ -1014,7 +1014,7 @@ void update() {
 		const bool seen = peds::visible(v.pos[0], v.pos[1], v.pos[2] + 1.0f, 3.5f);
 		if (v.npcDriver && seen) { c.trafficSeen = true; c.trafficOffscreen = 0; }
 		else if (v.npcDriver && c.trafficOffscreen < 600) c.trafficOffscreen++;
-		if (v.status != STATUS_PLAYER && !v.playerOwned &&
+		if (v.status != STATUS_PLAYER && !v.playerOwned && !v.scriptOwned &&
 		    !seen) {
 			const float dx = v.pos[0] - player::g.x, dy = v.pos[1] - player::g.y;
 			if ((v.npcDriver && ((c.trafficSeen && c.trafficOffscreen > 120 &&

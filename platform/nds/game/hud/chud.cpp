@@ -504,7 +504,7 @@ void draw() {
 
 	// weapon icon + ammo (tapping the icon box cycles owned weapons immediately)
 	const input::State& in = input::get();
-	if (in.tapped && !p.inVehicle &&
+	if (scm_host::controlOn() && in.tapped && !p.inVehicle &&
 	    in.touchX >= ICON_X - 4 && in.touchX <= ICON_X + ICON_S + 4 &&
 	    in.touchY >= ICON_Y - 4 && in.touchY <= ICON_Y + ICON_S + 16) {
 		player::cycleWeapon(1);
@@ -522,8 +522,9 @@ void draw() {
 
 	const char* scmLine = scm_host::activeText();
 	const char* instrStr = scmLine ? scmLine : missions::instruction();
-	sig = mix(missions::completed() * 4 + missions::objective(),
-	          (u32)(uintptr_t)instrStr ^ (scmLine ? (u32)scmLine[0] * 131u : 0u));
+	sig = mix(missions::completed() * 8 + missions::objective(), (u32)(uintptr_t)instrStr);
+	// SCM reuses the same buffer for successive subtitles with the same prefix.
+	if (scmLine) for (const char* c = scmLine; *c; ++c) sig = mix(sig, (u8)*c);
 	const bool missionDirty = dirty(s_missionBox, sig);
 	if (missionDirty) {
 #ifdef GTASADS_ASMTEST
