@@ -1009,6 +1009,30 @@ static void swimSaveTest(int f) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_GYMTEST)
+// Isolated post-Ryder profile. Use the normal exterior door and Y input.
+static void gymTest(int f) {
+	if (f==1) cutscene::stop();
+	if (f==110) player::teleport(2229.63f,-1721.63f,12.65f,0.f);
+	static int inside;
+	if (world::area()==5 && !entryexits::busy()) {
+		++inside;
+		if (inside==25) player::teleport(767.15f,4.83f,999.72f,0.f);
+		if (inside>45 && inside<1100) input::debugHold(inside%12<2 ? KEY_Y : 0);
+		else input::debugHold(0);
+	}
+	if (f<100 || f>1500 || f%25) return;
+	if (FILE* out=fopen("fat:/gtasads_gym.txt",f==100 ? "w" : "a")) {
+		const auto& g=player::g;
+		fprintf(out,"%d area=%d pos=%.1f,%.1f,%.1f %s %s muscle=%.1f stamina=%.1f learned=%u heap=%d models=%d,%d,%d,%d\n",
+		        f,world::area(),g.x,g.y,g.z,missions::title(),missions::instruction(),g.muscle,g.fitness.stamina,
+		        unsigned(scm_host::vm().learnedStyles()),mem::check(),world::scriptModel(-26),
+		        world::scriptModel(-27),world::scriptModel(-28),world::scriptModel(-29));
+		fclose(out);
+	}
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_CAMPAIGNTEST)
 // Isolated post-Smoke autosave. Exercise the normal marker, never force an IP.
 static void campaignTest(int f) {
@@ -3885,6 +3909,9 @@ void draw() {
 #endif
 #ifdef GTASADS_CUTTEST
 			cutTest(s_gameFrames);
+#endif
+#ifdef GTASADS_GYMTEST
+			gymTest(s_gameFrames);
 #endif
 #ifdef GTASADS_CAMPAIGNTEST
 			campaignTest(s_gameFrames);

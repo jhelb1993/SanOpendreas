@@ -726,10 +726,10 @@ void Vm::readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx) 
 	if (!advanceIp) t.ip = savedIp;
 }
 
-// Outdoor map scripts use locals 0..9 and scalar MAIN variables.
-// Give this ambient thread private scratch words so a visit neither allocates
-// MAIN's globals/page cache nor overwrites the campaign's saved variables.
+// Private scratch words avoid allocating or overwriting MAIN's globals.
+// Outdoor scripts use locals 0..9 followed by the mapped scalars below.
 Param* Vm::mapGlobal(Thread& t, uint16_t off) {
+	if (t.mapScript==Thread::Gym) return gymGlobal(t,off);
 	if (t.mapScript==Thread::Barber) {
 		// BARB setup uses no local variables. Keep its camera and position
 		// block after timer B, with room for both eight-byte shop labels.
@@ -7271,8 +7271,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		case 0x07DD: c->rate=Combat::percent(value); break;
 		case 0x07FE:
 			if ((unsigned)value<256 && (unsigned)m_params[2].i<256) {
-				c->style=value;
-				c->moves=m_params[2].i;
+				if (h==1) setFightingStyle(value,m_params[2].i);
+				else { c->style=value; c->moves=m_params[2].i; }
 			}
 			break;
 		case 0x081A: if ((unsigned)value<=3) c->skill=value+1; break;
@@ -11379,6 +11379,88 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 2;
 	}
 	}
+}
+
+Param* Vm::gymGlobal(Thread& t, uint16_t off) {
+	if (off==12) return &t.locals[0]; // PLAYER_ACTOR
+	if (off==0x8900) return &t.locals[20]; // dumbbell load
+	if (off==0x065c) return &t.locals[21]; // current fat
+	t.faulted=true;
+	return nullptr;
+}
+
+// Run only the stock reward instructions. The PC minigames expect MAIN's
+// scratch globals, menus and pad timing. Validate every instruction before
+// dispatch, and never run the intervening jumps or evict another stream.
+bool Vm::gymReward(GymSet set, int branch) {
+	if (!gymAvailable() || branch<1 || branch>3 || set>GymSet::Lesson) return false;
+	int slot=0;
+	while (slot<MAX_STREAM_SLOTS && m_streamSlots[slot].data) ++slot;
+	if (slot==MAX_STREAM_SLOTS) return false;
+
+	uint8_t code[33];
+	unsigned size=0, steps=0;
+	if (set==GymSet::Lesson) {
+		static constexpr uint32_t offsets[]={2756451,2762198,2767739};
+		const uint8_t give[]={0xfe,7,2,12,0,4,uint8_t(4+branch),4,6};
+		size=sizeof give;
+		if (!readBytes(offsets[branch-1],code,size) || memcmp(code,give,size)) return false;
+		steps=1;
+	} else {
+		struct Workout { const char* file; unsigned start; };
+		static constexpr Workout sets[]={
+			{"gymdumb.scm",5688}, {"gymtread.scm",5129},
+			{"gymbench.scm",5567}, {"gymbike.scm",6032}
+		};
+		const auto& w=sets[unsigned(set)];
+		const bool strength=set==GymSet::Bench || set==GymSet::Weights;
+		const bool bench=set==GymSet::Bench;
+		int index=0;
+		while (index<m_imgCount && !eqNoCase(m_imgDir[index].name,w.file)) ++index;
+		if (!m_imgFile || index==m_imgCount) return false;
+		const auto& entry=m_imgDir[index];
+		const unsigned length=strength ? 413 : 71;
+		uint8_t window[413];
+		if (entry.size<w.start+length || fseek(m_imgFile,entry.offset+w.start,SEEK_SET) ||
+		    fread(window,1,length,m_imgFile)!=length) return false;
+		auto append=[&](unsigned at,const uint8_t* expected,unsigned len) {
+			if (at+len>length || size+len>sizeof code || memcmp(window+at,expected,len)) return false;
+			memcpy(code+size,window+at,len);
+			size+=len;
+			++steps;
+			return true;
+		};
+		// Level one sets the load to 5.0 in local 20 or private global 0x8900.
+		if (strength) {
+			const uint8_t load[]={uint8_t(bench?7:5),0,uint8_t(bench?3:2),uint8_t(bench?20:0),
+			                      uint8_t(bench?0:0x89),6,0,0,0xa0,0x40};
+			const uint8_t gain[]={0x24,6,4,23,load[2],load[3],load[4]};
+			if (!append(0,load,sizeof load) || !append(287,gain,sizeof gain)) return false;
+		} else {
+			const uint8_t gain[]={0x24,6,4,22,6,0,0,0x80,0x40};
+			if (!append(62,gain,sizeof gain)) return false;
+		}
+		const unsigned at=strength ? 376 : 0;
+		const uint8_t fat[]={0x53,6,4,21,2,0x5c,6};
+		const uint8_t loss[]={0x26,6,4,21,6,0,0,uint8_t(strength?0x80:0),uint8_t(strength?0x3f:0x41)};
+		if (!append(at,fat,sizeof fat) || !append(at+28,loss,sizeof loss)) return false;
+	}
+
+	Thread t{};
+	t.mapScript=Thread::Gym;
+	t.locals=t.inlineLocals;
+	t.localCount=MAX_LOCAL_VARS+MAX_TIMERS;
+	t.locals[0].i=1;
+	t.active=true;
+	t.streamSlot=slot;
+	m_streamSlots[slot]={-1,size,code,false};
+	bool traced=false;
+	for (unsigned i=0;i<steps;++i) {
+		if (i+1==steps && set!=GymSet::Lesson && t.locals[21].f<1.f) break;
+		if (stepThread(t,traced)!=0 || t.faulted) break;
+	}
+	m_streamSlots[slot]={-1,0,nullptr,false};
+	return !t.faulted && (t.ip==size || (set!=GymSet::Lesson && t.locals[21].f<1.f && t.ip+9==size));
 }
 
 } // namespace scm

@@ -123,7 +123,7 @@ struct Thread {
 	int8_t codeSlot() const { return inMain ? -1 : streamSlot; }
 	int32_t switchVal, switchRemaining, switchDefault;
 	bool switchHasDefault;
-	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, Barber=62 } mapScript;
+	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, Barber=62, Gym=255 } mapScript;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
 	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
 	Param* locals; // inline or mission bank, timers at slots 32 and 33
@@ -1108,7 +1108,26 @@ public:
 	bool saveMenuRequested() const { return m_saveMenuRequested; }
 	void saveMenuShown() { m_saveMenuRequested = false; }
 	const WorldRules& rules() const { return m_rules; }
+	enum class GymSet : uint8_t { Weights, Treadmill, Bench, Bike, Lesson };
+	bool gymAvailable() const {
+		return m_ready && m_host && !m_missionRunning && !hasForegroundThreads() &&
+		       !m_barber.branch && !(m_hasMissionFlag && globalInt(m_missionFlagOff));
+	}
+	bool gymReward(GymSet set, int branch);
+	uint8_t learnedStyles() const { return m_learnedStyles; }
+	void restoreStyles(uint8_t learned, uint8_t style, uint8_t moves) {
+		m_learnedStyles = learned & 7;
+		setFightingStyle(style, moves);
+	}
+	void cycleFightingStyle() {
+		const int active = m_rules.playerCombat.style;
+		int next = active >= 5 && active <= 7 ? active : 4;
+		do { next = next == 7 ? 4 : next + 1; }
+		while (next != 4 && !(m_learnedStyles & (1 << (next-5))));
+		setFightingStyle(next, next == 4 ? 0 : 6);
+	}
 	void setFightingStyle(uint8_t style, uint8_t moves) {
+		if (style >= 5 && style <= 7) m_learnedStyles |= 1 << (style-5);
 		m_rules.playerCombat.style = style;
 		m_rules.playerCombat.moves = moves;
 	}
@@ -1116,6 +1135,7 @@ public:
 		const auto combat = m_rules.playerCombat;
 		m_rules.reset();
 		if (keepStyle) setFightingStyle(combat.style, combat.moves);
+		else m_learnedStyles = 0;
 	}
 	void useDetonator() {
 		if (!m_host) return;
@@ -1465,6 +1485,7 @@ private:
 	void advanceEvents();
 	int startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose, int& owner);
 	Param* mapGlobal(Thread& thread, uint16_t offset);
+	static Param* gymGlobal(Thread& thread, uint16_t offset);
 	void finishBrain();
 	Sequence* m_sequences[24]{};
 	struct Look {
@@ -1544,6 +1565,7 @@ private:
 	int upgradeId(int model);
 	bool m_saveMenuRequested = false;
 	WorldRules m_rules{};
+	uint8_t m_learnedStyles = 0;
 	ClockSnapshot m_savedClock{};
 	bool m_clockStored = false;
 	Thread* m_minigame = nullptr;

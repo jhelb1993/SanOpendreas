@@ -2551,9 +2551,25 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   SCM stats 21..24 use the same values as the HUD and simulation. GMIS v8 appends
   `ds::FitnessProgress` before the outer CRC for training, hunger, body stats, both
   health and armour limits, style and move mask. v2..7 use defaults with caps raised
-  to cover saved HP and armour.
-- **Fighting styles**. R + tap the fist icon cycles Street, Boxing, Kung Fu and Kickboxing.
-  This DS shortcut makes all four available without a gym. R + B guards against frontal melee
+  to cover saved HP and armour. GMIS v9 uses one former padding byte for the three learned
+  styles. Loading v8 retains the previously equipped style.
+- **Gyms**. After Ryder, GYM1/2/3 in areas 5/6/7 offer Boxing, Kung Fu and Kickboxing.
+  Check both the exterior door name and the area because other shops share the same areas.
+  `missions::updateGym` runs a DS circuit at a single marker in each room. Press Y on each
+  ready prompt for three reps per set. Walking away cancels the current set. Leaving the
+  room, loading or starting a mission clears the visit, animation request and temporary prop.
+  Completed sets update stats immediately. Only completed lessons grant styles.
+  `Vm::gymReward` reads small windows from GYMDUMB, GYMTREAD, GYMBENCH and GYMBIKE
+  in `script.img`. It checks each instruction before running the level-one load, stat gain,
+  fat read and conditional fat loss via the regular opcode handlers. The last shadowboxing
+  set runs the local gym's 07FE from `main.scm`. The temporary thread maps three globals
+  to private locals and borrows an empty stream slot for the duration of the call.
+  Changed layouts or a full stream pool leave the set available for retry. The DS sequence
+  replaces the PC menus, difficulty levels, daily limit and trainer fight.
+  Use `GTASADS_GYMTEST` with a post-Ryder QUICKTEST SD profile to trace the LS entrance,
+  Y presses, stats, style mask and heap in `gtasads_gym.txt`.
+- **Fighting styles**. R + tap the fist icon cycles Street and learned styles.
+  R + B guards against frontal melee
   while standing. The style name appears under the icon while aiming. CJ and scripted peds
   select melee.dat UNARMED_1..4 via 07FE. The animation store requests fight_b/c/d asynchronously
   and uses FightA until ready. A combo keeps its style once started. Muscle adds up to 50%

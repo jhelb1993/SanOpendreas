@@ -53,6 +53,51 @@ static int s_ring;
 static int16_t s_outside;
 static uint8_t s_on[64], s_off[64];
 
+// MAIN's three GYM interior checks. Use one marked circuit per room so
+// only one exercise prop and one animation directory are needed at a time.
+static constexpr Point gyms[] = {{767.15f,4.83f,999.72f}, {768.48f,-37.17f,999.69f},
+                                 {766.60f,-65.29f,999.66f}};
+struct Drill {
+	const char *label, *block, *clip;
+	int model;
+};
+// Order matches scm::Vm::GymSet. Models index MAIN's used-object table.
+static constexpr Drill drills[] = {
+	{"Weights", "freeweights", "gym_free_A", -29},
+	{"Treadmill", "gymnasium", "gym_tread_jog", -28},
+	{"Bench", "benchpress", "gym_bp_up_A", -27},
+	{"Bike", "gymnasium", "gym_bike_pedal", -26},
+	{"Shadowboxing", "gymnasium", "gym_shadowbox", 0}
+};
+static_assert(sizeof drills/sizeof *drills == unsigned(scm::Vm::GymSet::Lesson)+1);
+struct GymVisit {
+	int branch, stage, reps, prop;
+	uint32_t started;
+	bool waiting, borrowed, failed, complete;
+};
+static GymVisit gym;
+
+static void releaseDrill() {
+	auto& host=scm_host::host();
+	const auto& drill=drills[gym.stage];
+	if (gym.prop) {
+		auto* o=host.objects.get(gym.prop);
+		if (o && o->model==drill.model && o->frozen && !o->collision) host.deleteObject(gym.prop);
+		gym.prop=0;
+	}
+	if (gym.borrowed) host.removeAnimation(drill.block);
+	gym.borrowed=gym.waiting=false;
+	gym.reps=0;
+}
+
+static void leaveGym() {
+	if (!gym.branch) return;
+	releaseDrill();
+	if (s_ring) scm_host::host().removeSphere(s_ring);
+	s_ring=0;
+	gym={};
+}
+
 static void campaignGlobals() {
 	auto& vm = scm_host::vm();
 	if (!vm.ready() || s_passed < 2) return;
@@ -88,6 +133,7 @@ static bool saveToSlot(int slot) {
 	p.maxArmour = stats.maxArmour;
 	p.fat = stats.fat;
 	p.muscle = stats.muscle;
+	p.learnedStyles = scm_host::vm().learnedStyles();
 	p.style = scm_host::vm().rules().playerCombat.style;
 	p.moves = scm_host::vm().rules().playerCombat.moves;
 	p.wantedLevel = (uint8_t)player::g.wantedLevel;
@@ -127,6 +173,7 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		const uint32_t offset = progress.globals[i].offset;
 		if ((offset & 3u) || offset + 4 > vm.globalSpaceSize()) return false;
 	}
+	leaveGym();
 	if (!scm_host::resetForLoad(progress.numGlobals != 0 || progress.missionsPassed >= 2)) return false;
 	scm_host::host().pickups.restore(progress.pickups);
 	if (vm.events.indexed) {
@@ -152,7 +199,7 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 	player::g.maxArmour = progress.maxArmour < progress.armour ? progress.armour : progress.maxArmour;
 	player::setBodyStats(progress.fat, progress.muscle);
 	player::refillSprint();
-	vm.setFightingStyle(progress.style, progress.moves);
+	vm.restoreStyles(progress.learnedStyles, progress.style, progress.moves);
 	s_inShop = s_served = false;
 	if (applyPos && progress.hasState) {
 		world::setArea(progress.area);
@@ -238,6 +285,7 @@ static void target() {
 }
 
 void init() {
+	leaveGym();
 	s_passed = s_objective = 0;
 	player::g.missionRespect = 0;
 	player::g.highFade = s_inShop = s_served = false;
@@ -272,6 +320,7 @@ void init() {
 		if (status == save::ReadStatus::INVALID)
 			hud::log("missions: invalid save; starting prologue");
 		s_newGame = true;
+		scm_host::vm().restoreStyles(0,0,0);
 		player::g.money = 350;
 #ifndef GTASADS_QUICKTEST
 		player::teleport(2239.367f, -1261.939f, 23.9f, 4.76f);
@@ -291,6 +340,7 @@ bool newGame() { return s_newGame; }
 uint8_t objective() { return s_objective; }
 const char* title() {
 	if (!s_ready) return "SCM NOT AVAILABLE";
+	if (gym.branch) return gym.complete ? "STYLE LEARNED" : drills[gym.stage].label;
 	return s_passed == 0 ? "IN THE BEGINNING" : s_passed == 1 ? "BIG SMOKE" : s_passed == 2 ? "RYDER" : "SWEET";
 }
 static bool nearService(const Point& p) {
@@ -303,6 +353,75 @@ static bool atService() {
 	if (s_objective==FOOD) return nearService(COUNTER);
 	if (!visit.actor) return s_objective==HAIRCUT && nearService(CHAIR);
 	return nearService({visit.chair[0],visit.chair[1],visit.chair[2]});
+}
+
+static int gymBranch() {
+	const int area=world::area();
+	if (area<5 || area>7 || entryexits::busy() || player::g.inVehicle ||
+	    player::g.health<=0 || player::isBusted() || !scm_host::vm().gymAvailable()) return 0;
+	char name[8]{};
+	float pos[4];
+	entryexits::describe(entryexits::playerEntry(),name,pos);
+	return !strncmp(name,"gym",3) && name[3]=='1'+area-5 && !name[4] ? area-4 : 0;
+}
+
+static void updateGym(bool interact) {
+	auto& host=scm_host::host();
+	const Point& spot=gyms[gym.branch-1];
+	if (gym.complete) return;
+	if (!nearService(spot)) {
+		if (gym.reps || gym.borrowed) releaseDrill();
+		gym.failed=false;
+		return;
+	}
+	const auto& drill=drills[gym.stage];
+	if (gym.waiting) {
+		if (timing::vblanks()-gym.started<48) return;
+		gym.waiting=false;
+		if (gym.reps==3) {
+			const auto set=scm::Vm::GymSet(gym.stage);
+			gym.failed=!scm_host::vm().gymReward(set,gym.branch);
+			if (gym.failed) { gym.reps=2; return; }
+			releaseDrill();
+			if (set==scm::Vm::GymSet::Lesson) {
+				gym.complete=true;
+				if (s_ring) host.removeSphere(s_ring);
+				s_ring=0;
+			} else ++gym.stage;
+			sfx::select_();
+			return;
+		}
+	}
+	if (!host.animationLoaded(drill.block) && !gym.borrowed) {
+		host.requestAnimation(drill.block);
+		gym.borrowed=true;
+	}
+	if (!interact || !player::canStartMission() || !scm_host::controlOn()) return;
+	gym.failed=false;
+	if (!gym.reps && drill.model) {
+		const auto& g=player::g;
+		gym.prop=host.createObject(drill.model,g.x,g.y,g.z);
+		if (auto* o=host.objects.get(gym.prop)) {
+			o->collision=o->breakable=false;
+			o->frozen=true;
+			o->rotate(0,0,host.getPlayerHeading());
+		}
+	}
+	// A missing clip should not block progress on a memory-constrained DS.
+	if (host.animationLoaded(drill.block)) {
+		scm::Animation anim{};
+		strcpy(anim.block,drill.block);
+		strcpy(anim.name,drill.clip);
+		anim.task=0x0605;
+		anim.ms=800;
+		anim.blend=8;
+		anim.lockX=anim.lockY=true;
+		host.playAnimation(1,anim);
+	}
+	++gym.reps;
+	gym.started=timing::vblanks();
+	gym.waiting=true;
+	sfx::select_();
 }
 
 static int barberBranch() {
@@ -326,6 +445,15 @@ static int servicePrice() {
 
 const char* instruction() {
 	if (!s_ready) return "Check main.scm";
+	if (gym.branch) {
+		static const char* const styles[]={"Boxing","Kung Fu","Kickboxing"};
+		if (gym.complete) return styles[gym.branch-1];
+		if (gym.failed) return "Script unavailable";
+		if (!nearService(gyms[gym.branch-1])) return "Go to the marker";
+		static const char* const ready[]={"Y  Train 0/3","Y  Train 1/3","Y  Train 2/3"};
+		static const char* const active[]={"Training 1/3","Training 2/3","Training 3/3"};
+		return gym.waiting ? active[gym.reps-1] : ready[gym.reps];
+	}
 	if (s_failed) return s_passed == 2 ? "Failed - return to Ryder" : "Mission failed - retrying";
 	if (s_warping) return "Loading Jefferson";
 	if (s_passed == 0) return "Get to Grove Street";
@@ -366,11 +494,16 @@ const char* instruction() {
 }
 
 bool entryAllowed(const char* name, float, float) {
+	if (s_ready && s_passed>=3 && !strncmp(name,"gym",3) && name[3]>='1' && name[3]<='3' && !name[4]) return true;
 	return s_ready && s_passed >= 2 && !strncmp(name, "carls", 8);
 }
 
 bool pointAllowed(float x, float y) {
 	if (s_passed < 2) return false;
+	if (s_passed>=3) {
+		static constexpr Point doors[]={{2229.63f,-1721.63f,0},{-2270.46f,-155.957f,0},{1968.7f,2295.3f,0}};
+		for (auto door:doors) if (fabsf(x-door.x)<12 && fabsf(y-door.y)<12) return true;
+	}
 	const float dx = x - HOUSE_X, dy = y - HOUSE_Y;
 	return dx * dx + dy * dy < 20.0f * 20.0f;
 }
@@ -437,7 +570,7 @@ static void finishRyder(bool passed) {
 	entryexits::importSaveState(s_outside, s_on, s_off);
 	if (passed) {
 		s_passed = 3;
-		for (const char* shop : { "BARBERS", "BARBER2", "BARBER3", "FDPIZA", "FDCHICK", "FDBURG", "TATTOO" })
+		for (const char* shop : { "BARBERS", "BARBER2", "BARBER3", "FDPIZA", "FDCHICK", "FDBURG", "TATTOO", "GYM1", "GYM2", "GYM3" })
 			host.switchEntryExit(shop, true);
 		celebratePassed("RYDER", 0, 3);
 	} else {
@@ -562,6 +695,18 @@ void update(bool interact) {
 			if (visit.branch) radar::clearBlip(BLIP);
 			else target();
 		}
+		const int room=gymBranch();
+		if (room!=gym.branch) {
+			leaveGym();
+			target();
+			if (room) {
+				gym.branch=room;
+				radar::clearBlip(BLIP);
+				const auto& spot=gyms[room-1];
+				s_ring=scm_host::host().addSphere(spot.x,spot.y,spot.z,1.5f);
+			}
+		}
+		if (room) { updateGym(interact); return; }
 		if (!visit.branch) return;
 		const bool fade=!player::g.highFade;
 		const bool available=visit.actor && !visit.served && !scm_host::host().isCharDead(visit.actor)

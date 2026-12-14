@@ -28,7 +28,7 @@ struct Progress {
 	uint16_t health, armour;
 	player::Fitness fitness;
 	float maxHealth = 100, maxArmour = 100, fat = 0, muscle = 0;
-	uint8_t style = 0, moves = 0;
+	uint8_t style = 0, moves = 0, learnedStyles = 0;
 	uint8_t wantedLevel;
 	uint8_t equippedSlot;
 	int16_t outsideEntry;

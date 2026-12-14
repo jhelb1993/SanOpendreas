@@ -730,7 +730,7 @@ void draw(bool showRadar, bool showZones) {
 	    in.touchX >= ICON_X - 4 && in.touchX <= ICON_X + ICON_S + 4 &&
 	    in.touchY >= ICON_Y - 4 && in.touchY <= ICON_Y + ICON_S + 16) {
 		if ((in.held & input::AIM) && p.weaponType == player::WEAPON_UNARMED)
-			scm_host::vm().setFightingStyle(fistStyle() == 7 ? 4 : fistStyle() + 1, 0);
+			scm_host::vm().cycleFightingStyle();
 		else player::cycleWeapon(1);
 		sfx::highlight();
 	}

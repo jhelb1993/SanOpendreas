@@ -17,7 +17,7 @@ typedef int16_t fx16;
 struct FitnessProgress {
 	float maxHealth, maxArmour, fat, muscle, stamina;
 	uint16_t healthStat, hoursHungry, training, conditioning, ticks[4];
-	uint8_t style, moves, reserved[2];
+	uint8_t style, moves, learnedStyles, reserved; // v9 uses the first v8 padding byte
 };
 static_assert(sizeof(FitnessProgress) == 40);
 

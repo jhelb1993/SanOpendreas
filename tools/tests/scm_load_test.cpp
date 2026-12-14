@@ -14,6 +14,19 @@
 namespace scm_host {
 int starts;
 struct StoryHost : scm::Host {
+	int reps=0;
+	bool animationLoaded(const char*) override { return true; }
+	void playAnimation(int h,const scm::Animation& a) override {
+		assert(h==1 && a.ms==800 && a.name[0] && a.block[0]);
+		++reps;
+	}
+	float getFloatStat(int id) override {
+		return id==21 ? player::g.fat : id==22 ? player::g.fitness.stamina : id==23 ? player::g.muscle : 0;
+	}
+	void setFloatStat(int id,float v) override {
+		if (id<21 || id>23) return;
+		(id==21 ? player::g.fat : id==22 ? player::g.fitness.stamina : player::g.muscle)=v<0 ? 0 : v;
+	}
 	bool control = true, car = false, rider = false, boarded = false, driving = false;
 	int cleanups = 0, lines = 0, exits = 0;
 	int modelPolls = -1;
@@ -104,6 +117,7 @@ void importWeapons(const int16_t*, const int16_t*, uint8_t) {}
 void exportWeapons(int16_t*, int16_t*, uint8_t&) {}
 bool driving() { return g.inVehicle; }
 bool isBusted() { return false; }
+bool canStartMission() { return g.health>0; }
 int vehicleId() { return driving() ? 1 : -1; }
 int meals;
 void eatMeal(float health) { assert(health == 40.f); ++meals; }
@@ -325,9 +339,99 @@ static void testRyder() {
 	assert(vm.startMission(12)>=0 && !vm.barber().branch && !story.barber);
 	assert(missions::loadSlot(0));
 	entryexits::outside="";
-	vm.setHost(nullptr);
 	puts("BARB branches, purchases, model timeout, Ryder sponsorship and mission preemption passed");
 	puts("Ryder launch, failed car, retry, active save, shop purchases, completion and repeated reload passed");
+}
+
+static void testGyms() {
+	auto& vm=scm_host::vm();
+	auto& story=scm_host::story;
+	assert(missions::entryAllowed("gym1",0,0) && !missions::entryAllowed("gym4",0,0));
+	vm.cycleFightingStyle();
+	assert(vm.rules().playerCombat.style==4);
+	auto train=[&](int area, const char* door, float x, float y) {
+		world::setArea(area);
+		entryexits::outside=door;
+		player::teleport(x,y,999.7f,0);
+		missions::update();
+		assert(!strcmp(missions::title(),"Weights"));
+		const auto before=vm.stats().commandsExecuted;
+		const auto muscle=player::g.muscle;
+		const auto stamina=player::g.fitness.stamina;
+		player::g.fat=20;
+		const int initial=story.reps;
+		for (int i=0;i<15;++i) {
+			missions::update(true);
+			missions::update(true);
+			timing::now+=48;
+			missions::update();
+		}
+		assert(story.reps==initial+15);
+		assert(!strcmp(missions::title(),"STYLE LEARNED"));
+		assert(player::g.fat==2 && player::g.muscle==muscle+10 && player::g.fitness.stamina==stamina+8);
+		assert(vm.stats().commandsExecuted==before+15);
+		assert(vm.rules().playerCombat.style==area && vm.rules().playerCombat.moves==6);
+		assert(!vm.hasForegroundThreads());
+		for (auto& o:story.objects.slots) assert(!o.used);
+		world::setArea(0);
+		missions::update();
+	};
+	// Area 5 also holds the pizzeria. A visit belongs to the outside door.
+	world::setArea(5);
+	player::teleport(767.15f,4.83f,999.72f,0);
+	entryexits::outside="fdpiza";
+	missions::update(true);
+	assert(!story.reps);
+	entryexits::outside="gym1";
+	missions::update(true);
+	assert(story.reps==1);
+	player::g.x+=5;
+	timing::now+=50;
+	missions::update(true);
+	for (auto& o:story.objects.slots) assert(!o.used);
+	player::g.x-=5;
+	missions::update(true);
+	assert(vm.startMission(12)>=0);
+	missions::update();
+	assert(!vm.gymReward(scm::Vm::GymSet::Lesson,1));
+	for (auto& o:story.objects.slots) assert(!o.used);
+	assert(missions::loadSlot(0) && !vm.learnedStyles());
+	// No occupied slot may be displaced to run a training reward.
+	for (int id:{8,9,10,62}) assert(vm.loadStreamedScript(id));
+	assert(!vm.gymReward(scm::Vm::GymSet::Weights,1));
+	for (int id:{8,9,10,62}) {
+		assert(vm.isStreamedScriptLoaded(id));
+		vm.unloadStreamedScript(id);
+	}
+	// An incompatible archive must fail before the first stat change.
+	const char* archive="game:/data/script/script.img";
+	assert(std::filesystem::copy_file(archive,"changed.img"));
+	FILE* changed=fopen("changed.img","r+b");
+	assert(changed && !fseek(changed,150*2048+6092,SEEK_SET));
+	assert(fputc(0,changed)==0);
+	fclose(changed);
+	assert(vm.openScriptImg("changed.img"));
+	const auto before=vm.stats().commandsExecuted;
+	assert(!vm.gymReward(scm::Vm::GymSet::Weights,1));
+	assert(before==vm.stats().commandsExecuted);
+	assert(vm.openScriptImg(archive));
+	vm.setGlobalInt(0x8900,1234);
+	train(5,"gym1",767.15f,4.83f);
+	assert(vm.globalInt(0x8900)==1234 && vm.learnedStyles()==1);
+	vm.cycleFightingStyle();
+	assert(vm.rules().playerCombat.style==4);
+	train(6,"gym2",768.48f,-37.17f);
+	train(7,"gym3",766.6f,-65.29f);
+	assert(vm.learnedStyles()==7);
+	vm.cycleFightingStyle();
+	assert(missions::saveSlot(3));
+	vm.restoreStyles(0,0,0);
+	assert(missions::loadSlot(3) && vm.learnedStyles()==7);
+	vm.cycleFightingStyle();
+	assert(vm.rules().playerCombat.style==5);
+	entryexits::outside="";
+	vm.setHost(nullptr);
+	puts("Three gym circuits, stock stat opcodes, style grants and save reload passed");
 }
 
 static void checkRestored() {
@@ -377,6 +481,7 @@ int main(int argc, char** argv) {
 
 	completePrologue();
 	testRyder();
+	testGyms();
 	assert(vm.openFile("game:/data/script/main.scm") && !vm.globalSpace());
 	save::Progress p{};
 	p.missionsPassed = 2; p.money = 4567; p.hasState = true;
@@ -510,6 +615,16 @@ int main(int argc, char** argv) {
 	FILE* current = save::openSlot(4,"rb");
 	assert(current && fread(&damaged,sizeof damaged,1,current)==1);
 	fclose(current);
+	// v8 has the same wire size but only knows the currently selected style.
+	damaged.base.version=8;
+	damaged.fitness.style=6;
+	damaged.fitness.learnedStyles=0;
+	damaged.base.crc=save::crc32(&damaged.base,sizeof damaged.base-4);
+	damaged.crc=save::crc32(&damaged,sizeof damaged-4);
+	current=save::openSlot(4,"wb");
+	assert(current && fwrite(&damaged,sizeof damaged,1,current)==1);
+	fclose(current);
+	assert(missions::loadSlot(4) && vm.learnedStyles()==2);
 	damaged.fitness.training = 36000;
 	for (int i=0; i<2; ++i) {
 		// Check both a bad checksum and a valid checksum with invalid timer data.

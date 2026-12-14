@@ -86,6 +86,7 @@ struct RecordV7 {
 };
 
 static constexpr uint16_t VERSION_V8 = 8;
+static constexpr uint16_t VERSION_V9 = 9; // same size as v8
 struct RecordV8 {
 	RecordV4 base;
 	ds::PickupProgress pickups;
@@ -192,10 +193,14 @@ ReadStatus read(Progress& out, int slot) {
 			out.muscle = f.muscle;
 			out.style = f.style;
 			out.moves = f.moves;
+			if (r.version == VERSION_V9) {
+				if (f.learnedStyles > 7) return ReadStatus::INVALID;
+				out.learnedStyles = f.learnedStyles;
+			}
 			out.fitness = {f.stamina, f.healthStat, f.hoursHungry, f.training, f.conditioning, {}};
 			memcpy(out.fitness.ticks, f.ticks, sizeof f.ticks);
 		}
-		const bool versionOK = hasFitness ? r.version == VERSION_V8 : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
+		const bool versionOK = hasFitness ? (r.version == VERSION_V8 || r.version == VERSION_V9) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
 		                                : (r.version == VERSION_V4 || r.version == VERSION_V5);
 		if (r.magic != MAGIC || !versionOK || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
@@ -236,7 +241,7 @@ bool write(const Progress& progress, int slot) {
 	RecordV8 record{};
 	auto& r = record.base;
 	r.magic = MAGIC;
-	r.version = VERSION_V8;
+	r.version = VERSION_V9;
 	r.highFade = progress.highFade;
 	r.passed = progress.missionsPassed;
 	r.flags = progress.hasState ? 1u : 0u;
@@ -269,7 +274,7 @@ bool write(const Progress& progress, int slot) {
 	memcpy(record.jumps.bits,progress.jumps,sizeof progress.jumps);
 	const auto& f = progress.fitness;
 	record.fitness = {progress.maxHealth, progress.maxArmour, progress.fat, progress.muscle, f.stamina,
-	                  f.healthStat, f.hoursHungry, f.training, f.conditioning, {}, progress.style, progress.moves, {}};
+	                  f.healthStat, f.hoursHungry, f.training, f.conditioning, {}, progress.style, progress.moves, progress.learnedStyles, 0};
 	memcpy(record.fitness.ticks, f.ticks, sizeof f.ticks);
 	record.crc = crc32(&record, sizeof record - sizeof record.crc);
 	FILE* file = openSlot(slot, "wb");
