@@ -4,21 +4,21 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
 const groups = [
-    ['Figuren und Gruppen', 'Char Group Gang Attractor DecisionMaker DecisionMakerGroup DecisionMakerChar'],
-    ['NPC-Aufgaben', 'Task'],
-    ['Spieler und Steuerung', 'Player Pad Mouse Restart'],
-    ['Fahrzeuge und Garagen', 'Car Rc Garage StuckCarCheck CarGenerator Crane'],
-    ['Luftfahrzeuge, Züge, Boote und Anhänger', 'Heli Plane Train Trailer Boat'],
-    ['Welt und Wege', 'World Path Zone Weather'],
-    ['Objekte und Sammelgegenstände', 'Object Pickup'],
-    ['Kamera und Zwischensequenzen', 'Camera Cutscene Debugger'],
-    ['Licht und Effekte', 'Searchlight Particle ScriptFire Fx Sphere'],
-    ['HUD, Radar und Text', 'Hud Blip Checkpoint Text User3DMarker Credits'],
-    ['Audio und Gespräche', 'Audio Conversation Sound'],
-    ['Streaming und Skripte', 'Streaming StreamedScript Txd'],
-    ['Spielablauf und Statistiken', 'Game Stat Clock Mission Skip KillFrenzy'],
-    ['Shops und Menüs', 'Shopping Menu MenuGrid'],
-    ['Mathematik', 'Math'],
+    ['Characters and groups', 'Char Group Gang Attractor DecisionMaker DecisionMakerGroup DecisionMakerChar'],
+    ['NPC tasks', 'Task'],
+    ['Player and controls', 'Player Pad Mouse Restart'],
+    ['Vehicles and garages', 'Car Rc Garage StuckCarCheck CarGenerator Crane'],
+    ['Aircraft, trains, boats and trailers', 'Heli Plane Train Trailer Boat'],
+    ['World and paths', 'World Path Zone Weather'],
+    ['Objects and pickups', 'Object Pickup'],
+    ['Camera and cutscenes', 'Camera Cutscene Debugger'],
+    ['Lighting and effects', 'Searchlight Particle ScriptFire Fx Sphere'],
+    ['HUD, radar and text', 'Hud Blip Checkpoint Text User3DMarker Credits'],
+    ['Audio and conversations', 'Audio Conversation Sound'],
+    ['Streaming and scripts', 'Streaming StreamedScript Txd'],
+    ['Gameplay and statistics', 'Game Stat Clock Mission Skip KillFrenzy'],
+    ['Shops and menus', 'Shopping Menu MenuGrid'],
+    ['Math', 'Math'],
 ].map(([title, classes], i) => ({ title, classes: classes.split(' '), anchor: 'bereich-' + (i+1), items: [] }));
 
 const { meta, extensions } = JSON.parse(readFileSync('sa.json', 'utf8'));
@@ -48,18 +48,18 @@ for (const row of tsv.trimEnd().split('\n').slice(1)) {
     ++total;
 }
 
-console.log(`# Vereinfachte SCM-Opcodes
+console.log(`# Partially implemented SCM opcodes
 
-Die SCM-VM enthält **${total} bekannte Teilimplementierungen** einschließlich Platzhaltern mit eigenem Handler. Die Liste umfasst alle Standardbefehle mit dem Status \`known-partial\` aus [scm_coverage.mjs](tools/scm_coverage.mjs). Die Namen stammen aus [sa.json](sa.json) von Sanny Builder ${meta.version}.
+The SCM VM has **${total} known partial implementations**, including placeholder handlers. This checklist covers every stock opcode that [scm_coverage.mjs](tools/scm_coverage.mjs) marks as \`known-partial\`. Opcode names come from Sanny Builder ${meta.version} ([sa.json](sa.json)).
 
-Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeutet, dass die vollständige Umsetzung oder Prüfung noch aussteht. ${fallback ? 'Noch '+fallback+' Befehle benötigen einen eigenen Handler.' : 'Alle funktionalen Standardbefehle haben einen eigenen Handler.'} Die [Abdeckungsübersicht](GAMEPLAY-TODO.md) trennt Teilimplementierungen von den übrigen Handlern.
+Each opcode ID links to its handler in the VM. An unchecked box means the implementation still needs work or verification. ${fallback ? fallback + (fallback === 1 ? ' opcode still needs a dedicated handler.' : ' opcodes still need dedicated handlers.') : 'Every functional stock opcode has a dedicated handler.'} The [coverage overview](GAMEPLAY-TODO.md) lists partial implementations separately from the other handlers.
 
-## Übersicht
+## Overview
 
-| Bereich | Opcodes |
+| Category | Opcodes |
 |---|---:|`);
 for (const g of groups) console.log(`| [${g.title}](#${g.anchor}) | ${g.items.length} |`);
-console.log(`| **Gesamt** | **${total}** |`);
+console.log(`| **Total** | **${total}** |`);
 for (const g of groups) {
     console.log(`\n<a id="${g.anchor}"></a>\n## ${g.title} (${g.items.length})\n`);
     console.log(g.items.sort().join('\n'));

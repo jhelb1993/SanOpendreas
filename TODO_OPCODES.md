@@ -1,32 +1,32 @@
-# Vereinfachte SCM-Opcodes
+# Partially implemented SCM opcodes
 
-Die SCM-VM enthält **871 bekannte Teilimplementierungen** einschließlich Platzhaltern mit eigenem Handler. Die Liste umfasst alle Standardbefehle mit dem Status `known-partial` aus [scm_coverage.mjs](tools/scm_coverage.mjs). Die Namen stammen aus [sa.json](sa.json) von Sanny Builder 1.70.
+The SCM VM has **871 known partial implementations**, including placeholder handlers. This checklist covers every stock opcode that [scm_coverage.mjs](tools/scm_coverage.mjs) marks as `known-partial`. Opcode names come from Sanny Builder 1.70 ([sa.json](sa.json)).
 
-Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeutet, dass die vollständige Umsetzung oder Prüfung noch aussteht. Alle funktionalen Standardbefehle haben einen eigenen Handler. Die [Abdeckungsübersicht](GAMEPLAY-TODO.md) trennt Teilimplementierungen von den übrigen Handlern.
+Each opcode ID links to its handler in the VM. An unchecked box means the implementation still needs work or verification. Every functional stock opcode has a dedicated handler. The [coverage overview](GAMEPLAY-TODO.md) lists partial implementations separately from the other handlers.
 
-## Übersicht
+## Overview
 
-| Bereich | Opcodes |
+| Category | Opcodes |
 |---|---:|
-| [Figuren und Gruppen](#bereich-1) | 155 |
-| [NPC-Aufgaben](#bereich-2) | 88 |
-| [Spieler und Steuerung](#bereich-3) | 41 |
-| [Fahrzeuge und Garagen](#bereich-4) | 126 |
-| [Luftfahrzeuge, Züge, Boote und Anhänger](#bereich-5) | 39 |
-| [Welt und Wege](#bereich-6) | 79 |
-| [Objekte und Sammelgegenstände](#bereich-7) | 58 |
-| [Kamera und Zwischensequenzen](#bereich-8) | 41 |
-| [Licht und Effekte](#bereich-9) | 38 |
-| [HUD, Radar und Text](#bereich-10) | 61 |
-| [Audio und Gespräche](#bereich-11) | 22 |
-| [Streaming und Skripte](#bereich-12) | 28 |
-| [Spielablauf und Statistiken](#bereich-13) | 77 |
-| [Shops und Menüs](#bereich-14) | 17 |
-| [Mathematik](#bereich-15) | 1 |
-| **Gesamt** | **871** |
+| [Characters and groups](#bereich-1) | 155 |
+| [NPC tasks](#bereich-2) | 88 |
+| [Player and controls](#bereich-3) | 41 |
+| [Vehicles and garages](#bereich-4) | 126 |
+| [Aircraft, trains, boats and trailers](#bereich-5) | 39 |
+| [World and paths](#bereich-6) | 79 |
+| [Objects and pickups](#bereich-7) | 58 |
+| [Camera and cutscenes](#bereich-8) | 41 |
+| [Lighting and effects](#bereich-9) | 38 |
+| [HUD, radar and text](#bereich-10) | 61 |
+| [Audio and conversations](#bereich-11) | 22 |
+| [Streaming and scripts](#bereich-12) | 28 |
+| [Gameplay and statistics](#bereich-13) | 77 |
+| [Shops and menus](#bereich-14) | 17 |
+| [Math](#bereich-15) | 1 |
+| **Total** | **871** |
 
 <a id="bereich-1"></a>
-## Figuren und Gruppen (155)
+## Characters and groups (155)
 
 - [ ] [`0114`](src/game/scm_vm.cpp#L6096) `ADD_AMMO_TO_CHAR`
 - [ ] [`0129`](src/game/scm_vm.cpp#L6483) `CREATE_CHAR_INSIDE_CAR`
@@ -185,7 +185,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A28`](src/game/scm_vm.cpp#L4521) `SET_SWIM_SPEED`
 
 <a id="bereich-2"></a>
-## NPC-Aufgaben (88)
+## NPC tasks (88)
 
 - [ ] [`04EB`](src/game/scm_vm.cpp#L7046) `TASK_TOGGLE_DUCK`
 - [ ] [`05B9`](src/game/scm_vm.cpp#L7069) `TASK_PAUSE`
@@ -277,7 +277,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A2E`](src/game/scm_vm.cpp#L7117) `TASK_FOLLOW_PATH_NODES_TO_COORD_WITH_RADIUS`
 
 <a id="bereich-3"></a>
-## Spieler und Steuerung (41)
+## Player and controls (41)
 
 - [ ] [`00E2`](src/game/scm_vm.cpp#L7363) `GET_PAD_STATE`
 - [ ] [`015B`](src/game/scm_vm.cpp#L3893) `SHAKE_PAD`
@@ -322,7 +322,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A4A`](src/game/scm_vm.cpp#L3901) `GET_PC_MOUSE_MOVEMENT`
 
 <a id="bereich-4"></a>
-## Fahrzeuge und Garagen (126)
+## Vehicles and garages (126)
 
 - [ ] [`00A7`](src/game/scm_vm.cpp#L6612) `CAR_GOTO_COORDINATES`
 - [ ] [`00A8`](src/game/scm_vm.cpp#L6656) `CAR_WANDER_RANDOMLY`
@@ -452,7 +452,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A21`](src/game/scm_vm.cpp#L5246) `IMPROVE_CAR_BY_CHEATING`
 
 <a id="bereich-5"></a>
-## Luftfahrzeuge, Züge, Boote und Anhänger (39)
+## Aircraft, trains, boats and trailers (39)
 
 - [ ] [`02D3`](src/game/scm_vm.cpp#L5715) `BOAT_GOTO_COORDS`
 - [ ] [`02DB`](src/game/scm_vm.cpp#L5721) `SET_BOAT_CRUISE_SPEED`
@@ -495,7 +495,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A1C`](src/game/scm_vm.cpp#L5247) `DISABLE_HELI_AUDIO`
 
 <a id="bereich-6"></a>
-## Welt und Wege (79)
+## World and paths (79)
 
 - [ ] [`01E7`](src/game/scm_vm.cpp#L5355) `SWITCH_ROADS_ON`
 - [ ] [`01E8`](src/game/scm_vm.cpp#L5355) `SWITCH_ROADS_OFF`
@@ -578,7 +578,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A45`](src/game/scm_vm.cpp#L5710) `SET_RAILTRACK_RESISTANCE_MULT`
 
 <a id="bereich-7"></a>
-## Objekte und Sammelgegenstände (58)
+## Objects and pickups (58)
 
 - [ ] [`01C4`](src/game/scm_vm.cpp#L8978) `MARK_OBJECT_AS_NO_LONGER_NEEDED`
 - [ ] [`02CC`](src/game/scm_vm.cpp#L7772) `IS_OBJECT_ON_SCREEN`
@@ -640,7 +640,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A0A`](src/game/scm_vm.cpp#L10272) `ENABLE_DISABLED_ATTRACTORS_ON_OBJECT`
 
 <a id="bereich-8"></a>
-## Kamera und Zwischensequenzen (41)
+## Camera and cutscenes (41)
 
 - [ ] [`0003`](src/game/scm_vm.cpp#L3833) `SHAKE_CAM`
 - [ ] [`00C2`](src/game/scm_vm.cpp#L7740) `IS_POINT_ON_SCREEN`
@@ -685,7 +685,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A2F`](src/game/scm_vm.cpp#L5870) `SET_PHOTO_CAMERA_EFFECT`
 
 <a id="bereich-9"></a>
-## Licht und Effekte (38)
+## Lighting and effects (38)
 
 - [ ] [`016F`](src/game/scm_vm.cpp#L4835) `DRAW_SHADOW`
 - [ ] [`020C`](src/game/scm_vm.cpp#L4726) `ADD_EXPLOSION`
@@ -727,7 +727,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A02`](src/game/scm_vm.cpp#L8829) `SWITCH_ON_GROUND_SEARCHLIGHT`
 
 <a id="bereich-10"></a>
-## HUD, Radar und Text (61)
+## HUD, radar and text (61)
 
 - [ ] [`0161`](src/game/scm_vm.cpp#L10927) `ADD_BLIP_FOR_CAR_OLD`
 - [ ] [`0167`](src/game/scm_vm.cpp#L10928) `ADD_BLIP_FOR_COORD_OLD`
@@ -792,7 +792,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A41`](src/game/scm_vm.cpp#L8019) `REMOVE_USER_3D_MARKER`
 
 <a id="bereich-11"></a>
-## Audio und Gespräche (22)
+## Audio and conversations (22)
 
 - [ ] [`018C`](src/game/scm_vm.cpp#L9444) `ADD_ONE_OFF_SOUND`
 - [ ] [`03CF`](src/game/scm_vm.cpp#L9491) `LOAD_MISSION_AUDIO`
@@ -818,7 +818,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A3C`](src/game/scm_vm.cpp#L9341) `SET_UP_CONVERSATION_END_NODE_WITH_SCRIPTED_SPEECH`
 
 <a id="bereich-12"></a>
-## Streaming und Skripte (28)
+## Streaming and scripts (28)
 
 - [ ] [`038B`](src/game/scm_vm.cpp#L8098) `LOAD_ALL_MODELS_NOW`
 - [ ] [`038F`](src/game/scm_vm.cpp#L7981) `LOAD_SPRITE`
@@ -850,7 +850,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A0B`](src/game/scm_vm.cpp#L8335) `LOAD_SCENE_IN_DIRECTION`
 
 <a id="bereich-13"></a>
-## Spielablauf und Statistiken (77)
+## Gameplay and statistics (77)
 
 - [ ] [`015D`](src/game/scm_vm.cpp#L5794) `SET_TIME_SCALE`
 - [ ] [`01F7`](src/game/scm_vm.cpp#L6054) `SET_POLICE_IGNORE_PLAYER`
@@ -931,7 +931,7 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A4B`](src/game/scm_vm.cpp#L7385) `IS_PC_USING_JOYPAD`
 
 <a id="bereich-14"></a>
-## Shops und Menüs (17)
+## Shops and menus (17)
 
 - [ ] [`075D`](src/game/scm_vm.cpp#L10035) `LOAD_PRICES`
 - [ ] [`075E`](src/game/scm_vm.cpp#L10063) `LOAD_SHOP`
@@ -952,6 +952,6 @@ Die Opcode-ID führt direkt zum Handler in der VM. Ein offenes Kästchen bedeute
 - [ ] [`0A23`](src/game/scm_vm.cpp#L10191) `HIGHLIGHT_MENU_ITEM`
 
 <a id="bereich-15"></a>
-## Mathematik (1)
+## Math (1)
 
 - [ ] [`05A5`](src/game/scm_vm.cpp#L4414) `DO_2D_RECTANGLES_COLLIDE`
