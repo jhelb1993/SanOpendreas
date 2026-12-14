@@ -3640,6 +3640,51 @@ static void cutTest(int f) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_FISTTEST)
+static void fistTest(int f) {
+	static int ped=-1;
+	if (f==1) cutscene::stop();
+	if (f==150) {
+		player::debugSetView(0.f,0.3f);
+		const auto& g=player::g;
+		ped=peds::spawnNear(g.x,g.y,g.z);
+		if (ped>=0) peds::debugPlace(ped,g.x+0.65f,g.y+1.f,g.z,3.1416f);
+		input::debugHold(KEY_R);
+	}
+	if (f==151) scm_host::vm().setFightingStyle(5,0);
+	if (f==155) input::debugHold(KEY_R|KEY_B);
+	if (f==161) {
+		const auto& g=player::g;
+		player::meleeHitBy(g.x+0.65f,g.y+1.f,0,10.f,ped,0,0);
+	}
+	if (f==165) input::debugHold(KEY_R);
+	if (f==170) input::debugHold(KEY_R|KEY_A);
+	if (f==173) input::debugHold(KEY_R);
+	if (f==182) input::debugHold(0);
+	if (f==190) {
+		scm_host::vm().setFightingStyle(6,0);
+		input::debugHold(KEY_R|KEY_B);
+	}
+	if (f==200) scm_host::vm().setFightingStyle(7,0);
+	if (f==210) input::debugHold(0);
+	if (f==211) {
+		player::g.armour=10;
+		player::takeDamage(10, -1, scm::Fall);
+		player::takeDamage(10, -1, scm::Drowning);
+	}
+	if (f==213) player::takeDamage(30, -1, scm::RunOver);
+	if (f>=150 && f<=215 && (f%5==0 || (f>=170 && f<=180) || f==212)) {
+		if (FILE* out=fopen("fat:/fisttest.txt",f==150 ? "w" : "a")) {
+			peds::Info info{};
+			if (ped>=0) peds::info(ped,info);
+			fprintf(out,"%d ped=%d lock=%d heading=%.2f hp=%.1f anim=%s heap=%d guard=%d cj=%.1f vest=%.1f t=%d\n",
+			        f,ped,player::aimLock().ped,player::g.heading,info.health,cj::animName(),mem::check(),player::g.blocking,player::g.health,player::g.armour,cj::clipTime("FightB_1"));
+			fclose(out);
+		}
+	}
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_PEDTEST)
 // Headless ped test (after the screenshot sequence): a ped placed 1 m in
 // front of CJ takes a punch combo (hit / knock-down / response), then CJ gets
@@ -3831,6 +3876,9 @@ void draw() {
 #endif
 #ifdef GTASADS_DETAILTEST
 			detailTest(s_gameFrames);
+#endif
+#ifdef GTASADS_FISTTEST
+			fistTest(s_gameFrames);
 #endif
 #ifdef GTASADS_PEDTEST
 			pedTest(s_gameFrames);

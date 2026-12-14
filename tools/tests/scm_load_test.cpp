@@ -2,6 +2,7 @@
 // Run from the repo root. The test creates isolated game: and fat: paths.
 #include "game/missions.h"
 #include "game/player.h"
+#include "game/melee.h"
 #include "game/vehicle.h"
 #include "game/hud/chud.h"
 #include "game/scm_host.h"
@@ -93,6 +94,8 @@ bool resetForLoad(bool saved) {
 }
 namespace player {
 State g{};
+void setBodyStats(float fat, float muscle) { g.fat = fat; g.muscle = muscle; }
+void refillSprint() {}
 unsigned g_clockH, g_clockM, g_clockDay, g_clockMonth;
 void teleport(float x, float y, float z, float h, bool) { g.x = x; g.y = y; g.z = z; g.heading = h; }
 void setClock(unsigned h, unsigned m) { g_clockH = h; g_clockM = m; }
@@ -337,7 +340,28 @@ static void checkRestored() {
 	assert(player::g_clockH == 17 && player::g_clockM == 23);
 }
 
+static void testFitness() {
+	player::Fitness fitness{};
+	float maximum = 100, health = 60;
+	for (int i=0; i<1800; ++i) fitness.train(player::Fitness::Swim,6,maximum,health);
+	for (int i=0; i<3000; ++i) fitness.train(player::Fitness::Cycle,6,maximum,health);
+	for (int i=0; i<1200; ++i) fitness.train(player::Fitness::Run,6,maximum,health);
+	assert(fitness.training == 0 && fitness.stamina == 200 && maximum == 104 && health == 64);
+	for (int i=0; i<150000; ++i) fitness.train(player::Fitness::Run,6,maximum,health);
+	assert(fitness.healthStat == 1000 && maximum == 176 && health == 136);
+	health = 0;
+	fitness.setHealthStat(569,maximum,health);
+	assert(maximum == 100 && health == 0);
+	assert(melee::muscleFactor(0) == 1 && melee::muscleFactor(1000) == 1.5f);
+	for (int style=0; style<4; ++style)
+		for (int m=0; m<melee::NUM_MOVES; ++m) {
+			const auto& move = melee::move(style, m);
+			assert(move.clip[5] == 'A' + style && melee::hitTicks(move) <= melee::chainTicks(move));
+		}
+}
+
 int main(int argc, char** argv) {
+	testFitness();
 	namespace fs = std::filesystem;
 	auto root = fs::current_path();
 	char temp[] = "/tmp/gtasands-load-XXXXXX";
@@ -428,7 +452,38 @@ int main(int argc, char** argv) {
 	fclose(old);
 	assert(missions::loadSlot(5) && pool.points[0].collected && !vm.events.done[0]);
 	assert(missions::loadSlot(8) && vm.events.done[0]==1);
+	save::RecordV7 v7{};
+	v7.base = v4;
+	v7.base.version = 7;
+	v7.base.crc = save::crc32(&v7.base,sizeof v7.base-4);
+	v7.jumps.bits[0] = 1;
+	v7.crc = save::crc32(&v7,sizeof v7-4);
+	old = save::openSlot(5,"wb");
+	assert(old && fwrite(&v7,sizeof v7,1,old)==1);
+	fclose(old);
+	player::g.maxHealth = 154;
+	assert(missions::loadSlot(5) && vm.events.done[0] && player::g.maxHealth == 100);
+	assert(missions::loadSlot(8));
+	auto& g = player::g;
+	g.maxArmour = 150;
+	g.maxHealth = 125;
+	g.health = 80;
+	g.muscle = 300;
+	g.fat = 45;
+	vm.setFightingStyle(6, 2);
+	for (int i=0; i<5999; ++i) g.fitness.train(player::Fitness::Sprint,6,g.maxHealth,g.health);
+	assert(g.maxHealth == 125 && g.fitness.stamina == 110);
 	assert(missions::saveSlot(5));
+	g.fitness = {};
+	g.maxArmour = g.muscle = g.fat = 0;
+	vm.setFightingStyle(4, 0);
+	assert(missions::loadSlot(5));
+	assert(g.maxArmour == 150 && g.muscle == 300 && g.fat == 45);
+	assert(vm.rules().playerCombat.style == 6 && vm.rules().playerCombat.moves == 2);
+	assert(g.fitness.train(player::Fitness::Sprint,6,g.maxHealth,g.health));
+	assert(g.fitness.stamina == 120 && g.maxHealth == 129 && g.health == 84);
+	g.fitness.setHealthStat(1000,g.maxHealth,g.health);
+	assert(g.maxHealth == 201 && g.health == 156);
 	save::Progress restored{};
 	assert(save::read(restored,5)==save::ReadStatus::OK && restored.jumps[8]==32);
 	v4.version = 5;
@@ -447,6 +502,23 @@ int main(int argc, char** argv) {
 	assert(save::read(full, 4) == save::ReadStatus::OK);
 	assert(full.numGlobals == save::MAX_SAVED_GLOBALS && full.globals[0].offset == 0x664);
 	assert(full.globals[1].offset == 8 && full.globals[1].value == 1);
+	vm.setFightingStyle(7, 3);
+	vm.stopAllThreads();
+	assert(vm.rules().playerCombat.style == 7 && vm.rules().playerCombat.moves == 3);
+	assert(vm.resetForLoad(false) && !vm.rules().playerCombat.style);
+	save::RecordV8 damaged{};
+	FILE* current = save::openSlot(4,"rb");
+	assert(current && fread(&damaged,sizeof damaged,1,current)==1);
+	fclose(current);
+	damaged.fitness.training = 36000;
+	for (int i=0; i<2; ++i) {
+		// Check both a bad checksum and a valid checksum with invalid timer data.
+		if (i) damaged.crc = save::crc32(&damaged,sizeof damaged-4);
+		current = save::openSlot(4,"wb");
+		assert(current && fwrite(&damaged,sizeof damaged,1,current)==1);
+		fclose(current);
+		assert(save::read(full,4)==save::ReadStatus::INVALID);
+	}
 	vm.shutdown();
 	fs::remove("game:"); // local symlink only
 	missions::init();

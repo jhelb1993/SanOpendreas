@@ -1750,10 +1750,7 @@ public:
 	void attachModelAnimation(int id,const char* block) override { pedmodel::attachAnimation(id,block); }
 	void eatShopMeal(int health, bool calories) override {
 		player::eatMeal(float(health));
-		if (calories) {
-			player::setBodyStats(player::g.fat+health,player::g.muscle);
-			setFloatStat(21,player::g.fat);
-		}
+		if (calories) setFloatStat(21, player::g.fat + health);
 	}
 	bool grantShopItem(int id, int quantity) override {
 		player::giveWeapon(id,quantity);
@@ -4009,9 +4006,19 @@ public:
 		return statId >= 0 && statId < MAX_INT_STATS ? s_intStats[statId] : 0;
 	}
 	void setFloatStat(int statId, float value) override {
-		if (statId >= 0 && statId < MAX_STATS) s_floatStats[statId] = value;
+		auto& g = player::g;
+		if (statId == 21) player::setBodyStats(value, g.muscle);
+		else if (statId == 22) g.fitness.stamina = fminf(1000.f, fmaxf(0.f, value));
+		else if (statId == 23) player::setBodyStats(g.fat, value);
+		else if (statId == 24) g.fitness.setHealthStat(int(fminf(1000.f, fmaxf(569.f, value))), g.maxHealth, g.health);
+		else if (statId >= 0 && statId < MAX_STATS) s_floatStats[statId] = value;
 	}
 	float getFloatStat(int statId) override {
+		const auto& g = player::g;
+		if (statId == 21) return g.fat;
+		if (statId == 22) return g.fitness.stamina;
+		if (statId == 23) return g.muscle;
+		if (statId == 24) return g.fitness.healthStat;
 		return statId >= 0 && statId < MAX_STATS ? s_floatStats[statId] : 0.0f;
 	}
 

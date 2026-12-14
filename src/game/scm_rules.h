@@ -115,10 +115,10 @@ struct Combat {
 		return skill==1 ? ticks+6 : skill>=3 ? ticks-5 : ticks;
 	}
 	int firstMove() const {
-		// DS has one three-hit combo. Map alternate styles to later entries.
+		// Select the first allowed attack in the style's combo.
 		if (!style) return 0;
 		if (moves && !(moves & 1)) return moves & 2 ? 1 : moves & 4 ? 2 : 0;
-		return style==6 ? 1 : style==7 ? 2 : 0;
+		return 0;
 	}
 };
 

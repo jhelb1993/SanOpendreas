@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // CTaskSimpleFight's CMeleeInfo for the fist fighting style both CJ and the
-// street peds use: melee.dat START_COMBO UNARMED_1 (ANIMGROUP melee_1 = the
+// street peds use: melee.dat START_COMBO UNARMED_1..4 (ANIMGROUP melee_1 = the
 // ped.ifp FightA_* clips). hit / chain are anim times in 30 fps frames: the
 // strike lands at `hit`, a queued next move starts at `chain` (99 = when the
 // clip ends). The hit column picks the victim's reaction (CTaskSimpleBeHit /
@@ -20,19 +20,49 @@ struct Info {
 	uint8_t level, damage, hitType;
 };
 
-constexpr Info k_unarmed[NUM_MOVES] = {
-	{ "FightA_1", 5.0f, 10.0f, 0.4f, LEVEL_H, 6, 5 },
-	{ "FightA_2", 8.0f, 17.0f, 0.4f, LEVEL_H, 9, 5 },
-	{ "FightA_3", 10.0f, 20.0f, 0.4f, LEVEL_H, 15, 1 },
-	{ "FightA_G", 10.5f, 20.0f, 0.4f, LEVEL_G, 25, 4 },
-	{ "FightA_M", 7.0f, 10.0f, 0.4f, LEVEL_HL, 5, 5 },
+constexpr Info combos[4][NUM_MOVES] = {
+	{
+		{ "FightA_1", 5.0f, 10.0f, 0.4f, LEVEL_H, 6, 5 },
+		{ "FightA_2", 8.0f, 17.0f, 0.4f, LEVEL_H, 9, 5 },
+		{ "FightA_3", 10.0f, 20.0f, 0.4f, LEVEL_H, 15, 1 },
+		{ "FightA_G", 10.5f, 20.0f, 0.4f, LEVEL_G, 25, 4 },
+		{ "FightA_M", 7.0f, 10.0f, 0.4f, LEVEL_HL, 5, 5 },
+	},
+	{
+		{ "FightB_1", 6.0f, 18.0f, 0.4f, LEVEL_L, 10, 8 },
+		{ "FightB_2", 8.0f, 27.0f, 0.4f, LEVEL_H, 7, 8 },
+		{ "FightB_3", 11.0f, 99.0f, 0.4f, LEVEL_H, 16, 8 },
+		{ "FightB_G", 12.0f, 21.0f, 0.4f, LEVEL_G, 25, 4 },
+		{ "FightB_M", 4.0f, 10.0f, 0.35f, LEVEL_HL, 5, 8 },
+	},
+	{
+		{ "FightC_1", 9.0f, 15.0f, 0.4f, LEVEL_H, 6, 8 },
+		{ "FightC_2", 13.0f, 23.0f, 0.4f, LEVEL_H, 9, 8 },
+		{ "FightC_3", 15.0f, 99.0f, 0.4f, LEVEL_H, 15, 8 },
+		{ "FightC_G", 8.0f, 17.0f, 0.4f, LEVEL_G, 25, 4 },
+		{ "FightC_M", 7.0f, 10.0f, 0.4f, LEVEL_HL, 5, 8 },
+	},
+	{
+		{ "FightD_1", 13.0f, 25.0f, 0.4f, LEVEL_L, 12, 8 },
+		{ "FightD_2", 6.0f, 48.0f, 0.5f, LEVEL_HL, 15, 8 },
+		{ "FightD_3", 9.0f, 99.0f, 0.4f, LEVEL_L, 200, 8 },
+		{ "FightD_G", 11.0f, 99.0f, 0.4f, LEVEL_G, 25, 4 },
+		{ "FightD_M", 9.0f, 10.0f, 0.4f, LEVEL_HL, 5, 8 },
+	},
 };
+
+inline const Info& move(int style, int m) { return combos[style][m]; }
+inline const char* guard(int style) {
+	constexpr const char* clips[] = {"FightA_block", "FightB_block", "FightC_block", "FightD_block"};
+	return clips[style];
+}
+inline float muscleFactor(float muscle) { return 1.f + muscle * 0.0005f; }
 constexpr float RANGE = 1.6f;    // RANGES: how close the attacker closes in
 constexpr float REACH = 1.35f;   // the strike sphere (FightSetUpCol) reaches this far in front
 
-inline int hitTicks(int m) { return (int)(k_unarmed[m].hit * 2.0f); }      // 30 fps frames -> 60 Hz ticks
-inline int chainTicks(int m) { return (int)(k_unarmed[m].chain * 2.0f); }
-inline bool knocksDown(int m) { return k_unarmed[m].hitType == 1 || k_unarmed[m].hitType == 2; }
+inline int hitTicks(const Info& mv) { return (int)(mv.hit * 2.0f); }      // 30 fps frames -> 60 Hz ticks
+inline int chainTicks(const Info& mv) { return (int)(mv.chain * 2.0f); }
+inline bool knocksDown(int style, int m) { return move(style,m).hitType == 1 || move(style,m).hitType == 2; }
 // the be-hit anim of a front hit by move m (ANIM_ID_FIGHT_HIT_1 + move)
 inline const char* frontHitClip(int m) { return m == MOVE_HIT_1 ? "HitA_1" : m == MOVE_HIT_2 ? "HitA_2" : m == MOVE_HIT_3 ? "HitA_3" : "HIT_front"; }
 

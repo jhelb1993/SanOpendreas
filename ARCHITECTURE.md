@@ -2543,12 +2543,37 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   At most two peds strike CJ in melee at once (the others square up in FIGHTIDLE), an AI combo chains to the next
   move with 60% odds, 0.7-2 s pauses. CJ always gets up: floor kicks no longer reset the down timer (240 steps cap)
   and a non-fatal hit does not abort the getup. `GTASADS_PEDTEST` ends with an escape run (the attacker loses CJ).
-- **Melee** (`game/melee.h`, melee.dat UNARMED_1 for CJ and the peds): FightA_1/2/3 (+ FightA_G on a body on the
+- **Fitness and saves**. `player::Fitness` counts active running, sprinting, cycling and swimming
+  in 60 Hz ticks. Each 600 active seconds adds 20 to stat 24 (569..1000, 100..176 base HP).
+  Changes preserve mission bonuses and missing HP. Stamina uses separate activity intervals.
+  The DS conditioning model trades 15 fat for up to 10 muscle per 300 weighted seconds
+  (run/cycle 1, swim 2, sprint 3). Hunger consumes fat, then muscle, then HP.
+  SCM stats 21..24 use the same values as the HUD and simulation. GMIS v8 appends
+  `ds::FitnessProgress` before the outer CRC for training, hunger, body stats, both
+  health and armour limits, style and move mask. v2..7 use defaults with caps raised
+  to cover saved HP and armour.
+- **Fighting styles**. R + tap the fist icon cycles Street, Boxing, Kung Fu and Kickboxing.
+  This DS shortcut makes all four available without a gym. R + B guards against frontal melee
+  while standing. The style name appears under the icon while aiming. CJ and scripted peds
+  select melee.dat UNARMED_1..4 via 07FE. The animation store requests fight_b/c/d asynchronously
+  and uses FightA until ready. A combo keeps its style once started. Muscle adds up to 50%
+  to CJ's fist damage (DS approximation). The damage path applies the player factor (0.33),
+  NPC defence and reduced friendly damage before armour. Falls and drowning bypass armour.
+  The DS landing model scales fall damage with downward speed above 12 units/s.
+- **Melee** (`game/melee.h`, default street style): FightA_1/2/3 (+ FightA_G on a body on the
   floor), strike at the move's hit frame, a press during a move queues the next one at its chain frame, damage
   6/9/15/25 (peds x attackStrength). Victims (peds and CJ, CTaskSimpleBeHit): HitA_n of the attacker's move from the
   front, HIT_L/back/R otherwise, the 3rd move knocks down (KO_skid_* + getup / getup_front), FLOOR_hit(_f) when kicked
   down, KO_* death. CJ: `player::meleeHitBy` (ACT_BEHIT / ACT_DOWN / ACT_GETUP / ACT_DEAD, controls locked) with his
   PAIN_A_CARL generic low / high / death voice; `player::isDown()` makes peds kick.
+- **Unarmed lock-on**. Hold R on foot to mark a pedestrian in the camera
+  cone within 6 m and 1.2 m of CJ's elevation. Occupants and pedestrians
+  flagged NoTarget are excluded. Once acquired, the target can move outside
+  the initial cone while remaining in the forward half of the camera view
+  and within range. A uses the usual strike range and checks the
+  marked pedestrian only. Releasing R restores untargeted attacks.
+  DEBUG QUICKTEST with `GTASADS_FISTTEST` logs the target, heading, animation,
+  health and release to `fat:/fisttest.txt`.
 - **Interactions**: `player.cpp` calls `peds::meleeHit` at each move's hit frame (`peds::downedInFront` picks the kick),
   `peds::bulletHit` before `veh::bulletHit` (headshots x3), `peds::gunShot`, `peds::pushPlayer` in collide();
   `veh::pushPed(.., skip, &hit)` per ped (CPed::KillPedWithCar by speed), `peds::explosion` from BlowUpCar. CJ takes ped

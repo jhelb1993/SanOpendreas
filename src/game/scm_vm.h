@@ -1108,6 +1108,15 @@ public:
 	bool saveMenuRequested() const { return m_saveMenuRequested; }
 	void saveMenuShown() { m_saveMenuRequested = false; }
 	const WorldRules& rules() const { return m_rules; }
+	void setFightingStyle(uint8_t style, uint8_t moves) {
+		m_rules.playerCombat.style = style;
+		m_rules.playerCombat.moves = moves;
+	}
+	void resetMissionRules(bool keepStyle = true) {
+		const auto combat = m_rules.playerCombat;
+		m_rules.reset();
+		if (keepStyle) setFightingStyle(combat.style, combat.moves);
+	}
 	void useDetonator() {
 		if (!m_host) return;
 		for (auto& c:effects.charges) if (c.active && c.area==m_host->objectArea()) {
@@ -1240,7 +1249,7 @@ public:
 	// Thread lifecycle
 	int startThread(uint32_t entryIp, uint32_t baseIp = 0, const char* name = "noname", bool isMission = false, int8_t streamSlot = -1);
 	int startMission(uint16_t missionId);
-	void stopAllThreads();
+	void stopAllThreads(bool keepStyle = true);
 	// Prepare a sparse save snapshot without executing MAIN or retaining old threads.
 	bool resetForLoad(bool hasGlobals);
 	void terminateByName(const char* name);

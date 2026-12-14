@@ -167,7 +167,7 @@ void Vm::releaseLocals(Thread& t) {
 
 void Vm::shutdown() {
 	events.indexed = false;
-	stopAllThreads();
+	stopAllThreads(false);
 	m_restarts = {};
 	if (m_file) {
 		fclose(m_file);
@@ -2770,7 +2770,7 @@ void Vm::updateDescents(uint32_t ms) {
 	}
 }
 
-void Vm::stopAllThreads() {
+void Vm::stopAllThreads(bool keepStyle) {
 	leaveBarber();
 	finishFrenzy(Frenzy::Failed);
 	frenzy={};
@@ -2811,7 +2811,7 @@ void Vm::stopAllThreads() {
 	clearShopping();
 	memset(m_bought,0,sizeof m_bought);
 	modelKills={};
-	m_rules.reset();
+	resetMissionRules(keepStyle);
 	memset(m_requestedMods,0,sizeof m_requestedMods);
 	m_minigame = nullptr;
 	memset(m_style,0,sizeof m_style);
@@ -2832,7 +2832,7 @@ void Vm::stopAllThreads() {
 
 bool Vm::resetForLoad(bool hasGlobals) {
 	if (!m_ready || (hasGlobals && !ensureStorage())) return false;
-	stopAllThreads();
+	stopAllThreads(false);
 	memset(events.done,0,sizeof events.done);
 	m_restarts = {};
 	for (const StreamSlot& slot : m_streamSlots)
@@ -4289,7 +4289,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				if (d.actor && m_host) m_host->freezeChar(d.actor,false);
 				d={};
 			}
-			m_rules.reset();
+			resetMissionRules();
 			m_rules.maxWanted = cap;
 		}
 		m_minigame = nullptr;

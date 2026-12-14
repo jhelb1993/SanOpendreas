@@ -556,7 +556,7 @@ void setVehicleBlock(const char* ifp) {
 static bool playName(Slot& sl, const char* name) {
 	if (!s_skel || !name) return false;
 	const int g = groupId();
-	const int blocks[4] = { s_cutsceneBlock, s_vehBlock, g != 0 ? extraBlock(g) : animstore::NO_BLOCK, s_pedBlock };
+	const int blocks[] = { s_cutsceneBlock, s_vehBlock, animstore::fightBlock(name), g != 0 ? extraBlock(g) : animstore::NO_BLOCK, s_pedBlock };
 	for (int b : blocks) {
 		if (!animstore::hasClip(b, name)) continue;
 		animstore::Clip* c = animstore::acquire(b, name);

@@ -39,7 +39,8 @@ static int findSlot(const Set& s, uint32_t h) {
 }
 
 static bool play(Slot& sl, const anim::Skeleton* skel, const char* name) {
-	const int b = pedBlock();
+	const int fight = animstore::fightBlock(name);
+	const int b = fight == animstore::NO_BLOCK ? pedBlock() : fight;
 	if (!skel || !animstore::hasClip(b, name)) return false;
 	animstore::Clip* c = animstore::acquire(b, name);
 	if (c && anim::play(sl.anim, skel, animstore::entry(c))) {

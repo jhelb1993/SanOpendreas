@@ -30,7 +30,7 @@ struct Clip {
 
 // Native block IDs are stable. Script-only slots can be recycled independently.
 static constexpr int SCRIPT_BASE = mem::budget::MAX_ANIM_BLOCKS;
-static constexpr int SCRIPT_COUNT = 8;
+static constexpr int SCRIPT_COUNT = 8 + 3; // room for the three optional gym styles
 static Block s_blocks[SCRIPT_BASE + SCRIPT_COUNT];
 struct Request { char file[32]; uint32_t hash; };
 static Request s_requests[SCRIPT_COUNT];
@@ -138,6 +138,22 @@ void requestScriptBlock(const char* name) {
 	freeSlot->hash = h;
 	memcpy(freeSlot->file, name, len);
 	memcpy(freeSlot->file + len, ".ifp", 5);
+}
+
+static constexpr const char* gyms[] = {"fight_b", "fight_c", "fight_d"};
+
+int readyFightStyle(int style) {
+	if (style < 5 || style > 7) return 0;
+	const char* name = gyms[style - 5];
+	if (scriptBlock(name) != NO_BLOCK) return style - 4;
+	requestScriptBlock(name);
+	return 0;
+}
+
+int fightBlock(const char* clip) {
+	if (!clip || clip[0] != 'F' || strncmp(clip, "Fight", 5) ||
+	    clip[5] < 'B' || clip[5] > 'D' || clip[6] != '_') return NO_BLOCK;
+	return scriptBlock(gyms[clip[5] - 'B']);
 }
 
 void serviceScriptBlocks() {

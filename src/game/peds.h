@@ -75,7 +75,7 @@ void vblank();            // ped model texture uploads
 // (melee::Move) from (x, y, z) facing `heading` reaches `range` m. Standing
 // moves only find standing peds, MOVE_GROUND only peds on the floor. True if a
 // ped took it.
-bool meleeHit(float x, float y, float z, float heading, float range, int weaponType, int move);
+bool meleeHit(float x, float y, float z, float heading, float range, int weaponType, int move, int style);
 // A ped lying on the floor in front (CTaskSimpleFight::FindTargetOnGround).
 bool downedInFront(float x, float y, float z, float heading, float range);
 // CWeapon::DoBulletImpact on peds: the first ped crossed by a -> b takes the
@@ -88,8 +88,8 @@ void gunShot(float x, float y, float z);
 // CExplosion::AddExplosion on peds: thrown and hurt within radius.
 void explosion(float x, float y, float z, float radius, float damage, bool byPlayer = false, bool fire = false, int sourceCar = -1);
 // Auto-aim lock-on: finds closest live ped within cone in front of CJ; returns ped index or -1.
-int findLockTarget(float x, float y, float z, float heading, float maxDist,
-                   float& tx, float& ty, float& tz, float& hpRatio);
+int findLockTarget(float x, float y, float z, float heading, bool fists,
+                   float& tx, float& ty, float& tz, float& hpRatio, int previousPed);
 // Ped vs vehicle bodies, called by peds::update (veh::pushPed per ped).
 // CJ on foot vs the peds: pushes (x, y) out of them. True if touched.
 bool pushPlayer(float& x, float& y, float z, float r);

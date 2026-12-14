@@ -85,6 +85,15 @@ struct RecordV7 {
 	uint32_t crc;
 };
 
+static constexpr uint16_t VERSION_V8 = 8;
+struct RecordV8 {
+	RecordV4 base;
+	ds::PickupProgress pickups;
+	ds::JumpProgress jumps;
+	ds::FitnessProgress fitness;
+	uint32_t crc;
+};
+
 static uint32_t crc32(const void* data, size_t len) {
 	const uint8_t* p = (const uint8_t*)data;
 	uint32_t c = 0xFFFFFFFFu;
@@ -113,7 +122,7 @@ static FILE* openSlot(int slot, const char* mode) {
 ReadStatus read(Progress& out, int slot) {
 	FILE* file = openSlot(slot, "rb");
 	if (!file) return ReadStatus::MISSING;
-	uint8_t buf[sizeof(RecordV7) + 1];
+	uint8_t buf[sizeof(RecordV8) + 1];
 	const size_t n = fread(buf, 1, sizeof buf, file);
 	fclose(file);
 	out = {};
@@ -155,7 +164,8 @@ ReadStatus read(Progress& out, int slot) {
 		}
 		return ReadStatus::OK;
 	}
-	const bool hasJumps = n == sizeof(RecordV7);
+	const bool hasFitness = n == sizeof(RecordV8);
+	const bool hasJumps = hasFitness || n == sizeof(RecordV7);
 	const bool extended = hasJumps || n == sizeof(RecordV6);
 	if (extended || n == sizeof(RecordV4)) {
 		RecordV4 r{};
@@ -167,7 +177,25 @@ ReadStatus read(Progress& out, int slot) {
 			memcpy(out.pickups, buf+sizeof r, sizeof out.pickups);
 			if (hasJumps) memcpy(out.jumps,buf+sizeof r+sizeof(ds::PickupProgress),sizeof out.jumps);
 		}
-		const bool versionOK = extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
+		if (hasFitness) {
+			ds::FitnessProgress f;
+			memcpy(&f, buf + n - 4 - sizeof f, sizeof f);
+			if (!(f.maxHealth >= 1 && f.maxHealth <= 65535 && f.maxArmour >= 0 && f.maxArmour <= 65535 &&
+			      f.fat >= 0 && f.fat <= 1000 && f.muscle >= 0 && f.muscle <= 1000 &&
+			      f.stamina >= 0 && f.stamina <= 1000 && f.healthStat >= 569 && f.healthStat <= 1000 &&
+			      f.training < 36000 && f.conditioning < 18000 && f.ticks[0] < 18000 &&
+			      f.ticks[1] < 18000 && f.ticks[2] < 18000 && f.ticks[3] < 10800))
+				return ReadStatus::INVALID;
+			out.maxHealth = f.maxHealth;
+			out.maxArmour = f.maxArmour;
+			out.fat = f.fat;
+			out.muscle = f.muscle;
+			out.style = f.style;
+			out.moves = f.moves;
+			out.fitness = {f.stamina, f.healthStat, f.hoursHungry, f.training, f.conditioning, {}};
+			memcpy(out.fitness.ticks, f.ticks, sizeof f.ticks);
+		}
+		const bool versionOK = hasFitness ? r.version == VERSION_V8 : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
 		                                : (r.version == VERSION_V4 || r.version == VERSION_V5);
 		if (r.magic != MAGIC || !versionOK || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
@@ -205,10 +233,10 @@ ReadStatus read(Progress& out, int slot) {
 }
 
 bool write(const Progress& progress, int slot) {
-	RecordV7 record{};
+	RecordV8 record{};
 	auto& r = record.base;
 	r.magic = MAGIC;
-	r.version = VERSION_V7;
+	r.version = VERSION_V8;
 	r.highFade = progress.highFade;
 	r.passed = progress.missionsPassed;
 	r.flags = progress.hasState ? 1u : 0u;
@@ -239,6 +267,10 @@ bool write(const Progress& progress, int slot) {
 	memcpy(record.pickups.bits, progress.pickups, sizeof progress.pickups);
 	static_assert(sizeof record.jumps.bits == sizeof progress.jumps);
 	memcpy(record.jumps.bits,progress.jumps,sizeof progress.jumps);
+	const auto& f = progress.fitness;
+	record.fitness = {progress.maxHealth, progress.maxArmour, progress.fat, progress.muscle, f.stamina,
+	                  f.healthStat, f.hoursHungry, f.training, f.conditioning, {}, progress.style, progress.moves, {}};
+	memcpy(record.fitness.ticks, f.ticks, sizeof f.ticks);
 	record.crc = crc32(&record, sizeof record - sizeof record.crc);
 	FILE* file = openSlot(slot, "wb");
 	if (!file) return false;

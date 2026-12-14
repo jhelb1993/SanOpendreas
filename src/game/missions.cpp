@@ -82,6 +82,14 @@ static bool saveToSlot(int slot) {
 	p.clockDay = (uint8_t)player::g_clockDay; p.clockMonth = (uint8_t)player::g_clockMonth;
 	p.health = (uint16_t)(player::g.health > 0.0f ? player::g.health : 100.0f);
 	p.armour = (uint16_t)(player::g.armour > 0.0f ? player::g.armour : 0.0f);
+	const auto& stats = player::g;
+	p.fitness = stats.fitness;
+	p.maxHealth = stats.maxHealth > 0 ? stats.maxHealth : 100;
+	p.maxArmour = stats.maxArmour;
+	p.fat = stats.fat;
+	p.muscle = stats.muscle;
+	p.style = scm_host::vm().rules().playerCombat.style;
+	p.moves = scm_host::vm().rules().playerCombat.moves;
 	p.wantedLevel = (uint8_t)player::g.wantedLevel;
 	entryexits::exportSaveState(p.outsideEntry, p.entryOn, p.entryOff);
 	player::exportWeapons(p.weaponType, p.weaponAmmo, p.equippedSlot);
@@ -139,6 +147,12 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 	player::g.missionRespect = s_passed >= 3 ? 5 : s_passed;
 	player::g.money = progress.money;
 	player::g.highFade = progress.highFade;
+	player::g.fitness = progress.fitness;
+	player::g.maxHealth = progress.maxHealth < progress.health ? progress.health : progress.maxHealth;
+	player::g.maxArmour = progress.maxArmour < progress.armour ? progress.armour : progress.maxArmour;
+	player::setBodyStats(progress.fat, progress.muscle);
+	player::refillSprint();
+	vm.setFightingStyle(progress.style, progress.moves);
 	s_inShop = s_served = false;
 	if (applyPos && progress.hasState) {
 		world::setArea(progress.area);

@@ -13,6 +13,14 @@ typedef int16_t fx16;
 
 #define DS_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
+// GMIS v8. Intervals count 60 Hz ticks, independent of render rate.
+struct FitnessProgress {
+	float maxHealth, maxArmour, fat, muscle, stamina;
+	uint16_t healthStat, hoursHungry, training, conditioning, ticks[4];
+	uint8_t style, moves, reserved[2];
+};
+static_assert(sizeof(FitnessProgress) == 40);
+
 // GMIS v7 stores the 70 stock stunt jump flags in script order.
 struct JumpProgress {
 	uint8_t bits[9], reserved[3];

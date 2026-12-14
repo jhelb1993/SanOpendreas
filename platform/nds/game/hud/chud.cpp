@@ -221,12 +221,21 @@ static const subfb::Sprite& updateWeaponSprite() {
 	return (w.icon && s_weapon.col) ? s_weapon : s_fist;
 }
 
-static void drawWeapon(const subfb::Sprite& s) {
+static int fistStyle() {
+	const int style = scm_host::rules().playerCombat.style;
+	return style >= 5 && style <= 7 ? style : 4;
+}
+
+static void drawWeapon(const subfb::Sprite& s, bool stance) {
 	const player::Weapon& w = player::g.weapon;
 	if (s.col) subfb::blitScaled(s, ICON_X, ICON_Y, ICON_S, ICON_S);
 
 	// ammo: "reserve-clip" (DrawAmmo: totalAmmo-clip - clip), gothic under the icon
-	if (w.txd && w.total >= 0) {
+	if (stance) {
+		static const char* const styles[] = {"Street", "Boxing", "Kung Fu", "Kickboxing"};
+		hudfont::print(hudfont::STYLE_GOTHIC, ICON_X, AMMO_Y, (const GxtChar*)styles[fistStyle()-4],
+		               0.36f, 0.7f, c_lightBlue);
+	} else if (w.txd && w.total >= 0) {
 		char s2[24];
 		snprintf(s2, sizeof s2, "%d-%d", w.total - w.clip, w.clip);
 		hudfont::print(hudfont::STYLE_GOTHIC, ICON_X + ICON_S / 2, AMMO_Y, (const GxtChar*)s2,
@@ -245,7 +254,9 @@ static int drawBars(int hidden) {
 	const int W = RCOL - s_barsX;
 	const int wSmall = W * 62 / 109;
 	int y = HEALTH_Y;
-	const int wh = W * (int)p.maxHealth / 100;
+	// Keep upgraded health inside the region cleared by drawStats.
+	const int width = W * (int)(p.maxHealth > 1000.f ? 1000.f : p.maxHealth) / 100;
+	const int wh = width < RCOL - 100 ? width : RCOL - 100;
 	if (hidden!=Flash::Health) barChart(RCOL - wh, y, wh, BAR_H, p.health * 100.0f / p.maxHealth, c_red);
 	y += BAR_PITCH;
 	if (p.armour > 1.0f) {
@@ -718,13 +729,17 @@ void draw(bool showRadar, bool showZones) {
 	if (scm_host::controlOn() && in.tapped && !p.inVehicle &&
 	    in.touchX >= ICON_X - 4 && in.touchX <= ICON_X + ICON_S + 4 &&
 	    in.touchY >= ICON_Y - 4 && in.touchY <= ICON_Y + ICON_S + 16) {
-		player::cycleWeapon(1);
+		if ((in.held & input::AIM) && p.weaponType == player::WEAPON_UNARMED)
+			scm_host::vm().setFightingStyle(fistStyle() == 7 ? 4 : fistStyle() + 1, 0);
+		else player::cycleWeapon(1);
 		sfx::highlight();
 	}
 	const subfb::Sprite& icon = updateWeaponSprite();
 	u32 sig = mix(mix(mix(0x811C9DC5u, (u32)(uintptr_t)icon.col), (u32)p.weapon.total), (u32)p.weapon.clip);
 	sig = mix(sig, (u32)(uintptr_t)p.weapon.txd);
-	if (dirty(s_weaponBox, sig) && hidden!=Flash::Weapon) drawWeapon(icon);
+	const bool stance = !p.inVehicle && p.weaponType == player::WEAPON_UNARMED && (in.held & input::AIM);
+	sig = mix(sig, stance ? fistStyle() : 0);
+	if (dirty(s_weaponBox, sig) && hidden!=Flash::Weapon) drawWeapon(icon, stance);
 
 	if (repaint.names) {
 		subfb::rect(s_namesBox.x, s_namesBox.y, s_namesBox.w, s_namesBox.h, c_bg);

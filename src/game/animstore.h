@@ -25,6 +25,9 @@ int findBlock(const char* name);     // by DANM block name ("ped", "fat")
 void requestScriptBlock(const char* name);
 void serviceScriptBlocks();
 int scriptBlock(const char* name);
+// Translate SCM styles 4..7 to available combo indices 0..3.
+int readyFightStyle(int style);
+int fightBlock(const char* clip);
 void removeScriptBlock(const char* name);
 void clearScriptBlocks();
 bool hasClip(int block, const char* name);

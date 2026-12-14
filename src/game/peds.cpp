@@ -13,6 +13,7 @@
 #include "game/collision.h"
 #include "game/debugopts.h"
 #include "game/melee.h"
+#include "game/animstore.h"
 #include "game/pedanim.h"
 #include "game/peddata.h"
 #include "game/pedmodel.h"
@@ -74,7 +75,7 @@ struct Ped {
 	uint8_t task, after;          // after: the task a reaction (hit, getup) hands back to
 	uint8_t pedType, female, gang;   // gang: eGangID or 0xFF
 	uint8_t weapon;               // eWeaponType in hand (0 = fists)
-	uint8_t sub, combo;           // ATTACK: 0 approach, 1 strike, 2 recover
+	uint8_t sub, combo, fightStyle;           // ATTACK: 0 approach, 1 strike, 2 recover
 	bool struck, chain, onScreen, poseValid, still, moneyGiven, near;
 	uint8_t signalTicks;
 	scm::ActorStep step;
@@ -736,12 +737,21 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 	static constexpr uint16_t kinds[] = { R::Melee, R::Bullet, R::Collision, R::Explosion, R::Fire };
 	if (kind==DMG_BULLET && p.passengerCar && p.actorState && p.actorState->combat.protectedInCar) return;
 	if (!alive(p) || !p.rules.allows(kinds[kind], attacker == TARGET_PLAYER)) return;
+	// CPedDamageResponseCalculator::AccountForPedDamageStats
+	if (p.stat) dmg *= p.stat->defendWeakness / 20.f;
+	if (kind == DMG_MELEE || kind == DMG_BULLET) {
+		const Ped* source = attacker >= 0 ? pedAt(attacker) : nullptr;
+		if (p.groupSlot && ((attacker == TARGET_PLAYER && p.groupLeader == TARGET_PLAYER) ||
+		    (p.scriptOwned && source && source->groupSlot == p.groupSlot)))
+			dmg = fminf(12.5f, dmg * 0.1f);
+	}
 	if (dmg > 0.f) {
 		const int cause = kind == DMG_CAR ? scm::RunOver : kind == DMG_EXPLOSION ? scm::Blast :
 		                  kind == DMG_FIRE ? int(player::WEAPON_FLAMETHROWER) : weapon;
 		scm_host::pedDamaged(indexOf(p), attacker, sourceCar, attacker == TARGET_PLAYER, cause);
 	}
 	p.health -= p.actorState ? p.actorState->absorb(dmg) : dmg;
+	if (p.health < 1.f) p.health = 0.f;
 	if (p.script.active() && (p.health <= 0 || p.script.interruptible())) {
 		p.script.stop();
 		p.poseValid = false;
@@ -838,8 +848,9 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 
 static void damageTarget(Ped& p, float dmg, DamageKind kind, int move = -1) {
 	if (p.target == TARGET_PLAYER) {
+		if (friendOfPlayer(p)) dmg = fminf(12.5f / 0.33f, dmg * 0.1f);
 		if (kind == DMG_MELEE) {
-			player::meleeHitBy(p.x, p.y, move, dmg, indexOf(p), p.weapon);
+			player::meleeHitBy(p.x, p.y, move, dmg, indexOf(p), p.weapon, p.fightStyle);
 		} else {
 			if (player::g.inVehicle && scm_host::rules().playerCombat.protectedInCar) return;
 			if (scm_host::rules().player.allows(scm::EntityRules::Bullet)) player::takeDamage(dmg, indexOf(p), p.weapon);
@@ -848,7 +859,7 @@ static void damageTarget(Ped& p, float dmg, DamageKind kind, int move = -1) {
 		return;
 	}
 	if (Ped* o = pedAt(p.target))
-		damage(*o, dmg, p.x, p.y, kind, p.weapon, indexOf(p), move >= 0 && melee::knocksDown(move), 0.0f, 0.0f, move);
+		damage(*o, dmg, p.x, p.y, kind, p.weapon, indexOf(p), move >= 0 && melee::knocksDown(p.fightStyle, move), 0.0f, 0.0f, move);
 }
 
 // ----------------------------------------------------------------------------
@@ -1174,16 +1185,17 @@ static void taskStep(Ped& p, int dt) {
 				break;
 			}
 			p.sub = 1;
+			p.fightStyle = p.actorState ? animstore::readyFightStyle(p.actorState->combat.style) : 0;
 			p.combo = down ? int(melee::MOVE_GROUND) : p.actorState ? p.actorState->combat.firstMove() : 0;
 			p.struck = false;
 			p.t = 0;
 		}
 		if (p.sub == 1) {
-			const melee::Info& mv = melee::k_unarmed[p.combo];
+			const melee::Info& mv = melee::move(p.fightStyle, p.combo);
 			pedmove::turn(p.heading, want, DT * (float)dt, true);
 			oneShot(p, mv.clip, false, true, dt);
 			const int at = pedanim::time(p.anim, mv.clip);
-			if (!p.struck && at >= melee::hitTicks(p.combo)) {
+			if (!p.struck && at >= melee::hitTicks(mv)) {
 				p.struck = true;
 				// CalcMoveCommand's random attack: an AI combo often stops short
 				p.chain = irand(5) < 3;
@@ -1197,7 +1209,7 @@ static void taskStep(Ped& p, int dt) {
 			}
 			const bool ended = clipDone(p, mv.clip);
 			const bool more = p.combo < melee::MOVE_HIT_3 && !down && d < melee::RANGE && p.chain;
-			if (p.struck && more && (at >= melee::chainTicks(p.combo) || ended)) {
+			if (p.struck && more && (at >= melee::chainTicks(mv) || ended)) {
 				p.combo++;
 				p.struck = false;
 				p.t = 0;
@@ -2415,7 +2427,10 @@ static Ped* strikeTarget(float x, float y, float z, float heading, float range, 
 	const float fx = -fsin(heading), fy = fcos(heading);
 	Ped* best = nullptr;
 	float bestD = range;
+	// A marked pedestrian still has to be in the normal strike volume.
+	const int locked = player::g.weaponType == player::WEAPON_UNARMED ? player::aimLock().ped : -1;
 	for (int i = 0; i < MAX; i++) {
+		if (locked >= 0 && i != locked) continue;
 		Ped* p = pedAt(i);
 		if (!p || !alive(*p) || isDown(*p) != ground || fabsf(p->z - z) > 1.2f) continue;
 		// a body on the floor lies about 0.8 m from its origin along its fall
@@ -2432,16 +2447,16 @@ bool downedInFront(float x, float y, float z, float heading, float range) {
 	return strikeTarget(x, y, z, heading, range + 0.3f, true) != nullptr;
 }
 
-bool meleeHit(float x, float y, float z, float heading, float range, int weaponType, int move) {
+bool meleeHit(float x, float y, float z, float heading, float range, int weaponType, int move, int style) {
 	const bool ground = move == melee::MOVE_GROUND;
 	Ped* best = strikeTarget(x, y, z, heading, ground ? range + 0.3f : range, ground);
 	if (!best) return false;
 	// melee.dat damage for fists, weapon.dat's for melee weapons (their own
 	// combos are not ported: the fist moves carry them)
 	const bool fists = weaponType == player::WEAPON_UNARMED || weaponType == player::WEAPON_BRASSKNUCKLE;
-	float dmg = fists ? (float)melee::k_unarmed[move].damage : weaponDamage(weaponType);
+	float dmg = fists ? (float)melee::move(style, move).damage * melee::muscleFactor(player::g.muscle) : weaponDamage(weaponType);
 	if (weaponType == player::WEAPON_BRASSKNUCKLE) dmg *= 1.5f;
-	const bool knock = melee::knocksDown(move) || (!fists && !ground && !irand(3));
+	const bool knock = melee::knocksDown(style, move) || (!fists && !ground && !irand(3));
 	damage(*best, dmg, x, y, DMG_MELEE, weaponType, TARGET_PLAYER, knock, 0.0f, 0.0f, move);
 	return true;
 }
@@ -3008,8 +3023,9 @@ void explosion(float x, float y, float z, float radius, float dmg, bool byPlayer
 	gunShotFrom(x, y, TARGET_NONE);
 }
 
-int findLockTarget(float x, float y, float z, float heading, float maxDist,
-                   float& tx, float& ty, float& tz, float& hpRatio) {
+int findLockTarget(float x, float y, float z, float heading, bool fists,
+                   float& tx, float& ty, float& tz, float& hpRatio, int previousPed) {
+	const float maxDist = fists ? 6.f : 25.f;
 	const float fx = -fsin(heading), fy = fcos(heading);
 	int best = -1;
 	float bestScore = 1e9f;
@@ -3017,18 +3033,22 @@ int findLockTarget(float x, float y, float z, float heading, float maxDist,
 		const Ped* p = pedAt(i);
 		if (!p || !alive(*p) || (p->rules.flags & scm::EntityRules::NoTarget)) continue;
 		const float dx = p->x - x, dy = p->y - y, dz = p->z - z;
-		if (fabsf(dz) > 6.0f) continue;
+		if (fists && p->passengerCar) continue;
+		if (fabsf(dz) > (fists ? 1.2f : 6.0f)) continue;
 		const float d2 = dx * dx + dy * dy;
 		if (d2 < 0.25f || d2 > maxDist * maxDist) continue;
 		const float d = hw_sqrtf(d2);
 		const float dot = (dx * fx + dy * fy) / d;
-		if (dot < 0.72f) continue;
+		// At arm's length a small sidestep can cross the acquisition cone.
+		// Keep the selected pedestrian until they leave the forward half-plane.
+		if (dot < (i == previousPed ? 0.f : 0.72f)) continue;
 		const float score = d * (1.4f - dot) * (p->actorState && p->actorState->combat.priority ? .5f : 1.f);
-		if (score < bestScore) {
+		if (i == previousPed || score < bestScore) {
 			bestScore = score;
 			best = i;
 			tx = p->x; ty = p->y; tz = p->z + 1.15f;
 			hpRatio = p->health > 100.0f ? 1.0f : p->health < 0.0f ? 0.0f : p->health * 0.01f;
+			if (i == previousPed) break;
 		}
 	}
 	return best;

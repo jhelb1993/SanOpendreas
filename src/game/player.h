@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine/types.h"
+#include "game/fitness.h"
 
 #include "game/text/gxt.h"
 
@@ -64,6 +65,8 @@ struct Weapon {
 };
 
 struct State {
+	Fitness fitness;
+	bool blocking;
 	float x, y, z;
 	float heading;        // radians, 0 = north, clockwise
 	float speed;          // world units/sec -> radar zoom
@@ -152,7 +155,7 @@ void takeDamage(float damage, int attacker = -1, int cause = -1);
 // a ped at (fx, fy): damage, the be-hit anim (HitA_n from the front, HIT_L /
 // back / R), knock-down + getup on the combo's last move, FLOOR_hit while down,
 // CJ's pain voice; death (KO_*) when it empties the health.
-void meleeHitBy(float fx, float fy, int move, float damage, int attacker = -1, int cause = -1);
+void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int cause, int style);
 bool isDown();   // knocked down / getting up / dead: peds kick instead of punching
 void bust();     // CTaskSimpleArrestPed: arrested by police -> BUSTED banner + police respawn
 bool isBusted();
