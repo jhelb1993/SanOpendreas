@@ -14,16 +14,38 @@
 namespace scm_host {
 int starts;
 struct StoryHost : scm::Host {
-	int reps=0;
+	int reps=0,foodModel=0,stick=0,button=0;
+	float spent=0;
+	bool marked=false;
+	int addSphere(float, float, float, float) override {
+		if (!foodModel) return 0;
+		assert(!marked);
+		marked=true;
+		return 123;
+	}
+	void removeSphere(int h) override {
+		assert(h==123 && marked);
+		marked=false;
+	}
+	bool isButtonPressed(int,int id) override { return button==id; }
+	void readSticks(int,int32_t&,int32_t& y,int32_t&,int32_t&) override { y=stick; }
+	int getPlayerHealth() override { return int(player::g.health); }
+	void setPlayerHealth(int hp) override { player::g.health=hp; }
+	void eatShopMeal(int hp,bool calories) override {
+		player::eatMeal(hp);
+		if (calories) setFloatStat(21,player::g.fat+hp);
+	}
 	bool animationLoaded(const char*) override { return true; }
 	void playAnimation(int h,const scm::Animation& a) override {
+		if (!strcmp(a.block,"food")) { assert(h==1 && a.name[0]); return; }
 		assert(h==1 && a.ms==800 && a.name[0] && a.block[0]);
 		++reps;
 	}
 	float getFloatStat(int id) override {
-		return id==21 ? player::g.fat : id==22 ? player::g.fitness.stamina : id==23 ? player::g.muscle : 0;
+		return id==20 ? spent : id==21 ? player::g.fat : id==22 ? player::g.fitness.stamina : id==23 ? player::g.muscle : 0;
 	}
 	void setFloatStat(int id,float v) override {
+		if (id==20) spent=v;
 		if (id<21 || id>23) return;
 		(id==21 ? player::g.fat : id==22 ? player::g.fitness.stamina : player::g.muscle)=v<0 ? 0 : v;
 	}
@@ -34,6 +56,11 @@ struct StoryHost : scm::Host {
 	bool modelReady=true;
 	bool prepareVendor(int) override { return modelReady; }
 	int createVendor(int, int model, float x, float y, float z) override {
+		if (model==155 || model==167 || model==205) {
+			assert(!foodModel && x>370 && x<380 && y>-120 && y<0 && z>1000 && z<1001);
+			foodModel=model;
+			return 102;
+		}
 		assert(!barber && x>414 && x<422 && y<-17 && y>-80 && z>1000 && z<1001);
 		barber=model;
 		return 101;
@@ -86,7 +113,7 @@ struct StoryHost : scm::Host {
 		boarded = true;
 	}
 	int passengerCar(int id) override { return id == 100 && boarded ? 1 : 0; }
-	void deleteChar(int id) override { if (id==101) barber=0; else rider = boarded = false; }
+	void deleteChar(int id) override { if (id==102) foodModel=0; else if (id==101) barber=0; else rider = boarded = false; }
 	void deleteCar(int) override { car = driving = false; }
 	void onMissionCleanup() override { ++cleanups; control = true; }
 } story;
@@ -120,7 +147,11 @@ bool isBusted() { return false; }
 bool canStartMission() { return g.health>0; }
 int vehicleId() { return driving() ? 1 : -1; }
 int meals;
-void eatMeal(float health) { assert(health == 40.f); ++meals; }
+void eatMeal(float health) {
+	g.fitness.hoursHungry=0;
+	g.health=g.health+health>g.maxHealth ? g.maxHealth : g.health+health;
+	++meals;
+}
 void respawn() {}
 void placeOnGround() {}
 void leaveVehicleNow() { g.inVehicle = false; }
@@ -434,6 +465,83 @@ static void testGyms() {
 	puts("Three gym circuits, stock stat opcodes, style grants and save reload passed");
 }
 
+static void testDining() {
+	auto& vm=scm_host::vm();
+	auto& host=scm_host::story;
+	auto& g=player::g;
+	vm.setHost(&host);
+	assert(missions::loadSlot(0));
+	auto tick=[&](int button=0,int stick=0) {
+		host.button=button; host.stick=stick;
+		vm.update(33,128);
+		missions::update();
+	};
+	auto visit=[&](const char* door,int area,int model) {
+		assert(missions::entryAllowed(door,0,0));
+		entryexits::outside=door;
+		world::setArea(area);
+		g.money=100; g.health=40; g.fat=12; g.fitness.hoursHungry=50;
+		player::teleport(360.f,-8.f,1000.f,0);
+		missions::update();
+		const auto& r=vm.dining();
+		assert(host.foodModel==model && r.actor==102 && !vm.isStreamedScriptLoaded(29));
+		assert(!vm.activePanel() && host.marked);
+		player::teleport(r.counter[0],r.counter[1],r.counter[2],0);
+		missions::update(true);
+		assert(vm.activePanel() && vm.activePanel()->selected==0 && !host.marked);
+		tick();
+	};
+	auto leave=[&]() {
+		world::setArea(0);
+		entryexits::outside="";
+		missions::update();
+		assert(!vm.dining().branch && !vm.activePanel() && !host.foodModel);
+	};
+	g.money=0;
+	g.health=60;
+	g.fitness.hoursHungry=50;
+	assert(vm.ryderMeal() && g.health==100 && !g.fitness.hoursHungry && !g.money && !host.spent);
+	visit("fdpiza",5,155);
+	g.money=1;
+	tick(16);
+	assert(vm.dining().broke && g.money==1 && g.health==40 && g.fitness.hoursHungry==50 && g.fat==12);
+	g.money=5;
+	tick(0,128); tick(); tick(16); tick(16);
+	assert(g.money==0 && g.health==80 && g.fitness.hoursHungry==0 && g.fat==52 && host.spent==5);
+	assert(vm.dining().meals==1);
+	tick(17);
+	assert(!vm.activePanel());
+	g.x+=3;
+	missions::update();
+	assert(host.marked);
+	leave();
+	assert(!host.marked);
+	visit("fdchick",9,167);
+	tick(0,-128); tick(); tick(16);
+	assert(g.money==90 && g.health==80 && g.fat==12 && host.spent==15);
+	assert(missions::saveSlot(6) && missions::loadSlot(6));
+	assert(!vm.activePanel() && !host.foodModel && g.health==80 && g.fat==12 && !g.fitness.hoursHungry);
+	leave();
+	visit("fdburg",10,205);
+	assert(vm.mealPrice(scm::Vm::Burger,3)==5);
+	for (int i=0;i<11;++i) {
+		for (int j=0;j<12;++j) vm.update(100,128);
+		tick(); tick(16);
+		assert(vm.dining().meals==i+1);
+		if (i==9) assert(g.health==g.maxHealth && g.fat==212);
+	}
+	assert(vm.dining().full && !vm.activePanel() && g.health==30 && g.fat==12 && g.money==78);
+	missions::update(true);
+	assert(!vm.activePanel());
+	leave();
+	visit("fdpiza",5,155);
+	assert(vm.startMission(12)>=0 && !vm.activePanel() && !host.foodModel);
+	assert(missions::loadSlot(0));
+	leave();
+	vm.setHost(nullptr);
+	puts("Restaurant vendors, menus, spending, nutrition, overeating and cleanup passed");
+}
+
 static void checkRestored() {
 	auto& vm = scm_host::vm();
 	assert(vm.stats().activeThreads == 0 && !vm.thread(0)->active);
@@ -482,6 +590,7 @@ int main(int argc, char** argv) {
 	completePrologue();
 	testRyder();
 	testGyms();
+	testDining();
 	assert(vm.openFile("game:/data/script/main.scm") && !vm.globalSpace());
 	save::Progress p{};
 	p.missionsPassed = 2; p.money = 4567; p.hasState = true;

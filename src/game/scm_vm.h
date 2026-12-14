@@ -1109,7 +1109,7 @@ public:
 	void saveMenuShown() { m_saveMenuRequested = false; }
 	const WorldRules& rules() const { return m_rules; }
 	enum class GymSet : uint8_t { Weights, Treadmill, Bench, Bike, Lesson };
-	bool gymAvailable() const {
+	bool shopAvailable() const {
 		return m_ready && m_host && !m_missionRunning && !hasForegroundThreads() &&
 		       !m_barber.branch && !(m_hasMissionFlag && globalInt(m_missionFlagOff));
 	}
@@ -1194,6 +1194,7 @@ public:
 		if (kind == Parent::Object && h > 0)
 			for (auto& a : m_spots) if (a.object == h) clearSpot(a);
 		if (kind==Parent::Char && m_barber.actor==h) m_barber.actor=0;
+		if (kind==Parent::Char && m_restaurant.actor==h) m_restaurant.actor=0;
 		if (kind==Parent::Char && events.brainThread>=0) {
 			auto& t=m_threads[events.brainThread];
 			if (t.mapScript==Thread::FoodVendor && t.locals[2].i==h) {
@@ -1246,6 +1247,27 @@ public:
 	bool indexEventBatch(int batch, uint8_t* buf, size_t size);
 	bool indexPickups(uint8_t* scratch, size_t size);
 	bool usedObjectName(int32_t negModelId, char out[25]);
+
+	// FOODBRAINS branches use the original switch order.
+	enum Restaurant : uint8_t { Outside, Pizza, Chicken, Burger };
+	struct Dining {
+		Restaurant branch=Outside;
+		int actor=0, model=0, marker=0, panel=0;
+		float counter[3]{};
+		uint32_t nextOrder=0, retry=0;
+		int initialHealth=0;
+		float initialFat=0;
+		uint8_t meals=0;
+		bool requested=false, broke=false, full=false;
+	};
+	const Dining& dining() const { return m_restaurant; }
+	void visitRestaurant(Restaurant branch);
+	void leaveRestaurant();
+	void orderFood(bool near, bool interact);
+	const ShopItem* meal(Restaurant branch,int row) const;
+	int mealPrice(Restaurant branch,int row) const;
+	bool ryderMeal();
+	void leaveServices() { leaveRestaurant(); leaveBarber(); }
 
 	// BARB owns the shop setup. The DS controller owns interaction and payment.
 	struct BarberVisit {
@@ -1534,6 +1556,8 @@ private:
 	uint8_t m_menuKeys = 0;
 	const ShopItem* shopItem(uint32_t id) const;
 	void buyItem(const ShopItem& item, bool sponsored=false);
+	Dining m_restaurant{};
+	void closeFoodMenu();
 	BarberVisit m_barber{};
 	const Shop* barberShop() const;
 	const ShopItem* haircutItem(bool fade) const;

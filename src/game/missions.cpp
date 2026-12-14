@@ -286,6 +286,7 @@ static void target() {
 
 void init() {
 	leaveGym();
+	scm_host::vm().leaveRestaurant();
 	s_passed = s_objective = 0;
 	player::g.missionRespect = 0;
 	player::g.highFade = s_inShop = s_served = false;
@@ -340,6 +341,10 @@ bool newGame() { return s_newGame; }
 uint8_t objective() { return s_objective; }
 const char* title() {
 	if (!s_ready) return "SCM NOT AVAILABLE";
+	const auto branch=scm_host::vm().dining().branch;
+	if (branch==scm::Vm::Pizza) return "Well Stacked Pizza";
+	if (branch==scm::Vm::Chicken) return "Cluckin' Bell";
+	if (branch==scm::Vm::Burger) return "Burger Shot";
 	if (gym.branch) return gym.complete ? "STYLE LEARNED" : drills[gym.stage].label;
 	return s_passed == 0 ? "IN THE BEGINNING" : s_passed == 1 ? "BIG SMOKE" : s_passed == 2 ? "RYDER" : "SWEET";
 }
@@ -355,10 +360,34 @@ static bool atService() {
 	return nearService({visit.chair[0],visit.chair[1],visit.chair[2]});
 }
 
+static scm::Vm::Restaurant restaurant(const char* name) {
+	if (!strncmp(name,"fdpiza",8)) return scm::Vm::Pizza;
+	if (!strncmp(name,"fdchick",8)) return scm::Vm::Chicken;
+	if (!strncmp(name,"fdburg",8)) return scm::Vm::Burger;
+	return scm::Vm::Outside;
+}
+
+static scm::Vm::Restaurant restaurantBranch() {
+	const int area=world::area();
+	if ((area!=5 && area!=9 && area!=10) || entryexits::busy() || player::g.inVehicle ||
+	    player::g.health<=0 || player::isBusted() || !scm_host::vm().shopAvailable()) return scm::Vm::Outside;
+	char name[8]{};
+	float pos[4];
+	entryexits::describe(entryexits::playerEntry(),name,pos);
+	const auto branch=restaurant(name);
+	static constexpr int areas[]={0,5,9,10};
+	return areas[branch]==area ? branch : scm::Vm::Outside;
+}
+
+static bool atCounter() {
+	const auto& r=scm_host::vm().dining();
+	return nearService({r.counter[0],r.counter[1],r.counter[2]});
+}
+
 static int gymBranch() {
 	const int area=world::area();
 	if (area<5 || area>7 || entryexits::busy() || player::g.inVehicle ||
-	    player::g.health<=0 || player::isBusted() || !scm_host::vm().gymAvailable()) return 0;
+	    player::g.health<=0 || player::isBusted() || !scm_host::vm().shopAvailable()) return 0;
 	char name[8]{};
 	float pos[4];
 	entryexits::describe(entryexits::playerEntry(),name,pos);
@@ -440,11 +469,19 @@ static int barberBranch() {
 // shopping.dat HIGHFAD and PIZHEAL. Ryder covers the cost if CJ is broke.
 static int servicePrice() {
 	if (s_objective == HAIRCUT) return player::g.highFade ? 0 : scm_host::vm().haircutPrice(true);
-	return 10;
+	return scm_host::vm().mealPrice(scm::Vm::Pizza,3);
 }
 
 const char* instruction() {
 	if (!s_ready) return "Check main.scm";
+	const auto& r=scm_host::vm().dining();
+	if (r.branch) {
+		if (!r.model || (r.actor && scm_host::host().isCharDead(r.actor))) return "Counter closed";
+		if (r.full) return "Too much food!";
+		if (!r.actor) return "Waiting for server";
+		if (!atCounter()) return "Go to the counter";
+		return "Y  Order food";
+	}
 	if (gym.branch) {
 		static const char* const styles[]={"Boxing","Kung Fu","Kickboxing"};
 		if (gym.complete) return styles[gym.branch-1];
@@ -494,6 +531,7 @@ const char* instruction() {
 }
 
 bool entryAllowed(const char* name, float, float) {
+	if (s_ready && s_passed>=3 && restaurant(name)) return true;
 	if (s_ready && s_passed>=3 && !strncmp(name,"gym",3) && name[3]>='1' && name[3]<='3' && !name[4]) return true;
 	return s_ready && s_passed >= 2 && !strncmp(name, "carls", 8);
 }
@@ -657,11 +695,7 @@ static void updateRyder(bool interact) {
 		} else if (s_inShop && !s_served && interact && atService()) {
 			if (s_objective==HAIRCUT) {
 				if (!vm.haircut(true,true)) break;
-			} else {
-				const int price=servicePrice();
-				if (player::g.money>=price) player::g.money-=price;
-				player::eatMeal(40.f);
-			}
+			} else if (!vm.ryderMeal()) break;
 			s_served = true;
 			sfx::select_();
 			target();
@@ -688,6 +722,12 @@ void update(bool interact) {
 	if (s_passed>2) {
 		auto& vm=scm_host::vm();
 		const auto& visit=vm.barber();
+		// Release the old till before creating a marker in a shared area.
+		const auto food=restaurantBranch();
+		if (vm.dining().branch && food!=vm.dining().branch) {
+			vm.leaveRestaurant();
+			target();
+		}
 		const int branch=barberBranch();
 		if (visit.branch!=branch || (s_inShop && !branch)) {
 			s_inShop=branch!=0;
@@ -705,6 +745,18 @@ void update(bool interact) {
 				const auto& spot=gyms[room-1];
 				s_ring=scm_host::host().addSphere(spot.x,spot.y,spot.z,1.5f);
 			}
+		}
+		if (food) {
+			if (food!=vm.dining().branch) {
+				vm.visitRestaurant(food);
+				radar::clearBlip(BLIP);
+			}
+			const auto& r=vm.dining();
+			const bool wasOpen=r.panel!=0;
+			const auto meals=r.meals;
+			vm.orderFood(atCounter(),interact && player::canStartMission() && scm_host::controlOn());
+			if (meals!=r.meals || wasOpen!=bool(r.panel)) sfx::select_();
+			return;
 		}
 		if (room) { updateGym(interact); return; }
 		if (!visit.branch) return;

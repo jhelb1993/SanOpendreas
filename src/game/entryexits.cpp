@@ -417,8 +417,10 @@ bool update() {
 			world::clearDoorAnimation();
 			// The exterior population and interior preloads compete for the
 			// same STREAM blocks. Release before changing area, while faded.
-			if (barberDoor()) {
-				scm_host::vm().leaveBarber();
+			const char* name=s_outside>=0 ? s_entries[s_outside].name : "";
+			if (barberDoor() || !strncmp(name,"fdpiza",8) || !strncmp(name,"fdchick",8) ||
+			    !strncmp(name,"fdburg",8)) {
+				scm_host::vm().leaveServices();
 				peds::suspendForShop();
 			}
 			world::setArea(s_dstArea);

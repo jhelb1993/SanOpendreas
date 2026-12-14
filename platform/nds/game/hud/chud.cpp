@@ -822,14 +822,15 @@ void draw(bool showRadar, bool showZones) {
 	// Hold the clock for the DS equivalent of CPad's vital stats action.
 	if (vital) {
 		subfb::rect(2, 82, 116, 94, c_black);
-		const char* labels[] = {"RESPECT", "STAMINA", "MUSCLE", "FAT"};
-		const float values[] = {scm_host::host().totalRespect(), scm_host::host().getFloatStat(22), p.muscle, p.fat};
-		for (int i = 0; i < 4; ++i) {
-			const int y = 84 + i * 23;
+		const char* labels[] = {"RESPECT", "STAMINA", "MUSCLE", "FAT", "FULLNESS"};
+		const float values[] = {scm_host::host().totalRespect(), p.fitness.stamina, p.muscle, p.fat,
+		                        p.fitness.hoursHungry>=48 ? 0.f : (48-p.fitness.hoursHungry)*(1000.f/48)};
+		for (int i = 0; i < 5; ++i) {
+			const int y = 83 + i * 18;
 			hudfont::print(hudfont::STYLE_GOTHIC, 9, y, (const GxtChar*)labels[i], .45f, .65f, c_lightGray);
-			subfb::rect(9, y + 14, 100, 4, c_lightGray);
+			subfb::rect(9, y + 13, 100, 3, c_lightGray);
 			const int width = values[i] >= 1000 ? 100 : values[i] > 0 ? (int)(values[i] / 10) : 0;
-			if (width) subfb::rect(9, y + 14, width, 4, c_gold);
+			if (width) subfb::rect(9, y + 13, width, 3, i==4 && width<=10 ? c_red : c_gold);
 		}
 	}
 	// Big WASTED / BUSTED / MISSION PASSED! banner overlay on bottom screen

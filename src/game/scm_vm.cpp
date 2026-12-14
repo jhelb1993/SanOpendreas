@@ -1090,7 +1090,7 @@ int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool
 int Vm::startMission(uint16_t missionId) {
 	const uint32_t off = missionOffset(missionId);
 	if (!off || off >= m_hdr.fileSize) return -1;
-	leaveBarber();
+	leaveServices();
 	finishBrain();
 	return startThread(off, off, "mission", true);
 }
@@ -2771,7 +2771,7 @@ void Vm::updateDescents(uint32_t ms) {
 }
 
 void Vm::stopAllThreads(bool keepStyle) {
-	leaveBarber();
+	leaveServices();
 	finishFrenzy(Frenzy::Failed);
 	frenzy={};
 	for (auto& d:descents) {
@@ -11393,7 +11393,7 @@ Param* Vm::gymGlobal(Thread& t, uint16_t off) {
 // scratch globals, menus and pad timing. Validate every instruction before
 // dispatch, and never run the intervening jumps or evict another stream.
 bool Vm::gymReward(GymSet set, int branch) {
-	if (!gymAvailable() || branch<1 || branch>3 || set>GymSet::Lesson) return false;
+	if (!shopAvailable() || branch<1 || branch>3 || set>GymSet::Lesson) return false;
 	int slot=0;
 	while (slot<MAX_STREAM_SLOTS && m_streamSlots[slot].data) ++slot;
 	if (slot==MAX_STREAM_SLOTS) return false;
@@ -11461,6 +11461,161 @@ bool Vm::gymReward(GymSet set, int branch) {
 	}
 	m_streamSlots[slot]={-1,0,nullptr,false};
 	return !t.faulted && (t.ip==size || (set!=GymSet::Lesson && t.locals[21].f<1.f && t.ip+9==size));
+}
+
+// PSHOP (FOODBRAINS). Run only the branch's five SET_LVAR_FLOATs and
+// SET_LVAR_INT_TO_CONSTANT. The native visit owns the vendor and the menu.
+void Vm::visitRestaurant(Restaurant branch) {
+	if (branch==m_restaurant.branch) return;
+	leaveRestaurant();
+	if (branch<Pizza || branch>Burger || !shopAvailable()) return;
+	auto& r=m_restaurant;
+	r.branch=branch;
+	constexpr int script=29;
+	const bool borrowed=!isStreamedScriptLoaded(script);
+	if (!loadStreamedScript(script)) return;
+	const int slot=findStreamSlot(script);
+	const auto& code=m_streamSlots[slot];
+	uint32_t hash=2166136261u;
+	if (code.size>=552)
+		for (unsigned i=0;i<552;++i) hash=(hash^code.data[i])*16777619u;
+	if (hash==0xc7a06f91u) {
+		Thread t{};
+		t.streamSlot=slot;
+		t.ip=81+157*(branch-1);
+		t.locals=t.inlineLocals;
+		t.localCount=MAX_LOCAL_VARS+MAX_TIMERS;
+		t.active=true;
+		bool traced=false;
+		for (int i=0;i<6;++i) if (stepThread(t,traced)!=0 || t.faulted) break;
+		if (!t.faulted && t.locals[11].i>0) {
+			r.model=t.locals[11].i;
+			for (int i=0;i<3;++i) r.counter[i]=t.locals[3+i].f;
+			r.counter[1]-=2.f; // customer side of the south-facing till
+		}
+	}
+	if (borrowed) unloadStreamedScript(script);
+}
+
+void Vm::closeFoodMenu() {
+	auto& r=m_restaurant;
+	if (r.panel) {
+		deletePanel(findPanel(r.panel));
+		r.panel=0;
+		m_menuKeys=0;
+	}
+}
+
+void Vm::leaveRestaurant() {
+	if (!m_restaurant.branch) return;
+	closeFoodMenu();
+	const auto previous=m_restaurant;
+	m_restaurant={};
+	if (!m_host) return;
+	if (previous.marker) m_host->removeSphere(previous.marker);
+	if (previous.actor) m_host->deleteChar(previous.actor);
+	if (previous.requested) m_host->removeAnimation("food");
+}
+
+const ShopItem* Vm::meal(Restaurant branch,int row) const {
+	static constexpr const char* names[]={"fdpiza","fdchick","fdburg"};
+	if (branch<Pizza || branch>Burger || unsigned(row)>=4) return nullptr;
+	for (const auto& shop:shops) {
+		if (!eqNoCase(shop.name,names[branch-1]) || row>=shop.count) continue;
+		const auto& item=shopItems[shopStock[shop.start+row]];
+		if (item.kind==ShopItem::Meal || item.kind==ShopItem::Calories) return &item;
+	}
+	return nullptr;
+}
+
+int Vm::mealPrice(Restaurant branch,int row) const {
+	const auto* item=meal(branch,row);
+	return item ? priceOf(*item) : -1;
+}
+
+bool Vm::ryderMeal() {
+	const auto* item=meal(Pizza,3);
+	if (!item || !m_host) return false;
+	buyItem(*item,m_host->getMoney()<priceOf(*item));
+	return true;
+}
+
+void Vm::orderFood(bool near, bool interact) {
+	auto& r=m_restaurant;
+	if (!r.branch || !m_host || !r.model || r.full) return;
+	if (!shopAvailable()) { leaveRestaurant(); return; }
+	if (!r.actor) {
+		closeFoodMenu();
+		if (r.retry && int32_t(m_timeMs-r.retry)<0) return;
+		r.retry=m_timeMs+250;
+		if (!m_host->prepareVendor(r.model)) return;
+		r.actor=m_host->createVendor(4,r.model,r.counter[0],r.counter[1]+2.f,r.counter[2]);
+		if (!r.actor) return;
+		m_host->setCharHeading(r.actor,180.f);
+		if (!m_host->animationLoaded("food")) {
+			m_host->requestAnimation("food");
+			r.requested=true;
+		}
+	}
+	const bool closed=m_host->isCharDead(r.actor);
+	if ((near || closed) && r.marker) {
+		m_host->removeSphere(r.marker);
+		r.marker=0;
+	}
+	if (!near || closed) {
+		closeFoodMenu();
+		if (!closed && !r.marker) r.marker=m_host->addSphere(r.counter[0],r.counter[1],r.counter[2],1.5f);
+		return;
+	}
+	if (!r.panel) {
+		if (!interact || activePanel()) return;
+		auto* p=createPanel();
+		if (!p) return;
+		m_host->setPlayerHeading(0.f);
+		r.panel=p->handle;
+		p->interactive=p->background=true;
+		p->count=1;
+		for (int i=0;i<4;++i)
+			if (const auto* item=meal(r.branch,i)) memcpy(p->columns[0].cells[i].key,item->label,8);
+		p->refresh();
+		m_menuKeys=16; // require a fresh A press after opening
+		r.broke=false;
+		return;
+	}
+	auto* p=findPanel(r.panel);
+	if (!p || p!=activePanel() || m_host->isButtonPressed(0,17)) { closeFoodMenu(); return; }
+	const int row=p->accepted;
+	p->accepted=-1;
+	if (r.broke && m_host->getMoney()>=mealPrice(r.branch,p->selected)) r.broke=false;
+	if (row<0 || (r.nextOrder && int32_t(m_timeMs-r.nextOrder)<0)) return;
+	const auto* item=meal(r.branch,row);
+	if (!item) return;
+	r.broke=m_host->getMoney()<priceOf(*item);
+	if (r.broke) return;
+	if (!r.meals) {
+		r.initialHealth=m_host->getPlayerHealth();
+		r.initialFat=m_host->getFloatStat(21);
+	}
+	buyItem(*item);
+	r.nextOrder=m_timeMs+1100;
+	// JFUD: the eleventh purchase restores pre-meal fat and costs health.
+	if (++r.meals==11) {
+		r.full=true;
+		m_host->setFloatStat(21,r.initialFat);
+		m_host->setCharHealth(1,r.initialHealth>20 ? r.initialHealth-10 : 10);
+		closeFoodMenu();
+	}
+	if (m_host->animationLoaded("food")) {
+		static constexpr const char* clips[]={"EAT_Pizza","EAT_Chicken","EAT_Burger"};
+		Animation a{};
+		strcpy(a.name,r.full ? "EAT_Vomit_P" : clips[r.branch-1]);
+		strcpy(a.block,"food");
+		a.task=0x0605;
+		a.ms=r.full ? 3000 : 1100;
+		a.blend=8;
+		a.lockX=a.lockY=true;
+		m_host->playAnimation(1,a);
+	}
 }
 
 } // namespace scm

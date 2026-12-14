@@ -773,6 +773,27 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   ($50 at all three branches) have DS textures. Free roam requires a live
   barber and offers the other style once per visit if stocked. The stock
   menu, chair sequences, camera and voice playback are still pending.
+- **Restaurants after Ryder**. Match the exterior door and area together
+  (FDPIZA/5, FDCHICK/9, FDBURG/10). The gym shares area 5 with the pizzeria.
+  `Vm::visitRestaurant` verifies the first 552 bytes of FOODBRAINS (stream 29)
+  and runs the six local assignments for the selected PSHOP branch. The
+  register position and vendor model come from the local archive.
+  The visit requests a vendor asynchronously and marks a point two metres
+  south of the register. The marker hides in ordering range. The DS controller handles ordering in place of
+  JFUD's camera, tray choreography and ambient queue.
+  Press Y at the counter to open a four-row interactive SCM panel. D-pad
+  selects, A buys and B closes. The lower screen shows GXT meal labels,
+  effective prices, HP, fat, cash and time since the last meal. The same
+  CShopping purchase path as 0790 charges the player and records spending.
+  The healthy item gives 40 HP without adding fat. Meals reset hunger, and
+  holding the HUD clock shows remaining fullness over the 48-hour interval.
+  On the eleventh purchase in one visit CJ vomits, returns to the starting
+  fat value and loses 10 HP relative to the first order, with a 10 HP floor.
+  Changing area, mission preemption and loading release the vendor, marker,
+  borrowed animation block and panel. The Ryder stop retains its one-button
+  healthy meal with sponsorship if funds are short.
+  `GTASADS_DININGTEST` with a post-Ryder QUICKTEST SD profile logs the
+  three restaurant visits and purchase results to `gtasads_dining.txt`.
 - Named map points share the 16 slots and bind to a visible, live script
   object in the same area. One actor reserves the object and becomes its
   user on arrival within 1.5 units. Disabling the point releases its user.
