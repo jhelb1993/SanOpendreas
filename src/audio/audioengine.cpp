@@ -3,6 +3,8 @@
 #include <nds.h>
 #include <stdio.h>
 
+#include "assets/ds_formats.h"
+#include "mem/mem.h"
 #include "audio/aeambience.h"
 #include "audio/aeaudio.h"
 #include "audio/aebankloader.h"
@@ -11,10 +13,13 @@
 #include "audio/aeradio.h"
 #include "audio/aesoundmanager.h"
 #include "audio/aestream.h"
+#include "audio/aevehicleaudio.h"
 #include "audio/aeweaponaudio.h"
 #include "audio/aeweatheraudio.h"
 #include "audio/audiozones.h"
 #include "game/menu/menu.h"
+#include "game/scm_host.h"
+#include "game/sfx.h"
 #include "game/player.h"
 #include "hud/hud.h"
 #include "platform/timing.h"
@@ -56,6 +61,118 @@ void init() {
 	ae::loadEventVolumes();
 }
 
+static bool s_enabled = true;
+bool enabled() { return s_enabled; }
+
+static void queueGameSounds() {
+	aeped::preload();
+	aeweather::preload();
+	aeweapon::prepare(player::g.weaponType);
+}
+
+// CAECutsceneTrackManager::PreloadBeatTrack. Script IDs index gBeatTrackLookup,
+// while DSST keeps the original TrakLkup.dat indices.
+static constexpr uint8_t beatTracks[] = {180,175,178,179,177,175,175,175,175,176,184,183,182,181};
+static struct {
+	uint32_t track, duration, elapsed, last;
+	ds::BeatRow* rows;
+	int count, next;
+	bool playing, paused, audible;
+} beat;
+
+void stopBeat() {
+	if (beat.audible && aestream::track() == beat.track) aestream::stop();
+	mem::free(beat.rows);
+	beat = {};
+}
+
+void preloadBeat(int id) {
+	stopBeat();
+	if ((unsigned)id >= sizeof beatTracks / sizeof beatTracks[0]) return;
+	beat.track = beatTracks[id];
+	beat.duration = aestream::beatDurationMs(beat.track);
+	if (!beat.duration) return;
+	char path[48];
+	snprintf(path, sizeof path, "game:/audio/streams/%lu.dbet", (unsigned long)beat.track);
+	FILE* file = fopen(path, "rb");
+	if (!file) return;
+	ds::BeatHeader h{};
+	if (fread(&h, sizeof h, 1, file) == 1 && h.magic == DS_FOURCC('D','B','E','T') &&
+	    h.version == 1 && h.count && h.count <= 1000) {
+		beat.rows = (ds::BeatRow*)mem::alloc(h.count * sizeof(ds::BeatRow), mem::TAG_AUDIO);
+		if (beat.rows && fread(beat.rows, sizeof(ds::BeatRow), h.count, file) == h.count)
+			beat.count = h.count;
+	}
+	fclose(file);
+}
+
+// CAEAudioHardware::GetBeatInfo, offset zero is the next marker.
+void beatProximity(int offset, int& time, int& type, int& index) {
+	time = type = 0;
+	index = -1;
+	if (!beat.playing || offset < -10 || offset >= 10) return;
+	while (beat.next < beat.count && beat.rows[beat.next].timeMs < (int)beat.elapsed) ++beat.next;
+	const int i = beat.next + offset;
+	if (i < 0 || i >= beat.count) return;
+	index = i;
+	type = beat.rows[i].type;
+	time = beat.rows[i].timeMs - (int)beat.elapsed;
+}
+
+int beatStatus() { return beat.playing ? 3 : beat.track ? 2 : 0; }
+
+void playBeat() {
+	if (!beat.track || beat.playing) return;
+	if (!beat.duration) { stopBeat(); return; }
+	beat.playing = true;
+	beat.last = timing::vblanks();
+	if (enabled() && s_game) {
+		aeradio::reset();
+		aeambience::reset();
+		aestream::setFreqFactor(1.f);
+		beat.audible = aestream::play(beat.track, 0.f, false, false);
+		if (beat.audible && beat.paused) aestream::freeze(true);
+	}
+}
+
+void pauseBeat(bool paused) { beat.paused = paused; }
+
+static bool serviceBeat(bool menu) {
+	if (!beat.playing) return false;
+	const uint32_t now = timing::vblanks();
+	const uint32_t delta = now - beat.last;
+	beat.last = now;
+	if (beat.audible && aestream::track() != beat.track) { stopBeat(); return false; }
+	if (beat.audible) {
+		aestream::freeze(menu || beat.paused);
+		beat.elapsed = aestream::playTimeMs();
+	} else if (!menu && !beat.paused) {
+		// Keep script timing running even with Sounds off.
+		beat.elapsed += delta * 1000 / 60;
+	}
+	if (beat.elapsed >= beat.duration) { stopBeat(); return false; }
+	return beat.audible;
+}
+
+void setEnabled(bool on) {
+	if (s_enabled == on) return;
+	s_enabled = on;
+	if (!on) {
+		beat.audible = false;
+		aeweather::reset();
+		aeambience::reset();
+		aeradio::reset();
+		aesound::cancelAll();
+		aeveh::resetSounds();
+		aestream::releaseRing();
+		aebank::releaseSamples();
+		s_stats.serviceUs = 0;
+	} else {
+		sfx::queueMenuSounds();
+		if (s_game) queueGameSounds();
+	}
+}
+
 // CAudioEngine::InitialisePostLoading: everything the first in-game frame
 // plays is resident before the loading screen goes away
 bool initGameStep() {
@@ -63,9 +180,7 @@ bool initGameStep() {
 	case 0: aeped::loadSurfaceAudio(); break;
 	case 1: audiozones::load(); break;
 	case 2:
-		aeped::preload();
-		aeweather::preload();
-		aeweapon::prepare(player::g.weaponType);
+		if (enabled()) queueGameSounds();
 		break;
 	case 3:
 		aebank::service(6000);
@@ -74,7 +189,7 @@ bool initGameStep() {
 		         (unsigned long)(aebank::stats().bytes >> 10));
 		break;
 	case 4:
-		aestream::reserve();
+		if (enabled()) aestream::reserve();
 		return aeradio::initStep();
 	default: return true;
 	}
@@ -86,6 +201,7 @@ void setGameActive(bool on) {
 	if (s_game == on) return;
 	s_game = on;
 	if (!on) {
+		stopBeat();
 		aeweather::reset();
 		aeambience::reset();
 		aeradio::reset();
@@ -115,10 +231,14 @@ static void updateListener() {
 
 void service() {
 	if (!s_init) return;
-	const u32 t0 = timing::ticks();
-	aesound::setEffectsVolume(FrontEndMenuManager.m_nSfxVolume);
-	aestream::setMusicVolume(FrontEndMenuManager.m_nRadioVolume);
 	const bool paused = s_game && FrontEndMenuManager.m_bMenuActive;
+	const bool music = serviceBeat(paused);
+	if (!enabled()) return;
+	const u32 t0 = timing::ticks();
+	const auto& fx=scm_host::rules().presentation;
+	const int fade=s_game && !paused ? scm_host::vm().fade().alpha : 0;
+	aesound::setEffectsVolume(fx.musicVolume(FrontEndMenuManager.m_nSfxVolume,fade));
+	aestream::setMusicVolume(fx.musicVolume(FrontEndMenuManager.m_nRadioVolume,fade));
 	aesound::setPaused(paused);
 	if (s_game) {
 		updateListener();
@@ -126,7 +246,7 @@ void service() {
 			audiozones::update(false, player::g.x, player::g.y, s_listenerZ);
 			aeweather::service();
 		}
-		if (!aeradio::service(paused, paused && FrontEndMenuManager.radioPreviewActive())) aeambience::service(paused);
+		if (!music && !aeradio::service(paused, paused && FrontEndMenuManager.radioPreviewActive())) aeambience::service(paused);
 	}
 	aebank::service(s_game ? 1500 : 4000);
 	aesound::service();

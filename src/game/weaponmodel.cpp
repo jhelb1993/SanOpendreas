@@ -1,3 +1,5 @@
+#include "game/particles.h"
+#include "game/scm_host.h"
 #include "game/weaponmodel.h"
 
 #include <math.h>
@@ -92,6 +94,7 @@ struct Tracer {
 struct Projectile {
 	bool active;
 	ProjKind kind;
+	uint8_t type;
 	float pos[3], vel[3];
 	uint16_t fuse; // ticks remaining (60 Hz)
 };
@@ -368,6 +371,7 @@ void drawShadow(float x, float y, float z, float halfW, float halfL, float headi
 }
 
 void addBlood(float x, float y, float z) {
+	if (!particles::enabled) return;
 	int slot = 0;
 	for (int i = 0; i < MAX_PUFFS; i++) {
 		if (!s_puffs[i].life) { slot = i; break; }
@@ -377,6 +381,7 @@ void addBlood(float x, float y, float z) {
 }
 
 void addSplash(float x, float y, float z) {
+	if (!particles::enabled) return;
 	int slot = 0;
 	for (int i = 0; i < MAX_PUFFS; i++) {
 		if (!s_puffs[i].life) { slot = i; break; }
@@ -408,7 +413,7 @@ static void spawnFire(float x, float y, float z) {
 	s_fires[slot] = { { x, y, z }, 240 };
 }
 
-void spawnExplosion(float x, float y, float z, float radius, float damage) {
+void spawnExplosion(float x, float y, float z, float radius, float damage, bool sound, bool byPlayer) {
 	int slot = 0;
 	for (int i = 0; i < MAX_BLASTS; i++) {
 		if (!s_blasts[i].life) { slot = i; break; }
@@ -422,19 +427,22 @@ void spawnExplosion(float x, float y, float z, float radius, float damage) {
 	sp.x = x; sp.y = y; sp.z = z;
 	sp.volume = 0.0f;
 	sp.rollOff = 4.0f;
-	aesound::play(sp);
+	if (sound) aesound::play(sp);
 	// Physical blast damage on peds, vehicles & player
-	peds::explosion(x, y, z, radius, damage);
-	veh::explosion(x, y, z, radius, damage);
+	peds::explosion(x, y, z, radius, damage, byPlayer);
+	auto& host = scm_host::host();
+	host.objects.blast(x, y, z, radius, damage, host.objectArea(), byPlayer);
+	if (byPlayer) scm_host::vm().effects.recordExplosion(x,y,z,0,host.objectArea());
+	veh::explosion(x, y, z, radius, damage, byPlayer);
 	const float dx = player::g.x - x, dy = player::g.y - y, dz = player::g.z - z;
 	const float d = sqrtf(dx * dx + dy * dy + dz * dz);
-	if (d < radius && player::g.health > 0.0f) {
-		player::takeDamage(damage * 0.55f * (1.0f - d / radius));
+	if (d < radius && player::g.health > 0.0f && scm_host::rules().player.allows(scm::EntityRules::Explosion, byPlayer)) {
+		player::takeDamage(damage * 0.55f * (1.0f - d / radius), -1, scm::Blast);
 	}
-	player::registerCrime(player::CRIME_DAMAGED_PED);
+	if (byPlayer) player::registerCrime(player::CRIME_DAMAGED_PED);
 }
 
-void spawnProjectile(ProjKind kind, const float pos[3], const float vel[3]) {
+void spawnProjectile(ProjKind kind, const float pos[3], const float vel[3], int type) {
 	int slot = 0;
 	for (int i = 0; i < MAX_PROJ; i++) {
 		if (!s_proj[i].active) { slot = i; break; }
@@ -443,12 +451,14 @@ void spawnProjectile(ProjKind kind, const float pos[3], const float vel[3]) {
 	Projectile& p = s_proj[slot];
 	p.active = true;
 	p.kind = kind;
+	p.type = type;
 	memcpy(p.pos, pos, 12);
 	memcpy(p.vel, vel, 12);
 	p.fuse = kind == PROJ_GRENADE ? 130 : kind == PROJ_MOLOTOV ? 180 : 210;
 }
 
-void addSpray(const float pos[3], const float dir[3], bool isFlame) {
+static void addPuff(const float pos[3], const float dir[3], bool isFlame) {
+	if (!particles::visible(isFlame)) return;
 	int slot = 0;
 	for (int i = 0; i < MAX_PUFFS; i++) {
 		if (!s_puffs[i].life) { slot = i; break; }
@@ -462,15 +472,34 @@ void addSpray(const float pos[3], const float dir[3], bool isFlame) {
 	pf.vel[2] = dir[2] * spd + (isFlame ? 0.8f : 0.2f);
 	pf.life = isFlame ? 18 : 14;
 	pf.kind = isFlame ? 1 : 0;
+}
+
+void addSpray(const float pos[3], const float dir[3], int type) {
+	addPuff(pos, dir, type == player::WEAPON_FLAMETHROWER);
 	// Short-range cone damage on peds
 	float b[3] = { pos[0] + dir[0] * 4.2f, pos[1] + dir[1] * 4.2f, pos[2] + dir[2] * 4.2f };
-	peds::bulletHit(pos, b, isFlame ? player::WEAPON_FLAMETHROWER : player::WEAPON_SPRAYCAN);
+	if (type == player::WEAPON_EXTINGUISHER) {
+		col::Hit hit{};
+		const float reach = col::available() && col::castSegment(pos,b,hit) ? hit.t * 4.2f : 4.2f;
+		auto& effects = scm_host::vm().effects;
+		for (float d = 0.7f; d <= reach; d += 1.0f)
+			effects.extinguish(pos[0]+dir[0]*d,pos[1]+dir[1]*d,pos[2]+dir[2]*d,1.45f,world::area());
+		return;
+	}
+	peds::bulletHit(pos, b, type);
 }
 
 void setLockTarget(bool active, float x, float y, float z, float hpRatio) {
 	s_lock.active = active;
 	s_lock.pos[0] = x; s_lock.pos[1] = y; s_lock.pos[2] = z;
 	s_lock.hpRatio = hpRatio;
+}
+
+int countFires(const scm::FireRegion& r) {
+	int count=0;
+	for (const auto& f : s_fires)
+		if (f.life && r.contains(f.pos[0],f.pos[1],f.pos[2])) ++count;
+	return count;
 }
 
 void update() {
@@ -485,13 +514,26 @@ void update() {
 		for (int k = 0; k < 3; k++) pf.pos[k] += pf.vel[k] * DT;
 		pf.vel[2] += pf.kind == 1 ? 1.8f * DT : pf.kind >= 2 ? -4.5f * DT : 0.2f * DT;
 	}
+	static unsigned fireStep;
+	if (++fireStep % 16 == 0 && scm_host::rules().player.allows(scm::EntityRules::Fire, true)) {
+		for (const auto& s : scm_host::vm().effects.slots) {
+			if (s.kind != scm::WorldEffects::Fire || !s.playing || s.area != world::area()) continue;
+			const float dx = player::g.x-s.x, dy = player::g.y-s.y;
+			const float r = 0.9f + 0.3f*s.size;
+			if (dx*dx + dy*dy < r*r && fabsf(player::g.z-s.z) < 1.8f) {
+				player::takeDamage(5.0f,-1,player::WEAPON_FLAMETHROWER);
+				break;
+			}
+		}
+	}
 	for (FirePool& f : s_fires) {
 		if (!f.life) continue;
 		f.life--;
 		if ((f.life & 15) == 0) {
-			peds::explosion(f.pos[0], f.pos[1], f.pos[2], 2.4f, 12.0f);
+			peds::explosion(f.pos[0], f.pos[1], f.pos[2], 2.4f, 12.0f, true, true);
 			const float dx = player::g.x - f.pos[0], dy = player::g.y - f.pos[1], dz = player::g.z - f.pos[2];
-			if (dx * dx + dy * dy < 2.1f * 2.1f && fabsf(dz) < 1.8f) player::takeDamage(5.0f);
+			if (dx * dx + dy * dy < 2.1f * 2.1f && fabsf(dz) < 1.8f &&
+			    scm_host::rules().player.allows(scm::EntityRules::Fire, true)) player::takeDamage(5.0f, -1, player::WEAPON_FLAMETHROWER);
 		}
 	}
 	for (Projectile& p : s_proj) {
@@ -506,8 +548,8 @@ void update() {
 		bool hitWorld = col::available() && col::castSegment(p.pos, next, h);
 		if (p.kind == PROJ_ROCKET) {
 			float segB[3] = { next[0], next[1], next[2] };
-			const bool hitPed = peds::bulletHit(p.pos, segB, player::WEAPON_RLAUNCHER);
-			const bool hitVeh = veh::bulletHit(p.pos, segB, 120.0f);
+			const bool hitPed = peds::bulletHit(p.pos, segB, p.type);
+			const bool hitVeh = veh::bulletHit(p.pos, segB, 120.0f, p.type);
 			if (hitWorld || hitPed || hitVeh || --p.fuse == 0) {
 				const float ex = hitWorld ? h.x : segB[0];
 				const float ey = hitWorld ? h.y : segB[1];
@@ -519,7 +561,7 @@ void update() {
 			// Rocket exhaust trail puff
 			if ((p.fuse & 1) == 0) {
 				const float back[3] = { -p.vel[0] * 0.05f, -p.vel[1] * 0.05f, -p.vel[2] * 0.05f };
-				addSpray(p.pos, back, true);
+				addPuff(p.pos, back, true);
 			}
 			memcpy(p.pos, next, 12);
 		} else if (p.kind == PROJ_MOLOTOV) {
@@ -661,7 +703,7 @@ void drawEffects(float ox, float oy, float oz, float yaw, float pitch) {
 			drawGlowSprite(p.pos[0] - ox, p.pos[2] - oz, -(p.pos[1] - oy),
 			               p.kind == PROJ_ROCKET ? 0.55f : 0.28f, col, 31, R, U, glow, id++);
 		}
-		for (const Blast& b : s_blasts) {
+		if (particles::flames) for (const Blast& b : s_blasts) {
 			if (!b.life) continue;
 			const float progress = 1.0f - (float)b.life / (float)b.maxLife;
 			const float sz = 1.2f + progress * (b.radius * 0.7f);
@@ -669,14 +711,86 @@ void drawEffects(float ox, float oy, float oz, float yaw, float pitch) {
 			const u16 col = progress < 0.35f ? RGB15(31, 31, 20) : RGB15(31, 14, 2);
 			drawGlowSprite(b.pos[0] - ox, b.pos[2] - oz + 0.5f, -(b.pos[1] - oy), sz, col, alpha, R, U, glow, id++);
 		}
-		for (const FirePool& f : s_fires) {
+		using Fx = scm::WorldEffects;
+		auto& effects = scm_host::vm().effects;
+		effects.drawn = 0;
+		const auto* puff = sky::puffTexture();
+		auto sprite=[&](const Fx::Corona& c,int alpha,const tex::Texture* texture,
+		                const float* right,const float* up) {
+			if (effects.drawn>=32 || alpha<=0) return;
+			const float x=c.x-ox, y=c.z-oz, z=oy-c.y;
+			if (!(x*x+y*y+z*z<=25.f*25.f)) return;
+			drawGlowSprite(x,y,z,c.size,RGB15(c.r>>3,c.g>>3,c.b>>3),alpha,right,up,texture,id++);
+			++effects.drawn;
+		};
+		for (const auto& c:effects.charges) if (c.active && c.area==world::area()) {
+			const auto* v=veh::get(c.vehicle);
+			if (c.vehicle>=0 && (!v || !v->inArea(world::area()))) continue;
+			sprite({v ? v->pos[0] : c.x,v ? v->pos[1] : c.y,(v ? v->pos[2]+1.f : c.z)+.1f,
+			        .13f,240,66,22},24,glow,R,U);
+		}
+		for (int i=0; i<effects.coronaCount; ++i) sprite(effects.coronas[i],26,glow,R,U);
+		for (const auto& c:effects.fades)
+			if (c.alpha && c.area==world::area()) sprite(c.sprite,c.alpha/10,glow,R,U);
+		for (int i=0; i<effects.shadowCount; ++i) {
+			const auto& sh=effects.shadows[i];
+			const float sn=sinf(sh.angle), cs=cosf(sh.angle);
+			const float right[]={cs*.5f,0,-sn*.5f}, up[]={-sn,0,-cs};
+			auto c=sh.sprite;
+			c.z+=.03f;
+			sprite(c,sh.alpha>>3,glow,right,up);
+		}
+		for (const auto& s : effects.slots) {
+			if (effects.drawn>=32) break;
+			const bool flame = s.kind == Fx::Fire || s.kind == Fx::Flame;
+			if (!particles::visible(flame)) continue;
+			if ((!s.playing && !s.remaining) || (s.area!=13 && s.area!=world::area())) continue;
+			float x = s.x-ox, y = s.z-oz, z = oy-s.y;
+			if (!s.unbounded && x*x+y*y+z*z > 65.f*65.f) continue;
+			const int index=int(&s-effects.slots);
+			const unsigned phase = (effects.clock/32 + index*9) & 31;
+			const float rise = phase * (1.f/32);
+			if (s.kind==Fx::Oil) {
+				static constexpr float east[]={1,0,0},north[]={0,0,-1};
+				sprite({s.x,s.y,s.z+.02f,.9f,22,22,28},24,puff ? puff : glow,east,north);
+				continue;
+			}
+			const bool soft = s.kind == Fx::Smoke || s.kind == Fx::Dust;
+			const u16 color = flame ? RGB15(31,14,2) : s.kind == Fx::Water ? RGB15(15,26,31) :
+			                  s.kind == Fx::Spark ? RGB15(31,29,13) :
+			                  s.kind == Fx::Smoke ? RGB15(13,13,14) : RGB15(24,21,16);
+			const float size = flame ? 1.f + 0.35f*s.size + (phase&3)*0.08f :
+			                   soft ? 0.6f + rise : s.kind == Fx::Water ? 0.65f : 0.32f;
+			int alpha = soft ? 19 - int(phase/2) : 26;
+			if (s.remaining && s.remaining < 300) alpha = alpha*s.remaining/300;
+			const float travel=flame ? size*.4f : rise*1.6f;
+			const float* d=index>=Fx::Count ? effects.bindings[index-Fx::Count].drift : nullptr;
+			if (d && (d[0] || d[1] || d[2])) {
+				x+=d[0]*travel; y+=d[2]*travel; z-=d[1]*travel;
+			} else y+=travel;
+			drawGlowSprite(x,y,z,size,color,alpha,
+			               R,U,soft && puff ? puff : glow,id++);
+			++effects.drawn;
+		}
+		if (particles::enabled) for (const auto& p:effects.puffs) {
+			if (!p.life || p.area!=world::area()) continue;
+			static constexpr float east[]={1,0,0}, north[]={0,0,-1};
+			if (p.type==Fx::Puff::Bird) {
+				const float wing[]={U[0]*.28f,U[1]*.28f,U[2]*.28f};
+				sprite(p.sprite,28,glow,R,wing);
+				continue;
+			}
+			const bool flat=p.type==Fx::Puff::Stain;
+			sprite(p.sprite,(p.alpha>>3)*p.life/p.duration,puff ? puff : glow,flat ? east : R,flat ? north : U);
+		}
+		if (particles::flames) for (const FirePool& f : s_fires) {
 			if (!f.life) continue;
 			const float flicker = 0.85f + 0.25f * (float)((f.life * 7) & 3) * 0.33f;
 			drawGlowSprite(f.pos[0] - ox, f.pos[2] - oz + 0.45f, -(f.pos[1] - oy),
 			               1.5f * flicker, RGB15(31, 16, 2), 26, R, U, glow, id++);
 		}
 		for (const Puff& pf : s_puffs) {
-			if (!pf.life) continue;
+			if (!pf.life || !particles::visible(pf.kind==1)) continue;
 			const u16 col = pf.kind == 1 ? RGB15(31, 18, 4) :
 			                pf.kind == 2 ? RGB15(26, 2, 2) :
 			                pf.kind == 3 ? RGB15(22, 29, 31) : RGB15(20, 30, 24);
@@ -720,6 +834,10 @@ void drawEffects(float ox, float oy, float oz, float yaw, float pitch) {
 
 int loadedWeapon() { return s_list ? s_curType : player::WEAPON_UNARMED; }
 int activeTracers() { int n = 0; for (const Tracer& tr : s_tracers) n += tr.life > 0; return n; }
+bool projectileIn(const scm::FireRegion& box) {
+	for (const auto& p:s_proj) if (p.active && box.contains(p.pos[0],p.pos[1],p.pos[2])) return true;
+	return false;
+}
 int activeProjectiles() { int n = 0; for (const Projectile& p : s_proj) n += p.active; return n; }
 int activeExplosions() { int n = 0; for (const Blast& b : s_blasts) n += b.life > 0; return n; }
 

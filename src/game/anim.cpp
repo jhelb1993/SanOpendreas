@@ -233,6 +233,25 @@ static Sequence rootSeq(const Player& p, const Skeleton* m) {
 
 // --- public -----------------------------------------------------------------
 
+// Rigid props use the first IFP sequence, including rotation-only clips.
+int objectDuration(Clip clip) {
+	if (!clip || !anim_backend::count(clip)) return 0;
+	const Sequence s = anim_backend::first(clip);
+	const int frames = usableFrames(s);
+	if (!frames) return 0;
+	const int last = keyTime(anim_backend::keys(s), frames - 1, anim_backend::keyStride(s));
+	return last > 0 ? last : 1;
+}
+
+bool objectPose(Clip clip, int32_t time, s32 pos[3], s32 quat[4]) {
+	if (!objectDuration(clip)) return false;
+	const Sequence s = anim_backend::first(clip);
+	if (!sampleTrans(s, time, pos)) pos[0] = pos[1] = pos[2] = 0;
+	uint8_t cursor = 0;
+	seqRot(s, cursor, time, quat);
+	return true;
+}
+
 bool clipRootPose(Clip clip, int32_t time, s32 pos[3], s32 quat[4]) {
 	if (!clip || !anim_backend::count(clip)) return false;
 	const Sequence s = anim_backend::first(clip);
@@ -356,6 +375,24 @@ void sampleLocal(const Skeleton* m, Player& p, Local* out) {
 			L.t[0] = m->bindLocal[n * 12 + 9];
 			L.t[1] = m->bindLocal[n * 12 + 10];
 			L.t[2] = m->bindLocal[n * 12 + 11];
+		}
+	}
+}
+
+void overlayRotations(const Skeleton* m, Player& p, Local** poses, int count, int weight) {
+	for (int i = 0; i < m->numBones; ++i) {
+		if (!p.nodeSeq[i]) continue;
+		s32 q[4];
+		seqRot(p.nodeSeq[i], p.cursor[i], p.time, q);
+		for (int j = 0; j < count; ++j) {
+			s32* dst = poses[j][i].q;
+			if (weight == 4096) { memcpy(dst, q, sizeof q); continue; }
+			s32 dot = 0;
+			for (int c = 0; c < 4; ++c) dot += dst[c] * q[c];
+			for (int c = 0; c < 4; ++c) {
+				const s32 target = dot < 0 ? -q[c] : q[c];
+				dst[c] += ((target - dst[c]) * weight) >> 12;
+			}
 		}
 	}
 }

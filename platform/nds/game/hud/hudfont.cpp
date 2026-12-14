@@ -1,4 +1,5 @@
 #include "game/hud/hudfont.h"
+#include "game/scm_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,6 +215,94 @@ static void codeColor(char ch, u8& r, u8& g, u8& b) {
 	};
 	for (auto& e : m)
 		if (e.c == ch) { r = e.r; g = e.g; b = e.b; return; }
+}
+
+// SCM positions use the original 640x480 canvas. Keep the glyphs inside the
+// coverage cache limits even for oversized title text.
+// Report virtual 640-wide script units. Match printScript's font mapping,
+// scale cap and colour codes, taking the longest explicit line.
+int scriptWidth(const scm::TextStyle& s, const char* text) {
+	if (!s_ok || !(s.width > 0)) return 0;
+	const Style st = s.font == 2 ? STYLE_MENU : s.font == 3 ? STYLE_PRICEDOWN : STYLE_GOTHIC;
+	const float sw = s.width >= 1.875f ? 1.875f : s.width;
+	float longest=0, line=0;
+	for (const auto* p=(const u8*)text; *p; ++p) {
+		if (*p=='~' && p[1] && p[2]=='~') {
+			if (p[1]=='n' || p[1]=='N') line=0;
+			p+=2;
+		} else if (*p=='\n') line=0;
+		else {
+			line += s.proportional ? prop(st,remap(st,*p-32),sw) : 20.f*sw;
+			if (line > longest) longest=line;
+		}
+	}
+	return (int)(longest+.5f);
+}
+
+void printScript(const scm::TextDraw& line, const char* source, int fade) {
+	const auto& s = line.style;
+	if (!s_ok || !(line.x >= -640 && line.x <= 1280 && line.y >= -480 && line.y < 480) ||
+	    !(s.width > 0 && s.height > 0)) return;
+	const int opacity = s.beforeFade ? 31 - fade : 31;
+	const u8 alpha = s.colour.a * opacity / 31;
+	if (!alpha) return;
+	const u8 dropAlpha = s.drop.a * opacity / 31;
+	const u16 drop = subfb::rgb(s.drop.r, s.drop.g, s.drop.b);
+	const int edge = s.edge ? (s.edge > 2 ? 2 : 1) : 0;
+	const int shadow = s.shadow ? (s.shadow > 2 ? 2 : 1) : 0;
+	const Style st = s.font == 2 ? STYLE_MENU : s.font == 3 ? STYLE_PRICEDOWN : STYLE_GOTHIC;
+	const int fi = texOf(st);
+	const float sw = s.width >= 1.875f ? 0.75f : s.width * 0.4f;
+	const float sh = s.height >= 4.f ? 1.4f : s.height * 0.35f;
+	const int x = (int)(line.x * 0.4f);
+	int y = (int)(line.y * 0.4f);
+	const int height = (int)(20.f * sh);
+	const float limit = s.centre ? s.centreSize : s.right ? line.x : s.wrap - line.x;
+	const float maxWidth = limit > 0 && limit < 640 ? limit * 0.4f : 256.f;
+	auto advance = [&](u8 ch) { return s.proportional ? prop(st, remap(st, ch - 32), sw) : 20.f * sw; };
+	char text[128];
+	line.format(source, text, sizeof text);
+	u8 r = s.colour.r, g = s.colour.g, b = s.colour.b;
+	const auto* start = (const u8*)text;
+	while (*start && y < subfb::H) {
+		const u8 *end = start, *space = nullptr;
+		float width = 0, atSpace = 0;
+		int spaces = 0, beforeSpace = 0;
+		while (*end && *end != '\n') {
+			if (*end == '~' && end[1] && end[2] == '~') { end += 3; continue; }
+			if (*end == ' ') { space = end; atSpace = width; beforeSpace = spaces++; }
+			const float next = width + advance(*end);
+			if (next > maxWidth && width > 0) {
+				if (space) { end = space; width = atSpace; spaces = beforeSpace; }
+				break;
+			}
+			width = next;
+			++end;
+		}
+		const bool justify = s.justify && !s.right && !s.centre && spaces && *end && *end != '\n';
+		const float extra = justify ? (maxWidth - width) / spaces : 0.f;
+		float px = s.centre ? x - width * 0.5f : s.right ? x - width : x;
+		if (s.background && width > 0)
+			subfb::rectBlend((int)px - 2, y, (int)(justify ? maxWidth : width) + 4, height, subfb::rgb(0,0,0), alpha / 2);
+		for (const u8* p = start; p < end; ++p) {
+			if (*p == '~' && end - p >= 3 && p[2] == '~') {
+				codeColor((char)p[1], r, g, b);
+				p += 2;
+				continue;
+			}
+			if (*p == ' ') px += extra;
+			else if (px >= -32 && px < subfb::W) {
+				const u8 id = remap(st, *p - 32);
+				if (shadow && dropAlpha) glyph(fi, id, (int)px + shadow, y + shadow, sw, sh, drop, 0, dropAlpha, 0);
+				if (edge && dropAlpha) glyph(fi, id, (int)px, y, sw, sh, drop, drop, dropAlpha, edge);
+				glyph(fi, id, (int)px, y, sw, sh, subfb::rgb(r,g,b), 0, alpha, 0);
+			}
+			px += advance(*p);
+		}
+		start = end + (*end == '\n');
+		while (*start == ' ') ++start;
+		y += height + 1;
+	}
 }
 
 static float pass(Style st, int x, int y, const GxtChar* s, float sw, float sh,

@@ -21,6 +21,12 @@ int openFile(const char* path);
 // A named animation in the target's archive (DS: anim.dspk, PC: originals).
 int openArchive(const char* entry);
 int findBlock(const char* name);     // by DANM block name ("ped", "fat")
+// SCM requests are idempotent. Service at most one archive directory per frame.
+void requestScriptBlock(const char* name);
+void serviceScriptBlocks();
+int scriptBlock(const char* name);
+void removeScriptBlock(const char* name);
+void clearScriptBlocks();
 bool hasClip(int block, const char* name);
 
 struct Clip;

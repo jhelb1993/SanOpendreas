@@ -116,6 +116,10 @@ int worldpack_encode(const worldpack_input *input, uint8_t **output, size_t *len
         put16(p + 32, v->switch_flags);
         put16(p + 34, v->linked);
         put16(p + 36, v->area);
+        if (v->ipl) {
+            put16(out + 4, 7);
+            put16(p + 38, v->ipl);
+        }
     }
     uint64_t offset = data_offset;
     for (size_t i = 0; i < input->model_count; ++i) {

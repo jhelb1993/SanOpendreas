@@ -28,7 +28,9 @@ struct Near {
 	int16_t r[9];
 	uint16_t model;
 	const Model* c;
-	int32_t dist, lo[3], hi[3];
+	int16_t dist; // gathered distances in sixteenths of a metre
+	uint16_t object;
+	int32_t lo[3], hi[3];
 };
 
 }

@@ -32,6 +32,7 @@ int findModel(int modelId);            // index or -1
 bool name(int i, Name& out);          // one small read
 const Stat* stat(int i);              // never null once ready (falls back to 0)
 const AnimGroup* animGroup(int i);
+int findAnimGroup(const char* name);
 // CPopulation::m_PedGroups: model indices of ePopcyclePedGroup g.
 int groupSize(int g);
 int groupMember(int g, int k);
@@ -43,6 +44,8 @@ bool popRow(int zoneType, int weekend, int slot, PopRow& out);
 // CTheZones::GetZoneInfo: the smallest zone around (x, y), or null.
 const Zone* zoneAt(float x, float y);
 const Zone* zoneTable(int& count);
+Zone* scriptZone(const char* label);
+void resetScriptZones();
 
 // Ped path graph (stable global indices). Positions in metres.
 int numNodes();
@@ -52,7 +55,7 @@ inline float nodeY(const PathNode* n) { return n->y * 0.125f; }
 inline float nodeZ(const PathNode* n) { return n->z * 0.125f; }
 int link(const PathNode* n, int k);   // node index of the k-th link
 // CPathFind::FindNodeClosestToCoors over the ped nodes within `range` m (-1 if none).
-int nearestNode(float x, float y, float z, float range);
+int nearestNode(float x, float y, float z, float range, bool ignoreHeight = false);
 int numRoadNodes();
 const PathNode* roadNode(int i);
 int roadLink(const PathNode* n, int k);

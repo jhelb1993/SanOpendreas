@@ -10,18 +10,31 @@
 // entry-exit, stats and GXT subsystems within fixed memory pools.
 namespace scm_host {
 
+bool objectIgnoresVehicle(int object, int vehicle);
+void objectPose(int slot, const scm::Object& o, scm::ObjectPose& out);
+scm::Garages& garages();
 bool init();       // loading job: opens game:/data/script/main.scm + script.img
 bool resetForLoad(bool hasGlobals);
 bool startCampaign(); // starts real MAIN thread from main.scm
 void shutdown();
 void sceneTransitionDone();
 void update();     // once per in-game frame (VM + pickup collection + blip sync)
+void drawOverlay();
 void drawWorldEffects(float originX, float originY, float originZ); // pickups + red mission spheres
 bool ready();
 bool controlOn();
+void toggleRecruit();
+void warpGroup(int fromArea);
+// Damage hooks use live pool indices. A negative victim ped denotes CJ.
+void carDamaged(int vehicle, int sourceCar = -1, bool byPlayer = false, int cause = scm::UnknownDamage);
+void pedDamaged(int ped, int sourcePed = -1, int sourceCar = -1, bool byPlayer = false, int cause = scm::UnknownDamage);
+void actorRemoved(int worldPed);
 void clearMissionUi();
 scm::Vm& vm();
 scm::Host& host();
+#ifdef GTASADS_SCMCHATTEST
+int activeSpeechBank();
+#endif
 const char* activeText();
 #ifdef GTASADS_RYDERTEST
 void passengerTrace(int handle, char* buf, int n);

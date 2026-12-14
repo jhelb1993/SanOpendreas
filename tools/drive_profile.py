@@ -26,8 +26,8 @@ def model_name(world, index):
         return str(index)
     with open(world, "rb") as data:
         header = data.read(40)
-        if header[:6] != b"DWLD\x06\x00" or index >= struct.unpack_from("<H", header, 16)[0]:
-            raise ValueError(f"{world}: expected DWLD v6 containing model {index}")
+        if header[:6] not in (b"DWLD\x06\x00", b"DWLD\x07\x00") or index >= struct.unpack_from("<H", header, 16)[0]:
+            raise ValueError(f"{world}: expected DWLD v6 or v7 containing model {index}")
         data.seek(struct.unpack_from("<I", header, 24)[0] + index * 36)
         name = data.read(24).split(b"\0")[0].decode("ascii")
         return f"{index} {name}"

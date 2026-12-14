@@ -83,6 +83,23 @@ void reset() {
 	s_previewing = false;
 }
 
+// Stat 326 is derived from time listened in the current session.
+static uint32_t s_listened[11];
+static int s_favourite=-1;
+void setFavourite(int channel) {
+	s_favourite=unsigned(channel)<11 ? channel : -1;
+	if (channel<0) memset(s_listened,0,sizeof s_listened);
+}
+
+int favourite() {
+	if (s_favourite>=0) return s_favourite;
+	int best=0;
+	for (int i=1; i<11; ++i) if (s_listened[i]>s_listened[best]) best=i;
+	if (s_listened[best]) return best;
+	const int selected=FrontEndMenuManager.m_nRadioStation;
+	return selected>=1 && selected<OFF ? selected-1 : 0;
+}
+
 int station() { return s_station; }
 
 void selectStation(int station) {
@@ -95,6 +112,17 @@ void selectStation(int station) {
 	hud::log("radio: %s", k_names[s_station - 1]);
 }
 
+void selectScriptChannel(int channel) {
+	// SCM channels start at zero. User Tracks and Radio Off both map to silence.
+	if (channel < 0 || channel > 12) return;
+	const int station = channel < 11 ? channel + 1 : OFF;
+	const int car = player::vehicleId();
+	if (auto* v = veh::get(car)) {
+		v->radioStation = station;
+		if (s_car == car) selectStation(station);
+	}
+}
+
 void nextStation() {
 	if (s_car < 0 && !dbg::opts.alwaysRadio) return;
 	const int next = s_station >= OFF ? 1 : s_station + 1;
@@ -104,6 +132,8 @@ void nextStation() {
 
 bool service(bool paused, bool preview) {
 	const uint32_t now = timing::vblanks();
+	if (!paused && !preview && !cutscene::active() && s_on && s_station>=1 && s_station<OFF)
+		s_listened[s_station-1]+=now-s_lastVblank;
 	if ((!paused || preview) && !cutscene::active()) s_ticks += (uint32_t)(now - s_lastVblank);
 	s_lastVblank = now;
 	if (s_previewing && !preview) {

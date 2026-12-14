@@ -48,6 +48,8 @@ bool rootTranslation(const Player& p, const Skeleton* m, int32_t time, s32 out[3
 
 // Translation of the root bone's last key (the pose the cycle leaves on).
 bool rootEndTranslation(const Player& p, const Skeleton* m, s32 out[3]);
+int objectDuration(Clip clip);
+bool objectPose(Clip clip, int32_t time, s32 pos[3], s32 quat[4]);
 bool clipRootPose(Clip clip, int32_t time, s32 pos[3], s32 quat[4]);
 bool clipRootStart(Clip clip, s32 pos[3]);
 void quatToMat(const s32 q[4], s32 m[9]);
@@ -68,6 +70,8 @@ float phase(const Player& p); // 0..1
 // keeps only the root bone's vertical bob (XY replaced by the bind position).
 // Advances the per-node key cursors.
 void sampleLocal(const Skeleton* m, Player& p, Local* out);
+// Apply only keyed rotations of a partial PED clip, keeping the base pose.
+void overlayRotations(const Skeleton* m, Player& p, Local** poses, int count, int weight = 4096);
 
 // Blends `n` local poses by 4.12 weights (normalized weighted sum, shortest
 // path vs the first pose) and composes the hierarchy into world matrices

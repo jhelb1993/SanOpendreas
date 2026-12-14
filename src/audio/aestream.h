@@ -19,6 +19,9 @@ bool play(uint32_t trackId, float volumeDb, bool loop, bool resume = true, uint3
 // Radio station index 0..10, in the order CH CO CR DS HC MH MR NJ RE RG TK.
 bool radioPack(int station);
 uint32_t radioDurationMs(int station, uint32_t trackId);
+uint32_t beatDurationMs(uint32_t trackId);
+void freeze(bool paused);         // stop the mixer clock while preserving PCM and decoder state
+void releaseRing();
 bool reserve();
 void stop();
 bool playing();

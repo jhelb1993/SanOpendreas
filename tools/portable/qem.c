@@ -33,7 +33,8 @@ typedef struct {
     size_t nverts, nfaces;
     uint8_t *alive, *locked;
     uint32_t *stamps, *mark_vertex, *mark_triangle, *neighbors;
-    const uint32_t *wpos;
+    uint32_t *wpos;
+    int rigid;
     size_t wedge_count;
     uint32_t *wedge_mark, *wedge_remap;
     uint32_t generation;
@@ -120,6 +121,27 @@ static uint64_t mix(uint64_t key) {
     return key ^ key >> 33;
 }
 
+// Penalise moving an open border off its line. Locking every border
+// vertex prevents small panels with many open seams from simplifying.
+static void border_quadric(context *c, uint32_t u, uint32_t v) {
+    cluster_vertex a = c->verts[u], b = c->verts[v];
+    double x = b.x - a.x, y = b.y - a.y, z = b.z - a.z;
+    double length = sqrt(x*x + y*y + z*z);
+    if (length < 1e-12) return;
+    x /= length;
+    y /= length;
+    z /= length;
+    // Squared distance to the line through a with unit direction (x,y,z).
+    double along = a.x*x + a.y*y + a.z*z;
+    double dx = x*along - a.x, dy = y*along - a.y, dz = z*along - a.z;
+    double q[10] = {1-x*x, -x*y, -x*z, dx, 1-y*y, -y*z, dy, 1-z*z, dz,
+                    dx*dx + dy*dy + dz*dz};
+    for (unsigned k = 0; k < 10; ++k) {
+        c->quad[u*10 + k] += q[k] * length * 0.25;
+        c->quad[v*10 + k] += q[k] * length * 0.25;
+    }
+}
+
 static int initialize_edges(context *c) {
     size_t cap = 16;
     if (c->nfaces > (SIZE_MAX / 6 - 1)) return 0;
@@ -142,6 +164,10 @@ static int initialize_edges(context *c) {
     }
     for (size_t i = 0; i < cap; ++i)
         if (entries[i].used && entries[i].count != 2) {
+            if (c->rigid) {
+                border_quadric(c, entries[i].key >> 32, (uint32_t)entries[i].key);
+                continue;
+            }
             c->locked[entries[i].key >> 32] = 1;
             c->locked[(uint32_t)entries[i].key] = 1;
         }
@@ -271,7 +297,7 @@ static int collapse(context *c, uint32_t u, uint32_t v, size_t *alive, const uin
     uint32_t mark = ++c->generation;
     for (int i = 0; i < nshared; ++i) c->mark_triangle[shared[i]] = mark;
     uint32_t wedge_mark = ++c->generation;
-    if (c->wpos) {
+    if (c->wpos && !c->rigid) {
         for (int i = 0; i < nshared; ++i) {
             cluster_face f = c->faces[shared[i]];
             uint32_t ids[3] = {f.a, f.b, f.c};
@@ -292,7 +318,7 @@ static int collapse(context *c, uint32_t u, uint32_t v, size_t *alive, const uin
     for (size_t i = 0; i < c->incident[u].count; ++i) {
         uint32_t ti = c->incident[u].items[i];
         if (!c->alive[ti] || c->mark_triangle[ti] == mark) continue;
-        if (c->wpos) {
+        if (c->wpos && !c->rigid) {
             cluster_face f = c->faces[ti];
             uint32_t ids[3] = {f.a, f.b, f.c};
             for (unsigned j = 0; j < 3; ++j)
@@ -318,9 +344,17 @@ static int collapse(context *c, uint32_t u, uint32_t v, size_t *alive, const uin
         uint32_t ti = c->incident[u].items[i];
         if (!c->alive[ti]) continue;
         cluster_face *f = &c->faces[ti];
-        if (position(c, f->a) == u) f->a = c->wpos ? c->wedge_remap[f->a] : v;
-        if (position(c, f->b) == u) f->b = c->wpos ? c->wedge_remap[f->b] : v;
-        if (position(c, f->c) == u) f->c = c->wpos ? c->wedge_remap[f->c] : v;
+        if (c->rigid) {
+            // Move all wedges together while keeping each corner's own UV,
+            // normal and colour, including seams absent from the shared edge.
+            uint32_t ids[3] = {f->a, f->b, f->c};
+            for (unsigned j = 0; j < 3; ++j)
+                if (c->wpos[ids[j]] == u) c->wpos[ids[j]] = v;
+        } else {
+            if (position(c, f->a) == u) f->a = c->wpos ? c->wedge_remap[f->a] : v;
+            if (position(c, f->b) == u) f->b = c->wpos ? c->wedge_remap[f->b] : v;
+            if (position(c, f->c) == u) f->c = c->wpos ? c->wedge_remap[f->c] : v;
+        }
         if (!append(&c->incident[v], ti)) return -1;
     }
     c->incident[u].count = 0;
@@ -343,7 +377,7 @@ static int collapse(context *c, uint32_t u, uint32_t v, size_t *alive, const uin
 
 static int decimate(const cluster_vertex *vertices, size_t vertex_count,
                     const cluster_face *faces, size_t face_count, size_t target,
-                    const uint8_t *bones, const uint32_t *wpos, size_t wedge_count,
+                    const uint8_t *bones, uint32_t *wpos, size_t wedge_count, int rigid,
                     cluster_face **result, size_t *result_count) {
     if (!result || !result_count || (vertex_count && !vertices) ||
         (face_count && !faces) || vertex_count > UINT32_MAX || face_count > UINT32_MAX)
@@ -357,6 +391,7 @@ static int decimate(const cluster_vertex *vertices, size_t vertex_count,
     c.nverts = vertex_count;
     c.nfaces = face_count;
     c.wpos = wpos;
+    c.rigid = rigid;
     c.wedge_count = wedge_count;
     c.faces = face_count ? malloc(face_count * sizeof *faces) : NULL;
     c.incident = vertex_count ? calloc(vertex_count, sizeof *c.incident) : NULL;
@@ -439,7 +474,7 @@ int qem_decimate(const cluster_vertex *vertices, size_t vertex_count,
                  const cluster_face *faces, size_t face_count, size_t target,
                  const uint8_t *bones, cluster_face **result, size_t *result_count) {
     return decimate(vertices, vertex_count, faces, face_count, target, bones,
-                    NULL, vertex_count, result, result_count);
+                    NULL, vertex_count, 0, result, result_count);
 }
 
 typedef struct {
@@ -454,12 +489,13 @@ static int64_t rounded_thousandth(double value) {
     return (int64_t)nearbyint(strtod(text, NULL) * 1000);
 }
 
-int wedge_decimate(const cluster_vertex *vertices, size_t vertex_count,
+int welded_decimate(cluster_vertex *moved, const cluster_vertex *vertices, size_t vertex_count,
                    const cluster_face *faces, size_t face_count, size_t target,
                    cluster_face **result, size_t *result_count) {
     if (!result || !result_count || (vertex_count && !vertices) ||
         (face_count && !faces) || vertex_count > UINT32_MAX || face_count > UINT32_MAX ||
         vertex_count > (SIZE_MAX - 1) / 2) return 0;
+    if (moved && vertex_count) memcpy(moved, vertices, vertex_count * sizeof *vertices);
     if (target >= face_count || !face_count)
         return qem_decimate(vertices, vertex_count, faces, face_count, target,
                             NULL, result, result_count);
@@ -511,10 +547,19 @@ int wedge_decimate(const cluster_vertex *vertices, size_t vertex_count,
             filtered[count++] = f;
     }
     if (ok) ok = decimate(points, positions, filtered, count, target, NULL, wpos,
-                           vertex_count, result, result_count);
+                           vertex_count, moved != NULL, result, result_count);
+    if (ok && moved)
+        for (size_t i = 0; i < vertex_count; ++i) moved[i] = points[wpos[i]];
     free(table);
     free(wpos);
     free(points);
     free(filtered);
     return ok;
+}
+
+int wedge_decimate(const cluster_vertex *vertices, size_t vertex_count,
+                   const cluster_face *faces, size_t face_count, size_t target,
+                   cluster_face **result, size_t *result_count) {
+    return welded_decimate(NULL, vertices, vertex_count, faces, face_count, target,
+                           result, result_count);
 }

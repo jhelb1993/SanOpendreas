@@ -13,6 +13,16 @@ typedef int16_t fx16;
 
 #define DS_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
+// GMIS v7 stores the 70 stock stunt jump flags in script order.
+struct JumpProgress {
+	uint8_t bits[9], reserved[3];
+};
+
+// GMIS save v6 appends these flags before the final record checksum.
+struct PickupProgress {
+	uint8_t bits[23], reserved;
+};
+
 struct EntryExitHeader {
 	uint32_t magic;
 	uint16_t version, count;
@@ -206,7 +216,7 @@ static_assert(sizeof(PointHeader) == 8 && sizeof(MapPoint) == 6);
 // gridW x gridH sector grid (row-major from the south-west corner, x fastest).
 struct WorldHeader {
 	uint32_t magic;          // 'DWLD'
-	uint16_t version;        // 6
+	uint16_t version;        // 6, or 7 with switchable IPLs
 	uint16_t sectorSize;     // metres
 	int16_t originX, originY; // SA coords of sector (0,0)'s south-west corner
 	uint16_t gridW, gridH;
@@ -241,7 +251,7 @@ struct WorldInstance {
 	uint16_t lodSwitch;      // 0x8000 = LOD; low bits = HD/LOD switching distance (m), 0 = no link
 	uint16_t linkedModel;    // HD/LOD counterpart, 0xFFFF = none
 	uint16_t area;
-	uint16_t pad;
+	uint16_t ipl;             // v7 SCM_IPL_NAMES bit, zero for always loaded
 };
 // Map collision (the model's COL from the gta3.img .col archives), model
 // space, 1/128 m units ("cu", like COL2+ vertices). Read per model on demand.
@@ -456,6 +466,11 @@ struct BankLookup {
 	uint16_t index;
 };
 // audio/streams/<station>.dsst
+// audio/streams/<TrakLkup index>.dbet, v1, followed by count beat rows.
+struct BeatHeader { uint32_t magic; uint16_t version, count; };
+struct BeatRow { int32_t timeMs, type; };
+static_assert(sizeof(BeatHeader) == 8 && sizeof(BeatRow) == 8);
+
 struct StreamPackHeader {
 	uint32_t magic;          // 'DSST'
 	uint16_t version, numTracks;

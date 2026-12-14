@@ -20,7 +20,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL world explorer (no o
   134 MHz ARM9). `build/asset_run` creates isolated melonDS profiles per variant,
   with separate SD roots containing only `gtasads/` (not the asset cache);
   DSi emulation reads DSi BIOS, firmware and NAND dumps from
-  `build/emulator/firmware/` or the local melonDS configuration. melonDS needs
+  `build/emulator/firmware/` or the local melonDS configuration. Both modes use the built-in DS BIOS unless
+  biosnds9.bin, biosnds7.bin and dsfirmware.bin are all present in that directory. melonDS needs
   DSi SD emulation enabled even for the embedded NitroFS DSi ROM (`run`); that
   profile has an empty SD root, and its assets still come from the ROM.
 - Code is a port of gta-reversed (`third_party/gta-reversed/source/game_sa/`, reference only,
@@ -210,6 +211,57 @@ world::vblank()     // staged map textures -> VRAM while the 3D engine is idle (
 vehmdl::vblank()    // staged vehicle textures (asks world::evictTexture when VRAM is full)
 hud::present()      // DMA bottom framebuffer to VRAM C inside vblank
 ```
+SCM 0434 starts the bottom-screen credits using 561 local GXT keys. Only visible
+rows are looked up. 0435 stops the scroll and 0436 tests completion. Timing and
+typography are DS-specific. Script props flagged by 0418 draw after all other
+map tiers, subject to depth testing and the polygon budget. 0654 darkens light
+0 for one prop and restores the world colour immediately after submission.
+09B8 shares the eight smoke slots for up to three moving sprites and a ground
+mark per request. It ignores the source actor and respects the particle setting.
+0971 needs no state because DS water has no simulated waves.
+
+SCM 045C unwinds the mission's outermost GOSUB to run its scripted cleanup.
+Flat missions use the 00D8 cleanup path directly. 0414 waives the next hospital
+fee without changing arrest or inventory penalties. 088E shares the midnight
+calendar rollover with the normal clock and advances elapsed game minutes by
+1440 while preserving the time of day. The DS host keeps integer stats through
+342 for race records and story flags. 042E and 0582 retain the lowest positive
+result, including float time slots 48 and 49. 0998 updates mission respect
+(stat 224). 0595 records the last odd-job thread name and increments stat 147.
+These values are session state. 0424 derives units from the frontend language,
+with feet for American English and metres for Spanish.
+
+SCM 0835 reads the in-game calendar day and month. 09A9 shares the
+uppercase CRC32 implementation with GXT, including the uncomplemented
+result. 00C3 and 00C4 enable and disable per-thread opcode logging,
+limited to one entry per active thread per VM tick. 0445 records vehicle
+actions from the DS cheat panel until the threads are reset.
+
+SCM 0A4A uses the raw touch displacement between two consecutive polls
+during gameplay. 0A4C reads the vertical inversion setting used for touch
+camera control. 015B drives edge-triggered Slot-2 rumble on pad zero and
+varies pulse density on binary hardware. No accessory means no output.
+057E substitutes a grey stadium disc for the streamed map while retaining
+the player arrow and script blips. The pause map remains independent.
+
+SCM math uses the VM's 15-bit RNG for 0098 and the game clock for 00C1.
+04B0 through 04B7 compare signed integers in bytecode order. 05A4 returns
+the smaller angle between vectors. 0604 and 0656 wrap degrees to [0, 360).
+05A5 treats rectangle positions as centres and sizes as full extents.
+05B0 tests finite segments and writes -1000000 to both outputs on a miss.
+07C7 places the mission train and its coaches at the nearest 3D rail node
+using the same carriage spacing as station skips.
+
+SCM `03D8` queues the save slot screen for the next gameplay frame outside
+cutscenes and doorway transitions. Opening it skips menu input for that frame.
+After HUD presentation the VM clears the request for `03D9`. Saving and cancelling
+both resume scripts through the usual pause menu flow. Script widescreen gates
+START via `0A48`, independently of the frontend preference queried by `0A2B`.
+The DS pad maps D-pad directions to signed left-stick values and digital buttons.
+Holding the HUD clock displays respect, stamina, muscle and fat when `0960`
+permits it. The DS host has no separate debug camera, so `05A0` is false and
+`0454` and `0463` use the active script or gameplay camera.
+
 Rendering happens before the simulation step, so draw uses last frame's sim/timecycle state.
 Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 
@@ -273,6 +325,8 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 - Polygons with alpha 1..30 or an A3I5/A5I3 texture are translucent: drawn after opaque, do not
   write depth (POLY_ATTR bit 11 off), and a translucent pixel is NOT drawn over a translucent pixel
   with the same polygon ID -> give overlapping sprites different `POLY_ID`s.
+- The world pass requests alpha blending every frame through `video::setBlend`.
+  This keeps translucent map shadows stable across searchlight creation and deletion.
 - Default translucent order is hardware Y-sort; `video::setManualSort(true)` (renderer does it)
   makes it submission order.
 - DISP3DCNT (fog enable), fog table/colour/offset and clear colour are read while the engine
@@ -312,7 +366,10 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   blend. Also `vectorToSun()` (one turn per day), below-horizon grey, `dayNightBalance()`,
   `pedLight()` (GetLightingFromCol: avg ambient + street surface light day 15/night 5, times
   amb_obj + 0.75*illumination), `worldLight()`. Lightning flash -> white horizon/fog, full ped light.
-  Not ported: timecycle boxes, extra colours, underwater/tunnel, post-FX.
+  SCM 04F9 and 04FA blend one of 16 extra samples over the current weather and
+  ENEX colours immediately or over one second. 09D7 uses ambient object colour
+  for a player-only interior fill. Night and infrared vision take precedence.
+  Timecycle boxes, underwater and tunnel sets and post-FX remain open.
 - **Sky** (`render/sky.*`):
   - Constant-depth projection trick: z row = -k * z_eye, w = -z_eye, so every vertex has
     z/w = k (4095/4096 for sky polys, 4094/4096 for sprites): behind all world geometry
@@ -358,6 +415,23 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 
 ## 6a. Script mission translation (`game/missions.*`)
 
+- The single-player VM distinguishes player index 0 from character handle 1.
+  0053 returns 0 and 01F5 maps it to 1. Creating player two returns -1
+  without moving the primary actor. 06DF logically removes the primary
+  player from play, control and drawing until recreation or rules reset.
+  The native player allocation remains resident. Removing player two only
+  clears the cooperative settings. 06E0, 06F1, 06F2, 06F3, 06FA and 0A3F
+  store mission-scoped flags and distance without simulating a second player.
+- 09F8 copies supported inventory slots and the current selection into the
+  mission-scoped cooperative state. Deleting player two clears the copy.
+  There is no second playable actor. 0A4E increments a VM statistics counter.
+- 09C7 accepts the default player model or an available pedestrian model.
+  The requested ID is visible to 0665 and 02F2 immediately. The renderer
+  uses the normal player mesh until the referenced pedmodel slot is ready.
+  A 64-byte mapping pairs HAnim bone IDs with the player pose. Missing
+  bones follow a mapped parent. Cutscenes keep their original model.
+  Resetting the model releases its reference. 09EB disables both vision
+  filters immediately without a separate goggles mesh or removal clip.
 - The loading job checks the SA mission table and names at IDs 2 (`INTRO`),
   11 (`INTRO1`) and 12 (`INTRO2`). `jobScm` opens main.scm and script.img before
   `jobMissions`. The native prologue hands off at a mission boundary. Completing
@@ -370,8 +444,820 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   mission gets its own zeroed local array sized by the script file info chunk
   (964 words / 3,856 bytes here, capped at 1,024). MAIN starts overlapping
   initialization scripts. Their arrays are freed on termination or reset.
-  The VM can consume unsupported commands using parameter metadata, substituting output
-  and condition defaults. See [the gameplay roadmap](GAMEPLAY-TODO.md) for trace limits.
+  Each thread keeps its own switch value, remaining cases and default across
+  instruction budgets. SWITCH_START and SWITCH_CONTINUED always consume 18
+  parameters. Streamed threads pin their archive slot during calls into MAIN.
+  Positive targets address MAIN, negative offsets address the local script.
+  Each return address has one bit recording the caller's code source.
+- SCM 00C2, 02CB and 02CC test spheres against the last submitted camera
+  including roll and zoom. 0364 checks range and streamed collision, 09ED
+  adds a forward test and 0480 scans resident dead peds by type. For 06BD
+  the collision query filters buildings and script objects before finding
+  the closest hit. Cars use oriented boxes, characters and active script
+  effects use spheres. Geometry beyond the collision cache can be missed.
+- Camera shutter input and 0A1E mark subjects whose centres are in frame
+  for 04C5 and 0833. A ray checks buildings and, for characters, script
+  objects. Flags accumulate until slot removal or mission reset. 0A1E
+  also requests the next 3D frame without screen overlays. Its unnamed
+  boolean currently has no effect. The DS writes gtasads_photoNNN.dscr
+  to writable SD or FAT storage. Capture pauses rendering, temporarily
+  unmaps texture bank D and swaps its first 96 KiB with a TAG_TEMP buffer
+  before remapping it. Textures in that bank may be missing in the image.
+  Without storage or scratch space the mission flags still work.
+- SCM 015D uses a Q8 multiplier from 1/16 to 2 for game time. Player,
+  vehicle timers, ped tasks and script updates accumulate fractional ticks
+  separately. Existing step caps still apply. Streaming and audio keep real
+  time. 03FD buffers up to 32 steering samples. 052C adds camera sway.
+  032A selects one of four on-foot distances. 09EF and 09F0 override and
+  reset chase distance, target height and pitch for one vehicle model.
+  0A39 reads the current 09AD mode, defaulting to 2. 09EC clips a fixed
+  camera against nearby COL. 0834 and 099C add decaying view offsets.
+  Cutscenes retain control of the camera.
+- SCM 08B1 and 08B2 select mutually exclusive lighting and screen tints.
+  Night vision raises green lighting. Infrared uses warm lighting on
+  characters and cool lighting on the map. 099D queries night vision.
+  08FD applies a small pitch oscillation weighted by exterior heat haze.
+  DEBUG QUICKTEST with GTASADS_SCMPRESENTTEST records the zoom, active
+  effect, shake timer, audio zone and heap status in `scmpresent.txt`.
+  `night.dscr` and `thermal.dscr` are DS top-screen captures.
+- SCM 018C shares two positional event slots with mission sounds. 0855
+  estimates a 0–100 level from the strongest playing spatial source within
+  3 m of the requested coordinates, attenuated to the character's position.
+  0917 switches named audio zones. A reload restores the IPL defaults.
+  043C links game mixer levels to the screen fade. 051E returns the vehicle
+  station in SCM numbering or 12 for off. 0A26 uses stat 326, derived from
+  session listening time unless a script sets it. The menu station is the
+  fallback when there is no history. Full station playback requires SD audio.
+- `game/scm_camera.h` stores the per-VM script camera. 015F stages an eye
+  position and 0160 selects a fixed target. 0936, 0920 and 0922 override
+  eye, target and horizontal FOV independently. Each uses elapsed VM time
+  in milliseconds and linear or smoothstep interpolation. A completed
+  track reports stopped and shows its endpoint for one frame. Persistence
+  keeps that value until replacement or reset. 0925 clears interpolation
+  and persistence while retaining the fixed shot. 015A blends to the live
+  chase camera over 500 ms by default. 0460 configures the next smooth
+  point, rig or return transition in milliseconds with a final deceleration
+  fraction. Values above one are treated as percentages. Zero duration cuts
+  immediately. 02EB, mission cleanup and VM reset release it
+  immediately. 0373 and 03C8 also orient the chase camera relative to CJ.
+  068D, 068E and 0801 sample the composed view in SA coordinates and degrees.
+  The DS renderer gives cutscenes priority. It converts script FOV from
+  horizontal (20–110 degrees) to vertical at 4:3 and passes the projection
+  width to map culling. The sector scan cache includes both frustum tangents.
+  The sector window still follows the player.
+  0679–067E mount the camera on a car or character. A rig stores typed
+  script handles, a local eye offset, a direction or target and a roll angle.
+  Vehicle offsets use the full vehicle basis. Characters use an upright
+  heading and a look point one metre above the actor origin. The VM resolves
+  a rig at bind time, on view queries and just before rendering after ped
+  updates. Deleting or releasing either handle clears the rig before reuse.
+  0158 and 0159 use a staged fixed eye for mode 15 and approximate other
+  modes with a chase offset. 0944 places the eye in front of a character.
+  0A25 sets local XY offsets relative to the target or CJ. Binding a rig
+  replaces move and track and retains zoom. Style 1 blends for 500 ms by default,
+  other styles cut immediately. Fixed up-vector offsets, exact SA mode
+  selection, roll conventions, easing and transition timing need verification.
+- SCM prop physics. 035C projects a one-time offset along the vehicle's
+  right, forward and up axes. 050E stores one excluded car per prop until
+  replacement, release or deletion. Door tests, touch queries and vehicle
+  wheel and body collision honour it. 07C3/07C4 convert the SA row basis
+  to and from normalised XYZW rotations. 05A7 adds a local velocity vector.
+  0815 preserves rotation and estimates velocity from displacement over the
+  VM step capped at 100 ms. 0723 marks a prop smashed without spawning
+  fragments or varying their intensity. 08D2 scales the render matrix and
+  culling radius up to the signed 4.12 limit. The collision basis stays unit
+  length so its transpose is still its inverse.
+- 0906–0909 use per-instance mass and turn mass. `tools/scm_world_data.py`
+  maps the stock negative indices from main.scm to 352 matching object.dat
+  records, storing one byte per index and a shared float pair table.
+  Unknown models and unmatched script layouts use unit defaults. Dynamic
+  free props surviving a blast receive a linear impulse and an approximate
+  torque at a contact point half a metre below the centre. Motion against
+  the map still uses the point sweep and stops at first contact.
+- 075A binds a loaded IFP clip to a script prop. 0836/0837/0839/083A use
+  the clip name, a signed speed limited to 16x and a normalised playhead.
+  The rigid pose uses the first sequence and composes it with the base pose
+  during world sync. SCM positions stay in the base frame. Hold and loop are
+  supported, with immediate binding and no skeletal blend. Replacing or
+  deleting the prop releases the clip.
+- 03B6 and 088D search loaded placements using the negative SCM model
+  mapping. Up to 16 edits persist across sector reloads by original model,
+  position, area and IPL. Resetting IPLs restores the original placements.
+  Swaps retain the original LOD links and sector bounds. 088D compares
+  the closest script prop against the closest matching map placement.
+- 0339 filters nearby building bounds, live vehicle and character pools,
+  script props and effects by category. 09FC checks actors, other solid
+  props and three interior line segments against nearby building collision.
+  095B retains the last 0392 toggle even after a prop comes to rest.
+  0905 holds a script door or allows one quarter-turn on contact.
+  080A returns the initial position for all indices because numbered
+  level-design points are absent from DWLD.
+- 03B7 gates normal world drawing while cutscene actors continue to draw.
+  0A19 sends a GXT override to the zone name fade for five seconds.
+  07DF clears named oil puddle effects in the active area, without
+  affecting blood stains, smoke or unrelated particle handles.
+- `game/scm_objects.h` holds 16 script props. A mission owns its new handles
+  until cleanup, release (01C4, reusable when full) or retention (01C7).
+  Object blips follow their handles and are removed before slot reuse.
+  The portable world converter includes IDE models named in the optional
+  `main.scm` object table even without an IPL placement. Regenerate the world section when updating older asset sets.
+  During world loading a temporary name hash resolves SCM indices -1 through
+  -511 to DWLD entries. Only the 16-bit mapping stays resident. Positive
+  IDE IDs and unknown names currently have logical state only.
+  `world::syncObjects` converts changed bases to 4.12 once after VM execution.
+  Props bypass the sector visibility cache and share model streaming and
+  polygon budgets. Stationary solid props join the COL gather independently
+  of visibility. Moving props sweep their origins against nearby COL and
+  stop on impact. Damage is estimated from normal speed. Collision recording
+  latches until reset. Health zero hides the prop and drops collision while
+  retaining its handle for queries. 0716 searches script props only.
+  07F0 searches the full pool for any smashed instance in the sphere
+  and current area (including area 13). Static IPL scenery is excluded.
+  Sector views pass the script handle through the nearby collision list
+  and segment hit, so identical models can take separate direct hits.
+  Direct player hits and radial explosions update prop health and the
+  last damage ID (08FF). 0900 clears only that ID. 0875 restricts damage
+  to the player independently of the five 09CA protection flags. Blast
+  falloff uses prop origins and does not test intervening geometry.
+  034D and 034E advance on each script call using the elapsed frame time
+  in 50 Hz units, capped at five steps. Rotation assumes target heading
+  and angular step. The two observed starts both pass 90 and 90, so the
+  argument interpretation still needs validation. Optional obstruction
+  checks compare the proposed COL box with nearby actor and vehicle
+  centres plus a margin. They do not sweep the whole path.
+  0681, 069A and 069B compose local offsets and rotations with the
+  vehicle or prop basis or an upright character heading. The 16-slot pool
+  resolves parents before children using a bit mask and rejects cycles.
+  Attached props skip gravity and the solid COL list. Queries refresh
+  child poses within a tick. Parent removal breaks links before reuse.
+  0682 approximates release with pitch, yaw, speed and optional yaw spin.
+  0685 tests whether the link is live.
+- SCM actor attachments share the prop dependency walk. A second bit mask
+  covers 17 actor slots. Mixed actor and prop cycles are rejected before
+  replacing a live link. 0464, 06A7 and 04F4 apply a local offset in the
+  car, bike or object basis. Actors remain upright. Facing is interpreted
+  as quarter turns from forward. 0887 resets the local yaw and bounds
+  subsequent scripted turns. Weapon selection, pitch and player-controlled
+  aiming on a mount remain open. 0A32 and 0A33 report direct car or bike
+  links only. Attached actors skip normal movement while clips advance.
+  0465 releases the actor at the latest pose. 06A5 also starts EV_dive
+  along the current heading and waits for recovery. A nearby released NPC
+  can fall to collision up to 30 m below the release point. The host
+  restores any independent freeze flag. Deletion, handle recycling and
+  mission cleanup release links.
+- `game/scm_rules.h` holds per-VM population, traffic, wanted and damage
+  settings. Multipliers are bounded to 0–10. Civilian spawns scale from five
+  cars and the current popcycle row within existing pool limits. Lowering a
+  target leaves existing entities in place. Wanted scaling applies to new crimes.
+  Mission cleanup resets temporary world and player settings. The campaign
+  wanted cap (01F0, 050F) survives mission cleanup and returns to six on
+  VM reset. CWanted clamps both explicit changes and accumulated chaos.
+  01F7 and 03BF independently suppress police or all pedestrian reactions
+  to the player, including active pursuit. Each officer times arrests
+  separately. 0741 reports BUSTED for the player or detention for an NPC.
+  06E4 uses the scripted approach task and checks area, height and line of
+  sight at 1.8 m. It invokes the player arrest flow or stops the suspect
+  until tasks are cleared. There is no escort or custody animation.
+  099E controls random patrols. Wanted dispatch remains separate. 09B7
+  prevents ambient police spawns in a named zone, including officers
+  leaving pursuit vehicles. The live zone uses one reserved DPED byte,
+  cleared on load and zone reset. Existing police and scripted spawns remain.
+  056C and 09C3 use police model IDs for occupants and exterior vehicle
+  centres in an inclusive 3D box, excluding ambulances and fire engines.
+  Script actors retain a 16-bit mask while off-world and copy it to the live ped
+  on spawn. Vehicles store their own mask. Proofs, player-only damage and
+  global vehicle protection are checked before applying damage.
+- SCM 051A–051D read one immediate damage source per victim. The VM uses
+  separate keys for 12 cars, 16 script peds and the player (60 bytes for
+  both arrays including the empty key). Hits by untracked actors or vehicles clear
+  the prior source. Blasts from a car identify the exploding car. The
+  original instigator of a collision chain is not reconstructed. 054E/F
+  clear the selected victim's record. Releasing a handle also invalidates
+  references to it. 0547 tests an on-foot actor against the oriented car
+  body expanded by the pedestrian radius, with 1 cm tolerance after push-out.
+- SCM 031D/031E compare the latest recorded damage type by exact ID.
+  Each slot stores ID + 1 to distinguish an unarmed hit from no record.
+  0467/0468 clear only the type. Source removal preserves the type, while
+  victim removal clears both. A later explosion replaces a direct impact
+  with the blast ID. Vehicle collisions, run-overs, drowning and bailouts
+  have separate codes. Projectile trail particles have no damage callback.
+- SCM 05F6–0601, 08E3–08E4 and 072D–072E use the same angled rectangle.
+  Following [AngledRect](https://github.com/gta-reversed/gta-reversed/blob/master/source/extensions/Shapes/AngledRect.hpp),
+  the two XY points specify one edge. The parameter called `angle` in
+  `sa.json` is a signed width, positive to the left of that edge. Dot and
+  cross products test inclusive bounds without trigonometry. A zero-length
+  edge fails. 3D checks accept either Z order. Character variants reuse the
+  occupancy and stopped checks. Flame tests use active script fires, flame
+  emitter origins, ground fires and burning vehicles in the current area.
+  With drawSphere enabled the four corners share the transient location
+  pool and use ground height within 60 m of the player.
+- SCM LOCATE compares inclusive per-axis radii in 2D or 3D. IN_AREA
+  accepts corners in either order. Actor-to-actor, car and object tests
+  apply the travel mode to the first actor. Attached targets refresh before
+  same-tick reads. Car offsets use the full vehicle basis, character offsets
+  use heading. Stopped vehicles and their occupants use a 0.2 m/s threshold
+  including sideways and vertical velocity. On foot, the host checks player
+  speed or NPC locomotion, freeze and boarding state. 0449 tests occupancy,
+  044B tests on-foot state. Up to four transient drawSphere rings per tick
+  share the mission renderer without taking permanent checkpoint handles.
+  Coordinate-only 2D markers use the querying entity's height. Wheel contact and
+  pickup existence query live pools. Checkpoints share the eight mission rings
+  with spheres and have separate deletion checks. 07F3 moves a live checkpoint.
+  0996 updates its heading in degrees. The DS renderer uses one triangle for
+  direction and still shares a single shape across types. 0867 compares the
+  requested nonzero area with the active area, without tracking furnishing.
+  GET_GAME_TIMER reads elapsed VM milliseconds.
+  Mission attempts and numeric records use the host's session stat arrays.
+- 059D and 059E share a VM-wide card shoe. Each of 52 counters tracks
+  the copies remaining across 1–255 decks. Draws use the script RNG without
+  replacement and refill on exhaustion. 040C checks the language ID. DS
+  builds report false for PC, Xbox, Australian and Japanese release checks.
+- `scm_pickups.h` reserves 150 collectible IDs, 32 properties and 32 temporary
+  script slots. The native story skips INITIAL, so a loading job reads the stock
+  placement blocks at byte offsets 240464 and 194903 from main.scm with 3500
+  bytes of scratch space. A layout mismatch discards the index. Script creation
+  still works independently. The first 182 collected flags occupy 23 bytes
+  in the v6 save extension. Temporary pickups and revenue balances are session-only.
+  The host refreshes a nearby list every 12 vblanks and on area changes or creation.
+  Walk over gold horseshoes or blue oysters. Aim the camera at purple snapshot
+  rings and press A. Photos use a view cone without an occlusion test.
+  Press Y on foot at green property markers to buy. Red markers are locked.
+  Ownership does not yet unlock an interior. Income accrues at the scripted
+  daily rate up to the cap. Temporary cash expires after 30 game minutes.
+  DEBUG QUICKTEST with `GTASADS_SCMPICKTEST` moves one horseshoe to the player
+  and checks the purchase threshold in `fat:/scmpick.txt`.
+- `scm_events.h` stores the stock trigger coordinates in eighths of a metre.
+  The loading job reads 11 batches with 2 KiB scratch space. It checks fixed
+  declarations starting at offsets 58527 (brain bindings), 206794 (70 jumps)
+  and 220754 (209 set pieces). A layout mismatch falls back to runtime opcodes.
+  A road vehicle must be airborne in the start box, reach the end box and
+  land within 15 seconds in the same vehicle. Save v7 adds nine bytes of flags
+  and three padding bytes before the outer CRC. Camera coordinates are stored
+  for later use. Wanted encounters use a simplified single officer or patrol
+  car response with a 20 second cooldown shared across all triggers.
+- SCM 05C7 plays the PED ATM clip in place. 06B0 chains SEAT_down,
+  SEAT_idle and SEAT_up on the body track. Only the loop consumes the
+  requested sitting time. A negative duration keeps it running until
+  interrupted. 05C2 uses RIOT_ANGRY. Four pending slots cover asynchronous
+  riot and gangs block requests and 0823 partner approaches. An NPC walks
+  to the partner's sampled position before both turn and play greetings.
+  Style C has paired clips. Other styles reuse the initiator's clip.
+  Loading is bounded to two seconds and the approach to eight seconds
+  in total. 0A1B checks two vertical capsules in the same area with a
+  small separation tolerance, ignoring seated characters.
+- The VM supports 16 scripted attractors with one reservation each. A point
+  retains its sequence after CLEAR_SEQUENCE_TASK. The fifth ADD_ATTRACTOR
+  argument is treated as a proximity radius when plausible. CREATE_CHAR_AT_ATTRACTOR
+  uses the point sequence and ignores the task override. Brain registrations
+  use separate code and attractor name tables. Only model bindings for live
+  script objects and idle street peds launch automatically. One ambient stream
+  gets the owner handle in local zero. A mission takes precedence. Object brain groups gate new launches
+  and player range tests. A running stream keeps its owner until normal cleanup.
+  Named map points share the 16 slots and bind to a visible, live script
+  object in the same area. One actor reserves the object and becomes its
+  user on arrival within 1.5 units. Disabling the point releases its user.
+  Static IPL effects and per-model interaction offsets are still missing.
+  Decision tasks can run in sequences. Shared templates use independent
+  copies. Script peds expose a single recent response for 60 simulation
+  ticks with damage taking priority over other handled events. DEBUG QUICKTEST with `GTASADS_SCMEVENTTEST` checks
+  counts, named lookups and synthetic jump coordinates in `fat:/scmevent.txt`.
+- The zone loading job also reads up to 16 level boxes from `data/map.zon`.
+  City lookups test all three axes. Outside the boxes the level is zero.
+  Info zone conditions use the existing 2D label and GXT key table. 0843
+  returns the GXT key and 08F1 the SCM label of the smallest enclosing
+  info box including its height bounds at 1/16 m resolution. A miss clears
+  all eight output bytes. 08E2 counts live DPED zones where Grove strength
+  exceeds both rivals combined, ignoring unresolved rival ties. The VM
+  reads the live weekday, language (English 0, Spanish 4) and population type.
+  Riot mode currently makes nearby civilians flee in the LA population region.
+  Timer bar mode forces numeric counters to render as percentage bars.
+- CONNECT_LODS pairs script props. The host prefers the detail model within
+  its draw distance and retains a visible fallback while the other model
+  streams. Only the detail model is solid. Closest-object visibility is
+  limited to the script pool. Static objects still lack individual SCM handles.
+- `scm_clothes.h` holds 18 texture and model key pairs plus a saved copy.
+  CJ can mix torso, trouser and shoe parts from the packed presets and switch
+  the two supported face textures. Other keys round-trip through SCM without
+  a visual replacement. Model animation associations queue an animation
+  block with the next model request or immediately for a resident model.
+- 0707 arms a per-thread skip label. The skip input can interrupt WAIT,
+  unwinds calls made inside the block and jumps to the script's 0701.
+  08F9 and 08FA compare long text labels byte for byte.
+- 0376 and 0561 draw civilians from ready model slots. 02DD and 073F
+  adopt idle ambient actors using zone or 3D sphere and type filters.
+  Group and individual decision makers share the 16 handles and 32 event
+  responses. Group assignment temporarily overrides individual reactions.
+  The DS uses simplified reaction presets and supported task mappings.
+- The world converter packs standalone binary IPLs CRACK, TRUTHSFARM,
+  BARRIERS1, BARRIERS2 and CARTER using the bits in `game/scm_ipl.h`.
+  DWLD v7 uses the final two bytes of each placement for its mask.
+  Worlds without optional placements retain v6. Both versions load.
+  Native free roam enables CRACK on reset. Requests (0776) and removals
+  (0777) invalidate affected sectors on the next streaming pass, including
+  cells whose optional objects were all filtered out. 0778 waits until
+  the last affected sector leaves the window. The same filter covers COL.
+  DEBUG QUICKTEST with `GTASADS_SCMIPLTEST` records CARTER counts
+  (0, 2, 2, 0), 60 CRACK placements and heap status in `fat:/scmipl.txt`.
+- `scm_effects.h` tracks 16 fires and 16 stationary or attached particle systems in the VM.
+  0669–066E transform offsets and optional emission directions after parent updates.
+  0883 uses body-relative anchors for the head, hands and feet. Other bones use the
+  actor origin. Deleting a parent releases its FX even during one-shot playback.
+  095C uses eight moving smoke slots with normalized RGBA and up to five seconds
+  of lifetime. 024F fades eight glows in submission order. 09E5 shares the 04D5
+  queue. 016F projects up to four flat sprites onto the ground. These draws share
+  the 32-quad limit. 03A1 uses the separate location ring queue at half diameter.
+  Handles include a serial to protect reused slots. Zero signals allocation failure.
+  An extinguished script fire retains its position and handle until removal.
+  Propagation creates at most one child per generation every 1.5 seconds at the
+  parent's height. Released fires and one-shot particles expire on script time.
+  Mission finish and thread-pool reset discard all slots. Effects are transient.
+  `weaponmodel.cpp` draws up to 32 area-filtered quads using the existing glow
+  and puff textures. FX names select flame, smoke, water, spark or generic dust.
+  The extinguisher and 0980 affect these fires. 0325 and 0326 bind a slot to
+  a vehicle or actor until extinguished, removed or dead. The VM samples positions
+  before script dispatch. NPCs lose five health every 500 ms and susceptible cars
+  explode after five seconds. CJ uses the existing proximity check with 055D immunity.
+  Sphere and box queries (06C3, 0786) include active script fires, ground fires
+  and burning vehicles in the current area, counting attached vehicle fires once.
+  04D5 queues up to eight RGB glow sprites per VM frame within 25 m. Corona and
+  lens flare styles share the DS glow texture.
+  `GTASADS_SCMFXTEST` logs draw counts before and after extinguishing in `scmfx.txt`.
+- The VM advances a single top-screen fade with script time. SET_FADING_COLOUR
+  takes RGB bytes, DO_FADE interpolates from the current alpha to 0 or 31, and
+  GET_FADING_STATUS follows the timer. Native cutscenes own their overlay.
+  Stopping all threads clears the script overlay before native mission handoff.
+- `USE_TEXT_COMMANDS` enables a per-tick list of up to eight positioned GXT
+  draws. `scm_text.h` stores the style, key and up to two numbers per draw.
+  The list clears at the next update. Disabling text or stopping all threads
+  also restores the default style. The DS resolves each key against the live
+  mission and main tables and uses the existing bottom-screen coverage fonts.
+  Coordinates scale from 640×480 to 256×192. Text marked before-fade follows
+  the inverse fade alpha. Shadow, edge and scale are bounded by the DS glyph
+  cache. The INTRO loading card uses a black background and extra line spacing.
+  HUD, radar and zone visibility follow separate VM flags, restored on reset.
+  The next normal HUD frame invalidates the cached regions under script text.
+  CLEAR_THIS_PRINT matches the current timed HUD message by GXT key.
+- 0937 queues up to four windows per tick, sorted by layer on the lower
+  screen below script labels. 09FD measures the longest explicit GXT line
+  using the active HUD font and returns virtual 640-wide units. 0912 sets
+  a horizontal centre and width for script instructions. 0989 changes the
+  help box width. 0A2D lets the large script title fade with the scene.
+- 041D changes the projection near plane and invalidates the fog depth table.
+  The DS accepts 0.05 to 10 m and restores 0.1 m for invalid distances.
+  0924 draws a dark overlay before the script fade. 0A2F moves the eye to
+  first person for supported on-foot camera modes. 09AD selects one of four
+  chase distances. 0915 uses the current player region's weather list.
+- 02C0 searches the resident pedestrian graph within 100 m. A miss returns
+  false and echoes the supplied coordinates. 0994 retains up to 24 distinct
+  positions across mission cleanup. Each exterior tick resolves at most one
+  nearby request to a stable node index. Wandering pedestrians exclude these
+  nodes when choosing their next link. Explicit routes are unaffected.
+  0995 clears both pending and resolved marks.
+- 04B9 searches loaded road links for a low-grade segment. 0428 uses city
+  boundaries to approximate level transitions. 085A tries nearby open roads
+  within the traffic retention radius. 09BF overrides random civilian models.
+  09B0 controls player entry and 095D tests the vehicle footprint and height.
+  0878 blends dirt into paint colours using 16 levels.
+- 084D enables up to two ambient civilians in the current interior, using
+  resident civilian models and collision checks every 30 frames. Scripted
+  actors are independent of this limit.
+- `game/scm_dialogue.h` holds one eight-node conversation and seven audio
+  slots. Slot 0 handles dialogue, slots 1–4 handle mission audio and slots 5–6
+  handle one-shot events. 05C1, 0947, 09AB, 09D5 and 09D6 share those
+  two event slots. Important lines may replace ordinary speech without
+  evicting dialogue or mission audio. Speech follows its actor unless
+  routed to the front end. 09AB scans occupied passenger seats from a
+  random start until it finds a mapped line. 0947 and 09D5 return the
+  selected bank-local sample index when queued, or -1 if unavailable.
+  The index does not guarantee playback. 094D checks actual playback.
+  05C1 sequence steps wait for loading and playback. Removing the actor
+  cancels its speech before handle reuse. 09D6 interprets its flags like
+  09D5 and supports SCRIPT IDs and known event aliases.
+  03D7 places a sound in world space. 0949, 097C and
+  0A16 attach a slot to an actor, object or car. The VM refreshes positions
+  during playback and retains the last position on entity removal. Loading a
+  new clip clears the binding. 097A, 097B, 09F1 and 09F7 share the same sources.
+  VoiceClip::event maps 44 AudioEvents.txt aliases to SCRIPT samples. 1000 and
+  1001 toggle all helicopter engine loops. 0A1C controls one helicopter.
+  Unmapped stream commands and excess simultaneous events are skipped.
+  `Vm::advanceDialogue` checks both actors on foot within 4 m, accepts a
+  touch on the lower HUD and keeps the selected GXT branch queryable after
+  playback. Questions stay readable even when answer subtitles are off.
+  GFMEET checks proximity before enabling the conversation and queries the
+  first node in the same tick. For GFMEET and DEAL, `VoiceClip::speech` maps
+  model and speech context to the first matching variant, including CJ's
+  VOICE_PLY_CR replies. Unmapped contexts use timed text. Native and browser
+  SFX conversion use `track_ids` as global BankLkup.dat indices, preserving
+  sample numbers. The four SPC_FA and four SPC_GA banks add 12.2 MiB at
+  8 kHz ADPCM. SPC_PA is already included. Scripted events use the SCRIPT
+  bank range in `banks.dsbl` starting at bank 147, with 200 event IDs per
+  bank from ID 2000. The DS host queues samples through `aebank::find`
+  and tracks mixer voices by client identity. Missing audio times out
+  after two seconds so scripts can leave their polling loops.
+- SCM 0950, 09AF, 09E0 and 0A35 offer a trip skip for up to 35 seconds.
+  Hold L and press Right while driving an eligible vehicle. 09AF survives
+  mission cleanup and also accepts swimming. During the blackout the main
+  loop pauses ordinary simulation and advances world and collision loading
+  at the destination. Failure after 180 frames starts a bounded reload of
+  the source window. Successful trips preserve the driver and reset the
+  suspension and camera. 0A36 consumes the scripted fade-in signal once.
+  0951 clears the offer. 09FA is true throughout the first VM tick after
+  the in-game frontend closes.
+- SCM 075E, 075F, 0760, 0783, 07B0 and 087C use a read-only shop index.
+  Regenerate it from local data with
+  `python3 tools/scm_shops.py game > src/game/scm_shops.inc`. The index
+  preserves shopping.dat order across 25 shops and 626 entries referencing
+  532 distinct records. 075D selects one of six precompiled price sections
+  spanning 544 records without replacing the current shop. 08C8 and 08C9
+  maintain up to 16 item price overrides through shop changes until removal
+  or mission cleanup. Price queries, affordability checks, debits and spending
+  statistics use the same effective price. Car parts
+  use IDE IDs. Other entries use uppercase name keys. 0783 currently maps
+  flags 0 and 1 to the category-specific numeric field and model key or
+  second tattoo slot. These mappings still need stock-script verification.
+  Unknown stores clear the selection. 0761 and 078C return the loaded
+  item's price and eight-byte GXT key. Unknown IDs yield zero and an empty
+  label. 0790 checks cash and applies the item before recording the debit
+  and category spending. Car parts share the 06E7 compatibility check.
+  Meals reset hunger and restore health. Calorie items also increase fat
+  by the listed amount. Clothing, haircuts and tattoos use the existing
+  18 slots and replace the previous purchase bonus for that slot. Appearance
+  still depends on packed presets. Purchase bonuses are session state.
+  DEBUG QUICKTEST with GTASADS_SCMPURCHASETEST buys HIGHFAD and PIZLOW
+  with $152, tries another meal at $0 and writes `scmpurchase.txt`.
+- SCM 08D4, 08D6–08DB, 08EE, 08EF, 090E, 0964, 09DB, 0A22 and 0A23
+  share two lazily allocated script panels with rotating handles. Each text
+  panel has up to three weighted columns, 12 rows and two numeric GXT
+  substitutions per cell. The DS scales 640×480 coordinates to the lower
+  screen. Interactive panels with a background temporarily cover the HUD.
+  The latest interactive panel owns the D-pad and A. Selection skips empty
+  and disabled rows. Confirmation lasts one VM tick. Colour grids use the
+  first 64 carcols entries in an 8×8 layout and slots 0 and 1 for primary
+  and secondary paint. Mission cleanup releases panels and clears the shop.
+  DEBUG QUICKTEST with GTASADS_SCMPANELTEST writes `scmpanel.txt`,
+  `list.dscr` and `grid.dscr` on the emulated SD card.
+- `game/scm_hud.h` holds one live millisecond timer, four numbered or
+  percentage counters, one stat notice and separate small, big and help
+  messages per VM. 014E and 03C3 bind a script variable. Direction zero
+  counts down, writes zero and removes the clock at expiry. 0396 freezes
+  the clock. 0890 uses the DS confirmation sound on countdown boundaries.
+  03C4 uses slot zero and 04F7 selects slots 0–3. Variable addresses are
+  resolved at registration, read with memcpy and unbound before local
+  storage is freed or reused. Clear commands compare addresses. Stopping
+  all threads or finishing a mission resets the entire script HUD.
+  The DS draws active meters from the lower right and invalidates covered
+  regions when the overlay changes. 09EE keeps meters during big messages.
+  08F8 gates three-second notices using localized STATnnn keys. Silent
+  increments do not post notices. Help takes priority over stat notices.
+  Timed GXT messages accept six integer substitutions or one nested GXT key.
+  0A08 measures a number after substitution using the active DS font style
+  and a 256-byte buffer. 098B and 098C read both operands before writing
+  a zero-padded 16- or 8-byte result, including in-place concatenation.
+  Subtitles and big titles each have three pending slots. A full queue
+  drops the newest request. NOW replaces the current subtitle, while 0217
+  waits for the active title. Clearing by key or style filters pending
+  messages too. 0512 and 0513 persist until cleared or replaced.
+  09C1 controls history for the next subtitle, including queued messages.
+  When displayed, it is copied as plain text for the pause menu Brief page.
+  The newest three entries (159 bytes each) survive mission table changes
+  and are cleared when the VM stops all threads.
+  03D6 and 0A0E remove matching big messages by key and style. Script reward
+  banners have separate ownership so clearing them preserves native banners.
+- 030C and 030D update float stats 0 and 1. 058C divides the accumulated
+  progress by the positive script total or defaults to 187 points, with
+  the result clamped to 0–100 percent. These stats are session-local.
+  010A compares the live cash balance strictly against the script value.
+- Before the VM runs, the DS host samples wheel contacts on the driven
+  vehicle. 07F1 and 07F2 require a single grounded axle on a bike, matching
+  pitch above 0.12 in magnitude and speed above 1 m/s. Cars use same-side
+  contacts and roll. 04FC keeps the latest attempt for each category in
+  script milliseconds and metres integrated from forward speed. This reads
+  existing suspension physics and does not introduce new rider controls.
+- SCM 03E7 uses the HudObject IDs from the Sanny Builder SA enums.
+  The lower HUD alternates the selected item every 250 ms for two seconds.
+  A negative ID cancels the flash. 0A2C applies SCM fade opacity to subtitles
+  on the lower display while keeping interactive questions readable. 09A3
+  draws a centred crosshair before the upper screen fade.
+- 0888 tracks the actor with a radar blip and a 3D ring. 08DC keeps the
+  original position and projects a linked entrance on its source level
+  when the target is on another level. 07BF retains a detached blip at its
+  last coordinates and permits short-range blips at the disc edge during
+  scripted zoom. 04CE and 0570 mark short-range coordinates and contacts.
+  0A40 and 0A41 allocate and release eight area-specific coloured rings
+  with serial handles. 08A8 extends the draw range of user and entity
+  markers from 45 to 120 metres. Mission cleanup clears these user markers
+  and HUD effects.
+- Mission HUD sprites use `scm_sprites.h` and the DS backend in
+  `platform/nds/render/scriptsprites.cpp`. 0390 selects a lowercase dictionary
+  under `game:/models/txd/`. 038F binds a case-insensitive texture name to one
+  of 64 one-based slots. Each binding retains its dictionary across switches.
+  0391 clears the bindings and queue. 038D and 038E queue up to 64 centred
+  640×480 quads per tick on the top screen. Signed dimensions mirror sprites.
+  074B rotates signed corners around the centre in virtual screen space
+  with DS fixed-point sine and cosine before conversion to NDC.
+  03E3 selects the layer for the next quad. Both layers and the SCM fade
+  share an ordered pass with separate depth steps and translucent polygon IDs.
+  Native transition fades remain in front of that pass.
+  After simulation, the DS stages one requested DTXD entry from a visible
+  binding per frame. VBlank uploads it before the world texture queue.
+  The sprite cache uses at most 64 KiB of texture and palette VRAM, with
+  up to 32 KiB of texels per sprite. It can evict idle bindings, retries
+  failed uploads and defers retirement of textures used by submitted geometry.
+  A cold sprite can miss its first draw while the upload is pending.
+- Script animation requests share permanent blocks and queue up to eight extra
+  DANM directories outside the native block slots. The DS host opens at most
+  one per gameplay update. HAS_ANIMATION_LOADED checks directory readiness.
+  REMOVE_ANIMATION cancels a pending request or closes the reader and directory.
+  Referenced clip bytes survive until their last release. Missing files and
+  excess requests remain unavailable.
+- Four pending 0804/0829 tasks interpolate a straight slide before turning
+  and playing, or wait for a named clip to finish before applying death.
+  Slides bypass pathfinding and collision. 088A protects non-interruptible
+  body tracks when force is disabled and optionally locks root Z.
+  0822 places the view ahead of the vehicle bounding box along its forward
+  axis. Original cutscenes, crane views and scripted rigs take precedence.
+- `game/scriptanim.*` gives CJ and each resident script ped one body
+  association plus independent upper-body and facial tracks.
+  TASK_PLAY_ANIM and its non-interruptible variant acquire a clip
+  from a ready block. Only active tracks allocate a player (TAG_ANIM). The
+  renderer blends the pose over normal movement and skips the base samples
+  at full weight. X and Y locks affect the root bone, without moving the actor.
+  Looping, timed completion, hold, pause, speed and phase use the 60 Hz clock.
+  A held pose stays queryable after task completion. GET_SCRIPT_TASK_STATUS
+  reports 1 for a running matching animation command and 7 otherwise. Queries
+  cover scripted clips only. TASK_PLAY_ANIM_SECONDARY masks the clip to
+  the spine subtree (bone 2) at bind time. Only rotations blend in, preserving
+  root translation and leg motion. The upper layer takes precedence for
+  name queries if both layers use the same clip. Direct secondary tasks
+  leave the active sequence running.
+  TASK_USE_MOBILE_PHONE plays phone_in, loops phone_talk and lowers the
+  arm with phone_out. Sequences wait only for the raise or lower clip.
+  TASK_CHAT_WITH_CHAR faces the partner and offsets the listener by half
+  a cycle. TASK_HAND_GESTURE uses endchat_01. These three tasks replace
+  only keyed bone rotations in the sampled poses. START_CHAR_FACIAL_TALK
+  overlays factalk last until timeout or STOP_CHAR_FACIAL_TALK.
+  TASK_HANDS_UP keeps the final pose until the requested timeout.
+  TASK_TOGGLE_PED_THREAT_SCANNER stores three flags per script ped.
+  Ambient scans on foot select the normal or scripted flag. Seated peds
+  skip ambient scans regardless of the stored in-car flag.
+- TASK_FALL_AND_GET_UP and TASK_DIVE_AND_GET_UP reuse the knockdown and
+  recovery states for CJ and resident NPCs on foot. The fall flag selects
+  face down or face up. A dive faces the supplied XY direction, extracts
+  EV_dive movement and ends face down. The requested floor timer starts
+  after the clip ends. Negative durations wait for cancellation. Sequences
+  and GET_SCRIPT_TASK_STATUS include the getup or getup_front animation.
+- SCM TASK_JUMP uses the player launch state for CJ. Resident NPCs run
+  JUMP_launch, JUMP_glide and JUMP_land in TASK_JUMP. Airborne motion uses
+  ped gravity and collision with the launch height as a fallback when no
+  ground is available. IS_CHAR_IN_AIR excludes launch and landing while
+  task sequences wait for landing to finish. The jump flag is ignored.
+  TASK_TOGGLE_DUCK uses CJ's crouch controller or a looping WEAPON_crouch
+  clip for NPCs. TASK_DUCK and TASK_TIRED use timed PED clips. TASK_COWER
+  and TASK_SCRATCH_HEAD play once. TASK_DIE uses the NPC fall state and
+  TASK_DEAD seeks the final pose. Both use normal WASTED handling for CJ.
+- SCM TASK_LOOK_AT_CHAR, VEHICLE, OBJECT and COORD use up to 17 independent
+  look targets. The VM refreshes horizontal directions before advancing
+  sequences. CLEAR_LOOK_AT, task cleanup, target removal or a timeout
+  releases the look. A direct look preserves a running movement sequence.
+  The DS host clamps yaw to 70 degrees either side of the actor's heading.
+  After pose composition, Track::turnHead rotates bone 5 and its children
+  about the head pivot using fixed-point math. This preserves facial clips
+  and body motion. Vertical tracking and smooth turns remain open.
+- Scripted movement uses the four pending animation slots for plain slides,
+  NPC ledge climbs and surface swimming. Slides use units per second and
+  turn on arrival. CJ uses the player climb state machine. NPCs probe the
+  same wall, top and headroom, then interpolate up and across the ledge.
+  The climb flag is ignored. Swimming requires water at the start and at
+  each step, follows the water surface at 2 m/s by default and ignores
+  target depth. 0A28 scales scripted swimming and the NPC stroke animation.
+  Player swimming uses the same Q8 multiplier (0 to 4) for horizontal and
+  dive movement and moving strokes. Treading water and breath use real ticks.
+  These moves have no path search. Scripted poses require a ready clip.
+  0816 and 085B reuse the combat position hold. They do not set a patrol
+  radius. 0856 gates scripted duck requests and manual crouching separately
+  from the input switch. 09BC sets the actor centre without moving followers.
+  03A3 checks the model ped type with the script type as fallback. 03FE
+  sets player cash or a script ped's 16-bit death pickup amount.
+- CTaskComplexSequence uses up to 24 on-demand definitions with eight tasks
+  each and 17 independent actor cursors. OPEN records tasks addressed to -1
+  on the issuing thread. CLOSE seals captured values and clip names. PERFORM
+  starts immediately. SET_GROUP_SEQUENCE starts a separate cursor for each
+  current living member, excluding the leader. CLEAR invalidates the handle while active users retain
+  the definition. The last user releases it after completion or cancellation.
+  Repeating sequences advance at most once per actor per VM tick. Progress
+  is zero-based and returns -1 when idle. A recorded PERFORM on actor -1
+  retains a closed child definition. Each actor has up to eight cursor levels.
+  A child can be reused by multiple parents. Releasing the last parent drops
+  its references. GET_SEQUENCE_PROGRESS_RECURSIVE returns the root and first
+  child indices, with -1 for an absent child.
+  The scheduler waits for script animations, pauses, passenger transitions
+  and walk goals. Resident peds use root motion and collision to reach the
+  target within 0.4 m. Only off-world peds use estimated movement. Heading
+  changes are immediate. Sequences wait through boarding, driving and the
+  final walk of TASK_GO_TO_COORD_ANY_MEANS.
+  Unsupported task opcodes still use metadata defaults and add no step.
+- TASK_FOLLOW_PATH_NODES_TO_COORD uses `game/pedroute.h` to search at most
+  64 resident nodes by link count, avoiding switched-off nodes. Each ped
+  stores at most 24 node IDs. At 0.75 m it advances to the next waypoint.
+  Missing pages, disconnected endpoints and oversized routes fall back to
+  the direct final leg. No route search initiates file I/O. GET_SCRIPT_TASK_STATUS
+  checks active walks by command. Timeouts apply to standalone walks too.
+  TASK_STAY_IN_SAME_PLACE suppresses voluntary root motion. TASK_WANDER_STANDARD
+  resumes the local wandering routine.
+- The VM keeps 16 character decision handles. Load, copy and assignment map
+  stock templates to four damage reactions in script-owned peds. Passive actors
+  stand after recovery, weak actors flee, tough actors retaliate against a known
+  attacker, and normal actors retain native behaviour. Assignment retains the
+  base policy and a handle for live changes. A pool of 32 weighted response
+  records supports clear, add, independent copies and deletion. Four relationship
+  columns and vehicle/on-foot filters select a response. The DS ped loop checks
+  damage, nearby shots, aiming and hostile sightings. It maps supported tasks
+  to standing, cowering, hands up, fleeing or attacking. Group decision makers, specialised
+  profiles and the other event types remain open.
+- `scm_groups.h` stores the player group at handle zero and three script
+  groups. Each has one leader and seven stable member slots. The VM clears
+  membership and recruitment overrides at mission cleanup and thread reset.
+  On foot, hold R and tap Y facing a friendly Grove member within 6 m to
+  recruit or dismiss them. Recruitment reuses the live ped and one script
+  handle. Manual recruitment and 0x0956 use the smaller of the script cap
+  and a one-to-seven-member approximation based on statdisp.dat tiers
+  (10, 60, 160, 330, 540, 800). The greater of SCM stat 64 and ten times
+  native story respect supplies the score. Mission assignments bypass
+  the manual limit. 0x09DD releases ordinary recruits to make space,
+  preserving mission actors and members protected by 0x087F. A positive
+  0x06F0 range drops unprotected members beyond the leader's 3D radius.
+  Followers walk in pairs behind CJ or a resident NPC leader. Animations, explicit
+  walks, waits and reactions take priority. On foot with a group, hold R
+  and tap L to toggle wait/follow. 0x0A20 and 0x0A31 lock this order.
+  0x07CB controls whether a member listens. Always Radio reserves L.
+- Group members within 18 m can board a stopped car or monster truck driven
+  by CJ or a seated script leader. 0x0940 gates vehicle following separately
+  from walking. Street cars borrow a free script handle without changing
+  ownership. Door tasks share the script seat reservations, with priority
+  for explicitly assigned seats. Automatic passengers leave when the leader
+  gets out and the car is slow enough. Vehicle removal clears reservations
+  before the physical slot can be reused. Bikes and boats are excluded.
+- 0x08F5 hides current player group members from simulation and drawing.
+  0x08F6 places them near CJ. If cutscene suspension freed the world ped,
+  the host retains the script handle and requests the model asynchronously
+  before restoring health, rules and walk cycle. Transient tasks and seat
+  reservations are not replayed.
+- 0x0860 and 0x09E8 set and query the area of CJ or a script actor. CJ uses
+  the streamed world area (0 to 18). Changing a script actor's area preserves
+  its position and invalidates its previous entrance. Indoor script actors
+  use the same model requests and area filtering as followers.
+- 0x08AD associates a character with the closest DENX entrance within an XY
+  radius. Its linked destination supplies the area and, for CJ, the extra
+  timecycle sky colours. 0x094B and 0x094C read the source marker's eight
+  name bytes, XYZ and entrance angle in degrees. Missing links return zeros.
+  Followers inherit CJ's source marker on entry and clear it on return.
+- 09E6 exposes burglary entrances with DENX flag 4096 during their opening
+  hours. Explicit door overrides and the return path retain priority.
+- 07A7 uses the task queue. CJ flies with the D-pad, X to climb, A to descend
+  and Y to exit. NPCs hover two metres above their starting point. This uses
+  existing poses and has no dedicated jetpack model or flight dynamics.
+- 0297 clears the per-model counts (0298) and total (0806) of pedestrian deaths
+  attributed to the player by the resident ped damage path. The total keeps
+  growing after the first 16 distinct model IDs fill the table.
+- 0457, 0458 and 068C read the same lock as the aiming marker. The player
+  stores a resident ped slot or a script object handle. Removing the target
+  clears the lock. Ambient peds qualify for 068C without a script handle.
+  0A0C reads the player jetpack task. 055E and 055F raise the selected limit
+  and refill that stat. 0945 reads the current armour limit.
+- 06A2 converts all three vehicle velocity components from 50 Hz steps to m/s.
+  06AC uses the vehicle velocity magnitude for occupants or displacement
+  over the last simulation step for pedestrians, including skipped AI ticks.
+  NPC door transitions report zero. 092E samples the base water mesh for
+  both wave settings and returns zero when there is no water.
+- 02D6 samples the actor firing flag and current XY position, ignoring the
+  optional area marker. 02EE tests live projectile positions in a 3D box.
+  0433 relaxes hostility checks during normal NPC scans. 0A24 disables the
+  four-star trigger in REST and an approximate carrier box in Easter Basin.
+- 01F9, 01FA and 09C2 share one CDarkel-style rampage state. Player
+  events from peds and wrecked cars check four model IDs and the damage
+  cause. The first model also accepts the ped, vehicle and bike wildcards.
+  The VM keeps one interrupted inventory slot and the previous selection.
+  Completion, timeout, arrest, death and mission cleanup restore the slot.
+  Special damage categories, two-player scoring and the original HUD and
+  sounds remain incomplete. The host displays the initial GXT message.
+- 0503 uses four timed descents with a 30 m cap. Each freezes a script
+  actor during descent and shares the hoist renderer without its hook.
+  0237 overrides the three equipment choices for new gang spawns.
+  098A adjusts hearing for civilians in the LA riot population and 099F
+  changes NPC range checks. 09A8 reads a fatal critical-hit flag without
+  changing the skinned model.
+- 0A3D reverses one $10 transaction after a five-second stop with a scripted
+  passenger of type PT_PROSTITUTE. 0A43 cancels pending boarding and
+  requests an exit from the player's car. Group rides are excluded.
+  Ambient invitations and the original interaction sequence remain open.
+- 070E, 0724 and 08A2 use the existing scripted flight slots with a player
+  target and timed damage events. 08A2 requests minimum terrain clearance.
+  0841 maps zero and nonzero selections to two scripted attack variants.
+  07A8 and 09E4 enable independent exterior zone checks for airborne player
+  vehicles. They start disabled, share a 2.5 s cooldown and respect 0A24.
+  The zones apply damage directly without simulating separate projectiles.
+- 084E opts vehicles into ordinary lock selection after ped and object
+  checks. 08F2 controls the vehicle-only HS lock. Disabling 084E blocks
+  both. Vehicle removal clears the marker before the slot can be reused.
+  0A3A compares the last static map hit from on-foot or drive-by shots
+  with a resolved SCM model index. 0A3B clears it. Only negative model
+  references in the packed name table can currently resolve.
+- 0727 shares helicopter follow targets with 0726 at a higher chase speed.
+  07BB applies up to 100% extra thrust or scripted flight speed. 0564 drives
+  a scripted helicopter down to terrain, water or a 25 m drop before wrecking.
+  0A21 tightens NPC steering. 08F3 enables one bonus on manual driver entry
+  for selected taxis, emergency vehicles and police cars.
+- 0830 defines one area-local table for dynamic script balls (2995–3003,
+  3100–3106). Rails reflect XY motion with damping and keep ball height fixed.
+  Pockets and contacts between balls are pending.
+- 0541 and 06BC share a script trace in DsHost. It checks the resident map,
+  script props, vehicle boxes and actor spheres and applies damage to the
+  first contact. Helicopters use a forward trace with fixed range and damage.
+  058A uses two short-lived sprites when particle slots are available.
+  Disabling particles suppresses visual feedback without suppressing damage.
+- 09D9 and manual use share four deferred WorldEffects slots. Each stores
+  a player position or a locked vehicle slot and an area. The command
+  consumes matching entries once in the current area. Vehicle removal
+  invalidates references. Mission cleanup resets the pool. Placement and
+  vehicle attachment are simplified.
+- WorldEffects retains eight explosion events for 400 ms, scoped by area.
+  Script blasts use the existing damage path with a shared radius and separate
+  sound and shake controls. Vehicle blasts use type 3 and player blasts type 0.
+  Rendering switches leave area queries active. Sparks and birds share eight
+  particle slots. Birds use a single sprite style and a four-second flight.
+- Nearby actor queries adopt eligible exterior peds in pool order. The buyer
+  filter reads bit 0 of the DPED model flags. Each actor can ignore one
+  script object for movement and floor checks until re-enabled or removed.
+  BUY_ITEM records successful purchases in a VM-local bitset indexed by shop
+  row. Closing the shop keeps the bits. Reloading the VM clears them.
+- The model and slot lookup in game/scm_inventory.h covers the 47 stock
+  weapon.dat types for 0781 and 0782. 04B8 reads all three values from the
+  requested slot. 041A reads the requested type even when unequipped.
+  0114 and 017B change owned items only. Counts cap at 99,999 for the
+  player and 65,535 for an NPC. The player still uses native HUD slots,
+  while each script actor retains 13 compact slots across model streaming.
+  Transient projectile types and the two vision devices are metadata only.
+  0555 and 048F remove one or all items. 0331 advances the player reload
+  timer at four times its normal rate. 0563 sets slot four's count, using
+  type 28 if the slot is empty and the requested count is positive.
+- 0321
+  uses immediate death without a separate mesh. 0332 uses periodic effects.
+  087E normally shares the body money collection check and grants one
+  ammo unit. With 0A27 enabled, a resident script NPC instead places its
+  selected item in the temporary pickup pool on death. Collection reclaims
+  that slot. If all 32 slots are busy the body remains the fallback.
+  This is independent of player respawn penalties.
+  0946 preserves NPC movement on ordinary hits. 09B5 uses a short idle pose
+  after an NPC defeats another pedestrian. 035D enables object lock-on when
+  no pedestrian is selected, using object origins and a forward cone.
+- 0957 allows nearby NPCs to seek marked vehicles during cooldown. 09C4
+  uses a low-health body hit approximation because models lack a tank node.
+  096A filters model 497 in traffic. Dedicated police helicopter
+  dispatch is still missing.
+- 0879 and 08A3 gate local gang encounters. Three player-caused casualties
+  from the same rival gang in the same eligible info zone within 30 seconds
+  start a provoked phase (087A). After three seconds the VM checks for
+  opposition within 45 m twice per second. 0A03 becomes true once a resident
+  rival engages. Leaving the area, disabling wars or losing contact ends
+  the encounter. There is a 60-second cap. The DS implementation does not
+  schedule assault waves, defend territory or change ownership.
+  090C accepts up to eight distinct zone labels. 08B3 selects one exclusive
+  training zone. 090D removes both restrictions. 08AC suppresses the
+  encounter ring on the radar and pause maps.
+  08EA gates random gang models and new street spawns. With gangs enabled,
+  0983 selects only gang members for new ambient peds. Outside gang turf
+  this uses the Ballas and Grove model groups. Existing actors are retained.
+  08E5 adopts the nearest eligible idle street ped within a 3D sphere.
+  Script-owned peds, including active brain owners, are excluded. 046D
+  counts living followers of a script group leader.
+- 0x08E7 suspends markers and new transitions without cancelling an active fade.
+  0x098E matches names case-insensitively and 0x09B4 selects a single nearest
+  marker. Enabled (16384) shares the 0x07FB access overrides. WarpGroup (256)
+  and NoWarp (512) use session bitsets initialized from DENX flags. NoWarp
+  suppresses activation while keeping the marker visible. Other masks are
+  ignored. Saves retain access overrides for the first 512 records.
+- 0x0864 toggles a separate per-entrance bit for markers within an XY radius.
+  Once the destination floor is verified, the main loop passes the source
+  area to the group before fade-in, even while the VM is paused. Followers
+  move with CJ, waiting members stay outside, and the return trip brings
+  indoor members back even when the marker has been disabled. A failed
+  preload discards the move. The indoor loop steps the admitted group and
+  filters exterior actors from drawing, collisions and AI.
+- Directed attitudes use a 512-byte table for 32 ped types and a 16-byte
+  override per script actor. Empty entries inherit the native defaults based
+  on ped.dat and the prologue. An explicit clear suppresses the matching
+  default. The scanner uses these rules for friendship and hostility.
+  Save files omit groups and relationship overrides.
+- Info zones retain the eight-byte SCM label alongside the HUD key. The DS host
+  matches DPED records by index and bounds, falling back to bounds in regional
+  packs. The PED loading job keeps 13 bytes per zone for resetting population,
+  race, dealer and gang fields on runtime reset. Saves omit these overrides.
+- The VM substitutes output and condition defaults for metadata-only commands.
+  Run the host test with `--audit` to sample each executable entry independently.
+  It skips the eight-byte AAA archive record. Use `node tools/scm_coverage.mjs
+  sa.json audit.log` to compare the stock metadata with the local Sanny Builder
+  library and list handlers, fallbacks and optional extensions as TSV. A dedicated
+  handler can still be incomplete. Startup traces do not verify mission completion.
 - New games start from the original `INTRO` police drop at Jefferson (2239,-1262)
   at 06:30 with $350, and spawn its BMX at (2246,-1263). The authored Johnson house
   destination advances the prologue. `INTRO1` (Big Smoke) starts at the Johnson house,
@@ -398,15 +1284,358 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   control and clear mission targets. The marker returns after 180 vblanks.
   The return awards three story respect points, enables the shop entrances
   and reveals Sweet's marker. Mission 13 is pending. Story respect is derived
-  from completed stages (0, 1, 2, 5) on load and has no effect on gang AI.
+  from completed stages (0, 1, 2, 5) on load and contributes to the recruitment cap.
 - `SET_PLAYER_CONTROL` (0x01B4) selects live or neutral gameplay input.
   Script button queries, pause, scene skipping and the simulation still run.
+  09E7 reads this master switch. WorldRules stores separate action gates for vehicle
+  entry/exit, duck, jump, fire, weapon cycling and sprint, plus unlimited stamina.
+  Mission cleanup and VM reset restore defaults. Player action dispatch checks each
+  gate separately so shared buttons still work for other actions (X and R + X).
+  Input polling preserves press edges in frameDown for 08D0 after simulation steps
+  consume down. 056A remembers an actual scene skip until the next scene or reset.
+  03EE checks control, player state, scene and teleport transitions. 04AD samples
+  exterior water for actors while 0965 only reports the player's swimming state.
   Script-owned cars are exempt from distance removal until released.
+- SCM 06FF scans CJ and resident peds in the current area, excluding the
+  queried actor. 0819 uses the streamed floor under the feet and returns
+  zero without a hit. 089F reads the script ped type. 0966 follows CJ's
+  surface stroke, dive, underwater and initial entry states. NPCs use depth
+  and speed estimates. Idle and out of water both return zero.
+- 083C applies a ground impulse with drag or launches an on-foot actor via
+  existing fall physics. Each component is limited to 200 m/s. 083D reads
+  the last collision-corrected displacement divided by the step duration,
+  or vehicle velocity for seated actors. 083E rotates the rendered body
+  around its origin. Navigation and collision still only use yaw.
+- 08C7 reuses the single-actor teleport path. 0972 subtracts the model's
+  bind-pose lift and suppresses CJ's initial floor snap while streaming.
+  Ordinary physics resumes afterwards. 0889 uses the same lift to estimate
+  the pelvis, or returns the vehicle origin when seated.
+- SCM 0587/0588 control local collision loading holds. 0574/0575 combine
+  freezing with skipping the hold, then request loading on release.
+  04F0/04F1 report the hold independently of explicit freezes. CJ uses the
+  existing teleport wait. Vehicle placement can finish once the ground is
+  resident. Script NPCs and cars wait up to 240 updates for a requested
+  near-list refresh within 14 m of the last gather centre. Leaving the
+  window releases the hold. Interiors suspend exterior vehicle updates, so
+  the SCM host clears their holds. No additional sectors are loaded for
+  distant entities. These commands do not disable physical collision.
+- CRestart (`src/game/scm_restart.h`) holds up to ten hospital and ten police
+  points per VM. 016C/016D register points with a minimum cities-unlocked
+  stat (181). The selected destination is captured when arrest or death
+  starts so mission cleanup during the banner cannot change it. Priority
+  is a one-shot override (016E, cancelled by 01F6), the current mission
+  point (09FF, keeps heading), a matching extra radius (08DF/08E0), then
+  the nearest eligible point in XY. Built-in coordinates cover native
+  starts without SCM registrations. 00D8 and thread shutdown clear the
+  mission point. Full VM reload clears all registrations and overrides.
+  08DD/08DE toggle the death/arrest fines and inventory loss independently.
+  0970 enters the normal death flow. 0974 restores health and breath and
+  clears the wanted level and recovery banner without charging or moving CJ.
+  These runtime settings are outside the save format.
+- The garage loading job reads the last 4 KiB of each of 20 stock text
+  IPLs under `game:/data/maps`, one file per slice. The DS host stores up
+  to 56 oriented garage volumes in eighths of a metre, including duplicate
+  names. The local pack has 52 records, 11 initially of type 5. Custom
+  IPLs outside that list or with earlier grge sections need loader changes.
+  SCM controls garage activation, type, logical door state, target vehicle
+  and price. Door geometry and collision do not yet follow the logical state.
+  Pay ’n’ Spray checks the driven vehicle centre and charges $100 once per
+  visit when damaged, on a burst tyre or wanted, unless a free flag applies.
+  Repair uses veh::repair. Paint comes from DVEH colour pairs unless locked.
+  The first 0A15 read consumes the event before the next vehicle update.
+  Garage state resets on game load and is outside the save format.
+- SCM 04D8 controls drowning for CJ and script peds. CJ shares his diving
+  breath meter with driving. Script peds get ten seconds of air and then
+  lose 3 HP per quarter second (cause 53). Dry or protected samples reset
+  their timer. Exterior checks sample the water mesh at 4 Hz for script
+  peds and driven vehicles, using estimated heights of 1.6 m on foot and
+  0.8 m above the vehicle origin when seated. 039C protects occupants.
+  03AB scales collision health and panel damage by an estimated 0.5,
+  preserving impact forces and damage attribution. EntityRules reuses
+  type-specific bits so each mask still fits in 16 bits.
+- SCM 0674 stores up to eight pending model-specific plates in WorldRules.
+  The next successful non-cutscene automobile spawn for that model takes
+  the eight-character label. The rear overlay uses 3x5 glyphs within 7 m
+  and skips drawing near the geometry limits. Placement uses body bounds.
+- 0327, 053E, 073E and 09C0 sample loaded ambient vehicles in the current
+  area using the VM random stream. Model -1 accepts any model. Searches
+  exclude wrecks, hidden, player-owned and mission-owned vehicles. A miss
+  returns -1. No-save searches reuse a borrowed handle until release or
+  vehicle removal, independently of temporary passenger ride handles.
+  0327 and 0763 set script ownership. Mission cleanup releases that ownership.
+  08EC uses the IDE class index. 0969 reads model flag 0x8 and 096E/096F
+  read handling flags 0x02000000/0x04000000. 09E1 uses the loaded model
+  or reads its cached DVEH handling record by model ID.
+- 03C5 queues one random parked car through the generator pool. Removal or
+  mission cleanup frees its slot. 0810 picks the in-box generator nearest
+  the box centre, then tries resident open road nodes if no generator fits.
+  The DS graph lacks a parking flag. A miss returns three zeroes.
+- 014B and 09E2 share 64 parked vehicle generator slots. A non-empty
+  09E2 label overrides 0674 without consuming it. Model -1 uses the local
+  traffic population. 014C sets a successful spawn count (101 unlimited).
+  Every 32 vblanks the host can create one car within 6–38 m of CJ.
+  Removal releases the generator and starts a random delay interpreted
+  as milliseconds. Forced generators reserve one free slot instead of two.
+  Colour overrides and lock/alarm chances apply per spawn. An armed alarm
+  pulses the horn for 15 seconds when the player takes the driver's seat.
+- 0A17 updates generator ownership for current and future cars. The
+  first manual entry into an unowned generated car reports 70 chaos
+  points if a live cop is within 18 m and police attention is enabled.
+  This flag is independent of the player-owned streaming exemption.
+  09D4 suspends chaos for an estimated 20 seconds. A new crime restores
+  it during this window. Explicit wanted changes cancel the suspension.
+- 0397 arms the parked alarm or toggles an emergency vehicle's roof
+  lights and pulsing horn. 0338 hides the vehicle and its lights and
+  shadow, preserving physics. 02CA requires a placed, visible, ready
+  model and tests its bounding sphere against the camera frustum.
+- SCM 0606 replaces one rectangular path load request. CPathFind marks
+  intersecting regions as mission-required in the PC streaming pass. On DS,
+  the path reader prioritises matching road and pedestrian cells in the
+  existing 5 by 5 window after the centre cells. 0607 clears the request.
+  Neither changes road access. 03AF pauses normal world updates, background
+  population and traffic spawns. Cutscenes and explicit loads remain available.
+- Run `python3 tools/scm_world_data.py` from the repository root to regenerate
+  the tag coordinates and vehicle bounds from the local PC files. 0702/0703
+  operate on 100 in-memory tag percentages until the VM resets. 08E1
+  counts only completed tags. 07A6 compares squared 3D distances against
+  the 100 IPL positions quantized to 1/8 m, including completed tags.
+  07E4 uses
+  vehicle bounds, negative SCM model references into DWLD collision headers,
+  or estimated pedestrian dimensions. Unknown models return a zero box.
+  038A uses world-aligned boxes for script vehicles and approximate sizes for
+  actors and objects. 0500 compares the current clothing model in a body slot.
+  0293 reports the classic controller layout.
+- 0506 selects optional car parts for one matching spawn. 0771 stores the
+  plate palette alongside the 0674 text. 08E6 hides shared landing wheels
+  and disables suspension contacts. 0923 gates a distant sky flyby.
+  04A2 and 0726 steer a mission helicopter with a level pose and capped
+  horizontal and vertical speeds. Following tracks a live actor or vehicle.
+  These flights have no terrain avoidance or banking.
+- SCM 06D7 enables or disables new ambient trains. A loading job reads
+  the four track loops (15,624 bytes in the current pack). The generator
+  checks up to 32 nodes per frame near the player and leaves two vehicle
+  slots free. One locomotive approaches along the loop at about 14 m/s.
+  Taking the controls ends automatic driving. Disabling generation leaves
+  existing trains alone. Script and debug spawns bypass this switch.
+- SCM 06D9/06DA and 07BD/07BE delete or release script-owned trains,
+  including linked coaches. 06DE returns the last instantiated coach or
+  the engine alone. 09E3 uses signed travel along the loop. 0981 detects
+  loss of track placement only. 0A45 scales drag while coasting.
+  09CF, 0A06 and 0A07 use six station indices from the stock 926-node
+  main loop and cities unlocked (stat 181). A forced stop holds for 120
+  physics ticks. Alternate loops have no station table.
+- SCM 02D3/02DB use script steering and the 10 m/s cruise limit with
+  hull height determined by water. 02D4 cancels travel and cuts power.
+  0323 suspends motion, including distant steering, until released.
+  DEBUG QUICKTEST with `GTASADS_SCMRAILBOATTEST` writes train handles,
+  station access, boat displacement and heap health to `scmrailboat.txt`.
+- 06D8 spawns a single mission locomotive on the nearest loaded track.
+  A direction flag reverses both bogie orientation and travel. 06DC assigns
+  instantaneous speed and 06DD sets a cruise target for the existing train
+  physics step. Input speeds use metres per second and the track integrator
+  uses 50 Hz units. 078A allocates passenger or freight cars on demand
+  within the eight vehicle slots. Coaches follow at 19 m intervals and are
+  removed with the engine. Train types use a reduced model mapping.
+  `GTASADS_SCMWORLDOPSTEST` logs spacing, handle reuse, deletion and
+  helicopter displacement to `scmworldops.txt` in a DEBUG QUICKTEST run.
+  The DEBUG QUICKTEST flag `GTASADS_SCMTRAINTEST` logs travel, speed, a
+  pedestrian node lookup, GXT width and heap status to `scmtrain.txt`.
+- SCM 06E2 and 07C9 track up to eight concurrent walks to script props.
+  The VM checks area, timeout and arrival before advancing task sequences.
+  NPCs follow a moving target. 07C9 starts 070A at a 1.2 m horizontal
+  distance. The player can pick up a nearby object but does not auto-walk.
+  070A and 09A0 use independent hand slots on the existing prop links.
+  0737 checks both, excluding ordinary attachments. 070B and 09A1 release
+  the requested slot, optionally throwing forward at a fixed speed.
+  08E9 and 0866 use a 3D nearest search over the 16 script props in the
+  current or shared area. Held and disappearing objects are excluded.
+  09A2 disables collision and scales the rendered prop down over 400 ms
+  before deleting it. 0984 returns the script model token, including
+  negative SCM model references.
+- SCM 0179, 023B and 0897 project a pedestrian or vehicle box onto the
+  three axes of a resident prop COL box. A 1 m cube is used until COL
+  arrives. 023B excludes occupants. 04E7 samples water at the prop origin.
+  059F and 05A8 report linear velocity and speed in metres per second.
+  05A1, 05A2 and 05A6 use world angular rates in degrees per second.
+  Dynamic props rotate on all three axes until impact. 05A3 checks static
+  or frozen state and excludes attachments. DEBUG QUICKTEST with
+  GTASADS_SCMCARRYTEST logs pickup, throw, rotation and removal to
+  `scmcarry.txt`.
+- SCM 0788, 0789, 078B and 0796–0799 share three helicopter or prop ropes.
+  The fourth slot is reserved for the player crane (079D, 079E, 07F9,
+  07FA, exit 079F). Each hook is a parent in the attachment graph.
+  The closest eligible script car or prop within 2.5 m attaches to it.
+  08A5 and 0916 set eligibility bits, which clear on handle deletion.
+  The hook follows a vertical line with no swing. Release blocks pickup
+  for 800 ms. 078B returns actor, car, object and 0798 swaps the first
+  two outputs. Actor pickup is pending, so its output remains -1.
+  All four cranes currently operate relative to the player. The D-pad
+  moves the hook horizontally. Primary raises, secondary lowers and jump
+  releases, subject to 0898. A script camera overrides the hook view.
+  070A records an optional animation and attaches a prop using a fixed
+  hand offset in actor space. DEBUG QUICKTEST with GTASADS_SCMHOISTTEST
+  logs the vehicle lift, release and heap checks to `scmhoist.txt`.
+- SCM 0683 and 0939 compose local vehicle offsets and rotations with car or
+  prop poses. Vehicle links use a third bit mask in the attachment walk,
+  sharing cycle checks and cleanup with props and actors. 0684 releases
+  with an approximate velocity impulse and optional yaw spin. 0893 uses
+  collision bounds to place a hitch and lets the trailer turn toward the
+  cab. 07AB and 07AC check the specific pair. 0686 tests any active
+  vehicle link. Linked vehicles skip independent
+  placement and physics. They inherit the towing vehicle's velocity.
+  096D returns the fitted upgrade model or -1 for an empty or invalid slot.
+- SCM 06B1–06B7, 06BF and 06C1 use four searchlights with rotating handles.
+  Fixed and vehicle-mounted sources share a tapered beam test and an
+  eight-quad translucent DS mesh. 06C1 takes the target radius first.
+  Sweeps and tracking move the aim point at a constant speed in metres per
+  second. A zero speed snaps to the target. 06B7 and 06C0 test the
+  actor or vehicle origin. 07A9 sets the comparison flag and returns the first
+  matching light or -1. 0941 clips the mesh and detection depth to one
+  centreline hit against resident collision. 0A02 draws an eight-triangle
+  spot aligned to the surface. 06CA uses the tower basis and bulb position
+  and rotates the housing and bulb. 06C4 radar markers retain a 16-bit
+  light handle. Removing the source car releases the light. Removing
+  its target holds the last aim point. DEBUG QUICKTEST with
+  `GTASADS_SCMLINKSTEST` logs coupling and beam lifetime to `scmlinks.txt`.
+- 04D2, 070F and 0710 share the helicopter target slots and cleanup paths.
+  Fixed-wing orders use bounded yaw and vertical velocity, without banking
+  or obstacle avoidance. Terrain clearance uses resident collision, then
+  water or the last surface sample (initially sea level). Point orders
+  relinquish control within three metres horizontally and vertically.
+  0742 maps normalized throttle to 10–35 m/s for scripted flight and
+  supplies thrust to ordinary unpiloted plane physics. 0745 starts the
+  engine and propeller with at least 25 m/s forward speed. 091F reports
+  zero with the gear down and one with it retracted.
+- 0594 applies a script alpha value immediately. Zero skips the vehicle
+  draw. Each compiled part stores one offset and original opacity per
+  material plus a terminator after the GX command payload. A translucent
+  draw scales those values to DS alpha and restores the shared list once
+  FIFO DMA completes. Separate lights and shadows only honor full hiding.
+  08A4/098D set and read normalized travel. The misc_a frame translates
+  on the Forklift and rotates on the Dumper, Packer, Dozer, Towtruck and
+  Andromada. Other models retain the value without visual movement.
+  0988 reports the applied carcols paint index or -1 for an unmodified car.
+- 04D0/04D1 lock or release the heading during scripted helicopter flight.
+  04DF reduces pitch and roll input and damps tilt in the physics step.
+  0853 sets a horizontal arrival radius. 0743 approaches at a height relative
+  to the destination and descends to nearby collision or the supplied Z.
+  0780 follows at the midpoint of the requested height range above the
+  target. Initial vehicle placement preserves active flight poses.
+  01F3 uses contact state and a short downward probe. DEBUG QUICKTEST with
+  `GTASADS_SCMBEAMSTEST` logs clipping, heading and landing to `scmbeams.txt`.
+  0858 turns a mounted player relative to the parent at 180 degrees per
+  second. 0861 checks completion while the mount is still active.
+- SCM 00AF changes the current driver's road mission. 06E1 can also board
+  a scripted driver and participates in task sequences. The reduced mission
+  set includes cruising, stopping, tracking, blocking and escort positions.
+  04BD lets following cars match a marked leader's speed near a 10 m gap.
+  072C controls new police bike spawns. On severe bike impacts the next
+  script update detaches unprotected riders. 08C6 treats nonzero stay modes
+  as protected, including mode 3 used in heist4.
+- 04C0 queues up to eight roadblock lines. Every 12 frames the vehicle
+  streamer can place one parked police vehicle near a line midpoint within
+  40 m, leaving one pool slot free. 04C1 changes the generation so the next
+  update removes unclaimed vehicles. Player and script ownership survive.
+  A DEBUG QUICKTEST build with `GTASADS_SCMTRAFFICMODSTEST` logs driver,
+  distance, speed, roadblock count and heap status in `scmtrafficmods.txt`.
+- Run `python3 tools/scm_car_mods.py` to regenerate `scm_car_mods.inc`
+  from vehicles.ide, veh_mods.ide, carmods.dat and the gta3.img directory.
+  06EC reads per-model counts of numbered paintjob TXDs from the generated
+  table without scanning the archive at runtime. The current data has
+  194 upgrades and 77 compatible models. 06E5/06E6 query the first matching
+  part and slot. Negative SCM references resolve through the used-object
+  names, including NTO_B_S in steal2. 06E9 through 06EB manage a request
+  bitset for resident upgrade metadata. No DFF streaming is performed.
+  06E7/06E8 change per-vehicle slots and return a synthetic slot handle
+  on installation. 096B/096C snapshot and restore slots and charge on live
+  script vehicles. The DS draws a simple spoiler. Nitrous adds a third to
+  positive acceleration above 2.5 m/s at full player throttle or above 25%
+  AI throttle. 09E9 grants a non-player vehicle at least 60 boost ticks.
+  0572 gives Taxi and Cabbie free boost while preserving installed charge.
+  0216 draws an amber roof glow when vehicle lighting is available.
+- 07FF and 0803 share upgrade slot 9 with model 1087. 07F5 maps four
+  normalized wheel levels (FL, RL, FR, RR) to up to 255/1024 m of extra
+  ray length in CAutomobile suspension and wheel rendering. 09FE lowers
+  all wheels to neutral without uninstalling the part. 096B/096C include
+  wheel levels. 07EE requests skid marks only on moving ground contacts
+  and leaves the audio slip test alone. 081D inhibits normal engine restarts.
+  088B scales air drag by 0–8 in Q8 steps. Scripted kinematic movement and
+  recording playback do not simulate all these forces.
+- 0A11/0A12 store the third and fourth palette indices per vehicle. Models
+  with extra paint markers patch their shared display lists on colour changes.
+  The DS asset format supplies only the first two factory colours. Extra
+  indices default to zero. The cyan marker occurs on Camper, Cement and
+  Squalo. The magenta fourth marker still needs a matching model test.
+- SCM vehicle checks use one fixed slot per script car. 03CC/03CE measure
+  elapsed time inside a 3D radius from a saved position. Crossing the
+  radius starts a new interval. 018F requires 0190 and more than 2000 ms
+  continuously upside down. 072F has independent recovery triggers for
+  displacement, inversion and water. 02BF compares the vehicle origin to
+  the exterior water surface. Recovery considers up to eight loaded road
+  nodes within 60 m, checks nearby traffic, the player and available wall
+  collision, then restores the vehicle upright with zero velocity. Failed
+  attempts retry after one second. Frozen vehicles, recordings and wrecks
+  cannot be moved by recovery. Handle release and mission cleanup clear
+  the checks.
+- SCM 05F1–05F4 use a persistent escort trip for a seated mission driver.
+  Each script update projects the desired position onto the target's
+  right and forward axes (4 m sideways or 10 m fore/aft). A look-ahead
+  point steers the car while the distance error adjusts speed up to
+  10 m/s. The normal traffic obstacle checks still apply. Removing or
+  releasing the lead car cancels the trip before handle reuse. A wreck
+  also stops the escort. This controller has no detour planner.
+- SCM 00A8 reuses the 05D2 road task for an existing script driver.
+  048B seeds a per-car generator for subsequent junction choices and
+  drops the cached next link. Unseeded cars keep the population RNG.
+  0423 scales AI wheel grip in fixed point (0–8) during full physics.
+  The distant steering approximation has no tyre simulation. 039F uses
+  the same heading convention as SET_CAR_HEADING. 04BA sets signed
+  forward velocity in both physics and public state (±250 m/s limit).
+  0221 applies brakes after pedal decoding to avoid engaging reverse.
+- SCM vehicle access (020A/09B3) is checked at selection and again while
+  approaching or opening a door. Warps bypass the check. Modes 0/1 allow
+  entry, 3 excludes only the player, 4 also blocks normal player exit and
+  6 shuts the side doors. Modes 5 and 7 currently act as ordinary locks.
+- Vehicle lamp priority is global blackout (0A37), per-vehicle override
+  (067F), manual state (0919), then engine and time of day. Clearing a
+  forced mode restores the previous manual state. Brake lights remain
+  independent of the headlights. Blackout also suppresses brake glows and
+  emergency beacons. Wrecks and BMX bikes cannot light their lamps.
+- SCM door and panel indices map to the vehicle model's component slots in
+  `DsHost`. Individual repairs clear the selected damage accumulator and
+  reset the corresponding hinge or windscreen sound state. Removed doors
+  count as fully open and ignore angle changes until repaired. 095E sets
+  the angle only. Script tyre selectors 0–3 use FL/RL/FR/RR, 4–5 map to
+  paired bike contacts and 6 selects all four (any burst for queries).
+  The latter three mappings still need verification against stock scripts.
+- SCM 07DE checks DFF availability. A resumable loading job reads up to
+  12 DVEH records per step and checks the DSPK directory. It then reads
+  32 vehicles.ide lines per step for the class. Both values share the
+  former padding byte in the four-byte vehicle index. Ped and negative
+  SCM object names use pack lookups on demand. 0488 tests ready model
+  slots separately. CJ is assembled and resident without a single DFF.
+  Positive map object IDs are unresolved. 09CC compares the model stored
+  on a live script object, including negative script IDs.
+- 081E–0820 and 0A01 use IDE types independently of physics. The Skimmer
+  counts as a plane. 09B2 samples ready non-cutscene vehicle models with
+  the VM random stream, returning -1 for both outputs on an empty pool.
+  The DS normal-only filter accepts cars in classes 0 through 4.
+- SCM vehicle queries use the live vehicle model, physics class, forward vector,
+  colours and up axis. The player can occupy ambient vehicles without script
+  handles. NPCs use the passenger seat through door closure. Fire detection
+  follows the damage threshold and fire protection check before an explosion.
+  DISPLAY_CAR_NAMES feeds the existing vehicle name fade state machine.
+- SET_MINIGAME_IN_PROGRESS assigns help text to the calling thread until
+  disabled, terminated or reset. Other threads can still query its state and
+  0A44 lets them print or clear help. 0494 reads the raw D-pad as the left
+  stick and maps touch around (128, 96) to the right stick, with down positive.
+  STORE_CLOCK and RESTORE_CLOCK preserve the calendar, weekday and seconds
+  without rewinding the elapsed game minutes used for radio playback.
 - `sd:/gtasads_missions.dat` (autosave slot 0) and `sd:/gtasads_slot1.dat`..`gtasads_slot8.dat`
-  (pause-menu slots 1..8) store a CRC32-checksummed version-5 snapshot (mission progress, haircut,
+  (pause-menu slots 1..8) store a CRC32-checksummed version-7 snapshot (mission progress, haircut,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
-  slots + equipped slot, and up to 256 non-zero SCM global words) with
-  backwards-compatible v2, v3 and v4 reading. The haircut uses a reserved v4 byte. The wire layout, CRC32 and SD/FAT access belong
+  slots + equipped slot, up to 256 non-zero SCM global words, 182 pickup flags and 70 stunt jump flags) with
+  backwards-compatible v2 through v6 reading. Older slots default missing flags to zero. The haircut uses a reserved v4 byte. The wire layout, CRC32 and SD/FAT access belong
   to `platform/nds/platform/save.cpp`; pause-menu Save and Load screens call
   `missions::saveSlot(slot)` / `missions::loadSlot(slot)` directly.
   Saving during Ryder records a restart point near the marker with pre-mission
@@ -420,8 +1649,153 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 - **Special actors**. `0x023C` binds the ten SPECIAL slots (IDE IDs
   290..299) to named models and textures in the main pack. Keep the IDE
   metadata for the actor. The cache key includes the assigned name so a
-  later mission can reuse the same slot. Streaming starts on model request.
-  Mission cleanup and save loads clear the bindings.
+  later mission can reuse the same slot. LOAD_SPECIAL_CHARACTER starts an
+  asynchronous request and holds one reference per slot. If the pool is full,
+  the population can release a cache-only reference. 0x023D retries unavailable
+  slots and checks STATE_READY. 0x0296, mission cleanup and save loads release
+  the slot reference without invalidating live actors. A missing asset still
+  leaves the readiness condition false.
+- **Intro commands**. Script NPCs remember named walk cycles from animgrp.dat
+  and optional health caps across delayed spawns. SET_NEXT_DESIRED_MOVE_STATE
+  stores a per-thread override consumed by the next driver or passenger entry
+  task. Sequences retain this value on each task. Radar friendliness overlays
+  green on the stored colour. SET_RADIO_CHANNEL maps zero-based stations to
+  the current car, with User Tracks treated as off. Visible damage protection
+  prevents new collision panel damage while preserving health changes.
+  Ambient police may react to visible NPC gunfire when ambient crime is enabled.
+- **Directional scene requests**. 0x0A0B biases the exterior streaming queue
+  for 24 updates toward a point 32 m ahead of the requested XY position,
+  bounded to 48 m per axis. The sector and collision windows stay centred
+  on the player. Remote scenes and Z-specific interiors are not preloaded.
+- **Recorded vehicles**. `src/game/carrec.h` reads VER2 directory entries
+  from `game:/data/paths/carrec.img` in batches of 16. Each service step reads
+  at most one 2 KiB data sector. The 12 slots share a 96 KiB allocation cap,
+  with a 32 KiB limit per clip. The local archive contains 426 paths.
+  The parser checks timestamps and position bounds and strips sector padding.
+  Requests are asynchronous. Start only after 07C1 succeeds. Removing a clip
+  defers the free until all vehicles using it have stopped.
+  One track per script vehicle interpolates 32-byte RRR frames using elapsed
+  game milliseconds. 0706 skips by signed XY distance. Speeds are clamped to
+  ±16. Normal playback owns position, orientation, velocity and wheel travel.
+  Pausing keeps the assignment. 0519 freezes the car and its playback clock
+  independently of pause. Direct playback and frozen cars skip physics and
+  pair collisions. AI playback instead feeds a short look-ahead target to the
+  existing script driver on eligible mission vehicles. The recording clock
+  still determines the end of the route. Recorded pedal and steering inputs
+  are not replayed. Removal, mission cleanup and VM reset release tracks.
+- 04DD reads armour and 0851 applies direct script damage with optional
+  armour absorption. 093B preserves locomotion on nonfatal bullet hits.
+  0982 keeps dead passengers seated until detached or the car is destroyed.
+  0770 halves the lock score for eligible priority targets. 074E limits
+  NPC damage alerts by radius and count for gang allies and respected types.
+  09B6 lets nearby ambient police pursue visible marked NPCs. 09A7 adds
+  periodic steering drift on foot. 04E3 times a small pitch/speed variation
+  on CJ's ambient replies because the DS bank lacks mood-specific variants.
+- ScriptPed owns an ActorState for armour, sense range, visibility, retention
+  and retirement. The live ped borrows it while bound. 035F absorbs damage
+  before health. 060F overrides sight and hearing for one actor or the current
+  script pool. 0337 hides the model independently of group disappearance.
+  034F retires an offscreen actor immediately and fades a visible actor over
+  500 ms. The renderer temporarily patches up to eight material alpha words
+  and restores them after synchronous FIFO DMA. 01C5 exempts a ped from
+  mission cleanup until explicit removal or runtime reset. 042B clears
+  ambient pedestrians in a normalized XYZ box in the current area.
+- 06A8 tracks a moving offset in the target actor's heading frame and supports
+  task sequences. 07B3 uses single-file following for allocator 1 and the
+  existing paired formation otherwise. These are DS approximations.
+- 02A7 keeps a long-range marker and world ring together. The radar uses
+  the generic marker for the supplied sprite ID. Mission threads and the
+  declared mission flag hide both displays. Mission cleanup keeps contacts.
+- 0840 assigns a vehicle area for rendering, radar, boarding and collision.
+  Interior updates stream and place vehicles without running street traffic.
+  0825 sets the physics rotor speed and its visual value. 06DB removes all
+  train pool entries via veh::remove. 06ED approximates remaps with carcols
+  pairs and restores the original colours for -1 or 3.
+- 04E0 opts a scripted driver into local road waypoints until the direct
+  distance threshold. At each waypoint the driver chooses a loaded forward
+  link that reduces destination distance. Dead ends use direct steering.
+- 0350 suppresses actor root motion during attack, flight and dive reactions.
+  Explicit walking tasks still move the actor. 0961 retains a living script
+  actor through one mission cleanup. It does not retain mission vehicles,
+  shared task sequences or animation resources.
+- 0466 and 0714 choose a narrower or wider lane offset on the next wander
+  segment. 073B mirrors the offset across the road centreline. These are
+  approximations on the DS road graph, which lacks per-lane direction data.
+  Direct point-to-point steering does not consult lane preferences.
+- **Script drivers**. The host reserves the left front seat separately
+  from the three passenger indices. TASK_ENTER_CAR_AS_DRIVER uses the same
+  door stages as passenger entry. Driver creation and warps seat the actor
+  immediately. GET_DRIVER_OF_CAR returns the seated actor or CJ.
+  TASK_GO_TO_COORD_ANY_MEANS uses a specified car or the current driver's car.
+  For trips over 18 m it can select the nearest available script car or
+  monster truck within 15 m, excluding player-owned cars and pending driver
+  reservations. With no suitable car it starts walking.
+  02C1, 03D3, 04D3 and 06F8 query up to the 16th nearest open vehicle
+  node in resident road cells within 160 m. Ranking uses 3D distance with
+  rank one as nearest. Missing nodes return false and zero coordinates.
+  Heading follows the first usable loaded link, defaulting to zero.
+  05D6/05D7 and 0754/0755 build separate point and patrol paths of up to
+  eight points. Actors and recorded tasks share snapshots until a builder
+  changes. Eight followers can advance one leg per tick. 05D8 and 0817
+  support one-way, return, back-and-forth and loop modes (0–3). Patrols
+  can play a named animation at each stop. 06BB and 07E7 reuse driver
+  boarding and trip control for each leg. 07E7 applies driving style but
+  ignores the model and drive mode. Arrival checks use XY distance.
+  TASK_CAR_DRIVE_TO_COORD and both CAR_GOTO_COORDINATES variants use
+  vehicle.cpp's traffic steering and gap checks with a direct XY target by default.
+  Script drivers keep their own ped and never join ambient traffic recycling.
+  Within collision range they use normal controls. Farther out they move
+  kinematically. 00AD limits target speed to the lower of the request and
+  the DS cap of 10 m/s. A zero limit suspends progress checks. 00AE adjusts
+  car following, passing and braking. Mode 6 also checks for pedestrians
+  ahead. Traffic signals, destination routing and accurate stops remain open.
+  TASK_CAR_DRIVE_WANDER (05D2) joins a loaded road segment within 72 m,
+  preferring a target ahead. It uses lane offsets and chooses another link
+  at each node. If the graph is unavailable it brakes and retries every
+  500 ms. CAR_SET_IDLE (00A9) cancels script trips and recording playback,
+  leaving the script driver seated.
+  Six seconds without 0.5 m of
+  progress ends the drive. An explicit drive leaves the actor seated.
+  An any-means trip stops about 5 m short, exits and walks to the target.
+- 03ED suppresses rollover health loss outside player control. 09F6 controls
+  whether a seated script actor tries to exit a flipped car before it burns.
+  When CJ takes a script driver's place, 0526 keeps a willing driver in a
+  free passenger seat if possible. Other seated mission passengers try to
+  leave unless marked to stay. Group rides use their own boarding rules.
+- **Script movement tasks**. TASK_LOOK_ABOUT (05C9) turns the standing
+  actor up to 30 degrees either side of the initial heading. SMART_FLEE_CHAR
+  (05DD) updates the threat position for the existing flee AI. The host
+  checks horizontal distance, timeout and handle lifetime. Off-world actors
+  move directly away. FREEZE_CHAR_POSITION (04D7) suspends on-foot movement
+  and NPC goal timers while script animations continue. Seated actors still
+  follow the car. GET_SCRIPT_TASK_STATUS and sequence runners wait on the
+  matching look, flee or driving task.
+  05D9 and 0772 track an actor or car until the XY radius or timeout is
+  reached. 0850 samples the next footprint after reaching the previous one.
+  0859 walks 1.1 m to the right of the target. Both wait when close and
+  resume when the target moves. 05DA, 05DB and 05DC reuse the local flee AI
+  with fixed or moving threats. 0751 can reserve an available script car in
+  range or use the current driver's car. The driver steers toward a point
+  25 m away from the threat until safe or timed out. The driving timer runs
+  while seated. On-foot fallback uses the same escape AI. Car theft and
+  return fire are omitted. 0633 resolves the current ride when the task starts.
+  0648 overrides perception range for scripted walking, separate from 060F.
+  09F4 removes the height penalty for pedestrian route endpoint selection.
+  0A2E uses the resident pedestrian graph and an XY arrival radius of at least
+  0.4 m. Task sequences and 062E follow the active command and exit stages.
+- **SCM seat queries and transitions**. 01EA reads the streamed vehicle's
+  passenger capacity, returning zero before the seat layout is ready. 0431
+  excludes reserved seats during entry. 01E9 and 0432 count seated passengers
+  through exit door closure and exclude the driver. 0811 includes pending
+  entries and can borrow a temporary handle for CJ's ambient vehicle.
+  0430 and queued 072B use the existing mission NPC warp path. 0362 cancels
+  pending entry and places the actor on foot. 0676 moves a seated NPC from
+  the driver or left rear seat to a free right seat without a shuffle clip.
+  05CF waits for exit before running to the supplied coordinates. 068B
+  cancels boarding and requests exits for script occupants. CJ leaves
+  immediately. The DS has no player passenger controls or separate ambient
+  occupant handles. DEBUG QUICKTEST with `GTASADS_SCMSEATSTEST` records
+  reservations, seating, rightward transfer and exit in `fat:/scmseats.txt`.
 - **Script passengers**. The SCM host tracks one car handle and seat per
   mission NPC. The SCM host reserves seats for `0x05CA` during approach.
   Its timeout spans vehicle and actor streaming, walking and boarding.
@@ -432,6 +1806,9 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   Get-in, close and get-out use the low variants when appropriate. While
   playing the clips, the ped uses the door origin plus animation root motion.
   The seated pose uses the model dummy. `0x05CD` reverses the transition.
+  TASK_LEAVE_CAR_IMMEDIATELY (0622) releases the seat without an exit
+  clip or moving-car tumble. OPEN_CAR_DOOR (0657) maps bonnet, boot and
+  the four doors to model hinges and the vehicle sound path.
   The script sees the actor inside from the end of boarding through exit
   door closure. Cancellation, timeout and cleanup close the door and free
   the reservation. Non-car and off-world assignments remain immediate.
@@ -470,7 +1847,8 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   (area 14) and preloads the original `PROLOG1` camera, `csplay` animation,
   cast and taxi. Natural completion returns CJ to the saved spawn, then a
   separate short black loading job changes to exterior area 0, preloads
-  collision/world/cast/vehicles and starts `PROLOG3` (~80 s). A skip in either
+  cast and vehicles before world and collision caches, then starts
+  `PROLOG3` (~80 s). A skip in either
   scene ends the whole prologue, releases its cast/vehicles and restores the
   saved CJ spawn, HUD, audio and population. Without the optional original
   resources, the new game falls back to PROLOG3 or starts gameplay.
@@ -516,6 +1894,11 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   checks the OGG header and realigns offsets when the source CUTSCENE pack
   differs from `TrakLkup.dat`. Tracks start with their respective scene,
   and stop on skip/completion. Current assets occupy ~389 MB / 448 MB.
+- SCM 08F0 appends up to four model/clip pairs to the next original cast
+  within the existing actor and car limits. 08D1 reads the raw CUT offset
+  during staging and playback. 070C and 08CB wreck a script vehicle without
+  propagating blast damage. 093D alternates two collision-tested vehicle shots
+  when no script rig, crane or original cutscene owns the camera.
 - Remaining fidelity gaps: prop-to-hand attachments (for later cutscenes that
   use `attach`), cutscene-exclusive cop body meshes, and secondary vehicle/face
   animations are not drawn. Scripted dialogue/actions following PROLOG3 and
@@ -530,7 +1913,7 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   (name + txdp parent), `slotOf[model]`. Model names are read (36 B) when a model loads.
 - **Sector window**: 50 m sectors within `fogView + 40` m of the current sector's centre
   (re-evaluated only when the player crosses a sector edge, <= 2 sector reads/frame, innermost
-  rings first). Instances are 40 B (DWLD v6: per-instance area), rotation rows pre-converted to GL axes on load;
+  rings first). Instances are 40 B (DWLD v6 area, v7 area and IPL mask), rotation rows pre-converted to GL axes on load;
   each sector keeps a bounding sphere. Only a genuine jump by more than a window radius
   discards the obsolete model/texture cache. Crossing a sector while STREAM memory is tight
   never clears the whole world: old slots are evicted gradually, and smaller DMDLs can still
@@ -764,7 +2147,7 @@ CCollision / CColStore / CWorld::ProcessLineOfSight reduced to an on-foot player
   (`(c-a)x(b-a)` in COL), unit normal 4.12 per face, degenerate ones dropped, then a BVH (median
   split, <= 6 faces per leaf, 16 B nodes); boxes + spheres kept as they are; per-model radius in
   the index. Full exterior: 6,026 COL models, ~1 million faces, ~28 MB on disk.
-  Layout `ds::WorldCol*` (DWLD v6).
+  Layout `ds::WorldCol*` (DWLD v6 and v7).
 - **Runtime**: index resident (12 B/model). `col::update` (before `player::update`) rebuilds a
   near list every 8 frames / 2 m moved / cache change: instances within `GATHER_M` 14 m, their
   transform copied (sectors may be freed by world::update) + a world AABB of the record bbox.
@@ -797,6 +2180,33 @@ CCollision / CColStore / CWorld::ProcessLineOfSight reduced to an on-foot player
 
 CVehicleModelInfo / cHandlingDataMgr / CAutomobile / CBike / CBoat / CHeli / CPlane / CTrain / CPhysical /
 CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 8 (`veh::MAX`).
+- SCM 0477 and sequence task 06C7 temporarily override driver controls
+  with the Sanny Builder TempAction IDs. The countdown uses 60 Hz steps.
+  Negative durations wait for cancellation. Held vehicles pause the timer.
+  Outside the physics range only the timer advances. Aircraft actions are
+  approximate. Driver changes and handle release clear the override.
+  0704 uses the existing 10 m/s trip limit with obstacle avoidance. 07F8
+  reuses rear escort steering with a gap of 3 to 120 m. Both require a
+  mission driver. 0987 borrows a handle for the nearest vehicle in the
+  forward lane within 12 m, ignoring vertical gaps over 3 m.
+- 03BA removes ambient cars inside an area without clearing player-owned,
+  scripted, linked, recorded or rail vehicles. 03A2 maps compatible status
+  values to DS physics, abandonment, wrecks, train cruise and player input
+  suppression. It cannot transfer player control or create playback.
+  09C9 releases the seat at the current actor position before collision
+  resumes. 09CB tests body spheres with 4 cm tolerance. 07D5 applies a
+  mass-scaled world impulse and torque about the centre of mass, clamping
+  the lever arm to 12 m per axis and spin to 0.5 radians per 50 Hz unit.
+- **SCM vehicle physics** uses the live vehicle basis. 07C5/07C6 use normalized
+  x,y,z,w quaternions. 06BE/0731 measure and change signed roll about forward.
+  077D reads signed pitch in degrees and 083F reads the up vector's Z component.
+  07DA/07DB transform local spin to world axes and assume radians per second,
+  clamped to ±0.5 radians per component per 50 Hz unit after addition.
+  06A3 returns handling mass. 01EC doubles effective mass for vehicle pairs only.
+  088C synchronizes fixed and float positions and skips initial ground placement.
+  099A disables gravity, body and wheel contacts, vehicle pairs and ped pushes.
+  Free motion integrates existing velocities without drive forces. Trains retain
+  track control. Linked, recorded and scripted flight poses keep their own updates.
 - **Data** (offline, `tools/portable/vehbuild.c`, section `[vehicles]` -> `data/vehicles.dveh` v2, `ds::Veh*`):
   vehicles.ide (parsed like sscanf: commas or blanks, "dodo		dodo" has no comma) + handling.cfg through
   ConvertDataToGameUnits (speeds per 1/50 s step) + the `!` bike / `%` boat / `$` flying lines (VehInfo `ext[15]`,
@@ -808,7 +2218,11 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
 - **Models** (`vehmdl`, 4 slots, refcounted; a DMDL read that finds no STREAM block retries every 15 frames, 40
   times, instead of failing the vehicle - same in `pedmodel`; first `world::releaseRam` frees map models not drawn
   this / last frame, also used by collision record loads): vehicle DFFs keep `*_dam` frames (`drop_damage = false` rule,
-  ratio 0.25, max 320 tris/geometry). Streamed like map models: DMDL read + textures staged (model TXD, then
+  ratio 0.20, target 24–300 triangles per geometry). The `rigid` simplifier welds positions
+  and penalises moving open edges away from their lines. Each triangle corner retains
+  its own UVs and normals. Parts that cannot reach the target safely fall back to
+  clustering. Thin double-sided door panels use clustering at 1.25 times the configured
+  ratio to keep the two surfaces aligned. Streamed like map models: DMDL read + textures staged (model TXD, then
   `models/generic/vehicle.txd` as txd parent, 64-entry shared cache), uploaded in `vehmdl::vblank`, then one GX
   list per atomic: DIF_AMB per material (diffuse = colour, ambient 5/8), NORMAL per vertex, light0 = sun
   direction in the ped-light colour (dark for wrecks). Body colour placeholders (60,255,0 / 255,0,175) and the
@@ -843,6 +2257,19 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   - BIKE: the same wheel code on two line pairs 0.22 m either side of the centre line, the lock shrinks with speed
     (SpeedSteer), a roll stabiliser keeps the body upright; the lean (MaxLean x steer x speed) is visual only: body,
     rider (`attachMatrix`) rotate about the ground line.
+    Upright bicycles (IDE type `bmx`) also test both wheels and the middle of
+    the frame against the car's continuous side and bumper bounds in car space.
+    Resolve the deepest contact with the shared pair impulse and immediately
+    expose corrected positions and velocities to CJ and the camera. Outside
+    the body height or at large tilt angles the normal 3D spheres still apply.
+    The host regression uses the PC divider and the fixed-point game solver.
+
+    ```sh
+    g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        -DITCM_CODE= -Ddiv64=math_backend::divide64 -DGL_TEXTURE_TYPE_ENUM=int \
+        -Itools/hosthud -I. -Isrc -Iplatform/pc -Iplatform/nds tools/tests/bike_car_test.cpp \
+        src/game/fx.cpp src/game/vehphys.cpp -o /tmp/bike_car_test && /tmp/bike_car_test
+    ```
   - BOAT: 6 hull samples vs `water::levelCu` (buoyancy so the hull floats at percentSubmerged), keel / move / turn
     resistance from the boat handling, ProcessBoatControl thrust + rudder at the prop point, aquaplane lift; on land
     the body spheres carry it. Cars in deep water sink and stall.
@@ -854,6 +2281,10 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   Host harness used while porting: compile `vehphys.cpp` + `fx.cpp` with stubbed col / vehdata / water (flat
   ground or sea), see git history of this section; it reproduced 0-100 km/h ~4.5 s (Greenwood), heli hover/climb,
   Dodo take-off ~130 km/h, Speeder ~180 km/h.
+- Vehicle pairs resolve after world damage. The pair pass tracks the
+  strongest impulse and opposite vehicle for each participant, publishes
+  the updated pose and applies collision damage once per affected car.
+  Player-only protection checks the actual driver of the source car.
 - **Damage**: impulse above mass/1500*25 -> health loss (collisionDamageMult*0.6) + the component at the impact
   point (front: bumper -> bonnet -> windscreen, rear: bumper -> boot, sides: doors, top: windscreen): > 150 =
   `_dam` mesh, accumulated > 2500 = falls off (debris pool). Flipped and still -> health drains. Health < 250:
@@ -880,7 +2311,14 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   eight simulation ticks. Steering leans the rider through `attachMatrix` and leaves the
   pedal cycle uninterrupted. Boats / aircraft / trains: walk next to the hull and
   sit at once (Drive_boat(_L/_R) or CAR_sit); exit steps off on a side with ground above the water. RC toys
-  (`veh::isRemote`): CJ is hidden while driving (`player::hiddenInVehicle`). Controls: cars/bikes/boats d-pad L/R
+  (`veh::isRemote`) hide CJ while driving (`player::hiddenInVehicle`).
+  046E creates a temporary vehicle and 0715 borrows an existing one. 0484 can
+  read the handle while DsHost waits for the streamed model. 04DB restores CJ's
+  position and heading and removes only a temporary vehicle. 048A enables X
+  and 04D6 uses RC Bandit body contact with an automobile as a wheel contact
+  approximation. DEBUG QUICKTEST with `GTASADS_SCMRCFXTEST` writes the RC
+  lifecycle and heap checks to `fat:/scmrcfx.txt`.
+  Controls: cars/bikes/boats d-pad L/R
   steer, UP/A gas, DOWN/B brake/reverse, R handbrake, L horn; helis/planes A throttle, B descend/brake, d-pad up/down
   pitch (up = nose down), left/right roll, L/R yaw. Camera: Process_FollowCar-ish, aircraft further back + pitch.
 - **Audio** (`aeveh`, settings table `audio/aevehiclesettings.inc` from gVehicleAudioSettings): cars get the player
@@ -900,7 +2338,17 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
 - **Street traffic**: `peds.dped` v5 also carries compact vehicle path nodes/links from `data/Paths/nodes*.dat`
   within the world bounds + 60 m (`tools/portable/pedbuild.c`, `peddata::roadNode/roadLink`). Water nodes
   are excluded; switched-off and roadblock nodes from the PC file are retained in the graph but excluded
-  from random traffic spawn/routes (the SCM mission road switches are not implemented). `cargrp.dat` groups (18 civilian, 10 gang, dealers)
+  from random traffic spawn/routes by default. Script switches can change
+  the switched-off bit independently for road and pedestrian nodes. Up to
+  24 ordered XYZ boxes in `scm_traffic.h` use the graph's 1/8 m units. The
+  last matching box wins, including restoration of the original bit. A
+  revision change updates resident cells once. New pages apply the same
+  rules at load time and keep original flags in a runtime padding byte.
+  Roadblocks and water flags are preserved. The 0732–0734 bitset excludes
+  stock vehicle IDs 400–611 from script car generators. 06D0 gates new
+  ambient emergency traffic, including pursuit spawns, without removing
+  existing vehicles. 0975 checks emergency models and active pursuits.
+  `cargrp.dat` groups (18 civilian, 10 gang, dealers)
   are resolved against `vehicles.ide` at build time; each traffic spawn samples its own `info.zon` zone,
   gang strength and the weekday/time `popcycle.dat` row. Only cars/trucks are eligible (no bike riders yet).
   Every 24 frames outdoors, `veh::update` samples up to 24 distinct road nodes from
@@ -1000,6 +2448,28 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   acquaintances (Ballas + Vagos hate CJ, Grove respect him, gangs fight each other within 10 m, cops chase while
   wanted), damage response by ped type + temper/fear, gang mates join, witnesses of a death flee. AI LOD: peds off
   screen and away from CJ think every 2nd / 4th frame.
+- SCM 0634, 0637, 0667, 0672, 06C2, 0713, 074D, 07A3 and 07A5 store
+  a decoded AimOrder in the existing sequence union. Each ScriptPed has one
+  live order. Foot orders reuse the goal timer and direct walking. 0713
+  runs alongside a seated actor’s existing trip. Target removal invalidates
+  the order before handles can be reused. Task status and sequence waiting
+  use walkActive. 06E3 uses the PED Crouch_Roll_L/R animation track.
+  Moving and seated actors retain their ordinary poses. Standing actors use
+  the aim or crouch clip. NPC shots share the existing hit and occlusion
+  checks. Vehicle hits use fixed damage. The two movement radii, action
+  flags and seat-specific drive-by variants are not fully simulated.
+- SCM 0635 and 0668 share the foot goal timer, task status and sequence
+  scheduler. Script NPCs track an actor or face a fixed point while standing.
+  Point shots consume script ammo and generate sound and tracers with map
+  occlusion. They do not apply actor damage. 02E0 checks an emitted shot
+  during the current simulation frame. 06AB hides the held model without
+  changing inventory. 054A gates seated bullet damage. 02E2 and 07DD
+  adjust NPC hit probability and delay. 081A approximates skill with
+  timing and 07FE selects a starting move from the existing combo.
+  0501 lets scripts enable X in a player-driven automobile with a supported
+  SMG equipped. Right selects the right side, otherwise the left is used.
+  DEBUG QUICKTEST with `GTASADS_SCMCOMBATTEST` logs task progress,
+  ammo use, timeout, cancellation and heap health to `scmcombat.txt`.
 - **Acquaintance scanner / group decisions** (CPedIntelligence seeing range, GangMbr.ped + RANDOM.grp from
   `data/Decision`): every 2..4 s (`scanT`) a group leader checks CJ within the seeing range (gangs 40 m x0.65 = 26 m,
   others 10 m, cops 30 m), in front and in line of sight (collision cast when near). The group answers the hate event
@@ -1054,6 +2524,16 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   ~0.1 ms instead of ~8.7 ms). The frontend bottom screen (`CMenuManager::drawBottom`) is cached the same way by screen /
   map position / tile loads; `invalidateBottom()` when the menu takes the framebuffer back.
   `tools/tests/hud_clock_test.cpp` checks incremental stat drawing against full redraws using the converted fonts.
+- `scm::ScriptRadar` holds 64 plain script markers independently of the
+  16 sprite slots and the route marker. The host updates attached positions
+  after the VM tick. Changes to integer position, area, appearance or size
+  invalidate the radar via the marker version. Release and pickup collection
+  clear dependent handles. Display bits select a world ring and/or radar
+  square. 0168 clamps the fill radius to 1–5 pixels. 08FB applies only to
+  coordinate markers. 09A6 overrides the area filter. The zoomed and full
+  pause maps share the markers and obey 09AC separately from gameplay.
+  075B eases toward a 50–900 m range with zero restoring speed-based zoom.
+  0904 returns four 8-bit channels from the script HUD palette.
 - `radar.*` (CRadar): pre-baked RGB15 tiles from `models/radar.dsrt`, two pools around the player,
   max 12 KB reads/frame. The minimap uses 51 compile-time half-widths for
   its symmetric disc. Each row advances in Q12 texel space with a specialized
@@ -1158,8 +2638,9 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   decoded from fronten2.txd only at boot and released on game start; pause forces
   the bottom screen to GAME mode (SELECT is disabled until the menu closes).
 - DS settings only expose D-pad camera follow and touch-look sensitivity in Controls
-  (joypad buttons are fixed), radio/SFX volume plus station selection in Audio, and
-  software screen brightness, minimap legend and subtitles in Display. Obsolete PC
+  (joypad buttons are fixed), radio/SFX volume plus station selection in Audio,
+  software screen brightness, minimap legend and subtitles in Display, and
+  a session-wide Sounds switch in Performancesettings. Obsolete PC
   settings screens keep empty enum slots to preserve frontend screen IDs. Brightness
   uses libnds `setBrightness(3, level)` for both engines in vblank (−8..+8; this
   changes pixels, not the console's backlight). The SFX slider feeds
@@ -1171,8 +2652,22 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - Loading screen (`loadscreen.cpp`): resumable jobs with a 10 ms/frame budget, order:
   free frontend, splash, loading tune, open gta3 + sparse TOC index, player/anim packs, ped anim
   block, CJ (part per slice), player init, weather init, timecyc (weather per slice), sky
-  textures (+ first timecycle update), HUD init, zones, radar prefetch, world (open + preload),
-  collision (index + records around CJ, then `player::placeOnGround`), mem report.
+  textures (+ first timecycle update), HUD init, zones, script and mission setup, radar prefetch,
+  gameplay audio, world index, collision index and model references, nearby
+  world models, nearby collision records, ground placement outside cutscenes,
+  vehicles and pedestrians. The two resident collision tables need contiguous
+  STREAM blocks (~150 and 100 KiB). Reserve them before display lists fragment
+  the heap so skipping PROLOG1 retains exterior collision in Jefferson. When an original scene
+  is queued at boot, fade to black and release the splash and loading tune
+  before the cast and vehicle jobs. The stereo samples otherwise compete with
+  the taxi mesh for contiguous STREAM memory. Uploads continue during this
+  phase. The memory report runs after the last job.
+  Before requesting the cast, suspend the ambient population and discard
+  unreferenced pedestrian models. Scene-only actor and car models leave
+  the cache when their last instance releases them. Cutscene cars inherit
+  the active world area at spawn so the airport taxi passes interior culling.
+  `GTASADS_CUTTEST` logs ready/expected actor and vehicle counts separately
+  from the number of vehicles visible in each camera shot.
   **New heavy init work must be a job.**
 - Intro: DVID (pal8 256x256 @10 fps + PCM16) runs before GX textures are loaded.
   VRAM A holds two 64 KiB BG3 pages. DMA fills the hidden page, then VBlank switches
@@ -1200,6 +2695,28 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   `find(bank, id)` = resident handle or -1 + a queued read (EnsureSoundBankIsLoaded returning
   false); `service()` reads the queue under a time budget. LRU over `AUDIO_CACHE_BYTES` 256 KB,
   entries played by a channel (refs) or pinned never go. In game ~55-140 KB.
+  The loader reserves pinned effects and the stream ring before world preload.
+  Under pressure it can reclaim stale map slots outside cutscenes within the
+  shared read budget. A sound blocked by a sample or offset table allocation
+  can be queued again on demand after 60 VBlanks. Invalid IDs and read errors
+  stay failed. Player gear sweeps are requested only by the player car engine.
+- **Performancesettings** is available in both title and pause Options.
+  Particles and Flames are independent session switches, both on at boot.
+  Particles controls smoke, dust, sparks, spray, splashes and blood. Flames controls
+  fire sprites and explosion flashes. Vehicle lights, mission markers, fire damage,
+  script handles and timers remain active with either switch off.
+  Sounds defaults to On each boot. A toggles it, Left disables it and Right
+  enables it. Off stops the mixer and streams, frees sample buffers and the
+  stream ring, and skips audio service and vehicle sound updates. Bank metadata
+  and volume preferences survive. On queues the menu and gameplay effects
+  again. Stream playback reserves its ring on demand. Boot movie playback
+  precedes the menu and has its own audio path.
+  Cutscenes uses the same controls and defaults to On each boot. Off skips
+  prologue loading and mission chains. SCM START reports a skipped, finished
+  scene without suspending the VM for a transition. The first original scene
+  opens the model pack during loading, including after re-enabling in pause.
+  DEBUG QUICKTEST with
+  `GTASADS_PERFMENUTEST` exercises the pause menu and writes `perfmenu.txt`.
 - **Sound manager** (`aesoundmanager`, CAESoundManager/CAESound): 32 virtual sounds (`Params` =
   tSoundPlayParams: bank, id, pos, dB, rolloff, speed, variance, flags, owner, event, update
   callback). Per frame: owner `update(sound, playPosMs)` (REQUEST_UPDATES; -1 once at the end),
@@ -1218,6 +2735,20 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   twin loops `aetwinloop` + drops, thunder after CWeather's WhenToPlayLightningSound). Raised from
   `player.cpp` (PlayFootSteps: lead cycle phase crossing 1/15 and 1/2+1/15 with > 0.5 cycle weight;
   ACT_LAND; ACT_PUNCH phase 0.2; fireOne / reload) and `weather.cpp`.
+- GET_BEAT_PROXIMITY (07B1) uses the active track's `<id>.dbet` sidecar.
+  The CLI and browser preserve up to 1000 pairs of signed milliseconds and
+  beat type from the decrypted BEATS header after an 8-byte DBET v1 header.
+  Only one table is resident. Offsets -10 through 9 select markers relative
+  to the next beat. Results are signed time remaining, type and zero-based
+  index, with (0,0,-1) for an unavailable marker. Rebuild audio_streams
+  for installations predating the marker files.
+- **Mission beats** (0952–0955, 0991) map 14 script IDs to ten tracks in
+  `beats.dsst` (175–184). PRELOAD reads directory and duration, PLAY primes the
+  shared stream and suspends radio and ambience until completion. Status goes
+  directly through stopped (0), loaded (2) and playing (3). Empty tracks stop
+  on PLAY. A script or menu pause stops the mixer and rotates the PCM ring on
+  resume, preserving the decoder. Muting during a beat keeps time silently
+  through the end of that track. Scene transitions and mission cleanup release it.
 - **Stream** (`aestream`, CAEStreamingChannel): one mono track from `audio/streams/*.dsst`,
   software IMA-ADPCM into a 16 KB PCM16 ring (the mixer's ADPCM can't loop a ring); play position
   from the CPU timer and the channel timer. The predicted rate applies the same 1000..65000 Hz clamp as `aehw::setFreq`
@@ -1346,7 +2877,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   binary does not read `web/resources.json`. Its five outputs match
   the current locally built assets byte for byte on the real game directory.
   The native core covers DSPK, DTEX/TXD, IMG indexing, radar, ADPCM, map points, COL, IFP, DFF/DMDL conversion
-  (cluster, QEM and wedge decimation, including skinned/rigid models), IDE and IPL text/binary
+  (cluster, QEM, wedge and rigid decimation), IDE and IPL text/binary
   records. Browser `img_worker.mjs` reads original IMG entries by range, resolves the
   same `resources.json` rules, runs TXD/DFF/COL/IFP conversion through the unified
   WASM module, and writes the same DSPK format via C callbacks. A mixed
@@ -1463,7 +2994,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   all IPL areas retained, LODs retained (`lods = true`, 100 m linked HD/LOD switching), no `bounds` crop
   (all exterior San Andreas + IPL interiors); only sectors around the player are resident. Ped/traffic
   paths also cover the exterior through a separate streamed DPED v5 graph (section 6e).
-  ~50,769 instances, ~12,796 models, ~14,280 sectors and ~34 MB DWLD v6; quaternion
+  50,935 instances, 13,126 models, ~14,280 sectors and ~34 MB DWLD v7; quaternion
   negated + CMatrix::SetRotate like LoadObjectInstance; model radius from the dff spheres; the
   models' COL records (section 6c) appended after the instances. Render radii include
   each atomic's transformed geometry sphere, including its parent frame chain.

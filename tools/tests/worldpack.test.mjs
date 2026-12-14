@@ -41,6 +41,81 @@ async function syntheticWorld(source, objects, instances) {
         Buffer.from([86, 69, 82, 50, 0, 0, 0, 0]));
 }
 
+test('SCM-only models get DWLD records without adding IPL instances', async () => {
+    const built = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile',
+        'build/worldbuild_cli'], {cwd: root, encoding: 'utf8'});
+    assert.equal(built.status, 0, built.stderr);
+    const work = await mkdtemp(join(tmpdir(), 'gtasads-script-world-'));
+    await syntheticWorld(work, [[1, 'outside'], [2, 'prop'], [3, 'unused']],
+        [[1, 'outside', 1, 2, 3]]);
+    const convert = async name => {
+        const output = join(work, name);
+        const run = spawnSync(join(root, 'build/worldbuild_cli'), [work, output],
+            {encoding: 'utf8'});
+        assert.equal(run.status, 0, run.stderr);
+        return readFile(output);
+    };
+    const baseline = await convert('baseline.dwld');
+    assert.equal(baseline.readUInt16LE(16), 1);
+    const scm = Buffer.alloc(20 + 4 * 24);
+    scm.set([2, 0, 1, 8, 0, 0, 0, 115, 2, 0, 1]);
+    scm.writeUInt32LE(scm.length, 11);
+    scm.writeUInt32LE(4, 16);
+    scm.write('PROP', 44);
+    scm.write('prop', 68);
+    scm.write('missing', 92);
+    await mkdir(join(work, 'data/script'));
+    const script = join(work, 'data/script/main.scm');
+    await writeFile(script, scm);
+    const result = await convert('script.dwld');
+    assert.equal(result.readUInt16LE(16), 2);
+    assert.equal(result.readUInt32LE(20), 1);
+    assert.equal(result.toString('ascii', result.readUInt32LE(24) + 36,
+        result.readUInt32LE(24) + 40), 'prop');
+    await writeFile(script, scm.subarray(0, 68));
+    assert.deepEqual(await convert('truncated.dwld'), baseline);
+});
+
+test('standalone IPLs use DWLD v7 masks and retain ordinary placements', async () => {
+    const built = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile',
+        'build/worldbuild_cli'], {cwd: root, encoding: 'utf8'});
+    assert.equal(built.status, 0, built.stderr);
+    const work = await mkdtemp(join(tmpdir(), 'gtasads-ipl-world-'));
+    await syntheticWorld(work, [[1, 'ordinary'], [2, 'optional']],
+        [[1, 'ordinary', 10, 11, 12]]);
+    const file = join(work, 'models/gta3.img');
+    const original = await readFile(file);
+    const names = ['crack', 'truthsfarm', 'barriers1', 'barriers2', 'carter'];
+    const archive = Buffer.concat([original, Buffer.alloc(2048 * names.length)]);
+    const count = archive.readUInt32LE(4);
+    archive.writeUInt32LE(count + names.length, 4);
+    for (const [i, name] of names.entries()) {
+        const entry = 8 + (count + i) * 32;
+        const at = original.length + i * 2048;
+        archive.writeUInt32LE(at / 2048, entry);
+        archive.writeUInt16LE(1, entry + 4);
+        archive.writeUInt16LE(1, entry + 6);
+        archive.write(name + '.ipl', entry + 8);
+        archive.write('bnry', at);
+        archive.writeUInt32LE(1, at + 4);
+        archive.writeUInt32LE(76, at + 28);
+        archive.writeFloatLE(12 + i, at + 76);
+        archive.writeFloatLE(1, at + 100);
+        archive.writeInt32LE(2, at + 104);
+        archive.writeInt32LE(-1, at + 112);
+    }
+    await writeFile(file, archive);
+    const output = join(work, 'optional.dwld');
+    const run = spawnSync(join(root, 'build/worldbuild_cli'), [work, output], {encoding: 'utf8'});
+    assert.equal(run.status, 0, run.stderr);
+    const blob = await readFile(output);
+    assert.equal(blob.readUInt16LE(4), 7);
+    assert.equal(blob.readUInt32LE(20), 6);
+    const base = blob.readUInt32LE(32);
+    const masks = Array.from({length: 6}, (_, i) => blob.readUInt16LE(base + 40*i + 38));
+    assert.deepEqual(masks.sort((a, b) => a - b), [0, 1, 2, 4, 8, 16]);
+});
+
 test('native and browser world builders match Python on original-format files', {
     skip: !wasm
 }, async t => {

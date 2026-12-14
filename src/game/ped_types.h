@@ -34,7 +34,7 @@ struct PopRow {
 
 struct Zone {
 	int16_t x1, y1, x2, y2;
-	uint8_t popType, races, dealer, pad;
+	uint8_t popType, races, dealer, noCops; // runtime flag in the reserved DPED byte
 	uint8_t gang[10], pad2[2];
 };
 

@@ -7,6 +7,7 @@
 #include "game/collision.h"
 #include "game/missions.h"
 #include "game/pad.h"
+#include "game/scm_rules.h"
 #include "game/player.h"
 #include "game/world.h"
 #include "platform/entry_source.h"
@@ -26,8 +27,18 @@ static int s_missionDoor = -1;
 static bool s_armed = true;
 static bool s_reverting;
 static uint8_t s_failed[128];
-static uint8_t s_scriptOn[64];
-static uint8_t s_scriptOff[64];
+static uint8_t s_groupWarp[128], s_noWarp[128];
+static bool s_disabled;
+enum : unsigned { WarpGroup = 256, NoWarp = 512, Enabled = 16384 };
+
+static void setBit(uint8_t* bits, int index, bool enable) {
+	const uint8_t bit = 1u << (index & 7);
+	if (enable) bits[index >> 3] |= bit;
+	else bits[index >> 3] &= ~bit;
+}
+static bool s_groupPending;
+static uint8_t s_scriptOn[128];
+static uint8_t s_scriptOff[128];
 static bool s_anyScriptOn;
 static bool s_virtual;
 static float s_backPos[3], s_backDest[4];
@@ -65,21 +76,23 @@ static bool scriptAllows(int i, const Entry& e) {
 		                         : (hour < e.timeOn && hour >= e.timeOff)) return false;
 	}
 	if (i == s_missionDoor) return true;
-	if (i >= 0 && i < 512) {
+	if (i >= 0 && i < 1024) {
 		if (s_scriptOff[i >> 3] & (1u << (i & 7))) return false;
 		if (s_scriptOn[i >> 3] & (1u << (i & 7))) return true;
 	}
+	if (!e.sourceArea && (e.flags & 4096)) return scm_host::rules().burglary;
 	return missions::entryAllowed(e.name, e.entrance[0], e.entrance[1]);
 }
 
 static int closest(float x, float y, float z, bool inside) {
+	if (s_disabled) return -1;
 	int best = -1;
 	float dist = inside ? 625.0f : 36.0f;
 	for (int i = 0; i < s_count; i++) {
 		const Entry& e = s_entries[i];
 		if (e.sourceArea != world::area() || (s_failed[i >> 3] & (1u << (i & 7)))) continue;
 		if (!s_unlocked && !scriptAllows(i, e)) continue;
-		if (!inside && !inRange(e, x, y, z)) continue;
+		if (!inside && ((s_noWarp[i >> 3] & (1u << (i & 7))) || !inRange(e, x, y, z))) continue;
 		const float dx = x - e.entrance[0], dy = y - e.entrance[1], dz = z - e.entrance[2];
 		const float d = dx * dx + dy * dy + dz * dz;
 		if (d < dist) { dist = d; best = i; }
@@ -154,6 +167,101 @@ static void start(int i) {
 	s_armed = false;
 }
 
+void clearGroupWarps() {
+	memset(s_groupWarp, 0, sizeof s_groupWarp);
+	s_groupPending = false;
+}
+
+bool groupWarpEnabled(int index) {
+	return index >= 0 && index < s_count && index < 1024 &&
+	       (s_groupWarp[index >> 3] & (1u << (index & 7)));
+}
+
+void setGroupWarp(float x, float y, float radius, bool enable) {
+	if (!(radius >= 0)) return;
+	for (int i = 0; i < s_count && i < 1024; ++i) {
+		const auto& e = s_entries[i];
+		const float dx = e.entrance[0] - x, dy = e.entrance[1] - y;
+		if (!(dx * dx + dy * dy <= radius * radius)) continue;
+		setBit(s_groupWarp, i, enable);
+	}
+}
+
+bool takeGroupWarp(int& sourceArea) {
+	if (!s_groupPending) return false;
+	s_groupPending = false;
+	sourceArea = s_srcArea;
+	return true;
+}
+
+void disableAll(bool disabled) { s_disabled = disabled; }
+
+// CEntryExitManager::FindNearestEntryExit uses XY. Script lookups must
+// also find locked doors and doors outside the current streaming area.
+int nearest(float x, float y, float radius) {
+	if (!(radius >= 0)) return -1;
+	int best = -1;
+	float limit = radius * radius;
+	for (int i = 0; i < s_count; ++i) {
+		const auto& e = s_entries[i];
+		const float dx = x - e.entrance[0], dy = y - e.entrance[1];
+		const float d = dx * dx + dy * dy;
+		if (d < limit || (best < 0 && d == limit)) { best = i; limit = d; }
+	}
+	return best;
+}
+
+static const Entry* destination(int index) {
+	if (index < 0 || index >= s_count) return nullptr;
+	const auto& e = s_entries[index];
+	return e.link < s_count ? &s_entries[e.link] : &e;
+}
+
+int destinationArea(int index) {
+	const auto* e = destination(index);
+	return e ? e->area : -1;
+}
+
+int playerEntry() { return s_outside; }
+void setPlayerEntry(int index) {
+	s_outside = index >= 0 && index < s_count ? index : -1;
+	s_virtual = false;
+}
+
+int skyColour() {
+	const auto* e = destination(s_outside);
+	return e && e->area && e->area == world::area() ? e->sky : 0;
+}
+
+bool entranceOnLevel(int index,int area,float& x,float& y) {
+	if (index<0 || index>=s_count || s_entries[index].sourceArea!=area) return false;
+	x=s_entries[index].entrance[0];
+	y=s_entries[index].entrance[1];
+	return true;
+}
+
+void describe(int index, char name[8], float pos[4]) {
+	if (index < 0 || index >= s_count) {
+		memset(name, 0, 8);
+		memset(pos, 0, 4 * sizeof(float));
+		return;
+	}
+	const auto& e = s_entries[index];
+	memcpy(name, e.name, 8);
+	memcpy(pos, e.entrance, sizeof e.entrance);
+	pos[3] = e.entranceAngle * (180.f / 3.14159265f);
+}
+
+void resetScriptFlags() {
+	s_disabled = false;
+	memset(s_noWarp, 0, sizeof s_noWarp);
+	clearGroupWarps();
+	for (int i = 0; i < s_count; ++i) {
+		setBit(s_groupWarp, i, s_entries[i].flags & WarpGroup);
+		setBit(s_noWarp, i, s_entries[i].flags & NoWarp);
+	}
+}
+
 bool init() {
 	s_missionDoor = -1;
 	s_unlocked = false;
@@ -165,11 +273,13 @@ bool init() {
 	memset(s_scriptOn, 0, sizeof s_scriptOn);
 	memset(s_scriptOff, 0, sizeof s_scriptOff);
 	s_anyScriptOn = false;
-	if (s_entries) return true;
-	return entry_source::load(s_entries, s_count);
+	if (!s_entries && !entry_source::load(s_entries, s_count)) return false;
+	resetScriptFlags();
+	return true;
 }
 
 void reset() {
+	resetScriptFlags();
 	s_missionDoor = -1;
 	s_unlocked = false;
 	s_phase = IDLE;
@@ -197,6 +307,9 @@ void importSaveState(int16_t outsideIdx, const uint8_t on[64], const uint8_t off
 	s_missionDoor = -1;
 	s_armed = true;
 	s_outside = outsideIdx >= 0 && outsideIdx < (int)s_count ? outsideIdx : -1;
+	resetScriptFlags();
+	memset(s_scriptOn, 0, sizeof s_scriptOn);
+	memset(s_scriptOff, 0, sizeof s_scriptOff);
 	memcpy(s_scriptOn, on, 64);
 	memcpy(s_scriptOff, off, 64);
 	s_anyScriptOn = false;
@@ -219,31 +332,36 @@ bool insideMissionEntrance() {
 	return s_missionDoor >= 0 && s_outside == s_missionDoor && world::area() != 0 && s_phase == IDLE;
 }
 
-void setScriptEnabled(const char* name, bool enable) {
-	if (!s_entries || !name || !name[0]) return;
-	for (int i = 0; i < s_count && i < 512; i++) {
-		char en[9];
-		memcpy(en, s_entries[i].name, 8);
-		en[8] = '\0';
+void setFlag(int index, int mask, bool enable) {
+	if (index < 0 || index >= s_count) return;
+	if (mask & WarpGroup) setBit(s_groupWarp, index, enable);
+	if (mask & NoWarp) setBit(s_noWarp, index, enable);
+	if (!(mask & Enabled)) return;
+	if (enable) {
+		setBit(s_failed, index, false);
+		s_anyScriptOn = true;
+	}
+	setBit(s_scriptOn, index, enable);
+	setBit(s_scriptOff, index, !enable);
+}
+
+void setNamedFlag(const char* name, int mask, bool enable) {
+	if (!name || !*name) return;
+	for (int i = 0; i < s_count; ++i) {
 		bool match = true;
-		for (int k = 0; k < 8; k++) {
-			char a = en[k], b = name[k];
+		for (int k = 0; k < 8; ++k) {
+			char a = s_entries[i].name[k], b = name[k];
 			if (a >= 'A' && a <= 'Z') a += 32;
 			if (b >= 'A' && b <= 'Z') b += 32;
 			if (a != b) { match = false; break; }
 			if (!a) break;
 		}
-		if (!match) continue;
-		if (enable) {
-			s_failed[i >> 3] &= ~(1u << (i & 7));
-			s_scriptOn[i >> 3] |= (uint8_t)(1u << (i & 7));
-			s_scriptOff[i >> 3] &= (uint8_t)~(1u << (i & 7));
-			s_anyScriptOn = true;
-		} else {
-			s_scriptOff[i >> 3] |= (uint8_t)(1u << (i & 7));
-			s_scriptOn[i >> 3] &= (uint8_t)~(1u << (i & 7));
-		}
+		if (match) setFlag(i, mask, enable);
 	}
+}
+
+void setScriptEnabled(const char* name, bool enable) {
+	setNamedFlag(name, Enabled, enable);
 }
 int count() { return s_count; }
 int exteriorCount() {
@@ -256,7 +374,7 @@ bool busy() { return s_phase != IDLE; }
 
 bool update() {
 	if (s_phase == IDLE) {
-		if (!world::ready() || (!s_unlocked && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed())) return true;
+		if (!world::ready() || (!s_unlocked && !scm_host::rules().burglary && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed())) return true;
 		const player::State& p = player::g;
 		if (!s_armed) {
 			const float dx = p.x - s_rearmPos[0], dy = p.y - s_rearmPos[1];
@@ -309,6 +427,10 @@ bool update() {
 		if (floorReady || (s_reverting && worldReady && colReady)) {
 			if (floorReady && !world::area()) world::setExitFloor(hit.model);
 			if (floorReady) player::placeOnGround();
+			// Commit only after a successful preload. Bring indoor followers back
+			// even when the script disabled the marker during the visit.
+			s_groupPending = !s_reverting && (groupWarpEnabled(s_from) ||
+			                 (s_srcArea && (!s_dstArea || groupWarpEnabled(s_prevOutside))));
 			player::positionEntryCamera(player::camYaw());
 			s_phase = FADE_IN;
 			s_wait = FADE_FRAMES;
@@ -336,7 +458,7 @@ bool update() {
 }
 
 bool marker(Marker& out) {
-	if ((!s_unlocked && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed()) || s_phase != IDLE || !s_armed) return false;
+	if ((!s_unlocked && !scm_host::rules().burglary && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed()) || s_phase != IDLE || !s_armed) return false;
 	const player::State& p = player::g;
 	const int i = closest(p.x, p.y, p.z, true);
 	if (i < 0) return false;

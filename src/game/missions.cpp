@@ -69,6 +69,9 @@ static void campaignGlobals() {
 
 static bool saveToSlot(int slot) {
 	save::Progress p{};
+	scm_host::host().pickups.save(p.pickups);
+	const auto& events = scm_host::vm().events;
+	if (events.indexed) memcpy(p.jumps,events.done,sizeof p.jumps);
 	p.missionsPassed = s_passed;
 	p.money = player::g.money;
 	p.highFade = player::g.highFade;
@@ -117,6 +120,11 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		if ((offset & 3u) || offset + 4 > vm.globalSpaceSize()) return false;
 	}
 	if (!scm_host::resetForLoad(progress.numGlobals != 0 || progress.missionsPassed >= 2)) return false;
+	scm_host::host().pickups.restore(progress.pickups);
+	if (vm.events.indexed) {
+		memcpy(vm.events.done,progress.jumps,sizeof progress.jumps);
+		vm.events.done[8] &= 0x3f; // Only the first 70 stock jumps have stable IDs.
+	}
 	clearBike();   // dismount before restoring the saved position
 	chud::clearBanner();
 	for (uint16_t i = 0; i < progress.numGlobals; ++i) {
@@ -390,7 +398,7 @@ static void finishRyder(bool passed) {
 	} else {
 		s_failed = true;
 		s_retryAt = timing::vblanks() + 180;
-		if (world::area() != 0) {
+		if (world::area() != 0 && player::g.health > 0 && !player::isBusted()) {
 			world::setArea(0);
 			player::teleport(RYDER.x + 4.f, RYDER.y, RYDER.z + 1.f, 0);
 		}
@@ -411,7 +419,7 @@ static void updateRyder(bool interact) {
 	}
 	if (!s_active) {
 		if (player::g.health <= 0 || player::isBusted() || player::vehicleId() >= 0 ||
-		    !closeTo(RYDER, 1.7f) || !vm.ready() || vm.stats().activeThreads) return;
+		    !closeTo(RYDER, 1.7f) || !vm.ready() || vm.hasForegroundThreads()) return;
 		s_thread = vm.startMission(12);
 		if (s_thread < 0) return;
 		entryexits::exportSaveState(s_outside, s_on, s_off);

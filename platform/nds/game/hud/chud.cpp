@@ -239,20 +239,21 @@ static void drawWeapon(const subfb::Sprite& s) {
 // the money column: health is the wide bar — its width is proportional to
 // maxHealth (109 units at max=100, so it reaches further left as max health
 // grows); armour/breath are the small fixed 62-unit bars. All right-anchored.
-static int drawBars() {
+using Flash=scm::HudVisibility;
+static int drawBars(int hidden) {
 	const player::State& p = player::g;
 	const int W = RCOL - s_barsX;
 	const int wSmall = W * 62 / 109;
 	int y = HEALTH_Y;
 	const int wh = W * (int)p.maxHealth / 100;
-	barChart(RCOL - wh, y, wh, BAR_H, p.health * 100.0f / p.maxHealth, c_red);
+	if (hidden!=Flash::Health) barChart(RCOL - wh, y, wh, BAR_H, p.health * 100.0f / p.maxHealth, c_red);
 	y += BAR_PITCH;
 	if (p.armour > 1.0f) {
-		barChart(RCOL - wSmall, y, wSmall, BAR_H, p.armour * 100.0f / p.maxArmour, c_lightGray);
+		if (hidden!=Flash::Armour) barChart(RCOL - wSmall, y, wSmall, BAR_H, p.armour * 100.0f / p.maxArmour, c_lightGray);
 		y += BAR_PITCH;
 	}
 	if (p.breath < p.maxBreath) {
-		barChart(RCOL - wSmall, y, wSmall, BAR_H, p.breath * 100.0f / p.maxBreath, c_lightBlue);
+		if (hidden!=Flash::Breath) barChart(RCOL - wSmall, y, wSmall, BAR_H, p.breath * 100.0f / p.maxBreath, c_lightBlue);
 		y += BAR_PITCH;
 	}
 	return y + 4;
@@ -265,9 +266,12 @@ static void updateNames() {
 	const int now = frameMs();
 	const int dt = now - s_lastMs;
 	s_lastMs = now;
-	s_zoneAlpha = nameFsm(s_zoneState, s_zoneTimer, s_zoneFade, player::g.zoneName,
+	const auto& hud=scm_host::vm().visibility();
+	const auto* zone=hud.areaMs ? TheText.get(hud.areaKey) : player::g.zoneName;
+	s_zoneAlpha = nameFsm(s_zoneState, s_zoneTimer, s_zoneFade, zone,
 	                      s_zoneLast, s_zoneShow, s_vehicleState, dt);
-	s_vehAlpha = nameFsm(s_vehicleState, s_vehicleTimer, s_vehicleFade, player::g.vehicleName,
+	s_vehAlpha = nameFsm(s_vehicleState, s_vehicleTimer, s_vehicleFade,
+	                     scm_host::vm().visibility().cars ? player::g.vehicleName : nullptr,
 	                     s_vehLast, s_vehShow, s_zoneState, dt);
 }
 
@@ -356,9 +360,9 @@ static bool namesOverlapRadar() {
 }
 
 struct Repaint { bool radar, names; };
-static Repaint planRepaint(u32 rsig) {
+static Repaint planRepaint(u32 rsig, bool showZones = true) {
 	const bool oldOverlap = namesOverlapRadar();
-	const bool zoneChanged = s_zoneLabel.update(s_zoneShow, s_zoneAlpha, hudfont::STYLE_GOTHIC, ZONE_SW);
+	const bool zoneChanged = s_zoneLabel.update(showZones ? s_zoneShow : nullptr, s_zoneAlpha, hudfont::STYLE_GOTHIC, ZONE_SW);
 	const bool vehicleChanged = s_vehicleLabel.update(s_vehShow, s_vehAlpha, hudfont::STYLE_MENU, VEHICLE_SW);
 	const bool changed = !s_namesBox.valid || zoneChanged || vehicleChanged;
 	const bool overlap = namesOverlapRadar();
@@ -375,9 +379,10 @@ static char s_bannerTitle[40];
 static char s_bannerSub[40];
 static int s_bannerCash, s_bannerRespect;
 static uint32_t s_bannerUntil;
-static bool s_bannerWasShown;
+static bool s_bannerWasShown, s_scriptReward;
 
 void showBanner(BannerKind kind, const char* title, const char* sub, int cash, int respect, uint32_t frames) {
+	s_scriptReward = false;
 	s_bannerKind = kind;
 	snprintf(s_bannerTitle, sizeof s_bannerTitle, "%s", title ? title : "");
 	snprintf(s_bannerSub, sizeof s_bannerSub, "%s", sub ? sub : "");
@@ -387,7 +392,17 @@ void showBanner(BannerKind kind, const char* title, const char* sub, int cash, i
 	invalidate();
 }
 
+void showScriptReward(int cash, uint32_t frames) {
+	showBanner(BANNER_MISSION_PASSED, "MISSION PASSED!", nullptr, cash, 1, frames);
+	s_scriptReward = true;
+}
+
+void clearScriptReward() {
+	if (s_scriptReward) clearBanner();
+}
+
 void clearBanner() {
+	s_scriptReward = false;
 	if (s_bannerKind != BANNER_NONE) {
 		s_bannerKind = BANNER_NONE;
 		invalidate();
@@ -420,7 +435,7 @@ void invalidate() {
 u32 statsUs, missionUs;
 #endif
 
-static void drawStats() {
+static void drawStats(int hidden) {
 	// stats column: clock, money, bars, wanted stars
 	const player::State& p = player::g;
 	const int flash = updateWanted();
@@ -445,16 +460,158 @@ static void drawStats() {
 #ifdef GTASADS_ASMTEST
 		const u32 start = timing::ticks();
 #endif
-		if (clockDirty) drawClock();
-		if (moneyDirty) drawMoney();
-		if (statsDirty) drawWanted(drawBars());
+		if (clockDirty && hidden!=Flash::Clock) drawClock();
+		if (moneyDirty && hidden!=Flash::Score) drawMoney();
+		if (statsDirty) {
+			const int y=drawBars(hidden);
+			if (hidden!=Flash::Wanted) drawWanted(y);
+		}
 #ifdef GTASADS_ASMTEST
 		statsUs = timing::usSince(start);
 #endif
 	}
 }
 
-void draw() {
+// CHud::DrawOnscreenTimer and CMessages. Keep the stock HUD cache intact
+// while an overlay is present. Repaint the covered regions when it shrinks.
+static const char* labelText(const char* key) {
+	if (!*key) return "";
+	const char* s = (const char*)TheText.get(key);
+	return s && strcmp(s, "MISSING") ? s : key;
+}
+
+static void formatMessage(const scm::HudMessage& message, char* out, unsigned size) {
+	const char* insert=*message.replacement ? labelText(message.replacement) : nullptr;
+	message.format(labelText(message.key),insert,out,size);
+	for (char* c = out; *c; ++c) if (*c == '\n') *c = ' ';
+}
+
+static void hudLine(int x, int y, int width, const char* text, u16 colour, hudfont::Align align = hudfont::LEFT, int opacity=255) {
+	const auto* glyphs = (const GxtChar*)text;
+	float scale = .5f;
+	const float w = hudfont::rwidth(hudfont::STYLE_GOTHIC, glyphs, scale);
+	if (w > width) scale *= width / w;
+	hudfont::print(hudfont::STYLE_GOTHIC, x, y, glyphs, scale, .64f, colour, align, 1, c_black, opacity);
+}
+
+static void drawDialogue(const scm::Conversation& chat,int opacity) {
+	const bool question = chat.choosing();
+	const char* answer = chat.choice ? "FEM_NO" : "FEM_YES";
+	const char* src = labelText(chat.stage == scm::Conversation::Reply ? answer : chat.key());
+	char line[160];
+	unsigned n = 0;
+	while (*src && n < sizeof line - 1) {
+		if (*src == '~' && src[1] && src[2] == '~') {
+			if (src[1] == 'n' || src[1] == 'N') line[n++] = ' ';
+			src += 3;
+		} else line[n++] = *src++;
+	}
+	line[n] = 0;
+	subfb::rect(8, 72, 240, 69, c_black);
+	int split = n;
+	if (n > 35) {
+		split = n / 2;
+		while (split < (int)n && line[split] != ' ') ++split;
+	}
+	const int y = (question ? 85 : 99) - (split < (int)n ? 8 : 0);
+	line[split] = 0;
+	hudLine(128, y, 228, line, c_lightGray, hudfont::CENTER,opacity);
+	if (split < (int)n) hudLine(128, y+16, 228, line+split+1, c_lightGray, hudfont::CENTER,opacity);
+	if (!question) return;
+	subfb::rect(10, 111, 115, 28, c_green);
+	subfb::rect(131, 111, 115, 28, c_red);
+	hudLine(67, 118, 109, labelText("FEM_YES"), c_lightGray, hudfont::CENTER);
+	hudLine(188, 118, 109, labelText("FEM_NO"), c_lightGray, hudfont::CENTER);
+}
+
+static int overlayMask(const scm::MissionHud& h) {
+	const bool big = h.big.active() && !s_scriptReward &&
+	                 (!h.titleBeforeFade || scm_host::vm().fade().alpha < 31);
+	int rows = h.timer.ref ? 1 : 0;
+	for (const auto& c : h.counters) rows += c.ref != nullptr;
+	if ((big || bannerActive()) && !h.force) rows = 0;
+	const bool longHelp = h.help.active() && (h.helpWidth > 0 || strlen(labelText(h.help.key)) > 34);
+	return rows | (big ? 8 : 0) | (h.help.active() ? (longHelp ? 16|64 : 16) : h.statMs ? 32 : 0);
+}
+
+static void drawMissionHud(const scm::MissionHud& h, int mask) {
+	char text[128];
+	if (mask & 16) {
+		formatMessage(h.help, text, sizeof text);
+		const bool extended = mask & 64;
+		const int x = extended ? 2 : 55, last = extended ? 56 : 17;
+		const int width = h.helpWidth <= 0 ? 105 : h.helpWidth < 100 ? 40 :
+		                  h.helpWidth > 630 ? 252 : h.helpWidth*2/5;
+		const int chars = (width-8)*17/97;
+		subfb::rect(x, 2, width, last+12, c_black);
+		char* p = text;
+		for (int y = 4; *p && y <= last; y += 13) {
+			int n = (int)strlen(p);
+			if (n > chars && y < last) {
+				n = chars;
+				while (n && p[n] != ' ') --n;
+				if (!n) n = chars;
+			}
+			const char saved = p[n];
+			p[n] = 0;
+			hudLine(x + 4, y, width-8, p, c_lightGray);
+			p[n] = saved;
+			p += n;
+			while (*p == ' ') ++p;
+		}
+	} else if (mask & 32) {
+		// GXT uses STAT000 ... STAT255 in the selected language.
+		static int lastId = -1;
+		static float lastChange;
+		static char key[20], value[24];
+		if (lastId != h.statId || lastChange != h.change) {
+			lastId = h.statId;
+			lastChange = h.change;
+			snprintf(key, sizeof key, "STAT%03d", h.statId);
+			snprintf(value, sizeof value, "%+.1f", (double)h.change);
+			char* dot = strchr(value, '.');
+			if (dot && !strcmp(dot, ".0")) *dot = 0;
+		}
+		subfb::rect(55, 2, 105, 27, c_black);
+		hudLine(107, 3, 97, labelText(key), c_lightGray, hudfont::CENTER);
+		hudLine(107, 15, 97, value, h.change > 0 ? c_lightBlue : c_red, hudfont::CENTER);
+	}
+	if (mask & 8) {
+		formatMessage(h.big, text, sizeof text);
+		subfb::rect(10, 85, 236, 21, c_black);
+		const int opacity = h.titleBeforeFade ? 31-scm_host::vm().fade().alpha : 31;
+		hudLine(128, 89, 228, text, opacity==31 ? c_gold : rgb(144*opacity/31,98*opacity/31,16*opacity/31), hudfont::CENTER);
+	}
+	const int rows = mask & 7;
+	if (!rows) return;
+	int y = 191 - rows * 13;
+	subfb::rect(120, y-1, 136, rows*13 + 2, c_black);
+	auto row = [&](const scm::HudValue& v, bool clock) {
+		if (!v.ref) return;
+		const int value = v.value();
+		if ((v.flashMs / 125) % 2 == 0) {
+			const char* label = labelText(v.key);
+			if (clock && (!*label || strstr(label, "~1~"))) label = "Time";
+			hudLine(123, y, 72, label, c_lightGray);
+			if (!clock && (h.timerBars || v.alternate)) barChart(199, y+3, 53, 7, value, c_green);
+			else {
+				if (clock) {
+					const int sec = value > 0 ? value / 1000 : 0;
+					snprintf(text, sizeof text, "%02d:%02d", sec/60, sec%60);
+				} else snprintf(text, sizeof text, "%d", value);
+				hudLine(252, y, 54, text, clock && !v.alternate && value < 10000 ? c_red : c_lightBlue, hudfont::RIGHT);
+			}
+		}
+		y += 13;
+	};
+	row(h.timer, true);
+	for (const auto& c : h.counters) row(c, false);
+}
+
+void draw(bool showRadar, bool showZones) {
+	const auto& visibility=scm_host::vm().visibility();
+	const int hidden=visibility.hidden();
+	const int opacity=visibility.subtitlesBeforeFade ? 255*(31-scm_host::vm().fade().alpha)/31 : 255;
 #ifdef GTASADS_ASMTEST
 	statsUs = missionUs = 0;
 #endif
@@ -484,22 +641,64 @@ void draw() {
 			}
 			for (int row = 0; row < rows; row++)
 				hudfont::print(hudfont::STYLE_GOTHIC, 128, 153 - (rows - 1 - row) * 19,
-				               (const GxtChar*)lines[row], 0.5f, 0.85f, c_lightGray, hudfont::CENTER, 1, c_black);
+				               (const GxtChar*)lines[row], 0.5f, 0.85f, c_lightGray, hudfont::CENTER, 1, c_black, opacity);
 		}
 		hudfont::print(hudfont::STYLE_GOTHIC, 128, 178, (const GxtChar*)"A / B / START: SKIP",
 		               0.46f, 0.66f, c_gold, hudfont::CENTER, 1, c_black);
 		return;
 	}
-	radar::update();
+	const auto& touch = input::get();
+	const bool vital = scm_host::rules().vitalStats && touch.touching && hidden != Flash::Clock &&
+	                   touch.touchX >= s_clockBox.x && touch.touchY < MONEY_TOP && !bannerActive();
+	static bool hadVital;
+	if (hadVital && !vital) invalidate();
+	hadVital = vital;
+	const auto& mission = scm_host::vm().missionHud();
+	const auto& chat = scm_host::vm().conversation();
+	const bool showChat = chat.visible() && (chat.choosing() || (chat.captions && scm_host::host().subtitlesOn()));
+	static bool hadChat;
+	if (hadChat != showChat) invalidate();
+	hadChat = showChat;
+	static int lastHelpWidth;
+	const int helpWidth = mission.help.active() ? mission.helpWidth : 0;
+	if (lastHelpWidth != helpWidth) invalidate();
+	lastHelpWidth = helpWidth;
+	static int lastMask;
+	const int mask = overlayMask(mission);
+	if (lastMask && mask != lastMask) invalidate();
+	lastMask = mask;
+	// Repaint only the cached region whose flash phase changed.
+	static int previous=Flash::None;
+	if (previous!=hidden) {
+		auto refresh=[](int item) {
+			if (item==Flash::Clock) s_clockBox.valid=false;
+			else if (item==Flash::Score) s_moneyBox.valid=false;
+			else if (item==Flash::Weapon) s_weaponBox.valid=false;
+			else if (item==Flash::Blip) s_radarBox.valid=false;
+			else if (item==Flash::Health || item==Flash::Armour || item==Flash::Wanted || item==Flash::Breath)
+				s_statsBox.valid=false;
+		};
+		refresh(previous); refresh(hidden);
+		previous=hidden;
+	}
+	if (hidden==Flash::Radar) showRadar=false;
+	static bool hadRadar = true;
+	if (showRadar != hadRadar) {
+		invalidate();
+		hadRadar = showRadar;
+	}
+	if (showRadar) radar::update();
 	updateNames();
+	if (hidden==Flash::Car) s_vehAlpha=0;
+	if (hidden==Flash::Zone) s_zoneAlpha=0;
 	const u32 fps = timing::fps();
-	const Repaint repaint = planRepaint(mix(radar::signature(), fps));
+	const Repaint repaint = planRepaint(showRadar ? mix(radar::signature(), fps) : 0, showZones);
 	if (repaint.radar) {
 		subfb::rect(s_radarBox.x, s_radarBox.y, s_radarBox.w, s_radarBox.h, c_bg);
-		radar::draw();
+		if (showRadar) radar::draw(hidden!=Flash::Blip);
 	}
 
-	drawStats();
+	drawStats(hidden);
 	const player::State& p = player::g;
 
 	// weapon icon + ammo (tapping the icon box cycles owned weapons immediately)
@@ -513,20 +712,33 @@ void draw() {
 	const subfb::Sprite& icon = updateWeaponSprite();
 	u32 sig = mix(mix(mix(0x811C9DC5u, (u32)(uintptr_t)icon.col), (u32)p.weapon.total), (u32)p.weapon.clip);
 	sig = mix(sig, (u32)(uintptr_t)p.weapon.txd);
-	if (dirty(s_weaponBox, sig)) drawWeapon(icon);
+	if (dirty(s_weaponBox, sig) && hidden!=Flash::Weapon) drawWeapon(icon);
 
 	if (repaint.names) {
 		subfb::rect(s_namesBox.x, s_namesBox.y, s_namesBox.w, s_namesBox.h, c_bg);
 		drawNames();
 	}
 
+	char subtitle[128];
 	const char* scmLine = scm_host::activeText();
+	if (mission.small.active()) {
+		formatMessage(mission.small, subtitle, sizeof subtitle);
+		scmLine = subtitle;
+	}
 	const char* instrStr = scmLine ? scmLine : missions::instruction();
 	sig = mix(missions::completed() * 8 + missions::objective(), (u32)(uintptr_t)instrStr);
 	// SCM reuses the same buffer for successive subtitles with the same prefix.
 	if (scmLine) for (const char* c = scmLine; *c; ++c) sig = mix(sig, (u8)*c);
+	if (scmLine) sig=mix(sig,opacity);
+	const bool formatted = mission.customPosition && scmLine;
+	static bool hadFormatted;
+	if (hadFormatted || formatted) {
+		s_missionBox.valid = false;
+		s_radarBox.valid = false;
+	}
+	hadFormatted = formatted;
 	const bool missionDirty = dirty(s_missionBox, sig);
-	if (missionDirty) {
+	if (missionDirty && !showChat) {
 #ifdef GTASADS_ASMTEST
 		const u32 start = timing::ticks();
 #endif
@@ -536,11 +748,15 @@ void draw() {
 		const float titleWidth = hudfont::rwidth(hudfont::STYLE_GOTHIC, title, titleScale);
 		const float instructionWidth = hudfont::rwidth(hudfont::STYLE_GOTHIC, instruction, instructionScale);
 		if (titleWidth > 128.0f) titleScale *= 128.0f / titleWidth;
-		if (instructionWidth > 128.0f) instructionScale *= 128.0f / instructionWidth;
+		const int width = formatted && mission.messageWidth > 0 ?
+		                  (mission.messageWidth > 640 ? 256 : mission.messageWidth < 20 ? 8 : mission.messageWidth*2/5) : 128;
+		const int center = !formatted ? 188 : mission.margin < 0 ? 0 : mission.margin > 640 ? 256 : mission.margin*2/5;
+		const int x = center < width/2 ? 0 : center + width/2 > 256 ? 256-width : center-width/2;
+		if (instructionWidth > width) instructionScale *= width / instructionWidth;
 		hudfont::print(hudfont::STYLE_GOTHIC, 124, 119, title,
 		               titleScale, 0.7f, c_gold, hudfont::LEFT, 1, c_black);
-		hudfont::print(hudfont::STYLE_GOTHIC, 124, 133, instruction,
-		               instructionScale, 0.65f, c_lightGray, hudfont::LEFT, 1, c_black);
+		hudfont::print(hudfont::STYLE_GOTHIC, x, 133, instruction,
+		               instructionScale, 0.65f, c_lightGray, hudfont::LEFT, 1, c_black, scmLine ? opacity : 255);
 #ifdef GTASADS_ASMTEST
 		missionUs = timing::usSince(start);
 #endif
@@ -548,13 +764,13 @@ void draw() {
 
 	// fps counter in the empty corner the round radar leaves (radar box,
 	// left of the disc): only when it changes or the box was repainted
-	if (repaint.radar) {
+	if (showRadar && repaint.radar) {
 		char fb[8];
 		snprintf(fb, sizeof fb, "%lu", (unsigned long)fps);
 		hudfont::print(hudfont::STYLE_GOTHIC, 5, 178, (const GxtChar*)fb,
 		               0.5f, 0.8f, c_lightGray, hudfont::LEFT, 1, c_black);
 	}
-	if (FrontEndMenuManager.m_bMapLegend) {
+	if (!showChat && showRadar && FrontEndMenuManager.m_bMapLegend) {
 		u8 types[radar::MAP_TYPE_COUNT];
 		const int count = radar::legendRadarTypes(types, radar::MAP_TYPE_COUNT);
 		const int page = count > 2 ? (timing::vblanks() / 240) % ((count + 1) / 2) : 0;
@@ -574,6 +790,19 @@ void draw() {
 				if (width > 117.0f) scale *= 117.0f / width;
 				hudfont::print(hudfont::STYLE_GOTHIC, 138, y, label, scale, 0.7f, c_lightBlue);
 			}
+		}
+	}
+	// Hold the clock for the DS equivalent of CPad's vital stats action.
+	if (vital) {
+		subfb::rect(2, 82, 116, 94, c_black);
+		const char* labels[] = {"RESPECT", "STAMINA", "MUSCLE", "FAT"};
+		const float values[] = {scm_host::host().totalRespect(), scm_host::host().getFloatStat(22), p.muscle, p.fat};
+		for (int i = 0; i < 4; ++i) {
+			const int y = 84 + i * 23;
+			hudfont::print(hudfont::STYLE_GOTHIC, 9, y, (const GxtChar*)labels[i], .45f, .65f, c_lightGray);
+			subfb::rect(9, y + 14, 100, 4, c_lightGray);
+			const int width = values[i] >= 1000 ? 100 : values[i] > 0 ? (int)(values[i] / 10) : 0;
+			if (width) subfb::rect(9, y + 14, width, 4, c_gold);
 		}
 	}
 	// Big WASTED / BUSTED / MISSION PASSED! banner overlay on bottom screen
@@ -607,10 +836,13 @@ void draw() {
 			               0.6f, 0.85f, c_lightGray, hudfont::CENTER, 1, c_black);
 		}
 	} else if (s_bannerWasShown) {
+		s_scriptReward = false;
 		s_bannerWasShown = false;
 		s_bannerKind = BANNER_NONE;
 		invalidate();
 	}
+	if (mask) drawMissionHud(mission, mask);
+	if (showChat) drawDialogue(chat,chat.choosing() ? 255 : opacity);
 }
 
 void stats(char* buf, int n) {

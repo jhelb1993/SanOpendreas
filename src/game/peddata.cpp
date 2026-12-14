@@ -27,13 +27,13 @@ const Zone* zoneAt(float x, float y) {
 	return best;
 }
 
-int nearestNode(float x, float y, float z, float range) {
+int nearestNode(float x, float y, float z, float range, bool ignoreHeight) {
 	int best = -1;
 	float bestDistance = range * range;
 	forNodesNear(x, y, range, [&](int i) {
 		const PathNode* n = node(i);
-		if (!n) return true;
-		const float dx = nodeX(n) - x, dy = nodeY(n) - y, dz = (nodeZ(n) - z) * 3.0f;
+		if (!n || (n->flags & PATHNODE_SWITCHED_OFF)) return true;
+		const float dx = nodeX(n) - x, dy = nodeY(n) - y, dz = ignoreHeight ? 0.f : (nodeZ(n) - z) * 3.0f;
 		const float distance = dx * dx + dy * dy + dz * dz;
 		if (distance < bestDistance) { bestDistance = distance; best = i; }
 		return true;

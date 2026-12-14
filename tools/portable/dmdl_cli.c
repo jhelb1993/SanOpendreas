@@ -6,7 +6,7 @@
 
 int main(int argc, char **argv) {
     if (argc < 3 || argc > 10) {
-        fprintf(stderr, "usage: dmdl_cli INPUT.dff OUTPUT.dmdl [RATIO [MIN_TRIS [MAX_TRIS [cluster|qem|wedge [MIN_AREA [MAX_SHIFT [GROUND_QEM]]]]]]]\n");
+        fprintf(stderr, "usage: dmdl_cli INPUT.dff OUTPUT.dmdl [RATIO [MIN_TRIS [MAX_TRIS [cluster|qem|wedge|rigid [MIN_AREA [MAX_SHIFT [GROUND_QEM]]]]]]]\n");
         return 2;
     }
     dmdl_options opts = {0};
@@ -14,7 +14,8 @@ int main(int argc, char **argv) {
     opts.min_tris = argc > 4 ? (uint32_t)strtoul(argv[4], NULL, 10) : 64;
     opts.max_tris = argc > 5 ? (uint32_t)strtoul(argv[5], NULL, 10) : 0;
     opts.decimate = argc > 6 && !strcmp(argv[6], "qem") ? 1 :
-                    argc > 6 && !strcmp(argv[6], "wedge") ? 2 : 0;
+                    argc > 6 && !strcmp(argv[6], "wedge") ? 2 :
+                    argc > 6 && !strcmp(argv[6], "rigid") ? 3 : 0;
     opts.min_area = argc > 7 ? strtod(argv[7], NULL) : 0;
     opts.max_shift = argc > 8 ? strtod(argv[8], NULL) : 0;
     opts.ground_qem = argc > 9 && atoi(argv[9]);

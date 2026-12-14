@@ -78,7 +78,7 @@ model = { ratio = 0.25, drop_frames = ["broken", "unused"] }
         /Invalid TOML assignment/);
 });
 
-test('browser rules preserve the legacy config reference for key selections', async () => {
+test('browser rules match the configured model and texture selections', async () => {
     const manifest = JSON.parse(await readFile(resolve(root, 'web/resources.json')));
     const files = new Map(Object.entries({
         'data/vehicles.ide': '400, Infernus, Infernus, car, LANDSTAL\n',
@@ -100,7 +100,7 @@ test('browser rules preserve the legacy config reference for key selections', as
         ['*corona*', {max_size: 32}]];
     const cases = [
         ['gta3_img', 'model', 'infernus.dff',
-            {params: {...baseModel, ratio: 0.25, min_tris: 24, max_tris: 320,
+            {params: {...baseModel, ratio: 0.20, min_tris: 24, max_tris: 300, decimate: 'rigid',
                 normals: true, drop_damage: false},
             overrides: textureOverrides, removed: false}],
         ['gta3_img', 'texture', 'radar93.txd',
@@ -128,6 +128,12 @@ test('browser rules preserve the legacy config reference for key selections', as
         ['audio_sfx', 'audio', 'SCRIPT',
             {params: {sample_rate: 8000, format: 'adpcm',
                       max_seconds: 0, volume: 1}, overrides: [], removed: false}],
+        ['audio_sfx', 'audio', 'SPC_FA',
+            {params: {sample_rate: 8000, format: 'adpcm', max_seconds: 0,
+                      volume: 1, track_ids: [411, 417, 418, 419]}, overrides: [], removed: false}],
+        ['audio_sfx', 'audio', 'SPC_GA',
+            {params: {sample_rate: 8000, format: 'adpcm', max_seconds: 0,
+                      volume: 1, track_ids: [439, 456, 498, 621]}, overrides: [], removed: false}],
         ['audio_sfx', 'audio', 'SPC_EA',
             {params: {sample_rate: 11025, format: 'adpcm',
                       max_seconds: 0, volume: 1}, overrides: [], removed: true}],

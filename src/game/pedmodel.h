@@ -18,6 +18,8 @@
 // Refcounted by the peds using it; CPopulation-style streaming decides which
 // models stay (game/peds).
 namespace pedmodel {
+void attachAnimation(int model, const char* block);
+void resetAnimations();
 
 constexpr int MAX = mem::budget::PED_MODEL_SLOTS;
 constexpr int SEG_BONES = 24;
@@ -56,6 +58,7 @@ struct Model {
 	uint32_t listBytes, lastUse;
 	uint8_t numPatch;
 	uint8_t patchSeg[MAX_PATCH];
+	uint16_t polygonAt[MAX_PATCH];
 	uint16_t patchAt[MAX_PATCH], patchBase[MAX_PATCH];   // COLOR words tinted by the ped light
 	uint8_t numTex;
 	uint8_t tex[MAX_TEX];      // texture entries
@@ -68,7 +71,10 @@ void init();
 int request(int pedIndex);
 void setSpecialName(int slot, const char* name);
 void clearSpecialNames();
+bool inArchive(int pedIndex);
+bool specialLoaded(int slot);
 int requestCutscene(const char* name, bool source = false);
+void discardUnused(); // loading-screen scene boundary
 void release(int h);
 Model* get(int h);
 bool ready(int h);
@@ -81,7 +87,7 @@ void vblank();
 void setLight(u8 r, u8 g, u8 b);
 // Draws model h with the bone world matrices `world` (numBones x 12, 20.12).
 // The entity matrix must be in SLOT_ENTITY. Returns the triangles submitted.
-int draw(const Model& m, const s32* world);
+int draw(const Model& m, const s32* world, int opacity = 31, const uint8_t* remap = nullptr);
 // After a batch of draws: the lists wrote the texture registers behind libnds.
 void endDraw();
 

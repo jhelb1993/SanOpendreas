@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/scm_rules.h"
 #include "engine/types.h"
 #include <stdint.h>
 
@@ -38,28 +39,42 @@ constexpr float TRAFFIC_DETAIL_DIST = 20.0f;
 
 enum Status : uint8_t { STATUS_FREE, STATUS_PHYSICS, STATUS_PLAYER, STATUS_WRECKED };
 enum CompState : uint8_t { DMG_OK, DMG_DAMAGED, DMG_MISSING };
-enum Door : uint8_t { DOOR_LF, DOOR_RF, DOOR_LR, DOOR_RR, NUM_DOORS };
+enum Door : uint8_t { DOOR_LF, DOOR_RF, DOOR_LR, DOOR_RR, DOOR_BONNET, DOOR_BOOT, NUM_DOORS };
 // CVehicle::m_nVehicleSubType collapsed to the physics paths
 enum Class : uint8_t { CLS_AUTOMOBILE, CLS_BIKE, CLS_BOAT, CLS_HELI, CLS_PLANE, CLS_TRAIN };
 
 // Public view, refreshed after every step (the physics state is fixed point).
 struct Vehicle {
+	scm::EntityRules rules;
 	uint8_t status;
 	uint8_t type;               // vehdata::Type
 	uint8_t cls;                // Class
 	int8_t model;               // vehmdl handle
 	int16_t vehIndex;           // vehdata record
+	scm::CarMods mods;
+	bool convoy, bikeImpact;
+	uint8_t plateDesign, extras;
+	bool heliStable, heliFacing;
+	uint8_t heliBoost;
+	bool improvedHandling, freebies;
+	float heliX, heliY, arrivalRadius;
+	bool gearUp, scriptFlight;
+	char plate[9];
 	uint16_t modelId;
 	// CMatrix: world = pos + x * right + y * fwd + z * up
 	float pos[3], right[3], fwd[3], up[3];
 	float moveSpeed[3];         // per 1/50 s step
 	float susp[4];              // m_fWheelsSuspensionCompression: 1 = no contact
 	float steer, rawSteer, gas, brake;
+	scm::CarAccess access;
+	scm::CarLights lightControl;
+	scm::VehicleTargeting targeting;
 	bool handbrake, horn, engineOn, lights;
 	uint8_t gear, numContact;
 	float health;
 	float burnTimer;            // ms on fire
-	uint8_t colPrim, colSec;    // carcols indices
+	uint8_t colPrim, colSec, colourCount; // carcols indices and model palette pair count
+	bool keepColour, resprayed;
 	uint8_t dmg[vehmdl::COMP_COUNT];
 	float compDamage[vehmdl::COMP_COUNT];
 	float door[NUM_DOORS];      // 0 shut .. 1 open
@@ -72,10 +87,31 @@ struct Vehicle {
 	uint8_t burst;              // bit per wheel (eCarWheel): tyre burst
 	bool inWater;               // hull / body in water (boats float, the rest drown)
 	int audio;                  // aevehicle entity handle
-	bool npcDriver, playerOwned, policePursuit, scriptOwned;
+	bool hidden, generatedUnowned, siren;
+	bool ignoreEntry, avoidTransitions;
+	uint8_t dirt;
+	bool playback, frozen, linked;
+	bool heavy, noCollision, exactPlacement;
+	scm::CollisionLoad collisionLoad;
+	bool held() const { return frozen || collisionLoad.frames; }
+	scm::TempDrive temporary;
+	bool scriptDisabled;
+	bool cruiseSet;
+	uint8_t area, originalPrim, originalSec;
+	uint16_t directDistance;
+	bool paintApplied, directSet;
+	uint8_t paintIndex, scriptAlpha, playerCausePlusOne;
+	float componentOffset, scriptThrottle; // normalized, negative throttle uses normal controls
+	bool inArea(int level) const { return area == level || area == 13; }
+	uint8_t drivingStyle;
+	scm::LanePolicy lane;
+	bool muteHeli;
+	float cruiseLimit; // metres per 1/50 s step
+	bool scriptDriver, npcDriver, playerOwned, policePursuit, scriptOwned;
 	uint8_t radioStation;
 };
 
+bool loadTracks();
 void init();
 // Spawns vehdata record `vehIndex` at an SA position / heading (radians,
 // 0 = north, CCW like peds). The model streams in over a few frames; the
@@ -83,6 +119,7 @@ void init();
 // track) once its collision is there. Returns the id or -1.
 int spawn(int vehIndex, float x, float y, float z, float heading, int colour = -1,
           const char* cutsceneModel = nullptr);
+int spawnGenerated(const scm::CarGenerator& gen);
 int spawnInFront(int vehIndex);   // debug / cheat spawn at a clear spot in front of CJ
 bool prepareCutscene(int id);
 void positionCutscene(int id, float x, float y, float z, const float right[3], const float fwd[3], const float up[3]);
@@ -96,6 +133,22 @@ int count();
 // in its fixed-step loop, after the driver's inputs).
 void step();
 // Once per frame: model streaming, fire / explosion timers, audio entities.
+void updateInterior();
+void linkCarriage(int id,int engine,int number);
+int findCarriage(int engine,int number);
+int trainHead(int id);
+int lastCoach(int id);
+bool trainClockwise(int id);
+bool trainDerailed(int id);
+void setTrainPos(int id, float x, float y, float z);
+bool trainStation(int id, int cities, bool skip);
+void trainStops(int id, bool on);
+void anchorBoat(int id, bool on);
+void missionTrain(int id, bool forward);
+void setTrainSpeed(int id, float speed, bool cruise);
+void fullRotor(int id);
+void setPaint(int id, int paint);
+bool approachRoad(int id, float destX, float destY, float& x, float& y);
 void update();
 // Inside renderer::draw with the view loaded (player-local GL space).
 struct View { float originX, originY, originZ; float eyeX, eyeY, eyeZ, yaw, pitch; };
@@ -109,9 +162,28 @@ struct Controls {
 	float steer, accel, brake, pitch, yaw;
 	bool handbrake, horn;
 };
+bool cabinSubmerged(const Vehicle& v);
 void setControls(int id, const Controls& c);
 void ejectDriver(int id);
-void setDriver(int id, bool player);   // STATUS_PLAYER / STATUS_PHYSICS (+ engine)
+void holdPosition(int id);
+bool waitingForCollision(int id);
+void releaseLink(int id,const float* impulse,bool spin);
+void playbackPose(int id, const float* pos, const float* right, const float* forward, const float* velocity);
+bool wanderTarget(int id, bool first, float& x, float& y);
+void setForwardSpeed(int id, float speed);
+float handlingMass(int id);
+bool carsTouching(int first,int second);
+int blockingCar(int id);
+void applyScriptForce(int id,const float* force,const float* offset);
+void setTurnSpeed(int id, const float* world, bool add);
+void syncScriptPose(int id);
+void setAITraction(int id, float factor);
+void setRouteSeed(int id, int seed);
+void scriptDrive(int id, float x, float y, float speed);
+bool scriptMoving(int id);
+bool onScreen(int id);
+void switchSiren(int id, bool on);
+void setDriver(int id, bool player, bool scripted = false);   // STATUS_PLAYER / STATUS_PHYSICS (+ engine)
 // World transforms of model-space points / vectors.
 void toWorld(const Vehicle& v, const float l[3], float w[3]);
 void toLocal(const Vehicle& v, const float w[3], float l[3]);
@@ -130,14 +202,15 @@ void setDoor(int id, int door, float ratio);
 // moving vehicle touched (CPed::KillPedWithCar input; id -1 = none), speed
 // per 1/50 s step. True if touched.
 struct PedHit { int id; float vx, vy, speed; };
+bool touchesPed(int id, float x, float y, float z, float radius);
 bool pushPed(float& x, float& y, float z, float r, int skip = -1, PedHit* hit = nullptr);
 // AE_PED_HIT from vehicle `id` (the bump of a ped going under / over it)
 void pedHitSound(int id, float x, float y, float z);
 // CWeapon::DoBulletImpact on vehicles: segment a -> b (SA world). A tyre in
 // the way bursts (CAutomobile::BurstTyre), the body takes `damage`. True on a hit.
-bool bulletHit(const float a[3], const float b[3], float damage);
+bool bulletHit(const float a[3], const float b[3], float damage, int type);
 // CExplosion::AddExplosion on vehicles: damages/blows up cars within radius.
-void explosion(float x, float y, float z, float radius, float damage);
+void explosion(float x, float y, float z, float radius, float damage, bool byPlayer=true);
 // Where vehdata record `vehIndex` should appear when wanted near (x, y):
 // boats on the nearest water, trains on the nearest track node; false = here.
 bool spawnPoint(int vehIndex, float x, float y, float& ox, float& oy, float& oz);
@@ -146,9 +219,19 @@ bool isRemote(int modelId);
 
 // Debug actions
 void repair(int id);
+void blowUpCutscene(int id, bool effect, bool sound);
 void blowUp(int id);
+bool closestRoad(float x,float y,float z,int rank,float* out);
+bool straightRoad(float x,float y,float z,float lo,float hi,float* out);
+bool spawnEmergency(int model,float x,float y,float z);
+bool underCar(float x,float y,float z);
+void avoidTransitions(int id,bool enabled);
+void placeOnRoad(int id,float x,float y,float z,float fx,float fy);
+bool recoverOnRoad(int id, int nodes);
 void flip(int id);
 void setHealth(int id, float h);
+void changePart(int id, int comp, CompState state, bool debris);
+void setTyresBurst(int id, uint8_t mask, bool burst);
 void burstTyre(int id, int wheel);   // -1 = all
 
 struct Stats {

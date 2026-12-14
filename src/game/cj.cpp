@@ -1,3 +1,5 @@
+#include "game/scm_clothes.h"
+#include "game/scm_rules.h"
 #include "game/cj.h"
 
 #include <math.h>
@@ -9,10 +11,13 @@
 #include "assets/model.h"
 #include "game/anim.h"
 #include "game/animstore.h"
+#include "game/scriptanim.h"
 #include "game/cutscene.h"
 #include "game/debugopts.h"
 #include "game/hud/hudtex.h"
 #include "game/player.h"
+#include "game/peddata.h"
+#include "game/pedmodel.h"
 #include "game/streaming.h"
 #include "game/weaponmodel.h"
 #include "hud/hud.h"
@@ -58,7 +63,7 @@ static const Outfit k_outfits[] = {
 	  "feet.dff", "player_feet.txd", "feet" },
 };
 static constexpr int NUM_OUTFITS = sizeof(k_outfits) / sizeof(k_outfits[0]);
-static int s_outfit;
+static int s_outfit, s_legs, s_feet;
 static PartDef s_defs[NUM_PARTS];
 
 static void buildDefs() {
@@ -66,8 +71,10 @@ static void buildDefs() {
 	s_defs[0] = { o.torso, nullptr, nullptr };              // torso composite
 	s_defs[1] = { "head.dff", "player_face.txd", "face" };
 	s_defs[2] = { "hands.dff", nullptr, nullptr };           // samples the torso composite
-	s_defs[3] = { o.legs, o.legsTxd, o.legsTex };
-	s_defs[4] = { o.feet, o.feetTxd, o.feetTex };
+	const auto& legs = k_outfits[s_legs];
+	s_defs[3] = { legs.legs, legs.legsTxd, legs.legsTex };
+	const auto& feet = k_outfits[s_feet];
+	s_defs[4] = { feet.feet, feet.feetTxd, feet.feetTex };
 }
 
 // Named texture, or the txd's first one.
@@ -133,6 +140,8 @@ struct Slot {
 	uint8_t alive;
 };
 static Slot s_slots[SLOTS];
+static scriptanim::Track s_script;
+scriptanim::Track& scriptTrack() { return s_script; }
 static char s_miss[24];
 static int s_vertCount;
 static float s_lift;        // +z entity offset so the feet rest at the origin
@@ -292,7 +301,52 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 	return true;
 }
 
+bool playScriptAnimation(const scm::Animation& request) {
+	return s_script.play(s_skel, request);
+}
+
+// CPlayerPed::SetModelIndex. Keep CJ's animation associations and bind
+// the streamed mesh by HAnim bone ID, never by the order in its DFF.
+static int s_modelId, s_modelHandle=-1;
+static uint8_t s_modelBones[anim::MAX_NODES];
+static bool s_modelBound;
+
+void syncPlayerModel(int model) {
+	if (s_modelId!=model) {
+		if (s_modelHandle>=0) pedmodel::release(s_modelHandle);
+		s_modelHandle=-1;
+		s_modelBound=false;
+		s_modelId=model;
+	}
+	if (!model || !s_skel || s_modelBound || s_modelHandle==-2) return;
+	if (s_modelHandle<0) {
+		const int index=peddata::findModel(model);
+		if (index<0) return;
+		s_modelHandle=pedmodel::request(index);
+	}
+	const auto* slot=pedmodel::get(s_modelHandle);
+	if (!slot || (slot->state!=pedmodel::STATE_READY && slot->state!=pedmodel::STATE_FAILED)) return;
+	const auto* skin=slot->skel;
+	if (slot->state==pedmodel::STATE_FAILED || !skin || !skin->numBones || skin->numBones>anim::MAX_NODES) {
+		pedmodel::release(s_modelHandle);
+		s_modelHandle=-2; // Do not keep retrying a broken mesh every frame.
+		return;
+	}
+	for (int i=0;i<skin->numBones;++i) {
+		const auto& node=skin->nodes[i];
+		const int parent=node.parent;
+		s_modelBones[i]=parent>=0 && parent<i ? s_modelBones[parent] : 0;
+		if (node.boneId<0) continue;
+		for (int j=0;j<s_skel->numBones && j<anim::MAX_NODES;++j) {
+			if (node.boneId==s_skel->nodes[j].boneId) { s_modelBones[i]=j; break; }
+		}
+	}
+	s_modelBound=true;
+}
+
 void shutdown() {
+	syncPlayerModel(0);
+	s_script.stop();
 	for (Slot& s : s_slots) {
 		animstore::release(s.clip);
 		s = {};
@@ -415,10 +469,32 @@ int outfitCount() { return NUM_OUTFITS; }
 int outfit() { return s_outfit; }
 const char* outfitName(int i) { return (unsigned)i < (unsigned)NUM_OUTFITS ? k_outfits[i].name : "?"; }
 
+void applyClothes(const scm::Clothes& clothes) {
+	// Only models already packed in the DS presets are available.
+	auto matches = [](const scm::Clothes::Item& item,const char* txd,const char* dff) {
+		char texture[32]{}, model[32]{};
+		if (txd) memcpy(texture,txd,strlen(txd)-4);
+		memcpy(model,dff,strlen(dff)-4);
+		return item.texture == scm::Clothes::key(texture) && item.model == scm::Clothes::key(model);
+	};
+	int torso = s_outfit, legs = s_legs, feet = s_feet;
+	for (int i=0; i<NUM_OUTFITS; ++i) {
+		const auto& o = k_outfits[i];
+		if (matches(clothes.parts[0],o.topTxd,o.torso)) torso = i;
+		if (matches(clothes.parts[2],o.legsTxd,o.legs)) legs = i;
+		if (matches(clothes.parts[3],o.feetTxd,o.feet)) feet = i;
+	}
+	if (torso == s_outfit && legs == s_legs && feet == s_feet) return;
+	const float fat = s_fat, muscle = s_muscle;
+	s_outfit = torso; s_legs = legs; s_feet = feet;
+	init();
+	setStats(fat,muscle);
+}
+
 void setOutfit(int i) {
 	if ((unsigned)i >= (unsigned)NUM_OUTFITS) return;
 	const float f = s_fat, m = s_muscle;
-	s_outfit = i;
+	s_outfit = s_legs = s_feet = i;
 	init();   // a few small reads; pinned clips are cache hits
 	setStats(f, m);
 }
@@ -512,6 +588,7 @@ static void killSlot(Slot& sl) {
 }
 
 void startCutsceneClip(const char* name) {
+	s_script.stop();
 	for (int i = 0; i < SLOTS; i++) killSlot(s_slots[i]);
 	if (!name || !playName(s_slots[0], name)) return;
 	copyName(s_slots[0].name, name);
@@ -600,6 +677,7 @@ const char* animName() {
 void rootDelta(float& x, float& y) { x = s_rootX; y = s_rootY; }
 
 void advance(int dt60) {
+	if (s_script.active()) s_script.advance(dt60, s_skel);
 	s_rootX = s_rootY = 0;
 	const mdl::Model* m = s_skel;
 	if (!m) return;
@@ -842,17 +920,21 @@ float lift() { return s_lift; }
 static void drawPose(const m4x3* entity, float x, float y, float z, float heading, bool addLift) {
 	const mdl::Model* skel = s_skel;
 	if (!skel) return;
-	const anim::Local* ptrs[SLOTS];
-	s32 w[SLOTS];
+	anim::Local* ptrs[SLOTS + 1];
+	s32 w[SLOTS + 1];
 	int n = 0;
-	for (int i = 0; i < SLOTS; i++) {
+	const bool scripted = s_script.active() && !cutscene::active();
+	const int count = scripted && s_script.fullWeight() ? 0 : SLOTS;
+	for (int i = 0; i < count; i++) {
 		if (!s_slots[i].alive || s_slots[i].weight <= 0.0f) continue;
 		anim::sampleLocal(skel, s_slots[i].anim, s_locals[i]);
 		ptrs[n] = s_locals[i];
 		w[n] = (s32)(s_slots[i].weight * 4096.0f + 0.5f);
 		n++;
 	}
-	anim::blendWorld(skel, ptrs, w, n, s_world);
+	if (scripted) s_script.blend(skel, ptrs, w, n, s_world);
+	else anim::blendWorld(skel, ptrs, w, n, s_world);
+	if (s_script.headYaw && !cutscene::active()) s_script.turnHead(skel, s_world);
 	shoulderBoneRotation(s_world);
 	for (int b = 0; b < skel->numBones && b < anim::MAX_NODES; b++) {
 		const s32 s = s_scale[b];
@@ -870,11 +952,21 @@ static void drawPose(const m4x3* entity, float x, float y, float z, float headin
 	} else {
 		glTranslatef(x, z + (addLift ? s_lift : 0.0f), -y);
 		if (heading != 0.0f) glRotatef(heading * 57.2958f, 0.0f, 1.0f, 0.0f);
+		if (addLift && scm_host::rules().playerTiltY) glRotatef(-scm_host::rules().playerTiltY,0,0,1);
+		if (addLift && scm_host::rules().playerTiltX) glRotatef(scm_host::rules().playerTiltX,1,0,0);
 		glRotatef(-90.0f, 1.0f, 0.0f, 0.0f);
 	}
-	glStoreMatrix(SLOT_BASE);
 	s_vertCount = 0;
-	for (int i = 0; i < NUM_PARTS && dbg::opts.drawCj; i++) {
+	const bool alternate=s_modelBound && (entity || addLift) && !cutscene::active() &&
+	                     pedmodel::ready(s_modelHandle);
+	if (alternate && dbg::opts.drawCj) {
+		glStoreMatrix(pedmodel::SLOT_ENTITY);
+		s_vertCount=3*pedmodel::draw(*pedmodel::get(s_modelHandle),s_world,31,s_modelBones);
+		pedmodel::endDraw();
+		glRestoreMatrix(pedmodel::SLOT_ENTITY);
+	}
+	glStoreMatrix(SLOT_BASE);
+	for (int i = 0; i < NUM_PARTS && dbg::opts.drawCj && !alternate; i++) {
 		const Part& p = s_parts[i];
 		if (!p.list) continue;
 		// slot = entity * world[node] * invBone (GX: current = M * current)
@@ -889,7 +981,7 @@ static void drawPose(const m4x3* entity, float x, float y, float z, float headin
 		gx::callList(p.list);
 		s_vertCount += p.verts;
 	}
-	if (dbg::opts.drawCj && !cutscene::isOriginal() && !player::g.inVehicle && s_rightHandNode >= 0) {
+	if (dbg::opts.drawCj && !cutscene::isOriginal() && !player::g.inVehicle && !scm_host::rules().playerCombat.hideWeapon && s_rightHandNode >= 0) {
 		glRestoreMatrix(SLOT_BASE);
 		glMultMatrix4x3((const m4x3*)(s_world + s_rightHandNode * 12));
 		weaponmodel::drawInHand();

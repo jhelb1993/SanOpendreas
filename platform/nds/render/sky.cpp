@@ -9,6 +9,8 @@
 #include "assets/txdfile.h"
 #include "game/debugopts.h"
 #include "game/player.h"
+#include "game/scm_rules.h"
+#include "game/world.h"
 #include "game/timecycle.h"
 #include "game/weather.h"
 #include "hud/hud.h"
@@ -393,12 +395,14 @@ static void renderSun(const timecycle::Colours& c, bool cinematic) {
 // still closes where the DS world ends, and the weather still sets how
 // thick it is (FOGGY_SF: far 150 / start -200 -> already 57% at the camera).
 // Recomputed only when the inputs change (32 divisions), applied in vblank.
-static void setupFog(const timecycle::Colours& c) {
+static void setupFog(const timecycle::Colours& c, float nearClip) {
+	static float lastNear;
 	static s16 s_lastFar = -32768, s_lastStart;
 	static int s_lastView;
 	static video::Fog s_fog;
 	const u16 col = rgb(c.skyBotR, c.skyBotG, c.skyBotB);
-	if (c.farClip != s_lastFar || c.fogStart != s_lastStart || dbg::opts.fogView != s_lastView) {
+	if (lastNear != nearClip || c.farClip != s_lastFar || c.fogStart != s_lastStart || dbg::opts.fogView != s_lastView) {
+		lastNear = nearClip;
 		s_lastFar = c.farClip;
 		s_lastStart = c.fogStart;
 		s_lastView = dbg::opts.fogView;
@@ -406,8 +410,8 @@ static void setupFog(const timecycle::Colours& c) {
 		const float farClip = c.farClip > 10 ? (float)c.farClip : 10.0f;
 		const float end = farClip < view ? farClip : view;
 		const float start = (float)c.fogStart * (end / farClip);
-		const int d0 = video::depth15(start > video::NEAR_PLANE ? start : video::NEAR_PLANE);
-		const int d1 = video::depth15(end);
+		const int d0 = video::depth15(start,nearClip);
+		const int d1 = video::depth15(end,nearClip);
 		const int range = d1 - d0 > 1 ? d1 - d0 : 1;
 		int shift = 10;
 		while (shift > 0 && (0x400 >> shift) * 31 < range) shift--;
@@ -415,7 +419,7 @@ static void setupFog(const timecycle::Colours& c) {
 		s_fog.shift = (u8)shift;
 		s_fog.offset = (u16)d0;
 		for (int i = 0; i < 32; i++) {
-			const float dist = video::distForDepth15(d0 + i * step);
+			const float dist = video::distForDepth15(d0 + i * step,nearClip);
 			float t = (dist - start) / (end - start);
 			t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
 			s_fog.table[i] = (u8)(t * 127.0f);
@@ -427,11 +431,11 @@ static void setupFog(const timecycle::Colours& c) {
 
 // ---- frame -------------------------------------------------------------------------
 
-void draw(const View& v, bool cinematic) {
+void draw(const View& v, bool cinematic, float nearClip) {
 	const timecycle::Colours& c = timecycle::current();
 	video::setManualSort(true);
 	video::setClearColor(rgb(c.skyBotR, c.skyBotG, c.skyBotB));
-	if (dbg::opts.fog) setupFog(c);
+	if (dbg::opts.fog) setupFog(c,nearClip);
 
 	// camera basis (R = Rx(pitch) Ry(-yaw); rows of R^T)
 	const float sy = sinf(v.yaw), cy = cosf(v.yaw), sp = sinf(v.pitch), cp = cosf(v.pitch);
@@ -455,6 +459,20 @@ void draw(const View& v, bool cinematic) {
 		renderLowClouds(v, c, colorBalance > w.extraSunnyness ? colorBalance : w.extraSunnyness);
 		renderRainbow();
 		renderStreaks(c);
+		// Distant flyby, no vehicle slot or texture needed.
+		if (!cinematic && !world::area() && scm_host::rules().ambientPlanes) {
+			const int t=timing::vblanks()%5400;
+			if (t<2400) {
+				const float x=(t-1200)*.002f;
+				glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(nextId()));
+				glBindTexture(GL_TEXTURE_2D,0);
+				glColor(RGB15(12,13,15));
+				glBegin(GL_TRIANGLES);
+				vtx(x-.036f,.48f,-2); vtx(x+.04f,.48f,-2); vtx(x-.036f,.496f,-2);
+				vtx(x-.018f,.46f,-2); vtx(x+.014f,.484f,-2); vtx(x-.018f,.51f,-2);
+				glEnd();
+			}
+		}
 		renderSun(c, cinematic);
 	}
 

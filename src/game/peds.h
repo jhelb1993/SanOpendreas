@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/scm_rules.h"
 #include <stdint.h>
 
 // Random peds: CPopulation (AddToPopulation / ManagePed / RemovePed), CPopCycle
@@ -20,13 +21,19 @@
 // Pool of budget::MAX_PEDS; animation per ped (game/pedanim), meshes shared
 // per model (game/pedmodel); poses are evaluated only for drawn peds, less
 // often far away.
+namespace scriptanim { struct Track; }
+namespace scm { struct Attitudes; enum class Reaction : uint8_t; struct Animation; }
+
+namespace veh { struct Vehicle; }
+
 namespace peds {
+bool inDrivingLane(const veh::Vehicle& car);
 
 constexpr int MAX = 12;   // mem::budget::MAX_PEDS
 
 enum Task : uint8_t {
 	TASK_WANDER, TASK_STAND, TASK_FOLLOW, TASK_FLEE, TASK_ATTACK, TASK_HIT, TASK_FALL, TASK_GETUP,
-	TASK_DIVE, TASK_COWER, TASK_HANDSUP, TASK_DEAD, TASK_COUNT
+	TASK_DIVE, TASK_COWER, TASK_HANDSUP, TASK_DEAD, TASK_JUMP, TASK_COUNT
 };
 const char* taskName(int t);
 
@@ -38,6 +45,8 @@ struct Info {
 	float x, y, z, heading, health;
 	int8_t target;   // -2 CJ, -1 none, else ped
 };
+bool gangOpposition(int gang,float x,float y);
+bool canRunBrain(int i);
 bool info(int i, Info& out);
 bool visible(float x, float y, float z, float radius);
 
@@ -46,6 +55,7 @@ bool visible(float x, float y, float z, float radius);
 void init();
 bool initStep();
 // Once per in-game frame after player::update (dt60 = elapsed 1/60 s ticks).
+void refreshPopulation();
 void update(int dt60);
 // Inside renderer::draw after the vehicles (view matrix loaded, player-local
 // GL space with `origin` at the GL origin).
@@ -71,10 +81,12 @@ bool downedInFront(float x, float y, float z, float heading, float range);
 // CWeapon::DoBulletImpact on peds: the first ped crossed by a -> b takes the
 // shot; b is moved to the hit. True on a hit.
 bool bulletHit(const float a[3], float b[3], int weaponType);
+bool inVehicle(int idx,int vehicle);
+void scriptImpact(int idx,int amount,const float* origin);
 // CEventGunShot: peds around (x, y) hear CJ fire.
 void gunShot(float x, float y, float z);
 // CExplosion::AddExplosion on peds: thrown and hurt within radius.
-void explosion(float x, float y, float z, float radius, float damage);
+void explosion(float x, float y, float z, float radius, float damage, bool byPlayer = false, bool fire = false, int sourceCar = -1);
 // Auto-aim lock-on: finds closest live ped within cone in front of CJ; returns ped index or -1.
 int findLockTarget(float x, float y, float z, float heading, float maxDist,
                    float& tx, float& ty, float& tz, float& hpRatio);
@@ -89,9 +101,11 @@ int count();
 int spawnNear(float x, float y, float z, int modelId = -1);   // a random / given model on the nearest path
 // Script-owned 3D mission NPCs (pinned against random despawn)
 int spawnScriptPed(int modelId, float x, float y, float z);
+void clearAmbientArea(const float* lo, const float* hi);
 void removeScriptPed(int idx, bool releaseOnly = false);
+constexpr int DRIVER_SEAT = 3; // internal, outside the three SCM passenger indices
 enum class PassengerStage : uint8_t { None, Walk, Open, GetIn, CloseIn, Seated, GetOut, CloseOut };
-PassengerStage stepPassenger(int idx, int vehicle, int seat, PassengerStage stage, int dt);
+PassengerStage stepPassenger(int idx, int vehicle, int seat, PassengerStage stage, int dt, int mode = 0);
 void setScriptPassenger(int idx, int vehicle, int seat);
 int spawnReadyScriptPed(int modelId, float x, float y, float z);
 bool getScriptPed(int idx, float& x, float& y, float& z, float& heading, float& health);
@@ -99,9 +113,47 @@ void setScriptPedPos(int idx, float x, float y, float z);
 void setScriptPedHeading(int idx, float heading);
 void setScriptPedHealth(int idx, float hp);
 void setScriptPedWeapon(int idx, int weaponType);
-void setScriptPedGoal(int idx, float x, float y);
+scriptanim::Track* scriptTrack(int idx);
+void stopScriptFace(int idx);
+void scriptRecover(int idx, int op, bool front, int ticks);
+int recoveryTask(int idx);
+void scriptJump(int idx);
+bool jumping(int idx);
+bool inAir(int idx);
+void scriptDie(int idx, bool immediate);
+void setHeadYaw(int idx, int16_t yaw);
+bool playScriptAnimation(int idx, const scm::Animation& request);
+void setScriptAnimGroup(int idx, int group);
+bool freePopulationModel();
+void bindScriptActor(int idx, int type, const scm::Attitudes* attitudes, scm::ActorState* state, bool recruited = false);
+void setScriptArea(int idx, int area);
+void setGroupArea(int idx, int area, float x, float y, float z);
+void setGroupLeader(int idx, int leader, int slot, bool wait, bool singleFile);
+bool canBoardWithGroup(int idx, const float pos[3]);
+int nearbyRecruit();
+void setScannerMask(int idx, uint8_t blocked);
+void setScriptRules(int idx, scm::EntityRules rules);
+int scriptEvent(int idx);
+void setScriptReaction(int idx, int decision, scm::Reaction reaction);
+void setScriptPedGoal(int idx, float x, float y, float z, int mode, bool path);
+void freezeScriptPed(int idx, bool frozen);
+void mountScriptPed(int idx, bool attached);
+void scriptFlee(int idx, float x, float y);
+void holdScriptPosition(int idx, bool hold);
+void setScriptMoney(int idx, uint16_t amount);
+void setScriptStay(int idx, bool stay);
+void scriptWander(int idx);
+float scriptSpeed(int idx);
+float scriptLift(int idx);
+void scriptVelocity(int idx,float* out);
+void setScriptVelocity(int idx,const float* velocity);
+bool scriptStopped(int idx);
+bool scriptWalking(int idx);
+bool shooting(int idx);
+bool scriptAim(int idx, float x, float y, float z, bool fire, int target=-1,
+               bool* hit=nullptr,int delay=0,bool crouch=false);
 void setScriptPedAttackPlayer(int idx);
-void clearScriptPedTasks(int idx);
+void clearScriptPedTasks(int idx, int ticks = 300);
 // Ejects a fleeing/hostile NPC driver beside a carjacked vehicle.
 void carjackEject(float x, float y, float z, float heading, bool low, bool isCop);
 void removeAll();

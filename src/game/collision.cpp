@@ -10,6 +10,7 @@
 #include "game/collision_types.h"
 #include "game/player.h"
 #include "game/world.h"
+#include "game/scm_host.h"
 #include "mem/mem.h"
 #include "platform/collision_source.h"
 #include "platform/frame_clock.h"
@@ -47,14 +48,15 @@ static int s_numNear;
 static Want s_want[MAX_WANTS];
 static int s_numWant;
 static uint32_t s_frame, s_bytes;
-static int s_step;
+enum class Preload { Pending, Streaming, Done };
+static Preload s_preload = Preload::Pending;
 static u32 s_preloadT0;
 static u32 s_queryUs, s_pushUs, s_faceTests;
 static uint32_t s_gatherFrame;
 static float s_gatherX, s_gatherY, s_gatherZ;
 static bool s_nearDirty = true;
 static Stats s_stats;
-static world::SectorView s_sv[WORLD_SECTOR_SLOTS];
+static world::SectorView s_sv[WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity];
 
 const Stats& stats() { return s_stats; }
 const Model* residentModel(uint16_t model) {
@@ -67,7 +69,14 @@ const Near* nearInstances(int& count) {
 void debugFaceCount(uint16_t count) { s_stats.debugFaces = count; }
 bool available() { return s_index != nullptr; }
 bool pending() { return s_stats.missing != 0 || world::sectorsPending(); }
+void invalidateObjects() { s_nearDirty = true; }
 bool nearPending() { return s_stats.missing != 0 || world::nearSectorsPending() || s_nearDirty; }
+
+bool pendingAt(float x, float y) {
+	if (!available() || !nearPending()) return false;
+	const float dx = x - s_gatherX, dy = y - s_gatherY;
+	return dx * dx + dy * dy < GATHER_M * GATHER_M;
+}
 
 static inline int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
 // 16.16 fraction num / den for 0 <= num <= den, on the hardware divider
@@ -90,6 +99,18 @@ static inline int32_t slab16(int32_t num, int32_t den) {
 
 // soft float: one multiply + convert (truncation, < 1 cu off)
 static inline int32_t cu(float m) { return (int32_t)(m * 128.0f); }
+
+bool buildingInBox(const float* lo,const float* hi) {
+	int32_t a[3],b[3];
+	for (int i=0;i<3;++i) {
+		if (!(lo[i]<=16384 && hi[i]>=-16384)) return false;
+		a[i]=cu(lo[i]<-16384 ? -16384 : lo[i]);
+		b[i]=cu(hi[i]>16384 ? 16384 : hi[i]);
+	}
+	for (int i=0;i<s_numNear;++i)
+		if (!s_near[i].object && aabbHit(s_near[i],a,b)) return true;
+	return false;
+}
 
 // Point h on the plane of CCW triangle (v0, v1, v2) with normal n: inside
 // every edge, with ~1 cu of slack so shared edges never leak.
@@ -188,10 +209,14 @@ static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const in
 static PERF_HOT_BSS const Near* s_sub[COL_NEAR_MAX];
 static int s_numSub = -1;
 
-void focus(const int32_t lo[3], const int32_t hi[3]) {
+void focus(const int32_t lo[3], const int32_t hi[3], int vehicle) {
 	s_numSub = 0;
-	for (int i = 0; i < s_numNear; i++)
-		if (aabbHit(s_near[i], lo, hi)) s_sub[s_numSub++] = &s_near[i];
+	for (int i = 0; i < s_numNear; i++) {
+		const auto& n = s_near[i];
+		if (!aabbHit(n, lo, hi)) continue;
+		if (n.object && vehicle >= 0 && scm_host::objectIgnoresVehicle(n.object, vehicle)) continue;
+		s_sub[s_numSub++] = &n;
+	}
 }
 void unfocus() { s_numSub = -1; }
 
@@ -203,7 +228,7 @@ static inline void forNear(F&& fn) {
 		for (int k = 0; k < s_numSub; k++) fn(*s_sub[k]);
 }
 
-bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit) {
+bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject) {
 	const perf::Tick t0 = perf::ticks();
 	LocalHit best = { 1 << 16, { 0, 0, 0 }, 0, 0 };
 	const Near* bestN = nullptr;
@@ -213,7 +238,8 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit) {
 		hi[k] = wa[k] < wb[k] ? wb[k] : wa[k];
 	}
 	forNear([&](const Near& n) {
-		if (!aabbHit(n, lo, hi)) return;
+		if (n.object && n.object==ignoredObject) return;
+		if (!(n.object ? objects : buildings) || !aabbHit(n, lo, hi)) return;
 		int32_t O[3], E[3];
 		toLocal(n, wa, O);
 		toLocal(n, wb, E);
@@ -230,13 +256,14 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit) {
 	hit.surface = best.surface;
 	hit.light = best.light;
 	hit.model = bestN->model;
+	hit.object = bestN->object;
 	return true;
 }
 
-bool castSegment(const float a[3], const float b[3], Hit& hit) {
+bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject) {
 	const int32_t wa[3] = { cu(a[0]), cu(a[1]), cu(a[2]) }, wb[3] = { cu(b[0]), cu(b[1]), cu(b[2]) };
 	HitCu h;
-	if (!castSegmentCu(wa, wb, h)) return false;
+	if (!castSegmentCu(wa, wb, h, buildings, objects, ignoredObject)) return false;
 	const float t = (float)h.t * (1.0f / 65536.0f);
 	hit.t = t;
 	hit.x = a[0] + (b[0] - a[0]) * t;
@@ -248,12 +275,13 @@ bool castSegment(const float a[3], const float b[3], Hit& hit) {
 	hit.surface = h.surface;
 	hit.light = h.light;
 	hit.model = h.model;
+	hit.object = h.object;
 	return true;
 }
 
-bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit) {
+bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit, int ignoredObject) {
 	const float a[3] = { x, y, zTop }, b[3] = { x, y, zBottom };
-	return castSegment(a, b, hit);
+	return castSegment(a, b, hit, true, true, ignoredObject);
 }
 
 // ----------------------------------------------------------------------------
@@ -276,9 +304,10 @@ static void closestOnSegment(const int16_t* p, const int16_t* q, const int32_t c
 
 // walls: faces with |n.z| < 0.6 only and a horizontal push (CJ, the floor is
 // groundAt's); otherwise every face, pushed along the contact normal (cars).
-static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface) {
+static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0) {
 	bool touched = false;
 	forNear([&](const Near& n) {
+		if (n.object && n.object==ignoredObject) return;
 		{
 			const int32_t wl[3] = { w[0] - rc, w[1] - rc, w[2] - rc }, wh[3] = { w[0] + rc, w[1] + rc, w[2] + rc };
 			if (!aabbHit(n, wl, wh)) return;
@@ -372,11 +401,11 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface) {
 	return touched;
 }
 
-bool pushSphere(float& x, float& y, float z, float r) {
+bool pushSphere(float& x, float& y, float z, float r, int ignoredObject) {
 	if (!s_numNear) return false;
 	const perf::Tick t0 = perf::ticks();
 	int32_t w[3] = { cu(x), cu(y), cu(z) };
-	const bool touched = sphereCore(w, (int32_t)(r * 128.0f), true, nullptr);
+	const bool touched = sphereCore(w, (int32_t)(r * 128.0f), true, nullptr, ignoredObject);
 	x = (float)w[0] * (1.0f / 128.0f);
 	y = (float)w[1] * (1.0f / 128.0f);
 	const u32 us = perf::usSince(t0);
@@ -476,7 +505,7 @@ static void gather(float x, float y, float z) {
 	s_numNear = 0;
 	s_numWant = 0;
 	uint16_t missing = 0;
-	const int ns = world::sectors(s_sv, WORLD_SECTOR_SLOTS);
+	const int ns = world::sectors(s_sv, WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity);
 	for (int si = 0; si < ns; si++) {
 		const world::SectorView& sv = s_sv[si];
 		const int32_t dx = sv.c[0] - p[0], dy = sv.c[1] - p[1], dz = sv.c[2] - p[2];
@@ -491,7 +520,7 @@ static void gather(float x, float y, float z) {
 			const int32_t reach = STREAM_M * 16 + ix.radius;
 			if (iabs(ex) > reach || iabs(ey) > reach || iabs(ez) > reach || reach > 0x6000) continue;
 			const int32_t d = (int32_t)math_backend::squareRoot32(ex * ex + ey * ey + ez * ez) - ix.radius;
-			if (d >= STREAM_M * 16) continue;
+			if (d >= STREAM_M * 16 || (!sv.object && !world::collisionEnabled(in))) continue;
 			Ref& rf = s_refs[in.model];
 			const bool close = d < GATHER_M * 16;
 			if (!rf.data) {
@@ -509,6 +538,7 @@ static void gather(float x, float y, float z) {
 				n.r[k * 3 + 2] = in.m[k * 3 + 1];
 			}
 			n.model = in.model;
+			n.object = sv.object;
 			n.c = rf.data;
 			n.dist = d;
 			// world AABB of the model-space bbox: centre + |R|^T * half extents
@@ -597,37 +627,40 @@ bool preloadAreaStep(float x, float y, float z) {
 	return !s_stats.missing && !s_stats.wants && !world::sectorsPending();
 }
 
-bool initStep() {
-	if (s_step == 0) {
-		s_step = 2;
-		const int nm = world::numModels();
-		if (!collision_source::available() || !nm) {
-			logging::message("\x1b[33mcol: no collision data\x1b[39m");
-			return true;
-		}
-		s_index = (ModelIndex*)mem::alloc(sizeof(ModelIndex) * nm, mem::TAG_COL);
-		s_refs = (Ref*)mem::zalloc(sizeof(Ref) * nm, mem::TAG_COL);
-		if (!s_index || !s_refs || !collision_source::index(s_index, nm)) {
-			mem::free(s_index);
-			mem::free(s_refs);
-			s_index = nullptr;
-			s_refs = nullptr;
-			logging::message("\x1b[31mcol: index read failed\x1b[39m");
-			return true;
-		}
-		s_numModels = nm;
-		s_step = 1;
-		s_preloadT0 = frame_clock::vblanks();
-		return false;
+bool initIndex() {
+	if (s_index) return true;
+	const int nm = world::numModels();
+	if (!collision_source::available() || !nm) {
+		logging::message("\x1b[33mcol: no collision data\x1b[39m");
+		return true;
 	}
-	if (s_step == 2) return true;
+	s_index = (ModelIndex*)mem::alloc(sizeof(ModelIndex) * nm, mem::TAG_COL);
+	s_refs = (Ref*)mem::zalloc(sizeof(Ref) * nm, mem::TAG_COL);
+	if (!s_index || !s_refs || !collision_source::index(s_index, nm)) {
+		logging::message("\x1b[31mcol: index %s failed\x1b[39m", !s_index || !s_refs ? "allocation" : "read");
+		mem::free(s_index);
+		mem::free(s_refs);
+		s_index = nullptr;
+		s_refs = nullptr;
+		return true;
+	}
+	s_numModels = nm;
+	return true;
+}
+
+bool initStep() {
+	if (!s_index || s_preload == Preload::Done) return true;
+	if (s_preload == Preload::Pending) {
+		s_preloadT0 = frame_clock::vblanks();
+		s_preload = Preload::Streaming;
+	}
 	// CColStore::LoadCollision around the player before the first frame
 	s_nearDirty = true;
 	s_stats.wants = 0;
 	step(player::g.x, player::g.y, player::g.z, PRELOAD_US);
 	if (!s_stats.wants || frame_clock::vblanks() - s_preloadT0 > PRELOAD_MAX_VBLANKS) {
 		logging::message("col preload: %u models %uK, near %u", s_stats.models, (unsigned)(s_bytes >> 10), s_stats.nearCount);
-		s_step = 2;
+		s_preload = Preload::Done;
 		return true;
 	}
 	return false;

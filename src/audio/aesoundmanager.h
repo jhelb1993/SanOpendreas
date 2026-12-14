@@ -84,6 +84,7 @@ void service();
 
 // CAEAudioEnvironment helpers (world point -> listener space).
 float distanceAttenuation(float dist);   // GetDistanceAttenuation, dB
+float levelAt(float ax,float ay,float az,float x,float y,float z);
 float distanceToListener(float x, float y, float z);
 unsigned volumeFromDb(float db);         // 0..2047 linear
 

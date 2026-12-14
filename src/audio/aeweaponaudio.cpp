@@ -46,6 +46,7 @@ static const Gun* gunFor(int type) {
 }
 
 void prepare(int weaponType) {
+	if (!audio::enabled()) return;
 	const Gun* g = gunFor(weaponType);
 	if (!g) return;
 	const int16_t ids[] = { g->dry, g->lows, g->mainL, g->mainR, g->tail, g->reloadA, g->reloadB };
@@ -69,6 +70,7 @@ static void play(int16_t id, float x, float y, float z, float volume, float roll
 }
 
 void fire(int weaponType, float x, float y, float z) {
+	if (!audio::enabled()) return;
 	const Gun* g = gunFor(weaponType);
 	if (!g) return;
 	prepare(weaponType);   // a miss queues the read; this shot goes without that part
@@ -114,6 +116,7 @@ void fire(int weaponType, float x, float y, float z) {
 }
 
 void reload(int weaponType, bool second, float x, float y, float z) {
+	if (!audio::enabled()) return;
 	const Gun* g = gunFor(weaponType);
 	if (!g) return;
 	const int16_t id = second ? g->reloadB : g->reloadA;

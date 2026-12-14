@@ -1,5 +1,7 @@
 #include "game/animstore.h"
 
+#include <string.h>
+
 #include "engine/hash.h"
 #include "mem/mem.h"
 #include "platform/anim_source.h"
@@ -26,7 +28,12 @@ struct Clip {
 	void* data;
 };
 
-static Block s_blocks[mem::budget::MAX_ANIM_BLOCKS];
+// Native block IDs are stable. Script-only slots can be recycled independently.
+static constexpr int SCRIPT_BASE = mem::budget::MAX_ANIM_BLOCKS;
+static constexpr int SCRIPT_COUNT = 8;
+static Block s_blocks[SCRIPT_BASE + SCRIPT_COUNT];
+struct Request { char file[32]; uint32_t hash; };
+static Request s_requests[SCRIPT_COUNT];
 static int s_numBlocks;
 static Clip* s_clips;
 static int s_numClips;
@@ -41,7 +48,7 @@ static bool readAt(const Block& b, uint32_t off, void* dst, uint32_t size) {
 	return anim_source::read(b.reader, off, dst, size);
 }
 
-static int addBlock(anim_source::Reader* reader, const anim_source::Directory& dir) {
+static void install(int slot, anim_source::Reader* reader, const anim_source::Directory& dir) {
 	Block b{ reader, dir.count, dir.hash, dir.entries };
 	// insertion sort: directories are a few hundred entries, once per load
 	for (uint32_t i = 1; i < b.count; i++) {
@@ -50,7 +57,11 @@ static int addBlock(anim_source::Reader* reader, const anim_source::Directory& d
 		for (; j > 0 && b.dir[j - 1].hash > v.hash; j--) b.dir[j] = b.dir[j - 1];
 		b.dir[j] = v;
 	}
-	s_blocks[s_numBlocks] = b;
+	s_blocks[slot] = b;
+}
+
+static int addBlock(anim_source::Reader* reader, const anim_source::Directory& dir) {
+	install(s_numBlocks, reader, dir);
 	return s_numBlocks++;
 }
 
@@ -77,8 +88,12 @@ int findBlock(const char* name) {
 	return NO_BLOCK;
 }
 
+static bool validBlock(int block) {
+	return (unsigned)block < SCRIPT_BASE + SCRIPT_COUNT && s_blocks[block].reader;
+}
+
 static const DirRef* lookup(int block, uint32_t h) {
-	if ((unsigned)block >= (unsigned)s_numBlocks) return nullptr;
+	if (!validBlock(block)) return nullptr;
 	const Block& b = s_blocks[block];
 	uint32_t lo = 0, hi = b.count;
 	while (lo < hi) {
@@ -96,6 +111,74 @@ static void evict(Clip& c) {
 	mem::free(c.data);
 	c = {};
 	s_numClips--;
+}
+
+int scriptBlock(const char* name) {
+	if (!name || !*name) return NO_BLOCK;
+	const int existing = findBlock(name);
+	if (existing != NO_BLOCK) return existing;
+	const uint32_t h = sa_hash::fnv1a(name);
+	for (int i = 0; i < SCRIPT_COUNT; ++i)
+		if (s_requests[i].file[0] && s_requests[i].hash == h && validBlock(SCRIPT_BASE + i))
+			return SCRIPT_BASE + i;
+	return NO_BLOCK;
+}
+
+void requestScriptBlock(const char* name) {
+	if (!name || !*name || findBlock(name) != NO_BLOCK) return;
+	const size_t len = strlen(name);
+	if (len > sizeof s_requests[0].file - 5) return;
+	const uint32_t h = sa_hash::fnv1a(name);
+	Request* freeSlot = nullptr;
+	for (auto& r : s_requests) {
+		if (r.file[0] && r.hash == h) return;
+		if (!r.file[0] && !freeSlot) freeSlot = &r;
+	}
+	if (!freeSlot) return;
+	freeSlot->hash = h;
+	memcpy(freeSlot->file, name, len);
+	memcpy(freeSlot->file + len, ".ifp", 5);
+}
+
+void serviceScriptBlocks() {
+	for (int i = 0; i < SCRIPT_COUNT; ++i) {
+		auto& r = s_requests[i];
+		if (!r.file[0] || validBlock(SCRIPT_BASE + i)) continue;
+		init();
+		if (!s_clips) return;
+		anim_source::Directory dir{};
+		auto* reader = anim_source::openArchive(r.file, dir);
+		if (reader) install(SCRIPT_BASE + i, reader, dir);
+		else r = {};
+		return;
+	}
+}
+
+static void dropRequest(int i) {
+	s_requests[i] = {};
+	auto& b = s_blocks[SCRIPT_BASE + i];
+	if (!b.reader) return;
+	for (int j = 0; j < mem::budget::MAX_ANIM_CLIPS; ++j) {
+		Clip& c = s_clips[j];
+		if (!c.used || c.block != SCRIPT_BASE + i) continue;
+		// An active player still owns the bytes. Detach from the reusable ID.
+		if (c.refs) c.block = 0xff;
+		else evict(c);
+	}
+	anim_source::close(b.reader);
+	mem::free(b.dir);
+	b = {};
+}
+
+void removeScriptBlock(const char* name) {
+	if (!name) return;
+	const uint32_t h = sa_hash::fnv1a(name);
+	for (int i = 0; i < SCRIPT_COUNT; ++i)
+		if (s_requests[i].file[0] && s_requests[i].hash == h) dropRequest(i);
+}
+
+void clearScriptBlocks() {
+	for (int i = 0; i < SCRIPT_COUNT; ++i) dropRequest(i);
 }
 
 // Least-recently-used unreferenced clip, or nullptr.
@@ -118,7 +201,7 @@ void trim(uint32_t budget) {
 }
 
 Clip* acquire(int block, const char* name) {
-	if (!s_clips || !name || (unsigned)block >= (unsigned)s_numBlocks) return nullptr;
+	if (!s_clips || !name || !validBlock(block)) return nullptr;
 	const uint32_t h = sa_hash::fnv1a(name);
 	Clip* hit = nullptr;
 	for (int i = 0; i < mem::budget::MAX_ANIM_CLIPS; i++) {
@@ -169,10 +252,13 @@ Clip* acquire(int block, const char* name) {
 }
 
 void release(Clip* c) {
-	if (c && c->refs) c->refs--;
+	if (!c || !c->refs) return;
+	--c->refs;
+	if (!c->refs && c->block == 0xff) evict(*c);
 }
 
 bool pin(int block, const char* name) {
+	if (block >= SCRIPT_BASE) return false;
 	Clip* c = acquire(block, name);
 	if (!c) return false;
 	c->pinned = 1;

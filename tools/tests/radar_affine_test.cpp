@@ -33,6 +33,29 @@ static void load(FILE* file) {
 	}
 }
 
+static void checkScriptMarkers() {
+	auto& markers = script();
+	markers.reset();
+	const int h = markers.add(scm::ScriptRadar::Coord, 0, 0, 0, 0, 0);
+	markers.scale(h, 1);
+	markers.appearance(h, 2);
+	auto pixel = [](int x) { return subfb::frame()[CY * subfb::STRIDE + x]; };
+	subfb::clear(0);
+	drawBlips();
+	require(pixel(CX) == rgb(220,40,40) && pixel(CX+1) == pixel(CX));
+	require(pixel(CX+2) == rgb(0,0,0) && pixel(CX+3) == 0);
+	markers.display(h, 1);
+	subfb::clear(0);
+	drawBlips();
+	require(!pixel(CX));
+	markers.display(h, 2);
+	markers.scale(h, 5);
+	markers.get(h)->x = 3000;
+	drawBlips();
+	require(pixel(CX+R-6) == rgb(220,40,40) && !pixel(CX+R+1));
+	markers.reset();
+}
+
 struct Result { int views, pixels, changed, worst, extent, affine12; };
 static void compare(Result& result) {
 	drawMap();
@@ -97,6 +120,7 @@ int main(int argc, char** argv) {
 	if (argc != 2) return 2;
 	FILE* file = fopen(argv[1], "rb");
 	if (!file) return 1;
+	radar::checkScriptMarkers();
 	radar::load(file);
 	fclose(file);
 	const float positions[][2] = {{2495,-1664}, {-2000,500}, {2020,1020}, {0.25f,-0.5f}, {2999,-2999}};

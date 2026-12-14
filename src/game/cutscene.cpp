@@ -34,6 +34,11 @@ namespace cutscene {
 static const Shot* s_shots;
 static uint8_t s_count;
 static uint32_t s_start, s_total;
+static bool s_enabled = true; // Session preference survives new games.
+bool enabled() { return s_enabled; }
+void setEnabled(bool on) { s_enabled = on; }
+
+static bool s_skipped;
 static bool s_original, s_ready, s_placed, s_haveReturn, s_next;
 static uint8_t s_stage;
 static int s_cutArea;
@@ -187,6 +192,8 @@ static void releaseActors() {
 }
 
 void reset() {
+	clearAppends();
+	s_skipped = false;
 	releaseCars();
 	releaseActors();
 	s_shots = nullptr;
@@ -201,6 +208,7 @@ void reset() {
 }
 
 static void begin(uint32_t total) {
+	s_skipped = false;
 	s_start = timing::vblanks();
 	s_total = total;
 	chud::invalidate();
@@ -210,7 +218,7 @@ static void begin(uint32_t total) {
 }
 
 bool start(const Shot* shots, uint8_t count) {
-	if (active() || !shots || !count || count > 16) return false;
+	if (!s_enabled || active() || !shots || !count || count > 16) return false;
 	uint32_t total = 0;
 	for (uint8_t i = 0; i < count; i++) {
 		if (!shots[i].frames) return false;
@@ -256,13 +264,19 @@ void queueNext(const char* name, int area) {
 	else s_nextName[0] = '\0';
 	s_nextArea = area;
 }
-void triggerChain(const char* first, const char* second) {
-	if (!first || !first[0]) return;
+bool triggerChain(const char* first, const char* second) {
+	if (!first || !first[0]) return false;
+	if (!s_enabled) {
+		clearAppends();
+		s_skipped = true;
+		return false;
+	}
 	snprintf(s_nextName, sizeof s_nextName, "%s", first);
 	s_nextArea = defaultAreaForScene(first);
 	if (second && second[0]) snprintf(s_chainAfter, sizeof s_chainAfter, "%s", second);
 	else s_chainAfter[0] = '\0';
 	s_next = true;
+	return true;
 }
 const char* nextQueuedName() { return s_nextName[0] ? s_nextName : "prolog3"; }
 int nextQueuedArea() { return s_nextArea; }
@@ -282,6 +296,12 @@ static void syncAnchor(uint32_t elapsed) {
 	player::setCutsceneAnchor(target[0], target[1], target[2]);
 }
 
+bool wasSkipped() { return s_skipped; }
+void clearSkip() { s_skipped = false; }
+bool skipPressed(uint32_t keysDown) {
+	return (keysDown & (input::PAUSE | input::PRIMARY | input::SECONDARY)) != 0;
+}
+
 void update(uint32_t keysDown) {
 	if (!active()) return;
 	const uint32_t elapsed = timing::vblanks() - s_start;
@@ -296,7 +316,8 @@ void update(uint32_t keysDown) {
 			s_animTick = elapsed;
 		}
 	}
-	if (elapsed > 12 && (keysDown & (input::PAUSE | input::PRIMARY | input::SECONDARY))) {
+	if (elapsed > 12 && elapsed < s_total && skipPressed(keysDown)) {
+		s_skipped = true;
 		hud::log("cutscene: skipped");
 		stop();
 	} else if (elapsed >= s_total) stop();
@@ -446,7 +467,62 @@ static bool readTrack(FILE* f, int section) {
 	return fgets(line, sizeof line, f) && line[0] == ';';
 }
 
+// CCutsceneMgr::AppendToNextCutscene, bounded by the existing cast pools.
+struct ExtraModel { char model[24], animation[24]; };
+static ExtraModel s_extra[4];
+static unsigned s_extraCount;
+
+void clearAppends() { s_extraCount = 0; }
+
+void appendModel(const char* model, const char* animation) {
+	if (!enabled() || !*model || !*animation || s_extraCount >= 4) return;
+	if (strpbrk(model, "/\\:") || strpbrk(animation, "/\\:")) return;
+	auto& item = s_extra[s_extraCount++];
+	snprintf(item.model, sizeof item.model, "%s", model);
+	snprintf(item.animation, sizeof item.animation, "%s", animation);
+}
+
+void getOffset(float* xyz) {
+	if (s_ready) memcpy(xyz, s_offset, sizeof s_offset);
+}
+
+static void addModel(const char* mdlName, const char* animName, bool prologueStreet) {
+	if (!strcasecmp(mdlName, "csplay")) return; // CJ driven by cj::startCutsceneClip
+	const int vehId = resolveCutVehicleModelId(mdlName);
+	if (vehId > 0) {
+		if (s_numCars < MAX_CARS) {
+			CarActor& car = s_cars[s_numCars++];
+			car = {};
+			snprintf(car.model, sizeof car.model, "%s", mdlName);
+			snprintf(car.animation, sizeof car.animation, "%s", animName);
+			car.vehModelId = vehId;
+		}
+	} else if (s_numActors < MAX_ACTORS) {
+		Actor& a = s_actors[s_numActors++];
+		a = {};
+		char stockPed[24];
+		bool stock = resolveStockPedFallback(mdlName, stockPed, sizeof stockPed);
+		// The converted scene meshes cost fewer polygons than the street peds.
+		if (prologueStreet && stock) {
+			ds::PackEntry entry;
+			char file[32];
+			snprintf(file, sizeof file, "%s.dff", mdlName);
+			stock = !streaming::g_cutscene.find(file, entry);
+		}
+		if (stock) {
+			snprintf(a.model, sizeof a.model, "%s", stockPed);
+			a.cutsceneModel = false;
+		} else {
+			snprintf(a.model, sizeof a.model, "%s", mdlName);
+			a.cutsceneModel = true;
+		}
+		snprintf(a.animation, sizeof a.animation, "%s", animName);
+	}
+}
+
 bool preloadOriginal(const char* name) {
+	const unsigned extraCount = s_extraCount;
+	clearAppends();
 	releaseCars();
 	releaseActors();
 	s_actorStage = 0;
@@ -457,6 +533,8 @@ bool preloadOriginal(const char* name) {
 	if (!name || strlen(name) > 16) return false;
 	for (const char* p = name; *p; p++)
 		if (!(*p >= 'a' && *p <= 'z') && !(*p >= '0' && *p <= '9')) return false;
+	// A player can enable scenes in the pause menu after skipping the prologue.
+	if (!streaming::g_cutscene.isOpen()) streaming::g_cutscene.open("game:/models/cutscene.dspk");
 	const bool prologueStreet = !strcmp(name, "prolog3");
 	snprintf(s_curName, sizeof s_curName, "%s", name);
 	s_stage = strcmp(name, "prolog1") == 0 ? 0 : 1;
@@ -478,37 +556,7 @@ bool preloadOriginal(const char* name) {
 			int slotFlag = 0;
 			char mdlName[24] = {}, animName[24] = {};
 			if (sscanf(line, "%d , %23[^,\r\n ] , %23[^,\r\n ]", &slotFlag, mdlName, animName) == 3) {
-				if (!strcasecmp(mdlName, "csplay")) continue; // CJ driven by cj::startCutsceneClip
-				const int vehId = resolveCutVehicleModelId(mdlName);
-				if (vehId > 0) {
-					if (s_numCars < MAX_CARS) {
-						CarActor& car = s_cars[s_numCars++];
-						car = {};
-						snprintf(car.model, sizeof car.model, "%s", mdlName);
-						snprintf(car.animation, sizeof car.animation, "%s", animName);
-						car.vehModelId = vehId;
-					}
-				} else if (s_numActors < MAX_ACTORS) {
-					Actor& a = s_actors[s_numActors++];
-					a = {};
-					char stockPed[24];
-					bool stock = resolveStockPedFallback(mdlName, stockPed, sizeof stockPed);
-					// The converted scene meshes cost fewer polygons than the street peds.
-					if (prologueStreet && stock) {
-						ds::PackEntry entry;
-						char file[32];
-						snprintf(file, sizeof file, "%s.dff", mdlName);
-						stock = !streaming::g_cutscene.find(file, entry);
-					}
-					if (stock) {
-						snprintf(a.model, sizeof a.model, "%s", stockPed);
-						a.cutsceneModel = false;
-					} else {
-						snprintf(a.model, sizeof a.model, "%s", mdlName);
-						a.cutsceneModel = true;
-					}
-					snprintf(a.animation, sizeof a.animation, "%s", animName);
-				}
+				addModel(mdlName, animName, prologueStreet);
 			}
 		} else if (sec == SEC_TEXT && s_subCount < 32) {
 			unsigned from, duration;
@@ -529,6 +577,8 @@ bool preloadOriginal(const char* name) {
 	}
 	if (f) fclose(f);
 	if (!offset) return false;
+	for (unsigned i = 0; i < extraCount; ++i)
+		addModel(s_extra[i].model, s_extra[i].animation, prologueStreet);
 	snprintf(path, sizeof path, "game:/anim/cuts/%s.dat", name);
 	f = fopen(path, "rb");
 	bool camera = f != nullptr;
@@ -566,6 +616,7 @@ bool preloadActorsStep() {
 	if (!s_ready || !s_placed) return true;
 	if (!s_actorStage) {
 		peds::suspendForCutscene();
+		pedmodel::discardUnused();
 		for (int i = 0; i < s_numActors; i++) {
 			Actor& a = s_actors[i];
 			a.handle = pedmodel::requestCutscene(a.model, a.cutsceneModel);
@@ -739,6 +790,17 @@ void drawActors(float x, float y, float z) {
 uint32_t elapsed() { return active() ? timing::vblanks() - s_start : 0; }
 uint32_t total() { return s_total; }
 uint8_t stage() { return s_stage; }
+void debugAssets(int& actors,int& cast,int& cars,int& vehicles) {
+	actors=cars=0;
+	cast=s_numActors;
+	vehicles=s_numCars;
+	for (int i=0; i<cast; ++i)
+		if (s_actors[i].clip && pedmodel::ready(s_actors[i].handle)) ++actors;
+	for (int i=0; i<vehicles; ++i) {
+		const auto* v=veh::get(s_cars[i].id);
+		if (s_cars[i].clip && v && vehmdl::ready(v->model)) ++cars;
+	}
+}
 void debugSeek(uint32_t frame) {
 	if (!s_original) return;
 	if (frame > s_total) frame = s_total;

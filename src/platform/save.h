@@ -15,6 +15,8 @@ struct ScmGlobalDelta {
 
 // Logical progress + full player/inventory/SCM snapshot; backend owns wire codec & path.
 struct Progress {
+	uint8_t jumps[9];
+	uint8_t pickups[23]; // stock collectibles and property purchases
 	uint8_t missionsPassed;
 	int32_t money;
 	bool highFade;

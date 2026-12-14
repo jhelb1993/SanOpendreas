@@ -15,7 +15,7 @@ static constexpr int MAX_ZONES = 192;   // the PC arrays hold 3000 boxes / 1000 
 struct Zone {
 	char name[8];
 	int16_t id;
-	bool active, sphere;
+	bool active, sphere, initial;
 	float a[3], b[3];        // box min / max, or sphere centre + radius in b[0]
 };
 
@@ -55,7 +55,7 @@ bool load() {
 		strncpy(z.name, nm, 7);
 		for (int i = 6; i >= 0 && (z.name[i] == ' ' || !z.name[i]); i--) z.name[i] = 0;
 		z.id = (int16_t)atoi(tok[1]);
-		z.active = atoi(tok[2]) != 0;
+		z.active = z.initial = atoi(tok[2]) != 0;
 		z.sphere = nt == 7;
 		for (int i = 0; i < 3; i++) z.a[i] = (float)atof(tok[3 + i]);
 		if (z.sphere) z.b[0] = (float)atof(tok[6]);
@@ -98,6 +98,12 @@ bool activeSphere(float& x, float& y, float& z) {
 }
 
 int count() { return s_n; }
+
+void reset() {
+	for (int i=0; i<s_n; ++i) s_zones[i].active=s_zones[i].initial;
+	s_activeSphere=s_activeBox=-1;
+	s_last[0]=1e9f; // force a fresh query on the next audio frame
+}
 
 void switchZone(const char* name, bool enable) {
 	for (int i = 0; i < s_n; i++)

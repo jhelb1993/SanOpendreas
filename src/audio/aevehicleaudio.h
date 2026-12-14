@@ -17,6 +17,7 @@
 namespace aeveh {
 
 int create(int modelId);          // -1 if the pool is full
+void resetSounds();
 void destroy(int h);
 
 struct Params {

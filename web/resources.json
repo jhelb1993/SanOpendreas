@@ -73,11 +73,33 @@
       "out": "audio/sfx",
       "remove": [
         "SPC_EA",
-        "SPC_FA",
-        "SPC_GA",
         "SPC_NA"
       ],
       "rule": [
+        {
+          "audio": {
+            "sample_rate": 8000,
+            "track_ids": [
+              411,
+              417,
+              418,
+              419
+            ]
+          },
+          "match": "SPC_FA"
+        },
+        {
+          "audio": {
+            "sample_rate": 8000,
+            "track_ids": [
+              439,
+              456,
+              498,
+              621
+            ]
+          },
+          "match": "SPC_GA"
+        },
         {
           "audio": {
             "sample_rate": 8000
@@ -96,7 +118,6 @@
       "out": "audio/streams",
       "remove": [
         "ADVERTS",
-        "BEATS",
         "CH",
         "CO",
         "CR",
@@ -239,11 +260,12 @@
         {
           "match_ide": "data/vehicles.ide",
           "model": {
+            "decimate": "rigid",
             "drop_damage": false,
-            "max_tris": 320,
+            "max_tris": 300,
             "min_tris": 24,
             "normals": true,
-            "ratio": 0.25
+            "ratio": 0.2
           },
           "texture": {
             "max_size": 64

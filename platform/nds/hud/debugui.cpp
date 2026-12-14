@@ -16,6 +16,7 @@
 #include "game/cj.h"
 #include "game/collision.h"
 #include "game/debugopts.h"
+#include "game/scm_host.h"
 #include "game/entryexits.h"
 #include "game/hud/chud.h"
 #include "game/hud/radar.h"
@@ -200,7 +201,7 @@ static int nextOfCat(int from, int dir, int cat) {
 static void spawnHere(int index) {
 	if (index < 0) return;
 	const int id = veh::spawnInFront(index);
-	if (id >= 0) s_lastCar = id;
+	if (id >= 0) { s_lastCar=id; scm_host::vm().recordVehicleCheat(); }
 }
 
 // the vehicle the actions apply to: the one CJ is in, the last spawned, any
@@ -635,16 +636,16 @@ static void cheatsVehicles() {
 	}
 	if ((r = item()) >= 0) {
 		c = 0;
-		if (button(r, c, "enter") && v) player::enterVehicleNow(cur);
-		if (button(r, c, "repair")) veh::repair(cur);
-		if (button(r, c, "flip")) veh::flip(cur);
-		if (button(r, c, "boom")) veh::blowUp(cur);
+		if (button(r, c, "enter") && v) { player::enterVehicleNow(cur); scm_host::vm().recordVehicleCheat(); }
+		if (button(r, c, "repair") && v) { veh::repair(cur); scm_host::vm().recordVehicleCheat(); }
+		if (button(r, c, "flip") && v) { veh::flip(cur); scm_host::vm().recordVehicleCheat(); }
+		if (button(r, c, "boom") && v) { veh::blowUp(cur); scm_host::vm().recordVehicleCheat(); }
 	}
 	if ((r = item()) >= 0) {
 		c = 0;
-		if (button(r, c, "fire") && v) veh::setHealth(cur, 249.0f);
-		if (button(r, c, "tyres")) veh::burstTyre(cur, -1);
-		if (button(r, c, "remove all")) { veh::removeAll(); s_lastCar = -1; }
+		if (button(r, c, "fire") && v) { veh::setHealth(cur, 249.0f); scm_host::vm().recordVehicleCheat(); }
+		if (button(r, c, "tyres") && v) { veh::burstTyre(cur, -1); scm_host::vm().recordVehicleCheat(); }
+		if (button(r, c, "remove all")) { veh::removeAll(); s_lastCar = -1; scm_host::vm().recordVehicleCheat(); }
 	}
 	if ((r = item()) >= 0) {
 		line(r, "Always radio");

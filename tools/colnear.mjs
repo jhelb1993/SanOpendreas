@@ -4,10 +4,10 @@ import {pathToFileURL} from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
 
-export function nearbyCollision(data, x, y, z, radius = 1) {
+export function nearbyCollision(data, x, y, z, radius = 1, activeIpls = 1) {
     if (data.subarray(0, 4).toString() !== 'DWLD' ||
-        data.readUInt16LE(4) !== 6)
-        throw new Error('Expected DWLD version 6.');
+        ![6, 7].includes(data.readUInt16LE(4)))
+        throw new Error('Expected DWLD version 6 or 7.');
     const modelCount = data.readUInt16LE(16);
     const instanceCount = data.readUInt32LE(20);
     const modelsOffset = data.readUInt32LE(24);
@@ -19,6 +19,8 @@ export function nearbyCollision(data, x, y, z, radius = 1) {
     const results = [];
     for (let i = 0; i < instanceCount; i++) {
         const at = instancesOffset + i * 40;
+        const mask = data.readUInt16LE(at + 38);
+        if (mask && !(mask & activeIpls)) continue;
         const pos = Array.from({length: 3}, (_, j) =>
             data.readInt32LE(at + j * 4) / 4096);
         const rotation = Array.from({length: 9}, (_, j) =>

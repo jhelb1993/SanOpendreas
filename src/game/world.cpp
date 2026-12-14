@@ -1,4 +1,6 @@
 #include "game/world.h"
+#include "game/scm_ipl.h"
+#include "game/scm_host.h"
 
 #include <algorithm>
 #include <limits.h>
@@ -116,7 +118,7 @@ static_assert(sizeof(Inst) == sizeof(ds::WorldInstance));
 struct Sector {
 	int16_t sx, sy;
 	uint16_t count;
-	uint8_t used, pad;
+	uint8_t used, ipls;
 	Inst* inst;
 	int32_t c[3];             // bounding sphere of every instance + model radius, 1/16 m
 	int32_t reach;
@@ -162,7 +164,7 @@ static int s_doorSign;
 
 // Nearby HD geometry wins polygon RAM over distant LODs and large skyline
 // models; last frame's drawn set gets a smaller bonus to suppress toggling.
-struct Vis { const Inst* inst; uint16_t slot; uint8_t wasDrawn, inside, tier; int32_t key; };
+struct Vis { const Inst* inst; uint16_t slot; uint8_t wasDrawn, inside; int8_t tier; bool scorched; int32_t key; };
 static Vis* s_vis;
 static int s_numVis;
 static constexpr int MAX_GROUND_PATCHES = 12;
@@ -177,17 +179,137 @@ static int lruSlot();
 bool ready() { return s_file && s_slots; }
 const Stats& stats() { return s_stats; }
 
+// The SCM table uses negative name indices. Resolve once while the loading
+// job has the DWLD names in scratch, without retaining names during play.
+static uint16_t s_scriptModels[512];
+struct ScriptNames {
+	char names[512][25];
+	uint16_t buckets[1024];
+
+	static unsigned hash(const char* name) {
+		unsigned h = 0;
+		while (*name) h = (h * 33 + (*name++ | 32)) & 1023;
+		return h;
+	}
+	void load() {
+		memset(buckets, 0, sizeof buckets);
+		auto& vm = scm_host::vm();
+		for (int i = 1; i < 512 && vm.usedObjectName(-i, names[i]); ++i) {
+			if (!names[i][0]) continue;
+			unsigned b = hash(names[i]);
+			while (buckets[b]) b = (b+1) & 1023;
+			buckets[b] = i;
+		}
+	}
+	void bind(const char* name, uint16_t model) const {
+		for (unsigned b = hash(name); buckets[b]; b = (b+1) & 1023)
+			if (!strcasecmp(names[buckets[b]], name)) s_scriptModels[buckets[b]] = model;
+	}
+};
+
+struct Prop {
+	Inst in, collision;
+	int renderRadius;
+	bool visible, solid, drawLast, scorched;
+};
+static Prop s_props[scm::ObjectPool::Capacity];
+
+int scriptModel(int model) {
+	if (model >= 0 || model <= -512) return -1;
+	const auto index = s_scriptModels[-model];
+	return index < s_hdr.numModels ? index : -1;
+}
+
+void syncObjects() {
+	auto& objects = scm_host::host().objects;
+	for (int i = 0; i < scm::ObjectPool::Capacity; ++i) {
+		auto& o = objects.slots[i];
+		auto& p = s_props[i];
+		const int model = o.used ? scriptModel(o.model) : -1;
+		const bool active = model >= 0 && o.health && (o.area == s_area || o.area == 13);
+		const bool solid = active && !o.detail && o.collision && o.parent == scm::Parent::None && (!o.dynamic || o.frozen);
+		if (solid != p.solid || (solid && o.dirty)) col::invalidateObjects();
+		p.visible = active && o.visible;
+		p.drawLast = o.drawLast;
+		p.scorched = o.scorched;
+		if (active && (o.lod || o.detail)) {
+			const int other = o.lod ? o.lod : o.detail;
+			const auto* pair = objects.get(other);
+			const int linked = pair ? scriptModel(pair->model) : -1;
+			if (linked >= 0 && pair->visible && pair->health && (pair->area == s_area || pair->area == 13)) {
+				const auto& hd = o.lod ? o : *pair;
+				const float dx = hd.pos[0]-player::g.x, dy = hd.pos[1]-player::g.y;
+				const int range = std::max(20,(int)s_models[o.lod ? model : linked].drawDist);
+				const bool preferHD = dx*dx+dy*dy < range*range;
+				const int slot = s_slotOf[linked];
+				if (preferHD != (o.lod != 0) && slot != NONE && s_slots[slot].state == SLOT_READY)
+					p.visible = false;
+			}
+		}
+		p.solid = solid;
+		if (!active || !o.dirty) continue;
+		o.dirty = false;
+		auto& in = p.in;
+		in.model = model;
+		in.linkedModel = NONE;
+		// COL uses the transpose as the inverse and needs a unit basis.
+		const float scale = o.removal ? o.scale * o.removal / scm::Object::RemovalMs : o.scale;
+		p.renderRadius = int(s_models[model].radius * 16 * scale + .5f);
+		scm::ObjectPose animated;
+		if (o.anim.end) scm_host::objectPose(i, o, animated);
+		const scm::ObjectPose& pose = o.anim.end ? animated : static_cast<const scm::ObjectPose&>(o);
+		in.area = o.area;
+		for (int k = 0; k < 3; ++k) {
+			in.pos[k] = (int32_t)(pose.pos[k] * 4096);
+			in.m[k*3] = (int16_t)(pose.basis[k][0] * 4096);
+			in.m[k*3+1] = (int16_t)(pose.basis[k][2] * 4096);
+			in.m[k*3+2] = (int16_t)(-pose.basis[k][1] * 4096);
+		}
+		p.collision = in;
+		if (scale != 1.f) for (auto& component : in.m)
+			component = (int16_t)std::clamp(component * scale, -32767.f, 32767.f);
+	}
+}
+
+#ifdef GTASADS_SCMOBJECTTEST
+bool objectReady(int h) {
+	if (!scm_host::host().objects.get(h) || !s_props[h-1].visible) return false;
+	const int slot = s_slotOf[s_props[h-1].in.model];
+	return slot != NONE && s_slots[slot].state == SLOT_READY;
+}
+#endif
+
 int sectors(SectorView* out, int max) {
 	int n = 0;
 	for (const Sector& sc : s_sectors) {
 		if (!sc.used || !sc.count || n >= max) continue;
 		out[n++] = { sc.inst, sc.count, { sc.c[0], sc.c[1], sc.c[2] }, sc.reach };
 	}
+	for (const auto& p : s_props) {
+		if (!p.solid || n >= max) continue;
+		const auto& in = p.collision;
+		out[n++] = { &in, 1, { in.pos[0] >> 8, in.pos[1] >> 8, in.pos[2] >> 8 },
+		             s_models[in.model].radius * 16, uint16_t(&p - s_props + 1) };
+	}
 	return n;
 }
 
 bool readAt(uint32_t offset, void* dst, uint32_t bytes) {
 	return s_file && !fseek(s_file, (long)offset, SEEK_SET) && fread(dst, 1, bytes, s_file) == bytes;
+}
+
+bool scriptBounds(int model, float* box) {
+	const int index = scriptModel(model);
+	if (index < 0 || !s_hdr.colOffset) return false;
+	ds::WorldColIndex entry{};
+	ds::WorldCol col{};
+	if (!readAt(s_hdr.colOffset + index*sizeof entry, &entry, sizeof entry) ||
+	    !entry.offset || entry.size < sizeof col || !readAt(entry.offset, &col, sizeof col)) return false;
+	for (int i=0; i<3; ++i) {
+		box[i] = col.bmin[i]/128.f;
+		box[i+3] = col.bmax[i]/128.f;
+	}
+	return true;
 }
 
 uint32_t colOffset() { return s_file ? s_hdr.colOffset : 0; }
@@ -529,6 +651,13 @@ struct Prediction {
 static Prediction ahead;
 // The draw scan precedes the physics update. Use the last completed step.
 static int leadDx, leadDy;
+static struct { float x, y; int frames; } sceneHint;
+
+void requestScene(float x, float y, float heading) {
+	if (!isfinite(x) || !isfinite(y) || !isfinite(heading)) return;
+	const float rad = heading * 0.01745329252f;
+	sceneHint = { x - 32.f * sinf(rad), y + 32.f * cosf(rad), 24 };
+}
 #ifdef GTASADS_PREDICTTEST
 bool disablePrediction;
 bool legacyLod;
@@ -544,6 +673,16 @@ static constexpr bool legacyLod = false;
 static void dropPrediction() {
 	if (ahead.data) mem::releaseScratchTail(ahead.data);
 	ahead = {};
+}
+
+bool scriptModelAvailable(int model, bool resident) {
+	if (!ready()) return false;
+	const int index = scriptModel(model);
+	if (index < 0) return false;
+	const int slot = s_slotOf[index];
+	if (slot != NONE && s_slots[slot].state == SLOT_READY) return true;
+	ModelSource source{};
+	return !resident && findSource(index, source);
 }
 
 static bool startLoad(uint16_t model, int32_t priority) {
@@ -1053,6 +1192,121 @@ static void freeSector(Sector& sc) {
 	sc = {};
 }
 
+// CIplStore. Mark even sectors with zero active placements, otherwise
+// requesting an IPL in an already resident cell would leave it invisible.
+static uint8_t s_iplActive, s_iplWanted, s_iplDeferred;
+#ifdef GTASADS_SCMIPLTEST
+int debugIplCount(int mask) {
+	int count=0;
+	for (const auto& sc : s_sectors)
+		if (sc.used) for (int i=0; i<sc.count; ++i) count += (sc.inst[i].ipl & mask) != 0;
+	return count;
+}
+#endif
+// Identify a placement without retaining a pointer into a streamed sector.
+struct PlacementEdit {
+	int32_t pos[3];
+	uint16_t original, current, area, ipl;
+	bool disabled;
+	bool matches(const Inst& in) const {
+		return in.area==area && in.ipl==ipl && !memcmp(pos,in.pos,sizeof pos);
+	}
+};
+static PlacementEdit s_edits[16];
+static unsigned s_editCount;
+
+bool collisionEnabled(const Instance& in) {
+	for (unsigned i=0;i<s_editCount;++i) {
+		const auto& e=s_edits[i];
+		if (e.disabled && e.current==in.model && e.matches(in)) return false;
+	}
+	return true;
+}
+
+bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap) {
+	const int src=scriptModel(from),dst=swap ? scriptModel(value) : src;
+	if (src<0 || dst<0 || !(radius>=0 && isfinite(radius))) return false;
+	Inst* nearest=nullptr;
+	float best=radius*radius;
+	for (auto& sc:s_sectors) if (sc.used) for (int i=0;i<sc.count;++i) {
+		auto& in=sc.inst[i];
+		if (in.model!=src) continue;
+		const float dx=x-in.pos[0]/4096.f,dy=y-in.pos[1]/4096.f,dz=z-in.pos[2]/4096.f;
+		const float d=dx*dx+dy*dy+dz*dz;
+		if (d<=best) { best=d; nearest=&in; }
+	}
+	if (!nearest) return false;
+	unsigned i=0;
+	while (i<s_editCount && !(s_edits[i].current==src && s_edits[i].matches(*nearest))) ++i;
+	if (i==s_editCount) {
+		if ((!swap && value) || (swap && src==dst)) return true;
+		if (i>=sizeof s_edits/sizeof *s_edits) return true;
+		auto& e=s_edits[s_editCount++];
+		e={};
+		memcpy(e.pos,nearest->pos,sizeof e.pos);
+		e.area=nearest->area;
+		e.ipl=nearest->ipl;
+		e.original=e.current=src;
+	}
+	auto& e=s_edits[i];
+	if (swap) nearest->model=e.current=dst;
+	else e.disabled=!value;
+	if (!e.disabled && e.current==e.original) e=s_edits[--s_editCount];
+	invalidateGeometry();
+	col::invalidateObjects();
+	return true;
+}
+
+void resetIpls() {
+	if (s_editCount) {
+		for (auto& sc:s_sectors) if (sc.used) for (int i=0;i<sc.count;++i) {
+			auto& in=sc.inst[i];
+			for (unsigned j=0;j<s_editCount;++j) {
+				const auto& e=s_edits[j];
+				if (in.model==e.current && e.matches(in)) { in.model=e.original; break; }
+			}
+		}
+		invalidateGeometry();
+		col::invalidateObjects();
+		s_editCount=0;
+	}
+	// Native free roam skips the stock MAIN request for CRACK.
+	s_iplWanted = 1;
+	s_iplDeferred = 0;
+}
+
+void setIpl(const char* name, bool enable, bool discreet) {
+	static const char* const names[] = {SCM_IPL_NAMES};
+	for (int i=0; i<SCM_IPL_COUNT; ++i) {
+		if (strcasecmp(names[i],name)) continue;
+		const uint8_t bit = 1u << i;
+		s_iplDeferred &= ~bit;
+		if (enable) s_iplWanted |= bit;
+		else if (discreet && (s_iplActive & bit)) s_iplDeferred |= bit;
+		else s_iplWanted &= ~bit;
+		return;
+	}
+}
+
+static void updateIpls() {
+	if (s_iplDeferred) {
+		uint8_t resident = 0;
+		for (const auto& sc : s_sectors) if (sc.used) resident |= sc.ipls;
+		s_iplWanted &= ~(s_iplDeferred & ~resident);
+		s_iplDeferred &= resident;
+	}
+	const uint8_t changed = s_iplActive ^ s_iplWanted;
+	if (!changed) return;
+	s_iplActive = s_iplWanted;
+	for (auto& sc : s_sectors) {
+		if (!sc.used || !(sc.ipls & changed)) continue;
+		s_door = nullptr;
+		freeSector(sc);
+		s_windowDirty = s_nearDirty = true;
+		col::invalidateObjects();
+	}
+}
+
 static bool loadSector(int sx, int sy) {
 	Sector* sc = nullptr;
 	for (Sector& c : s_sectors)
@@ -1063,19 +1317,26 @@ static bool loadSector(int sx, int sy) {
 	if (fseek(s_file, off, SEEK_SET) || fread(&ws, sizeof ws, 1, s_file) != 1) return false;
 	Inst* inst = nullptr;
 	uint16_t count = 0;
+	uint8_t ipls = 0;
 	if (ws.count) {
 		mem::Scratch scratch;
 		Inst* source = (Inst*)scratch.alloc(sizeof(Inst) * ws.count);
 		if (!source) return false;
 		if (fseek(s_file, (long)(s_hdr.instancesOffset + ws.first * sizeof(Inst)), SEEK_SET) ||
 		    fread(source, sizeof(Inst), ws.count, s_file) != ws.count) return false;
-		for (int i = 0; i < ws.count; i++)
-			if (source[i].area == s_area || source[i].area == 13) count++;
+		auto enabled = [](const Inst& in) {
+			return (in.area == s_area || in.area == 13) && (!in.ipl || (s_iplActive & in.ipl));
+		};
+		for (int i = 0; i < ws.count; i++) {
+			if (s_hdr.version == 6) source[i].ipl = 0;
+			ipls |= source[i].ipl;
+			if (enabled(source[i])) ++count;
+		}
 		if (count) inst = (Inst*)streamAlloc(sizeof(Inst) * count, mem::TAG_WORLD);
 		if (count && !inst) return false;
 		int n = 0;
 		for (int i = 0; i < ws.count; i++) {
-			if (source[i].area != s_area && source[i].area != 13) continue;
+			if (!enabled(source[i])) continue;
 			inst[n] = source[i];
 			int16_t* r = inst[n].m;
 			for (int row = 0; row < 3; row++) {      // SA (x,y,z) -> GL (x,z,-y)
@@ -1084,11 +1345,15 @@ static bool loadSector(int sx, int sy) {
 				r[row * 3 + 2] = (int16_t)-y;
 			}
 			if (inst[n].model >= s_hdr.numModels) inst[n].model = 0;
+			for (unsigned j=0;j<s_editCount;++j) {
+				const auto& e=s_edits[j];
+				if (inst[n].model==e.original && e.matches(inst[n])) { inst[n].model=e.current; break; }
+			}
 			n++;
 		}
 	}
 	invalidateGeometry();
-	*sc = { (int16_t)sx, (int16_t)sy, count, 1, 0, inst, { 0, 0, 0 }, 0 };
+	*sc = { (int16_t)sx, (int16_t)sy, count, 1, ipls, inst, { 0, 0, 0 }, 0 };
 	// sector sphere for the scan's early-out: centre = sector middle at the
 	// mean height, reach = farthest instance surface
 	const int size = s_hdr.sectorSize;
@@ -1109,6 +1374,7 @@ static bool loadSector(int sx, int sy) {
 // Keeps every sector within the view distance (+ margin) of (x, y) loaded.
 // `maxLoads` bounds the file reads per call.
 static void updateSectors(float x, float y, int maxLoads) {
+	updateIpls();
 	const int size = s_hdr.sectorSize;
 	const int cx = (int)floorf((x - s_hdr.originX) / size), cy = (int)floorf((y - s_hdr.originY) / size);
 	const int reach = dbg::opts.fogView + SECTOR_MARGIN;
@@ -1171,6 +1437,7 @@ struct Cam {
 	int16_t f[4], r[4], u[4];     // SA camera basis, 4.12
 	bool frustum;
 	int32_t view;                 // 1/16 m
+	int16_t tanX = 3153, tanY = 2365, secX = 5170, secY = 4730;
 	int hour;
 };
 
@@ -1287,9 +1554,9 @@ static inline bool inFrustum(const Cam& c, int32_t dx, int32_t dy, int32_t dz, i
 	const int32_t z = project<packed>(c.f, dx, dy, dz);
 	if (z <= -rad) return false;
 	const int32_t x = project<packed>(c.r, dx, dy, dz);
-	if (iabs(x) > ((z * 3153) >> 12) + ((rad * 5170) >> 12)) return false;
+	if (iabs(x) > ((z * c.tanX) >> 12) + ((rad * c.secX) >> 12)) return false;
 	const int32_t y = project<packed>(c.u, dx, dy, dz);
-	return iabs(y) <= ((z * 2365) >> 12) + ((rad * 4730) >> 12);
+	return iabs(y) <= ((z * c.tanY) >> 12) + ((rad * c.secY) >> 12);
 }
 
 #if defined(GTASADS_ASMTEST)
@@ -1340,7 +1607,7 @@ static HiddenCounts s_cacheHidden;
 
 static bool sameView(const Cam& c, uint8_t hidden) {
 	if (!s_viewValid || !c.frustum || c.view != s_cacheCam.view ||
-	    c.hour != s_cacheCam.hour || hidden != s_cacheFilter) return false;
+	    c.tanX != s_cacheCam.tanX || c.tanY != s_cacheCam.tanY || c.hour != s_cacheCam.hour || hidden != s_cacheFilter) return false;
 	for (int k = 0; k < 3; ++k)
 		if (c.eye[k] != s_cacheCam.eye[k] || c.f[k] != s_cacheCam.f[k] ||
 		    c.r[k] != s_cacheCam.r[k] || c.u[k] != s_cacheCam.u[k]) return false;
@@ -1455,6 +1722,21 @@ static __attribute__((noinline)) int32_t lodPriority(const Inst& in, int32_t d2,
 	return want;
 }
 
+template<class Visit>
+static __attribute__((noinline)) void scanProps(const Cam& c, Visit visit) {
+	// Script transforms may change independently of the sector scan cache.
+	for (const auto& p : s_props) {
+		if (!p.visible) continue;
+		const auto& in = p.in;
+		const int dx = (in.pos[0] >> 8) - c.eye[0], dy = (in.pos[1] >> 8) - c.eye[1],
+		          dz = (in.pos[2] >> 8) - c.eye[2];
+		const int rad = p.renderRadius, reach = c.view + rad;
+		if (reach > 0x6000 || iabs(dx) > reach || iabs(dy) > reach || iabs(dz) > reach) continue;
+		const int d2 = dx*dx + dy*dy + dz*dz;
+		if (d2 <= reach*reach) visit(in, d2, !c.frustum || inFrustum<true>(c, dx, dy, dz, rad), &p);
+	}
+}
+
 // The moving path stays in ITCM. Only build a list once a view repeats.
 template<bool cached>
 static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t hidden) {
@@ -1468,7 +1750,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 	probeCount = 0;
 #endif
 	uint16_t candidates = 0, culled = 0;
-	auto visit = [&](const Inst& in, int32_t d2, bool inView) __attribute__((always_inline)) {
+	auto visit = [&](const Inst& in, int32_t d2, bool inView, const Prop* prop=nullptr) __attribute__((always_inline)) {
 		const int32_t rad = s_models[in.model].radius * 16;
 		const int32_t sw = (in.lodSwitch & 0x7FFF) * 16;
 		if constexpr (cached) {
@@ -1577,13 +1859,16 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		                    ((in.lodSwitch & 0x8000) ? 0 : 256) +
 		                    distClamped * 3 + apparent;
 		const uint8_t inside = near == 0 ? 1 : 0;
+		// Script props retain their normal visibility priority until the final sort.
+		const int8_t drawTier=prop && prop->drawLast ? -1 : tier;
+		const Vis item={ &in, si, was, inside, drawTier, prop && prop->scorched, key };
 		if (s_numVis < WORLD_VISIBLE_MAX) {
-			s_vis[s_numVis++] = { &in, si, was, inside, tier, key };
+			s_vis[s_numVis++] = item;
 		} else {
 			int smallest = 0;
 			for (int j = 1; j < s_numVis; j++)
 				if (s_vis[j].key < s_vis[smallest].key) smallest = j;
-			if (key > s_vis[smallest].key) s_vis[smallest] = { &in, si, was, inside, tier, key };
+			if (key > s_vis[smallest].key) s_vis[smallest] = item;
 		}
 	};
 
@@ -1597,6 +1882,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 	} else {
 		counts = scanGeometry<true>(c, hidden, visit);
 	}
+	scanProps(c, visit);
 	s_stats.candidates = candidates;
 	s_stats.culledFrustum = culled;
 	s_stats.hiddenWires = counts.wires;
@@ -1907,9 +2193,16 @@ void update(float x, float y, float leadX, float leadY) {
 	// driving, start one visible model at most. Spend up to 1.5 ms of
 	// spare 3D time on visible requests when the renderer finishes early.
 	const bool fastDrive = player::driving();
+	// Bias the existing queue without moving the collision window away from CJ.
+	const bool scripted = sceneHint.frames > 0;
+	if (scripted) {
+		--sceneHint.frames;
+		leadX = fmaxf(-48.f, fminf(48.f, sceneHint.x - x));
+		leadY = fmaxf(-48.f, fminf(48.f, sceneHint.y - y));
+	}
 	leadDx = (int)(leadX * 16);
 	leadDy = (int)(leadY * 16);
-	if (leadDx * leadDx + leadDy * leadDy < 16 * 16 || s_area || !fastDrive) leadDx = leadDy = 0;
+	if (leadDx * leadDx + leadDy * leadDy < 16 * 16 || s_area || (!fastDrive && !scripted)) leadDx = leadDy = 0;
 #ifdef GTASADS_PREDICTTEST
 	if (disablePrediction) leadDx = leadDy = 0;
 #endif
@@ -2040,7 +2333,7 @@ static bool queueExitModels(float x, float y, float z) {
 	return ready;
 }
 
-bool preloadAreaStep(float x, float y, float z, bool prioritizeExit) {
+bool preloadAreaStep(float x, float y, float z, bool prioritizeExit, bool requireNearby) {
 	if (!ready()) return false;
 	s_frame++;
 	s_readEvictions = 0;
@@ -2064,7 +2357,7 @@ bool preloadAreaStep(float x, float y, float z, bool prioritizeExit) {
 		}
 	const int required = near < 4 ? near : near * 3 / 4 > 20 ? 20 : near * 3 / 4 > 4 ? near * 3 / 4 : 4;
 	return !s_windowDirty && ((near > 0 && loaded >= required) ||
-	                         (s_stats.modelsReady >= 8 && s_stats.drawn > 0));
+	                         (!requireNearby && s_stats.modelsReady >= 8 && s_stats.drawn > 0));
 }
 
 // ----------------------------------------------------------------------------
@@ -2074,7 +2367,7 @@ static bool open() {
 	s_file = fopen("game:/data/world.dwld", "rb");
 	if (!s_file) return false;
 	if (fread(&s_hdr, sizeof s_hdr, 1, s_file) != 1 || s_hdr.magic != DS_FOURCC('D', 'W', 'L', 'D') ||
-	    s_hdr.version != 6 || !s_hdr.numModels) {
+	    (s_hdr.version != 6 && s_hdr.version != 7) || !s_hdr.numModels) {
 		fclose(s_file);
 		s_file = nullptr;
 		return false;
@@ -2089,6 +2382,10 @@ static bool open() {
 	// model records stream in 1 KB chunks; only draw distance/radius/time stay
 	{
 		mem::Scratch scratch;
+		memset(s_scriptModels, 0xff, sizeof s_scriptModels);
+		auto* names = (ScriptNames*)scratch.alloc(sizeof(ScriptNames));
+		if (!names) return false;
+		names->load();
 		constexpr int CHUNK = 32;
 		ds::WorldModel* wm = (ds::WorldModel*)scratch.alloc(sizeof(ds::WorldModel) * CHUNK);
 		if (!wm || fseek(s_file, (long)s_hdr.modelsOffset, SEEK_SET)) return false;
@@ -2099,6 +2396,7 @@ static bool open() {
 				char name[sizeof wm[k].name + 1];
 				memcpy(name, wm[k].name, sizeof wm[k].name);
 				name[sizeof wm[k].name] = 0;
+				names->bind(name, i + k);
 				s_models[i + k] = { wm[k].drawDist, wm[k].radius, wm[k].timeOn, wm[k].timeOff,
 				                    0, detailKind(name) };
 			}
@@ -2110,19 +2408,20 @@ static bool open() {
 	return true;
 }
 
-bool initStep() {
-	if (s_preloadStep == 0) {
-		s_preloadStep = 1;
-		s_preloadT0 = timing::vblanks();
-		if (!open()) {
-			hud::log("\x1b[33mworld.dwld missing: placeholder ground\x1b[39m");
-			s_preloadStep = 2;
-			return true;
-		}
-		hud::log("world: %u models %u inst %ux%u sectors", s_hdr.numModels, (unsigned)s_hdr.numInstances,
-		         s_hdr.gridW, s_hdr.gridH);
-		return false;
+bool openIndex() {
+	if (s_preloadStep) return true;
+	s_preloadStep = 1;
+	if (!open()) {
+		hud::log("\x1b[33mworld.dwld missing: placeholder ground\x1b[39m");
+		s_preloadStep = 2;
+		return true;
 	}
+	hud::log("world: %u models %u inst %ux%u sectors", s_hdr.numModels, (unsigned)s_hdr.numInstances,
+	         s_hdr.gridW, s_hdr.gridH);
+	return true;
+}
+
+bool initStep() {
 	if (s_preloadStep == 2 || !ready()) return true;
 	if (s_preloadStep == 1) {
 		s_preloadStep = 3;
@@ -2182,6 +2481,7 @@ bool releaseRam(uint32_t bytes, bool critical) {
 }
 
 void suspend() {
+	sceneHint = {};
 	if (!ready()) return;
 	dropPrediction();
 	leadDx = leadDy = 0;
@@ -2259,12 +2559,27 @@ static int drawGround(int32_t ox, int32_t oy, int32_t oz, int budget) {
 
 void draw(const DrawView& v) {
 	if (!ready() || !dbg::opts.world) return;
+	// Alpha blending is frame-wide. Keep map shadows consistent when
+	// a translucent script effect appears or disappears.
+	video::setBlend(true);
 	const u32 t0 = timing::ticks();
-	scan(makeCam(v.eyeX, v.eyeY, v.eyeZ, v.yaw, v.pitch, true));
+	Cam cam = makeCam(v.eyeX, v.eyeY, v.eyeZ, v.yaw, v.pitch, true);
+	// Script zoom changes the frustum. Keep the chase camera's precomputed
+	// coefficients on the ordinary path.
+	if (fabsf(v.tanHalfX - 0.7698f) > 0.0001f) {
+		const float tx = v.tanHalfX, ty = tx * 0.75f;
+		cam.tanX = (int16_t)(tx * 4096);
+		cam.tanY = (int16_t)(ty * 4096);
+		cam.secX = (int16_t)(sqrtf(1.f + tx*tx) * 4096);
+		cam.secY = (int16_t)(sqrtf(1.f + ty*ty) * 4096);
+	}
+	scan(cam);
 	s_stats.scanUs = timing::usSince(t0);
 
 	// Foreground first; apparent size only breaks ties within a distance band.
-	std::sort(s_vis, s_vis + s_numVis, [](const Vis& a, const Vis& b) { return a.key > b.key; });
+	std::sort(s_vis, s_vis + s_numVis, [](const Vis& a, const Vis& b) {
+		return a.tier!=b.tier ? a.tier>b.tier : a.key>b.key;
+	});
 	s_drawnCur ^= 1;
 	memset(s_drawn[s_drawnCur], 0, sizeof s_drawn[0]);
 	if (++s_hdGen == 0) {   // wrapped: stale entries could match generation 1 again
@@ -2286,7 +2601,7 @@ void draw(const DrawView& v) {
 	// geometry engine if that upper bound could change the budget decision.
 	int uncounted = s_numGround ? drawGround(ox, oy, oz, budget - polys - 64) : 0;
 	int tierStart = 0;
-	for (int tier = 4; tier >= 0 && tierStart < s_numVis; tier--) {
+	for (int tier = 4; tier >= -1 && tierStart < s_numVis; tier--) {
 		int tierEnd = tierStart;
 		while (tierEnd < s_numVis && s_vis[tierEnd].tier >= tier) tierEnd++;
 		if (tierEnd == tierStart) continue;
@@ -2336,7 +2651,10 @@ void draw(const DrawView& v) {
 			MATRIX_MULT4x3 = in.pos[0] - ox;
 			MATRIX_MULT4x3 = in.pos[2] - oz;
 			MATRIX_MULT4x3 = oy - in.pos[1];
+			// Change only light 0 colour, never mutate a shared display list.
+			if (vi.scorched) GFX_LIGHT_COLOR=RGB15(6,5,4);
 			sendList(s);
+			if (vi.scorched) GFX_LIGHT_COLOR=v.worldLight;
 			markDrawn(vi.inst);
 			if (!lod && in.linkedModel != NONE) markHdDrawn(in);
 			drawn++;

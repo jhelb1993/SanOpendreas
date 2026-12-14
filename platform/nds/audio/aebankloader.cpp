@@ -4,7 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "audio/audioengine.h"
 #include "assets/ds_formats.h"
+#include "game/cutscene.h"
+#include "game/world.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
 #include "platform/timing.h"
@@ -33,7 +36,7 @@ struct Table {
 	uint32_t lastUse;
 };
 
-enum State : uint8_t { E_FREE, E_QUEUED, E_READY, E_FAILED };
+enum State : uint8_t { E_FREE, E_QUEUED, E_READY, E_FAILED, E_STARVED };
 
 struct Entry {
 	uint16_t bank, id;
@@ -79,7 +82,7 @@ void init() {
 	hud::log("audio: %u banks in %d paks", (unsigned)s_numBanks, s_numPaks);
 }
 
-bool available() { return s_numBanks > 0; }
+bool available() { return audio::enabled() && s_numBanks > 0; }
 
 static Pak* pakFor(uint16_t bank, uint16_t& index) {
 	if (bank >= s_numBanks || s_lookup[bank].pak >= s_numPaks) return nullptr;
@@ -106,7 +109,18 @@ static Pak* pakFor(uint16_t bank, uint16_t& index) {
 	return p.f && index < p.numBanks ? &p : nullptr;
 }
 
-static Table* table(uint16_t bank) {
+// Only reclaim stale map slots within the normal frame budget. During
+// cutscenes releaseRam can also discard visible models, so skip it there.
+static bool evictOne();
+static void* allocateAudio(uint32_t bytes, bool sample) {
+	void* p = mem::alloc(bytes, mem::TAG_AUDIO);
+	while (!p && sample && evictOne()) p = mem::alloc(bytes, mem::TAG_AUDIO);
+	if (!p && !cutscene::active() && world::releaseRam(bytes))
+		p = mem::alloc(bytes, mem::TAG_AUDIO);
+	return p;
+}
+
+static Table* table(uint16_t bank, bool* starved = nullptr) {
 	for (Table& t : s_tables)
 		if (t.offs && t.bank == bank) {
 			t.lastUse = ++s_clock;
@@ -129,8 +143,11 @@ static Table* table(uint16_t bank) {
 		mem::free(t->offs);
 		t->offs = nullptr;
 	}
-	t->offs = (uint32_t*)mem::alloc(bh.numSounds * 4u + 4, mem::TAG_AUDIO);
-	if (!t->offs) return nullptr;
+	t->offs = (uint32_t*)allocateAudio(bh.numSounds * 4u + 4, false);
+	if (!t->offs) {
+		if (starved) *starved = true;
+		return nullptr;
+	}
 	if (fread(t->offs, 4, bh.numSounds, p->f) != bh.numSounds) {
 		mem::free(t->offs);
 		t->offs = nullptr;
@@ -145,6 +162,7 @@ static Table* table(uint16_t bank) {
 }
 
 int numSounds(uint16_t bank) {
+	if (!audio::enabled()) return -1;
 	const Table* t = table(bank);
 	return t ? t->n : -1;
 }
@@ -174,7 +192,7 @@ static void freeEntry(Entry& e) {
 		s_stats.resident--;
 	}
 	if (e.state == E_QUEUED) s_stats.queued--;
-	if (e.state == E_FAILED) s_stats.failed--;
+	if (e.state == E_FAILED || e.state == E_STARVED) s_stats.failed--;
 	if (e.pinned) s_stats.pinned--;
 	mem::free(e.blob);
 	e = {};
@@ -198,7 +216,8 @@ static Entry* newEntry(uint16_t bank, uint16_t id) {
 	if (!slot) {
 		// table full: recycle the oldest failed entry, else evict
 		for (Entry& e : s_e)
-			if (e.state == E_FAILED && (!slot || e.lastUse < slot->lastUse)) slot = &e;
+			if ((e.state == E_FAILED || e.state == E_STARVED) &&
+			    (!slot || e.state < slot->state || (e.state == slot->state && e.lastUse < slot->lastUse))) slot = &e;
 		if (slot) freeEntry(*slot);
 		else if (evictOne()) return newEntry(bank, id);
 		else return nullptr;
@@ -212,11 +231,29 @@ static Entry* newEntry(uint16_t bank, uint16_t id) {
 	return slot;
 }
 
+static void starved(Entry& e) {
+	e.state = E_STARVED;
+	e.lastUse = timing::vblanks();
+	s_stats.oom++;
+}
+
+// Wait for a fresh request after a second. Never spin in service() or
+// block the loading screen waiting for the loading tune to be released.
+static void retry(Entry& e) {
+	if (e.state != E_STARVED || timing::vblanks() - e.lastUse < 60) return;
+	e.state = E_QUEUED;
+	e.lastUse = ++s_clock;
+	s_stats.failed--;
+	s_stats.queued++;
+}
+
 static void read(Entry& e) {
 	s_stats.queued--;
 	e.state = E_FAILED;
 	s_stats.failed++;
-	const Table* t = table(e.bank);
+	bool noMemory = false;
+	const Table* t = table(e.bank, &noMemory);
+	if (noMemory) return starved(e);
 	uint16_t idx;
 	Pak* p = t ? pakFor(e.bank, idx) : nullptr;
 	if (!p || e.id >= t->n) return;
@@ -226,12 +263,8 @@ static void read(Entry& e) {
 		return;
 	const uint32_t bytes = (h.dataBytes + 3) & ~3u;
 	while (s_stats.bytes + bytes > AUDIO_CACHE_BYTES && evictOne()) {}
-	void* blob = mem::alloc(bytes, mem::TAG_AUDIO);
-	while (!blob && evictOne()) blob = mem::alloc(bytes, mem::TAG_AUDIO);
-	if (!blob) {
-		s_stats.oom++;
-		return;
-	}
+	void* blob = allocateAudio(bytes, true);
+	if (!blob) return starved(e);
 	if (fread(blob, 1, bytes, p->f) != bytes) {
 		mem::free(blob);
 		return;
@@ -247,8 +280,10 @@ static void read(Entry& e) {
 }
 
 int find(uint16_t bank, uint16_t id, bool queue) {
+	if (!audio::enabled()) return -1;
 	Entry* e = lookup(bank, id);
 	if (!e && queue && s_numBanks) e = newEntry(bank, id);
+	if (e && queue) retry(*e);
 	if (!e || e->state != E_READY) return -1;
 	e->lastUse = ++s_clock;
 	return (int)(e - s_e);
@@ -267,7 +302,9 @@ void release(int h) {
 }
 
 void pin(uint16_t bank, uint16_t id) {
+	if (!audio::enabled()) return;
 	Entry* e = lookup(bank, id);
+	if (e) retry(*e);
 	if (!e && s_numBanks) e = newEntry(bank, id);
 	if (e && !e->pinned) {
 		e->pinned = true;
@@ -302,8 +339,10 @@ bool bankReady(uint16_t bank) {
 }
 
 bool loadNow(uint16_t bank, uint16_t id, bool pinned) {
+	if (!audio::enabled()) return false;
 	if (pinned) pin(bank, id);
 	Entry* e = lookup(bank, id);
+	if (e) retry(*e);
 	if (!e && s_numBanks) e = newEntry(bank, id);
 	if (e && e->state == E_QUEUED) read(*e);
 	return e && e->state == E_READY;
@@ -313,6 +352,12 @@ void drop(uint16_t bank, uint16_t id) {
 	Entry* e = lookup(bank, id);
 	if (e && !e->refs) freeEntry(*e);
 	else if (e) unpin(bank, id);
+}
+
+void releaseSamples() {
+	for (Entry& e : s_e)
+		if (e.state != E_FREE && !e.refs) freeEntry(e);
+	s_stats.serviceUs = 0;
 }
 
 void service(uint32_t budgetUs) {

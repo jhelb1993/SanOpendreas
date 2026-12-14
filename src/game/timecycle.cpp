@@ -5,7 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "game/entryexits.h"
 #include "game/player.h"
+#include "game/scm_rules.h"
 #include "game/weather.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
@@ -143,6 +145,22 @@ void update(float camX, float camY, float camZ) {
 	weatherSample(a, weather::g.oldType, cur, next, timeT, smogT);
 	weatherSample(b, weather::g.newType, cur, next, timeT, smogT);
 	blend(s_cur, a, b, (int)(weather::g.interpolation * 256.0f));
+
+	// ENEX colours are one-based indices into the two extra colour tracks.
+	const int extra = entryexits::skyColour() - 1;
+	if (extra >= 0 && extra < 2 * NUM_HOURS) {
+		const auto& sky = sample(extra % NUM_HOURS, weather::EXTRACOLOURS_1 + extra / NUM_HOURS);
+		s_cur.skyTopR = sky.skyTopR; s_cur.skyTopG = sky.skyTopG; s_cur.skyTopB = sky.skyTopB;
+		s_cur.skyBotR = sky.skyBotR; s_cur.skyBotG = sky.skyBotG; s_cur.skyBotB = sky.skyBotB;
+	}
+
+	// CTimeCycle::StartExtraColour. Fade back to the live weather / ENEX sky.
+	const auto& script=scm_host::rules().presentation.extraColour;
+	if (script.weight && script.index>=0 && script.index<2*NUM_HOURS) {
+		const auto& colour=sample(script.index%NUM_HOURS,weather::EXTRACOLOURS_1+script.index/NUM_HOURS);
+		const int weight=(script.weight*256+500)/1000;
+		blend(s_cur,s_cur,colour,weight);
+	}
 
 	// m_VectorToSun: one full turn per day, noon overhead
 	const float ang = player::minutesToday() * (3.14159265f / 720.0f);

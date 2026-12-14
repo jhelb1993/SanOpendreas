@@ -151,7 +151,7 @@ export async function convertSFX(module, planner, original, existing,
         if (!name) continue;
         const {params, removed} = await planner.params('audio_sfx', 'audio', name);
         const file = original.get(`audio/sfx/${name.toLowerCase()}`);
-        if (removed || !file) continue;
+        if (removed || !file || (params.track_ids && !params.track_ids.includes(index))) continue;
         try {
             const data = new Uint8Array(
                 await file.slice(offset, offset + size + 0x12c4).arrayBuffer());
@@ -201,6 +201,22 @@ async function alignedTrack(module, file, expected) {
     }
 }
 
+export function beatTable(module, data, offset) {
+    if (data.length < 8000) throw new Error('Missing BEATS header');
+    const ptr = module._malloc(8000);
+    if (!ptr) throw new Error('No memory for beat markers');
+    try {
+        module.HEAPU8.set(data.subarray(0, 8000), ptr);
+        module._audio_decrypt_parts(ptr, 8000, offset >>> 0, Math.floor(offset / 2 ** 32), ptr);
+        let n = 0;
+        while (n < 1000 && !(module.HEAPU8[ptr + n * 8 + 3] & 128)) ++n;
+        return new Blob([new Uint8Array([68, 66, 69, 84, 1, 0, n & 255, n >> 8]),
+            module.HEAPU8.slice(ptr, ptr + n * 8)]);
+    } finally {
+        module._free(ptr);
+    }
+}
+
 export async function convertStreams(module, planner, original, existing,
                                      progress = () => {}, maxTracks = Infinity,
                                      sectionName = 'audio_streams') {
@@ -211,6 +227,7 @@ export async function convertStreams(module, planner, original, existing,
     const entries = audioLookup(lookupData);
     const groups = new Map();
     const processed = new Map();
+    const beats = [];
     let converted = 0;
     for (const [index, {pack, offset, size}] of entries.entries()) {
         if (index >= maxTracks) break;
@@ -232,6 +249,8 @@ export async function convertStreams(module, planner, original, existing,
                 await alignedTrack(module, file, offset) : offset;
             const data = new Uint8Array(await file.slice(
                 start, start + size + 0x1f84).arrayBuffer());
+            if (name.toUpperCase() === 'BEATS')
+                beats.push({path: `audio/streams/${index}.dbet`, file: beatTable(module, data, start)});
             const sound = convertStreamNative(module, data, start, params);
             const group = groups.get(name) || [];
             group.push([index, sound]);
@@ -249,5 +268,5 @@ export async function convertStreams(module, planner, original, existing,
         files.push({path, file: new Blob([nativePack(module, tracks, 'streams',
             [], !!section.audio?.seekable)])});
     }
-    return {files, tracks: converted};
+    return {files: files.concat(beats), tracks: converted};
 }

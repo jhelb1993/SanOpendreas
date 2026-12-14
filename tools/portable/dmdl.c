@@ -430,7 +430,7 @@ static int prepare_geometry(const dff_geometry *g, const dmdl_options *opts,
     if (opts->max_tris && target > opts->max_tris) target = opts->max_tris;
     cluster_result reduced = {0};
     int ok;
-    int wedge = opts->decimate == 2 ||
+    int wedge = opts->decimate >= 2 ||
                 (opts->ground_qem && is_flat(positions, faces, valid));
     if (opts->decimate == 1 || wedge) {
         uint8_t *bones = !wedge && opts->skin && g->skin && n ? malloc(n) : NULL;
@@ -449,12 +449,26 @@ static int prepare_geometry(const dff_geometry *g, const dmdl_options *opts,
             }
         cluster_face *simplified = NULL;
         size_t count = 0;
-        ok = wedge ? wedge_decimate(positions, n, faces, valid, target,
+        if (opts->decimate == 3 && n && !use_b) {
+            reduced.representatives = malloc((size_t)n * sizeof *positions);
+            if (!reduced.representatives) {
+                free(positions);
+                free(faces);
+                return 0;
+            }
+        }
+        ok = wedge ? welded_decimate(reduced.representatives, positions, n, faces, valid, target,
                                      &simplified, &count) :
                      qem_decimate(positions, n, faces, valid, target,
                                   bones, &simplified, &count);
         free(bones);
-        if (ok) {
+        // Disconnected details (notably bike spokes) can prevent enough
+        // safe edge collapses. Keep the DS budget for those atomics.
+        if (ok && opts->decimate == 3 && count > target) {
+            free(simplified);
+            cluster_free(&reduced);
+            ok = cluster_decimate(positions, n, faces, valid, target, &reduced);
+        } else if (ok) {
             free(faces);
             faces = simplified;
             valid = (uint32_t)count;
@@ -471,6 +485,7 @@ static int prepare_geometry(const dff_geometry *g, const dmdl_options *opts,
                                       &reduced);
     free(positions);
     if (!ok) {
+        cluster_free(&reduced);
         free(faces);
         return 0;
     }
@@ -595,7 +610,7 @@ int dmdl_convert(const uint8_t *source, size_t source_size, const dmdl_options *
                  uint8_t **output, size_t *output_size, uint32_t *tris_in,
                  uint32_t *tris_out) {
     if (!source || !options || !output || !output_size || !tris_in || !tris_out ||
-        options->ratio < 0 || options->ratio > 1 || options->decimate > 2 ||
+        options->ratio < 0 || options->ratio > 1 || options->decimate > 3 ||
         options->min_area < 0 || options->max_shift < 0 ||
         (options->drop_count && !options->drop_frames)) return 0;
     dff_model model;
@@ -613,7 +628,11 @@ int dmdl_convert(const uint8_t *source, size_t source_size, const dmdl_options *
         dff_atomic a = model.atomics[i];
         if (a.geometry >= model.geometry_count || dropped(&model, a.frame, options)) continue;
         ++atoms;
-        selected[a.geometry] = 1;
+        // The inner and outer skins of a door are very close. Keep the
+        // grid reduction for these panels so they stay aligned.
+        if (options->decimate == 3 && a.frame < model.frame_count && matches("door_*", model.frames[a.frame].name))
+            selected[a.geometry] = 2;
+        else if (!selected[a.geometry]) selected[a.geometry] = 1;
     }
     for (uint32_t i = 0; i < model.geometry_count; ++i)
         if (selected[i]) mapping[i] = (uint16_t)geoms++;
@@ -685,7 +704,12 @@ int dmdl_convert(const uint8_t *source, size_t source_size, const dmdl_options *
         uint8_t *encoded = NULL;
         size_t length = 0;
         uint32_t input_tris = 0, output_tris = 0;
-        ok = prepare_geometry(&model.geometries[i], options, &encoded, &length,
+        dmdl_options part = *options;
+        if (selected[i] == 2) {
+            part.decimate = 0;
+            part.ratio = fmin(1., part.ratio * 1.25);
+        }
+        ok = prepare_geometry(&model.geometries[i], &part, &encoded, &length,
                               &input_tris, &output_tris);
         if (ok && length <= UINT32_MAX - out.size)
             ok = append(&out, encoded, length);

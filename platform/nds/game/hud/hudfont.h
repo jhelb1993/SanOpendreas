@@ -7,6 +7,8 @@
 // CFont for the bottom screen: same glyph math as game/text/font.cpp (16-col
 // grid, 32x20 cells, fonts.dat prop widths, ~color codes~) but rasterizes
 // coverage maps into the software framebuffer instead of main-engine quads.
+namespace scm { struct TextDraw; struct TextStyle; }
+
 namespace hudfont {
 
 // mirrors eFontStyle: FONT_MENU->font2, FONT_PRICEDOWN/FONT_SUBTITLES->font1
@@ -20,6 +22,8 @@ bool initStep();  // same, one font atlas per call; true when ready
 // (glyph quad = 32*sw x 20*sh px on screen). alpha multiplies coverage.
 void print(Style st, int x, int y, const GxtChar* s, float sw, float sh,
            u16 color, Align a = LEFT, int edge = 0, u16 drop = 0, u8 alpha = 255);
+int scriptWidth(const scm::TextStyle& style, const char* text);
+void printScript(const scm::TextDraw& line, const char* source, int fade);
 float width(Style st, const GxtChar* s, float sw);
 // visible pixel width when right-anchored (advance sum minus last advance
 // plus the last glyph's 32*sw quad) — i.e. the box print(RIGHT) inks

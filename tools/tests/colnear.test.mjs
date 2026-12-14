@@ -7,7 +7,7 @@ import {nearbyCollision} from '../colnear.mjs';
 
 const world = resolve(import.meta.dirname, '../../nitrofs/data/world.dwld');
 
-test('collision inspector reads version 6 world geometry', {
+test('collision inspector reads DS world geometry', {
     skip: !existsSync(world)
 }, async () => {
     const matches = nearbyCollision(await readFile(world),

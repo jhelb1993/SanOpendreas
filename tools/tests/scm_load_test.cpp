@@ -15,6 +15,19 @@ int starts;
 struct StoryHost : scm::Host {
 	bool control = true, car = false, rider = false, boarded = false, driving = false;
 	int cleanups = 0, lines = 0, exits = 0;
+	int modelPolls = -1;
+	void loadSpecialCharacter(int slot, const char* name) override {
+		assert(slot == 1 && !strcmp(name, "RYDER2"));
+		modelPolls = 0;
+	}
+	bool specialLoaded(int slot) override {
+		assert(slot == 1 && modelPolls >= 0);
+		return ++modelPolls >= 2;
+	}
+	void unloadSpecialCharacter(int slot) override {
+		assert(slot == 1);
+		modelPolls = -1;
+	}
 	float speed = 0;
 	float getCarSpeed(int) override { return speed; }
 	void taskLeaveCar(int id, int vehicle) override {
@@ -25,13 +38,14 @@ struct StoryHost : scm::Host {
 		if (!strncmp(key, "INT2_B", 6)) ++lines;
 	}
 	void setPlayerControl(bool on) override { control = on; }
+	bool playerControlOn() const override { return control; }
 	int createCar(int model, float x, float y, float z) override {
 		assert(model == 600 && x == 2473.53f && y == -1690.21f && z == 13.f);
 		car = true;
 		return 1;
 	}
 	int createChar(int, int model, float, float, float) override {
-		assert(model == 290);
+		assert(model == 290 && modelPolls >= 2);
 		rider = true;
 		return 100;
 	}
@@ -55,7 +69,10 @@ bool startCampaign() { ++starts; return vm().startThread(vm().header().mainEntry
 scm::Vm& vm() { static scm::Vm instance; return instance; }
 bool resetForLoad(bool saved) {
 	if (!vm().resetForLoad(saved)) return false;
+	auto stock = story.pickups;
 	story = {};
+	story.pickups = stock;
+	story.pickups.reset();
 	return true;
 }
 }
@@ -258,19 +275,35 @@ int main(int argc, char** argv) {
 	p.x = 2495; p.y = -1670; p.z = 13.5f; p.heading = 1.25f;
 	p.clockH = 17; p.clockM = 23; p.health = 100; p.outsideEntry = -1;
 	p.numGlobals = 2; p.globals[0] = {0x664, 1}; p.globals[1] = {0x720, -77};
+	uint8_t table[3500];
+	vm.setHost(&scm_host::story);
+	for (int i=0; i<11; ++i) assert(vm.indexEventBatch(i,table,sizeof table));
+	assert(vm.events.indexed && vm.events.nameCount == 22 && vm.events.brainCount == 40);
+	p.jumps[0]=1; p.jumps[8]=32;
+	assert(vm.indexPickups(table, sizeof table));
+	auto& pool = scm_host::host().pickups;
+	assert(pool.points[153].kind == scm::Pickups::Sale && pool.price(153) == 30000);
+	p.pickups[0] = 1;
+	p.pickups[19] = 2;
 	assert(save::write(p, 0) && save::write(p, 8));
 	p.missionsPassed = 1; p.money = 8765; p.x = 2450; p.clockH = 14;
 	p.numGlobals = 1; p.globals[0] = {0x724, 99};
+	p.jumps[0]=p.jumps[8]=0;
+	p.pickups[0] = p.pickups[19] = 0;
 	assert(save::write(p, 7));
 	missions::init();
 	checkRestored();
 	assert(vm.startThread(vm.header().mainEntry) >= 0);
 	assert(missions::loadSlot(7));
+	assert(!vm.events.done[0] && !vm.events.done[8]);
+	assert(pool.points[0].live() && pool.points[153].live());
 	assert(!vm.thread(0)->active && !vm.globalInt(0x664) && !vm.globalInt(0x720));
 	assert(vm.globalInt(0x724) == 99 && player::g.money == 8765 && player::g.x == 2450);
 	assert(!missions::entryAllowed("carls", 0, 0));
 	for (int i = 0; i < 2; ++i) {
 		assert(missions::loadSlot(8));
+		assert(vm.events.done[0]==1 && vm.events.done[8]==32);
+		assert(pool.points[0].collected && pool.points[153].collected);
 		vm.update(33);
 		checkRestored();
 	}
@@ -298,6 +331,24 @@ int main(int argc, char** argv) {
 	save::RecordV4 v4{};
 	v4.magic = save::MAGIC; v4.version = 4; v4.money = 340;
 	v4.highFade = 1; // Reserved in v4, must be ignored.
+	v4.crc = save::crc32(&v4, sizeof v4 - sizeof v4.crc);
+	legacy(v4);
+	save::RecordV6 v6{};
+	v6.base = v4;
+	v6.base.version = 6;
+	v6.base.crc = save::crc32(&v6.base,sizeof v6.base-4);
+	v6.pickups.bits[0] = 1;
+	v6.crc = save::crc32(&v6,sizeof v6-4);
+	FILE* old = save::openSlot(5,"wb");
+	assert(old && fwrite(&v6,sizeof v6,1,old)==1);
+	fclose(old);
+	assert(missions::loadSlot(5) && pool.points[0].collected && !vm.events.done[0]);
+	assert(missions::loadSlot(8) && vm.events.done[0]==1);
+	assert(missions::saveSlot(5));
+	save::Progress restored{};
+	assert(save::read(restored,5)==save::ReadStatus::OK && restored.jumps[8]==32);
+	v4.version = 5;
+	v4.highFade = 0;
 	v4.crc = save::crc32(&v4, sizeof v4 - sizeof v4.crc);
 	legacy(v4);
 	assert(vm.openFile("game:/data/script/main.scm") && !vm.globalSpace());

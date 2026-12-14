@@ -12,7 +12,7 @@ COMMON := engine/original_world.c platform/pc/world_view.c \
 	tools/portable/ipl.c tools/portable/worldplan.c tools/portable/dff_mesh.c \
 	tools/portable/txd.c tools/portable/ifp.c
 SHARED_CPP := src/game/pad.cpp src/game/pedmove_core.cpp src/game/anim.cpp \
-	src/game/pedanim.cpp \
+	src/game/pedanim.cpp src/game/scriptanim.cpp \
 	src/game/animstore.cpp platform/pc/input_bridge.cpp \
 	platform/pc/assets/anim_source.cpp platform/pc/mem/mem.cpp \
 	platform/pc/platform/files.cpp platform/pc/platform/input.cpp \
@@ -27,7 +27,7 @@ HEADERS := engine/original_world.h engine/clock.h engine/input_bits.h \
 	platform/pc/game_state_bridge.h src/platform/files.h \
 	src/platform/input.h src/platform/anim_source.h src/platform/frame_clock.h \
 	src/platform/uptime.h src/platform/log.h src/game/anim.h \
-	src/game/anim_clip.h src/game/animstore.h src/game/skeleton.h src/game/pedanim.h \
+	src/game/anim_clip.h src/game/animstore.h src/game/skeleton.h src/game/pedanim.h src/game/scriptanim.h \
 	src/game/pad.h src/game/pedmove_core.h src/game/zones.h \
 	src/game/text/gxt.h src/mem/mem.h \
 	src/game/pedmove_internal.h src/game/trig.h engine/types.h \

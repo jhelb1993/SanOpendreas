@@ -1,9 +1,12 @@
 #include "game/vehicledata.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <strings.h>
 #include <string.h>
 
 #include "assets/ds_formats.h"
+#include "game/streaming.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
 
@@ -17,7 +20,7 @@ static_assert(sizeof(WaterPolygon) == sizeof(ds::WaterPoly) &&
               sizeof(TrackInfo) == sizeof(ds::TrackInfo) &&
               sizeof(TrackNode) == sizeof(ds::TrackNode));
 
-struct Index { uint16_t modelId; uint8_t type, pad; };
+struct Index { uint16_t modelId; uint8_t type, flags; };
 
 static FILE* s_file;
 static ds::VehHeader s_hdr;
@@ -28,8 +31,9 @@ static int s_cached = -1;
 static Info s_cache;
 static bool s_tried;
 
-bool ready() { return s_index != nullptr; }
-int count() { return s_index ? s_hdr.numVehicles : 0; }
+static bool s_indexReady;
+bool ready() { return s_indexReady; }
+int count() { return ready() ? s_hdr.numVehicles : 0; }
 int modelId(int i) { return (unsigned)i < (unsigned)count() ? s_index[i].modelId : -1; }
 uint8_t type(int i) { return (unsigned)i < (unsigned)count() ? s_index[i].type : (uint8_t)VEH_UNKNOWN; }
 
@@ -94,6 +98,72 @@ uint8_t skidmark(uint8_t surface) {
 	return s_surf && surface < s_hdr.numSurfaces ? s_surf[surface].skidmark : 0;
 }
 
+// Reuse the index padding. Bit 7 records DFF presence, low bits store
+// the IDE vehicle class plus one (zero for "ignore" or missing metadata).
+bool inArchive(int i) { return (unsigned)i < (unsigned)count() && (s_index[i].flags & 128); }
+int carClass(int i) { return (unsigned)i < (unsigned)count() ? (s_index[i].flags & 127) - 1 : -1; }
+
+static void parseClass(char* line) {
+	static const char* const classes[] = {
+		"normal", "poorfamily", "richfamily", "executive", "worker", "big", "taxi",
+		"moped", "motorbike", "leisureboat", "workerboat", "bicycle"
+	};
+	char* cursor = nullptr;
+	const char* sep = " ,\t\r\n";
+	char* token = strtok_r(line, sep, &cursor);
+	if (!token || *token < '0' || *token > '9') return;
+	const int index = findModel(atoi(token));
+	if (index < 0) return;
+	for (int col = 1; col <= 7 && token; ++col) token = strtok_r(nullptr, sep, &cursor);
+	if (!token) return;
+	for (unsigned k = 0; k < sizeof classes / sizeof *classes; ++k) {
+		if (strcasecmp(token, classes[k])) continue;
+		s_index[index].flags = (s_index[index].flags & 128) | (k + 1);
+		break;
+	}
+}
+
+// Keep the copcar script's model scan off the paged DSPK directory in gameplay.
+bool indexModelsStep() {
+	static FILE* ide;
+	static int next;
+	if (!s_index) return true;
+	if (next < s_hdr.numVehicles) {
+		constexpr int chunk = 12;
+		const int left = s_hdr.numVehicles - next;
+		const int n = left < chunk ? left : chunk;
+		mem::Scratch scratch;
+		auto* records = (Info*)scratch.alloc(n * sizeof(Info));
+		if (!records || !readAt(s_hdr.vehOffset + next * sizeof(Info), records, n * sizeof(Info))) {
+			hud::log("vehicles.dveh index read failed");
+			mem::free(s_index);
+			s_index = nullptr;
+			return true;
+		}
+		for (int k = 0; k < n; ++k) {
+			const auto& v = records[k];
+			char name[32];
+			snprintf(name, sizeof name, "%.24s.dff", v.model);
+			ds::PackEntry entry;
+			const uint8_t flags = streaming::g_models.find(name, entry) ? 128 : 0;
+			s_index[next + k] = { v.modelId, v.type, flags };
+		}
+		next += n;
+		if (next < s_hdr.numVehicles) return false;
+		s_indexReady = true;
+		ide = fopen("game:/data/vehicles.ide", "rb");
+	}
+	if (!ide) return true;
+	char line[256];
+	for (int i = 0; i < 32; ++i) {
+		if (fgets(line, sizeof line, ide)) { parseClass(line); continue; }
+		fclose(ide);
+		ide = nullptr;
+		return true;
+	}
+	return false;
+}
+
 bool initStep() {
 	if (s_tried) return true;
 	s_tried = true;
@@ -113,17 +183,6 @@ bool initStep() {
 	     fread(s_colours, 4, s_hdr.numColours, s_file) == s_hdr.numColours;
 	ok = ok && !fseek(s_file, (long)s_hdr.surfaceOffset, SEEK_SET) &&
 	     fread(s_surf, sizeof(ds::VehSurface), s_hdr.numSurfaces, s_file) == s_hdr.numSurfaces;
-	if (ok) {   // one sequential read of the records, only the index is kept
-		constexpr int CHUNK = 16;
-		mem::Scratch scratch;
-		ds::VehInfo* v = (ds::VehInfo*)scratch.alloc(sizeof(ds::VehInfo) * CHUNK);
-		ok = v && !fseek(s_file, (long)s_hdr.vehOffset, SEEK_SET);
-		for (int i = 0; ok && i < s_hdr.numVehicles; i += CHUNK) {
-			const int n = s_hdr.numVehicles - i < CHUNK ? s_hdr.numVehicles - i : CHUNK;
-			ok = fread(v, sizeof(ds::VehInfo), n, s_file) == (size_t)n;
-			for (int k = 0; ok && k < n; k++) s_index[i + k] = { v[k].modelId, v[k].type, 0 };
-		}
-	}
 	if (!ok) {
 		mem::free(s_index);
 		mem::free(s_colours);

@@ -19,6 +19,9 @@ public:
 	// Reads texture `name` (nullptr = the first one) into scratch.
 	const ds::TexHeader* load(const char* name, mem::Scratch& scratch) const;
 
+	// Caller owns the returned TAG_TEXTURE block until the VBlank upload.
+	ds::TexHeader* stageSprite(const char* name) const;
+
 private:
 	FILE* m_file = nullptr;
 	ds::TxdEntry* m_dir = nullptr;

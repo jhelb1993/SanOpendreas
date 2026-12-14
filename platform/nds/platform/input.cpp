@@ -26,11 +26,18 @@ void poll() {
 	s.up |= s_fakePrev & ~s_fake;
 	s_fakePrev = s_fake;
 #endif
+	s.frameDown = s.down;
+	const bool dragging=s.touching;
+	s.touchDx=s.touchDy=0;
 	s.touching = s.held & KEY_TOUCH;
 	s.tapped = s.down & KEY_TOUCH;
 	if (s.touching) {
 		touchPosition t;
 		touchRead(&t);
+		if (dragging && !s.tapped) {
+			s.touchDx=int(t.px)-s.touchX;
+			s.touchDy=int(t.py)-s.touchY;
+		}
 		s.touchX = t.px;
 		s.touchY = t.py;
 	}

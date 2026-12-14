@@ -1,11 +1,13 @@
 #include "audio/aestream.h"
 
+#include <algorithm>
 #include <nds.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "assets/ds_formats.h"
+#include "audio/audioengine.h"
 #include "audio/aeaudio.h"
 #include "audio/aehardware.h"
 #include "audio/aesoundmanager.h"
@@ -22,7 +24,7 @@ static constexpr uint32_t BUS_HZ = 33513982;                       // timing::ti
 
 static const char* const k_packs[] = {
 	"game:/audio/streams/ambience.dsst", "game:/audio/streams/aa.dsst",
-	"game:/audio/streams/cutscene.dsst"
+	"game:/audio/streams/cutscene.dsst", "game:/audio/streams/beats.dsst"
 };
 static const char* const k_radioPacks[] = { "ch", "co", "cr", "ds", "hc", "mh", "mr", "nj", "re", "rg", "tk" };
 static const uint16_t k_radioFirst[] = { 231, 365, 513, 827, 981, 1111, 1259, 1399, 1542, 1706, 1829, 1922 };
@@ -68,7 +70,8 @@ static uint32_t s_written;           // samples written into the ring since the 
 static uint32_t s_playedBase;        // samples played before the last timer change
 static uint64_t s_playedTicks;       // CPU ticks since then
 static uint32_t s_lastTick;
-static bool s_loop, s_on;
+static bool s_loop, s_on, s_frozen;
+static uint32_t s_ringOrigin;
 static bool s_cutscene, s_radio;
 static float s_volDb, s_freq = 1.0f, s_musicDb;
 static uint16_t s_hwVol;
@@ -120,14 +123,21 @@ bool radioPack(int station) {
 	return (unsigned)station < sizeof k_radioPacks / sizeof k_radioPacks[0] && openPack(BASE_PACKS + station);
 }
 
-uint32_t radioDurationMs(int station, uint32_t trackId) {
-	if (!radioPack(station)) return 0;
-	Pack& p = s_packs[BASE_PACKS + station];
+static uint32_t durationMs(Pack& p, uint32_t trackId) {
 	const ds::StreamTrack* t = findTrack(p, trackId);
 	ds::SoundHeader h;
 	if (!t || fseek(p.f, t->offset, SEEK_SET) || fread(&h, sizeof h, 1, p.f) != 1 ||
 	    h.magic != DS_FOURCC('D', 'S', 'N', 'D') || !h.sampleRate) return 0;
 	return (uint32_t)((uint64_t)h.numSamples * 1000 / h.sampleRate);
+}
+
+uint32_t radioDurationMs(int station, uint32_t trackId) {
+	return radioPack(station) ? durationMs(s_packs[BASE_PACKS + station], trackId) : 0;
+}
+
+uint32_t beatDurationMs(uint32_t trackId) {
+	Pack* pack = openPack(BASE_PACKS - 1);
+	return pack ? durationMs(*pack, trackId) : 0;
 }
 
 // Positions the file + buffer at sample d.done (nibble d.done of the track).
@@ -201,7 +211,7 @@ static uint32_t playedSamples() {
 
 static void writeAhead(uint32_t upto) {
 	while (s_written < upto) {
-		const uint32_t at = s_written % RING_SAMPLES;
+		const uint32_t at = (s_written - s_ringOrigin) % RING_SAMPLES;
 		uint32_t n = upto - s_written;
 		if (n > RING_SAMPLES - at) n = RING_SAMPLES - at;
 		decode(s_dec, s_ring + at, n);
@@ -235,6 +245,7 @@ static unsigned hwHz() {
 }
 
 bool play(uint32_t trackId, float volumeDb, bool loop, bool resume, uint32_t startMs) {
+	if (!audio::enabled()) return false;
 	if (s_on && s_trackId == trackId && !startMs) return true;
 	stop();
 	if (!resume) s_haveSaved = false;
@@ -303,7 +314,8 @@ bool play(uint32_t trackId, float volumeDb, bool loop, bool resume, uint32_t sta
 	s_volDb = volumeDb;
 	s_trackId = trackId;
 	s_stats.trackId = trackId;
-	s_written = 0;
+	s_written = s_ringOrigin = 0;
+	s_frozen = false;
 	writeAhead(LEAD_SAMPLES);
 	s_timer = 16756991u / hwHz();
 	s_playedBase = 0;
@@ -334,6 +346,12 @@ void stop() {
 	s_stats.serviceUs = 0;
 }
 
+void releaseRing() {
+	stop();
+	mem::free(s_ring);
+	s_ring = nullptr;
+}
+
 bool playing() { return s_on; }
 uint32_t track() { return s_trackId; }
 void setVolume(float db) { s_volDb = db; }
@@ -341,8 +359,26 @@ void setFreqFactor(float f) { s_freq = f; }
 void setMusicVolume(int vol64) { s_musicDb = vol64 <= 0 ? ae::VOLUME_SILENCE : 20.0f * log10f((float)vol64 / 64.0f); }
 int playTimeMs() { return s_on && s_rate ? (int)((uint64_t)playedSamples() * 1000u / s_rate) : -1; }
 
+void freeze(bool paused) {
+	if (!s_on || paused == s_frozen) return;
+	s_frozen = paused;
+	if (paused) {
+		aehw::stop(aehw::STREAM_CHANNEL);
+		return;
+	}
+	// The DS mixer always restarts a looping sample at zero. Move the unread
+	// lead there without seeking backwards through a variable-length song.
+	const uint32_t played = playedSamples();
+	const uint32_t at = (played - s_ringOrigin) % RING_SAMPLES;
+	std::rotate(s_ring, s_ring + at, s_ring + RING_SAMPLES);
+	s_ringOrigin = played;
+	DC_FlushRange(s_ring, RING_SAMPLES * 2);
+	s_lastTick = timing::ticks();
+	aehw::playRing(aehw::STREAM_CHANNEL, s_ring, RING_SAMPLES * 2, s_hwVol, 64, hwHz());
+}
+
 void service() {
-	if (!s_on) return;
+	if (!s_on || s_frozen) return;
 	const u32 t0 = timing::ticks();
 	s_playedTicks += (u32)(t0 - s_lastTick);
 	s_lastTick = t0;

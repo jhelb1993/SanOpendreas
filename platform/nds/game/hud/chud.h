@@ -13,12 +13,14 @@ bool initStep();
 bool ready();
 // Renders one frame into the fb (call once per frame). Only regions whose
 // content changed are repainted; invalidate() forces a full repaint.
-void draw();
+void draw(bool showRadar = true, bool showZones = true);
 void invalidate();
 
 enum BannerKind : uint8_t { BANNER_NONE, BANNER_WASTED, BANNER_BUSTED, BANNER_MISSION_PASSED };
 void showBanner(BannerKind kind, const char* title, const char* sub = nullptr,
                 int cash = 0, int respect = 0, uint32_t frames = 240);
+void showScriptReward(int cash, uint32_t frames);
+void clearScriptReward();
 void clearBanner();
 bool bannerActive();
 

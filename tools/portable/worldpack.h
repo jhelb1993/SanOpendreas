@@ -20,7 +20,7 @@ typedef struct {
 
 typedef struct {
     double pos[3], rot[9];
-    uint16_t model, switch_flags, linked, area;
+    uint16_t model, switch_flags, linked, area, ipl;
 } worldpack_instance;
 
 typedef struct {

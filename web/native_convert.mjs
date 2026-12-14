@@ -4,7 +4,7 @@ const decoder = new TextDecoder('latin1');
 const encoder = new TextEncoder();
 const formats = {auto: 0, a3i5: 1, pal4: 2, pal16: 3,
     pal256: 4, a5i3: 6, direct: 7};
-const decimators = {cluster: 0, qem: 1, wedge: 2};
+const decimators = {cluster: 0, qem: 1, wedge: 2, rigid: 3};
 
 function withNativeBytes(module, data, convert) {
     const source = module._malloc(Math.max(data.byteLength, 1));

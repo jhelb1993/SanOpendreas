@@ -280,7 +280,7 @@ static int prepare(const char *root, const char *mode, const char *storage,
             } else ok = set_path(&settings, "DS", keys[i], files[i]);
         }
         ok &= update(&settings, "Emu", "ExternalBIOSEnable",
-                     !strcmp(mode, "dsi") || all ? "true" : "false");
+                     all ? "true" : "false");
         ok &= update(&settings, "Emu", "ConsoleType",
                      !strcmp(mode, "dsi") ? "1" : "0");
     }

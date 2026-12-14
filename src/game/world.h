@@ -21,6 +21,8 @@ struct DrawView {
 	float yaw, pitch;            // renderer chase camera (yaw 0 = north, pitch > 0 looks down)
 	float originX, originY, originZ; // SA point that maps to the GL origin (player-local space)
 	int pedReserve;
+	float tanHalfX = 0.7698f;
+	uint16_t worldLight = 0x7FFF;
 };
 
 // An instance in the active sector window. The NDS reader retains fixed-point
@@ -31,7 +33,7 @@ struct Instance {
 	uint16_t model;
 	uint16_t lodSwitch, linkedModel;
 	uint16_t area;
-	uint16_t pad;
+	uint16_t ipl;
 };
 
 // Loaded sector window, for game/collision (instances stay valid until the
@@ -40,7 +42,22 @@ struct SectorView {
 	const Instance* inst;
 	int count;
 	int32_t c[3], reach;      // bounding sphere (render radii), 1/16 m
+	uint16_t object = 0;      // SCM handle for a single script prop
 };
+bool scriptModelAvailable(int model, bool resident);
+bool scriptBounds(int model, float* box);
+int scriptModel(int model);
+void setIpl(const char* name, bool enable, bool discreet);
+#ifdef GTASADS_SCMIPLTEST
+int debugIplCount(int mask);
+#endif
+void resetIpls();
+bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap);
+bool collisionEnabled(const Instance& in);
+void syncObjects();
+#ifdef GTASADS_SCMOBJECTTEST
+bool objectReady(int h);
+#endif
 int sectors(SectorView* out, int max);
 bool sectorsPending();        // the window around the player is still loading sectors
 bool nearSectorsPending();    // ... one of the 3x3 sectors around the player (>= 25 m of it)
@@ -73,17 +90,18 @@ struct Stats {
 #endif
 };
 
-// Loading-screen job: opens the world file, then preloads the models around
-// the player (bounded slices). True when done.
+// Open the world before reserving collision memory. Then stream nearby models.
+bool openIndex();
 bool initStep();
 bool ready();
 // Sector window + model streaming (time-boxed). Once per in-game frame.
 // x/y center the sector window. The separate lead vector (metres) biases model requests.
+void requestScene(float x, float y, float heading);
 void update(float x, float y, float leadX = 0, float leadY = 0);
 void finishFrame(); // optional GX work before the next VBlank
 void setArea(int area);
 int area();
-bool preloadAreaStep(float x, float y, float z, bool prioritizeExit = false);
+bool preloadAreaStep(float x, float y, float z, bool prioritizeExit = false, bool requireNearby = false);
 void setExitFloor(uint16_t model);
 bool animateDoorNear(float x, float y, float z, float angle);
 bool doorTarget(float& x, float& y);

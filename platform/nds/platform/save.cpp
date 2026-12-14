@@ -1,3 +1,4 @@
+#include "assets/ds_formats.h"
 #include "platform/save.h"
 
 #include <math.h>
@@ -69,6 +70,21 @@ static uint32_t checksumV2(const RecordV2& r) {
 	       (uint32_t)r.money ^ 0xa62b317du;
 }
 
+static constexpr uint16_t VERSION_V6 = 6;
+struct RecordV6 {
+	RecordV4 base;
+	ds::PickupProgress pickups;
+	uint32_t crc;
+};
+
+static constexpr uint16_t VERSION_V7 = 7;
+struct RecordV7 {
+	RecordV4 base;
+	ds::PickupProgress pickups;
+	ds::JumpProgress jumps;
+	uint32_t crc;
+};
+
 static uint32_t crc32(const void* data, size_t len) {
 	const uint8_t* p = (const uint8_t*)data;
 	uint32_t c = 0xFFFFFFFFu;
@@ -97,7 +113,7 @@ static FILE* openSlot(int slot, const char* mode) {
 ReadStatus read(Progress& out, int slot) {
 	FILE* file = openSlot(slot, "rb");
 	if (!file) return ReadStatus::MISSING;
-	uint8_t buf[sizeof(RecordV4) + 1];
+	uint8_t buf[sizeof(RecordV7) + 1];
 	const size_t n = fread(buf, 1, sizeof buf, file);
 	fclose(file);
 	out = {};
@@ -139,10 +155,21 @@ ReadStatus read(Progress& out, int slot) {
 		}
 		return ReadStatus::OK;
 	}
-	if (n == sizeof(RecordV4)) {
+	const bool hasJumps = n == sizeof(RecordV7);
+	const bool extended = hasJumps || n == sizeof(RecordV6);
+	if (extended || n == sizeof(RecordV4)) {
 		RecordV4 r{};
 		memcpy(&r, buf, sizeof r);
-		if (r.magic != MAGIC || (r.version != VERSION_V4 && r.version != VERSION_V5) || r.passed > 150 ||
+		if (extended) {
+			uint32_t check;
+			memcpy(&check, buf+n-4, 4);
+			if (check != crc32(buf, n-4)) return ReadStatus::INVALID;
+			memcpy(out.pickups, buf+sizeof r, sizeof out.pickups);
+			if (hasJumps) memcpy(out.jumps,buf+sizeof r+sizeof(ds::PickupProgress),sizeof out.jumps);
+		}
+		const bool versionOK = extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
+		                                : (r.version == VERSION_V4 || r.version == VERSION_V5);
+		if (r.magic != MAGIC || !versionOK || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
 		    r.clockH >= 24 || r.clockM >= 60 || r.numGlobals > MAX_SAVED_GLOBALS ||
 		    r.crc != crc32(&r, sizeof(RecordV4) - sizeof(uint32_t)))
@@ -178,9 +205,10 @@ ReadStatus read(Progress& out, int slot) {
 }
 
 bool write(const Progress& progress, int slot) {
-	RecordV4 r{};
+	RecordV7 record{};
+	auto& r = record.base;
 	r.magic = MAGIC;
-	r.version = VERSION_V5;
+	r.version = VERSION_V7;
 	r.highFade = progress.highFade;
 	r.passed = progress.missionsPassed;
 	r.flags = progress.hasState ? 1u : 0u;
@@ -207,9 +235,14 @@ bool write(const Progress& progress, int slot) {
 		r.globals[i].value = progress.globals[i].value;
 	}
 	r.crc = crc32(&r, sizeof(RecordV4) - sizeof(uint32_t));
+	static_assert(sizeof record.pickups.bits == sizeof progress.pickups);
+	memcpy(record.pickups.bits, progress.pickups, sizeof progress.pickups);
+	static_assert(sizeof record.jumps.bits == sizeof progress.jumps);
+	memcpy(record.jumps.bits,progress.jumps,sizeof progress.jumps);
+	record.crc = crc32(&record, sizeof record - sizeof record.crc);
 	FILE* file = openSlot(slot, "wb");
 	if (!file) return false;
-	const bool ok = fwrite(&r, sizeof r, 1, file) == 1 && fflush(file) == 0;
+	const bool ok = fwrite(&record, sizeof record, 1, file) == 1 && fflush(file) == 0;
 	fclose(file);
 	return ok;
 }

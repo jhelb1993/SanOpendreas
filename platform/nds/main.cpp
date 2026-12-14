@@ -29,6 +29,7 @@
 #include "platform/timing.h"
 #include "platform/video.h"
 #include "render/renderer.h"
+#include "render/scriptsprites.h"
 
 enum class AppState { TITLE, MENU, LOADING, INGAME };
 
@@ -37,6 +38,7 @@ static AppState s_state = AppState::TITLE;
 // Pause menu closed in-game: its art goes back out of VRAM (and the menu
 // reloads it lazily next time), so the world keeps the whole texture budget.
 static void closePauseMenu() {
+	scm_host::vm().returnedFromMenu();
 	FrontEndMenuManager.m_bMenuActive = false;
 	FrontEndMenuManager.unloadTextures();
 	FrontEndMenuManager.m_bTexturesLoaded = false;
@@ -87,6 +89,9 @@ int main() {
 	defaultExceptionHandler();
 	boot();
 #ifdef GTASADS_QUICKTEST
+#if defined(GTASADS_DEBUG) && defined(GTASADS_PERFMENUTEST)
+	cutscene::setEnabled(false);
+#endif
 	FrontEndMenuManager.m_WantsStartGame = true;
 	hud::setScreen(hud::Screen::GAME);
 #endif
@@ -125,8 +130,13 @@ int main() {
 		}
 		// SELECT toggles the bottom screen: debug UI <-> real game HUD (any state)
 		if ((in.down & KEY_SELECT) && !FrontEndMenuManager.m_bMenuActive && !cutscene::active()) hud::toggleScreen();
+		bool openingSave = false;
 		if (s_state == AppState::INGAME) {
-			if ((in.down & KEY_START) && !entryexits::busy() && !cutscene::active()) {
+			const bool menuReady = !entryexits::busy() && !cutscene::active() && !scm_host::vm().tripBusy();
+			openingSave = menuReady && !FrontEndMenuManager.m_bMenuActive && scm_host::vm().saveMenuRequested();
+			const bool manual = (in.down & KEY_START) &&
+			                    (FrontEndMenuManager.m_bMenuActive || scm_host::rules().canPause());
+			if (openingSave || (manual && menuReady)) {
 				sfx::start(); // AE_FRONTEND_START: whoosh on menu open/close
 				if (FrontEndMenuManager.m_bMenuActive) {
 					closePauseMenu();
@@ -139,6 +149,7 @@ int main() {
 					FrontEndMenuManager.m_bDontDrawFrontEnd = false;
 					FrontEndMenuManager.m_nCurrentScreen = SCREEN_INITIAL;
 					FrontEndMenuManager.m_nCurrentScreenItem = 0;
+					if (openingSave) FrontEndMenuManager.switchToNewScreen(SCREEN_GAME_SAVE);
 				}
 			}
 			if (in.down & KEY_B && FrontEndMenuManager.m_bMenuActive &&
@@ -147,7 +158,8 @@ int main() {
 				closePauseMenu();
 			}
 		}
-		if (FrontEndMenuManager.m_bMenuActive) FrontEndMenuManager.process();
+		// Do not carry the gameplay button edge into the save slot selection.
+		if (FrontEndMenuManager.m_bMenuActive && !openingSave) FrontEndMenuManager.process();
 		if (s_state == AppState::INGAME && !FrontEndMenuManager.m_bMenuActive &&
 		    FrontEndMenuManager.m_bTexturesLoaded) closePauseMenu();
 
@@ -160,14 +172,25 @@ int main() {
 			loadscreen::draw();
 		} else {
 			renderer::draw();
-			entryexits::drawFade();
-			missions::drawFade();
-			cutscene::drawOverlay();
+			if (!video::photoPending()) {
+				scm_host::drawOverlay();
+				entryexits::drawFade();
+				missions::drawFade();
+				cutscene::drawOverlay();
+			}
 		}
 		timing::setSection(timing::SEC_3D, timing::usSince(t));
 		t = timing::ticks();
 		if (s_state == AppState::INGAME && !FrontEndMenuManager.m_bMenuActive) {
-			const bool playing = entryexits::update();
+			const bool loadingTrip = scm_host::vm().tripLoading();
+			const bool playing = !loadingTrip && entryexits::update();
+			if (loadingTrip) {
+				// Keep simulation and ordinary streaming from recentering on the source.
+				scm_host::vm().serviceTripLoad();
+				streamed = true;
+			}
+			int fromArea;
+			if (entryexits::takeGroupWarp(fromArea)) scm_host::warpGroup(fromArea);
 			static u32 s_pedVbl;
 			if (playing) {
 				const bool scene = cutscene::active();
@@ -203,7 +226,7 @@ int main() {
 				}
 				col::update(colX, colY, colZ);        // collision near list + streaming
 				// Player simulation consumes button edges on its first fixed step.
-				const bool interact = (in.down & input::INTERACT) && scm_host::controlOn();
+				const bool interact = (in.down & input::INTERACT) && !(in.held & input::AIM) && scm_host::controlOn();
 				if (!scene && !missions::busy()) {
 					const u32 pt = timing::ticks();
 					player::update(scm_host::controlOn());
@@ -237,11 +260,16 @@ int main() {
 						wy -= lateral;
 					}
 				}
-				streamed = true;
-				world::update(worldX, worldY, wx, wy);
-				if (!scene && world::area() == 0) veh::update();             // vehicle models, timers, audio
+				streamed = scene || scm_host::rules().streaming;
+				if (streamed) world::update(worldX, worldY, wx, wy);
+				if (!scene && world::area()) veh::updateInterior();
+				else if (!scene) veh::update();             // vehicle models, timers, audio
 				const u32 vb = timing::vblanks();
-				if (!scene && world::area() == 0) peds::update(s_pedVbl ? (int)(vb - s_pedVbl) : 1); // CPopulation + ped tasks
+				if (!scene) {
+					const u32 elapsed=s_pedVbl ? vb-s_pedVbl : 1;
+					const u32 ticks=scm_host::vm().presentation().scaled(scm::Presentation::Actors,elapsed>6 ? 6 : elapsed);
+					if (ticks) peds::update(ticks);
+				}
 				s_pedVbl = vb;
 			} else s_pedVbl = timing::vblanks();
 		}
@@ -253,14 +281,17 @@ int main() {
 		// DMA copies the dirty HUD regions to VRAM C during VBlank
 		t = timing::ticks();
 		hud::draw();
+		scriptsprites::service();
 		timing::setSection(timing::SEC_HUD, timing::usSince(t));
 		if (streamed) world::finishFrame();
 		timing::frameEnd();   // cpu = everything the frame did (3D + sim + HUD)
 		video::endFrame();
+		scriptsprites::vblank();
 		world::vblank();      // texture uploads while the 3D engine is idle
 		vehmdl::vblank();
 		peds::vblank();       // ped model textures
 		hud::present();
+		if (openingSave) scm_host::vm().saveMenuShown();
 	}
 	return 0;
 }

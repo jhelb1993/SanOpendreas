@@ -2,6 +2,10 @@
 
 #include <nds.h>
 #include <math.h>
+#ifdef GTASADS_SCMCAMTEST
+#include <stdio.h>
+#include "mem/mem.h"
+#endif
 
 #include "game/cj.h"
 #include "game/collision.h"
@@ -14,6 +18,7 @@
 #include "game/scm_host.h"
 #include "game/timecycle.h"
 #include "game/trig.h"
+#include "game/vehiclemodel.h"
 #include "game/vehicle.h"
 #include "game/weaponmodel.h"
 #include "game/weather.h"
@@ -125,34 +130,148 @@ void draw() {
 	float eyeH = lookH + sp * dist;
 	float eye[3], target[3], fovY = video::FOV_Y, rollDeg = 0.0f;
 	const bool inCutscene = cutscene::view(eye, target, &fovY, &rollDeg);
-	if (inCutscene) {
+	// Actors move after the VM tick. Sample the camera from their final pose.
+	if (!inCutscene) scm_host::vm().refreshCamera();
+	const auto& camera = scm_host::vm().camera();
+	const auto& host = scm_host::host();
+	const bool crane = host.inCrane() && !camera.active();
+	const bool carView = !inCutscene && !crane && !camera.active() && player::g.inVehicle;
+	const auto* bumper = carView && camera.bumper ? veh::get(player::vehicleId()) : nullptr;
+	const bool cinema = carView && !bumper && camera.cinema;
+	const bool scripted = !inCutscene && (camera.active() || crane || cinema || bumper);
+	float tanHalfX = video::TAN_HALF_FOV_X;
+	if (scripted) {
+		scm::CameraView view{{px + elx, py + ely, vz + eyeH}, {px, py, vz + lookH}};
+		camera.apply(view);
+		if (bumper) {
+			const auto* model = vehmdl::get(bumper->model);
+			const float front = model ? model->bmax[1] + .15f : 2.f;
+			for (int i = 0; i < 3; ++i) {
+				view.eye[i] = bumper->pos[i] + front * bumper->fwd[i] + .3f * bumper->up[i];
+				view.target[i] = view.eye[i] + 10.f * bumper->fwd[i];
+			}
+		}
+		if (cinema) {
+			// CCamera vehicle cinema mode, alternate low tracking angles.
+			float s, c;
+			trig::sincos(player::g.heading, s, c);
+			const float side = (timing::vblanks() / 300) & 1 ? 5.f : -5.f;
+			view.eye[0] = px + c*side + s*7.f;
+			view.eye[1] = py + s*side - c*7.f;
+			view.eye[2] = vz + 1.8f;
+			view.target[2] = vz + .6f;
+			view.fov = 58.f;
+		}
+		if (crane) {
+			const auto& r = host.hoists[0];
+			view.target[0] = r.x;
+			view.target[1] = r.y;
+			view.target[2] = r.z-r.length;
+			view.eye[0] = r.x;
+			view.eye[1] = r.y-10;
+			view.eye[2] = view.target[2]+7;
+		}
+		if ((cinema || (!bumper && !crane && scm_host::rules().presentation.fixedCollision &&
+		    camera.positioned && !camera.rig.active())) && col::available()) {
+			col::Hit hit;
+			if (col::castSegment(view.target,view.eye,hit)) {
+				const float fraction=fmaxf(.01f,hit.t-.025f);
+				for (int i=0; i<3; ++i)
+					view.eye[i]=view.target[i]+fraction*(view.eye[i]-view.target[i]);
+			}
+		}
+		rollDeg = view.roll;
+		for (int i = 0; i < 3; ++i) {
+			eye[i] = view.eye[i];
+			target[i] = view.target[i];
+		}
+		if (view.fov != scm::CameraView::DefaultFov) {
+			tanHalfX = tanf(view.fov * (3.14159265f / 360.f));
+			fovY = atanf(tanHalfX * 0.75f) * (360.f / 3.14159265f);
+		}
+	}
+	if (inCutscene || scripted) {
 		elx = eye[0] - px;
 		ely = eye[1] - py;
 		eyeH = eye[2] - vz;
 		const float dx = target[0] - eye[0], dy = target[1] - eye[1];
-		yaw = atan2f(-dx, dy);
-		pitch = atan2f(eye[2] - target[2], sqrtf(dx * dx + dy * dy));
+		if (dx || dy) yaw = atan2f(-dx, dy);
+		if (dx || dy || eye[2] != target[2])
+			pitch = atan2f(eye[2] - target[2], sqrtf(dx * dx + dy * dy));
 	}
 
-	const bool sniperZoom = !inCutscene && player::isSniperZoom();
+	const auto& rules = scm_host::rules();
+	const bool photo = rules.photoView && !inCutscene && !scripted && !player::g.inVehicle &&
+	                   (player::g.weaponType == player::WEAPON_CAMERA || player::g.weaponType == player::WEAPON_SNIPERRIFLE);
+	if (photo) { elx = ely = 0; eyeH = 1.55f; }
+	const bool sniperZoom = !inCutscene && !scripted && player::isSniperZoom();
 	if (sniperZoom) {
 		fovY = 22.0f;
 		elx = 0.0f; ely = 0.0f; eyeH = 1.55f;
 	}
+	// Offset only the rendered view. Culling and the sky use the same angles.
+	const auto& fx=rules.presentation;
+	if (!inCutscene) {
+		if (fx.drunk) {
+			float s,c;
+			trig::sincos(fx.phase*.003141593f,s,c);
+			const float strength=fx.drunk/255.f;
+			yaw+=s*strength*.12f;
+			pitch+=c*strength*.08f;
+			rollDeg+=s*strength*7;
+		}
+		if (fx.bumpMs) {
+			const float weight=fx.bumpMs/280.f;
+			yaw+=weight*fx.bumpX;
+			pitch+=weight*fx.bumpY;
+		}
+		if (fx.shakeMs) {
+			float s,c;
+			trig::sincos((fx.duration-fx.shakeMs)*(.023f+fx.pattern*.009f),s,c);
+			const float strength=fx.amplitude*.018f*fx.shakeMs/fx.duration;
+			yaw+=s*strength;
+			pitch+=c*strength;
+		}
+		if (fx.haze && weather::g.heatHaze>0 && !world::area()) {
+			float s,c;
+			trig::sincos(fx.phase*.01f,s,c);
+			pitch+=s*.003f*weather::g.heatHaze;
+		}
+	}
 	// sky first (constant far depth), it also latches the frame's fog/clear
+	if (inCutscene || scripted || fx.drunk || fx.bumpMs || fx.shakeMs || fx.haze) {
+		trig::sincos(yaw,sy,cy);
+		trig::sincos(pitch,sp,cp);
+	}
+	auto& sight=scm_host::host().sight;
+	sight={{px+elx,py+ely,vz+eyeH},sy,cy,sp,cp,tanHalfX,rules.nearClip,video::FAR_PLANE};
+	if (inCutscene || sniperZoom) sight.tanX=tanf(fovY*(3.14159265f/360.f))*(4.f/3.f);
+	if (rollDeg) trig::sincos(rollDeg*(3.14159265f/180.f),sight.sr,sight.cr);
 	const sky::View view{ px + elx, py + ely, vz + eyeH, yaw, pitch };
 #ifdef GTASADS_PREDICTTEST
 	const u32 skyStart = timing::ticks();
 #endif
-	sky::draw(view, inCutscene);
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCAMTEST)
+	static int previous = 0;
+	const int phase = !scripted ? 0 : camera.remaining ? 4 : !camera.move.running() ? 3 :
+	                  camera.move.elapsed >= 600 ? 2 : 1;
+	if (phase != previous) {
+		if (FILE* f = fopen("fat:/scmcam.txt", phase == 1 ? "w" : "a")) {
+			fprintf(f, "phase=%d dxCm=%d fovY=%d heap=%d\n", phase, (int)(elx*100), (int)fovY, mem::check());
+			fclose(f);
+		}
+		previous = phase;
+	}
+#endif
+	sky::draw(view, inCutscene || scripted, rules.nearClip);
 #ifdef GTASADS_PREDICTTEST
 	skyUs = timing::usSince(skyStart);
 #endif
-	const bool customProj = (inCutscene || sniperZoom) && fabsf(fovY - video::FOV_Y) > 0.25f;
+	const bool customProj = rules.nearClip != video::NEAR_PLANE || fabsf(fovY - video::FOV_Y) > 0.25f;
 	if (customProj) {
 		glMatrixMode(GL_PROJECTION);
 		glLoadIdentity();
-		gluPerspective(fovY, 256.0f / 192.0f, video::NEAR_PLANE, video::FAR_PLANE);
+		gluPerspective(fovY, 256.0f / 192.0f, rules.nearClip, video::FAR_PLANE);
 		glMatrixMode(GL_MODELVIEW);
 	}
 	timecycle::worldLight(s_lr, s_lg, s_lb);
@@ -161,7 +280,18 @@ void draw() {
 	s_lr = (u8)(s_lr * wet >> 8); s_lg = (u8)(s_lg * wet >> 8); s_lb = (u8)(s_lb * wet >> 8);
 	u8 lr = 255, lg = 255, lb = 255;
 	if (dbg::opts.pedLight) timecycle::pedLight(lr, lg, lb);
-	cj::setLight(lr, lg, lb);
+	if (!inCutscene && fx.vision==scm::Presentation::Night) {
+		s_lr=lr=95; s_lg=lg=255; s_lb=lb=105;
+	} else if (!inCutscene && fx.vision==scm::Presentation::Infrared) {
+		s_lr=65; s_lg=75; s_lb=215;
+		lr=255; lg=125; lb=45;
+	}
+	// Interior fill affects the player only. Preserve deliberate vision tints.
+	if (!inCutscene && fx.interiorLight && fx.vision==scm::Presentation::Normal && dbg::opts.pedLight) {
+		const auto& c=timecycle::current();
+		auto fill=[](u8 ambient) { return u8(128+(ambient>>1)); };
+		cj::setLight(fill(c.ambObjR),fill(c.ambObjG),fill(c.ambObjB));
+	} else cj::setLight(lr, lg, lb);
 	pedmodel::setLight(lr, lg, lb);
 
 	glLoadIdentity();
@@ -179,66 +309,68 @@ void draw() {
 #endif
 	s32 attached[12];
 	if (cutscene::isOriginal()) cutscene::drawPlayer(px, py, vz);
-	else if (sniperZoom || player::hiddenInVehicle() || (player::vehicleId() < 0 && dist < (world::area() ? 1.35f : 0.45f))) {}
+	else if (!rules.processWorld || rules.playerRemoved || rules.hidePlayer || photo || sniperZoom || player::hiddenInVehicle() || (!scripted && player::vehicleId() < 0 && dist < (world::area() ? 1.35f : 0.45f))) {}
 	else if (player::attachedMatrix(px, py, vz, attached)) cj::drawBasis(attached);
 	else cj::draw(0.0f, 0.0f, player::g.z - vz, player::g.heading);
 #ifdef GTASADS_PREDICTTEST
 	playerUs = timing::usSince(playerStart);
 #endif
 	// vehicles right after CJ (their own light0: the sun), then the map's budget
-	if (world::area() == 0 || cutscene::active())
-		veh::draw({ px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch });
+	if (rules.processWorld) veh::draw({ px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch });
 	cutscene::drawActors(px, py, vz);
-	// debug collision overlay before the map: the map's polygon budget yields to it
-	col::drawDebug(px, py, vz, px, py, player::g.z);
+	if (rules.processWorld) {
+		// debug collision overlay before the map: the map's polygon budget yields to it
+		col::drawDebug(px, py, vz, px, py, player::g.z);
 
-	// map after CJ: the polygon budget drops far map objects, never CJ.
-	// light0 = world light (see world.cpp compile(): ambient * light colour)
-	glLight(0, RGB15(s_lr >> 3, s_lg >> 3, s_lb >> 3), 0, floattov10(-0.99f), 0);
-	const peds::View pedView = { px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch };
+		// map after CJ: the polygon budget drops far map objects, never CJ.
+		// light0 = world light (see world.cpp compile(): ambient * light colour)
+		const u16 worldLight=RGB15(s_lr >> 3, s_lg >> 3, s_lb >> 3);
+		glLight(0, worldLight, 0, floattov10(-0.99f), 0);
+		const peds::View pedView = { px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch };
 #ifdef GTASADS_PREDICTTEST
-	const u32 reserveStart = timing::ticks();
+		const u32 reserveStart = timing::ticks();
 #endif
-	peds::Visible visible;
-	const int pedReserve = world::area() == 0 ? peds::reservePolys(pedView, visible) : 0;
+		peds::Visible visible;
+		const int pedReserve = peds::reservePolys(pedView, visible);
 #ifdef GTASADS_PREDICTTEST
-	reserveUs = timing::usSince(reserveStart);
+		reserveUs = timing::usSince(reserveStart);
 #endif
-	if (world::area() == 2 && dbg::opts.world) drawBarberMirror(px, py, vz);
-	world::draw({ px + elx, py + ely, vz + eyeH, yaw, pitch, px, py, vz, pedReserve });
-	// peds after the vehicles (their own polygon budget, nearest first)
-	if (world::area() == 0) peds::draw(pedView, visible);
-	weaponmodel::drawEffects(px, py, vz, yaw, pitch);
-	scm_host::drawWorldEffects(px, py, vz);
-	entryexits::drawMarker(px, py, vz);
+		if (world::area() == 2 && dbg::opts.world) drawBarberMirror(px, py, vz);
+		world::draw({ px + elx, py + ely, vz + eyeH, yaw, pitch, px, py, vz, pedReserve, tanHalfX, worldLight });
+		// peds after the vehicles (their own polygon budget, nearest first)
+		if (visible.count || visible.driverCount) peds::draw(pedView, visible);
+		weaponmodel::drawEffects(px, py, vz, yaw, pitch);
+		scm_host::drawWorldEffects(px, py, vz);
+		entryexits::drawMarker(px, py, vz);
 
-	if (dbg::opts.ground || !world::ready()) {
-		glPushMatrix();
-		glTranslatef(adx, 0.0f, adz);
-		glScalef(8.0f, 8.0f, 8.0f);
-		glDisable(GL_TEXTURE_2D);
-		glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK | POLY_FOG);
-		glBegin(GL_QUADS);
-		for (int i = -6; i < 6; i++)
-			for (int j = -6; j < 6; j++) {
-				const int cx = ax + i, cyi = ay + j;    // absolute cell coords (colour only)
-				cellQuad(i, -j - 1, (cx + cyi) & 1 ? lit(9, 15, 7) : lit(10, 10, 11));
-			}
-		glEnd();
-		box(2488.0f - px, -1674.0f - py, 1.5f, 6.0f, adx, adz);
-		box(2502.0f - px, -1652.0f - py, 2.0f, 9.0f, adx, adz);
-		box(2495.0f - px, -1640.0f - py, 1.0f, 3.0f, adx, adz);
-		glEnable(GL_TEXTURE_2D);
-		glPopMatrix(1);
-	}
+		if (dbg::opts.ground || !world::ready()) {
+			glPushMatrix();
+			glTranslatef(adx, 0.0f, adz);
+			glScalef(8.0f, 8.0f, 8.0f);
+			glDisable(GL_TEXTURE_2D);
+			glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK | POLY_FOG);
+			glBegin(GL_QUADS);
+			for (int i = -6; i < 6; i++)
+				for (int j = -6; j < 6; j++) {
+					const int cx = ax + i, cyi = ay + j;    // absolute cell coords (colour only)
+					cellQuad(i, -j - 1, (cx + cyi) & 1 ? lit(9, 15, 7) : lit(10, 10, 11));
+				}
+			glEnd();
+			box(2488.0f - px, -1674.0f - py, 1.5f, 6.0f, adx, adz);
+			box(2502.0f - px, -1652.0f - py, 2.0f, 9.0f, adx, adz);
+			box(2495.0f - px, -1640.0f - py, 1.0f, 3.0f, adx, adz);
+			glEnable(GL_TEXTURE_2D);
+			glPopMatrix(1);
+		}
 
-	if (!sniperZoom) {
-		if (!inCutscene && !player::g.inVehicle && !player::isParachuting() && !player::isSwimming())
-			weaponmodel::drawShadow(0.0f, player::g.z - vz, 0.0f, 0.48f, 0.48f, player::g.heading);
-		if (player::isParachuting()) weaponmodel::drawParachute(0.0f, 0.0f, 0.0f, player::g.heading);
+		if (!sniperZoom && !rules.playerRemoved) {
+			if (!inCutscene && !player::g.inVehicle && !player::isParachuting() && !player::isSwimming())
+				weaponmodel::drawShadow(0.0f, player::g.z - vz, 0.0f, 0.48f, 0.48f, player::g.heading);
+			if (player::isParachuting()) weaponmodel::drawParachute(0.0f, 0.0f, 0.0f, player::g.heading);
+		}
+		if (world::area() == 0) sky::drawWeatherFx(view);
 	}
-	if (world::area() == 0) sky::drawWeatherFx(view);
-	if (sniperZoom) {
+	if (sniperZoom && !video::photoPending()) {
 		// Sniper scope crosshair + vignette overlay (v16 coords 0..256 x 0..192)
 		glMatrixMode(GL_PROJECTION);
 		glLoadIdentity();

@@ -1,4 +1,5 @@
 #include "game/pedmodel.h"
+#include "game/peds.h"
 
 #include <nds.h>
 #include <new>
@@ -46,18 +47,50 @@ void init() {}
 // SCM slots 1..10 replace SPECIAL01..10 (IDE 290..299) without changing
 // the ped type, stats or animation group. A live model keeps its own name.
 static char s_specialNames[10][9];
-void clearSpecialNames() { memset(s_specialNames, 0, sizeof s_specialNames); }
+// One reference per requested slot, independent of live actor references.
+static uint8_t s_specialRefs[10]; // handle + 1
+void clearSpecialNames() {
+	for (int slot = 1; slot <= 10; ++slot) setSpecialName(slot, "");
+}
+
+bool specialLoaded(int slot) {
+	if (slot < 1 || slot > 10 || !s_specialNames[slot - 1][0]) return false;
+	auto& ref = s_specialRefs[slot - 1];
+	if (!ref && peddata::ready()) {
+		const int index = peddata::findModel(289 + slot);
+		if (index >= 0) {
+			ref = request(index) + 1;
+			if (!ref && peds::freePopulationModel()) ref = request(index) + 1;
+		}
+	}
+	return ref && ready(ref - 1);
+}
 void setSpecialName(int slot, const char* name) {
 	if (slot < 1 || slot > 10) return;
+	auto& ref = s_specialRefs[slot - 1];
+	if (ref) release(ref - 1);
+	ref = 0;
 	char* dst = s_specialNames[slot - 1];
 	int i = 0;
 	for (; i < 8 && name[i]; ++i)
 		dst[i] = name[i] >= 'A' && name[i] <= 'Z' ? name[i] + ('a' - 'A') : name[i];
 	dst[i] = 0;
+	if (i) specialLoaded(slot);
 }
 static const char* specialName(int index) {
 	const peddata::Model* pm = peddata::model(index);
 	return pm && pm->modelId >= 290 && pm->modelId <= 299 ? s_specialNames[pm->modelId - 290] : "";
+}
+
+bool inArchive(int index) {
+	if (index < 0) return false;
+	peddata::Name name{};
+	const char* special = specialName(index);
+	if (!*special && !peddata::name(index, name)) return false;
+	char file[32];
+	snprintf(file, sizeof file, "%.23s.dff", *special ? special : name.model);
+	ds::PackEntry entry;
+	return streaming::g_models.find(file, entry);
 }
 
 int find(int pedIndex) {
@@ -153,6 +186,13 @@ static void freeModel(Model& m) {
 	releaseSource(m);
 	s_stats.listBytes -= m.listBytes;
 	m = {};
+}
+
+// The normal LRU keeps released models for street population changes.
+// During a scene load the cast needs their STREAM blocks and texture slots.
+void discardUnused() {
+	for (auto& m : s_models)
+		if (m.state!=STATE_FREE && !m.refs) freeModel(m);
 }
 
 enum LoadResult { LOAD_FAIL, LOAD_OK, LOAD_RETRY, LOAD_MORE };
@@ -390,6 +430,7 @@ static bool compile(Model& m) {
 					matOpen = true;
 					const int alpha = mat.alpha >= 248 ? 31 : (mat.alpha >> 3) | 1;
 					dl->cmd(gx::CMD_POLYGON_ATTR, POLY_ALPHA(alpha) | POLY_CULL_BACK | POLY_FOG | (alpha < 31 ? POLY_ID(4) : 0));
+					if (m.numPatch < MAX_PATCH) m.polygonAt[m.numPatch] = (uint16_t)(dl->words()-1);
 					dl->cmd(gx::CMD_TEXIMAGE_PARAM, te ? te->param : 0);
 					if (te && te->hasPal) dl->cmd(gx::CMD_PLTT_BASE, te->pal);
 					dl->cmd(gx::CMD_COLOR, tint(mat.color, s_light));
@@ -437,7 +478,28 @@ static bool finishLoad(Model& m) {
 	return ok;
 }
 
+// CClumpModelInfo::SetAnimFile. Queue the block alongside its model.
+struct ModelAnimation { int index; char block[17]; };
+static ModelAnimation s_attached[16];
+void resetAnimations() { memset(s_attached,0,sizeof s_attached); }
+
+void attachAnimation(int model,const char* block) {
+	const int index = peddata::findModel(model);
+	if (index < 0 || !block[0]) return;
+	for (auto& a : s_attached) {
+		if (a.block[0] && a.index != index) continue;
+		a.index = index;
+		snprintf(a.block,sizeof a.block,"%s",block);
+		if (find(index) >= 0) animstore::requestScriptBlock(block);
+		break;
+	}
+}
+
 int request(int pedIndex) {
+	for (const auto& a : s_attached) {
+		if (!a.block[0]) break;
+		if (a.index == pedIndex) { animstore::requestScriptBlock(a.block); break; }
+	}
 	const int have = find(pedIndex);
 	if (have >= 0) {
 		s_models[have].refs++;
@@ -497,6 +559,8 @@ void release(int h) {
 	if (m && m->refs) {
 		m->refs--;
 		m->lastUse = s_frame;
+		// Scene-only assets have no street users after the last instance.
+		if (!m->refs && m->pedIndex<0) freeModel(*m);
 	}
 }
 
@@ -577,19 +641,33 @@ static inline void mult4x3(const s32* m) {
 	for (int k = 0; k < 12; k++) MATRIX_MULT4x3 = m[k];
 }
 
-int draw(const Model& m, const s32* world) {
+int draw(const Model& m, const s32* world, int opacity, const uint8_t* remap) {
+	// Patch only the retiring instance. callList waits for FIFO DMA, so a
+	// second actor sharing the same model can use the restored list immediately.
+	u32 saved[MAX_PATCH];
+	if (opacity < 31) for (int i=0; i<m.numPatch; ++i) {
+		u32* word = m.segs[m.patchSeg[i]].list + m.polygonAt[i];
+		saved[i] = *word;
+		*word = (*word & ~(POLY_ALPHA(31) | POLY_ID(63))) | POLY_ALPHA(opacity) | POLY_ID(4);
+		DC_FlushRange(word,4);
+	}
 	int tris = 0;
 	for (int s = 0; s < m.numSegs; s++) {
 		const Segment& seg = m.segs[s];
 		// slot = entity * world[node] * invBone (GE: current = M * current)
 		for (int k = 0; k < seg.numBones; k++) {
 			MATRIX_RESTORE = SLOT_ENTITY;
-			mult4x3(world + seg.node[k] * 12);
+			mult4x3(world + (remap ? remap[seg.node[k]] : seg.node[k]) * 12);
 			mult4x3(m.skel->invBone + seg.node[k] * 12);
 			MATRIX_STORE = SLOT_TOP - k;
 		}
 		gx::callList(seg.list);
 		tris += seg.tris;
+	}
+	if (opacity < 31) for (int i=0; i<m.numPatch; ++i) {
+		u32* word = m.segs[m.patchSeg[i]].list + m.polygonAt[i];
+		*word = saved[i];
+		DC_FlushRange(word,4);
 	}
 	return tris;
 }

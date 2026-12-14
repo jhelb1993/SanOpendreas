@@ -512,7 +512,8 @@ static int convert(context *ctx, int sec, const char *entry, const uint8_t *raw,
         opts.rigid_skin = setting_bool(ctx, sec, "model", entry, "rigid_skin", 0);
         char method[32];
         if (setting_string(ctx, sec, "model", entry, "decimate", method, sizeof method))
-            opts.decimate = !strcmp(method, "qem") ? 1 : !strcmp(method, "wedge") ? 2 : 0;
+            opts.decimate = !strcmp(method, "qem") ? 1 : !strcmp(method, "wedge") ? 2 :
+                            !strcmp(method, "rigid") ? 3 : 0;
         const char **drops = NULL;
         if (!strings(ctx, setting(ctx, sec, "model", entry, "drop_frames"),
                      &drops, &opts.drop_count)) return 0;
@@ -1074,6 +1075,18 @@ static int convert_audio(context *ctx, int sec, int streams, int radio) {
                 .volume = volume, .max_seconds = maximum, .loop = -1};
             uint16_t sounds = 0;
             ok = dsbk_convert(raw, bytes, &opts, &result, &result_size, &sounds);
+        }
+        if (ok && streams && !strcmp(packname, "beats") && bytes >= 8000) {
+            // Original tBeatInfo rows end at the first negative time.
+            uint8_t beat[8 + 8000] = {'D','B','E','T',1,0,0,0};
+            audio_decrypt(raw, 8000, offset, beat + 8);
+            unsigned n = 0;
+            while (n < 1000 && !(beat[8 + n * 8 + 3] & 128)) ++n;
+            beat[6] = (uint8_t)n;
+            beat[7] = (uint8_t)(n >> 8);
+            snprintf(path, sizeof path, "audio/streams/%zu.dbet", i);
+            ok = write_asset(ctx, path, beat, 8 + n * 8);
+            if (!ok) free(result);
         }
         free(raw);
         if (!ok) {

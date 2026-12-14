@@ -170,6 +170,7 @@ int worldplan_instances(const ipl_instance *text, size_t text_count,
                      p->transform[6], out->rotation);
         out->is_lod = (uint8_t)is_lod;
         out->area = (uint8_t)p->area;
+        out->ipl = 0;
     }
     free(linked);
     *output = results;

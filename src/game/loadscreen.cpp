@@ -52,7 +52,7 @@ static constexpr u32 FADE_VBLANKS = 15;      // fade in/out (~0.25s)
 static constexpr u32 WORK_US = 10000;
 static const sprite::RGBA BAR_COLOR{ 225, 225, 225, 255 }; // HUD_COLOUR_LIGHT_GRAY
 
-enum class Phase : uint8_t { FADE_IN, LOADING, HOLD, FADE_OUT };
+enum class Phase : uint8_t { FADE_IN, LOADING, HOLD, FADE_OUT, CAST };
 enum class Mode : uint8_t { TITLE, LOAD, PROLOGUE };
 
 static tex::Texture* s_splash;
@@ -99,10 +99,6 @@ static bool jobCacheModels() {
 		hud::log("gta3.dspk: seek cache unavailable");
 	return true;
 }
-static bool jobOpenCutsceneModels() {
-	streaming::g_cutscene.open("game:/models/cutscene.dspk");
-	return true;
-}
 // gta3's TOC is 256 KB: only a sparse index is built, 16 KB per slice
 static bool jobIndexModels() { return !streaming::g_models.isOpen() || streaming::g_models.indexStep(16); }
 static bool jobOpenInteriors() {
@@ -140,21 +136,66 @@ static bool jobSky() {
 	return true;
 }
 static bool jobWeather() { weather::init(); return true; }
-static bool jobWorld() { return world::initStep(); }   // open world.dwld + LoadScene around the player
 static bool jobCol() {                                 // collision index + records around the player
 	if (!col::initStep()) return false;
 	if (!cutscene::originalReady()) player::placeOnGround();
 	return true;
 }
 static bool jobMissions() { missions::init(); return true; }
+// Stock text IPLs keep grge in the final 4 KiB. Read one tail per job slice.
+static unsigned s_garageFile;
+static bool jobGarages() {
+	static const char* const paths[] = {
+		"la/lae", "la/lae2", "la/lahills", "la/lan", "la/las", "la/las2", "la/law2", "la/lawn",
+		"sf/sfe", "sf/sfs", "sf/sfse", "sf/sfw", "vegas/vegase", "vegas/vegasn", "vegas/vegass", "vegas/vegasw",
+		"country/countn2", "country/countrye", "country/countryn", "country/countrys"
+	};
+	auto& garages = scm_host::garages();
+	if (!s_garageFile) garages.count = 0;
+	char path[64];
+	snprintf(path, sizeof path, "game:/data/maps/%s.ipl", paths[s_garageFile++]);
+	if (auto* f = fopen(path, "rb")) {
+		mem::Scratch scratch;
+		auto* buf = (char*)scratch.alloc(4097);
+		if (buf && !fseek(f, 0, SEEK_END)) {
+			const long length = ftell(f);
+			if (length > 0 && !fseek(f, length > 4096 ? length - 4096 : 0, SEEK_SET)) {
+				buf[fread(buf, 1, 4096, f)] = 0;
+				garages.parse(buf);
+			}
+		}
+		fclose(f);
+	}
+	if (s_garageFile < sizeof paths / sizeof paths[0]) return false;
+	hud::log("IPL garages: %d", garages.count);
+	return true;
+}
 static bool jobScm() { scm_host::init(); return true; }
+static bool jobEvents() {
+	static int batch;
+	mem::Scratch scratch;
+	auto& vm = scm_host::vm();
+	if (!vm.indexEventBatch(batch,(uint8_t*)scratch.alloc(2048),2048)) {
+		vm.events.reset();
+		batch = 0;
+		return true;
+	}
+	if (++batch < 11) return false;
+	batch = 0;
+	return true;
+}
+static bool jobPickups() {
+	mem::Scratch scratch;
+	scm_host::vm().indexPickups((uint8_t*)scratch.alloc(3500), 3500);
+	return true;
+}
 static bool jobPrologueText() {
-	if (missions::newGame() && !TheText.loadMission("game:/text/american.gxt", "INTRO1"))
+	if (cutscene::enabled() && missions::newGame() && !TheText.loadMission("game:/text/american.gxt", "INTRO1"))
 		hud::log("cutscene: INTRO1 text unavailable");
 	return true;
 }
 static bool jobCutscene() {
-	if (missions::newGame()) {
+	if (cutscene::enabled() && missions::newGame()) {
 		if (cutscene::preloadOriginal("prolog1")) {
 			cutscene::queueNext("prolog3", 0);
 			world::setArea(cutscene::sceneArea());
@@ -167,7 +208,11 @@ static bool jobCutscene() {
 	}
 	return true;
 }
-static bool jobVehicles() { veh::init(); return vehdata::initStep(); }   // vehicles.dveh tables
+static bool jobVehicles() {
+	veh::init();
+	return vehdata::initStep();
+}
+static bool jobTracks() { veh::loadTracks(); return true; }
 static bool jobPeds() { return peds::initStep(); }        // peds.dped, first ped models, start-of-game crowd
 static bool jobCutsceneActors() { return cutscene::preloadActorsStep(); }
 static bool jobCutsceneVehicles() { return cutscene::preloadVehiclesStep(); }
@@ -186,7 +231,6 @@ static bool (*const s_jobs[])() = {
 	jobOpenModels,
 	jobCacheModels,
 	jobIndexModels,
-	jobOpenCutsceneModels,
 	jobOpenInteriors,
 	jobCacheInteriors,
 	jobIndexInteriors,
@@ -202,19 +246,25 @@ static bool (*const s_jobs[])() = {
 	jobZones,
 	jobEntryExits,
 	jobScm,       // saved globals need the script header before missions::init
+	jobGarages,
+	jobEvents,
+	jobPickups,
 	jobMissions,
 	jobPrologueText,
 	jobCutscene,
 	jobRadar,
-	jobWorld,
+	jobAudio,     // reserve pinned samples and the stream ring before map caches fill STREAM
+	world::openIndex,
+	col::initIndex, // reserve both contiguous tables before map display lists fragment STREAM
+	world::initStep,
 	jobCol,
-	jobVehicles,
+	jobVehicles, vehdata::indexModelsStep, jobTracks,
 	jobPeds,
-	jobCutsceneActors,
-	jobCutsceneVehicles,
-	jobAudio,
-	jobReport,
 };
+static bool (*const s_castJobs[])() = {
+	jobCutsceneActors, jobCutsceneVehicles, jobReport,
+};
+static constexpr int NUM_CAST_JOBS = sizeof(s_castJobs) / sizeof(s_castJobs[0]);
 static constexpr int NUM_JOBS = sizeof(s_jobs) / sizeof(s_jobs[0]);
 static bool jobNextScene() {
 	char next[20];
@@ -241,7 +291,8 @@ static bool jobNextCol() {
 	return col::preloadAreaStep(player::g.x, player::g.y, player::g.z) || ++s_transitionWait > 300;
 }
 static bool (*const s_prologueJobs[])() = {
-	jobNextScene, jobNextWorld, jobNextCol, jobCutsceneActors, jobCutsceneVehicles
+	// A new area has an empty map cache. Load the fixed cast before filling it.
+	jobNextScene, jobCutsceneActors, jobCutsceneVehicles, jobNextWorld, jobNextCol
 };
 static constexpr int NUM_PROLOGUE_JOBS = sizeof(s_prologueJobs) / sizeof(s_prologueJobs[0]);
 
@@ -260,6 +311,7 @@ void begin() {
 	s_splash = nullptr;
 	s_phase = Phase::FADE_IN;
 	s_step = 0;
+	s_garageFile = 0;
 	s_progress = 0.0f;
 	s_t0 = timing::vblanks();
 }
@@ -288,11 +340,14 @@ bool update() {
 	// run jobs until this frame's budget is spent (at least one slice/frame)
 	const u32 start = timing::ticks();
 	const bool prologue = s_mode == Mode::PROLOGUE;
-	const int count = prologue ? NUM_PROLOGUE_JOBS : NUM_JOBS;
+	const bool cast = s_phase == Phase::CAST;
+	const auto* jobs = cast ? s_castJobs : prologue ? s_prologueJobs : s_jobs;
+	const int count = cast ? NUM_CAST_JOBS : prologue ? NUM_PROLOGUE_JOBS : NUM_JOBS;
 	while (s_step < count) {
-		if ((prologue ? s_prologueJobs : s_jobs)[s_step]()) s_step++;
+		if (jobs[s_step]()) s_step++;
 		if (timing::usSince(start) >= WORK_US) break;
 	}
+	if (cast) return s_step == count;
 	if (s_phase == Phase::FADE_IN && now - s_t0 >= FADE_VBLANKS)
 		s_phase = Phase::LOADING;
 
@@ -306,7 +361,17 @@ bool update() {
 		s_phase = Phase::FADE_OUT;
 		s_fadeT0 = now;
 	}
-	return s_phase == Phase::FADE_OUT && now - s_fadeT0 >= FADE_VBLANKS;
+	if (s_phase != Phase::FADE_OUT || now - s_fadeT0 < FADE_VBLANKS) return false;
+	if (prologue) return true;
+	if (!cutscene::originalReady()) return jobReport();
+
+	// The loading tune holds two large STREAM blocks until fade-out.
+	// Give them back before requesting the airport cast and taxi. Keep
+	// rendering black and servicing uploads while those jobs run.
+	end();
+	s_phase = Phase::CAST;
+	s_step = 0;
+	return false;
 }
 
 // CSprite2d::DrawBarChart: filled part in `color`, rest in color/2, black border
@@ -343,6 +408,7 @@ void draw() {
 }
 
 void end() {
+	if (s_phase == Phase::CAST) return; // already released at fade-out
 	tex::unload(s_splash);
 	s_splash = nullptr;
 	sfx::tuneStop();

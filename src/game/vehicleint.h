@@ -78,6 +78,7 @@ struct Car {
 	q sphR[NUM_SPH];
 	// driver input
 	Controls pad;
+	float goalX, goalY, goalSpeed;
 	// contact of the step: strongest impulse (per unit mass) and where
 	q impactJ;
 	V impactRel;
@@ -88,9 +89,19 @@ struct Car {
 	// heli / plane
 	q rotorSpeed, rotorAngle, propAngle;
 	// train (kinematic on a tracks.dat loop)
+	int16_t alarmTicks; // -1 armed, positive while sounding
+	uint8_t roadblock;
+	uint16_t blockGeneration;
+	bool anchored, stationStops;
+	uint8_t stationWait;
+	bool ambientTrain;
 	int8_t track;
+	uint8_t locomotive, carriageNumber; // vehicle index + 1, zero for an independent train
+	scm::TrainControl train;
 	float trackDist, trackSpeed;
 	int16_t roadFrom, roadTo, roadNext;
+	scm::RouteRandom routeRandom;
+	q aiTraction;
 	TrafficRoute route;
 	uint32_t trafficBorn;
 	uint16_t trafficOffscreen;
@@ -116,12 +127,13 @@ extern u32 g_colTicks;                  // collision query ticks (wheel lines + 
 void physSetup(Car& c);                 // after the model is ready: lines, spheres, handling, ground
 void physStep(Car& c);                  // one 60 Hz step
 void physPair(Car& a, Car& b);          // vehicle vs vehicle
+bool trainApproach(float x, float y, float z, int& track, float& dist, float pos[3]);
 void physPlace(Car& c);                 // drop onto the ground / water / track
 void publish(Car& c);                   // fixed -> Vehicle floats
 void pull(Car& c);                      // Vehicle floats (pos / axes / moveSpeed) -> fixed
 void hullDraw(const Car& c, float lean[2]);   // bike lean pivot (model z, angle)
 // vehicle.cpp
-void vehicleDamage(Car& c);
+void vehicleDamage(Car& c, int source = -1);
 void controlsIdle(Car& c);
 
 }

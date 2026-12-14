@@ -3,6 +3,7 @@
 #include "dff.h"
 #include "ide.h"
 #include "img.h"
+#include "../../src/game/scm_ipl.h"
 #include "ipl.h"
 #include "worldcol.h"
 #include "worldpack.h"
@@ -353,6 +354,34 @@ static int load_ipls(build_state *state, const worldbuild_options *options) {
         free(streams);
         free(planned);
     }
+    // Standalone binary IPLs are selected by SCM instead of gta.dat.
+    static const char *const names[] = {SCM_IPL_NAMES};
+    for (unsigned i = 0; i < SCM_IPL_COUNT && ok; ++i) {
+        char file[32];
+        snprintf(file, sizeof file, "%s.ipl", names[i]);
+        img_entry entry;
+        int pack;
+        if (!worldplan_resolve(file, state->main, state->main_count,
+                               state->interior, state->interior_count,
+                               &entry, &pack)) continue;
+        uint8_t *data = malloc(entry.size);
+        ipl_instance *raw = NULL;
+        worldplan_instance *planned = NULL;
+        size_t n = 0, count = 0;
+        uint32_t skipped[3];
+        ok = data && read_archive(options, (uint32_t)pack, entry.offset, entry.size, data) &&
+             ipl_parse_binary(data, entry.size, &raw, &n) &&
+             worldplan_instances(raw, n, NULL, 0, models, state->object_count,
+                                 options->use_bounds ? options->bounds : NULL,
+                                 options->keep_lods, &planned, &count, skipped);
+        if (ok) {
+            for (size_t j = 0; j < count; ++j) planned[j].ipl = (uint8_t)(1u << i);
+            ok = append_instances(state, planned, count);
+        }
+        free(planned);
+        free(raw);
+        free(data);
+    }
     free(models);
     return ok;
 }
@@ -368,17 +397,59 @@ static size_t model_index(const build_state *state, int32_t id) {
            low : state->id_count;
 }
 
+static uint32_t scm_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+// CTheScripts::ReadObjectNamesFromScript. Mission props need model records
+// even when they have no placement in any IPL. The script is optional.
+static size_t append_script_models(build_state *state, const uint8_t *data,
+                                   size_t size, size_t count) {
+    if (!data || size < 20 || data[7] != 's') return count;
+    size_t seg = scm_u32(data + 3);
+    if (seg < 8 || seg > size - 12) return count;
+    size_t end = scm_u32(data + seg + 3), names = scm_u32(data + seg + 8);
+    if (end > size || end < seg + 12 || names > (end - seg - 12) / 24)
+        return count;
+    for (size_t i = 0; i < state->object_count; ++i) {
+        const worldplan_object *obj = &state->objects[i].value;
+        for (size_t j = 1; j < names; ++j) {
+            const uint8_t *name = data + seg + 12 + j * 24;
+            size_t k = 0;
+            while (k < 24 && name[k] && tolower(name[k]) ==
+                   tolower((unsigned char)obj->name[k])) ++k;
+            if (!k || (k < 24 && name[k]) || obj->name[k]) continue;
+            char file[29];
+            img_entry found;
+            int pack;
+            memcpy(file, obj->name, k);
+            memcpy(file + k, ".dff", 5);
+            if (worldplan_resolve(file, state->main, state->main_count,
+                                  state->interior, state->interior_count,
+                                  &found, &pack))
+                state->ids[count++] = obj->id;
+            break;
+        }
+    }
+    return count;
+}
+
 static int plan_tables(build_state *state, const worldbuild_options *options) {
-    if (state->instance_count > SIZE_MAX / sizeof *state->ids) return 0;
-    state->ids = state->instance_count ?
-        malloc(state->instance_count * sizeof *state->ids) : NULL;
-    if (state->instance_count && !state->ids) return 0;
+    if (state->instance_count > SIZE_MAX / sizeof *state->ids ||
+        state->object_count > SIZE_MAX / sizeof *state->ids - state->instance_count) return 0;
+    size_t capacity = state->instance_count + state->object_count;
+    state->ids = capacity ? malloc(capacity * sizeof *state->ids) : NULL;
+    if (capacity && !state->ids) return 0;
     for (size_t i = 0; i < state->instance_count; ++i)
         state->ids[i] = state->instances[i].model;
-    if (state->instance_count > 1)
-        qsort(state->ids, state->instance_count,
-              sizeof *state->ids, compare_id);
-    for (size_t i = 0; i < state->instance_count; ++i)
+    uint8_t *script = NULL;
+    size_t size = 0, count = state->instance_count;
+    if (load_file(options, "data/script/main.scm", &script, &size))
+        count = append_script_models(state, script, size, count);
+    free(script);
+    if (count > 1) qsort(state->ids, count, sizeof *state->ids, compare_id);
+    for (size_t i = 0; i < count; ++i)
         if (!state->id_count ||
             state->ids[i] != state->ids[state->id_count - 1])
             state->ids[state->id_count++] = state->ids[i];
@@ -468,6 +539,7 @@ static int plan_sectors(build_state *state, const worldbuild_options *options) {
         record->linked = linked < state->id_count ?
                          (uint16_t)linked : UINT16_MAX;
         record->area = instance->area;
+        record->ipl = instance->ipl;
     }
     return 1;
 }

@@ -4,6 +4,7 @@
 
 #include "engine/hash.h"
 #include "game/animstore.h"
+#include "game/scriptanim.h"
 #include "mem/mem.h"
 
 namespace pedanim {
@@ -137,11 +138,13 @@ void advance(Set& s, const anim::Skeleton* skel, int dt60) {
 	s.rootY = dy / 4096.0f;
 }
 
-void evaluate(Set& s, const anim::Skeleton* skel, s32* world) {
+void evaluate(Set& s, const anim::Skeleton* skel, s32* world, scriptanim::Track* track) {
 	mem::Scratch scratch;
-	anim::Local* locals = (anim::Local*)scratch.alloc(sizeof(anim::Local) * SLOTS * skel->numBones);
-	const anim::Local* ptrs[SLOTS];
-	s32 w[SLOTS];
+	const bool scripted = track && track->active();
+	anim::Local* locals = scripted && track->fullWeight() ? nullptr :
+	    (anim::Local*)scratch.alloc(sizeof(anim::Local) * SLOTS * skel->numBones);
+	anim::Local* ptrs[SLOTS + 1];
+	s32 w[SLOTS + 1];
 	int n = 0;
 	for (int i = 0; locals && i < SLOTS; i++) {
 		Slot& sl = s.slots[i];
@@ -152,7 +155,8 @@ void evaluate(Set& s, const anim::Skeleton* skel, s32* world) {
 		w[n] = (s32)(sl.weight * 4096.0f + 0.5f);
 		n++;
 	}
-	anim::blendWorld(skel, ptrs, w, n, world);
+	if (scripted) track->blend(skel, ptrs, w, n, world);
+	else anim::blendWorld(skel, ptrs, w, n, world);
 }
 
 static Set* s_cur;

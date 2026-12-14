@@ -24,9 +24,11 @@ static constexpr u32 UPLOAD_BYTES = 16 * 1024;   // per vblank, after world::vbl
 static constexpr uint16_t NONE = 0xFFFF;
 
 // CVehicleModelInfo::ms_vehicleColourTable placeholders (material colours the
-// game replaces): primary / secondary body colour and the four light slots
+// game replaces): four body colours and the four light slots
 static constexpr u16 COL_PRIMARY = 7 | 31 << 5;                 // 60,255,0
 static constexpr u16 COL_SECONDARY = 31 | 21 << 10;             // 255,0,175
+static constexpr u16 COL_THIRD = 31 << 5 | 31 << 10;          // 0,255,255
+static constexpr u16 COL_FOURTH = 31 | 31 << 10;              // 255,0,255
 static constexpr u16 COL_LIGHT_FL = 31 | 21 << 5;               // 255,175,0
 static constexpr u16 COL_LIGHT_FR = 31 << 5 | 25 << 10;         // 0,255,200
 static constexpr u16 COL_LIGHT_RL = 23 | 31 << 5;               // 185,255,0
@@ -271,7 +273,9 @@ static inline u32 difAmb(u16 c) {
 static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 	const u32 cap = geo.h->numIndices * 8 + geo.h->numMaterials * 10 + 8;
 	mem::Scratch scratch;
-	u32* buf = (u32*)scratch.alloc(cap * 4);
+	// Store the original alpha and word offset after the DMA payload.
+	const u32 metadata=geo.h->numMaterials+1;
+	u32* buf = (u32*)scratch.alloc((cap+metadata)*4);
 	if (!buf) return false;
 	gx::ListBuilder dl(buf, cap);
 	gx::VertexState previous;
@@ -285,12 +289,17 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 		const int alpha = mat.alpha >= 248 ? 31 : (mat.alpha >> 3) | 1;
 		dl.cmd(gx::CMD_POLYGON_ATTR, POLY_ALPHA(alpha) | POLY_CULL_BACK | POLY_FOG | POLY_FORMAT_LIGHT0 |
 		                                 (alpha < 31 ? POLY_ID(3) : 0));
+		buf[cap+mi]=((u32)alpha<<24)|(dl.words()-1);
 		dl.cmd(gx::CMD_TEXIMAGE_PARAM, te ? te->param : 0);
 		if (te && te->hasPal) dl.cmd(gx::CMD_PLTT_BASE, te->pal);
 		u16 col = mat.color;
 		uint8_t kind = 0;
 		if (col == COL_PRIMARY) kind = PATCH_PRIMARY;
 		else if (col == COL_SECONDARY) kind = PATCH_SECONDARY;
+		else if (col == COL_THIRD || col == COL_FOURTH) {
+			kind = col == COL_THIRD ? PATCH_THIRD : PATCH_FOURTH;
+			m.extraPaint = true;
+		}
 		else if (col == COL_LIGHT_FL || col == COL_LIGHT_FR) kind = PATCH_LIGHT_FRONT;
 		else if (col == COL_LIGHT_RL || col == COL_LIGHT_RR) kind = PATCH_LIGHT_REAR;
 		if (kind) col = 0x6318;   // grey until setColours
@@ -342,13 +351,16 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 	}
 	const u32 n = dl.finish();
 	if (!n) return false;
-	p.list = (u32*)mem::alloc(n * 4, mem::TAG_MODEL);
-	if (!p.list && world::releaseRam(n * 4)) p.list = (u32*)mem::alloc(n * 4, mem::TAG_MODEL);
+	const u32 bytes=(n+metadata)*4;
+	p.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+	if (!p.list && world::releaseRam(bytes)) p.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
 	if (!p.list) return false;
 	memcpy(p.list, buf, n * 4);
+	buf[cap+metadata-1]=0;
+	memcpy(p.list+n,buf+cap,metadata*4);
 	gx::flushList(p.list);
 	p.tris = (uint16_t)tris;
-	m.listBytes += n * 4;
+	m.listBytes += bytes;
 	return true;
 }
 
@@ -512,6 +524,9 @@ static bool finishLoad(Model& m) {
 		for (int f = at.frame; f >= 0 && f < nf; f = view->frames[f].parent) {
 			Variant v;
 			bool dummy;
+			const char* name = sf[f].name;
+			if (!strncmp(name,"extra",5) && name[5]>='1' && name[5]<='6' && !name[6])
+				p.extra = 1u << (name[5]-'1');
 			const Comp c = classify(sf[f].name, v, dummy);
 			if (dummy) {
 				if (c != COMP_NONE && hinge < 0 && (comp == COMP_NONE || comp == c)) { hinge = f; if (comp == COMP_NONE) comp = c; }
@@ -530,7 +545,10 @@ static bool finishLoad(Model& m) {
 		Vis vis = VIS_ALWAYS;
 		for (int f = at.frame, n = 0; !moving && comp != COMP_WHEEL && f >= 0 && f < nf && n < 2; f = view->frames[f].parent) {
 			Vis fv;
-			const Anim an = animOf(sf[f].name, fv);
+			Anim an = animOf(sf[f].name, fv);
+			const int id=m.info.modelId;
+			if ((id==406 || id==443 || id==486 || id==525 || id==530 || id==592) &&
+			    !strcasecmp(sf[f].name,"misc_a")) an=ANIM_MOVABLE;
 			if (an == ANIM_NONE) continue;
 			if (fv != VIS_ALWAYS) vis = fv;
 			animF[n] = f;
@@ -653,6 +671,8 @@ void release(int h) {
 	if (m && m->refs) {
 		m->refs--;
 		m->lastUse = s_frame;
+		// Scene-only assets have no street users after the last instance.
+		if (!m->refs && m->cutsceneName[0]) freeModel(*m);
 	}
 }
 
@@ -696,9 +716,26 @@ void update() {
 	s_stats.texVram = vram;
 }
 
-void setColours(Model& m, u16 prim, u16 sec, bool lightsOn) {
+// callList waits for FIFO DMA. Restore shared lists immediately after each faded draw.
+void setOpacity(Model& m,unsigned alpha) {
+	for (int i=0;i<m.numParts;++i) {
+		u32* list=m.parts[i].list;
+		for (const u32* p=list+1+list[0];*p;++p) {
+			auto& attr=list[*p&0xffffff];
+			const unsigned base=*p>>24;
+			const unsigned level=(base*alpha+254)/255;
+			attr=(attr&~(POLY_ALPHA(31)|POLY_ID(63))) | POLY_ALPHA(level) | (level<31 ? POLY_ID(3) : 0);
+			DC_FlushRange(&attr,4);
+		}
+	}
+}
+
+void setColours(Model& m, u16 prim, u16 sec, bool lightsOn, u16 third, u16 fourth) {
 	const uint8_t lights = lightsOn ? 1 : 0;
-	if (prim == m.curPrim && sec == m.curSec && lights == m.curLights) return;
+	if (prim == m.curPrim && sec == m.curSec && lights == m.curLights &&
+	    third == m.curThird && fourth == m.curFourth) return;
+	m.curThird = third;
+	m.curFourth = fourth;
 	m.curPrim = prim;
 	m.curSec = sec;
 	m.curLights = lights;
@@ -709,6 +746,8 @@ void setColours(Model& m, u16 prim, u16 sec, bool lightsOn) {
 			switch (p.patchKind[k]) {
 			case PATCH_PRIMARY: c = prim; break;
 			case PATCH_SECONDARY: c = sec; break;
+			case PATCH_THIRD: c = third; break;
+			case PATCH_FOURTH: c = fourth; break;
 			default: c = lightsOn ? 0x7FFF : 0x4210; break;
 			}
 			u32* w = p.list + p.patchAt[k];

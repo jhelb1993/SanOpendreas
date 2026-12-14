@@ -26,7 +26,7 @@ constexpr int MAX_PARTS = 40;
 constexpr int MAX_PATCH = 8;
 
 enum Variant : uint8_t { VAR_ANY, VAR_OK, VAR_DAM };
-enum Patch : uint8_t { PATCH_PRIMARY = 1, PATCH_SECONDARY, PATCH_LIGHT_FRONT, PATCH_LIGHT_REAR };
+enum Patch : uint8_t { PATCH_PRIMARY = 1, PATCH_SECONDARY, PATCH_THIRD, PATCH_FOURTH, PATCH_LIGHT_FRONT, PATCH_LIGHT_REAR };
 
 // Frames that move on their own (CBike forks / handlebars / wheels,
 // CHeli rotors, CPlane / CBoat propellers and control surfaces): the part is
@@ -38,6 +38,7 @@ enum Anim : uint8_t {
 	ANIM_PROP,                      // about y: propellers (moving_prop*, static_prop*)
 	ANIM_RUDDER, ANIM_ELEVATOR,     // about z / x: yaw / pitch input
 	ANIM_AILERON_L, ANIM_AILERON_R, // about x: roll input
+	ANIM_MOVABLE, // misc_a, controlled by SCM 08A4
 };
 // moving_* blurred discs show while the rotor / prop is fast, static_* while slow
 enum Vis : uint8_t { VIS_ALWAYS, VIS_FAST, VIS_SLOW };
@@ -48,7 +49,7 @@ struct Part {
 	uint16_t tris;
 	uint8_t comp, variant;
 	int8_t hinge;               // frame index of the component's *_dummy (rotation pivot), -1 = static
-	uint8_t numPatch, wheel, vis;
+	uint8_t numPatch, wheel, vis, extra;
 	uint8_t anim1, anim2;       // Anim of the outer / inner animated frame
 	int8_t m1, m2;              // animM slots: model space matrix of anim frame 1, anim frame 2 in frame 1
 	s32 below[12];              // part frame -> hinge / inner anim frame (or model space), GX 4x3 rows
@@ -92,7 +93,8 @@ struct Model {
 	uint32_t listBytes;
 	uint32_t lastUse;
 	// colours currently patched into the lists
-	u16 curPrim, curSec;
+	u16 curPrim, curSec, curThird, curFourth;
+	bool extraPaint;
 	uint8_t curLights;
 	uint16_t numTex;
 	uint16_t tex[24];           // texture cache entries this model references
@@ -140,7 +142,8 @@ void update();
 void vblank();
 
 // Writes the instance colours into the lists (only when they change).
-void setColours(Model& m, u16 prim, u16 sec, bool lightsOn);
+void setOpacity(Model& m, unsigned alpha);
+void setColours(Model& m, u16 prim, u16 sec, bool lightsOn, u16 third=0, u16 fourth=0);
 
 struct Stats { uint16_t models, ready, textures, texFailed; uint32_t listBytes, texVram, loads; };
 const Stats& stats();

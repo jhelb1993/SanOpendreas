@@ -7,9 +7,11 @@ namespace sprite {
 // later primitives always win the depth test on the same layer.
 static int s_z16;   // depth step in v16 units (per-quad decrement)
 static u8 s_alpha;
+static bool s_overlay;
 static int s_bound; // last glBindTexture id; binds reconfigure VRAM banks (costly)
 
 void beginFrame() {
+	s_overlay = false;
 	s_z16 = 0;
 	s_alpha = 31;
 	s_bound = -1;
@@ -18,6 +20,13 @@ void beginFrame() {
 	glMatrixMode(GL_MODELVIEW);
 	glLoadIdentity();
 	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
+}
+
+void beginOverlay() {
+	beginFrame();
+	s_overlay = true;
+	// Keep all 64 commands plus the SCM fade behind native transition fades.
+	s_z16 = 288; // also reserve the four crosshair strokes
 }
 
 void alpha(u8 a) { s_alpha = a > 31 ? 31 : a; }
@@ -44,7 +53,8 @@ static inline v16 ny(int y8) { return (v16)((1920 - y8) * 32 / 15); }
 
 static void quad(const Rect& rt, float u1, float v1, float u2, float v2, u16 c) {
 	s_z16 -= 4; // -z is forward here (~0.001 in f32 terms)
-	glPolyFmt(POLY_ALPHA(s_alpha) | POLY_CULL_NONE);
+	const int id = s_overlay ? 1 + (s_z16 / 4) % 62 : 0;
+	glPolyFmt(POLY_ALPHA(s_alpha) | POLY_CULL_NONE | POLY_ID(id));
 	glColor(c);
 	glBegin(GL_QUADS);
 	glTexCoord2t16((t16)(u1 * 4096), (t16)(v1 * 4096)); glVertex3v16(nx((int)(rt.left * 8)), ny((int)(rt.bottom * 8)), (v16)s_z16);
@@ -58,7 +68,32 @@ void draw(const tex::Texture* t, const Rect& rt, RGBA color) {
 	if (!t) return;
 	bind(t->id);
 	// v=0 is the first texel row in memory = the image top on DS
-	quad(rt, 0, 1, 1, 0, rgb(color));
+	if (s_overlay) quad(rt, 0, t->h / 256.f, t->w / 256.f, 0, rgb(color));
+	else quad(rt, 0, 1, 1, 0, rgb(color));
+}
+
+void drawRotated(const tex::Texture* t,const Rect& r,RGBA colour,float degrees) {
+	// Rotate signed corners about the centre in virtual pixels, before the
+	// unequal X/Y scaling to NDC. Positive angles turn clockwise on screen.
+	const int angle=int(degrees*(32768.f/360.f));
+	const int s=sinLerp(angle), c=cosLerp(angle);
+	const int x=int((r.left+r.right)*4), y=int((r.top+r.bottom)*4);
+	const int w=int((r.right-r.left)*4), h=int((r.bottom-r.top)*4);
+	const int wx=w*c/4096, wy=w*s/4096, hx=-h*s/4096, hy=h*c/4096;
+	const int xs[]={x-wx+hx,x+wx+hx,x+wx-hx,x-wx-hx};
+	const int ys[]={y-wy+hy,y+wy+hy,y+wy-hy,y-wy-hy};
+	for (int i=0;i<4;++i)
+		if (xs[i]<-17920 || xs[i]>=23040 || ys[i]<-13439 || ys[i]>17279) return;
+	bind(t->id);
+	s_z16-=4;
+	glPolyFmt(POLY_ALPHA(s_alpha)|POLY_CULL_NONE|POLY_ID(1+(s_z16/4)%62));
+	glColor(rgb(colour));
+	glBegin(GL_QUADS);
+	for (int i=0;i<4;++i) {
+		glTexCoord2t16((i==1 || i==2) ? t->w*16 : 0,i<2 ? t->h*16 : 0);
+		glVertex3v16(nx(xs[i]),ny(ys[i]),s_z16);
+	}
+	glEnd();
 }
 
 void drawUV(const tex::Texture* t, const Rect& rt, float u1, float v1, float u2, float v2, RGBA color) {

@@ -1,16 +1,35 @@
 #pragma once
 
+#include "game/vehicle_types.h"
+#include "game/scm_rules.h"
+#include "game/scm_restart.h"
+#include "game/scm_garages.h"
+#include "game/scm_camera.h"
+#include "game/scm_dialogue.h"
+#include "game/scm_objects.h"
+#include "game/scm_groups.h"
+#include "game/scm_menu.h"
+#include "game/scm_text.h"
+#include "game/scm_clothes.h"
+#include "game/scm_searchlights.h"
+#include "game/scm_effects.h"
+#include "game/scm_events.h"
+#include "game/scm_pickups.h"
+#include "game/scm_hud.h"
+#include "game/scm_sprites.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
-// Complete compact GTA San Andreas SCM bytecode virtual machine (CTheScripts +
+namespace peddata { struct Zone; }
+
+// Compact GTA San Andreas SCM bytecode virtual machine (CTheScripts +
 // CRunningScript + CStreamedScripts, third_party/gta-reversed/source/game_sa/Scripts/).
 // Supports main.scm (paged LRU cache) + script.img (VER2 streamed scripts),
 // 32 threads, 44 KB globals, all 20 SA parameter/array/string encodings,
-// 230+ core gameplay opcode implementations, and a 5.2 KB ROM parameter-metadata
-// table covering all 2,637 stock SA opcodes (0x0000..0x0A4E) so real main.scm
-// scripts never desynchronize IP. Zero per-opcode dynamic allocation.
+// explicit gameplay handlers, and a 5.2 KB ROM parameter-metadata
+// table for the stock SA range (0x0000..0x0A4E). Metadata fallback consumes
+// arguments without implementing the command. Zero per-opcode dynamic allocation.
 namespace scm {
 
 constexpr int MAX_THREADS = 32;
@@ -59,6 +78,20 @@ union Param {
 	float f;
 };
 
+// Decoded once, including when a sequence records actor -1.
+struct AimOrder {
+	int actor,car,ms,mode;
+	float point[3],offset[3],radius;
+	bool moving,fire;
+	static bool handles(int op) {
+		switch (op) {
+		case 0x0634: case 0x0637: case 0x0667: case 0x0672: case 0x06C2:
+		case 0x0713: case 0x074D: case 0x07A3: case 0x07A5: return true;
+		default: return false;
+		}
+	}
+};
+
 struct Header {
 	bool valid;
 	uint32_t fileSize;
@@ -82,11 +115,21 @@ struct Thread {
 	uint32_t baseIp;          // file offset for relative (negative) jumps
 	uint32_t ip;              // current absolute file/buffer offset
 	uint32_t stack[MAX_STACK_DEPTH];
+	uint16_t recording;
+	uint8_t nextMove;
 	uint8_t stackDepth;
+	uint8_t mainReturns;      // one bit per GOSUB frame for calls into main.scm
+	bool inMain;
+	int8_t codeSlot() const { return inMain ? -1 : streamSlot; }
+	int32_t switchVal, switchRemaining, switchDefault;
+	bool switchHasDefault;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
 	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
 	Param* locals; // inline or mission bank, timers at slots 32 and 33
 	uint32_t localCount;
+	int32_t skipLabel;
+	uint8_t skipDepth;
+	bool skipArmed, skipInMain;
 	uint32_t wakeTimeMs;
 	uint8_t andOrState;       // 0 = none, 1..8 = AND, 21..28 = OR
 	bool active;
@@ -97,6 +140,7 @@ struct Thread {
 	bool usesCleanup;
 	bool deathArrestCheck;
 	bool doneDeathArrest;
+	bool debugEnabled;
 	bool faulted;
 	int32_t sceneSkipIp;
 };
@@ -104,6 +148,7 @@ struct Thread {
 struct Stats {
 	uint32_t commandsExecuted;
 	uint32_t stubbedOpcodes;
+	uint32_t debugCounter;
 	uint32_t ticks;
 	uint32_t pageHits;
 	uint32_t pageMisses;
@@ -114,37 +159,357 @@ struct Stats {
 	uint8_t activeThreads;
 };
 
-// Host bridge implemented by the game runtime (DS / PC / unit-test mock).
-struct Host {
-	virtual ~Host() = default;
+// CDecisionMakerTypes: reduced reaction policies for script-owned actors.
+enum class Reaction : uint8_t { Normal, Passive, Tough, Weak };
 
-	// Player & characters (player handle = 1, script peds = 100+)
+struct Animation {
+	char name[32], block[32];
+	int task, ms;
+	float blend;
+	bool loop, lockX, lockY, hold;
+	bool disableForce, disableLockZ;
+};
+
+struct Fade {
+	uint8_t r{}, g{}, b{}, alpha{}, start{}, target{};
+	uint32_t elapsed{}, duration{};
+	bool active() const { return elapsed < duration; }
+	void begin(uint32_t ms,uint8_t to) {
+		start=alpha;
+		target=to;
+		elapsed=0;
+		duration=ms;
+		if (!ms) alpha=to;
+	}
+};
+
+struct TripSkip {
+	enum Phase : uint8_t { Idle, Offered, Darkening, Loading, Restoring, Waiting, Revealing };
+	Phase phase=Idle;
+	bool afterMission=false, scripted=false, eligible=false;
+	int car=0;
+	float x=0,y=0,z=0,heading=0;
+	uint32_t timer=0;
+};
+
+struct ClockSnapshot {
+	int hour = 0, minute = 0, second = 0, day = 0, month = 0, weekday = 0;
+};
+struct CarSearch {
+	int model;
+	float x,y,z,last;
+	bool sphere;
+	const AngledArea* angled;
+	bool matches(int id,const float* pos) const {
+		if (model!=-1 && id!=model) return false;
+		if (angled) return angled->contains(pos[0],pos[1],pos[2]);
+		if (sphere) {
+			const float dx=pos[0]-x,dy=pos[1]-y,dz=pos[2]-z;
+			return last>=0 && dx*dx+dy*dy+dz*dz<=last*last;
+		}
+		return pos[0]>=x && pos[0]<=z && pos[1]>=y && pos[1]<=last;
+	}
+};
+
+struct ParkingSearch {
+	float lo[3],hi[3],center[3],result[3]{};
+	float best=-1;
+	void consider(float x,float y,float z) {
+		const float p[]={x,y,z};
+		float d=0;
+		for (int i=0;i<3;++i) {
+			if (!(p[i]>=lo[i] && p[i]<=hi[i])) return;
+			const float delta=p[i]-center[i];
+			d+=delta*delta;
+		}
+		if (best>=0 && best<=d) return;
+		best=d;
+		for (int i=0;i<3;++i) result[i]=p[i];
+	}
+};
+
+struct VehicleInfo {
+	enum Kind { Other, Bike, Boat, Heli, Plane, Train } kind = Other;
+	int model = -1, primary = 0, secondary = 0;
+	float forwardX = 0, forwardY = 0, upZ = 0;
+	bool burning = false;
+	int carClass = -1;
+	uint32_t modelFlags = 0, handlingFlags = 0;
+};
+
+// Host bridge implemented by the game runtime (DS / PC / unit-test mock).
+enum class PartAction { Damage, Remove, Repair };
+struct DoorInfo {
+	float ratio = 0;
+	bool damaged = false, missing = false;
+};
+
+// CCamera::IsSphereVisible using the last submitted DS view.
+struct Sight {
+	float eye[3], sy, cy, sp, cp, tanX, nearZ, farZ;
+	float sr=0, cr=1;
+	enum Mask { Buildings=1, Cars=2, Chars=4, Objects=8, Particles=16 };
+	bool contains(const float* p, float radius) const {
+		if (!(tanX>0 && radius>=0 && isfinite(radius))) return false;
+		const float x=p[0]-eye[0], y=p[1]-eye[1], z=p[2]-eye[2];
+		const float ahead=cy*y-sy*x, depth=cp*ahead-sp*z;
+		if (!(depth+radius>=nearZ && depth-radius<=farZ)) return false;
+		auto inside=[&](float side,float slope) {
+			const float gap=fabsf(side)-depth*slope;
+			return gap<=0 || gap*gap<=radius*radius*(1+slope*slope);
+		};
+		const float right=cy*x+sy*y, up=sp*ahead+cp*z;
+		return inside(cr*right-sr*up,tanX) && inside(sr*right+cr*up,tanX*.75f);
+	}
+};
+
+struct PlaneOrder {
+	enum Mode : uint8_t { None, Point, Heading, Follow } mode;
+	float x,y,z,low,high;
+	int actor,car;
+	// Return a velocity in metres/second. The caller supplies resolved targets.
+	bool velocity(const float* pos,const float* forward,float ground,float throttle,float dt,float* out) const;
+};
+
+struct Host {
+	Sight sight{};
+	virtual bool clearSight(const float*,const float*,int) { return true; }
+	virtual bool actorVisible(int h) { return doesCharExist(h); }
+	virtual float sightRange(int) { return 30; }
+	virtual bool seesDead(int,int) { return false; }
+	virtual void requestPhoto(bool) {}
+	bool sees(int actor,const float* target,bool front);
+	bool onScreen(bool object,int h,bool photo=false);
+
+	virtual ~Host() = default;
+	virtual SpriteCommands* sprites() { return nullptr; }
+
+	// Player & characters (player index 0, character handle 1, script peds 100+)
+	virtual void removePlayer() {}
 	virtual void setPlayerPos(float x, float y, float z) { (void)x; (void)y; (void)z; }
 	virtual void getPlayerPos(float& x, float& y, float& z) { x = y = z = 0.0f; }
 	virtual void setPlayerHeading(float deg) { (void)deg; }
 	virtual float getPlayerHeading() { return 0.0f; }
+	virtual void resetUponResurrection() {}
 	virtual void setPlayerHealth(int hp) { (void)hp; }
 	virtual int getPlayerHealth() { return 100; }
 	virtual bool isPlayerDead() { return false; }
-	virtual void setPlayerControl(bool on) { (void)on; }
+	bool controlEnabled = true;
+	virtual void setPlayerControl(bool on) { controlEnabled = on; }
+	virtual bool playerControlOn() const { return controlEnabled; }
+	virtual bool canStartMission() { return !isPlayerDead(); }
+	virtual bool playerHorn() { return false; }
+	virtual int remoteCar() { return playerRemote() ? getPlayerCarHandle() : 0; }
+	virtual void takeRemote(int, bool) {}
+	virtual void endRemote() {}
+	virtual void fireDamage(int) {}
+	virtual int extraFires(const FireRegion&, WorldEffects&) { return 0; }
+	virtual bool playerRemote() { return false; }
+	virtual bool playerClimbing() { return false; }
+	virtual bool charEnteringCar(int) { return false; }
+	virtual bool charInWater(int) { return false; }
+	virtual bool charSwimming(int) { return false; }
+	virtual bool skipPressed() { return false; }
+	virtual bool tripPressed() { return false; }
+	virtual bool tripEligible(const TripSkip& trip) {
+		return trip.car ? isPlayerInCar(trip.car) : isPlayerInAnyCar();
+	}
+	virtual bool prepareTrip(const TripSkip&) { return false; }
+	virtual void finishTrip(const TripSkip&) {}
+	virtual bool cutsceneSkipped() { return false; }
 	virtual void addMoney(int delta) { (void)delta; }
 	virtual int getMoney() { return 0; }
 	virtual void setWanted(int level, bool noDrop) { (void)level; (void)noDrop; }
-	virtual void setMaxWanted(int level) { (void)level; }
+	virtual int wantedLevel() { return 0; }
+	virtual bool arrested(int) { return false; }
+	virtual bool policeVehicleInBox(const float*, const float*) { return false; }
 	virtual void giveWeapon(int weaponId, int ammo) { (void)weaponId; (void)ammo; }
 	virtual void setWeapon(int weaponId) { (void)weaponId; }
 	virtual bool isPlayerInAnyCar() { return false; }
 	virtual bool isPlayerInCar(int carHandle) { (void)carHandle; return false; }
-	virtual bool isPlayerInModel(int modelId) { (void)modelId; return false; }
+	virtual VehicleInfo carInfo(int) { return {}; }
+	virtual int randomCar(const CarSearch&,uint32_t,bool) { return -1; }
+	virtual void claimCar(int) {}
+	virtual int modelValue(int) { return 0; }
+	virtual void parkingNode(ParkingSearch&) {}
+	virtual void parkRandomCar(const CarGenerator&) {}
+	virtual VehicleInfo occupiedVehicle(int actor) {
+		return carInfo(actor == 1 ? getPlayerCarHandle() : passengerCar(actor));
+	}
+	virtual bool charMale(int h) {
+		const int type=actorType(h);
+		return h==1 || (type>=0 && type!=5 && type!=22);
+	}
+	virtual void setCharMoney(int,int) {}
+	virtual bool climbTarget(int,float&,float&,float&) { return false; }
+	virtual void climbPlayer() {}
+	virtual void moveScripted(int h,float x,float y,float z) { setCharPos(h,x,y,z); }
+	virtual bool swimSurface(float,float,float&) { return false; }
+	virtual int actorType(int) { return -1; }
+	virtual bool ambientEvents() { return false; }
+	virtual void scriptExplosion(float,float,float,bool) {}
+	virtual void scriptTrace(const float*,const float*,int,int) {}
+	virtual void triggerCharge(const WorldEffects::Charge&) {}
+	virtual int firstPed(const FireRegion&,bool) { return 0; }
+	virtual int randomPed(float x,float y,float z,uint32_t) {
+		return createChar(4,-1,x,y,z);
+	}
+	virtual int nearestIdlePed(float,float,float,float) { return 0; }
+	virtual bool gangOpposition(int,float,float) { return false; }
+	virtual int findPed(const char*,float,float,float,float,unsigned,uint32_t) { return 0; }
+	virtual int borrowPed(int, float) { return 0; }
+	virtual int stuntVehicle(bool&) { return -1; }
+	virtual bool setPiece(const WorldEvents::Piece&) { return false; }
+	virtual int charModel(int actor) { return actor == 1 ? 0 : speechModel(actor); }
+	virtual void readSticks(int, int32_t&, int32_t&, int32_t&, int32_t&) {}
 	virtual int getPlayerCarHandle() { return 0; }
 	virtual void warpPlayerIntoCar(int carHandle) { (void)carHandle; }
+	virtual int padState(int pad, int button) { return isButtonPressed(pad,button) ? 255 : 0; }
+	virtual bool widescreenOption() { return false; }
+	virtual bool usingJoypad() { return false; }
+	virtual bool debugCamera(CameraView&) { return false; }
 	virtual bool isButtonPressed(int pad, int buttonId) { (void)pad; (void)buttonId; return false; }
 
 	// Script NPCs / Characters
 	virtual void loadSpecialCharacter(int, const char*) {}
+	virtual bool specialLoaded(int) { return false; }
+	virtual void unloadSpecialCharacter(int) {}
+	virtual void setAnimGroup(int, const char*) {}
+	virtual int radioChannel() { return 12; }
+	virtual void switchAudioZone(const char*,bool) {}
+	virtual float soundLevel(int,float,float,float) { return 0; }
+	virtual void setRadioChannel(int) {}
+	virtual void setFriendlyBlip(int, bool) {}
+	virtual void increasePlayerLimit(bool, int) {}
+	virtual int playerMaxArmour() { return 0; }
+	virtual int buildingIndex(int) { return -1; }
+	virtual void attackPlayer(int,int,float) {}
+	virtual void selectCarWeapon(int,int) {}
+	virtual bool playerTarget(Parent, int) { return false; }
+	virtual float charSpeed(int) { return 0; }
+	virtual void charVelocity(int h,float (&v)[3]) {
+		if (charInAnyCar(h)) carVelocity(carUsing(h),v);
+	}
+	virtual void setCharVelocity(int,const float*) {}
+	virtual void setCharRotation(int h,float,float,float yaw) { turnChar(h,yaw); }
+	virtual float charLift(int) { return .9f; }
+	virtual void setCharCentre(int h,float x,float y,float z) { setCharPos(h,x,y,z-charLift(h)); }
+	virtual int swimState(int) { return 0; }
+	virtual bool charsNear(int,float) { return false; }
+	virtual bool bodyPosition(int h,float& x,float& y,float& z) {
+		if (charInAnyCar(h)) return getCarPos(carUsing(h),x,y,z);
+		if (!getCharPos(h,x,y,z)) return false;
+		z+=charLift(h);
+		return true;
+	}
+	virtual void carVelocity(int, float (&)[3]) {}
+	virtual float waterHeight(float, float, bool) { return 0; }
+	virtual void setMaxHealth(int, int) {}
+	virtual void loadSceneInDirection(float, float, float, float) {}
+	virtual void boardCar(int actor, int car, int timeout, int seat, int) {
+		if (seat == -2) taskEnterDriver(actor, car, timeout, false);
+		else taskEnterPassenger(actor, car, timeout, seat);
+	}
+	virtual void taskEnterDriver(int actor, int car, int, bool) {
+		if (actor == 1) warpPlayerIntoCar(car);
+	}
+	virtual int driverOf(int car) { return isPlayerInCar(car) ? 1 : 0; }
+	virtual void carEscort(int, int, Escort) {}
+	virtual void carWander(int) {}
+	virtual void setCarForwardSpeed(int, float) {}
+	virtual void setCarTraction(int, float) {}
+	virtual void setCarRouteSeed(int, int) {}
+	void faceCar(int car, float tx, float ty);
+	virtual void carMission(int, int, int, int, float, int) {}
+	virtual void convoy(int, bool) {}
+	virtual void stayOnBike(int, bool) {}
+	virtual CarMods* carMods(int) { return nullptr; }
+	virtual void wakeCar(int) {}
+	virtual void carIdle(int) {}
+	virtual void tempDrive(int,int,int,int) {}
+	virtual void setCarStatus(int,int) {}
+	virtual void clearCars(const float*,const float*) {}
+	virtual void forceCar(int,const float*,const float*) {}
+	virtual void followCar(int,int,float) {}
+	virtual int blockingCar(int) { return -1; }
+	virtual bool carsTouching(int,int) { return false; }
+	virtual void leaveAtSeat(int,int) {}
+	virtual void raceCar(int car,float x,float y,float z) {
+		const int actor=driverOf(car);
+		if (actor>1) taskDrive(actor,car,x,y,z,10.f);
+	}
+	virtual void setCarLock(int, int) {}
+	virtual int carLock(int) { return 0; }
+	virtual void forceCarLights(int, int) {}
+	virtual void setCarLights(int, bool) {}
+	virtual void setDoorRatio(int, int, float) {}
+	virtual void openCarDoor(int car, int door) { setDoorRatio(car, door, 1.f); }
+	virtual DoorInfo carDoorInfo(int, int) { return {}; }
+	virtual void changeCarPart(int, bool, int, PartAction, bool) {}
+	virtual bool carVisiblyDamaged(int) { return false; }
+	virtual void setTyreBurst(int, int, bool) {}
+	virtual bool tyreBurst(int, int) { return false; }
+	virtual void freezeChar(int, bool) {}
+	virtual void loadCharCollision(int, bool) {}
+	virtual void loadCarCollision(int, bool) {}
+	virtual bool charWaitingCollision(int) { return false; }
+	virtual bool carWaitingCollision(int) { return false; }
+	virtual void taskDriveWander(int, int, float, int) {}
+	virtual void taskLeaveNow(int, int) {}
+	virtual void dismissCompanions() {}
+	virtual void taskFlee(int, int, float, int) {}
+	virtual void taskApproach(int,int,int,int,float) {}
+	virtual void taskEscape(int,int,int,float,float,float,float,int,float) {}
+	virtual void taskPathRadius(int actor,float x,float y,float z,int mode,int ms,float) {
+		taskWalk(actor,x,y,z,mode,0x0A2E,ms);
+	}
+	virtual void followRange(int,float) {}
+	virtual void taskRecover(int, int, bool, float, float, int) {}
+	virtual int recoveryTask(int) { return 0; }
+	virtual void taskJump(int, bool) {}
+	virtual bool jumping(int) { return false; }
+	virtual bool inAir(int) { return false; }
+	virtual void taskDie(int actor, bool) { setCharHealth(actor, 0); }
+	virtual void toggleDuck(int, bool) {}
+	virtual bool ducking(int actor) {
+		return animationCommand(actor, 0x062E, nullptr, 0x05C5) == 1 ||
+		       animationCommand(actor, 0x062E, nullptr, 0x04EB) == 1;
+	}
+	virtual Combat* actorCombat(int) { return nullptr; }
+	virtual bool projectileIn(const FireRegion&) { return false; }
+	virtual bool shooting(int) { return false; }
+	virtual void taskAim(int, int, int) {}
+	virtual void taskAimOrder(int,int,const AimOrder&) {}
+	virtual void taskShootPoint(int, float, float, float, int) {}
+	virtual void taskLook(int, int) {}
+	virtual void lookDirection(int, float, float) {}
+	virtual void taskDrive(int, int, float, float, float, float) {}
+	virtual bool closestRoad(float,float,float,int,float*) { return false; }
+	virtual bool straightRoad(float,float,float,float,float,float*) { return false; }
+	virtual bool spawnEmergency(int,float,float,float) { return false; }
+	virtual bool underCar(float,float,float) { return false; }
+	virtual void carDirt(int,uint8_t) {}
+	virtual void taskAnyMeans(int actor, float x, float y, float z, int mode, int) {
+		taskWalk(actor, x, y, z, mode, 0x0603, -1);
+	}
 	virtual void taskEnterPassenger(int, int, int, int) {}
 	virtual void warpPassenger(int actor, int car, int seat) { taskEnterPassenger(actor, car, -1, seat); }
 	virtual void taskLeaveCar(int, int) {}
+	virtual int passengerCapacity(int) { return 0; }
+	virtual int seatOccupant(int, int) { return 0; }
+	virtual bool seatFree(int car, int seat) {
+		return seat>=0 && seat<passengerCapacity(car) && !seatOccupant(car,seat);
+	}
+	virtual int passengerCount(int car) {
+		int count=0;
+		const int seats=passengerCapacity(car);
+		for (int i=0; i<seats; ++i) if (seatOccupant(car,i)) ++count;
+		return count;
+	}
+	virtual int carUsing(int actor) { return actor==1 ? getPlayerCarHandle() : passengerCar(actor); }
+	virtual void shuffleSeat(int, int) {}
+	virtual void leaveAndFlee(int, int, float, float, float) {}
+	virtual void everyoneLeave(int) {}
 	virtual int passengerCar(int) { return 0; }
 	bool charInCar(int actor, int car) {
 		return car > 0 && (actor == 1 ? isPlayerInCar(car) : passengerCar(actor) == car);
@@ -163,11 +528,112 @@ struct Host {
 	virtual float getCharHeading(int handle) { return handle == 1 ? getPlayerHeading() : 0.0f; }
 	virtual void setCharHeading(int handle, float deg) { if (handle == 1) setPlayerHeading(deg); }
 	virtual int getCharHealth(int handle) { return handle == 1 ? getPlayerHealth() : 0; }
+	virtual void changeAttitude(int, int, int, bool) {}
+	virtual void setCharRules(int, uint16_t, uint16_t) {}
+	virtual void setCarRules(int, uint16_t, uint16_t) {}
 	virtual void setCharHealth(int handle, int hp) { if (handle == 1) setPlayerHealth(hp); }
 	virtual void giveCharWeapon(int handle, int wep, int ammo) { if (handle == 1) giveWeapon(wep, ammo); }
 	virtual void setCharWeapon(int handle, int wep) { if (handle == 1) setWeapon(wep); }
 	virtual int getCharWeapon(int handle) { (void)handle; return 0; }
+	virtual bool hasItem(int actor, int type) { return getCharWeapon(actor) == type; }
+	virtual int language() { return 0; }
+	virtual int cityAt(float,float,float) { return 0; }
+	virtual void zoneName(float,float,float,bool,char[8]) {}
+	virtual const peddata::Zone* gangZones(int& count) { count=0; return nullptr; }
+	virtual int populationZone(float,float) { return 0; }
+	virtual bool inZone(const char*,float,float,bool) { return false; }
+	virtual void refreshPopulation(bool) {}
+	virtual void eatShopMeal(int health, bool calories) {
+		setCharHealth(1,getPlayerHealth()+health);
+		if (calories) setFloatStat(21,getFloatStat(21)+health);
+	}
+	virtual bool grantShopItem(int, int) { return false; }
+	virtual bool highFade() { return false; }
+	virtual void buildClothes(const Clothes&) {}
+	virtual void attachModelAnimation(int,const char*) {}
+	virtual int weaponInSlot(int h,int slot) {
+		const int type=getCharWeapon(h);
+		return Inventory::slot(type)==slot ? type : 0;
+	}
+	virtual void setCharAmmo(int,int,int) {}
+	virtual void removeCharWeapon(int,int) {}
 	virtual int getCharWeaponAmmo(int handle, int wep) { (void)handle; (void)wep; return 0; }
+	virtual void taskStand(int, int) {}
+	virtual void retainActor(int) {}
+	virtual void retireActor(int actor) { deleteChar(actor); }
+	virtual int charArmour(int) { return 0; }
+	virtual void addArmour(int, int) {}
+	virtual void damageChar(int actor,int amount,bool armour) {
+		if (amount<=0 || isCharDead(actor)) return;
+		if (armour) {
+			const int points=charArmour(actor);
+			const int used=points<amount ? points : amount;
+			addArmour(actor,-used);
+			amount-=used;
+		}
+		const int hp=getCharHealth(actor);
+		if (amount>=hp) taskDie(actor,false);
+		else if (amount) setCharHealth(actor,hp-amount);
+	}
+	virtual void senseRange(int, float) {}
+	virtual void clearPedArea(const float*, const float*) {}
+	virtual void taskOffset(int, int, int, float, float) {}
+	virtual void carArea(int, int) {}
+	virtual void directDistance(int, int) {}
+	virtual void spinRotor(int) {}
+	virtual void paintjob(int, int) {}
+	virtual int currentPaint(int) { return -1; }
+	virtual void vehicleAlpha(int,int) {}
+	virtual void moveComponent(int,float) {}
+	virtual float componentOffset(int) { return 0; }
+	virtual float gearPosition(int) { return 0; }
+	virtual void planeOrder(int,const PlaneOrder&) {}
+	virtual void planeThrottle(int,float) {}
+	virtual void planeStart(int) {}
+	virtual void modelBounds(int, float*) {}
+	virtual bool missionObstruction(const float*,const float*) { return false; }
+	virtual int carriage(int,int) { return -1; }
+	virtual bool carAirborne(int) { return false; }
+	virtual int vehicleArea(int) { return getArea(); }
+	virtual void heliControl(int,int,float) {}
+	virtual void heliLand(int,float,float,float,float,float) {}
+	virtual void heliView(int,int,int,float,float) {}
+	virtual float beamHit(Searchlights::Point,Searchlights::Point,Searchlights::Point&) { return 1.f; }
+	virtual void heliGoto(int,float,float,float,float,float) {}
+	virtual void heliFollow(int,int,int,float) {}
+	virtual void heliChase(int,int,int,float) {}
+	virtual void landingGear(int,bool) {}
+	virtual int createTrain(int, float, float, float, bool) { return 0; }
+	virtual void setTrainPos(int, float, float, float) {}
+	virtual void trainSpeed(int, float, bool) {}
+	virtual void appropriateWeather() {}
+	virtual const char* messageText(const char* key) { return key; }
+	virtual int formattedWidth(const char*,const TextStyle&) { return 0; }
+	virtual int stringWidth(const char*,const TextStyle&) { return 0; }
+	virtual bool nearestPedNode(float&,float&,float&) { return false; }
+	virtual void finishTrains(int, bool) {} // zero selects all mission consists
+	virtual int caboose(int) { return -1; }
+	virtual bool trainDerailed(int) { return false; }
+	virtual bool trainClockwise(int) { return false; }
+	virtual void trainStops(int, bool) {}
+	virtual bool trainStation(int, bool) { return false; }
+	virtual void boatGoto(int, float, float, float) {}
+	virtual void boatStop(int) {}
+	virtual void boatCruise(int, float) {}
+	virtual void boatAnchor(int, bool) {}
+	virtual void removeTrains() {}
+	virtual void actorPolicy(int, int, bool) {}
+	virtual void carPolicy(int, int, bool) {}
+	virtual void taskStay(int, bool) {}
+	virtual void taskWander(int) {}
+	virtual void taskWalk(int actor, float x, float y, float z, int mode, int command, int timeout) {
+		(void)command;
+		(void)timeout;
+		taskGoToCoord(actor, x, y, z, mode);
+	}
+	virtual bool walkActive(int actor, int) { return walkingToGoal(actor); }
+	virtual bool passengerBusy(int) { return false; }
+	virtual bool walkingToGoal(int) { return false; }
 	virtual void taskGoToCoord(int handle, float x, float y, float z, int mode) { (void)handle; (void)x; (void)y; (void)z; (void)mode; }
 	virtual void taskKillChar(int handle, int targetHandle) { (void)handle; (void)targetHandle; }
 	virtual void taskClear(int handle) { (void)handle; }
@@ -175,6 +641,17 @@ struct Host {
 	virtual int addBlipForObject(int objHandle) { (void)objHandle; return 0; }
 
 	// Vehicles (returns script handle >= 1, or 0 on failure)
+	virtual void requestRecording(int) {}
+	virtual void removeRecording(int) {}
+	virtual bool recordingLoaded(int) { return false; }
+	virtual void startPlayback(int, int, bool, bool) {}
+	virtual bool playingRecording(int) { return false; }
+	virtual void stopPlayback(int, bool) {}
+	virtual void pausePlayback(int, bool) {}
+	virtual void playbackSpeed(int, float) {}
+	virtual void skipPlayback(int, float) {}
+	virtual void playbackAI(int) {}
+	virtual void freezeCar(int, bool) {}
 	virtual int createCar(int modelId, float x, float y, float z) { (void)modelId; (void)x; (void)y; (void)z; return 0; }
 	virtual void deleteCar(int handle) { (void)handle; }
 	virtual void releaseCar(int handle) { (void)handle; }
@@ -186,34 +663,206 @@ struct Host {
 	virtual void setCarHeading(int handle, float deg) { (void)handle; (void)deg; }
 	virtual int getCarHealth(int handle) { (void)handle; return 0; }
 	virtual void setCarHealth(int handle, int hp) { (void)handle; (void)hp; }
+	virtual void drawAreaCorner(float, float) {}
+	virtual void drawLocation(float, float, float, float) {}
+	virtual bool carStopped(int car) {
+		float x, y, z;
+		return getCarPos(car, x, y, z) && fabsf(getCarSpeed(car)) < .2f;
+	}
+	virtual bool charStopped(int actor) {
+		if (!doesCharExist(actor)) return false;
+		if (charInAnyCar(actor)) return carStopped(actor == 1 ? getPlayerCarHandle() : passengerCar(actor));
+		return !passengerBusy(actor) && !walkingToGoal(actor);
+	}
 	virtual float getCarSpeed(int handle) { (void)handle; return 0.0f; }
+	virtual peddata::Zone* scriptZone(const char*) { return nullptr; }
+	virtual bool allWheelsDown(int) { return false; }
+	Pickups pickups{};
+	virtual uint32_t pickupMinutes() { return 0; }
+	virtual bool doesPickupExist(int h) { return pickups.get(h) != nullptr; }
+	virtual void setCruiseSpeed(int, float) {}
+	virtual void setDrivingStyle(int, int) {}
+	virtual bool emergencyVehicle(int) { return false; }
+	virtual bool charTouchingCar(int, int) { return false; }
+	virtual bool carInWater(int) { return false; }
+	virtual bool recoverCar(int, int) { return false; }
 	virtual bool isCarUpsideDown(int handle) { (void)handle; return false; }
 	virtual void setCarEngineOn(int handle, bool on) { (void)handle; (void)on; }
+	virtual Garages* garages() { return nullptr; }
+	virtual void setCanRespray(int, bool) {}
+	virtual void fixCar(int) {}
+	virtual bool takeRespray(int) { return false; }
+	virtual int carColourCount(int) { return 0; }
 	virtual void changeCarColour(int handle, int prim, int sec) { (void)handle; (void)prim; (void)sec; }
 	virtual void explodeCar(int handle) { (void)handle; }
 
 	// Objects, Pickups & Mission Spheres/Checkpoints
-	virtual int createObject(int modelId, float x, float y, float z) { (void)modelId; (void)x; (void)y; (void)z; return 0; }
-	virtual void deleteObject(int handle) { (void)handle; }
-	virtual bool doesObjectExist(int handle) { (void)handle; return false; }
-	virtual bool getObjectPos(int handle, float& x, float& y, float& z) { (void)handle; x = y = z = 0.0f; return false; }
-	virtual void setObjectPos(int handle, float x, float y, float z) { (void)handle; (void)x; (void)y; (void)z; }
-	virtual float getObjectHeading(int handle) { (void)handle; return 0.0f; }
-	virtual void setObjectHeading(int handle, float deg) { (void)handle; (void)deg; }
-	virtual int createCarGenerator(float x, float y, float z, float heading, int modelId, int prim, int sec) {
-		(void)x; (void)y; (void)z; (void)heading; (void)modelId; (void)prim; (void)sec; return 0;
+	ObjectPool objects{};
+	struct Mount {
+		int actor, handle;
+		Parent kind;
+		float offset[3], facing, range, turn;
+		float targetTurn;
+		bool turning;
+	};
+	// CRopes subset. Slot zero belongs to the player-operated crane.
+	struct Hoist {
+		Parent kind, load;
+		int source, handle;
+		float x, y, z, length;
+		uint32_t cooldown;
+	};
+	Hoist hoists[4]{};
+	uint16_t liftCars{}, liftObjects{};
+	uint8_t craneControls = 7;
+	bool inCrane() const { return hoists[0].kind == Parent::Hook; }
+	Hoist* hoist(Parent kind, int source, bool create = false);
+	void setLiftable(Parent kind, int handle, bool enabled);
+	bool hasLoad(const Hoist& r);
+	void drop(Hoist& r);
+	void enterCrane(int op);
+	void tickHoists(uint32_t ms);
+	static constexpr int CarSlots=12;
+	struct CarLink {
+		ObjectPose local;
+		Parent kind;
+		int parent;
+		float hitch, drawbar;
+		bool trailer;
+	};
+	CarLink links[CarSlots]{};
+	uint32_t linked=0;
+	bool linkCar(int h,Parent kind,int parent,const ObjectPose& local,bool trailer);
+	void unlinkCar(int h,float pitch=0,float heading=0,float strength=0,bool spin=false);
+	bool towing(int h,int cab) const {
+		return h>0 && h<=CarSlots && links[h-1].trailer && links[h-1].parent==cab;
 	}
+	virtual void placeLinked(int h,const ObjectPose& pose,int) {
+		setCarPos(h,pose.pos[0],pose.pos[1],pose.pos[2]);
+		setCarHeading(h,pose.heading);
+	}
+	virtual void releaseLinked(int,const float*,bool) {}
+	Mount mounts[17]{}; // CJ and script actors
+	uint32_t mounted = 0;
+	Mount* mountFor(int actor);
+	bool attachChar(int actor, Parent kind, int handle, const float* offset, int facing, float range);
+	bool detachChar(int actor);
+	void releaseMounts(Parent kind = Parent::None, int handle = 0);
+	bool wouldCycle(Parent child, int id, Parent kind, int handle);
+	void tickMountedHeading(unsigned ms);
+	void turnChar(int actor, float heading);
+	virtual void mountChanged(int, bool) {}
+	virtual void placeMounted(int actor, float x, float y, float z, float heading) {
+		setCharPos(actor, x, y, z);
+		setCharHeading(actor, heading);
+	}
+	virtual void setIpl(const char*, bool, bool) {}
+	virtual int objectArea() const { return 0; }
+	int createObject(int model, float x, float y, float z) {
+		const int h = objects.available();
+		if (!h) return 0;
+		if (objects.get(h)) deleteObject(h);
+		auto& o = objects.slots[h-1];
+		o = {};
+		o.scale = o.mass = o.turnMass = 1.f;
+		o.model = model;
+		o.used = o.visible = o.collision = o.breakable = true;
+		o.area = objectArea();
+		o.health = 1000;
+		o.spawn[0]=x; o.spawn[1]=y; o.spawn[2]=z;
+		o.pos[0] = x; o.pos[1] = y; o.pos[2] = z;
+		o.rotate(0, 0, 0);
+		return h;
+	}
+	virtual int bindObjectClip(int, const char*, const char*) { return 0; }
+	virtual void releaseObjectClip(int) {}
+	virtual void deleteObject(int h) {
+		if (auto* o = objects.get(h)) {
+			releaseMounts(Parent::Object, h);
+			releaseObjectClip(h);
+			objects.unlinkLods(h);
+			objects.detachChildren(Parent::Object, h);
+			o->used = false;
+		}
+	}
+	virtual bool carPose(int h, ObjectPose& pose);
+	virtual void setCarOrientation(int, const ObjectPose&) {}
+	virtual void setCarTurn(int, const float*, bool) {}
+	virtual float carMass(int) { return 0; }
+	virtual void setCarHeavy(int, bool) {}
+	virtual void setCarCollision(int, bool) {}
+	virtual void setCarExact(int h,float x,float y,float z) { setCarPos(h,x,y,z); }
+	virtual bool objectInWater(const Object&) { return false; }
+	virtual void objectBounds(const Object&, float*) {}
+	AreaBox objectBox(const Object& o);
+	virtual bool worldOccupied(const AreaBox&,int) { return false; }
+	bool areaOccupied(const AreaBox& box,int mask,const Object* skip=nullptr);
+	virtual bool editBuilding(float,float,float,float,int,int,bool) { return false; }
+	bool touchesObject(Parent kind, int h, const Object& o);
+	void dropHeld(int actor, int hand, bool throwing);
+	virtual bool objectBlocked(int, const ObjectPose&) { return false; }
+	bool parentPose(Parent kind, int h, ObjectPose& pose);
+	bool attachObject(int h, Parent kind, int parent, const ObjectPose& local);
+	void updateAttachments();
+	bool doesObjectExist(int h) { return objects.get(h) != nullptr; }
+	bool getObjectPos(int h, float& x, float& y, float& z) {
+		auto* o = objects.get(h);
+		if (!o) { x = y = z = 0; return false; }
+		x = o->pos[0]; y = o->pos[1]; z = o->pos[2];
+		return true;
+	}
+	void setObjectPos(int h, float x, float y, float z) {
+		if (auto* o = objects.get(h)) {
+			o->pos[0] = x; o->pos[1] = y; o->pos[2] = z;
+			o->dirty = true;
+		}
+	}
+	float getObjectHeading(int h) {
+		auto* o = objects.get(h);
+		return o ? o->heading : 0;
+	}
+	void setObjectHeading(int h, float deg) {
+		if (auto* o = objects.get(h)) o->rotate(0, 0, deg);
+	}
+	virtual int createCarGenerator(const CarGenerator&) { return 0; }
+	virtual void setGeneratorOwned(int, bool) {}
+	virtual void switchCarSiren(int, bool) {}
+	virtual void setCarVisible(int, bool) {}
+	virtual bool carOnScreen(int) { return false; }
+	virtual void suspendWanted() { setWanted(0, false); }
 	virtual void switchCarGenerator(int handle, int amount) { (void)handle; (void)amount; }
 	virtual void onMissionCleanup() {}
 	virtual int createPickup(int modelId, int type, float x, float y, float z, int ammo) {
-		(void)modelId; (void)type; (void)x; (void)y; (void)z; (void)ammo; return 0;
+		const int h = pickups.create(Pickups::Item, x, y, z, objectArea(), ammo);
+		if (h) {
+			auto& e = pickups.extra[h-1-Pickups::Stock];
+			e.model = modelId; e.type = type;
+		}
+		return h;
 	}
-	virtual bool hasPickupCollected(int handle) { (void)handle; return false; }
-	virtual void removePickup(int handle) { (void)handle; }
+	virtual bool hasPickupCollected(int h) {
+		const auto* p = pickups.get(h);
+		if (!p) return false;
+		if (p->kind != Pickups::Income) return p->collected;
+		auto& e = pickups.extra[h-1-Pickups::Stock];
+		const bool result = e.notified;
+		e.notified = false;
+		return result;
+	}
+	virtual void removePickup(int h) {
+		if (auto* p = pickups.get(h)) p->removed = true;
+	}
+	virtual int createCheckpoint(int, float, float, float, float, float, float, float) { return 0; }
+	virtual void moveCheckpoint(int,float,float,float) {}
+	virtual void setCheckpointHeading(int,float) {}
+	virtual void deleteCheckpoint(int) {}
 	virtual int addSphere(float x, float y, float z, float radius) { (void)x; (void)y; (void)z; (void)radius; return 0; }
 	virtual void removeSphere(int handle) { (void)handle; }
 
 	// World, time, weather, area, streaming, stats & entry-exits
+	virtual void advanceDay() {}
+	virtual void readClock(ClockSnapshot& c) { getTimeOfDay(c.hour, c.minute); }
+	virtual void restoreClock(const ClockSnapshot& c) { setTimeOfDay(c.hour, c.minute); }
 	virtual void setTimeOfDay(int h, int m) { (void)h; (void)m; }
 	virtual void getTimeOfDay(int& h, int& m) { h = 12; m = 0; }
 	virtual void forceWeather(int w, bool now) { (void)w; (void)now; }
@@ -221,7 +870,23 @@ struct Host {
 	virtual void setArea(int area) { (void)area; }
 	virtual int getArea() { return 0; }
 	virtual float getGroundZ(float x, float y, float z) { (void)x; (void)y; return z; }
+	virtual void setCharArea(int, int) {}
+	virtual int charArea(int) { return 0; }
+	virtual void useEntry(int, float, float, float) {}
+	virtual void usedEntry(int, char*, float*) {}
+	virtual void disableEntries(bool) {}
+	virtual void namedEntryFlag(const char*, int, bool) {}
+	virtual void closestEntryFlag(float, float, float, int, bool) {}
+	virtual void setGroupWarp(float, float, float, bool) {}
+	virtual void hideGang(bool) {}
+	virtual bool canDismiss(int) { return false; }
+	virtual float totalRespect() { return getFloatStat(64); }
+	virtual int nearestEntry(float,float,float) { return -1; }
 	virtual void switchEntryExit(const char* name, bool enable) { (void)name; (void)enable; }
+	virtual bool modelInArchive(int) { return false; }
+	virtual bool modelResident(int) { return false; }
+	virtual uint8_t vehicleType(int) { return vehdata::VEH_UNKNOWN; }
+	virtual int randomLoadedCar(bool, uint32_t, int& carClass) { carClass = -1; return -1; }
 	virtual void requestModel(int modelId) { (void)modelId; }
 	virtual bool hasModelLoaded(int modelId) { (void)modelId; return true; }
 	virtual void releaseModel(int modelId) { (void)modelId; }
@@ -231,12 +896,27 @@ struct Host {
 	virtual float getFloatStat(int statId) { (void)statId; return 0.0f; }
 
 	// Camera, fade, cutscenes, text, audio & blips
-	virtual void doFade(int durationMs, int dir) { (void)durationMs; (void)dir; }
-	virtual bool isFading() { return false; }
-	virtual void setFixedCamera(float x, float y, float z) { (void)x; (void)y; (void)z; }
-	virtual void pointCameraAt(float x, float y, float z) { (void)x; (void)y; (void)z; }
-	virtual void restoreCamera(bool jumpcut) { (void)jumpcut; }
+	virtual void playAnimation(int, const Animation&) {}
+	virtual void stopFacialTalk(int) {}
+	virtual void threatScanner(int, bool, bool, bool) {}
+	virtual float animationCommand(int, int op, const char*, float) { return op == 0x062E ? 7 : 0; }
+	virtual void requestAnimation(const char*) {}
+	virtual bool animationLoaded(const char*) { return false; }
+	virtual void removeAnimation(const char*) {}
+	virtual int charEvent(int) { return -1; }
+	virtual void setCharReaction(int, int, Reaction) {}
+	virtual CameraView gameCamera() { return {}; }
+	virtual void faceCamera(bool) {}
 	virtual void switchWidescreen(bool on) { (void)on; }
+	virtual bool explodeSceneCar(int, bool, bool) { return false; }
+	virtual void appendSceneModel(const char*, const char*) {}
+	virtual void sceneOffset(float*) {}
+	virtual void preloadBeat(int) {}
+	virtual void beatProximity(int, int&, int&, int&) {}
+	virtual int beatStatus() { return 0; }
+	virtual void playBeat() {}
+	virtual void stopBeat() {}
+	virtual void pauseBeat(bool) {}
 	virtual void loadCutscene(const char* name) { (void)name; }
 	virtual bool hasCutsceneLoaded() { return true; }
 	virtual void startCutscene() {}
@@ -247,7 +927,21 @@ struct Host {
 	virtual void printText(const char* key, int durationMs, int style) { (void)key; (void)durationMs; (void)style; }
 	virtual void printBigNumber(const char* key, int number, int durationMs, int style) { (void)key; (void)number; (void)durationMs; (void)style; }
 	virtual void playMissionPassedTune(int tuneId) { (void)tuneId; }
+	virtual bool subtitlesOn() { return true; }
+	virtual int conversationAnswer() { return 0; }
+	virtual int speechModel(int) { return -1; }
+	virtual bool scriptAudioAvailable() { return false; }
+	virtual bool sampleReady(int, int) { return false; }
+	virtual bool playVoice(int, int, int, const float*) { return false; }
+	virtual void positionVoice(int, const float*) {}
+	virtual bool voicePlaying(int) { return false; }
+	virtual void stopVoice(int) {}
+	virtual void timerBeep() {}
+	virtual void clearScriptBanner() {}
 	virtual void clearPrints() {}
+	virtual void clearPrint(const char*) {}
+	virtual ScriptRadar* scriptRadar() { return nullptr; }
+	virtual int addBlipForPickup(int) { return 0; }
 	virtual int addBlipForCoord(float x, float y, float z, int sprite) { (void)x; (void)y; (void)z; (void)sprite; return 0; }
 	virtual int addBlipForCar(int carHandle) { (void)carHandle; return 0; }
 	virtual bool doesBlipExist(int blipHandle) { return blipHandle > 0; }
@@ -258,14 +952,80 @@ struct Host {
 	virtual void* allocBytes(size_t bytes) { (void)bytes; return nullptr; }
 	virtual void freeBytes(void* p) { (void)p; }
 	virtual void log(const char* msg) { (void)msg; }
+	virtual void debugString(const char*) {}
+	virtual void debugStep(const char*,uint32_t,uint16_t) {}
+	virtual void mouseDelta(float&,float&) {}
+	virtual bool mouseInverted() { return false; }
+	virtual void shakePad(int,int) {}
 	virtual void onStubbedOpcode(uint16_t op) { (void)op; }
 	virtual void onUnknownOpcode(uint16_t op, uint32_t ip, const char* threadName) {
 		(void)op; (void)ip; (void)threadName;
 	}
 };
 
+// One source per victim. Cars and actors have overlapping SCM handles.
+struct DamageHistory {
+	static constexpr int Cars = Host::CarSlots, Peds = 16;
+	uint8_t source[1 + Cars + 1 + Peds]{};
+	// Store ID + 1 so a zero-filled slot differs from an unarmed hit (ID 0).
+	uint8_t cause[1 + Cars + 1 + Peds]{};
+	void setCause(Parent kind, int handle, int type) {
+		if (const int i = key(kind, handle)) cause[i] = (unsigned)type <= Fall ? type + 1 : 0;
+	}
+	bool matchesCause(Parent kind, int handle, int type) const {
+		return (unsigned)type <= Fall && cause[key(kind, handle)] == type + 1;
+	}
+	static int key(Parent kind, int handle) {
+		if (kind == Parent::Car && handle > 0 && handle <= Cars) return handle;
+		if (kind == Parent::Char) {
+			if (handle == 1) return Cars + 1;
+			if (handle >= 100 && handle < 100 + Peds) return Cars + 2 + handle - 100;
+		}
+		return 0;
+	}
+	void record(Parent victim, int id, Parent attacker, int other) {
+		if (const int i = key(victim, id)) source[i] = key(attacker, other);
+	}
+	bool matches(Parent victim, int id, Parent attacker, int other) const {
+		const int i = key(victim, id);
+		return source[i] && source[i] == key(attacker, other);
+	}
+	void remove(Parent kind, int id) {
+		const int k = key(kind, id);
+		if (!k) return;
+		source[k] = cause[k] = 0;
+		for (auto& s : source) if (s == k) s = 0;
+	}
+};
+
+// CStuckCarCheck and CUpsideDownCarCheck share the DS car handle pool.
+struct CarCheck {
+	enum : uint8_t { Stuck = 1, Flipped = 2, Water = 4 };
+	float x, y, z, distance2;
+	uint32_t limit, elapsed;
+	uint16_t roofMs, warpRoofMs, retryMs;
+	uint8_t warp, nodes;
+	bool roofEnabled;
+	bool onRoof() const { return roofMs > 2000; }
+	bool stuck() const { return limit && elapsed >= limit; }
+	void removeStuck() { limit = elapsed = warp = retryMs = 0; }
+	void watch(Host& host, int car, float distance, int time, uint8_t flags, int count);
+	void tick(Host& host, int car, uint32_t dt);
+};
+
+// CPlayerInfo stunt counters. A new attempt replaces only its own category.
+struct StuntStats {
+	enum Kind : uint8_t { TwoWheels, Wheelie, Stoppie, None };
+	struct Attempt { int32_t ms; float distance; } last[3]{};
+	Kind active=None;
+	int vehicle=-1;
+	void sample(int id,bool bike,unsigned contacts,float pitch,float roll,float speed,uint32_t ms);
+};
+
 class Vm {
 public:
+	static constexpr int MAX_SCRIPT_CARS = DamageHistory::Cars;
+	DamageHistory damage{};
 	Vm() = default;
 	~Vm() { shutdown(); }
 	Vm(const Vm&) = delete;
@@ -281,12 +1041,167 @@ public:
 
 	bool ready() const { return m_ready; }
 	const Header& header() const { return m_hdr; }
+	// Returns -1 for the native response and 200 for an explicitly empty rule.
+	bool groupReaction(int handle, Reaction& out) const { return decisionReaction(handle,out,true); }
+	int eventTask(int decision, int event, int relation, bool inCar, uint32_t roll) const;
+	StuntStats stunts{};
+	Groups& groups() { return m_groups; }
+	const Relationships& relationships() const { return m_relationships; }
+	Restarts& restarts() { return m_restarts; }
+	void recordVehicleCheat() { m_vehicleCheat=true; }
+	void setRandomTrains(bool enabled) { m_rules.randomTrains = enabled; }
+	Roadblocks& roadblocks() { return m_rules.roadblocks; }
+	CarExtras& extras() { return m_rules.extras; }
+	CustomPlates& plates() { return m_rules.plates; }
+	Presentation& presentation() { return m_rules.presentation; }
+	bool gangCasualty(int gang,float x,float y,float z);
+	bool canStartGangWar() const {
+		return m_rules.gangWars && (m_rules.missionGangWars ||
+		       !(m_missionRunning || (m_hasMissionFlag && globalInt(m_missionFlagOff))));
+	}
+	void endJetpack() { m_rules.playerCombat.jetpack=false; }
+	// Small per-model ledger for the current script counting interval.
+	struct ModelKills {
+		struct Entry { uint16_t model, count; } entries[16]{};
+		int total = 0;
+		int count(int model) const {
+			for (const auto& e : entries) if (e.model==model) return e.count;
+			return 0;
+		}
+		void add(int model) {
+			// Keep the total independent of the small per-model table.
+			if (total<INT32_MAX) ++total;
+			if (model<=0 || model>65535) return;
+			for (auto& e : entries) if (!e.count || e.model==model) {
+				e.model=model;
+				if (e.count<65535) ++e.count;
+				return;
+			}
+		}
+	} modelKills;
+	// CDarkel::eDarkelStatus. The temporary loadout occupies one inventory slot.
+	struct Frenzy {
+		enum Status { Initial, Running, Passed, Failed, Coop } status=Initial;
+		int models[4]{},type=0,ms=0,remaining=0;
+		int previous=0,stored=0,ammo=0;
+		bool active() const { return status==Running || status==Coop; }
+		bool matches(int model,bool car,bool bike) const {
+			if (models[0]==(car ? -2 : -1) || (car && bike && models[0]==-3)) return true;
+			for (int id:models) if (id>0 && id==model) return true;
+			return false;
+		}
+	} frenzy;
+	void finishFrenzy(Frenzy::Status result);
+	void frenzyEvent(int model,int cause,bool car=false,bool bike=false);
+	struct Descent {
+		int actor,area;
+		float x,y,top,z;
+	};
+	Descent descents[4]{};
+	void updateDescents(uint32_t ms);
+	bool saveMenuRequested() const { return m_saveMenuRequested; }
+	void saveMenuShown() { m_saveMenuRequested = false; }
+	const WorldRules& rules() const { return m_rules; }
+	void useDetonator() {
+		if (!m_host) return;
+		for (auto& c:effects.charges) if (c.active && c.area==m_host->objectArea()) {
+			const auto event=c;
+			c={};
+			m_host->triggerCharge(event);
+		}
+	}
+	void buildingHit(int index) { m_rules.lastBuilding=index; }
+	bool sitePulse(float x,float y,float z) {
+		if (m_rules.siteWait || !m_rules.siteActive(x,y,z)) return false;
+		m_rules.siteWait=2500;
+		return true;
+	}
+	const Conversation& conversation() const { return m_chat; }
+	void conversationActorRemoved(int actor);
+	const ScriptMenu* panel(int slot) const { return unsigned(slot)<2 ? m_panels[slot] : nullptr; }
+	const ScriptMenu* activePanel() const;
+	const char* brief(unsigned age) const {
+		return age<m_briefCount ? m_briefs[(m_nextBrief+2-age)%3] : "";
+	}
+	const MissionHud& missionHud() const { return m_hud; }
+	const HudVisibility& visibility() const { return m_visibility; }
+	const TextCommands& textCommands() const { return m_text; }
+	void refreshCamera();
+	void takePhoto();
+	void entityRemoved(Parent kind, int h) {
+		if (kind==Parent::Char) for (auto& d:descents) if (d.actor==h) d={};
+		if (kind==Parent::Object && h>0) {
+			if (m_rules.playerCombat.ignoredObject==h) m_rules.playerCombat.ignoredObject=0;
+			if (m_host) for (int i=0;i<DamageHistory::Peds;++i) {
+				auto* c=m_host->actorCombat(100+i);
+				if (c && c->ignoredObject==h) c->ignoredObject=0;
+			}
+		}
+		if (kind==Parent::Char || kind==Parent::Object) m_photos &= ~photoBit(kind==Parent::Object,h);
+		for (auto& r:m_followers) if (r.op && ((kind==Parent::Char && r.actor==h) ||
+		    (kind==Parent::Car && r.task.car==h))) stopRoute(r);
+		for (int i=0; i<WorldEffects::Count; ++i) {
+			const auto& b=effects.bindings[i];
+			if (b.parent==kind && b.owner==h) effects.slots[i+WorldEffects::Count]={};
+		}
+		for (auto& v : m_voices) {
+			if (v.source.parent == kind && v.source.handle == h)
+				v.source.parent = Parent::None; // finish at last position, never bind to a recycled handle
+		}
+		for (auto& w : m_objectWalks)
+			if (w.op && ((kind == Parent::Object && w.object == h) || (kind == Parent::Char && w.actor == h)))
+				stopObjectWalk(w);
+		if (kind == Parent::Char) {
+			leaveAttractor(h);
+			cancelRun(h);
+			stopSpeech(h);
+		}
+		if (kind == Parent::Object && h > 0)
+			for (auto& a : m_spots) if (a.object == h) clearSpot(a);
+		if (events.owner == h && kind == (events.object ? Parent::Object : Parent::Char)) {
+			events.owner = 0;
+			if (events.brainThread >= 0) m_threads[events.brainThread].active = false;
+		}
+		if (h>0 && (kind==Parent::Car || kind==Parent::Char))
+			effects.detach(kind==Parent::Car ? -h : h);
+		searchlights.remove(kind,h);
+		damage.remove(kind, h);
+		if (m_host) m_host->releaseMounts(kind, h);
+		if (kind == Parent::Car) {
+			if (auto* check = carCheck(h)) *check = {};
+		}
+		if (kind == Parent::Car && m_host && m_host->garages()) m_host->garages()->release(h);
+		for (auto& g : m_looks)
+			if (g.op && ((kind == Parent::Char && g.actor == h) || (g.kind == kind && g.target == h)))
+				clearLook(g.actor);
+		if (m_camera.rig.references(kind, h)) m_camera = {};
+	}
+	const ScriptCamera& camera() const { return m_camera; }
+	const Fade& fade() const { return m_fade; }
+	void returnedFromMenu() { m_menuReturnPending=true; }
+	bool tripOffered() const { return m_trip.phase==TripSkip::Offered && m_trip.eligible; }
+	bool tripLoading() const { return m_trip.phase==TripSkip::Loading || m_trip.phase==TripSkip::Restoring; }
+	bool tripBusy() const { return tripLoading() || m_trip.phase==TripSkip::Darkening; }
+	void serviceTripLoad();
+	bool hasForegroundThreads() const {
+		for (int i = 0; i < MAX_THREADS; ++i)
+			if (i != events.brainThread && m_threads[i].active) return true;
+		return false;
+	}
 	const Stats& stats() const { return m_stats; }
 
 	uint32_t missionOffset(uint16_t id) const;
+	WanderMarks wanderMarks{};
+	Searchlights searchlights{};
+	WorldEffects effects{};
+	UserMarkers userMarkers{};
+	WorldEvents events{};
+	bool indexEventBatch(int batch, uint8_t* buf, size_t size);
+	bool indexPickups(uint8_t* scratch, size_t size);
 	bool usedObjectName(int32_t negModelId, char out[25]);
 
 	// Streamed scripts (script.img)
+	bool isStreamMetadata(int id);
 	bool loadStreamedScript(int id);
 	bool isStreamedScriptLoaded(int id) const;
 	int startStreamedScript(int id);
@@ -310,6 +1225,7 @@ public:
 	void setGlobalFloat(uint32_t byteOffset, float value);
 	const uint8_t* globalSpace() const { return m_globals; }
 	uint32_t globalSpaceSize() const { return m_globalBytes; }
+	const char* lastOddJob() const { return m_lastOddJob; }
 	uint32_t missionFlagOffset() const { return m_missionFlagOff; }
 
 	const Thread* thread(int idx) const {
@@ -351,13 +1267,13 @@ private:
 	void readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx);
 	void collectParams(Thread& t, int count);
 	void storeParams(Thread& t, int count);
-	void readTextLabel(Thread& t, char* out, uint8_t outCap);
+	void readTextLabel(Thread& t, char* out, uint16_t outCap);
 	void readNewThreadParams(Thread& src, Thread& dst);
 	bool skipOneParam(Thread& t, bool zeroIfVar);
 
 	void updateCompareFlag(Thread& t, bool state);
 	void updatePc(Thread& t, int32_t target);
-	int stepThread(Thread& t);
+	int stepThread(Thread& t,bool& traced);
 	uint32_t nextRand();
 	int findStreamSlot(int id) const;
 
@@ -380,19 +1296,257 @@ private:
 	uint32_t m_missionOffsets[MAX_MISSIONS]{};
 	uint32_t m_missionFlagOff = 0;
 	bool m_hasMissionFlag = false;
+	char m_lastOddJob[12]{};
+	bool m_vehicleCheat = false;
 	bool m_missionRunning = false;
 
 	ImgEntry m_imgDir[MAX_STREAMED_ENTRIES]{};
 	uint16_t m_imgCount = 0;
 	StreamSlot m_streamSlots[MAX_STREAM_SLOTS]{};
 
+	static constexpr int MAX_SEQUENCE_DEPTH = 8;
+	struct Sequence;
+	struct Cursor {
+		Sequence* seq;
+		uint8_t first, index, last;
+	};
+	struct Carry {
+		int object, bone, orientation, ms;
+		float offset[3];
+		char name[24], block[24];
+	};
+	struct Slide {
+		Animation clip;
+		float x, y, z, heading, speed;
+	};
+	struct PendingAnim {
+		int actor;
+		Slide slide;
+		float start[3];
+		uint32_t elapsed;
+	} m_pendingAnim[4]{};
+	PendingAnim* pendingAnim(int actor);
+	void advancePendingAnim(uint32_t ms);
+	bool canDuck(int actor);
+	struct Social {
+		int actor,partner,style;
+		uint32_t elapsed;
+		uint16_t op;
+		bool approaching;
+		float approach;
+	} m_social[4]{};
+	bool socialPending(int actor,int op) const;
+	void cancelSocial(int actor);
+	void advanceSocial(uint32_t ms);
+	bool touchingActors(int first,int second);
+	// CPointRoute snapshots are shared until a script edits its builder.
+	struct RoutePoint {
+		float x,y,z;
+		char anim[24], block[24];
+	};
+	struct Route {
+		RoutePoint points[8];
+		uint8_t count, refs;
+		bool fromHost;
+	};
+	struct RouteTask {
+		Route* path;
+		float speed;
+		int car, move, mode, style;
+	};
+	struct Follower {
+		RouteTask task;
+		int actor;
+		uint16_t op;
+		uint8_t index;
+		bool reverse, animating;
+	};
+	Route* m_routes[2]{};
+	Follower m_followers[8]{};
+	void releaseRoute(Route* path);
+	void extendRoute(bool patrol,const RoutePoint& point);
+	Follower* follower(int actor);
+	void stopRoute(Follower& r);
+	void routeLeg(Follower& r);
+	void advanceRoutes();
+	struct MapPoint { float x,y,z,radius; int model; char name[17]; };
+	int mapUser(const MapPoint& point, int actor);
+	struct Task {
+		uint16_t op;
+		union { Param args[8]; AimOrder aim; Animation anim; Slide slide; Carry carry; Cursor child; RouteTask route; MapPoint point; };
+		bool routed() const { return op==0x05D8 || op==0x0817 || op==0x06BB || op==0x07E7; }
+		bool nested() const { return op == 0x0618 || op == 0x07A0; }
+	};
+	struct Sequence {
+		uint16_t handle;
+		uint8_t count, height, parents;
+		bool closed, repeat, fromHost;
+		Task tasks[8];
+	};
+	struct Run {
+		Cursor stack[MAX_SEQUENCE_DEPTH];
+		int actor;
+		uint32_t started;
+		uint8_t depth;
+		const Task& current() const {
+			const Cursor& c = stack[depth - 1];
+			return c.seq->tasks[c.index];
+		}
+	};
+	struct ObjectWalk {
+		int actor, object, timeout;
+		float radius, x, y;
+		uint16_t op;
+	} m_objectWalks[8]{};
+	ObjectWalk* objectWalk(int actor);
+	void stopObjectWalk(ObjectWalk& w);
+	bool locateParticle(int index);
+	bool locateFire(WorldEffects::Slot& s);
+	void updateFires(uint32_t ms);
+	void updateObjectWalk(ObjectWalk& w, uint32_t ms);
+	void advanceObjects(uint32_t ms);
+	struct Attractor {
+		float x, y, z, heading, radius;
+		uint32_t types;
+		int area, actor;
+		Sequence* seq;
+		bool used, arrived;
+		uint8_t object;
+		char name[17];
+	} m_spots[16]{};
+	Attractor* spot(int h);
+	void clearSpot(Attractor& a);
+	void leaveAttractor(int actor);
+	bool useAttractor(int actor, Attractor& a, bool there);
+	bool atSpot(int actor, const Attractor& a);
+	void advanceSpots();
+	void runSequence(int actor, Cursor cursor);
+	void advanceGangWar();
+	void advanceEvents();
+	void finishBrain();
+	Sequence* m_sequences[24]{};
+	struct Look {
+		int actor, target, ms;
+		float x, y;
+		uint16_t op;
+		Parent kind;
+	};
+	Look m_looks[17]{};
+	Look* lookFor(int actor);
+	void clearLook(int actor);
+	void updateLook(Look& g, uint32_t dt);
+	Run m_runs[17]{}; // player plus script ped pool
+	uint16_t m_nextSequence = 0;
+	Sequence* sequence(int handle);
+	void clearSequence(Sequence* s);
+	// CJ, sixteen mission actors and sixteen objects.
+	uint64_t m_photos=0;
+	static uint64_t photoBit(bool object,int h) {
+		if (object) return h>=1 && h<=ObjectPool::Capacity ? 1ULL<<(DamageHistory::Peds+h) : 0;
+		return h==1 ? 1 : h>=100 && h<100+DamageHistory::Peds ? 2ULL<<(h-100) : 0;
+	}
+	void resetSequences();
+	int openSequence(Thread& t);
+	Run* running(int actor);
+	void cancelRun(int actor);
+	void submit(Thread& t, int actor, const Task& task);
+	void startTask(int actor, const Task& task);
+	void perform(Thread& thread, int actor, Sequence* s, int first, int last);
+	void startCurrent(Run& r);
+	bool waiting(const Run& r);
+	void advanceSequences();
 	void releaseLocals(Thread& t);
 	Thread m_threads[MAX_THREADS]{};
 	Param m_params[MAX_PARAMS]{};
+	bool resolveCamera(const CameraRig& rig, CameraView& view);
+	void bindCamera(const CameraRig& rig, int style);
+	ScriptCamera m_camera{};
+	Fade m_fade{};
+	TripSkip m_trip{};
+	bool m_menuReturnPending=false, m_menuReturned=false;
+	void advanceTrip(uint32_t ms);
+	void clearTrip();
+	ScriptMenu* m_panels[2]{};
+	uint16_t m_panelSerial = 0;
+	uint8_t m_menuKeys = 0;
+	const ShopItem* shopItem(uint32_t id) const;
+	void buyItem(const ShopItem& item);
+	void initClothes();
+	int fitUpgrade(int car, int model);
+	const Shop* m_shop = nullptr;
+	const Shop* m_prices = nullptr;
+	struct PriceOverride { uint32_t id; int price; };
+	PriceOverride m_pricesChanged[16]{};
+	uint8_t m_bought[72]{};
+	int priceOf(const ShopItem& item) const;
+	char m_shopName[9]{};
+	ScriptMenu* findPanel(int handle);
+	ScriptMenu* createPanel();
+	void deletePanel(ScriptMenu* menu);
+	void clearShopping();
+	void updatePanels();
+	TextCommands m_text{};
+	Groups m_groups{};
+	Relationships m_relationships{};
+	Restarts m_restarts{};
+	CarCheck m_checks[MAX_SCRIPT_CARS]{};
+	CarCheck* carCheck(int car) {
+		return car > 0 && car <= MAX_SCRIPT_CARS ? &m_checks[car - 1] : nullptr;
+	}
+	uint8_t m_tagProgress[100]{};
+	uint8_t m_requestedMods[25]{};
+	int upgradeId(int model);
+	bool m_saveMenuRequested = false;
+	WorldRules m_rules{};
+	ClockSnapshot m_savedClock{};
+	bool m_clockStored = false;
+	Thread* m_minigame = nullptr;
+	bool m_allowOtherHelp = false;
+	bool inMinigame() const { return m_minigame && m_minigame->active && !m_minigame->faulted; }
+	Conversation m_chat{};
+	static constexpr int VoiceCount = 7; // dialogue, four mission slots, two events
+	MissionVoice m_voices[VoiceCount]{};
+	uint8_t m_mutes[17]{};
+	bool m_silence = false;
+	void clearVoice(int slot);
+	int speechSlot(int actor) const;
+	void stopSpeech(int actor);
+	int say(int actor,int sound,int op,bool overrideSilence=false,bool ignoreMute=false,bool frontEnd=false);
+	void loadVoice(int slot, VoiceClip clip, bool play);
+	void serviceVoice(int slot, uint32_t ms);
+	void clearConversation();
+	void resetDialogue();
+	bool canConverse(int actor) const;
+	void startLine(Conversation::Stage stage);
+	void advanceDialogue(uint32_t ms);
+	Clothes m_clothes{}, m_savedClothes{};
+	struct StyleBonus { int8_t respect, appeal; };
+	StyleBonus m_style[18]{};
+	bool m_dressed = false, m_storedClothes = false;
+	int m_language = 0;
+	MissionHud m_hud{};
+	char m_briefs[3][160]{};
+	uint8_t m_nextBrief=0, m_briefCount=0;
+	void showMessage(bool big,const HudMessage& msg);
+	void advanceMessage(bool big,uint32_t ms);
+	void clearMessage(bool big,const char* key,const int* style);
+	HudVisibility m_visibility{};
+	struct Decision { int handle; Reaction reaction; bool group; };
+	Decision m_decisions[16]{};
+	struct Response {
+		uint16_t handle, task;
+		uint8_t event, modes, weights[4];
+	};
+	Response m_responses[32]{};
+	bool copyResponses(int src, int dst);
+	uint16_t m_nextDecision = 0;
+	bool decisionReaction(int handle, Reaction& out, bool group = false) const;
 	uint32_t m_timeMs = 0;
+	float m_objectStep = 1;
+	// One shared shoe. Store multiplicities instead of one byte per card.
+	uint8_t m_cards[52]{}, m_decks=1;
+	uint16_t m_cardsLeft=0;
 	uint32_t m_rng = 0x12345678u;
-	int32_t m_switchVal = 0;
-	int32_t m_switchCasesLeft = 0;
 };
 
 } // namespace scm

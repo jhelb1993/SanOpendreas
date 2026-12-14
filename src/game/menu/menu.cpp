@@ -1,3 +1,4 @@
+#include "game/particles.h"
 #include "game/menu/menu.h"
 
 #include <nds.h>
@@ -8,6 +9,7 @@
 
 #include "assets/texture.h"
 #include "assets/txdfile.h"
+#include "audio/audioengine.h"
 #include "audio/aeradio.h"
 #include "game/text/font.h"
 #include "game/text/gxt.h"
@@ -16,7 +18,9 @@
 #include "game/hud/chud.h"
 #include "game/hud/radar.h"
 #include "game/hud/subfb.h"
+#include "game/cutscene.h"
 #include "game/missions.h"
+#include "game/scm_host.h"
 #include "game/player.h"
 #include "mem/mem.h"
 #include "platform/fs.h"
@@ -27,6 +31,17 @@
 #include "platform/timing.h"
 #include "platform/video.h"
 #include "render/sprite2d.h"
+
+// DS-only labels have no entries in the original GXT.
+static const GxtChar* menuText(const char* key) {
+	const bool spanish = FrontEndMenuManager.m_nPrefsLanguage == eLanguage::SPANISH;
+	if (!strcmp(key, "DS_PERF")) return (const GxtChar*)(spanish ? "Rendimiento" : "Performancesettings");
+	if (!strcmp(key, "DS_SND")) return (const GxtChar*)(spanish ? "Sonidos" : "Sounds");
+	if (!strcmp(key, "DS_CUT")) return (const GxtChar*)(spanish ? "Escenas" : "Cutscenes");
+	if (!strcmp(key, "DS_PART")) return (const GxtChar*)(spanish ? "Particulas" : "Particles");
+	if (!strcmp(key, "DS_FIRE")) return (const GxtChar*)(spanish ? "Llamas" : "Flames");
+	return TheText.get(key);
+}
 
 CMenuManager FrontEndMenuManager;
 
@@ -523,6 +538,18 @@ void CMenuManager::processMenuOptions(int8_t lr, bool& cancel, bool accept) {
 	case MENU_ACTION_PAUSE:
 		m_bMenuActive = false;
 		return;
+	case MENU_ACTION_SOUNDS:
+		audio::setEnabled(lr ? lr > 0 : !audio::enabled());
+		return;
+	case MENU_ACTION_CUTSCENES:
+		cutscene::setEnabled(lr ? lr > 0 : !cutscene::enabled());
+		return;
+	case MENU_ACTION_PARTICLES:
+		particles::enabled = lr ? lr > 0 : !particles::enabled;
+		return;
+	case MENU_ACTION_FLAMES:
+		particles::flames = lr ? lr > 0 : !particles::flames;
+		return;
 	case MENU_ACTION_SUBTITLES: m_bShowSubtitles ^= true; return;
 	case MENU_ACTION_WIDESCREEN: m_bWidescreenOn ^= true; return;
 	case MENU_ACTION_FRAME_LIMITER: m_bPrefsFrameLimiter ^= true; return;
@@ -660,7 +687,7 @@ void CMenuManager::drawBottom() {
 	};
 	if (m_bMainMenuSwitch) {
 		subfb::rect(0, 124, 256, 68, black);
-		caption(131, TheText.get(scr.m_szTitleName));
+		caption(131, menuText(scr.m_szTitleName));
 		caption(163, (const GxtChar*)"PAD  A OK  B Back");
 	} else {
 		if (m_nCurrentScreen == SCREEN_MAP) {
@@ -766,7 +793,7 @@ struct MenuPrompt {
 	const GxtChar* lines[5];
 	int count = 0;
 
-	void wrap(const GxtChar* source) {
+	void wrap(const GxtChar* source,int limit=5) {
 		const size_t len = strlen((const char*)source);
 		if (len >= sizeof text) {
 			lines[count++] = source;
@@ -777,7 +804,7 @@ struct MenuPrompt {
 		font::setScale(1.25f, 2.5f);
 		lines[count++] = text;
 		GxtChar* space = nullptr;
-		for (auto* p = text; count < 5; ++p) {
+		for (auto* p = text; count < limit; ++p) {
 			if (*p && *p != ' ') continue;
 			const bool end = !*p;
 			*p = 0;
@@ -806,7 +833,8 @@ void CMenuManager::drawDsMenus() {
 	MenuPrompt prompt;
 	if (scr.m_aItems[0].m_nActionType == MENU_ACTION_TEXT)
 		prompt.wrap(TheText.get(scr.m_aItems[0].m_szName));
-	const float promptHeight = prompt.count * 48.0f;
+	const bool briefs=m_nCurrentScreen==SCREEN_BRIEF;
+	const float promptHeight = briefs ? 294.f : prompt.count * 48.0f;
 	const float top = (m_bMainMenuSwitch ? 112.0f : 95.0f) + promptHeight;
 	constexpr float pitch = 57, bottom = 410;
 	const float maxScroll = std::max(0.0f, top + (count - 1) * pitch - bottom);
@@ -846,12 +874,16 @@ void CMenuManager::drawDsMenus() {
 			: item.m_nActionType == MENU_ACTION_TOUCH_SENS
 			? (const GxtChar*)(spanish ? "Sensibilidad tactil" : "Touch sensitivity")
 			: item.m_nType == TI_MOUSEJOYPAD
-			? TheText.get("FEJ_TIT") : TheText.get(item.m_szName);
+			? TheText.get("FEJ_TIT") : menuText(item.m_szName);
 		const GxtChar* value = nullptr;
 		char number[24];
 		const auto onOff = [](bool v) { return TheText.get(v ? "FEM_ON" : "FEM_OFF"); };
 		switch (item.m_nActionType) {
 		case MENU_ACTION_FRAME_LIMITER: value = onOff(m_bPrefsFrameLimiter); break;
+		case MENU_ACTION_SOUNDS: value = onOff(audio::enabled()); break;
+		case MENU_ACTION_CUTSCENES: value = onOff(cutscene::enabled()); break;
+		case MENU_ACTION_PARTICLES: value = onOff(particles::enabled); break;
+		case MENU_ACTION_FLAMES: value = onOff(particles::flames); break;
 		case MENU_ACTION_SUBTITLES: value = onOff(m_bShowSubtitles); break;
 		case MENU_ACTION_WIDESCREEN: value = onOff(m_bWidescreenOn); break;
 		case MENU_ACTION_RADIO_EQ: value = onOff(m_bRadioEq); break;
@@ -866,7 +898,7 @@ void CMenuManager::drawDsMenus() {
 		case MENU_ACTION_CONTROLS_JOY_INVERT_Y2: value = onOff(m_bInvertPadY2); break;
 		case MENU_ACTION_CONTROLS_JOY_SWAP_AXIS1: value = onOff(m_bSwapPadAxis1); break;
 		case MENU_ACTION_CONTROLS_JOY_SWAP_AXIS2: value = onOff(m_bSwapPadAxis2); break;
-		case MENU_ACTION_CONTROLS_MOUSE_INVERT_Y: value = onOff(!m_bInvertMouseY); break;
+		case MENU_ACTION_CONTROLS_MOUSE_INVERT_Y: value = onOff(m_bInvertMouseY); break;
 		case MENU_ACTION_MOUSE_STEERING: value = onOff(m_bEnableMouseSteering); break;
 		case MENU_ACTION_MOUSE_FLY: value = onOff(m_bEnableMouseFlying); break;
 		case MENU_ACTION_USER_TRACKS_AUTO_SCAN: value = onOff(m_bTracksAutoScan); break;
@@ -924,7 +956,7 @@ void CMenuManager::drawDsMenus() {
 		sprite::rect({ 0, 0, 640, (m_bMainMenuSwitch ? 82.0f : 72.0f) + promptHeight }, MENU_BG);
 		font::setFontStyle(FONT_GOTHIC);
 		font::setOrientation(ALIGN_CENTER);
-		const auto* title = TheText.get(scr.m_szTitleName);
+		const auto* title = menuText(scr.m_szTitleName);
 		fitMenuText(title, 600);
 		font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b);
 		font::printString(320, m_bMainMenuSwitch ? 16 : 11, title);
@@ -932,6 +964,20 @@ void CMenuManager::drawDsMenus() {
 		for (int line = 0; line < prompt.count; line++) {
 			fitMenuText(prompt.lines[line], 600);
 			font::printString(320, (m_bMainMenuSwitch ? 83 : 74) + line * 48, prompt.lines[line]);
+		}
+		if (briefs) {
+			font::setOrientation(ALIGN_LEFT);
+			for (int i=0;i<3;++i) {
+				const auto* text=(const GxtChar*)scm_host::vm().brief(i);
+				if (!*text) continue;
+				MenuPrompt entry;
+				entry.wrap(text,2);
+				font::setColor(i ? 190 : 248,i ? 208 : 250,i ? 232 : 255);
+				for (int j=0;j<entry.count;++j) {
+					fitMenuText(entry.lines[j],584);
+					font::printString(28,78+i*98+j*45,entry.lines[j]);
+				}
+			}
 		}
 		sprite::rect({ 0, 445, 640, 480 }, MENU_BG);
 		if (maxScroll > 0 && m_scroll < maxScroll - 2)
@@ -949,7 +995,7 @@ void CMenuManager::drawMap() {
 	font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b, TITLE_COLOR.a);
 	font::setDropColor(0, 0, 0, 255);
 	font::setOrientation(ALIGN_LEFT);
-	font::printString(StretchX(40.0f), StretchY(28.0f), TheText.get(aScreens[m_nCurrentScreen].m_szTitleName));
+	font::printString(StretchX(40.0f), StretchY(28.0f), menuText(aScreens[m_nCurrentScreen].m_szTitleName));
 	font::setFontStyle(FONT_MENU);
 	font::setEdge(1);
 	font::setScale(StretchX(0.7f), StretchY(1.0f));
@@ -976,7 +1022,7 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		font::setEdge(1);
 		font::setColor(TITLE_COLOR.r, TITLE_COLOR.g, TITLE_COLOR.b, TITLE_COLOR.a);
 		font::setDropColor(0, 0, 0, 255);
-		font::printString(StretchX(40.0f), StretchY(28.0f), TheText.get(scr.m_szTitleName));
+		font::printString(StretchX(40.0f), StretchY(28.0f), menuText(scr.m_szTitleName));
 	}
 
 	const bool hasLabel = scr.m_aItems[0].m_nActionType == MENU_ACTION_TEXT;
@@ -1045,12 +1091,16 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 				displayText = (const GxtChar*)s_classicSlot[i - 1];
 			}
 		} else {
-			displayText = TheText.get(item.m_szName);
+			displayText = menuText(item.m_szName);
 		}
 
 		const auto onOff = [](bool c) { return TheText.get(c ? "FEM_ON" : "FEM_OFF"); };
 		switch (item.m_nActionType) {
 		case MENU_ACTION_FRAME_LIMITER: rightText = onOff(m_bPrefsFrameLimiter); break;
+		case MENU_ACTION_SOUNDS: rightText = onOff(audio::enabled()); break;
+		case MENU_ACTION_CUTSCENES: rightText = onOff(cutscene::enabled()); break;
+		case MENU_ACTION_PARTICLES: rightText = onOff(particles::enabled); break;
+		case MENU_ACTION_FLAMES: rightText = onOff(particles::flames); break;
 		case MENU_ACTION_SUBTITLES: rightText = onOff(m_bShowSubtitles); break;
 		case MENU_ACTION_WIDESCREEN: rightText = onOff(m_bWidescreenOn); break;
 		case MENU_ACTION_RADIO_EQ: rightText = onOff(m_bRadioEq); break;
@@ -1066,7 +1116,7 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		case MENU_ACTION_USER_TRACKS_AUTO_SCAN: rightText = onOff(m_bTracksAutoScan); break;
 		case MENU_ACTION_STORE_PHOTOS: rightText = onOff(m_bSavePhotos); break;
 		case MENU_ACTION_MIP_MAPPING: rightText = onOff(m_bPrefsMipMapping); break;
-		case MENU_ACTION_CONTROLS_MOUSE_INVERT_Y: rightText = onOff(!m_bInvertMouseY); break;
+		case MENU_ACTION_CONTROLS_MOUSE_INVERT_Y: rightText = onOff(m_bInvertMouseY); break;
 		case MENU_ACTION_MOUSE_STEERING: rightText = onOff(m_bEnableMouseSteering); break;
 		case MENU_ACTION_MOUSE_FLY: rightText = onOff(m_bEnableMouseFlying); break;
 		case MENU_ACTION_RADAR_MODE:

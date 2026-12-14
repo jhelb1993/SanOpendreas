@@ -4,6 +4,7 @@
 #include "backend/math.h"
 #include <string.h>
 
+#include "audio/audioengine.h"
 #include "audio/aeaudio.h"
 #include "audio/aebankloader.h"
 #include "audio/aehardware.h"
@@ -60,6 +61,23 @@ unsigned volumeFromDb(float db) {
 float distanceAttenuation(float dist) {
 	const int i = (int)(dist * 10.0f);
 	return i < 0 ? 0.0f : i >= ATT_ENTRIES ? ae::VOLUME_SILENCE : (float)k_attenuation[i] * 0.01f;
+}
+
+// Estimate the strongest positional sound within 3 m of the requested
+// source, using the actor as listener. Ignore UI and pending playback.
+float levelAt(float ax,float ay,float az,float x,float y,float z) {
+	float strongest=0;
+	for (const auto& s : s_sounds) {
+		if (!s.active || !s.started || (s.p.flags & SOUND_FRONT_END)) continue;
+		const float dx=s.p.x-x, dy=s.p.y-y, dz=s.p.z-z;
+		if (!(dx*dx+dy*dy+dz*dz<=9)) continue;
+		const float u=s.p.x-ax, v=s.p.y-ay, w=s.p.z-az;
+		const float d=math_backend::squareRoot(u*u+v*v+w*w);
+		if (!(d<1000)) continue;
+		const float db=s.p.volume+distanceAttenuation(d/fmaxf(.01f,s.p.rollOff));
+		strongest=fmaxf(strongest,volumeFromDb(db)*(100.f/2047));
+	}
+	return strongest;
 }
 
 void setEffectsVolume(int vol64) {
@@ -146,6 +164,7 @@ static Sound* stealSlot(float volume) {
 }
 
 Sound* play(const Params& p) {
+	if (!audio::enabled()) return nullptr;
 	const int h = aebank::find(p.bank, p.id, true);
 	const aehw::Sample* smp = aebank::sample(h);
 	if (!smp) {
@@ -202,7 +221,10 @@ void cancelOwner(uint8_t owner) {
 }
 
 void cancelAll() {
-	for (Sound& s : s_sounds) s.stop();
+	// Notify owners before slots can be reused after audio resumes.
+	for (Sound& s : s_sounds) if (s.active) finish(s);
+	s_stats.active = s_stats.physical = 0;
+	s_stats.serviceUs = 0;
 }
 
 

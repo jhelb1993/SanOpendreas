@@ -12,6 +12,7 @@ void update(bool force, float x, float y, float z);   // CAudioZones::Update (ev
 int activeZone();                              // first active sphere, else first box, else -1
 bool activeSphere(float& x, float& y, float& z);   // centre of the first active sphere
 int count();
+void reset();
 void switchZone(const char* name, bool enable); // CAudioZones::SwitchAudioZone
 
 }

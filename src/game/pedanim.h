@@ -14,6 +14,7 @@ namespace animstore { struct Clip; }
 // costs no string. A ped calls pose() with this step's clip list (or
 // pedmove::setRealMoveAnim through bind()), advance() with the elapsed ticks,
 // and evaluate() only when it is drawn.
+namespace scriptanim { struct Track; }
 namespace pedanim {
 
 constexpr int SLOTS = 4;
@@ -40,7 +41,7 @@ bool playing(const Set& s, const char* name);
 int time(const Set& s, const char* name);       // play head in 1/60 s ticks, -1 when not playing
 void advance(Set& s, const anim::Skeleton* skel, int dt60);
 // Blends the live slots into bone world matrices (numBones x 12).
-void evaluate(Set& s, const anim::Skeleton* skel, s32* world);
+void evaluate(Set& s, const anim::Skeleton* skel, s32* world, scriptanim::Track* track = nullptr);
 // True when the clip exists in the ped block (fallbacks for missing groups).
 bool exists(const char* name);
 

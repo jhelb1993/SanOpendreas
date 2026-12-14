@@ -18,9 +18,11 @@ enum Button : u32 {
 
 struct State {
 	u32 held, down, up;
+	u32 frameDown;        // original press edges for scripts after the simulation consumes down
 	bool touching;
 	bool tapped;          // touch went down this frame (survives consumeEdges, for UI)
 	int touchX, touchY;
+	int touchDx, touchDy;
 };
 
 void poll();

@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "game/collision.h"
+#include "game/scm_host.h"
 #include "game/skidmarks.h"
 #include "game/vehicledata.h"
 #include "game/vehicleint.h"
@@ -50,6 +51,15 @@ static bool s_tables;
 static inline fx::wp wpOf(float x) { return (fx::wp)(x * 16777216.0f); }
 static inline float floatOf(fx::wp w) { return (float)(int32_t)(w >> 12) * (1.0f / 4096.0f); }
 // world cu (1/128 m) of pos + rel
+void fullRotor(int id) {
+	auto* v = get(id);
+	if (!v || (v->cls!=CLS_HELI && v->cls!=CLS_PLANE) || v->status==STATUS_WRECKED) return;
+	g_cars[id].rotorSpeed = v->cls==CLS_PLANE ? F(0.3) : HELI_ROTOR_FULL;
+	v->rotor = 1.f;
+	v->engineOn = !v->mods.engineBroken;
+	v->asleep = false;
+}
+
 static inline void cuOf(const Car& c, V rel, int32_t out[3]) {
 	for (int k = 0; k < 3; k++) out[k] = (int32_t)((c.pos[k] + rel[k]) >> 17);
 }
@@ -165,13 +175,13 @@ static q driveAccel(Car& c, q gas, q vel) {
 	return 0;
 }
 
-// ---- train tracks (CTrain::ReadAndInterpretTrackFile, loaded on the first train) ----
+// ---- train tracks (CTrain::ReadAndInterpretTrackFile, loaded by jobTracks) ----
 static vehdata::TrackInfo* s_tracks;
 static vehdata::TrackNode* s_nodes;
 static int s_numTracks;
 static bool s_tracksTried;
 
-static bool loadTracks() {
+bool loadTracks() {
 	if (s_tracksTried) return s_tracks != nullptr;
 	s_tracksTried = true;
 	const int trackCount = vehdata::trackCount(), nodeCount = vehdata::trackNodeCount();
@@ -213,14 +223,41 @@ static void trackPoint(int t, float d, float out[3]) {
 	out[2] = ((float)a.z + (float)(b.z - a.z) * f) * 0.125f;
 }
 
-static bool nearestTrack(float x, float y, int& track, float& dist) {
+// CTrain::UpdateTrains. Sample a bounded slice of the resident loops per frame.
+bool trainApproach(float x, float y, float z, int& track, float& dist, float pos[3]) {
+	static int loop, node;
+	if (!s_numTracks) return false;
+	const int px = (int)(x * 8), py = (int)(y * 8), pz = (int)(z * 8);
+	for (int n = 0; n < 32; ++n) {
+		const auto& t = s_tracks[loop];
+		if (node >= t.count) {
+			node = 0;
+			loop = (loop + 1) % s_numTracks;
+			continue;
+		}
+		const auto& point = s_nodes[t.first + node++];
+		const int dx = point.x - px, dy = point.y - py, dz = point.z - pz;
+		if (dx < -144 || dx > 144 || dy < -144 || dy > 144 || dz < -64 || dz > 64 ||
+		    dx * dx + dy * dy > 144 * 144 || t.length < 120.f) continue;
+		track = loop;
+		dist = point.dist * 0.5f - 58.f;
+		trackPoint(track, dist, pos);
+		const float sx = pos[0] - x, sy = pos[1] - y;
+		if (sx * sx + sy * sy >= 40.f * 40.f) return true;
+	}
+	return false;
+}
+
+static bool nearestTrack(float x, float y, int& track, float& dist, const float* z = nullptr) {
 	if (!loadTracks()) return false;
 	float best = 1e12f;
 	for (int t = 0; t < s_numTracks; t++)
 		for (int i = 0; i < s_tracks[t].count; i++) {
 			const vehdata::TrackNode& n = s_nodes[s_tracks[t].first + i];
 			const float dx = (float)n.x * 0.125f - x, dy = (float)n.y * 0.125f - y;
-			if (dx * dx + dy * dy < best) { best = dx * dx + dy * dy; track = t; dist = (float)n.dist * 0.5f; }
+			const float dz = z ? (float)n.z * 0.125f - *z : 0.f;
+			const float distance = dx * dx + dy * dy + dz * dz;
+			if (distance < best) { best = distance; track = t; dist = (float)n.dist * 0.5f; }
 		}
 	return best < 1e12f;
 }
@@ -246,8 +283,29 @@ bool spawnPoint(int vehIndex, float x, float y, float& ox, float& oy, float& oz)
 }
 
 // CTrain on rails: position / axes from the track under the bogies
+void missionTrain(int id, bool forward) {
+	auto* v = get(id);
+	if (!v || v->cls != CLS_TRAIN) return;
+	g_cars[id].train.reverse = !forward;
+	v->engineOn = !v->mods.engineBroken;
+	v->handbrake = false;
+	v->asleep = false;
+}
+
+void setTrainSpeed(int id, float speed, bool cruise) {
+	auto* v = get(id);
+	if (!v || v->cls != CLS_TRAIN || v->status == STATUS_WRECKED) return;
+	auto& c = g_cars[id];
+	c.ambientTrain = false;
+	c.train.cruising = cruise;
+	c.train.target = speed * .02f;
+	if (!cruise) c.trackSpeed = c.train.target;
+	v->engineOn = !v->mods.engineBroken;
+	v->asleep = false;
+}
+
 static void trainPose(Car& c) {
-	const float half = (fx::toFloat(c.bmax.y) - fx::toFloat(c.bmin.y)) * 0.35f;
+	const float half = (fx::toFloat(c.bmax.y) - fx::toFloat(c.bmin.y)) * (c.train.reverse ? -0.35f : 0.35f);
 	float p[3], f[3], b[3];
 	trackPoint(c.track, c.trackDist, p);
 	trackPoint(c.track, c.trackDist + half, f);
@@ -264,6 +322,83 @@ static void trainPose(Car& c) {
 	c.pos[0] = wpOf(p[0]);
 	c.pos[1] = wpOf(p[1]);
 	c.pos[2] = wpOf(p[2] + lift);
+}
+
+bool trainClockwise(int id) {
+	if (id<0) return false;
+	const auto& c=g_cars[id];
+	return c.train.reverse==(c.trackSpeed<0);
+}
+
+bool trainDerailed(int id) {
+	return id>=0 && g_cars[id].placed && g_cars[id].track<0;
+}
+
+void trainStops(int id,bool on) {
+	if (id<0) return;
+	auto& c=g_cars[id];
+	c.stationStops=on;
+	if (!on) c.stationWait=0;
+}
+
+// CTrain::FindNextStation. Zero-based flagged nodes in stock tracks.dat.
+// The packed track retains node order but omits station flags.
+static float nextStation(float from,bool forward,int cities,bool skip,bool& allowed) {
+	struct Stop { uint16_t node; uint8_t cities; };
+	static constexpr Stop stops[]={{58,2},{106,2},{330,0},{370,0},{596,1},{822,2}};
+	allowed=false;
+	if (!s_numTracks || s_tracks[0].count!=926) return -1;
+	const auto& t=s_tracks[0];
+	if (t.length<=0) return -1;
+	float best=t.length+1, result=-1;
+	from=fmodf(from,t.length);
+	if (from<0) from+=t.length;
+	for (auto s : stops) {
+		const bool open=cities>=s.cities;
+		if (skip && !open) continue;
+		const float d=s_nodes[t.first+s.node].dist*.5f;
+		float delta=forward ? d-from : from-d;
+		if (delta<=.01f) delta+=t.length;
+		if (delta<best) { best=delta; result=d; allowed=open; }
+	}
+	return result;
+}
+
+static void moveTrain(int id,int track,float d,bool stop) {
+	auto& c=g_cars[id];
+	for (auto& car : g_cars) {
+		if (&car!=&c && (car.v.status==STATUS_FREE || car.locomotive!=id+1)) continue;
+		car.track=track;
+		car.trackDist=d+(c.train.reverse ? 19.f : -19.f)*car.carriageNumber;
+		if (stop) car.trackSpeed=0;
+		car.move={};
+		car.speedFwd=0;
+		if (car.placed) { trainPose(car); publish(car); }
+		else trackPoint(track,car.trackDist,car.v.pos);
+	}
+}
+
+void setTrainPos(int id,float x,float y,float z) {
+	int track;
+	float dist;
+	if (id<0 || !nearestTrack(x,y,track,dist,&z)) return;
+	moveTrain(id,track,dist,false);
+	g_cars[id].stationWait=0;
+}
+
+bool trainStation(int id,int cities,bool skip) {
+	if (id<0) return false;
+	auto& c=g_cars[id];
+	int track=c.track;
+	float from=c.trackDist;
+	if (!c.placed && !nearestTrack(c.v.pos[0],c.v.pos[1],track,from)) return false;
+	if (track!=0) return false;
+	bool allowed;
+	const float d=nextStation(from,trainClockwise(id),cities,skip,allowed);
+	if (!skip || !allowed) return allowed;
+	moveTrain(id,0,d,true);
+	c.stationWait=c.stationStops ? 120 : 0;
+	return true;
 }
 
 // ---- setup ------------------------------------------------------------------------
@@ -397,17 +532,26 @@ void physSetup(Car& c) {
 		const float hull = fmaxf(H * 0.6f, 0.4f);
 		c.k.buoy = fx::fromFloat(0.008f * (50.0f / 60.0f) / (6.0f * sub * hull));
 	}
-	physPlace(c);
+	if (!v.linked && !v.scriptFlight && (v.cls==CLS_TRAIN || (!v.exactPlacement && !v.noCollision))) physPlace(c);
+	v.exactPlacement=false;
 }
 
 void physPlace(Car& c) {
 	Vehicle& v = c.v;
 	if (v.cls == CLS_TRAIN) {
+		if (c.ambientTrain && c.track >= 0) { trainPose(c); return; }
 		float dist = 0.0f;
 		int track = 0;
 		if (nearestTrack(v.pos[0], v.pos[1], track, dist)) {
 			c.track = (int8_t)track;
 			c.trackDist = dist;
+			if (c.locomotive) {
+				const auto& head = g_cars[c.locomotive-1];
+				if (head.placed && head.track >= 0) {
+					c.track = head.track;
+					c.trackDist = head.trackDist + (c.train.reverse ? 19.f : -19.f)*c.carriageNumber;
+				}
+			}
 			trainPose(c);
 		} else {
 			c.track = -1;
@@ -489,6 +633,12 @@ static void controlInputs(Car& c) {
 	} else {
 		c.gas = in;
 		c.brake = 0;
+	}
+	// APPLY_BRAKES_TO_PLAYERS_CAR bypasses the pedal's reverse-gear logic.
+	if (v.status == STATUS_PLAYER && scm_host::rules().controls.brakeCar) {
+		c.gas = 0;
+		c.brake = ONE;
+		v.handbrake = true;
 	}
 	const q s = mul(c.rawSteer, fx::abs(c.rawSteer));
 	q lock = c.k.steerLock;
@@ -612,9 +762,16 @@ static ITCM_CODE void wheelPair(Car& c, int l, int r, q steer, const V* cs, cons
 
 // ---- suspension lines vs the map, springs ----------------------------------------------
 static ITCM_CODE void castWheels(Car& c) {
+	if (c.v.gearUp) {
+		for (int i=0; i<4; ++i) { c.susp[i]=c.frac[i]=ONE; c.wheelPlaneValid[i]=0; }
+		return;
+	}
 	const bool flatVel = fx::abs(c.move.z) < F(0.05) && c.up.z > F(0.8);
 	for (int i = 0; i < 4; i++) {
 		V ls = c.lineStart[i], le = c.lineEnd[i];
+		// CAutomobile::HydraulicControl. Extend the wheel ray while keeping
+		// spring travel constant. The extra length increases spring preload.
+		if (c.v.cls==CLS_AUTOMOBILE) le.z-=q(c.v.mods.lift[i]) << (fx::SH-10);
 		if (c.v.burst & (1u << i)) le.z += mul(c.wheelR[i == vehmdl::WHEEL_FL || i == vehmdl::WHEEL_FR ? 0 : 1], F(0.4));
 		const V a = rot(c, ls), b = rot(c, le);
 		int32_t wa[3], wb[3];
@@ -761,7 +918,92 @@ static void collideWorld(Car& c) {
 	}
 }
 
-// vehicle vs vehicle: sphere pairs, impulse on both (CPhysical::ApplyCollision)
+// CBmx vs CAutomobile. Test the wheel centres and frame against the
+// continuous flanks of the car. The usual body spheres leave gaps between
+// axles, and a low wheel contacting a round bumper can be pushed underneath.
+static bool bikeCarContact(const Car& bike, const Car& car, V delta, V& normal, q& depth, V& point) {
+	if (bike.up.z < F(0.7) || car.up.z < F(0.7)) return false;
+	const V centre = unrot(car, delta);
+	const V axis = unrot(car, bike.fwd);
+	const q front = bike.lineStart[vehmdl::WHEEL_FL].y;
+	const q rear = bike.lineStart[vehmdl::WHEEL_RL].y;
+	depth = 0;
+	for (int i = 0; i < 3; ++i) {
+		const q y = i == 0 ? (front + rear) / 2 : i == 1 ? front : rear;
+		const q radius = i == 0 ? BIKE_HALF_TRACK : bike.wheelR[i - 1];
+		const V p = centre + axis * y;
+		// Keep roof landings and vehicles on different levels on the 3D path.
+		if (p.z < car.bmin.z || p.z > car.bmax.z) continue;
+		V n = {p.x - fx::clamp(p.x, car.bmin.x, car.bmax.x),
+		       p.y - fx::clamp(p.y, car.bmin.y, car.bmax.y), 0};
+		if (fx::dot48(n, n) >= (int64_t)radius * radius) continue;
+		q distance = normalise(n);
+		if (!distance) {
+			// Already inside after a fast step. Separate along the closest face.
+			const q left = p.x - car.bmin.x, right = car.bmax.x - p.x;
+			const q back = p.y - car.bmin.y, nose = car.bmax.y - p.y;
+			const q side = fx::min(left, right), end = fx::min(back, nose);
+			n = side < end ? V{left < right ? -ONE : ONE, 0, 0} : V{0, back < nose ? -ONE : ONE, 0};
+			distance = -fx::min(side, end);
+		}
+		if (radius - distance <= depth) continue;
+		depth = radius - distance;
+		normal = rot(car, n);
+		point = bike.fwd * y - normal * radius;
+	}
+	return depth > 0;
+}
+
+// CPhysical::ApplyMoveForce / ApplyTurnForce. World-space offset from
+// the centre of mass. Limit the impulse before Q8.24 conversion.
+void applyScriptForce(int id,const float* force,const float* offset) {
+	auto* v=get(id);
+	if (!v || v->held() || v->linked || v->playback || v->cls==CLS_TRAIN) return;
+	auto& c=g_cars[id];
+	if (!c.placed || !(c.h.mass>0)) return;
+	V impulse,arm;
+	for (int i=0;i<3;++i) {
+		impulse[i]=fx::fromFloat(fmaxf(-2.f,fminf(2.f,force[i]/c.h.mass)));
+		arm[i]=fx::fromFloat(fmaxf(-12.f,fminf(12.f,offset[i])));
+	}
+	// Large lever arms can exceed the range of a Q8.24 intermediate.
+	const V torque=cross(arm,impulse);
+	for (int i=0;i<3;++i) {
+		const int64_t spin=c.turn[i]+((int64_t(torque[i])*c.k.kTurn)>>fx::SH);
+		c.turn[i]=spin>F(.5) ? F(.5) : spin<-F(.5) ? -F(.5) : q(spin);
+		c.move[i]=fx::clamp(c.move[i]+impulse[i],-F(5),F(5));
+		v->moveSpeed[i]=fx::toFloat(c.move[i]);
+	}
+	c.speedFwd=dot(c.move,c.fwd);
+	v->speedFwd=fx::toFloat(c.speedFwd);
+	c.fakePhysics=0;
+	v->asleep=false;
+}
+
+bool carsTouching(int first,int second) {
+	if (first==second || !get(first) || !get(second)) return false;
+	const auto& a=g_cars[first];
+	const auto& b=g_cars[second];
+	if (!a.placed || !b.placed || a.v.noCollision || b.v.noCollision ||
+	    (a.v.area!=b.v.area && a.v.area!=13 && b.v.area!=13)) return false;
+	V delta;
+	for (int i=0;i<3;++i) {
+		const auto d=a.pos[i]-b.pos[i];
+		if (d>F(32) || d<-F(32)) return false;
+		delta[i]=q(d);
+	}
+	for (int i=0;i<a.numSph;++i) {
+		const V base=delta+rot(a,a.sph[i]);
+		for (int k=0;k<b.numSph;++k) {
+			const V d=base-rot(b,b.sph[k]);
+			const q r=a.sphR[i]+b.sphR[k]+F(.04);
+			if (fx::dot48(d,d)<=int64_t(r)*r) return true;
+		}
+	}
+	return false;
+}
+
+// CPhysical::ApplyCollision, shared by sphere pairs and bicycle contacts.
 void physPair(Car& A, Car& B) {
 	V dAB;
 	for (int k = 0; k < 3; k++) {
@@ -771,11 +1013,51 @@ void physPair(Car& A, Car& B) {
 	}
 	const q reach = A.radius + B.radius;
 	if (fx::dot48(dAB, dAB) > (int64_t)reach * reach) return;
-	const float ma = A.h.mass, mb = B.h.mass;
+	// SET_CAR_HEAVY affects contact response without changing handling.cfg.
+	const float ma = A.h.mass * (A.v.heavy ? 2.f : 1.f);
+	const float mb = B.h.mass * (B.v.heavy ? 2.f : 1.f);
 	float rab = ma / mb;
 	rab = rab < 1.0f / 64.0f ? 1.0f / 64.0f : rab > 64.0f ? 64.0f : rab;
 	const q rAB = fx::fromFloat(rab), rBA = fx::fromFloat(1.0f / rab), ta = fx::fromFloat(mb / (ma + mb));
 	const V cwA = rot(A, A.com), cwB = rot(B, B.com);
+	auto resolve = [&](V n, q depth, V pa) {
+		const V pa_ = n * mul(depth, ta), pb_ = n * (depth - mul(depth, ta));
+		for (int q3 = 0; q3 < 3; q3++) { A.pos[q3] += pa_[q3]; B.pos[q3] -= pb_[q3]; }
+		dAB = dAB + pa_ + pb_;
+		const V pb = pa + dAB;
+		const V va = speedAt(A, pa, cwA), vb = speedAt(B, pb, cwB);
+		const q vn = dot(va - vb, n);
+		if (vn >= 0) return;
+		const q kA = massRel(A, pa - cwA, n), kB = massRel(B, pb - cwB, n);
+		// j / m_a and j / m_b of j = -1.1 vn / (1 / (m_a kA) + 1 / (m_b kB))
+		const q dvA = div(mul(-F(1.1), vn), fx::inv(kA) + div(rAB, kB));
+		const q dvB = div(mul(-F(1.1), vn), div(rBA, kA) + fx::inv(kB));
+		applyForce(A, n * dvA, pa, cwA);
+		applyForce(B, n * -dvB, pb, cwB);
+		if (dvA > A.impactJ) { A.impactJ = dvA; A.impactRel = pa; }
+		if (dvB > B.impactJ) { B.impactJ = dvB; B.impactRel = pb; }
+		A.v.asleep = B.v.asleep = false;
+		A.fakePhysics = B.fakePhysics = 0;
+	};
+	const bool bikeA = A.v.type == vehdata::VEH_BMX;
+	const bool bikeB = B.v.type == vehdata::VEH_BMX;
+	if ((bikeA && B.v.type == vehdata::VEH_CAR) || (bikeB && A.v.type == vehdata::VEH_CAR)) {
+		V normal, point;
+		q depth;
+		if (bikeCarContact(bikeA ? A : B, bikeA ? B : A, bikeA ? dAB : -dAB, normal, depth, point)) {
+			if (bikeA) resolve(normal, depth, point);
+			else resolve(-normal, depth, point - dAB + normal * depth);
+			// physStep has already published the pre-contact pose. CJ and the
+			// camera read this view immediately after the pair loop.
+			for (Car* c : {&A, &B}) {
+				c->speedFwd = dot(c->move, c->fwd);
+				for (int i = 0; i < 3; ++i) c->v.pos[i] = floatOf(c->pos[i]);
+				fx::toFloat3(c->move, c->v.moveSpeed);
+				c->v.speedFwd = fx::toFloat(c->speedFwd);
+			}
+			return;
+		}
+	}
 	for (int i = 0; i < A.numSph; i++) {
 		const V wa = rot(A, A.sph[i]);
 		for (int k = 0; k < B.numSph; k++) {
@@ -786,24 +1068,7 @@ void physPair(Car& A, Car& B) {
 			const q d = normalise(n);
 			if (!d) continue;
 			const q depth = rr - d;
-			const V pa_ = n * mul(depth, ta), pb_ = n * (depth - mul(depth, ta));
-			for (int q3 = 0; q3 < 3; q3++) { A.pos[q3] += pa_[q3]; B.pos[q3] -= pb_[q3]; }
-			dAB = dAB + pa_ + pb_;
-			const V pa = wa - n * A.sphR[i];
-			const V pb = pa + dAB;
-			const V va = speedAt(A, pa, cwA), vb = speedAt(B, pb, cwB);
-			const q vn = dot(va - vb, n);
-			if (vn >= 0) continue;
-			const q kA = massRel(A, pa - cwA, n), kB = massRel(B, pb - cwB, n);
-			// j / m_a and j / m_b of j = -1.1 vn / (1 / (m_a kA) + 1 / (m_b kB))
-			const q dvA = div(mul(-F(1.1), vn), fx::inv(kA) + div(rAB, kB));
-			const q dvB = div(mul(-F(1.1), vn), div(rBA, kA) + fx::inv(kB));
-			applyForce(A, n * dvA, pa, cwA);
-			applyForce(B, n * -dvB, pb, cwB);
-			if (dvA > A.impactJ) { A.impactJ = dvA; A.impactRel = pa; }
-			if (dvB > B.impactJ) { B.impactJ = dvB; B.impactRel = pb; }
-			A.v.asleep = B.v.asleep = false;
-			A.fakePhysics = B.fakePhysics = 0;
+			resolve(n, depth, wa - n * A.sphR[i]);
 		}
 	}
 }
@@ -831,11 +1096,12 @@ static q heightAboveCeiling(const Car& c) {
 static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
 	const Hand& k = c.k;
 	Vehicle& v = c.v;
-	const bool player = v.status == STATUS_PLAYER;
+	const bool player = v.status == STATUS_PLAYER || v.temporary.ticks;
 	const V cw = rot(c, c.com);
 	const V wind = { fx::fromFloat(-weather::g.windDir[0]), fx::fromFloat(-weather::g.windDir[1]), 0 };
 	const V air = c.move + wind * k.windMult;
-	const q accel = player ? fx::fromFloat(c.pad.accel - c.pad.brake) : 0;
+	const q accel = player ? fx::fromFloat(c.pad.accel - c.pad.brake) :
+	                !heli && v.scriptThrottle>=0 ? fx::fromFloat(v.scriptThrottle) : 0;
 	const q upDown = player ? fx::fromFloat(c.pad.pitch) : 0;
 	const q lr = player ? fx::fromFloat(c.pad.steer) : 0;
 	const q skidIn = player ? fx::fromFloat(c.pad.yaw) : 0;
@@ -891,7 +1157,8 @@ static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
 		q thrustAxis = dot(air, thrustDir);
 		if (thrustAxis > 0) thrustAxis *= 2;
 		applyMove(c, V{ 0, 0, mul(F(0.5) - c.move.z, g8) });   // hover compensation
-		q rotor = mul(accel, k.thrust) + F(0.45) - mul(thrustAxis, k.thrustFallOff);
+		const q extra=accel>0 ? (accel*v.heliBoost)/100 : 0;
+		q rotor = mul(accel+extra, k.thrust) + F(0.45) - mul(thrustAxis, k.thrustFallOff);
 		const q hc = heightAboveCeiling(c);
 		if (hc > 0) rotor = div(rotor * 10, hc + fx::fromInt(10));
 		applyMove(c, thrustDir * mul(rotor, g8));
@@ -909,8 +1176,14 @@ static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
 			pitchLevel = -mul(pitchTilt, k.attackLift);
 		}
 		applyTurnRaw(c, c.up * mul(pitchLevel, TS), c.fwd + cw, cw);
-		applyTurnRaw(c, c.up * mul(mul(upDown, k.pitch), TS), c.fwd + cw, cw);
-		applyTurnRaw(c, c.up * mul(mul(-lr, k.roll), TS), c.right + cw, cw);
+		const q pitchInput = v.heliStable ? upDown/3 : upDown;
+		const q rollInput = v.heliStable ? lr/3 : lr;
+		applyTurnRaw(c, c.up * mul(mul(pitchInput, k.pitch), TS), c.fwd + cw, cw);
+		applyTurnRaw(c, c.up * mul(mul(-rollInput, k.roll), TS), c.right + cw, cw);
+		if (v.heliStable && c.up.z>0) {
+			c.turn.x-=c.turn.x/6;
+			c.turn.y-=c.turn.y/6;
+		}
 		const q sideSpeed = -dot(air, c.right);
 		applyMove(c, c.right * mul(mul(mul(sideSpeed, fx::abs(sideSpeed)), k.sideSlip), TS));
 		const q yawStabT = mul(mul(mul(sideSpeed, fx::abs(sideSpeed)), k.yawStab) + mul(skidIn, k.yaw), TS);
@@ -1047,10 +1320,42 @@ static __attribute__((noinline)) void trainStep(Car& c) {
 		const float in = c.pad.accel - c.pad.brake;
 		c.trackSpeed += in * c.h.engineAccel * 3.0f * (50.0f / 60.0f);
 	}
-	c.trackSpeed *= v.status == STATUS_PLAYER && c.pad.accel > 0.0f ? 0.9995f : 0.997f;
+	if (c.ambientTrain && v.status == STATUS_PHYSICS && v.engineOn) c.trackSpeed = 0.28f;
+	if (c.train.cruising && v.status == STATUS_PHYSICS && v.engineOn)
+		c.trackSpeed = c.train.step(c.trackSpeed,fmaxf(.0005f,c.h.engineAccel*2.5f));
+	else {
+		const float drag=v.status==STATUS_PLAYER && c.pad.accel>0.f ? .0005f : .003f;
+		c.trackSpeed*=fmaxf(0.f,1.f-drag*scm_host::rules().railResistance);
+	}
 	c.trackSpeed = fminf(fmaxf(c.trackSpeed, -maxV * 0.5f), maxV);
 	const fx::wp old[3] = { c.pos[0], c.pos[1], c.pos[2] };
-	c.trackDist += c.trackSpeed * (50.0f / 60.0f);
+	if (c.locomotive) {
+		const auto& head = g_cars[c.locomotive-1];
+		if (head.track < 0 || !head.placed) return;
+		c.track = head.track;
+		c.trackSpeed = head.trackSpeed;
+		c.trackDist = head.trackDist + (c.train.reverse ? 1.f : -1.f)*c.carriageNumber*19.f;
+	} else {
+		float step=(c.train.reverse ? -c.trackSpeed : c.trackSpeed)*(50.f/60.f);
+		if (c.stationWait) { --c.stationWait; step=c.trackSpeed=0; }
+		else if (c.stationStops && !c.track && step!=0) {
+			bool allowed;
+			const float d=nextStation(c.trackDist,step>0,scm_host::host().getIntStat(181),true,allowed);
+			if (allowed) {
+				const float length=s_tracks[0].length;
+				float gap=fmodf(step>0 ? d-c.trackDist : c.trackDist-d,length);
+				if (gap<0) gap+=length;
+				if (gap<=fabsf(step)) {
+					c.trackDist=d;
+					step=c.trackSpeed=0;
+					c.stationWait=120;
+				} else if (gap<24.f) {
+					step=copysignf(fminf(fabsf(step),.04f+gap*.025f),step);
+				}
+			}
+		}
+		c.trackDist+=step;
+	}
 	trainPose(c);
 	for (int k = 0; k < 3; k++) c.move[k] = (q)((c.pos[k] - old[k]) * 6 / 5);   // per 1/50 s step
 	c.speedFwd = c.trackSpeed >= 0.0f ? fx::len(c.move) : -fx::len(c.move);
@@ -1063,18 +1368,46 @@ static __attribute__((noinline)) void trainStep(Car& c) {
 	}
 }
 
+static inline void integrateMotion(Car& c, V cw) {
+	// ApplyMoveSpeed + ApplyTurnSpeed
+	for (int k = 0; k < 3; k++) c.pos[k] += mul(c.move[k], TS);
+	{
+		const V w = c.turn * TS;
+		c.right += cross(w, c.right);
+		c.fwd += cross(w, c.fwd);
+		c.up += cross(w, c.up);
+		const V nc = cross(w, -cw);
+		for (int k = 0; k < 3; k++) c.pos[k] += nc[k];
+		reorthogonalise(c);
+	}
+}
+
 // Keep train, aircraft and boat helpers out of the common ITCM path.
 ITCM_CODE void physStep(Car& c) {
 	Vehicle& v = c.v;
 	c.impactJ = 0;
 	if (v.cls == CLS_TRAIN) {
-		if (v.status == STATUS_PLAYER || v.npcDriver) controlInputs(c);
+		if (v.status == STATUS_PLAYER || v.npcDriver || v.scriptDriver) controlInputs(c);
 		trainStep(c);
 		publish(c);
 		return;
 	}
-	if (v.status == STATUS_PLAYER || v.npcDriver) controlInputs(c);
+	// Collision-free scripted motion retains momentum but skips gravity and contacts.
+	if (v.noCollision) {
+		c.numContact=c.driveOnGround=0;
+		v.inWater=false;
+		integrateMotion(c,rot(c,c.com));
+		c.speedFwd=dot(c.move,c.fwd);
+		publish(c);
+		return;
+	}
+	if (v.status == STATUS_PLAYER || v.npcDriver || v.scriptDriver) controlInputs(c);
 	else controlsIdle(c);
+	if (v.cls==CLS_PLANE && v.status==STATUS_PHYSICS && v.scriptThrottle>=0 && v.engineOn) {
+		c.gas=fx::fromFloat(v.scriptThrottle);
+		c.brake=0;
+		v.handbrake=false;
+	}
 	if (!v.engineOn) c.gas = 0;
 	// broad phase once for the whole step: the box swept by the body this step
 	{
@@ -1084,7 +1417,7 @@ ITCM_CODE void physStep(Car& c) {
 			lo[k] = (int32_t)((c.pos[k] - r) >> 17);
 			hi[k] = (int32_t)((c.pos[k] + r) >> 17);
 		}
-		col::focus(lo, hi);
+		col::focus(lo, hi, int(&c - g_cars));
 	}
 	// CPhysical::ApplyGravity
 	c.move.z -= mul(GRAVITY, TS);
@@ -1120,8 +1453,14 @@ ITCM_CODE void physStep(Car& c) {
 		}
 		// aircraft wheels roll free: thrust comes from the props / rotor
 		const bool driven = v.cls == CLS_AUTOMOBILE || v.cls == CLS_BIKE;
-		const q accel = v.engineOn && driven ? driveAccel(c, c.gas, c.speedFwd) : 0;
-		const q traction = c.k.traction;
+		q accel = v.engineOn && driven ? driveAccel(c, c.gas, c.speedFwd) : 0;
+		// AI throttle is normally 0.35. A taxi bonus preserves installed charges.
+		if (accel>0 && c.speedFwd>F(.05) && c.gas>(v.status==STATUS_PLAYER ? F(.95) : F(.25))) {
+			const bool taxi=scm::CarMods::taxi(v.modelId) && scm_host::rules().taxiNitro;
+			if (v.mods.boost(taxi)) accel+=accel/3;
+		}
+		const q traction = (v.npcDriver || v.scriptDriver) && v.status != STATUS_PLAYER
+		                 ? mul(c.k.traction, c.aiTraction) : c.k.traction;
 		q steerAngle = ONE;
 		if (c.steer && c.speedFwd > F(0.01) && v.status == STATUS_PLAYER && v.cls != CLS_BIKE &&
 		    (c.wheelCounts[vehmdl::WHEEL_FL] > 0 || c.wheelCounts[vehmdl::WHEEL_RL] > 0)) {
@@ -1157,7 +1496,7 @@ ITCM_CODE void physStep(Car& c) {
 			if (audible && (v.status == STATUS_PLAYER || fx::abs(c.speedFwd) > F(0.03)))
 				v.skid += fminf(fx::toFloat(c.slip[i]) + 0.3f, 1.5f);
 			// CVehicle::AddSingleWheelParticles -> CSkidmarks::RegisterOne
-			if (audible && fx::abs(c.speedFwd) > F(0.03)) {
+			if ((audible || (v.mods.forceSkids && c.susp[i]<ONE)) && fx::abs(c.speedFwd) > F(0.03)) {
 				const int vid = (int)(&c - g_cars);
 				const float x = floatOf(c.pos[0] + c.contactRel[i].x), y = floatOf(c.pos[1] + c.contactRel[i].y),
 				            z = floatOf(c.pos[2] + c.contactRel[i].z);
@@ -1186,22 +1525,13 @@ ITCM_CODE void physStep(Car& c) {
 	}
 	// CPhysical::ApplyAirResistance (boats: the water handles it)
 	if (v.cls != CLS_BOAT || !v.inWater) {
-		const q sp = mul(fx::len(c.move), c.k.airRes);
-		c.move *= ONE - mul(sp, TS);
+		q sp = mul(fx::len(c.move), c.k.airRes);
+		if (v.mods.dragDelta) sp=mul(sp,(256+v.mods.dragDelta) << (fx::SH-8));
+		c.move *= ONE - fx::min(ONE,mul(sp, TS));
 	}
 	c.turn *= F(0.99);
 	if (v.cls == CLS_BIKE) bikeStabilise(c);
-	// ApplyMoveSpeed + ApplyTurnSpeed
-	for (int k = 0; k < 3; k++) c.pos[k] += mul(c.move[k], TS);
-	{
-		const V w = c.turn * TS;
-		c.right += cross(w, c.right);
-		c.fwd += cross(w, c.fwd);
-		c.up += cross(w, c.up);
-		const V nc = cross(w, -cw);
-		for (int k = 0; k < 3; k++) c.pos[k] += nc[k];
-		reorthogonalise(c);
-	}
+	integrateMotion(c,cw);
 	{
 		const u32 tq = timing::ticks();
 		collideWorld(c);
@@ -1224,7 +1554,7 @@ ITCM_CODE void physStep(Car& c) {
 	const int64_t vs = fx::dot48(c.move, c.move), ws = fx::dot48(c.turn, c.turn);
 	const int64_t vsLim = (int64_t)F(0.005) * F(0.005), wsLim = (int64_t)F(0.0015) * F(0.0015);
 	const bool resting = v.cls == CLS_BOAT ? v.inWater : c.numContact >= 3;
-	if (v.status != STATUS_PLAYER && !v.npcDriver && vs < vsLim && ws < wsLim && resting && c.impactJ <= 0 && c.rotorSpeed <= 0) {
+	if (v.status != STATUS_PLAYER && !v.npcDriver && !v.scriptDriver && vs < vsLim && ws < wsLim && resting && c.impactJ <= 0 && c.rotorSpeed <= 0) {
 		if (++c.fakePhysics > 10 && v.cls != CLS_BOAT) {
 			v.asleep = true;
 			c.move = c.turn = V{ 0, 0, 0 };
@@ -1234,7 +1564,9 @@ ITCM_CODE void physStep(Car& c) {
 	}
 	publish(c);
 	// upside down: CVehicle damage drain, then the fire
-	if (v.up[2] < 0.3f && vs < (int64_t)F(0.02) * F(0.02) && v.status != STATUS_WRECKED && v.cls != CLS_BIKE)
+	if (v.up[2] < 0.3f && vs < (int64_t)F(0.02) * F(0.02) && v.status != STATUS_WRECKED && v.cls != CLS_BIKE &&
+	    (v.status == STATUS_PLAYER || !(v.rules.flags & scm::EntityRules::NoRolloverDamage)) &&
+	    scm_host::rules().allowsCar(v.rules, scm::EntityRules::Collision))
 		v.health -= 4.0f * (50.0f / 60.0f);
 	vehicleDamage(c);
 }

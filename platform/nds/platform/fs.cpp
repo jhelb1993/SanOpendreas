@@ -191,11 +191,16 @@ int initLookupCache(FILE* stream, uint32_t maxBytes) {
 	return fd < 0 ? -1 : fatInitLookupCache(fd, maxBytes);
 }
 
-const char* radioRoot() {
-	if (!s_ready) return nullptr;
+bool mountStorage() {
+	if (!s_ready) return false;
+	if (s_fat) return true;
 	static bool triedMount, mounted;
-	if (!s_fat && !triedMount) { mounted = fatInitDefault(); triedMount = true; }
-	if (!s_fat && !mounted) return nullptr;
+	if (!triedMount) { mounted = fatInitDefault(); triedMount = true; }
+	return mounted;
+}
+
+const char* radioRoot() {
+	if (!mountStorage()) return nullptr;
 	static char root[80];
 	char path[112];
 	for (const char* vol : { "sd", "fat" }) {

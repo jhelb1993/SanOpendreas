@@ -6,6 +6,7 @@
 // played natively by the DS mixer (no PCM decode).
 namespace sfx {
 
+void queueMenuSounds();
 void init();              // load frontend banks (no-op if files missing)
 void highlight();         // navigate
 void select_();           // confirm

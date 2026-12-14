@@ -18,6 +18,9 @@ int count();
 // Index entry: model id + eVehicleType, for pickers / lookups without a read.
 int modelId(int i);
 uint8_t type(int i);
+bool indexModelsStep();
+bool inArchive(int index);
+int carClass(int index);
 int findModel(int modelId);              // -1 if not a vehicle
 // Reads record i (one small cached read). False if out of range / no file.
 bool read(int i, Info& out);

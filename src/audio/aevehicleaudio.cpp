@@ -3,6 +3,7 @@
 #include <initializer_list>
 #include <math.h>
 
+#include "audio/audioengine.h"
 #include "audio/aeaudio.h"
 #include "audio/aebankloader.h"
 #include "audio/aesoundmanager.h"
@@ -58,7 +59,7 @@ struct Entity {
 	float crzCount, fadeIn, fadeOut;
 	float prevSpeed;
 	uint32_t acStartMs, lastCrashMs;
-	bool prepared;
+	bool prepared, playerPrepared;
 };
 static Entity s_e[8];
 
@@ -117,6 +118,17 @@ int create(int modelId) {
 	return -1;
 }
 
+// Mixer slots and cached banks were released. Keep the live vehicle bindings.
+void resetSounds() {
+	for (Entity& e : s_e) {
+		if (!e.used) continue;
+		const Settings* settings = e.s;
+		e = {};
+		e.used = true;
+		e.s = settings;
+	}
+}
+
 void destroy(int h) {
 	if ((unsigned)h >= 8 || !s_e[h].used) return;
 	for (int k = 0; k < S_COUNT; k++) stopSnd(s_e[h], k);
@@ -138,7 +150,6 @@ static void prepare(Entity& e) {
 	if (e.prepared) return;
 	e.prepared = true;
 	for (int id = 0; id < 2; id++) if (e.s->dummyBank >= 0) aebank::find((uint16_t)e.s->dummyBank, (uint16_t)id);
-	for (int id = 0; id < 3; id++) if (e.s->playerBank >= 0) aebank::find((uint16_t)e.s->playerBank, (uint16_t)id);
 	if (e.s->horn >= 0) aebank::find(BANK_HORN, (uint16_t)e.s->horn);
 	static const uint16_t k_gen[] = { SND_TARSKIDTWIN1, SND_GENERIC_START, SND_OPNEW, SND_CLNEW, SND_OPOLD, SND_CLOLD };
 	for (uint16_t id : k_gen) aebank::find(BANK_VEHICLE_GEN, id);
@@ -168,6 +179,12 @@ static void dummyEngine(Entity& e, const aeveh::Params& p, float base) {
 // ProcessPlayerVehicleEngine, the ID / AC / CRZ / wheel spin states
 static void playerEngine(Entity& e, const aeveh::Params& p, float base) {
 	const uint16_t pb = (uint16_t)e.s->playerBank, db = (uint16_t)e.s->dummyBank;
+	// Only the player's automobile uses the gear sweeps. Dummy engines
+	// (including boats and trains) can have single-sample player banks.
+	if (!e.playerPrepared) {
+		for (uint16_t id = 0; id < 3; ++id) aebank::find(pb, id);
+		e.playerPrepared = true;
+	}
 	const float absSpeed = fabsf(p.speed);
 	const float speedRatio = p.maxVelocity > 0.0f ? fminf(absSpeed / p.maxVelocity, 1.0f) : 0.0f;
 	const bool reversing = p.speed < -0.001f;
@@ -276,6 +293,7 @@ void update(int h, const aeveh::Params& p) {
 }
 
 void event(int h, Event ev, float x, float y, float z, float intensity) {
+	if (!audio::enabled()) return;
 	if ((unsigned)h >= 8 || !s_e[h].used) return;
 	Entity& e = s_e[h];
 	switch (ev) {

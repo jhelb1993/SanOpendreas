@@ -1,0 +1,142 @@
+#pragma once
+
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+
+namespace scm {
+
+// CSetPieces and CStuntJumpManager. Keep the stock tables in eighths of
+// a metre so only the player's position needs converting during a scan.
+struct WorldEvents {
+	struct Piece {
+		int16_t xy[12];
+		uint8_t type;
+		bool contains(int x, int y) const {
+			return x >= xy[0] && y >= xy[1] && x <= xy[2] && y <= xy[3];
+		}
+	};
+	struct Jump {
+		int16_t xyz[15];
+		int reward;
+		bool contains(int offset, const int pos[3]) const {
+			for (int a = 0; a < 3; ++a) {
+				const int delta = pos[a] - xyz[offset+a];
+				if (delta < -xyz[offset+3+a] || delta > xyz[offset+3+a]) return false;
+			}
+			return true;
+		}
+	};
+	struct Brain {
+		int16_t model;
+		int16_t group;
+		int id, priority;
+		float radius;
+		bool object, disabled;
+	};
+	struct Name { char key[17]; int id; bool attractor; };
+	Piece pieces[216]{};
+	Jump jumps[76]{};
+	Brain brains[48]{};
+	Name names[28]{};
+	int pieceCount = 0, jumpCount = 0, brainCount = 0, nameCount = 0;
+	bool indexed = false;
+	uint8_t done[10]{};
+	int jumping = -1, vehicle = -1;
+	bool reached = false;
+	uint32_t started = 0, nextPiece = 0, nextBrain = 0;
+	int brainThread = -1, owner = 0, script = -1;
+	bool object = false, borrowed = false;
+
+	void reset() {
+		pieceCount = indexed ? 209 : 0;
+		jumpCount = indexed ? 70 : 0;
+		brainCount = indexed ? 40 : 0;
+		nameCount = indexed ? 22 : 0;
+		for (int i=0; i<brainCount; ++i) brains[i].disabled=false;
+		if (!indexed) memset(done, 0, sizeof done);
+		jumping = vehicle = brainThread = -1;
+		owner = 0;
+		nextPiece = nextBrain = 0;
+	}
+	static int fixed(float f) {
+		if (!(f >= -4095 && f <= 4095)) return 0;
+		return (int)(f*8 + (f < 0 ? -.5f : .5f));
+	}
+	bool add(bool stunt, int value, const float* coords) {
+		int16_t q[15];
+		for (int i = 0; i < (stunt ? 15 : 12); ++i) {
+			if (!(fabsf(coords[i]) <= 4095)) return false;
+			q[i] = fixed(coords[i]);
+		}
+		if (stunt) {
+			if (value < 0) return false;
+			for (int i = 0; i < jumpCount; ++i)
+				if (!memcmp(jumps[i].xyz, q, sizeof q)) return true;
+			if (jumpCount >= 76) return false;
+			auto& j = jumps[jumpCount++];
+			memcpy(j.xyz, q, sizeof q);
+			j.reward = value;
+		} else {
+			if (value < 1 || value > 8) return false;
+			for (int k = 0; k < 2; ++k) if (q[k] > q[k+2]) {
+				const int16_t temp = q[k]; q[k] = q[k+2]; q[k+2] = temp;
+			}
+			for (int i = 0; i < pieceCount; ++i)
+				if (pieces[i].type == value && !memcmp(pieces[i].xy,q,sizeof pieces[i].xy)) return true;
+			if (pieceCount >= 216) return false;
+			auto& p = pieces[pieceCount++];
+			memcpy(p.xy,q,sizeof p.xy);
+			p.type = value;
+		}
+		return true;
+	}
+	int updateJump(int id, bool airborne, const int pos[3], uint32_t now) {
+		if (jumping >= 0 && (id != vehicle || now-started > 15000)) {
+			jumping = -1;
+			return 0;
+		}
+		if (id < 0) return 0;
+		if (jumping < 0 && airborne) {
+			for (int i = 0; i < jumpCount; ++i) {
+				if ((done[i/8] & (1u << (i%8))) || !jumps[i].contains(0,pos)) continue;
+				jumping = i; vehicle = id; started = now; reached = false;
+				break;
+			}
+		}
+		if (jumping < 0) return 0;
+		const int i = jumping;
+		reached |= jumps[i].contains(6,pos);
+		if (airborne) return 0;
+		jumping = -1;
+		if (!reached) return 0;
+		done[i/8] |= 1u << (i%8);
+		return jumps[i].reward;
+	}
+	void registerName(int id, const char* key, bool attractor) {
+		if (id < 0 || !key[0]) return;
+		int i = 0;
+		while (i < nameCount && (names[i].attractor != attractor || strncmp(names[i].key,key,16))) ++i;
+		if (i == 28) return;
+		if (i == nameCount) ++nameCount;
+		auto& n = names[i];
+		n.id = id; n.attractor = attractor;
+		int k = 0;
+		for (; k < 16 && key[k]; ++k) n.key[k] = key[k];
+		n.key[k] = 0;
+	}
+	int named(const char* key, bool attractor) const {
+		for (int i = 0; i < nameCount; ++i)
+			if (names[i].attractor == attractor && !strcmp(names[i].key,key)) return names[i].id;
+		return -1;
+	}
+	void allocate(int id, int model, int priority, bool obj, float radius, int group) {
+		if (id < 0 || model < -32768 || model > 32767 || !(radius > 0)) return;
+		int i = 0;
+		while (i < brainCount && (brains[i].object != obj || brains[i].model != model || brains[i].id != id)) ++i;
+		if (i == 48) return;
+		if (i == brainCount) ++brainCount;
+		brains[i] = {(int16_t)model,(int16_t)group,id,priority,radius,obj,false};
+	}
+};
+}

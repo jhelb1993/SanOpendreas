@@ -18,6 +18,7 @@ bool init();
 bool ready();
 // "nitrofs" (embedded in .nds) | "fat:/gtasads" (loose files on SD) | "none".
 const char* backend();
+bool mountStorage();
 const char* radioRoot();
 int initLookupCache(FILE* stream, uint32_t maxBytes);
 // Reads up to cap-1 bytes and NUL-terminates. Returns bytes read or -1.

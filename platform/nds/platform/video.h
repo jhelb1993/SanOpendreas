@@ -21,6 +21,8 @@ constexpr float TAN_HALF_FOV_X = TAN_HALF_FOV_Y * 256.0f / 192.0f;
 
 void init();
 void beginFrame();   // resets the per-frame render environment to the defaults
+void requestPhoto();
+bool photoPending();
 void endFrame();     // flush + vblank, then applies the environment (see below)
 
 // Per-frame render environment. The 3D engine reads DISP3DCNT, the fog table
@@ -44,8 +46,8 @@ void setBlend(bool on);
 
 // 15-bit z-buffer depth (what FOG_OFFSET compares against) of an eye-space
 // distance under the main projection, and its inverse.
-int depth15(float dist);
-float distForDepth15(int depth);
+int depth15(float dist, float N);
+float distForDepth15(int depth, float N);
 
 // glTexImage2D / glColorTableEXT map the texture banks to LCD while they copy,
 // so an upload must end before the 3D engine starts rendering the next frame

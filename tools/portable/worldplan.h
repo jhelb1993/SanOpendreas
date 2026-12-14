@@ -16,7 +16,7 @@ typedef struct {
 typedef struct {
     int32_t model, linked;
     double position[3], rotation[9];
-    uint8_t is_lod, area;
+    uint8_t is_lod, area, ipl;
 } worldplan_instance;
 
 typedef struct {

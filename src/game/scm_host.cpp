@@ -3,60 +3,107 @@
 #include <math.h>
 #include <nds.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
+#include "audio/aeweaponaudio.h"
+#include "audio/audioengine.h"
 #include "audio/aestream.h"
+#include "audio/audiozones.h"
+#include "audio/aeradio.h"
+#include "game/animstore.h"
+#include "game/zones.h"
+#include "game/cj.h"
+#include "game/carrec.h"
+#include "game/scriptanim.h"
+#include "render/scriptsprites.h"
 #include "game/collision.h"
+#include "game/collision_types.h"
 #include "game/cutscene.h"
 #include "game/entryexits.h"
+#include "game/hud/hudfont.h"
 #include "game/hud/chud.h"
+#include "game/menu/menu.h"
+#include "audio/aebankloader.h"
+#include "audio/aesoundmanager.h"
 #include "game/hud/radar.h"
+#include "game/particles.h"
 #include "game/peds.h"
+#include "game/peddata.h"
 #include "game/pedmodel.h"
 #include "game/player.h"
+#include "game/trig.h"
 #include "game/sfx.h"
 #include "game/text/gxt.h"
 #include "game/vehicle.h"
 #include "game/vehicledata.h"
+#include "game/weaponmodel.h"
 #include "game/vehiclemodel.h"
 #include "game/weather.h"
+#include "game/waterlevel.h"
 #include "game/world.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
 #include "platform/input.h"
+#include "platform/video.h"
 #include "platform/timing.h"
 
 namespace scm_host {
 
 static constexpr float RAD_TO_DEG = 180.0f / 3.14159265358979323846f;
 static constexpr float DEG_TO_RAD = 3.14159265358979323846f / 180.0f;
-static constexpr int MAX_SCRIPT_CARS = 12;
-static constexpr int MAX_SCRIPT_PEDS = 16;
-static constexpr int MAX_SCRIPT_OBJECTS = 16;
-static constexpr int MAX_SCRIPT_PICKUPS = 16;
+static constexpr int MAX_SCRIPT_CARS = scm::Vm::MAX_SCRIPT_CARS;
+static constexpr int MAX_SCRIPT_PEDS = scm::DamageHistory::Peds;
 static constexpr int MAX_SCRIPT_SPHERES = 8;
 static constexpr int MAX_SCRIPT_CARGENS = 64;
-static constexpr int MAX_SCRIPT_BLIPS = 14; // radar slots 0..13 (slot 15 = missions.cpp)
+using Radar = scm::ScriptRadar;
 static constexpr int MAX_STATS = 256;
-
-struct BlipSlot {
-	bool used;
-	int carHandle;  // >0 = attached to car
-	int charHandle; // >0 = attached to char
-	float x, y;
-	uint8_t r, g, b;
-};
+static constexpr int MAX_INT_STATS = 343; // Race results extend through 301, story flags through 342.
 
 using Stage = peds::PassengerStage;
 
+enum class Trip : uint8_t { None, Board, Drive, Exit, Escort };
+
 struct ScriptPed {
+	scm::ActorState state;
+	scm::Attitudes attitudes;
+	bool recruited, groupRide, hidden, restoring, holdPosition, keepTask, customMoney, detained;
+	uint16_t money;
+	int16_t area;
+	uint16_t entryPlusOne; // zero means no entrance, including after a pool reset
+	uint8_t declinedCar;
+	int retryMs;
+	scm::Submersion air;
+	uint8_t waterTicks;
+	scm::EntityRules rules;
+	int decision;
+	scm::Reaction reaction;
 	bool used;
 	int8_t worldPed; // real 3D ped index in peds.cpp (-1 if off-world/fallback)
 	int pedType, modelId;
 	float x, y, z, heading;
-	int health;
-	int weapon, ammo;
-	bool hasGoal;
+	int health, maxHealth;
+	int16_t animGroup;
+	uint8_t approachMode, blockedScans;
+	bool hasGoal, frozen;
+	scm::CollisionLoad collisionLoad;
+	bool held() const { return frozen || collisionLoad.frames; }
+	int16_t threat;
+	float fleeRadius, lookHeading;
+	uint16_t lookPhase;
+	Trip trip;
+	uint8_t escortCar, mission;
+	bool stayOnBike;
+	scm::Escort escortSide;
+	uint8_t walkMode;
+	bool roadLeg;
+	float driveSpeed, bestDistance;
+	uint16_t goalCommand;
+	scm::AimOrder aim;
+	uint16_t companionMs;
+	bool driveBy; // Overlay on a seated driver or passenger, independent of the route.
+	int goalTimeout;
 	float gx, gy, gz;
 	uint8_t car, seat; // reserved through the end of the exit animation
 	Stage stage;
@@ -66,72 +113,83 @@ struct ScriptPed {
 	int waitMs;
 };
 
-struct ScriptObj {
-	bool used;
-	int modelId;
-	float x, y, z, heading;
-};
-
 struct ScriptCarGen {
+	scm::CarGenerator spec;
+	uint32_t readyAt;
 	bool used;
-	bool active;
-	int16_t modelId;
+	uint8_t remaining; // 101 means unlimited
 	int8_t spawnedVeh;
-	float x, y, z, heading;
-};
-
-struct ScriptPickup {
-	bool used;
-	bool collected;
-	int modelId, type, ammo;
-	float x, y, z;
+	bool oneShot=false;
 };
 
 struct ScriptSphere {
-	bool used;
+	bool used, checkpoint;
 	float x, y, z, radius;
+	float dirX=0, dirZ=0;
 };
 
 static char s_sceneName[17];
 enum class SceneState { Idle, Staged, Missing, Queued };
+static float s_stagedOffset[3];
 static SceneState s_sceneState;
+struct Flight {
+	float x, y, z, radius;
+	int actor, car;
+	float low=0, high=0;
+	bool land=false, view=false, chase=false, crash=false;
+	scm::PlaneOrder::Mode plane=scm::PlaneOrder::None;
+	float ground=0;
+	uint16_t attack=0,wait=0;
+};
+static Flight s_flights[MAX_SCRIPT_CARS];
 static int s_cars[MAX_SCRIPT_CARS];
+static scm::Garages s_garages;
+scm::Garages& garages() { return s_garages; }
+static carrec::Bank s_recordings;
+static carrec::Track s_tracks[MAX_SCRIPT_CARS];
+// A street car may carry followers without becoming owned by the mission.
+enum class CarRef : uint8_t { Mission, Ride, Search };
+static CarRef s_refs[MAX_SCRIPT_CARS];
 static ScriptPed s_peds[MAX_SCRIPT_PEDS];
-static ScriptObj s_objs[MAX_SCRIPT_OBJECTS];
-static ScriptPickup s_pickups[MAX_SCRIPT_PICKUPS];
+using Pool = scm::Pickups;
+static uint8_t s_nearby[Pool::Capacity];
+static int s_nearCount;
+static char s_prompt[48];
+static uint32_t s_promptUntil;
 static ScriptSphere s_spheres[MAX_SCRIPT_SPHERES];
+// LOCATE draw flags last one script tick and never consume checkpoint handles.
+static ScriptSphere s_locations[4];
+static unsigned s_locationCount;
 static ScriptCarGen s_carGens[MAX_SCRIPT_CARGENS];
-static BlipSlot s_blips[MAX_SCRIPT_BLIPS];
-static int32_t s_intStats[MAX_STATS];
+static int32_t s_intStats[MAX_INT_STATS];
 static float s_floatStats[MAX_STATS];
-static char s_text[96];
+static char s_text[96], s_printKey[17];
 static uint32_t s_textUntil;
+static uint32_t s_generatorCheck;
 static uint32_t s_lastVbl;
-static bool s_controlOn = true;
 
-static int pickupModelToWeapon(int modelId) {
-	switch (modelId) {
-	case 336: return player::WEAPON_BASEBALLBAT;
-	case 346: return player::WEAPON_PISTOL;
-	case 348: return player::WEAPON_DESERT_EAGLE;
-	case 349: return player::WEAPON_SHOTGUN;
-	case 351: return player::WEAPON_SPAS12;
-	case 352: return player::WEAPON_MICRO_UZI;
-	case 353: return player::WEAPON_MP5;
-	case 355: return player::WEAPON_AK47;
-	case 356: return player::WEAPON_M4;
-	case 358: return player::WEAPON_SNIPERRIFLE;
-	case 359: return player::WEAPON_RLAUNCHER;
-	case 342: return player::WEAPON_GRENADE;
-	case 344: return player::WEAPON_MOLOTOV;
-	case 365: return player::WEAPON_SPRAYCAN;
-	case 371: return player::WEAPON_PARACHUTE;
-	default: return 0;
+
+static animstore::Clip* s_objectClips[scm::ObjectPool::Capacity];
+
+void objectPose(int slot, const scm::Object& o, scm::ObjectPose& out) {
+	const auto* clip = s_objectClips[slot];
+	s32 pos[3], q[4], m[9];
+	if (!clip || !anim::objectPose(animstore::entry(clip), o.anim.time / 1000, pos, q)) {
+		out = o;
+		return;
 	}
+	anim::quatToMat(q, m);
+	scm::ObjectPose local{};
+	for (int i = 0; i < 3; ++i) {
+		local.pos[i] = pos[i] / 4096.f;
+		for (int j = 0; j < 3; ++j) local.basis[i][j] = m[i*3+j] / 4096.f;
+	}
+	out.compose(o, local);
 }
 
 class DsHost final : public scm::Host {
 public:
+	scm::SpriteCommands* sprites() override { return &scriptsprites::commands; }
 	void* allocBytes(size_t bytes) override {
 		if (!bytes) return nullptr;
 		void* p = mem::alloc(bytes, mem::TAG_WORLD);
@@ -145,16 +203,215 @@ public:
 	}
 
 	// Player
-	void setPlayerPos(float x, float y, float z) override { player::teleport(x, y, z, player::g.heading); }
+	void removePlayer() override {
+		if (player::vehicleId()>=0) player::leaveVehicleNow();
+		objects.detachChildren(scm::Parent::Char,1);
+		cj::scriptTrack().stop();
+	}
+	void setPlayerPos(float x, float y, float z) override {
+		player::teleport(x, y, z, player::g.heading);
+		if (scm_host::rules().skipPlayerCollisionLoad) player::loadCollision(false);
+	}
 	void getPlayerPos(float& x, float& y, float& z) override { x = player::g.x; y = player::g.y; z = player::g.z; }
 	void setPlayerHeading(float deg) override { player::g.heading = deg * DEG_TO_RAD; }
 	float getPlayerHeading() override { return player::g.heading * RAD_TO_DEG; }
+	void resetUponResurrection() override { player::resetUponResurrection(); }
+	void increasePlayerLimit(bool armour,int amount) override {
+		auto& g=player::g;
+		float& limit=armour ? g.maxArmour : g.maxHealth;
+		limit=fmaxf(armour ? 0.f : 1.f,limit+amount);
+		(armour ? g.armour : g.health)=limit;
+	}
+	int playerMaxArmour() override {
+		return player::g.maxArmour>=float(INT32_MAX) ? INT32_MAX : int(player::g.maxArmour);
+	}
+	int buildingIndex(int model) override { return world::scriptModel(model); }
+	bool playerTarget(scm::Parent kind,int h) override {
+		const auto& lock=player::aimLock();
+		if (kind==scm::Parent::None) return lock.active();
+		if (kind==scm::Parent::Object) return lock.object==h && objects.get(h);
+		return kind==scm::Parent::Char && lock.ped>=0 && h>=100 && doesCharExist(h) &&
+		       s_peds[h-100].worldPed==lock.ped;
+	}
+	float waterHeight(float x,float y,bool /*waves*/) override {
+		// The packed water mesh supplies the base surface only.
+		float z=0;
+		return fabsf(x)<=32768.f && fabsf(y)<=32768.f && water::levelAt(x,y,z) ? z : 0.f;
+	}
 	void setPlayerHealth(int hp) override { player::g.health = (float)hp; }
 	int getPlayerHealth() override { return (int)player::g.health; }
 	bool isPlayerDead() override { return player::g.health <= 0.0f; }
-	void setPlayerControl(bool on) override { s_controlOn = on; }
+	bool canStartMission() override {
+		return !cutscene::active() && s_sceneState != SceneState::Queued && player::canStartMission();
+	}
+	bool playerHorn() override {
+		const auto* v = player::driving() ? veh::get(player::vehicleId()) : nullptr;
+		return v && v->horn;
+	}
+	int rcHandle = 0;
+	bool pendingRemote = false, createdRemote = false;
+
+	int remoteCar() override {
+		if (rcHandle && pendingRemote) return rcHandle;
+		return playerRemote() ? getPlayerCarHandle() : 0;
+	}
+	void forgetRemote(int h) {
+		if (!h || h!=rcHandle) return;
+		const bool driving=!pendingRemote && playerRemote() && player::vehicleId()==s_cars[h-1];
+		rcHandle=0;
+		pendingRemote=createdRemote=false;
+		if (driving) player::leaveVehicleNow();
+	}
+	void endRemote() override {
+		const int h=rcHandle;
+		const bool remove=createdRemote;
+		if (h) forgetRemote(h);
+		else if (playerRemote()) player::leaveVehicleNow();
+		if (remove && doesCarExist(h)) deleteCar(h);
+	}
+	void takeRemote(int h, bool created) override {
+		if (isCarDead(h) || rcHandle==h) return;
+		endRemote();
+		rcHandle=h;
+		pendingRemote=true;
+		createdRemote=created;
+	}
+	void updateRemote() {
+		if (!rcHandle) return;
+		if (isCarDead(rcHandle)) { endRemote(); return; }
+		const int id=s_cars[rcHandle-1];
+		if (!pendingRemote) {
+			if (!playerRemote() || player::vehicleId()!=id) endRemote();
+			return;
+		}
+		const auto* model=vehmdl::get(veh::get(id)->model);
+		if (!model || model->state==vehmdl::STATE_FAILED) { endRemote(); return; }
+		if (model->state!=vehmdl::STATE_READY) return;
+		detachChar(1);
+		if (player::takeRemote(id)) pendingRemote=false;
+		else endRemote();
+	}
+	void fireDamage(int owner) override {
+		if (owner<0) {
+			if (!isCarDead(-owner) && rules().allowsCar(veh::get(s_cars[-owner-1])->rules,scm::EntityRules::Fire))
+				explodeCar(-owner);
+			return;
+		}
+		if (owner<100 || !doesCharExist(owner) || !s_peds[owner-100].rules.allows(scm::EntityRules::Fire)) return;
+		const int hp=getCharHealth(owner);
+		if (hp<=5) taskDie(owner,false);
+		else setCharHealth(owner,hp-5);
+		vm().damage.record(scm::Parent::Char,owner,scm::Parent::None,0);
+		vm().damage.setCause(scm::Parent::Char,owner,player::WEAPON_FLAMETHROWER);
+	}
+	int extraFires(const scm::FireRegion& r, scm::WorldEffects& effects) override {
+		int count=weaponmodel::countFires(r);
+		for (int id=0; id<veh::MAX; ++id) {
+			const auto* v=veh::get(id);
+			if (!v || !v->inArea(world::area()) || !describe(v).burning ||
+			    !r.contains(v->pos[0],v->pos[1],v->pos[2])) continue;
+			bool attached=false;
+			for (int i=0; i<MAX_SCRIPT_CARS; ++i)
+				if (s_cars[i]==id && effects.attached(-i-1)) { attached=true; break; }
+			if (!attached) ++count;
+		}
+		return count;
+	}
+	bool playerRemote() override { return player::hiddenInVehicle(); }
+	bool playerClimbing() override { return player::isClimbing(); }
+	bool charEnteringCar(int actor) override {
+		if (actor == 1) return player::enteringCar();
+		if (!doesCharExist(actor)) return false;
+		const auto& p = s_peds[actor - 100];
+		return p.car && p.stage >= Stage::Walk && p.stage <= Stage::CloseIn;
+	}
+	bool updateDrowning(ScriptPed& p, int actor, unsigned dv) {
+		p.waterTicks += dv;
+		if (p.waterTicks < 15) return false;
+		p.waterTicks -= 15;
+		bool submerged = false;
+		if (!p.area && p.health > 0 && p.rules.canDrown() && !p.collisionLoad.frames) {
+			if (p.car && (p.stage == Stage::Seated || p.stage == Stage::GetOut)) {
+				if (const auto* v = veh::get(s_cars[p.car - 1])) submerged = veh::cabinSubmerged(*v);
+			} else {
+				float x, y, z, level;
+				submerged = getCharPos(actor, x, y, z) && water::levelAt(x, y, level) && z + 1.6f < level;
+			}
+		}
+		const int loss = p.air.sample(submerged);
+		if (!loss) return false;
+		const int hp = getCharHealth(actor);
+		if (hp <= 0) return false;
+		if (hp <= loss) taskDie(actor, false);
+		else setCharHealth(actor, hp - loss);
+		vm().damage.record(scm::Parent::Char, actor, scm::Parent::None, 0);
+		vm().damage.setCause(scm::Parent::Char, actor, scm::Drowning);
+		return hp <= loss;
+	}
+	bool charSwimming(int actor) override { return actor == 1 && player::isSwimming(); }
+	bool charInWater(int actor) override {
+		if (charSwimming(actor)) return true;
+		float x, y, z, level;
+		if (world::area() || !getCharPos(actor, x, y, z)) return false;
+		if (actor != 1 && s_peds[actor - 100].area != world::area()) return false;
+		return water::levelAt(x, y, level) && z < level;
+	}
+	bool skipPressed() override { return cutscene::skipPressed(input::get().frameDown); }
+	bool tripPressed() override {
+		const auto& in=input::get();
+		return (in.held & input::WALK) && (in.frameDown & input::RIGHT);
+	}
+	bool tripEligible(const scm::TripSkip& trip) override {
+		if (world::area() || cutscene::active() || entryexits::busy() || playerRemote() ||
+		    player::isBusted() || vm().activePanel()) return false;
+		if (!player::driving()) return trip.afterMission && player::isSwimming();
+		const auto* v=veh::get(player::vehicleId());
+		return v && !v->held() && !v->playback && v->status!=veh::STATUS_WRECKED &&
+		       (v->cls==veh::CLS_AUTOMOBILE || v->cls==veh::CLS_BIKE) &&
+		       (!trip.car || isPlayerInCar(trip.car));
+	}
+	bool prepareTrip(const scm::TripSkip& s) override {
+		if (!s.timer) col::resetScene();
+		const bool restoring=s.phase==scm::TripSkip::Restoring;
+		const bool models=world::preloadAreaStep(s.x,s.y,s.z,false,!restoring);
+		const bool collision=col::preloadAreaStep(s.x,s.y,s.z);
+		if (!models || (!collision && col::available() && col::pendingAt(s.x,s.y))) return false;
+		if (restoring) return true;
+		col::Hit hit{};
+		if (!col::groundAt(s.x,s.y,s.z+3.f,s.z-20.f,hit)) return false;
+		world::setExitFloor(hit.model);
+		return true;
+	}
+	void finishTrip(const scm::TripSkip& s) override {
+		const float yaw=s.heading*DEG_TO_RAD;
+		const float ground=getGroundZ(s.x,s.y,s.z);
+		if (player::driving()) {
+			veh::placeOnRoad(player::vehicleId(),s.x,s.y,ground,-sinf(yaw),cosf(yaw));
+			player::syncTripSeat();
+		} else {
+			player::teleport(s.x,s.y,ground,yaw);
+			player::placeOnGround();
+			player::positionEntryCamera(yaw);
+		}
+		world::requestScene(s.x,s.y,s.heading);
+	}
+	bool cutsceneSkipped() override { return cutscene::wasSkipped(); }
 	void addMoney(int delta) override { player::g.money += delta; }
 	int getMoney() override { return player::g.money; }
+	int wantedLevel() override { return player::g.wantedLevel; }
+	bool arrested(int actor) override { return actor==1 ? player::isBusted() : actor>=100 && !isCharDead(actor) && s_peds[actor-100].detained; }
+	bool policeVehicleInBox(const float* lo, const float* hi) override {
+		if (world::area()) return false;
+		for (int i = 0; i < veh::MAX; ++i) {
+			const auto* v = veh::get(i);
+			if (!v || v->status == veh::STATUS_WRECKED || !scm::TrafficRules::policeModel(v->modelId)) continue;
+			const float* p = v->pos;
+			if (p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1] &&
+			    p[2] >= lo[2] && p[2] <= hi[2]) return true;
+		}
+		return false;
+	}
+	void suspendWanted() override { player::suspendWanted(); }
 	void setWanted(int level, bool noDrop) override {
 		if (!noDrop || level > player::g.wantedLevel) player::setWantedLevel(level);
 	}
@@ -165,9 +422,122 @@ public:
 		const int id = s_cars[carHandle - 1];
 		return id >= 0 && player::driving() && player::vehicleId() == id;
 	}
-	bool isPlayerInModel(int modelId) override {
-		const veh::Vehicle* v = player::driving() ? veh::get(player::vehicleId()) : nullptr;
-		return v && v->modelId == modelId;
+	static scm::VehicleInfo describe(const veh::Vehicle* v) {
+		scm::VehicleInfo info;
+		if (!v || v->status == veh::STATUS_FREE) return info;
+		switch (v->cls) {
+		case veh::CLS_BIKE: info.kind = scm::VehicleInfo::Bike; break;
+		case veh::CLS_BOAT: info.kind = scm::VehicleInfo::Boat; break;
+		case veh::CLS_HELI: info.kind = scm::VehicleInfo::Heli; break;
+		case veh::CLS_PLANE: info.kind = scm::VehicleInfo::Plane; break;
+		case veh::CLS_TRAIN: info.kind = scm::VehicleInfo::Train; break;
+		}
+		info.model = v->modelId;
+		info.carClass=vehdata::carClass(v->vehIndex);
+		if (const auto* m=vehmdl::get(v->model)) {
+			info.modelFlags=m->info.modelFlags;
+			info.handlingFlags=m->info.handlingFlags;
+		}
+		info.primary = v->colPrim;
+		info.secondary = v->colSec;
+		info.forwardX = v->fwd[0];
+		info.forwardY = v->fwd[1];
+		info.upZ = v->up[2];
+		info.burning = v->status != veh::STATUS_WRECKED && v->health < 250.f &&
+		               scm_host::rules().allowsCar(v->rules, scm::EntityRules::Fire);
+		return info;
+	}
+	scm::VehicleInfo carInfo(int car) override {
+		return describe(doesCarExist(car) ? veh::get(s_cars[car - 1]) : nullptr);
+	}
+	int modelValue(int model) override {
+		const int index=vehdata::findModel(model);
+		if (index<0) return 0;
+		for (int i=0;i<vehmdl::MAX_MODELS;++i) {
+			const auto* m=vehmdl::get(i);
+			if (m && m->vehIndex==index && m->info.modelId==model) return m->info.value;
+		}
+		vehdata::Info data;
+		return vehdata::read(index,data) ? data.value : 0;
+	}
+	void claimCar(int h) override {
+		if (!doesCarExist(h)) return;
+		s_refs[h-1]=CarRef::Mission;
+		veh::get(s_cars[h-1])->scriptOwned=true;
+	}
+	int randomCar(const scm::CarSearch& query,uint32_t random,bool claim) override {
+		int ids[veh::MAX],count=0;
+		for (int id=0;id<veh::MAX;++id) {
+			const auto* v=veh::get(id);
+			if (!v || v->status!=veh::STATUS_PHYSICS || v->hidden || v->scriptOwned ||
+			    v->playerOwned || id==player::vehicleId() || !v->inArea(world::area()) ||
+			    !vehmdl::ready(v->model) || !query.matches(v->modelId,v->pos)) continue;
+			ids[count++]=id;
+		}
+		if (!count) return -1;
+		return referenceCar(ids[random%count],claim);
+	}
+	int referenceCar(int id,bool claim) {
+		if (!veh::get(id)) return -1;
+		// Reuse the same handle until removal. A search never pins a pool slot.
+		int slot=-1;
+		for (int i=MAX_SCRIPT_CARS-1;i>=0;--i) {
+			if (s_cars[i]==id) { slot=i; break; }
+			if (slot<0 && s_cars[i]<0) slot=i;
+		}
+		if (slot<0) return -1;
+		if (s_cars[slot]!=id) {
+			s_cars[slot]=id;
+			s_refs[slot]=CarRef::Search;
+		}
+		if (claim) claimCar(slot+1);
+		return slot+1;
+	}
+	scm::VehicleInfo occupiedVehicle(int actor) override {
+		// Ambient vehicles do not necessarily have a script handle.
+		if (actor == 1) return describe(player::driving() ? veh::get(player::vehicleId()) : nullptr);
+		return carInfo(passengerCar(actor));
+	}
+	void debugStep(const char* name,uint32_t ip,uint16_t op) override {
+		hud::log("SCM %.8s %08lx %04x",name,(unsigned long)ip,(unsigned)op);
+	}
+	void mouseDelta(float& x,float& y) override {
+		if (hud::screen()!=hud::Screen::GAME) return;
+		const auto& in=input::get();
+		x=in.touchDx;
+		y=in.touchDy;
+	}
+	bool mouseInverted() override { return FrontEndMenuManager.m_bInvertMouseY; }
+
+	bool rumblePak=false;
+	uint32_t rumbleUntil=0;
+	uint8_t rumbleStrength=0, rumblePhase=0;
+	void shakePad(int ms,int intensity) override {
+		if (!rumbleStrength) rumblePhase=254;
+		rumbleStrength=ms && rumblePak ? intensity : 0;
+		rumbleUntil=timing::vblanks()+(ms*60+999)/1000;
+	}
+	void pulsePad(uint32_t now) {
+		if (!rumbleStrength) return;
+		if (int32_t(now-rumbleUntil)>=0) { rumbleStrength=0; return; }
+		// The original Slot-2 Pak fires on a rising edge. Never leave it on.
+		const uint8_t maxStrength=rumbleGetMaxRawStrength();
+		if (maxStrength==1) {
+			const int phase=rumblePhase+rumbleStrength;
+			rumblePhase=phase>=255 ? phase-255 : phase;
+			if (phase<255) return;
+		}
+		rumbleTick((rumbleStrength*maxStrength+254)/255);
+	}
+	void readSticks(int pad, int32_t& x, int32_t& y, int32_t& rx, int32_t& ry) override {
+		if (pad != 0) return;
+		const auto& in = input::get();
+		x = 128 * (int(bool(in.held & input::RIGHT)) - int(bool(in.held & input::LEFT)));
+		y = 128 * (int(bool(in.held & input::DOWN)) - int(bool(in.held & input::UP)));
+		if (in.touching) {
+			rx = in.touchX - 128;
+			ry = (in.touchY - 96) * 4 / 3;
+		}
 	}
 	int getPlayerCarHandle() override {
 		if (!player::driving()) return 0;
@@ -178,12 +548,30 @@ public:
 	}
 	void warpPlayerIntoCar(int carHandle) override {
 		if (carHandle < 1 || carHandle > MAX_SCRIPT_CARS) return;
-		if (s_cars[carHandle - 1] >= 0) player::enterVehicleNow(s_cars[carHandle - 1]);
+		if (s_cars[carHandle - 1] >= 0) {
+			detachChar(1);
+			player::enterVehicleNow(s_cars[carHandle - 1]);
+		}
+	}
+	bool widescreenOption() override { return FrontEndMenuManager.m_bWidescreenOn; }
+	bool usingJoypad() override { return FrontEndMenuManager.m_ControlMethod == eController::JOYPAD; }
+	int padState(int pad, int button) override {
+		if (pad != 0) return 0;
+		const auto held = input::get().held;
+		if (button == 0) return 128 * (int(!!(held & input::RIGHT)) - int(!!(held & input::LEFT)));
+		if (button == 1) return 128 * (int(!!(held & input::DOWN)) - int(!!(held & input::UP)));
+		return Host::padState(pad,button);
 	}
 	bool isButtonPressed(int pad, int buttonId) override {
 		if (pad != 0) return false;
 		const uint32_t held = input::get().held;
 		switch (buttonId) {
+		case 4: return (held & input::WALK) != 0;
+		case 6: return (held & input::AIM) != 0;
+		case 8: return (held & input::UP) != 0;
+		case 9: return (held & input::DOWN) != 0;
+		case 10: return (held & input::LEFT) != 0;
+		case 11: return (held & input::RIGHT) != 0;
 		case 12: return (held & input::PAUSE) != 0;
 		case 13: return (held & input::SCREEN) != 0;
 		case 14: return (held & input::JUMP) != 0;
@@ -194,26 +582,384 @@ public:
 		}
 	}
 
+	scriptanim::Track* track(int handle) {
+		if (handle == 1) return &cj::scriptTrack();
+		if (handle < 100 || !doesCharExist(handle)) return nullptr;
+		const auto& p = s_peds[handle - 100];
+		return p.worldPed >= 0 ? peds::scriptTrack(p.worldPed) : nullptr;
+	}
+	void threatScanner(int actor, bool foot, bool car, bool scripted) override {
+		if (actor < 100 || !doesCharExist(actor)) return;
+		auto& p = s_peds[actor-100];
+		p.blockedScans = (!foot ? 1 : 0) | (!car ? 2 : 0) | (!scripted ? 4 : 0);
+		if (p.worldPed >= 0) peds::setScannerMask(p.worldPed, p.blockedScans);
+	}
+	void stopFacialTalk(int actor) override {
+		if (actor == 1) cj::scriptTrack().stopFace();
+		else if (actor >= 100 && doesCharExist(actor)) {
+			const int idx = s_peds[actor - 100].worldPed;
+			if (idx >= 0) peds::stopScriptFace(idx);
+		}
+	}
+	static void ensureActor(ScriptPed& p) {
+		if (p.worldPed < 0 && !p.hidden && p.area == world::area() && !p.car && p.health > 0) {
+			p.worldPed = peds::spawnReadyScriptPed(p.modelId, p.x, p.y, p.z);
+			if (p.worldPed >= 0) {
+				peds::setScriptPedHeading(p.worldPed, p.heading * DEG_TO_RAD);
+				restoreActor(p);
+			}
+		}
+	}
+	void playAnimation(int handle, const scm::Animation& request) override {
+		if (handle == 1) cj::playScriptAnimation(request);
+		else if (handle >= 100 && doesCharExist(handle)) {
+			auto& p = s_peds[handle - 100];
+			ensureActor(p);
+			if (p.worldPed >= 0 && peds::playScriptAnimation(p.worldPed, request) && request.task != 0x0967 && request.task != 0x0A1A) {
+				p.hasGoal = false;
+				if (!p.car) peds::clearScriptPedTasks(p.worldPed);
+			}
+		}
+	}
+	float animationCommand(int handle, int op, const char* name, float value) override {
+		auto* t = track(handle);
+		return t ? t->command(op, name, value) : op == 0x062E ? 7 : 0;
+	}
+	void requestAnimation(const char* name) override { animstore::requestScriptBlock(name); }
+	bool animationLoaded(const char* name) override { return animstore::scriptBlock(name) != animstore::NO_BLOCK; }
+	void removeAnimation(const char* name) override { animstore::removeScriptBlock(name); }
+	int charEvent(int handle) override {
+		if (handle < 100 || handle >= 100 + MAX_SCRIPT_PEDS) return -1;
+		const auto& p = s_peds[handle - 100];
+		return p.used && p.worldPed >= 0 ? peds::scriptEvent(p.worldPed) : -1;
+	}
+	void setCharReaction(int handle, int decision, scm::Reaction reaction) override {
+		if (handle < 100 || handle >= 100 + MAX_SCRIPT_PEDS) return;
+		auto& p = s_peds[handle - 100];
+		if (!p.used) return;
+		p.decision = decision;
+		p.reaction = reaction;
+		if (p.worldPed >= 0) peds::setScriptReaction(p.worldPed, p.decision, reaction);
+	}
+
 	// Script Characters (player = 1, script NPCs = 100..115 -> real 3D peds in peds.cpp!)
+	bool ambientEvents() override { return !cutscene::active() && s_sceneState == SceneState::Idle; }
+	bool charMale(int h) override {
+		if (h==1) return true;
+		if (h<100 || !doesCharExist(h)) return false;
+		const int index=peddata::findModel(s_peds[h-100].modelId);
+		const auto* m=index>=0 ? peddata::model(index) : nullptr;
+		return m ? m->pedType!=peddata::PT_CIVFEMALE && m->pedType!=peddata::PT_PROSTITUTE : Host::charMale(h);
+	}
+	void setCharMoney(int h,int amount) override {
+		if (h==1) { player::g.money=amount; return; }
+		if (h<100 || !doesCharExist(h)) return;
+		auto& p=s_peds[h-100];
+		p.customMoney=true;
+		p.money=(uint16_t)(amount>65535 ? 65535 : amount);
+		if (p.worldPed>=0) peds::setScriptMoney(p.worldPed,p.money);
+	}
+	void moveScripted(int h,float x,float y,float z) override {
+		if (h!=1) { setCharPos(h,x,y,z); return; }
+		player::g.x=x; player::g.y=y; player::g.z=z;
+	}
+	void climbPlayer() override { player::scriptClimb(); }
+	bool climbTarget(int h,float& tx,float& ty,float& tz) override {
+		float x,y,z;
+		return h>=100 && doesCharExist(h) && !s_peds[h-100].held() && charArea(h)==world::area() &&
+		       getCharPos(h,x,y,z) && player::climbTarget(x,y,z,getCharHeading(h)*DEG_TO_RAD,tx,ty,tz);
+	}
+	bool swimSurface(float x,float y,float& level) override {
+		return !world::area() && fabsf(x)<=32768.f && fabsf(y)<=32768.f && water::levelAt(x,y,level);
+	}
+	int actorType(int actor) override {
+		return actor == 1 ? 0 : doesCharExist(actor) ? s_peds[actor-100].pedType : -1;
+	}
+	int randomPed(float x,float y,float z,uint32_t roll) override {
+		int candidates[pedmodel::MAX], count = 0;
+		for (int i = 0; i < pedmodel::MAX; ++i) {
+			if (!pedmodel::ready(i)) continue;
+			const auto* m = peddata::model(pedmodel::get(i)->pedIndex);
+			if (!m || (m->pedType != peddata::PT_CIVMALE && m->pedType != peddata::PT_CIVFEMALE)) continue;
+			candidates[count++] = i;
+		}
+		if (!count) return 0;
+		const auto* m = peddata::model(pedmodel::get(candidates[roll%count])->pedIndex);
+		if (z < -100) z = getGroundZ(x,y,player::g.z);
+		const int h = createChar(m->pedType,m->modelId,x,y,z);
+		if (h && s_peds[h-100].worldPed < 0) { deleteChar(h); return 0; }
+		return h;
+	}
+	void scriptExplosion(float x,float y,float z,bool sound) override {
+		weaponmodel::spawnExplosion(x,y,z,8.5f,140.f,sound,false);
+	}
+	int firstPed(const scm::FireRegion& bounds,bool buyers) override {
+		if (world::area()) return 0;
+		for (int i=0;i<peds::MAX;++i) {
+			peds::Info info{};
+			if (!peds::canRunBrain(i) || !peds::info(i,info) || !bounds.contains(info.x,info.y,info.z)) continue;
+			if (buyers) {
+				const int index=peddata::findModel(info.modelId);
+				const auto* model=index<0 ? nullptr : peddata::model(index);
+				if (!model || !(model->flags&1)) continue; // peds.ide BuysDrugs
+			}
+			return adoptPed(i);
+		}
+		return 0;
+	}
+	int nearestIdlePed(float x,float y,float z,float radius) override {
+		if (world::area()) return 0;
+		float best=radius*radius;
+		int nearest=-1;
+		for (int i=0;i<peds::MAX;++i) {
+			peds::Info info{};
+			// A running streamed brain has already adopted its owner.
+			if (!peds::canRunBrain(i) || !peds::info(i,info)) continue;
+			const float dx=info.x-x,dy=info.y-y,dz=info.z-z;
+			const float d=dx*dx+dy*dy+dz*dz;
+			if (d<=best) { best=d; nearest=i; }
+		}
+		return nearest<0 ? 0 : adoptPed(nearest);
+	}
+	bool gangOpposition(int gang,float x,float y) override {
+		return peds::gangOpposition(gang,x,y);
+	}
+	int findPed(const char* zone,float x,float y,float z,float radius,unsigned mask,uint32_t roll) override {
+		if (world::area()) return 0;
+		int matches[peds::MAX], count = 0;
+		for (int i = 0; i < peds::MAX; ++i) {
+			peds::Info info{};
+			if (!peds::canRunBrain(i) || !peds::info(i,info)) continue;
+			const int t = info.pedType;
+			const unsigned kind = t == peddata::PT_CIVMALE || t == peddata::PT_CIVFEMALE ? 1 :
+			                      peddata::isGang(t) ? 2 : t == peddata::PT_CRIMINAL ||
+			                      (zone && t == peddata::PT_PROSTITUTE) ? 4 : 0;
+			if (!(mask & kind)) continue;
+			const float dx = info.x-x, dy = info.y-y, dz = info.z-z;
+			if (zone ? !inZone(zone,info.x,info.y,false) : dx*dx+dy*dy+dz*dz > radius*radius) continue;
+			matches[count++] = i;
+		}
+		return count ? adoptPed(matches[roll%count]) : 0;
+	}
+	int adoptPed(int i) {
+		peds::Info info{};
+		if (!peds::canRunBrain(i) || !peds::info(i,info)) return 0;
+		int slot = -1;
+		for (int k = 0; k < MAX_SCRIPT_PEDS; ++k) if (!s_peds[k].used) { slot = k; break; }
+		if (slot < 0) return 0;
+		auto& p = s_peds[slot];
+		p = {};
+		p.used = true; p.worldPed = i;
+		p.modelId = info.modelId; p.pedType = info.pedType;
+		p.x = info.x; p.y = info.y; p.z = info.z;
+		p.health = (int)info.health;
+		p.animGroup = -1;
+		peds::bindScriptActor(i,p.pedType,&p.attitudes, &p.state);
+		return 100+slot;
+	}
+	int borrowPed(int model, float radius) override {
+		if (world::area()) return 0;
+		for (int i = 0; i < peds::MAX; ++i) {
+			peds::Info info{};
+			if (!peds::canRunBrain(i) || !peds::info(i,info) || info.modelId != model) continue;
+			const float dx = info.x-player::g.x, dy = info.y-player::g.y;
+			if (dx*dx + dy*dy > radius*radius || fabsf(info.z-player::g.z) > 5) continue;
+			return adoptPed(i);
+		}
+		return 0;
+	}
+	int stuntVehicle(bool& air) override {
+		const int id = player::vehicleId();
+		const auto* v = player::driving() ? veh::get(id) : nullptr;
+		if (!v || v->status == veh::STATUS_WRECKED ||
+		    (v->type > vehdata::VEH_QUAD && v->type != vehdata::VEH_BIKE && v->type != vehdata::VEH_BMX)) return -1;
+		air = true;
+		for (float compression : v->susp) if (compression < 1.f) air = false;
+		return id;
+	}
+	bool setPiece(const scm::WorldEvents::Piece& piece) override {
+		// CSetPiece::Update. Share the traffic pursuit pool and leave a slot for missions.
+		if (veh::count() >= veh::MAX-1) return false;
+		for (int i = 0; i < veh::MAX; ++i) {
+			const auto* v = veh::get(i);
+			if (v && v->policePursuit) return false;
+		}
+		for (int k = 4; k <= 8; k += 4) {
+			const float x = piece.xy[k]*.125f, y = piece.xy[k+1]*.125f;
+			const float dx = x-player::g.x, dy = y-player::g.y;
+			if (dx*dx+dy*dy < 36 || dx*dx+dy*dy > 65*65) continue;
+			const auto* zone = peddata::zoneAt(x,y);
+			if (zone && zone->noCops) continue;
+			if (piece.type == 2 || piece.type == 3) {
+				if (!peds::copNear(x,y,10) && peds::spawnNear(x,y,player::g.z,280) >= 0) return true;
+				continue;
+			}
+			const int index = vehdata::findModel(596);
+			if (index < 0 || veh::findEnterable(x,y,player::g.z,4) >= 0) continue;
+			col::Hit ground{};
+			if (!col::groundAt(x,y,player::g.z+5,player::g.z-8,ground)) continue;
+			const float heading = atan2f(x-piece.xy[k+2]*.125f,piece.xy[k+3]*.125f-y);
+			const int id = veh::spawn(index,x,y,ground.z+.7f,heading);
+			if (auto* car = veh::get(id)) {
+				car->npcDriver = car->policePursuit = true;
+				return true;
+			}
+		}
+		return false;
+	}
 	int createChar(int pedType, int modelId, float x, float y, float z) override {
 		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) {
 			if (s_peds[i].used) continue;
-			const int wp = world::area() == 0 ? peds::spawnScriptPed(modelId, x, y, z) : -1;
+			const int wp = world::area() == 0 ? peds::spawnScriptPed(modelId, x, y, z) :
+			               peds::spawnReadyScriptPed(modelId, x, y, z);
 			ScriptPed& p = s_peds[i];
 			p = {};
 			p.used = true;
+			p.area = world::area();
 			p.worldPed = (int8_t)wp;
 			p.pedType = pedType;
 			p.modelId = modelId;
 			p.x = x; p.y = y; p.z = z;
 			p.health = 100;
+			if (wp >= 0) peds::bindScriptActor(wp, pedType, &p.attitudes, &p.state);
+			p.animGroup = -1;
 			return 100 + i;
 		}
 		return 0;
 	}
+	bool modelInArchive(int id) override {
+		if (id < 0) return world::scriptModelAvailable(id, false);
+		if (id == 0) return false; // CJ is assembled from clothing parts
+		const int index = vehdata::findModel(id);
+		if (index >= 0) return vehdata::inArchive(index);
+		return pedmodel::inArchive(peddata::findModel(id));
+	}
+	bool modelResident(int id) override {
+		if (id < 0) return world::scriptModelAvailable(id, true);
+		if (id == 0) return true; // CJ is resident throughout gameplay
+		for (int i = 0; i < vehmdl::MAX_MODELS; ++i) {
+			const auto* m = vehmdl::get(i);
+			if (m && m->state == vehmdl::STATE_READY && !m->cutsceneName[0] && m->info.modelId == id) return true;
+		}
+		return pedmodel::ready(pedmodel::find(peddata::findModel(id)));
+	}
+	uint8_t vehicleType(int id) override { return vehdata::type(vehdata::findModel(id)); }
+	int randomLoadedCar(bool normalOnly, uint32_t random, int& carClass) override {
+		int entries[vehmdl::MAX_MODELS], count = 0;
+		carClass = -1;
+		for (int i = 0; i < vehmdl::MAX_MODELS; ++i) {
+			const auto* m = vehmdl::get(i);
+			if (!m || m->state != vehmdl::STATE_READY || m->cutsceneName[0]) continue;
+			const int cls = vehdata::carClass(m->vehIndex);
+			if (normalOnly && (m->info.type != vehdata::VEH_CAR || cls < 0 || cls > 4)) continue;
+			entries[count++] = m->vehIndex;
+		}
+		if (!count) return -1;
+		const int index = entries[random % count];
+		carClass = vehdata::carClass(index);
+		return vehdata::modelId(index);
+	}
+	bool specialLoaded(int slot) override { return pedmodel::specialLoaded(slot); }
+	void unloadSpecialCharacter(int slot) override { pedmodel::setSpecialName(slot, ""); }
+	void setAnimGroup(int handle, const char* name) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		const int group = peddata::findAnimGroup(name);
+		if (group < 0) return;
+		auto& p = s_peds[handle - 100];
+		p.animGroup = group;
+		if (p.worldPed >= 0) peds::setScriptAnimGroup(p.worldPed, group);
+	}
+	static void restoreActor(ScriptPed& p) {
+		if (p.worldPed < 0) return;
+		peds::bindScriptActor(p.worldPed, p.pedType, &p.attitudes, &p.state, p.recruited);
+		peds::setScriptPedHealth(p.worldPed, p.health);
+		if (p.customMoney) peds::setScriptMoney(p.worldPed,p.money);
+		peds::holdScriptPosition(p.worldPed, p.holdPosition);
+		peds::setScannerMask(p.worldPed, p.blockedScans);
+		peds::setScriptReaction(p.worldPed, p.decision, p.reaction);
+		peds::setScriptRules(p.worldPed, p.rules);
+		peds::freezeScriptPed(p.worldPed, p.held());
+		if (p.animGroup >= 0) peds::setScriptAnimGroup(p.worldPed, p.animGroup);
+	}
 	void loadSpecialCharacter(int slot, const char* name) override {
 		pedmodel::setSpecialName(slot, name);
 	}
+	int carUsing(int actor) override {
+		if (actor==1) {
+			if (!player::driving() && !player::enteringCar()) return 0;
+			const int id=player::vehicleId();
+			if (!veh::get(id)) return 0;
+			for (int i=0; i<MAX_SCRIPT_CARS; ++i) if (s_cars[i]==id) return i+1;
+			// An ambient ride gets a temporary handle, never ownership of the vehicle.
+			for (int i=MAX_SCRIPT_CARS-1; i>=0; --i) if (s_cars[i]<0) {
+				s_cars[i]=id;
+				s_refs[i]=CarRef::Ride;
+				return i+1;
+			}
+			return 0;
+		}
+		if (actor<100 || !doesCharExist(actor) || isCharDead(actor)) return 0;
+		const auto& p=s_peds[actor-100];
+		const int car=p.car ? p.car : p.waitingCar;
+		return isCarDead(car) ? 0 : car;
+	}
+	int passengerCapacity(int car) override {
+		if (isCarDead(car)) return 0;
+		const auto* v=veh::get(s_cars[car-1]);
+		const auto* m=vehmdl::get(v->model);
+		return m && m->state==vehmdl::STATE_READY && !veh::isRemote(v->modelId) ?
+		       vehmdl::passengerCount(*m) : 0;
+	}
+	int seatOccupant(int car,int seat) override {
+		if (seat<0 || seat>=passengerCapacity(car)) return 0;
+		for (int i=0; i<MAX_SCRIPT_PEDS; ++i) {
+			const auto& p=s_peds[i];
+			if (p.used && p.car==car && p.seat==seat && passengerCar(100+i)==car) return 100+i;
+		}
+		return 0;
+	}
+	bool seatFree(int car,int seat) override {
+		const int count=passengerCapacity(car);
+		if (!count || seat < -1 || seat>=count) return false;
+		unsigned taken=0;
+		for (const auto& p : s_peds) {
+			if (!p.used) continue;
+			// Approaching actors reserve seats before they count as occupants.
+			if (p.car==car) taken|=1u<<p.seat;
+			if (p.waitingCar==car && p.requestedSeat>=0) taken|=1u<<p.requestedSeat;
+		}
+		if (seat<0) return (taken & ((1u<<count)-1))!=((1u<<count)-1);
+		return !(taken & (1u<<seat));
+	}
+	void shuffleSeat(int actor,int car) override {
+		if (actor<100 || car<=0 || passengerCar(actor)!=car) return;
+		const auto& p=s_peds[actor-100];
+		if (p.stage!=Stage::Seated) return;
+		const int next=p.seat==peds::DRIVER_SEAT ? 0 : p.seat==1 ? 2 : -1;
+		if (next>=0 && seatFree(car,next)) warpPassenger(actor,car,next);
+	}
+	void everyoneLeave(int car) override {
+		if (!doesCarExist(car)) return;
+		for (int i=0; i<MAX_SCRIPT_PEDS; ++i) {
+			auto& p=s_peds[i];
+			if (!p.used || (p.car!=car && p.waitingCar!=car)) continue;
+			p.trip=Trip::None;
+			p.declinedCar=car;
+			taskLeaveCar(100+i,car);
+		}
+		if (player::vehicleId()==s_cars[car-1]) player::leaveVehicleNow();
+	}
+	void leaveAndFlee(int actor,int car,float x,float y,float z) override {
+		if (actor<100 || car<=0 || carUsing(actor)!=car || !isfinite(x) || !isfinite(y) || !isfinite(z)) return;
+		auto& p=s_peds[actor-100];
+		taskLeaveCar(actor,car);
+		if (!p.car) { taskWalk(actor,x,y,z,7,0x05CF,-1); return; }
+		p.trip=Trip::Exit;
+		p.goalCommand=0x05CF;
+		p.gx=x; p.gy=y; p.gz=z;
+		p.walkMode=7;
+	}
+
 	int passengerCar(int handle) override {
 		if (handle < 100 || !doesCharExist(handle)) return 0;
 		const ScriptPed& p = s_peds[handle - 100];
@@ -223,24 +969,30 @@ public:
 	}
 
 	// Cancellation and cleanup must release the reservation synchronously.
-	void detach(ScriptPed& p) {
+	void detach(ScriptPed& p,bool keepPosition=false) {
+		p.driveBy=false;
+		p.companionMs=0;
 		if (!p.car) return;
 		const veh::Vehicle* v = veh::get(s_cars[p.car - 1]);
 		if (p.worldPed >= 0) {
 			float heading, health;
 			peds::getScriptPed(p.worldPed, p.x, p.y, p.z, heading, health);
 		}
-		if (v && (p.stage == Stage::Seated || p.stage == Stage::GetOut)) {
+		if (v && v->scriptDriver && p.seat == peds::DRIVER_SEAT)
+			veh::setDriver(s_cars[p.car - 1], false);
+		if (!keepPosition && v && (p.stage == Stage::Seated || p.stage == Stage::GetOut)) {
 			float local[3] = {};
 			const vehmdl::Model* m = vehmdl::get(v->model);
-			if (m) vehmdl::passengerPosition(*m, p.seat, local);
-			local[0] = p.seat == 1 ? -1.7f : 1.7f;
+			if (m && p.seat == peds::DRIVER_SEAT) local[1] = m->seat[1];
+			else if (m) vehmdl::passengerPosition(*m, p.seat, local);
+			local[0] = p.seat == 1 || p.seat == peds::DRIVER_SEAT ? -1.7f : 1.7f;
 			local[2] = 0;
 			float w[3];
 			veh::toWorld(*v, local, w);
 			p.x = w[0]; p.y = w[1]; p.z = w[2];
 		}
 		p.car = 0;
+		p.groupRide = false;
 		p.stage = Stage::None;
 		if (p.worldPed >= 0) {
 			peds::setScriptPassenger(p.worldPed, -1, 0);
@@ -248,22 +1000,66 @@ public:
 		}
 	}
 
+	int driverOf(int car) override {
+		if (isCarDead(car)) return 0;
+		if (isPlayerInCar(car)) return 1;
+		for (int i = 0; i < MAX_SCRIPT_PEDS; ++i) {
+			const auto& p = s_peds[i];
+			if (p.used && p.seat == peds::DRIVER_SEAT && passengerCar(100 + i) == car) return 100 + i;
+		}
+		return 0;
+	}
+	bool canDrive(int actor, int car) {
+		if (isCarDead(car)) return false;
+		const int id = s_cars[car - 1];
+		const auto* v = veh::get(id);
+		if (!v->scriptOwned || v->npcDriver || v->status != veh::STATUS_PHYSICS ||
+		    player::vehicleId() == id || veh::isRemote(v->modelId) ||
+		    (v->type != vehdata::VEH_CAR && v->type != vehdata::VEH_MTRUCK)) return false;
+		for (const auto& p : s_peds) {
+			if (!p.used || &p == &s_peds[actor - 100]) continue;
+			if ((p.car == car && p.seat == peds::DRIVER_SEAT) ||
+			    (p.waitingCar == car && p.requestedSeat == peds::DRIVER_SEAT)) return false;
+		}
+		return true;
+	}
+	void boardCar(int actor, int car, int timeout, int seat, int mode) override {
+		scm::Host::boardCar(actor, car, timeout, seat, mode);
+		if (actor >= 100 && doesCharExist(actor)) s_peds[actor - 100].approachMode = mode;
+	}
+	void taskEnterDriver(int actor, int car, int timeout, bool instant) override {
+		if (actor == 1) {
+			if (instant || (doesCarExist(car) && veh::get(s_cars[car - 1])->access.canEnter(true)))
+				warpPlayerIntoCar(car);
+			return;
+		}
+		requestSeat(actor, car, timeout, peds::DRIVER_SEAT, instant);
+	}
 	void taskEnterPassenger(int handle, int car, int timeout, int seat) override {
-		requestSeat(handle, car, timeout, seat, false);
+		if (seat <= 2) requestSeat(handle, car, timeout, seat, false);
 	}
 	void warpPassenger(int handle, int car, int seat) override {
-		requestSeat(handle, car, -1, seat, true);
+		if (seat <= 2) requestSeat(handle, car, -1, seat, true);
 	}
-	void requestSeat(int handle, int car, int timeout, int seat, bool instant) {
+	void requestSeat(int handle, int car, int timeout, int seat, bool instant, bool automatic = false) {
 		if (handle < 100 || !doesCharExist(handle) || isCharDead(handle) || isCarDead(car) ||
-		    seat < -1 || seat > 2) return;
+		    seat < -1 || seat > peds::DRIVER_SEAT) return;
+		if (!instant && !veh::get(s_cars[car - 1])->access.canEnter(false)) return;
+		const bool driver = seat == peds::DRIVER_SEAT;
+		if (driver && !canDrive(handle, car)) return;
+		if (automatic && mountFor(handle)) return;
+		detachChar(handle);
 		ScriptPed& p = s_peds[handle - 100];
 		p.waitingCar = 0;
-		if (p.car == car && (seat == -1 || p.seat == seat)) return;
+		if (!automatic && p.car == car && (seat == -1 || p.seat == seat)) p.groupRide = false;
+		if (p.car == car && ((seat == -1 && p.seat != peds::DRIVER_SEAT) || p.seat == seat) &&
+		    (!instant || p.stage == Stage::Seated)) return;
+		if (auto* t = track(handle)) t->stop();
 		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
 		const vehmdl::Model* m = vehmdl::get(v->model);
 		if (!m || m->state == vehmdl::STATE_FAILED || veh::isRemote(v->modelId)) return;
-		if (m->state != vehmdl::STATE_READY) {
+		if (p.car && (p.car != car || !driver)) p.trip = Trip::None;
+		if (m->state != vehmdl::STATE_READY && !(instant && driver)) {
 			if (timeout != 0) {
 				detach(p);
 				p.waitMs = timeout;
@@ -273,31 +1069,69 @@ public:
 			}
 			return;
 		}
-		unsigned taken = 0;
-		for (const ScriptPed& other : s_peds)
-			if (other.used && other.car == car) taken |= 1u << other.seat;
-		seat = vehmdl::choosePassengerSeat(*m, seat, taken);
+		if (!driver) {
+			unsigned taken = 0;
+			for (auto& other : s_peds) {
+				if (!other.used || other.car != car || &other == &p) continue;
+				// An explicit mission seat takes precedence over a follower.
+				if (!automatic && other.groupRide && other.seat == seat) {
+					detach(other);
+					other.retryMs = 1000;
+				} else taken |= 1u << other.seat;
+			}
+			seat = vehmdl::choosePassengerSeat(*m, seat, taken);
+		}
 		if (seat < 0) return;
 		detach(p);
 		p.waitMs = timeout;
 		p.car = car;
+		p.groupRide = automatic;
 		p.seat = seat;
 		p.hasGoal = false;
 		const bool animate = !instant && world::area() == 0 &&
 		                     (v->type == vehdata::VEH_CAR || v->type == vehdata::VEH_MTRUCK);
 		p.stage = animate ? Stage::Walk : Stage::Seated;
 		if (!animate) getCarPos(car, p.x, p.y, p.z);
-		if (p.worldPed < 0 && world::area() == 0)
+		if (p.worldPed < 0 && world::area() == 0) {
 			p.worldPed = peds::spawnScriptPed(p.modelId, p.x, p.y, p.z);
+			restoreActor(p);
+		}
 		if (!animate && p.worldPed >= 0) peds::setScriptPassenger(p.worldPed, s_cars[car - 1], seat);
 	}
 
+	void dismissCompanions() override {
+		const int car=getPlayerCarHandle();
+		if (!car) return;
+		for (int i=0;i<MAX_SCRIPT_PEDS;++i) {
+			auto& p=s_peds[i];
+			if (!p.used || p.pedType!=peddata::PT_PROSTITUTE || p.groupRide) continue;
+			if (p.waitingCar==car && p.requestedSeat!=peds::DRIVER_SEAT) p.waitingCar=0;
+			if (p.car==car && p.seat!=peds::DRIVER_SEAT) taskLeaveCar(100+i,car);
+		}
+	}
+	void taskLeaveNow(int actor, int car) override {
+		if (actor == 1) {
+			if (isPlayerInCar(car)) player::leaveVehicleNow();
+			return;
+		}
+		if (actor < 100 || !doesCharExist(actor) || car <= 0) return;
+		auto& p = s_peds[actor - 100];
+		if (p.car != car && p.waitingCar != car) return;
+		p.declinedCar = car;
+		p.waitingCar = 0;
+		p.trip = Trip::None;
+		detach(p);
+	}
 	void taskLeaveCar(int handle, int car) override {
 		if (handle < 100 || !doesCharExist(handle) || !car) return;
 		ScriptPed& p = s_peds[handle - 100];
+		if (p.car == car) p.declinedCar = car;
+		if (p.trip != Trip::Exit && (p.waitingCar == car || p.car == car)) p.trip = Trip::None;
 		if (p.waitingCar == car) p.waitingCar = 0;
 		if (p.car != car || p.stage == Stage::GetOut || p.stage == Stage::CloseOut) return;
 		const veh::Vehicle* v = veh::get(s_cars[car - 1]);
+		if (p.seat == peds::DRIVER_SEAT && v && v->scriptDriver)
+			veh::scriptDrive(s_cars[car - 1], 0, 0, 0);
 		if (p.stage == Stage::Seated && p.worldPed >= 0 && v && !isCarDead(car) &&
 		    (v->type == vehdata::VEH_CAR || v->type == vehdata::VEH_MTRUCK))
 			p.stage = Stage::GetOut;
@@ -313,7 +1147,45 @@ public:
 			return;
 		}
 		if (!p.car) return;
-		if (isCarDead(p.car) || isCharDead(actor)) { detach(p); return; }
+		if (isCarDead(p.car)) { detach(p); return; }
+		if (isCharDead(actor)) {
+			if (p.stage!=Stage::Seated || !p.state.combat.dieInCar ||
+			    (p.seat==peds::DRIVER_SEAT && isPlayerInCar(p.car))) detach(p);
+			else if (p.seat==peds::DRIVER_SEAT) carIdle(p.car);
+			return;
+		}
+		if ((p.stage == Stage::Walk || p.stage == Stage::Open) &&
+		    !veh::get(s_cars[p.car - 1])->access.canEnter(false)) {
+			detach(p);
+			return;
+		}
+		if (p.seat == peds::DRIVER_SEAT && isPlayerInCar(p.car)) {
+			// CJ owns the wheel. Preserve a willing occupant only if a real
+			// passenger seat is available, never share the driver's slot.
+			const int car = p.car;
+			if (p.stage == Stage::Seated) {
+				for (auto& other : s_peds) {
+					if (&other == &p || !other.used || other.car != car || other.groupRide ||
+					    other.stage != Stage::Seated || (other.rules.flags & scm::EntityRules::StayWhenJacked)) continue;
+					taskLeaveCar(100 + (int)(&other - s_peds), car);
+				}
+			}
+			if (p.stage == Stage::Seated && (p.rules.flags & scm::EntityRules::StayWhenJacked))
+				warpPassenger(actor, car, -1);
+			if (p.seat == peds::DRIVER_SEAT) detach(p);
+			return;
+		}
+		// One transaction per scripted passenger visit, after a stationary interval.
+		if (p.pedType==peddata::PT_PROSTITUTE && !p.groupRide && p.stage==Stage::Seated &&
+		    p.seat!=peds::DRIVER_SEAT && isPlayerInCar(p.car) && p.companionMs<5000) {
+			p.companionMs=carStopped(p.car) ? p.companionMs+ms : 0;
+			if (p.companionMs>=5000) addMoney(scm_host::rules().passengerPayment(getMoney()));
+		}
+		if (p.stage == Stage::Seated && isCarUpsideDown(p.car) &&
+		    (!(p.rules.flags & scm::EntityRules::StayOverturned) || getCarHealth(p.car) < 250)) {
+			taskLeaveCar(actor, p.car);
+			return;
+		}
 		if (p.stage >= Stage::Walk && p.stage <= Stage::CloseIn && p.waitMs >= 0) {
 			p.waitMs -= ms;
 			if (p.waitMs <= 0) { detach(p); return; }
@@ -323,23 +1195,320 @@ public:
 			if (world::area() != 0) return;
 			p.worldPed = peds::spawnReadyScriptPed(p.modelId, p.x, p.y, p.z);
 			if (p.worldPed < 0) return;
+			restoreActor(p);
 			if (p.stage == Stage::Seated) peds::setScriptPassenger(p.worldPed, vehicle, p.seat);
 		}
 		if (p.stage == Stage::Seated || !dt) return;
-		const Stage next = peds::stepPassenger(p.worldPed, vehicle, p.seat, p.stage, dt);
+		const Stage next = peds::stepPassenger(p.worldPed, vehicle, p.seat, p.stage, dt, p.approachMode);
 		if (next == Stage::None) { detach(p); return; }
 		p.stage = next;
 		if (next == Stage::Seated) peds::setScriptPassenger(p.worldPed, vehicle, p.seat);
 	}
 
+	int nearbyDriverCar(int actor,float x,float y,float z,float radius) {
+		float best=radius*radius;
+		int car=0;
+		for (int i=1;i<=MAX_SCRIPT_CARS;++i) {
+			if (!canDrive(actor,i)) continue;
+			const auto* v=veh::get(s_cars[i-1]);
+			const float dx=v->pos[0]-x, dy=v->pos[1]-y, d=dx*dx+dy*dy;
+			if (!v->playerOwned && fabsf(v->pos[2]-z)<4.f && d<best) {
+				best=d;
+				car=i;
+			}
+		}
+		return car;
+	}
+	// CTaskComplexGoToPointAnyMeans uses the same driver reservation as
+	// TASK_ENTER_CAR_AS_DRIVER, including while a model is still loading.
+	void taskAnyMeans(int actor, float x, float y, float z, int mode, int car) override {
+		if (actor < 100 || !doesCharExist(actor) || isCharDead(actor)) return;
+		float px, py, pz;
+		if (!getCharPos(actor, px, py, pz)) return;
+		const auto& p = s_peds[actor - 100];
+		if (car <= 0 && p.car && p.seat == peds::DRIVER_SEAT) car = p.car;
+		if (car <= 0 && (x-px)*(x-px) + (y-py)*(y-py) > 18.f*18.f)
+			car=nearbyDriverCar(actor,px,py,pz,15.f);
+		if (!beginTrip(actor, car, x, y, z, 8.f, mode, 0x0603))
+			taskWalk(actor, x, y, z, mode, 0x0603, -1);
+	}
+	scm::CarMods* carMods(int h) override {
+		return doesCarExist(h) ? &veh::get(s_cars[h-1])->mods : nullptr;
+	}
+	void wakeCar(int h) override {
+		if (doesCarExist(h)) veh::get(s_cars[h-1])->asleep=false;
+	}
+	void convoy(int car,bool on) override {
+		if (doesCarExist(car)) veh::get(s_cars[car-1])->convoy=on;
+	}
+	void stayOnBike(int actor,bool on) override {
+		if (actor>=100 && doesCharExist(actor)) s_peds[actor-100].stayOnBike=on;
+	}
+	// Defer rider changes until the physics step has finished iterating pairs.
+	void bikeImpacts() {
+		for (int id=0; id<veh::MAX; ++id) {
+			auto* v=veh::get(id);
+			if (!v || !v->bikeImpact) continue;
+			v->bikeImpact=false;
+			if (player::driving() && player::vehicleId()==id && !rules().stayOnBike)
+				player::leaveVehicleNow();
+			for (auto& p:s_peds) {
+				if (!p.used || p.stayOnBike || !p.car || p.stage!=Stage::Seated || s_cars[p.car-1]!=id) continue;
+				p.trip=Trip::None;
+				detach(p);
+			}
+		}
+	}
+	// CCarCtrl::SetCarMission and CTaskComplexCarDriveMission, road subset.
+	void carMission(int actor,int car,int target,int mission,float speed,int style) override {
+		if (isCarDead(car) || isPlayerInCar(car)) return;
+		const bool direct=style==-1 && !actor;
+		if (!direct && (actor<100 || !doesCharExist(actor))) return;
+		if (direct) actor=driverOf(car);
+		if (mission==0 || mission==6 || mission==7 || mission==10 || mission==11 || mission==19) {
+			if (!direct && (actor<100 || driverOf(car)!=actor)) return;
+			carIdle(car);
+			if (mission!=0) {
+				veh::setForwardSpeed(s_cars[car-1],0);
+				veh::get(s_cars[car-1])->handbrake=true;
+			}
+			return;
+		}
+		if (actor<100 || !doesCharExist(actor) || isCharDead(actor) || !isfinite(speed)) return;
+		const bool playerTarget=(mission>=2 && mission<=5) || (mission>=24 && mission<=26);
+		const bool carTarget=(mission>=15 && mission<=18) || (mission>=27 && mission<=32);
+		if (mission!=1 && !playerTarget && !carTarget) return;
+		if (carTarget && (target==car || isCarDead(target))) return;
+		if (!direct && speed<=0) { if (driverOf(car)==actor) carIdle(car); return; }
+		if (!beginTrip(actor,car,0,0,0,direct ? 8.f : speed,0,0x06E1)) return;
+		stopPlayback(car,false);
+		setDrivingStyle(car,style);
+		auto& p=s_peds[actor-100];
+		p.mission=mission;
+		p.escortCar=carTarget ? target : 0;
+	}
+	void updateCarMission(ScriptPed& p,int id) {
+		if (p.escortCar && isCarDead(p.escortCar)) { endEscort(p); return; }
+		const auto* v=veh::get(id);
+		const auto* lead=p.escortCar ? veh::get(s_cars[p.escortCar-1]) : veh::get(player::vehicleId());
+		if (p.mission>=27 && lead) {
+			const auto side=p.mission==27 ? scm::Escort::Rear : p.mission==28 ? scm::Escort::Front :
+			                scm::Escort(p.mission-29);
+			const auto g=scm::escortGoal(side,v->pos,lead->pos,lead->right,lead->fwd,lead->speedFwd);
+			veh::scriptDrive(id,g.x,g.y,fminf(p.driveSpeed,g.speed));
+			return;
+		}
+		float x=lead ? lead->pos[0] : player::g.x, y=lead ? lead->pos[1] : player::g.y;
+		const bool ahead=p.mission==4 || p.mission==5 || p.mission==17 || p.mission==18 || p.mission==26;
+		if (ahead) {
+			x+=6.f*(lead ? lead->fwd[0] : -sinf(player::g.heading));
+			y+=6.f*(lead ? lead->fwd[1] : cosf(player::g.heading));
+		}
+		const bool slow=p.mission==24 || p.mission==25;
+		veh::scriptDrive(id,x,y,slow ? fminf(p.driveSpeed,3.f) : p.driveSpeed);
+	}
+	void taskDriveWander(int actor, int car, float speed, int mode) override {
+		if (actor < 100 || !doesCharExist(actor) || isCharDead(actor) || !isfinite(speed)) return;
+		if (car <= 0) car = passengerCar(actor);
+		if (speed <= 0.f) { if (driverOf(car) == actor) carIdle(car); return; }
+		if (beginTrip(actor, car, 0, 0, 0, speed, 0, 0x05D2)) setDrivingStyle(car, mode);
+	}
+	bool straightRoad(float x,float y,float z,float lo,float hi,float* out) override {
+		return veh::straightRoad(x,y,z,lo,hi,out);
+	}
+	bool spawnEmergency(int model,float x,float y,float z) override {
+		return veh::spawnEmergency(model,x,y,z);
+	}
+	bool underCar(float x,float y,float z) override { return veh::underCar(x,y,z); }
+	bool closestRoad(float x,float y,float z,int rank,float* out) override {
+		return veh::closestRoad(x,y,z,rank,out);
+	}
+	void taskDrive(int actor, int car, float x, float y, float z, float speed) override {
+		if (actor < 100 || !doesCharExist(actor) || isCharDead(actor)) return;
+		if (car <= 0) car = passengerCar(actor);
+		beginTrip(actor, car, x, y, z, speed, 0, 0x05D1);
+	}
+	bool beginTrip(int actor, int car, float x, float y, float z, float speed, int mode, int command) {
+		if (!canDrive(actor, car)) return false;
+		auto& p = s_peds[actor - 100];
+		taskEnterDriver(actor, car, 10000, false);
+		if (p.waitingCar != car && (p.car != car || p.seat != peds::DRIVER_SEAT)) return false;
+		p.hasGoal = false;
+		p.gx = x; p.gy = y; p.gz = z;
+		p.walkMode = mode;
+		p.driveSpeed = speed;
+		p.goalCommand = command;
+		p.goalTimeout = 0;
+		p.trip = Trip::Board;
+		return true;
+	}
+	void followCar(int car,int target,float gap) override {
+		const int actor=driverOf(car);
+		if (actor<100 || car==target || isCarDead(target) || !canDrive(actor,car)) return;
+		auto& p=s_peds[actor-100];
+		if (p.stage!=Stage::Seated || p.car!=car) return;
+		carEscort(car,target,scm::Escort::Rear);
+		p.goalCommand=0x07F8;
+		p.fleeRadius=fmaxf(3.f,fminf(120.f,gap));
+	}
+	void raceCar(int car,float x,float y,float z) override {
+		const int actor=driverOf(car);
+		if (actor>=100 && beginTrip(actor,car,x,y,z,10.f,2,0x0704)) setDrivingStyle(car,2);
+	}
+	void carEscort(int car, int target, scm::Escort side) override {
+		if (car == target || isCarDead(target)) return;
+		const int actor = driverOf(car);
+		if (actor < 100 || !canDrive(actor, car)) return;
+		auto& p = s_peds[actor - 100];
+		if (p.stage != Stage::Seated || p.car != car) return;
+		stopPlayback(car, false);
+		p.hasGoal = false;
+		p.goalCommand = 0x05F1 + int(side);
+		p.escortCar = target;
+		p.escortSide = side;
+		p.trip = Trip::Escort;
+	}
+	void endEscort(ScriptPed& p) {
+		p.trip = Trip::None;
+		p.escortCar = 0;
+		if (p.car && p.seat == peds::DRIVER_SEAT && !isCarDead(p.car))
+			veh::scriptDrive(s_cars[p.car - 1], 0, 0, 0);
+	}
+	void updateTrip(ScriptPed& p, int actor, int ms) {
+		if (p.waitingCar) return;
+		if (p.trip==Trip::Exit && p.goalCommand==0x05CF) {
+			if (p.car) return;
+			p.trip=Trip::None;
+			if (!isCharDead(actor)) taskWalk(actor,p.gx,p.gy,p.gz,p.walkMode,0x05CF,-1);
+			return;
+		}
+		if (!p.car || p.seat != peds::DRIVER_SEAT) {
+			const bool walk = !p.car && p.trip != Trip::None && p.goalCommand == 0x0603;
+			p.trip = Trip::None;
+			if (walk && !isCharDead(actor)) taskWalk(actor, p.gx, p.gy, p.gz, p.walkMode, 0x0603, -1);
+			return;
+		}
+		if (p.stage != Stage::Seated) return;
+		const int id = s_cars[p.car - 1];
+		const auto* v = veh::get(id);
+		if (!v || v->temporary.ticks) return;
+		if (p.trip == Trip::Escort) {
+			if (isCarDead(p.escortCar)) { endEscort(p); return; }
+			if (v->held()) return;
+			const auto* lead = veh::get(s_cars[p.escortCar - 1]);
+			const auto goal = scm::escortGoal(p.escortSide, v->pos, lead->pos, lead->right, lead->fwd, lead->speedFwd,
+			                                  p.goalCommand==0x07F8 ? p.fleeRadius : 10.f);
+			veh::scriptDrive(id, goal.x, goal.y, goal.speed);
+			return;
+		}
+		if (v->held() || (v->cruiseSet && !v->cruiseLimit)) return;
+		if (p.trip == Trip::None) {
+			if (!v->scriptDriver) veh::scriptDrive(id, 0, 0, 0);
+			return;
+		}
+		if (p.goalCommand==0x0751) {
+			float x,y,z;
+			if ((p.goalTimeout>=0 && (p.goalTimeout-=ms)<=0) || isCharDead(p.threat) ||
+			    !getCharPos(p.threat,x,y,z)) { carIdle(p.car); return; }
+			const float dx=v->pos[0]-x, dy=v->pos[1]-y;
+			const float dist=sqrtf(dx*dx+dy*dy);
+			if (dist>=p.fleeRadius) { carIdle(p.car); return; }
+			const float ux=dist>.01f ? dx/dist : v->fwd[0], uy=dist>.01f ? dy/dist : v->fwd[1];
+			veh::scriptDrive(id,v->pos[0]+ux*25.f,v->pos[1]+uy*25.f,p.driveSpeed);
+			p.trip=Trip::Drive;
+			return;
+		}
+		if (p.goalCommand==0x06E1 && p.mission!=1) {
+			updateCarMission(p,id);
+			return;
+		}
+		const bool wander=p.goalCommand==0x05D2 || p.goalCommand==0x06E1;
+		if (wander && (p.trip == Trip::Board || !veh::scriptMoving(id))) {
+			// Road cells load asynchronously. Retry at most twice a second.
+			if (p.goalTimeout > 0 && (p.goalTimeout -= ms) > 0) return;
+			if (!veh::wanderTarget(id, p.trip == Trip::Board, p.gx, p.gy)) {
+				veh::scriptDrive(id, 0, 0, 0);
+				p.goalTimeout = 500;
+				return;
+			}
+			p.trip = Trip::Board;
+		}
+		const float dx = p.gx - v->pos[0], dy = p.gy - v->pos[1];
+		const float distance = sqrtf(dx * dx + dy * dy);
+		if (p.trip == Trip::Board) {
+			float rx,ry;
+			p.roadLeg = !wander && veh::approachRoad(id,p.gx,p.gy,rx,ry);
+			if (p.roadLeg) {
+				veh::scriptDrive(id,rx,ry,p.driveSpeed);
+				p.trip = Trip::Drive;
+				p.bestDistance = distance;
+				p.waitMs = 6000;
+				return;
+			}
+			// Leave room beyond the bonnet for the final walk from the door.
+			const float offset = p.goalCommand == 0x0603 ? 3.f / fmaxf(distance, 3.f) : 0.f;
+			veh::scriptDrive(id, p.gx - dx * offset, p.gy - dy * offset, p.driveSpeed);
+			p.trip = Trip::Drive;
+			p.bestDistance = distance;
+			p.waitMs = 6000;
+		} else if (p.trip == Trip::Drive) {
+			if (p.roadLeg && (!veh::scriptMoving(id) || distance <= v->directDistance)) {
+				p.trip = Trip::Board;
+				return;
+			}
+			if (distance < p.bestDistance - 0.5f) {
+				p.bestDistance = distance;
+				p.waitMs = 6000;
+			}
+			if (veh::scriptMoving(id) && (p.waitMs -= ms) > 0) return;
+			if (p.waitMs <= 0) veh::scriptDrive(id, 0, 0, 0);
+			if (p.goalCommand == 0x0603) {
+				p.trip = Trip::Exit;
+				taskLeaveCar(actor, p.car);
+			} else p.trip = Trip::None;
+		}
+	}
+
 	void clearPassengers(int car) {
+		if (doesCarExist(car)) {
+			auto& v=*veh::get(s_cars[car-1]);
+			v.temporary={}; v.scriptDisabled=false;
+			v.scriptAlpha=255;
+			v.scriptThrottle=-1;
+		}
+		for (int i=0; i<MAX_SCRIPT_CARS; ++i)
+			if (i+1 == car || s_flights[i].car == car) cancelFlight(i);
 		for (ScriptPed& p : s_peds) {
 			if (!p.used) continue;
+			// Deletion, release and pool eviction can all recycle the handle.
+			if ((p.trip == Trip::Escort || (p.trip!=Trip::None && p.goalCommand==0x06E1)) &&
+			    p.escortCar == car) endEscort(p);
+			if ((p.driveBy || (p.hasGoal && scm::AimOrder::handles(p.goalCommand))) && p.aim.car==car) p.aim.car=-1;
+			if (p.hasGoal && p.goalCommand==0x0772 && p.threat==car) p.threat=0;
 			if (p.waitingCar == car) p.waitingCar = 0;
 			if (p.car == car) detach(p);
 		}
 	}
+	void forgetThreat(int handle) {
+		for (int i=0; i<MAX_SCRIPT_CARS; ++i)
+			if (s_flights[i].actor == handle) cancelFlight(i);
+		for (auto& p:s_peds)
+			if (p.used && (p.driveBy || (p.hasGoal && scm::AimOrder::handles(p.goalCommand))) && p.aim.actor==handle)
+				p.aim.actor=-1;
+		for (auto& p : s_peds)
+			if (p.used && (p.hasGoal || p.trip!=Trip::None) && p.threat == handle &&
+			    (p.goalCommand == 0x0635 || p.goalCommand == 0x05DD || p.goalCommand == 0x06A8 ||
+			     p.goalCommand==0x05D9 || p.goalCommand==0x05DB || p.goalCommand==0x0751 ||
+			     p.goalCommand==0x0850 || p.goalCommand==0x0859 || p.goalCommand==0x06E4))
+				p.threat = 0; // never follow a new actor reusing this slot
+	}
 	void deleteChar(int handle) override {
+		radar::script().detach(Radar::Char, handle);
+		forgetThreat(handle);
+		vm().conversationActorRemoved(handle);
+		vm().entityRemoved(scm::Parent::Char, handle);
+		objects.detachChildren(scm::Parent::Char, handle);
+		vm().groups().detach(handle);
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
 			ScriptPed& p = s_peds[handle - 100];
 			if (p.used) detach(p);
@@ -349,6 +1518,12 @@ public:
 		}
 	}
 	void releaseChar(int handle) override {
+		radar::script().detach(Radar::Char, handle);
+		forgetThreat(handle);
+		vm().conversationActorRemoved(handle);
+		vm().entityRemoved(scm::Parent::Char, handle);
+		objects.detachChildren(scm::Parent::Char, handle);
+		vm().groups().detach(handle);
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
 			ScriptPed& p = s_peds[handle - 100];
 			if (p.used) detach(p);
@@ -358,7 +1533,7 @@ public:
 		}
 	}
 	bool doesCharExist(int handle) override {
-		if (handle == 1) return true;
+		if (handle == 1) return !rules().playerRemoved;
 		return handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used;
 	}
 	bool isCharDead(int handle) override {
@@ -399,6 +1574,7 @@ public:
 			detach(p);
 			p.x = x; p.y = y; p.z = z;
 			if (p.worldPed >= 0) peds::setScriptPedPos(p.worldPed, x, y, z);
+			if (p.collisionLoad.mode == scm::CollisionLoad::Request) loadCharCollision(handle, true);
 		}
 	}
 	float getCharHeading(int handle) override {
@@ -431,65 +1607,982 @@ public:
 		}
 		return 0;
 	}
+	void changeAttitude(int actor, int value, int to, bool clear) override {
+		if (actor < 100 || !doesCharExist(actor)) return;
+		auto& p = s_peds[actor - 100];
+		if (!clear) { p.attitudes.set(to, value); return; }
+		for (int type = 0; type < 32; ++type) {
+			if (to != -1 && to != type) continue;
+			int current = p.attitudes.get(type);
+			if (current == scm::Attitudes::Inherit) current = vm().relationships().get(p.pedType, type);
+			if (current == value) p.attitudes.set(type, scm::Attitudes::Neutral);
+		}
+	}
+	void setCharRules(int handle, uint16_t mask, uint16_t bits) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		auto& p = s_peds[handle - 100];
+		p.rules.set(mask, bits);
+		if (p.worldPed >= 0) peds::setScriptRules(p.worldPed, p.rules);
+	}
+	void setCarRules(int handle, uint16_t mask, uint16_t bits) override {
+		if (doesCarExist(handle)) veh::get(s_cars[handle - 1])->rules.set(mask, bits);
+	}
+	void setMaxHealth(int handle, int hp) override {
+		if (hp <= 0 || !doesCharExist(handle)) return;
+		if (handle == 1) player::g.maxHealth = (float)hp;
+		else s_peds[handle - 100].maxHealth = hp;
+		if (getCharHealth(handle) > hp) setCharHealth(handle, hp);
+	}
 	void setCharHealth(int handle, int hp) override {
-		if (handle == 1) { setPlayerHealth(hp); return; }
+		if (handle == 1) { setPlayerHealth(hp > player::g.maxHealth ? (int)player::g.maxHealth : hp); return; }
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
 			ScriptPed& p = s_peds[handle - 100];
+			if (p.maxHealth && hp > p.maxHealth) hp = p.maxHealth;
 			p.health = hp;
 			if (p.worldPed >= 0) peds::setScriptPedHealth(p.worldPed, (float)hp);
 		}
 	}
-	void giveCharWeapon(int handle, int wep, int ammo) override {
-		if (handle == 1) { giveWeapon(wep, ammo); return; }
-		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
-			ScriptPed& p = s_peds[handle - 100];
-			p.weapon = wep; p.ammo = ammo;
-			if (p.worldPed >= 0) peds::setScriptPedWeapon(p.worldPed, wep);
+	ScriptPed* inventoryActor(int h) {
+		return h>=100 && doesCharExist(h) ? &s_peds[h-100] : nullptr;
+	}
+	void giveCharWeapon(int h,int type,int amount) override {
+		if (h==1) { giveWeapon(type,amount); return; }
+		if (auto* p=inventoryActor(h)) {
+			auto& inv=p->state.inventory;
+			inv.give(type,amount);
+			if (p->worldPed>=0) peds::setScriptPedWeapon(p->worldPed,inv.selected);
 		}
 	}
-	int getCharWeapon(int handle) override {
-		if (handle == 1) return player::g.weaponType;
-		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used)
-			return s_peds[handle - 100].weapon;
-		return 0;
+	void setCharWeapon(int h,int type) override {
+		if (h==1) { player::selectWeapon(type); return; }
+		auto* p=inventoryActor(h);
+		if (!p || !p->state.inventory.has(type)) return;
+		p->state.inventory.selected=type;
+		if (p->worldPed>=0) peds::setScriptPedWeapon(p->worldPed,type);
 	}
-	int getCharWeaponAmmo(int handle, int wep) override {
-		(void)wep;
-		if (handle == 1) return player::g.weapon.total;
-		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used)
-			return s_peds[handle - 100].ammo;
-		return 0;
+	int getCharWeapon(int h) override {
+		if (h==1) return player::g.weaponType;
+		const auto* p=inventoryActor(h);
+		return p ? p->state.inventory.selected : 0;
+	}
+	bool hasItem(int h,int type) override {
+		if (h==1) return player::ownsWeapon(type);
+		const auto* p=inventoryActor(h);
+		return p && p->state.inventory.has(type);
+	}
+	int weaponInSlot(int h,int slot) override {
+		if (h==1) return player::weaponInSlot(slot);
+		const auto* p=inventoryActor(h);
+		return p ? p->state.inventory.at(slot) : 0;
+	}
+	void setCharAmmo(int h,int type,int value) override {
+		if (h==1) player::setAmmo(type,value);
+		else if (auto* p=inventoryActor(h)) p->state.inventory.setAmmo(type,value);
+	}
+	void removeCharWeapon(int h,int type) override {
+		if (h==1) { player::removeWeapon(type); return; }
+		if (auto* p=inventoryActor(h)) {
+			p->state.inventory.remove(type);
+			if (p->worldPed>=0) peds::setScriptPedWeapon(p->worldPed,p->state.inventory.selected);
+		}
+	}
+	int language() override { return FrontEndMenuManager.m_nPrefsLanguage == eLanguage::SPANISH ? 4 : 0; }
+	int cityAt(float x,float y,float z) override { return zones::cityAt(x,y,z); }
+	bool inZone(const char* label,float x,float y,bool info) override { return zones::contains(label,x,y,info); }
+	void zoneName(float x,float y,float z,bool info,char out[8]) override {
+		zones::scriptName(x,y,z,info,out);
+	}
+	const peddata::Zone* gangZones(int& count) override { return peddata::zoneTable(count); }
+	int populationZone(float x,float y) override {
+		const auto* zone = peddata::zoneAt(x,y);
+		return zone ? zone->popType : 5;
+	}
+	void refreshPopulation(bool reset) override {
+		if (reset) peddata::resetScriptZones();
+		peds::refreshPopulation();
+	}
+	void attachModelAnimation(int id,const char* block) override { pedmodel::attachAnimation(id,block); }
+	void eatShopMeal(int health, bool calories) override {
+		player::eatMeal(float(health));
+		if (calories) {
+			player::setBodyStats(player::g.fat+health,player::g.muscle);
+			setFloatStat(21,player::g.fat);
+		}
+	}
+	bool grantShopItem(int id, int quantity) override {
+		player::giveWeapon(id,quantity);
+		return player::ownsWeapon(id);
+	}
+	bool highFade() override { return player::g.highFade; }
+	void buildClothes(const scm::Clothes& clothes) override {
+		const auto face = clothes.parts[1].texture;
+		if (face == scm::Clothes::key("highfade")) player::g.highFade = true;
+		if (face == scm::Clothes::key("player_face")) player::g.highFade = false;
+		cj::applyClothes(clothes);
+	}
+	int getCharWeaponAmmo(int h,int type) override {
+		if (h==1) return player::weaponAmmo(type);
+		const auto* p=inventoryActor(h);
+		return p ? p->state.inventory.ammo(type) : 0;
+	}
+	bool passengerBusy(int handle) override {
+		if (handle < 100 || !doesCharExist(handle)) return false;
+		const auto& p = s_peds[handle - 100];
+		return p.waitingCar || (p.car && p.stage != Stage::Seated);
+	}
+	bool walkingToGoal(int handle) override {
+		return handle >= 100 && doesCharExist(handle) && (s_peds[handle - 100].hasGoal || s_peds[handle - 100].trip != Trip::None);
+	}
+	void mountChanged(int actor, bool attached) override {
+		if (actor == 1) {
+			if (attached) player::beginScriptMount();
+			return;
+		}
+		if (!doesCharExist(actor)) return;
+		auto& p = s_peds[actor - 100];
+		if (attached) {
+			detach(p);
+			p.waitingCar = 0;
+			p.trip = Trip::None;
+			p.hasGoal = false;
+			ensureActor(p);
+		}
+		if (p.worldPed >= 0) {
+			peds::mountScriptPed(p.worldPed, attached);
+			peds::freezeScriptPed(p.worldPed, attached || p.held());
+		}
+	}
+	void placeMounted(int actor, float x, float y, float z, float heading) override {
+		if (actor == 1) {
+			player::g.x = x; player::g.y = y; player::g.z = z;
+			player::g.heading = heading * DEG_TO_RAD;
+			return;
+		}
+		auto& p = s_peds[actor - 100];
+		p.x = x; p.y = y; p.z = z; p.heading = heading;
+		if (p.worldPed < 0) {
+			ensureActor(p);
+			if (p.worldPed >= 0) {
+				peds::mountScriptPed(p.worldPed, true);
+				peds::freezeScriptPed(p.worldPed, true);
+			}
+		}
+		if (p.worldPed >= 0) {
+			peds::setScriptPedPos(p.worldPed, x, y, z);
+			peds::setScriptPedHeading(p.worldPed, heading * DEG_TO_RAD);
+		}
+	}
+	void freezeChar(int handle, bool frozen) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		auto& p = s_peds[handle - 100];
+		p.frozen = frozen;
+		if (p.worldPed >= 0) peds::freezeScriptPed(p.worldPed, p.held() || mountFor(handle));
+	}
+	void loadCharCollision(int handle, bool enabled) override {
+		if (handle == 1) { player::loadCollision(enabled); return; }
+		if (!doesCharExist(handle)) return;
+		auto& p = s_peds[handle - 100];
+		float x, y, z;
+		const bool pending = enabled && !p.car && !p.hidden && p.area == world::area() &&
+		                     getCharPos(handle, x, y, z) && col::pendingAt(x, y);
+		p.collisionLoad.begin(enabled, pending);
+		freezeChar(handle, p.frozen);
+	}
+	bool charWaitingCollision(int handle) override {
+		if (handle == 1) return player::waitingCollision();
+		return doesCharExist(handle) && s_peds[handle - 100].collisionLoad.frames;
+	}
+	void loadCarCollision(int car, bool enabled) override {
+		if (!doesCarExist(car)) return;
+		auto& v = *veh::get(s_cars[car - 1]);
+		v.collisionLoad.begin(enabled, enabled && !world::area() && !v.playback &&
+		                      col::pendingAt(v.pos[0], v.pos[1]));
+	}
+	bool carWaitingCollision(int car) override {
+		return !world::area() && doesCarExist(car) && veh::waitingForCollision(s_cars[car - 1]);
+	}
+	void lookDirection(int actor, float dx, float dy) override {
+		if (!doesCharExist(actor)) return;
+		int yaw = 0;
+		if ((dx || dy) && fabsf(dx) < 524288.f && fabsf(dy) < 524288.f) {
+			const float heading = getCharHeading(actor);
+			if (!isfinite(heading) || fabsf(heading) > 1000000.f) return;
+			const float angle = trig::atan2(-dx, dy) - heading * DEG_TO_RAD;
+			yaw = ((int)(angle * 5215.19f) + 16384) & 32767;
+			yaw -= 16384;
+			if (yaw > 6372) yaw = 6372; // 70 degrees
+			if (yaw < -6372) yaw = -6372;
+		}
+		if (actor == 1) cj::scriptTrack().headYaw = yaw;
+		else {
+			const int idx = s_peds[actor - 100].worldPed;
+			if (idx >= 0) peds::setHeadYaw(idx, yaw);
+		}
+	}
+	void taskRecover(int actor, int op, bool front, float dx, float dy, int ms) override {
+		if (isCharDead(actor) || charInAnyCar(actor) || jumping(actor) ||
+		    !(fabsf(dx) < 524288.f && fabsf(dy) < 524288.f)) return;
+		const int ticks = ms < 0 ? -1 : (int)(((int64_t)ms * 60 + 999) / 1000);
+		if (actor == 1) {
+			player::scriptRecover(op, front, dx, dy, ticks);
+			return;
+		}
+		auto& p = s_peds[actor - 100];
+		if (p.held()) return;
+		ensureActor(p);
+		if (p.worldPed < 0) return;
+		taskClear(actor);
+		if (dx || dy) setCharHeading(actor, trig::atan2(-dx, dy) * RAD_TO_DEG);
+		peds::scriptRecover(p.worldPed, op, front, ticks);
+	}
+	int recoveryTask(int actor) override {
+		if (actor == 1) return player::recoveryTask();
+		if (!doesCharExist(actor)) return 0;
+		const int idx = s_peds[actor - 100].worldPed;
+		return idx >= 0 ? peds::recoveryTask(idx) : 0;
+	}
+	void taskJump(int actor, bool) override {
+		if (isCharDead(actor) || charInAnyCar(actor) || jumping(actor)) return;
+		if (actor == 1) {
+			cj::scriptTrack().stop();
+			player::scriptJump();
+		} else {
+			auto& p = s_peds[actor - 100];
+			if (p.held()) return;
+			ensureActor(p);
+			if (p.worldPed < 0) return;
+			taskClear(actor);
+			peds::scriptJump(p.worldPed);
+		}
+	}
+	bool jumping(int actor) override {
+		if (actor == 1) return player::jumping();
+		if (!doesCharExist(actor)) return false;
+		const int idx = s_peds[actor - 100].worldPed;
+		return idx >= 0 && peds::jumping(idx);
+	}
+	bool inAir(int actor) override {
+		if (actor == 1) return player::inAir();
+		if (!doesCharExist(actor)) return false;
+		const int idx = s_peds[actor - 100].worldPed;
+		return idx >= 0 && peds::inAir(idx);
+	}
+	void taskDie(int actor, bool immediate) override {
+		if (!doesCharExist(actor)) return;
+		if (actor == 1) {
+			cj::scriptTrack().stop();
+			setPlayerHealth(0);
+			return;
+		}
+		auto& p = s_peds[actor - 100];
+		if (p.stage==Stage::Seated && p.state.combat.dieInCar && !isCarDead(p.car)) {
+			p.trip=Trip::None;
+			p.hasGoal=false;
+			setCharHealth(actor,0);
+			return;
+		}
+		detach(p);
+		ensureActor(p);
+		p.hasGoal = false;
+		p.waitingCar = 0;
+		p.trip = Trip::None;
+		p.health = 0;
+		if (p.worldPed >= 0) peds::scriptDie(p.worldPed, immediate);
+	}
+	void toggleDuck(int actor, bool on) override {
+		if (actor == 1) player::scriptCrouch(on);
+		if (!on) {
+			if (auto* t = track(actor)) t->stopDuck();
+		} else if (actor != 1 && !isCharDead(actor) && !charInAnyCar(actor)) {
+			playAnimation(actor, {"WEAPON_crouch", "ped", 0x04EB, -1, 8, true, true, true, false, false, false});
+		}
+	}
+	bool ducking(int actor) override {
+		return walkActive(actor,0x0634) || (actor == 1 && player::isCrouching()) || scm::Host::ducking(actor);
+	}
+	scm::Combat* actorCombat(int actor) override {
+		return actor>=100 && doesCharExist(actor) ? &s_peds[actor-100].state.combat : nullptr;
+	}
+	bool projectileIn(const scm::FireRegion& box) override { return weaponmodel::projectileIn(box); }
+	bool shooting(int actor) override {
+		if (isCharDead(actor)) return false;
+		return actor==1 ? player::g.fired : peds::shooting(s_peds[actor-100].worldPed);
+	}
+	ScriptPed* beginAim(int actor, int command, int ms) {
+		if (actor<100 || isCharDead(actor) || charInAnyCar(actor)) return nullptr;
+		taskClear(actor);
+		taskStand(actor,-1);
+		auto& p=s_peds[actor-100];
+		p.hasGoal=true;
+		p.goalCommand=command;
+		p.goalTimeout=ms;
+		// Queue samples while the actor turns, before the first fire event.
+		const auto& inv=p.state.inventory;
+		if (inv.ammo(inv.selected)>0) aeweapon::prepare(inv.selected);
+		return &p;
+	}
+	void taskAimOrder(int actor,int op,const scm::AimOrder& q) override {
+		if (actor<100 || isCharDead(actor) || q.actor==actor ||
+		    (q.actor && isCharDead(q.actor)) || (q.car && isCarDead(q.car))) return;
+		auto& p=s_peds[actor-100];
+		if (op==0x0713) {
+			if (!p.car || p.stage!=Stage::Seated || p.car==q.car) return;
+			p.driveBy=true;
+		} else if (!beginAim(actor,op,q.ms)) return;
+		p.aim=q;
+		if (!p.driveBy) p.lookPhase=0;
+	}
+	void updateAimOrder(ScriptPed& p,int actor,int ms) {
+		auto& q=p.aim;
+		const bool seated=p.driveBy;
+		const int op=seated ? 0x0713 : p.goalCommand;
+		float x,y,z,tx=q.point[0],ty=q.point[1],tz=q.point[2];
+		if ((!seated && p.goalTimeout>=0 && (p.goalTimeout-=ms)<=0) || isCharDead(actor) ||
+		    (seated && (!p.car || p.stage!=Stage::Seated || isCarDead(p.car))) ||
+		    !getCharPos(actor,x,y,z) ||
+		    (q.actor && (isCharDead(q.actor) || charArea(actor)!=charArea(q.actor) || !getCharPos(q.actor,tx,ty,tz))) ||
+		    (q.car && (isCarDead(q.car) || !getCarPos(q.car,tx,ty,tz)))) {
+			if (seated) p.driveBy=false;
+			else taskStand(actor,0);
+			return;
+		}
+		if (p.worldPed<0 && !seated) {
+			ensureActor(p);
+			if (p.worldPed>=0) peds::clearScriptPedTasks(p.worldPed,INT32_MAX);
+		}
+		const float dx=tx-x,dy=ty-y,d2=dx*dx+dy*dy;
+		const bool pursue=op==0x07A3 || op==0x07A5 || op==0x0672 || op==0x0634;
+		bool walking=false;
+		if (q.moving || pursue) {
+			const float gx=pursue ? tx : q.point[0],gy=pursue ? ty : q.point[1],gz=pursue ? tz : q.point[2];
+			const float radius=q.moving ? fmaxf(.5f,q.radius) : 12.f;
+			const float distance=(gx-x)*(gx-x)+(gy-y)*(gy-y);
+			walking=distance>radius*radius;
+			if (walking) {
+				const int mode=q.moving && op!=0x07A3 ? q.mode : 6;
+				if (p.worldPed<0) {
+					const float step=fminf(1.f,ms*(mode>=6 ? .005f : .003f)/sqrtf(distance));
+					p.x+=(gx-x)*step; p.y+=(gy-y)*step;
+				} else if (!p.lookPhase || !peds::scriptWalking(p.worldPed) ||
+				           fabsf(gx-p.gx)+fabsf(gy-p.gy)>.5f) {
+					peds::setScriptPedGoal(p.worldPed,gx,gy,gz,mode,false);
+					p.gx=gx; p.gy=gy; p.lookPhase=1;
+				}
+			} else if (!pursue) { taskStand(actor,0); return; }
+			else if (p.lookPhase) {
+				if (p.worldPed>=0) peds::clearScriptPedTasks(p.worldPed,INT32_MAX);
+				p.lookPhase=0;
+			}
+		}
+		tx+=q.offset[0]; ty+=q.offset[1]; tz+=q.offset[2];
+		if (!walking && !seated && (tx!=x || ty!=y)) setCharHeading(actor,atan2f(x-tx,ty-y)*RAD_TO_DEG);
+		if (p.worldPed<0) return;
+		auto& inv=p.state.inventory;
+		if (q.fire && q.ms<0 && !q.moving && inv.ammo(inv.selected)<=0) {
+			if (seated) p.driveBy=false;
+			else taskStand(actor,0);
+			return;
+		}
+		const int count=inv.ammo(inv.selected);
+		const int target=q.actor==1 ? -2 : q.actor ? s_peds[q.actor-100].worldPed : -1;
+		const bool range=p.state.combat.ignoreRange || !seated || q.radius<=0 || d2<=q.radius*q.radius;
+		const int delay=seated && q.mode>0 ? 65-(q.mode>100 ? 100 : q.mode)*3/5 : 0;
+		bool hit=false;
+		if (!peds::scriptAim(p.worldPed,tx,ty,tz,q.fire && count>0 && range && ms>0,
+		                     target,&hit,delay,op==0x0634)) return;
+		inv.setAmmo(inv.selected,count-1);
+		if (hit && q.car) {
+			auto* v=veh::get(s_cars[q.car-1]);
+			if (!v || !scm_host::rules().allowsCar(v->rules,scm::EntityRules::Bullet)) return;
+			auto& history=scm_host::vm().damage;
+			history.record(scm::Parent::Car,q.car,scm::Parent::Char,actor);
+			history.setCause(scm::Parent::Car,q.car,inv.selected);
+			if (v->health<=40) veh::blowUp(s_cars[q.car-1]);
+			else setCarHealth(q.car,int(v->health)-40);
+		}
+	}
+	void taskAim(int actor,int target,int ms) override {
+		if (actor==target || isCharDead(target)) return;
+		if (auto* p=beginAim(actor,0x0635,ms)) p->threat=target;
+	}
+	void taskShootPoint(int actor,float x,float y,float z,int ms) override {
+		if (auto* p=beginAim(actor,0x0668,ms)) {
+			p->gx=x; p->gy=y; p->gz=z;
+		}
+	}
+	void taskLook(int actor, int ms) override {
+		if (actor < 100 || actor >= 100 + MAX_SCRIPT_PEDS || isCharDead(actor) || charInAnyCar(actor)) return;
+		taskClear(actor);
+		taskStand(actor, -1);
+		auto& p = s_peds[actor - 100];
+		p.goalCommand = 0x05C9;
+		p.hasGoal = true;
+		p.goalTimeout = ms;
+		p.lookHeading = getCharHeading(actor);
+		p.lookPhase = 0;
+	}
+	void taskOffset(int actor, int target, int ms, float radius, float angle) override {
+		if (actor < 100 || actor == target || isCharDead(actor) || isCharDead(target) ||
+		    charInAnyCar(actor) || !isfinite(radius) || !isfinite(angle)) return;
+		taskClear(actor);
+		auto& p = s_peds[actor-100];
+		p.hasGoal = true;
+		p.goalCommand = 0x06A8;
+		p.goalTimeout = ms;
+		p.threat = target;
+		p.fleeRadius = radius;
+		p.lookHeading = angle;
+		p.lookPhase = 0;
+	}
+	void taskApproach(int actor,int op,int target,int ms,float radius) override {
+		if (actor<100 || isCharDead(actor) || charInAnyCar(actor) ||
+		    (op==0x0772 ? isCarDead(target) : actor==target || isCharDead(target))) return;
+		taskClear(actor);
+		auto& p=s_peds[actor-100];
+		p.goalCommand=op;
+		p.hasGoal=true;
+		p.goalTimeout=ms;
+		p.threat=target;
+		p.fleeRadius=radius;
+		p.lookPhase=0;
+	}
+	void taskEscape(int actor,int op,int threat,float x,float y,float z,float radius,int ms,float carRange) override {
+		const bool point=op==0x05DA || op==0x05DC;
+		if (actor<100 || isCharDead(actor) || (!point && (actor==threat || isCharDead(threat)))) return;
+		auto& p=s_peds[actor-100];
+		if (op==0x0751 && radius>0) {
+			float px,py,pz;
+			if (!getCharPos(actor,px,py,pz) || !getCharPos(threat,x,y,z)) return;
+			const float dx=px-x,dy=py-y;
+			if (dx*dx+dy*dy>=radius*radius) return;
+			const int car=p.car ? p.car : carRange>0 ? nearbyDriverCar(actor,px,py,pz,carRange) : 0;
+			if (car && beginTrip(actor,car,px,py,pz,10.f,0,op)) {
+				p.threat=threat;
+				p.fleeRadius=radius;
+				p.goalTimeout=ms;
+				return;
+			}
+		}
+		if (charInAnyCar(actor)) return;
+		taskClear(actor);
+		p.hasGoal=true;
+		p.goalCommand=op;
+		p.goalTimeout=ms;
+		p.threat=threat;
+		p.gx=x; p.gy=y; p.gz=z;
+		p.fleeRadius=fmaxf(radius,0.f);
+	}
+	void taskFlee(int actor, int threat, float radius, int ms) override {
+		if (actor < 100 || actor == threat || isCharDead(actor) || isCharDead(threat) ||
+		    charInAnyCar(actor) || !isfinite(radius)) return;
+		taskClear(actor);
+		auto& p = s_peds[actor - 100];
+		p.hasGoal = true;
+		p.goalCommand = 0x05DD;
+		p.goalTimeout = ms;
+		p.threat = threat;
+		p.fleeRadius = fmaxf(radius, 0.f);
+	}
+	void updateFootTask(ScriptPed& p, int actor, int ms) {
+		const bool look = p.goalCommand == 0x05C9;
+		bool done = p.goalTimeout >= 0 && (p.goalTimeout -= ms) <= 0;
+		if (p.goalCommand==0x0635 || p.goalCommand==0x0668) {
+			const bool fire=p.goalCommand==0x0668;
+			if (p.worldPed<0) {
+				ensureActor(p);
+				if (p.worldPed>=0) peds::clearScriptPedTasks(p.worldPed,INT32_MAX);
+			}
+			if (!fire && !done) done=isCharDead(p.threat) || !getCharPos(p.threat,p.gx,p.gy,p.gz);
+			if (done || isCharDead(actor)) { taskStand(actor,0); return; }
+			float x,y,z;
+			if (getCharPos(actor,x,y,z) && (x!=p.gx || y!=p.gy))
+				setCharHeading(actor,atan2f(x-p.gx,p.gy-y)*RAD_TO_DEG);
+			auto& inv=p.state.inventory;
+			const int count=inv.ammo(inv.selected);
+			if (p.worldPed>=0 && peds::scriptAim(p.worldPed,p.gx,p.gy,p.gz,fire && count>0 && ms>0))
+				inv.setAmmo(inv.selected,count-1);
+			return;
+		}
+		if (look) {
+			p.lookPhase = (p.lookPhase + ms) % 3200;
+			setCharHeading(actor, p.lookHeading + (done ? 0.f : 30.f * sinf(p.lookPhase * (6.2831853f / 3200.f))));
+		} else if (!done) {
+			const int op=p.goalCommand;
+			float x,y,z,tx,ty,tz;
+			if (op==0x05DA || op==0x05DC) {
+				tx=p.gx; ty=p.gy; tz=p.gz;
+			} else if (op==0x0772) {
+				done=isCarDead(p.threat) || !getCarPos(p.threat,tx,ty,tz);
+			} else done=isCharDead(p.threat) || !getCharPos(p.threat,tx,ty,tz);
+			if (!done) done=!getCharPos(actor,x,y,z);
+			if (!done && op==0x06E4)
+				done=charArea(actor)!=charArea(p.threat) || charInAnyCar(p.threat) || arrested(p.threat);
+			if (!done && (op==0x06E4 || op==0x06A8 || op==0x05D9 || op==0x0772 || op==0x0850 || op==0x0859)) {
+				const bool approach=op==0x05D9 || op==0x0772;
+				const float radius=op==0x06A8 ? .65f : p.fleeRadius;
+				if (op==0x06A8 || op==0x0859) {
+					const float a=(getCharHeading(p.threat)+(op==0x0859 ? -90.f : p.lookHeading))*DEG_TO_RAD;
+					const float offset=op==0x0859 ? 1.1f : p.fleeRadius;
+					tx-=sinf(a)*offset;
+					ty+=cosf(a)*offset;
+				}
+				// Finish the previous footprint before sampling the next one.
+				if (op==0x0850 && p.lookPhase && (p.gx-x)*(p.gx-x)+(p.gy-y)*(p.gy-y)>radius*radius) {
+					tx=p.gx; ty=p.gy; tz=p.gz;
+				}
+				const float dx=tx-x,dy=ty-y,d2=dx*dx+dy*dy;
+				if (d2<=radius*radius) {
+					if (op==0x06E4) {
+						const float from[]={x,y,z+1.f},to[]={tx,ty,tz+1.f};
+						if (fabsf(tz-z)<2.f && clearSight(from,to,scm::Sight::Buildings|scm::Sight::Objects)) {
+							if (p.threat==1) player::bust();
+							else {
+								taskClear(p.threat);
+								taskStand(p.threat,-1);
+								auto& suspect=s_peds[p.threat-100];
+								suspect.detained=true;
+								suspect.state.combat.wanted=false;
+							}
+						}
+						taskStand(actor,0);
+					} else if (approach || op==0x06A8) taskStand(actor,0);
+					else if (p.lookPhase) {
+						if (p.worldPed>=0) peds::clearScriptPedTasks(p.worldPed,INT32_MAX);
+						p.lookPhase=0;
+					}
+					return;
+				}
+				const bool run=op==0x0772 || (op!=0x06A8 && d2>25.f);
+				if (p.worldPed<0) {
+					const float d=sqrtf(d2), step=fminf(d-radius*.95f,(run ? .005f : .003f)*ms)/d;
+					p.x+=dx*step; p.y+=dy*step;
+					p.gx=tx; p.gy=ty; p.gz=tz; p.lookPhase=1;
+				} else if (!p.lookPhase || !peds::scriptWalking(p.worldPed) ||
+				           fabsf(tx-p.gx)+fabsf(ty-p.gy)>.5f) {
+					p.gx=tx; p.gy=ty; p.gz=tz; p.lookPhase=1;
+					peds::setScriptPedGoal(p.worldPed,tx,ty,tz,run ? 6 : 4,op==0x0850);
+				}
+				return;
+			}
+			if (!done) {
+				const float dx = x - tx, dy = y - ty, dist = sqrtf(dx*dx + dy*dy);
+				done = dist >= p.fleeRadius;
+				if (!done && p.worldPed >= 0) peds::scriptFlee(p.worldPed, tx, ty);
+				else if (!done) {
+					const float step = fminf(p.fleeRadius - dist, .005f * ms);
+					p.x += dist > .001f ? dx / dist * step : step;
+					if (dist > .001f) p.y += dy / dist * step;
+				}
+			}
+		}
+		if (done) taskStand(actor, 0);
+	}
+	void taskStand(int handle, int ms) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		auto& p = s_peds[handle - 100];
+		p.hasGoal = false;
+		if (auto* t = track(handle)) t->stopBody();
+		if (p.worldPed >= 0 && !p.car) {
+			const int ticks = ms < 0 ? INT32_MAX : (int)(((int64_t)ms * 60 + 999) / 1000);
+			peds::clearScriptPedTasks(p.worldPed, ticks);
+		}
+	}
+	void retainActor(int actor) override {
+		if (actor >= 100 && doesCharExist(actor)) s_peds[actor-100].state.retained = true;
+	}
+	void retireActor(int actor) override {
+		if (actor < 100 || !doesCharExist(actor)) return;
+		auto& p = s_peds[actor-100];
+		if (p.worldPed < 0 || p.state.invisible || p.area != world::area()) deleteChar(actor);
+		else p.state.retiring = true;
+	}
+	int charArmour(int actor) override {
+		const float value=actor==1 ? player::g.armour :
+			actor>=100 && doesCharExist(actor) ? s_peds[actor-100].state.armour : 0.f;
+		return value>=float(INT32_MAX) ? INT32_MAX : int(value);
+	}
+	void damageChar(int actor,int amount,bool armour) override {
+		if (amount<=0 || isCharDead(actor)) return;
+		if (actor==1) {
+			auto& g=player::g;
+			const float used=armour ? fminf(g.armour,amount) : 0.f;
+			g.armour-=used;
+			g.health=fmaxf(0.f,g.health-(amount-used));
+			return;
+		}
+		auto& p=s_peds[actor-100];
+		const float loss=armour ? p.state.absorb(amount) : float(amount);
+		float x,y,z,h,hp;
+		if (p.worldPed<0 || !peds::getScriptPed(p.worldPed,x,y,z,h,hp)) hp=p.health;
+		if (loss>=hp) { taskDie(actor,false); return; }
+		p.health=int(hp-loss);
+		if (p.worldPed>=0) peds::setScriptPedHealth(p.worldPed,hp-loss);
+	}
+	void addArmour(int actor, int amount) override {
+		if (actor == 1) player::g.armour = fmaxf(0.f,fminf(player::g.maxArmour,player::g.armour+amount));
+		else if (actor >= 100 && doesCharExist(actor)) s_peds[actor-100].state.addArmour(amount);
+	}
+	void senseRange(int actor, float range) override {
+		if (!isfinite(range)) return;
+		for (int i=0; i<MAX_SCRIPT_PEDS; ++i) {
+			auto& p = s_peds[i];
+			if (!p.used || (actor != -1 && actor != 100+i)) continue;
+			p.state.customRange = range >= 0;
+			p.state.range = range;
+		}
+	}
+	void clearPedArea(const float* lo, const float* hi) override {
+		peds::clearAmbientArea(lo,hi);
+	}
+	void followRange(int actor,float range) override {
+		if (actor<100 || !doesCharExist(actor)) return;
+		auto& state=s_peds[actor-100].state;
+		state.useFollowRange=range>=0;
+		state.followRange=range;
+	}
+	void actorPolicy(int handle, int op, bool enabled) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		auto& p = s_peds[handle-100];
+		if (op == 0x0337) p.state.invisible = !enabled;
+		else if (op == 0x0961) p.keepTask = enabled;
+		else if (op == 0x09F4) p.state.ignoreNodeHeight=enabled;
+		else {
+			p.holdPosition = enabled;
+			if (p.worldPed >= 0) peds::holdScriptPosition(p.worldPed,enabled);
+		}
+	}
+	void taskStay(int handle, bool stay) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		auto& p = s_peds[handle - 100];
+		if (stay) p.hasGoal = false;
+		if (p.worldPed >= 0) peds::setScriptStay(p.worldPed, stay);
+	}
+	void taskWander(int handle) override {
+		if (handle < 100 || !doesCharExist(handle)) return;
+		taskClear(handle);
+		auto& p = s_peds[handle - 100];
+		if (p.worldPed >= 0 && !p.car) peds::scriptWander(p.worldPed);
+	}
+	bool walkActive(int handle, int command) override {
+		if (command==0x0713) return handle>=100 && doesCharExist(handle) && s_peds[handle-100].driveBy;
+		if (command==0x06C7) {
+			const int car=passengerCar(handle);
+			return car && driverOf(car)==handle && veh::get(s_cars[car-1])->temporary.ticks;
+		}
+		return walkingToGoal(handle) && s_peds[handle - 100].goalCommand == command;
+	}
+	void taskPathRadius(int actor,float x,float y,float z,int mode,int ms,float radius) override {
+		if (actor<100 || isCharDead(actor) || charInAnyCar(actor)) return;
+		taskWalk(actor,x,y,z,mode,0x0A2E,ms);
+		s_peds[actor-100].fleeRadius=radius;
 	}
 	void taskGoToCoord(int handle, float x, float y, float z, int mode) override {
-		(void)mode;
+		taskWalk(handle, x, y, z, mode, 0x05D3, -1);
+	}
+	void taskWalk(int handle, float x, float y, float z, int mode, int command, int timeout) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used) {
+			if (auto* t = track(handle)) t->stopBody();
 			ScriptPed& p = s_peds[handle - 100];
 			p.waitingCar = 0;
 			detach(p);
+			p.trip = Trip::None;
 			p.hasGoal = true;
+			p.goalCommand = command;
+			p.goalTimeout = timeout;
 			p.gx = x; p.gy = y; p.gz = z;
-			if (p.worldPed >= 0) peds::setScriptPedGoal(p.worldPed, x, y);
+			if (p.worldPed >= 0) peds::setScriptPedGoal(p.worldPed, x, y, z, mode, command == 0x05F5 || command == 0x0A2E);
 		}
 	}
 	void taskKillChar(int handle, int targetHandle) override {
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS && s_peds[handle - 100].used && targetHandle == 1) {
 			ScriptPed& p = s_peds[handle - 100];
 			p.waitingCar = 0;
+			p.trip = Trip::None;
+			p.hasGoal = false;
 			if (p.stage != Stage::Seated) detach(p);
+			else if (p.car && p.seat == peds::DRIVER_SEAT) veh::scriptDrive(s_cars[p.car - 1], 0, 0, 0);
+			if (auto* t = track(handle)) t->stop();
 			if (p.worldPed >= 0) peds::setScriptPedAttackPlayer(p.worldPed);
 		}
 	}
 	void taskClear(int handle) override {
+		if (handle == 1) player::clearRecovery();
+		if (auto* t = track(handle)) t->stop();
 		if (handle >= 100 && handle < 100 + MAX_SCRIPT_PEDS) {
 			ScriptPed& p = s_peds[handle - 100];
+			p.detained=false;
+			p.driveBy=false;
 			p.waitingCar = 0;
 			if (p.stage != Stage::Seated) detach(p);
+			else if (p.car && p.seat == peds::DRIVER_SEAT) carIdle(p.car);
+			p.trip = Trip::None;
 			p.hasGoal = false;
 			if (p.worldPed >= 0) peds::clearScriptPedTasks(p.worldPed);
 		}
 	}
 
 	// Vehicles
+	void requestRecording(int id) override { s_recordings.request(id); }
+	void removeRecording(int id) override { s_recordings.remove(*this, id); }
+	bool recordingLoaded(int id) override { return s_recordings.loaded(id); }
+	bool playingRecording(int car) override {
+		return !isCarDead(car) && s_tracks[car - 1].clip;
+	}
+	void carWander(int car) override {
+		const int driver = driverOf(car);
+		if (driver <= 1) return;
+		stopPlayback(car, false);
+		const auto* v = veh::get(s_cars[car - 1]);
+		taskDriveWander(driver, car, 10.f, v->drivingStyle);
+	}
+	void setCarForwardSpeed(int car, float speed) override {
+		if (doesCarExist(car)) veh::setForwardSpeed(s_cars[car - 1], speed);
+	}
+	void setCarTraction(int car, float factor) override {
+		if (doesCarExist(car)) veh::setAITraction(s_cars[car - 1], factor);
+	}
+	void setCarRouteSeed(int car, int seed) override {
+		if (doesCarExist(car)) veh::setRouteSeed(s_cars[car - 1], seed);
+	}
+	void tempDrive(int actor,int car,int action,int ms) override {
+		if (actor && car<=0) car=passengerCar(actor);
+		if (isCarDead(car) || isPlayerInCar(car) || (actor && driverOf(car)!=actor)) return;
+		const int id=s_cars[car-1];
+		auto* v=veh::get(id);
+		if (!action || !ms) { v->temporary={}; return; }
+		if (v->playback || v->linked || v->scriptFlight || v->held()) return;
+		if (!v->npcDriver && !v->scriptDriver && driverOf(car)>1) veh::scriptDrive(id,0,0,0);
+		if (v->npcDriver || v->scriptDriver) v->temporary.set(action,ms);
+	}
+	void leaveAtSeat(int actor,int car) override {
+		if (!doesCharExist(actor) || !doesCarExist(car) || !charInCar(actor,car)) return;
+		if (actor==1) {
+			auto& g=player::g;
+			const float x=g.x,y=g.y,z=g.z;
+			player::leaveVehicleNow();
+			g.x=x; g.y=y; g.z=z;
+			return;
+		}
+		auto& p=s_peds[actor-100];
+		p.waitingCar=0;
+		p.trip=Trip::None;
+		p.declinedCar=car;
+		detach(p,true);
+	}
+	void setCarStatus(int car,int status) override {
+		if (!doesCarExist(car) || (unsigned)status>11) return;
+		const int id=s_cars[car-1];
+		auto& v=*veh::get(id);
+		// The player task owns STATUS_PLAYER. Never assign a phantom driver.
+		if (player::vehicleId()==id) {
+			v.scriptDisabled=status==11;
+			if (status!=4 && status!=5) return;
+			player::leaveVehicleNow();
+		}
+		if (status==4 || status==5) {
+			carIdle(car);
+			const int actor=driverOf(car);
+			if (actor>=100) detach(s_peds[actor-100]);
+			veh::setDriver(id,false);
+			if (status==5) {
+				v.status=veh::STATUS_WRECKED;
+				v.health=0;
+			}
+		} else if (status==6 || status==7) {
+			if (v.cls==veh::CLS_TRAIN) veh::setTrainSpeed(id,status==7 ? 0.f : 10.f,true);
+		} else if (status==2 || status==3 || status==8 || status==9) {
+			if (v.status==veh::STATUS_WRECKED && v.health<=0) return;
+			v.status=veh::STATUS_PHYSICS;
+			veh::syncScriptPose(id);
+		}
+	}
+	void clearCars(const float* lo,const float* hi) override {
+		for (int i=0;i<veh::MAX;++i) {
+			const auto* v=veh::get(i);
+			if (!v || i==player::vehicleId() || !v->inArea(world::area()) || v->scriptOwned ||
+			    v->playerOwned || v->linked || v->playback || v->cls==veh::CLS_TRAIN) continue;
+			const auto* p=v->pos;
+			if (p[0]>=lo[0] && p[0]<=hi[0] && p[1]>=lo[1] && p[1]<=hi[1] &&
+			    p[2]>=lo[2] && p[2]<=hi[2]) veh::remove(i);
+		}
+	}
+	int blockingCar(int car) override {
+		if (!doesCarExist(car)) return -1;
+		return referenceCar(veh::blockingCar(s_cars[car-1]),false);
+	}
+	bool carsTouching(int a,int b) override {
+		return doesCarExist(a) && doesCarExist(b) && veh::carsTouching(s_cars[a-1],s_cars[b-1]);
+	}
+	void forceCar(int car,const float* force,const float* offset) override {
+		if (doesCarExist(car)) veh::applyScriptForce(s_cars[car-1],force,offset);
+	}
+	void carIdle(int car) override {
+		if (doesCarExist(car)) {
+			veh::get(s_cars[car-1])->temporary={};
+			cancelFlight(car-1);
+		}
+		if (isCarDead(car) || isPlayerInCar(car)) return;
+		stopPlayback(car, false);
+		for (auto& p : s_peds) {
+			if (!p.used || p.trip == Trip::None) continue;
+			if (p.car == car || p.waitingCar == car) p.trip = Trip::None;
+		}
+		const int id = s_cars[car - 1];
+		if (veh::get(id)->scriptDriver || driverOf(car) > 1) veh::scriptDrive(id, 0, 0, 0);
+	}
+	void setCarLock(int car, int mode) override {
+		if (!doesCarExist(car) || (unsigned)mode > scm::CarAccess::DamageableLock) return;
+		const int id = s_cars[car - 1];
+		veh::get(id)->access.lock = mode;
+		if (mode == scm::CarAccess::ForceShut)
+			for (int d = veh::DOOR_LF; d <= veh::DOOR_RR; ++d) veh::setDoor(id, d, 0.f);
+	}
+	int carLock(int car) override {
+		return doesCarExist(car) ? veh::get(s_cars[car - 1])->access.lock : 0;
+	}
+	void forceCarLights(int car, int mode) override {
+		if (doesCarExist(car) && (unsigned)mode <= scm::CarLights::On)
+			veh::get(s_cars[car - 1])->lightControl.forced = mode;
+	}
+	void setCarLights(int car, bool on) override {
+		if (doesCarExist(car))
+			veh::get(s_cars[car - 1])->lightControl.manual = on ? scm::CarLights::On : scm::CarLights::Off;
+	}
+	static constexpr veh::Door doors[] = {veh::DOOR_BONNET, veh::DOOR_BOOT, veh::DOOR_LF,
+	                                      veh::DOOR_RF, veh::DOOR_LR, veh::DOOR_RR};
+	void setDoorRatio(int car, int door, float ratio) override {
+		if (doesCarExist(car) && (unsigned)door < 6 && isfinite(ratio))
+			veh::setDoor(s_cars[car - 1], doors[door], ratio);
+	}
+	scm::DoorInfo carDoorInfo(int car, int door) override {
+		if (!doesCarExist(car) || (unsigned)door >= 6) return {};
+		const auto* v = veh::get(s_cars[car - 1]);
+		const auto d = doors[door];
+		const auto state = v->dmg[vehmdl::COMP_DOOR_LF + d];
+		return {v->door[d], state != veh::DMG_OK, state == veh::DMG_MISSING};
+	}
+	void changeCarPart(int car, bool panel, int part, scm::PartAction action, bool debris) override {
+		using namespace vehmdl;
+		static constexpr Comp panels[] = {COMP_WING_LF, COMP_WING_RF, COMP_WING_LR, COMP_WING_RR,
+		                                  COMP_WINDSCREEN, COMP_BUMP_FRONT, COMP_BUMP_REAR};
+		if (!doesCarExist(car) || (unsigned)part >= (panel ? 7u : 6u)) return;
+		const int comp = panel ? int(panels[part]) : COMP_DOOR_LF + doors[part];
+		const auto state = action == scm::PartAction::Repair ? veh::DMG_OK :
+		                   action == scm::PartAction::Remove ? veh::DMG_MISSING : veh::DMG_DAMAGED;
+		veh::changePart(s_cars[car - 1], comp, state, debris);
+	}
+	bool carVisiblyDamaged(int car) override {
+		if (!doesCarExist(car)) return false;
+		const auto* v = veh::get(s_cars[car - 1]);
+		for (int i = vehmdl::COMP_DOOR_LF; i < vehmdl::COMP_COUNT; ++i)
+			if (v->dmg[i] != veh::DMG_OK) return true;
+		return false;
+	}
+	static uint8_t tyreMask(int tyre) {
+		// Bike front/rear each span two suspension contacts.
+		static constexpr uint8_t masks[] = {1, 2, 4, 8, 5, 10, 15};
+		return (unsigned)tyre < 7 ? masks[tyre] : 0;
+	}
+	void setTyreBurst(int car, int tyre, bool burst) override {
+		if (doesCarExist(car)) veh::setTyresBurst(s_cars[car - 1], tyreMask(tyre), burst);
+	}
+	bool tyreBurst(int car, int tyre) override {
+		return doesCarExist(car) && (veh::get(s_cars[car - 1])->burst & tyreMask(tyre));
+	}
+	void freezeCar(int car, bool state) override {
+		if (!doesCarExist(car)) return;
+		const int id = s_cars[car - 1];
+		auto* v = veh::get(id);
+		v->frozen = state;
+		if (state) veh::holdPosition(id);
+		else v->asleep = false;
+	}
+	void applyRecording(int car, bool snap) {
+		const auto& t = s_tracks[car - 1];
+		const int id = s_cars[car - 1];
+		auto* v = veh::get(id);
+		float pos[3], right[3], forward[3], velocity[3];
+		t.sample(pos, right, forward, velocity);
+		v->playback = !t.ai || t.paused || !t.speed;
+		if (!t.ai || snap) veh::playbackPose(id, pos, right, forward, velocity);
+		if (t.paused || v->held() || !t.speed) { veh::holdPosition(id); return; }
+		if (!t.ai) return;
+		// Feed a short look-ahead point into the existing script driver.
+		const auto* frames = t.clip->frames;
+		const int dir = t.speed > 0 ? 1 : -1;
+		int next = t.index + (dir > 0);
+		for (int n = 0; n < 12 && next + dir >= 0 && next + dir < t.clip->count; ++n) {
+			const float dx = frames[next].pos[0] - pos[0], dy = frames[next].pos[1] - pos[1];
+			if (dx*dx + dy*dy >= 16) break;
+			next += dir;
+		}
+		const float dx = frames[next].pos[0] - v->pos[0], dy = frames[next].pos[1] - v->pos[1];
+		veh::scriptDrive(id, frames[next].pos[0], frames[next].pos[1], sqrtf(dx*dx + dy*dy));
+	}
+	void stopPlayback(int car, bool finish) override {
+		if (car < 1 || car > MAX_SCRIPT_CARS) return;
+		auto& t = s_tracks[car - 1];
+		if (!t.clip) return;
+		const int id = s_cars[car - 1];
+		if (auto* v = veh::get(id)) {
+			if (finish && !isCarDead(car)) {
+				t.time = t.duration();
+				t.index = t.clip->count - 2;
+				t.paused = true;
+				applyRecording(car, true);
+			}
+			v->playback = false;
+			if (t.ai) v->scriptDriver = false;
+			v->asleep = false;
+			veh::holdPosition(id);
+		}
+		t.stop();
+	}
+	void startPlayback(int car, int path, bool loop, bool ai) override {
+		if (isCarDead(car) || veh::get(s_cars[car-1])->linked || !recordingLoaded(path)) return;
+		auto* v = veh::get(s_cars[car - 1]);
+		if (ai && (!v->scriptOwned || v->npcDriver || v->status != veh::STATUS_PHYSICS)) return;
+		stopPlayback(car, false);
+		for (auto& p : s_peds)
+			if (p.used && p.car == car && (p.trip == Trip::Escort ||
+			    (p.trip!=Trip::None && p.goalCommand==0x06E1))) endEscort(p);
+		v->engineOn = !v->mods.engineBroken;
+		s_tracks[car - 1].start(*s_recordings.find(path), loop, ai);
+		applyRecording(car, true);
+	}
+	void pausePlayback(int car, bool pause) override {
+		if (!playingRecording(car)) return;
+		s_tracks[car - 1].paused = pause;
+		applyRecording(car, false);
+	}
+	void playbackSpeed(int car, float speed) override {
+		if (playingRecording(car) && isfinite(speed))
+			s_tracks[car - 1].speed = fmaxf(-16.f, fminf(16.f, speed));
+	}
+	void skipPlayback(int car, float distance) override {
+		if (!playingRecording(car)) return;
+		s_tracks[car - 1].skip(distance);
+		applyRecording(car, true);
+	}
+	void playbackAI(int car) override {
+		if (!playingRecording(car)) return;
+		const auto* v = veh::get(s_cars[car - 1]);
+		if (!v->scriptOwned || v->npcDriver || v->status != veh::STATUS_PHYSICS) return;
+		s_tracks[car - 1].ai = true;
+		applyRecording(car, false);
+	}
+	void updateRecordings(unsigned ms) {
+		s_recordings.service(*this, "game:/data/paths/carrec.img");
+		for (int i = 0; i < MAX_SCRIPT_CARS; ++i) {
+			auto& t = s_tracks[i];
+			if (!t.clip) continue;
+			if (isCarDead(i + 1)) { stopPlayback(i + 1, false); continue; }
+			if (veh::get(s_cars[i])->held() || t.paused) continue;
+			const bool done = t.advance(ms);
+			applyRecording(i + 1, false);
+			if (done) stopPlayback(i + 1, false);
+		}
+	}
 	int createCar(int modelId, float x, float y, float z) override {
 		const int idx = vehdata::findModel(modelId);
 		if (idx < 0) return 0;
@@ -504,15 +2597,62 @@ public:
 		return 0;
 	}
 	void deleteCar(int handle) override {
+		forgetRemote(handle);
+		radar::script().detach(Radar::Car, handle);
+		vm().entityRemoved(scm::Parent::Car, handle);
+		objects.detachChildren(scm::Parent::Car, handle);
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
+		stopPlayback(handle, false);
+		if (auto* v = veh::get(s_cars[handle - 1])) {
+			if (v->frozen) freezeCar(handle,false);
+			v->collisionLoad = {};
+			v->heavy=v->noCollision=v->exactPlacement=false;
+		}
 		clearPassengers(handle);
-		if (s_cars[handle - 1] >= 0) veh::remove(s_cars[handle - 1]);
+		if (s_refs[handle - 1]==CarRef::Mission && s_cars[handle - 1] >= 0) veh::remove(s_cars[handle - 1]);
+		s_refs[handle - 1] = CarRef::Mission;
 		s_cars[handle - 1] = -1;
 	}
 	void releaseCar(int handle) override {
+		// No-save searches borrow a handle. Drop it without resetting traffic AI.
+		if (handle>=1 && handle<=MAX_SCRIPT_CARS && s_refs[handle-1]==CarRef::Search) {
+			deleteCar(handle);
+			return;
+		}
+		forgetRemote(handle);
+		radar::script().detach(Radar::Car, handle);
+		vm().entityRemoved(scm::Parent::Car, handle);
+		objects.detachChildren(scm::Parent::Car, handle);
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
+		stopPlayback(handle, false);
+		freezeCar(handle, false);
+		if (auto* v = veh::get(s_cars[handle - 1])) {
+			v->collisionLoad = {};
+			v->heavy=v->noCollision=v->exactPlacement=false;
+		}
 		clearPassengers(handle);
-		if (auto* v = veh::get(s_cars[handle - 1])) v->scriptOwned = false;
+		if (auto* v = veh::get(s_cars[handle - 1])) {
+			v->heliStable=v->heliFacing=false;
+			v->heliBoost=0;
+			v->freebies=v->improvedHandling=false;
+			v->targeting={};
+			if (player::aimLock().vehicle==s_cars[handle-1]) player::clearAimLock();
+			v->arrivalRadius=0;
+			v->convoy=false;
+			v->scriptOwned = v->cruiseSet = false;
+			v->drivingStyle = 0;
+			if (v->cls == veh::CLS_BOAT) {
+				veh::anchorBoat(s_cars[handle-1],false);
+				v->scriptDriver=false;
+			}
+			if (v->cls == veh::CLS_TRAIN) veh::setTrainSpeed(s_cars[handle-1],0,false);
+			v->directSet = false;
+			v->lane = {};
+			v->muteHeli = false;
+			v->keepColour = v->resprayed = false;
+			v->rules = {};
+		}
+		s_refs[handle - 1] = CarRef::Mission;
 		s_cars[handle - 1] = -1;
 	}
 	bool doesCarExist(int handle) override {
@@ -535,7 +2675,41 @@ public:
 	void setCarPos(int handle, float x, float y, float z) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
 		veh::Vehicle* v = veh::get(s_cars[handle - 1]);
-		if (v) { v->pos[0] = x; v->pos[1] = y; v->pos[2] = z; }
+		if (v) {
+			v->pos[0] = x; v->pos[1] = y; v->pos[2] = z;
+			if (v->collisionLoad.mode == scm::CollisionLoad::Request) loadCarCollision(handle, true);
+		}
+	}
+	void setCarExact(int h,float x,float y,float z) override {
+		if (!doesCarExist(h)) return;
+		const int id=s_cars[h-1];
+		setCarPos(h,x,y,z);
+		veh::get(id)->exactPlacement=true;
+		veh::syncScriptPose(id);
+	}
+	void setCarOrientation(int h,const scm::ObjectPose& p) override {
+		if (!doesCarExist(h)) return;
+		const int id=s_cars[h-1];
+		auto& v=*veh::get(id);
+		memcpy(v.right,p.basis[0],sizeof v.right);
+		memcpy(v.fwd,p.basis[1],sizeof v.fwd);
+		memcpy(v.up,p.basis[2],sizeof v.up);
+		veh::syncScriptPose(id);
+	}
+	void setCarTurn(int h,const float* world,bool add) override {
+		if (doesCarExist(h)) veh::setTurnSpeed(s_cars[h-1],world,add);
+	}
+	float carMass(int h) override {
+		return doesCarExist(h) ? veh::handlingMass(s_cars[h-1]) : 0.f;
+	}
+	void setCarHeavy(int h,bool on) override {
+		if (doesCarExist(h)) veh::get(s_cars[h-1])->heavy=on;
+	}
+	void setCarCollision(int h,bool on) override {
+		if (!doesCarExist(h)) return;
+		auto& v=*veh::get(s_cars[h-1]);
+		v.noCollision=!on;
+		v.asleep=false;
 	}
 	float getCarHeading(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return 0.0f;
@@ -556,14 +2730,659 @@ public:
 		const veh::Vehicle* v = veh::get(s_cars[handle - 1]);
 		return v ? (int)v->health : 0;
 	}
+	scm::Garages* garages() override { return &s_garages; }
+	void changeCarColour(int handle, int prim, int sec) override {
+		if (!doesCarExist(handle)) return;
+		auto& v = *veh::get(s_cars[handle - 1]);
+		if ((unsigned)prim < 256) v.colPrim = (uint8_t)prim;
+		if ((unsigned)sec < 256) v.colSec = (uint8_t)sec;
+	}
+	void setCanRespray(int handle, bool change) override {
+		if (doesCarExist(handle)) veh::get(s_cars[handle - 1])->keepColour = !change;
+	}
+	void fixCar(int handle) override {
+		if (doesCarExist(handle)) veh::repair(s_cars[handle - 1]);
+	}
+	bool takeRespray(int handle) override {
+		if (!doesCarExist(handle)) return false;
+		auto& v = *veh::get(s_cars[handle - 1]);
+		const bool result = v.resprayed;
+		v.resprayed = false;
+		return result;
+	}
+	int carColourCount(int handle) override {
+		return doesCarExist(handle) ? veh::get(s_cars[handle - 1])->colourCount : 0;
+	}
 	void setCarHealth(int handle, int hp) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
 		if (s_cars[handle - 1] >= 0) veh::setHealth(s_cars[handle - 1], (float)hp);
+	}
+	static bool stoppedVehicle(const veh::Vehicle* v) {
+		if (!v) return false;
+		// Vehicle velocity is in metres per 50 Hz step. Include side slip.
+		const auto& s = v->moveSpeed;
+		constexpr float limit = .2f / 50.f;
+		return s[0]*s[0] + s[1]*s[1] + s[2]*s[2] < limit*limit && fabsf(v->speedFwd) < limit;
+	}
+	bool carStopped(int car) override {
+		return doesCarExist(car) && stoppedVehicle(veh::get(s_cars[car-1]));
+	}
+	bool charStopped(int actor) override {
+		if (actor == 1) return player::driving() ? stoppedVehicle(veh::get(player::vehicleId())) : player::stoppedOnFoot();
+		if (!doesCharExist(actor)) return false;
+		if (const int car = passengerCar(actor)) return carStopped(car);
+		const auto& p = s_peds[actor-100];
+		if (p.held()) return true;
+		if (passengerBusy(actor)) return false;
+		return p.worldPed >= 0 ? peds::scriptStopped(p.worldPed) : !p.hasGoal || p.goalCommand == 0x05C9;
+	}
+	void carVelocity(int handle,float (&out)[3]) override {
+		if (!doesCarExist(handle)) return;
+		const auto& v=veh::get(s_cars[handle-1])->moveSpeed;
+		for (int i=0; i<3; ++i) out[i]=50.f*v[i];
+	}
+	float charLift(int h) override {
+		if (h==1) return cj::lift()>0 ? cj::lift() : .9f;
+		return doesCharExist(h) ? peds::scriptLift(s_peds[h-100].worldPed) : .9f;
+	}
+	void setCharCentre(int h,float x,float y,float z) override {
+		if (h!=1) { Host::setCharCentre(h,x,y,z); return; }
+		player::teleport(x,y,z-charLift(h),player::g.heading,true);
+		if (scm_host::rules().skipPlayerCollisionLoad) player::loadCollision(false);
+	}
+	bool bodyPosition(int h,float& x,float& y,float& z) override {
+		// A traffic car driven by CJ may not have a script handle.
+		if (h==1 && player::driving()) {
+			const auto* car=veh::get(player::vehicleId());
+			if (!car) return false;
+			x=car->pos[0]; y=car->pos[1]; z=car->pos[2];
+			return true;
+		}
+		return Host::bodyPosition(h,x,y,z);
+	}
+	bool charsNear(int h,float radius) override {
+		float x,y,z;
+		if (charArea(h)!=world::area() || !getCharPos(h,x,y,z)) return false;
+		auto near=[&](float a,float b,float c) {
+			const float dx=x-a,dy=y-b,dz=z-c;
+			return dx*dx+dy*dy+dz*dz<=radius*radius;
+		};
+		const auto& g=player::g;
+		if (h!=1 && near(g.x,g.y,g.z)) return true;
+		const int self=h==1 ? -1 : s_peds[h-100].worldPed;
+		for (int i=0;i<peds::MAX;++i) {
+			peds::Info p;
+			if (i!=self && peds::info(i,p) && near(p.x,p.y,p.z)) return true;
+		}
+		return false;
+	}
+	int swimState(int h) override {
+		if (h==1) return player::swimState();
+		float x,y,z,waterZ;
+		if (world::area() || charArea(h)!=0 || charInAnyCar(h) || isCharDead(h) ||
+		    !getCharPos(h,x,y,z) || !water::levelAt(x,y,waterZ) || z>=waterZ) return 0;
+		if (z+1.6f<waterZ) return 4;
+		const float speed=charSpeed(h);
+		return speed>3.f ? 2 : speed>.1f ? 1 : 0;
+	}
+	void setCharRotation(int h,float x,float y,float yaw) override {
+		if (h!=1 && doesCharExist(h)) {
+			auto& state=s_peds[h-100].state;
+			state.tiltX=x; state.tiltY=y;
+		}
+		turnChar(h,yaw);
+	}
+	void setCharVelocity(int h,const float* v) override {
+		if (h==1) player::setScriptVelocity(v);
+		else if (doesCharExist(h) && !s_peds[h-100].held())
+			peds::setScriptVelocity(s_peds[h-100].worldPed,v);
+	}
+	void charVelocity(int h,float (&v)[3]) override {
+		if (h==1) {
+			if (!player::driving()) { player::scriptVelocity(v); return; }
+			if (const auto* car=veh::get(player::vehicleId()))
+				for (int k=0;k<3;++k) v[k]=car->moveSpeed[k]*50.f;
+		} else if (const int car=passengerCar(h)) carVelocity(car,v);
+		else if (doesCharExist(h) && !s_peds[h-100].held()) peds::scriptVelocity(s_peds[h-100].worldPed,v);
+	}
+	float charSpeed(int actor) override {
+		if (!doesCharExist(actor)) return 0;
+		const veh::Vehicle* vehicle=nullptr;
+		if (actor==1) {
+			if (!player::driving()) return player::speedOnFoot();
+			vehicle=veh::get(player::vehicleId());
+		} else {
+			const auto& p=s_peds[actor-100];
+			const int car=passengerCar(actor);
+			if (!car) return p.held() || p.worldPed<0 ? 0.f : peds::scriptSpeed(p.worldPed);
+			if (doesCarExist(car)) vehicle=veh::get(s_cars[car-1]);
+		}
+		if (!vehicle) return 0;
+		const auto& v=vehicle->moveSpeed;
+		return 50.f*sqrtf(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
 	}
 	float getCarSpeed(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return 0.0f;
 		const veh::Vehicle* v = veh::get(s_cars[handle - 1]);
 		return v ? fabsf(v->speedFwd) * 50.0f : 0.0f;
+	}
+	void debugString(const char* text) override { hud::log("SCM %.80s", text); }
+	peddata::Zone* scriptZone(const char* label) override { return peddata::scriptZone(label); }
+	bool allWheelsDown(int handle) override {
+		if (isCarDead(handle)) return false;
+		const auto* v = veh::get(s_cars[handle - 1]);
+		return v->cls != veh::CLS_BOAT && v->cls != veh::CLS_TRAIN && v->numContact == 4;
+	}
+	void setCruiseSpeed(int handle, float speed) override {
+		if (!doesCarExist(handle) || !isfinite(speed)) return;
+		auto* v = veh::get(s_cars[handle-1]);
+		v->cruiseSet = true;
+		v->cruiseLimit = fmaxf(0.f, fminf(speed, 10.f)) * .02f;
+	}
+	void carArea(int car, int area) override {
+		if (doesCarExist(car)) veh::get(s_cars[car-1])->area = area;
+	}
+	void spinRotor(int car) override {
+		if (doesCarExist(car)) veh::fullRotor(s_cars[car-1]);
+	}
+	void paintjob(int car, int paint) override {
+		if (doesCarExist(car)) veh::setPaint(s_cars[car-1],paint);
+	}
+	int currentPaint(int h) override {
+		const auto* v=doesCarExist(h) ? veh::get(s_cars[h-1]) : nullptr;
+		return v && v->paintApplied ? v->paintIndex : -1;
+	}
+	void vehicleAlpha(int h,int alpha) override {
+		if (doesCarExist(h)) veh::get(s_cars[h-1])->scriptAlpha=(uint8_t)alpha;
+	}
+	void moveComponent(int h,float offset) override {
+		if (doesCarExist(h)) veh::get(s_cars[h-1])->componentOffset=offset;
+	}
+	float componentOffset(int h) override {
+		return doesCarExist(h) ? veh::get(s_cars[h-1])->componentOffset : 0.f;
+	}
+	void directDistance(int car, int distance) override {
+		if (!doesCarExist(car)) return;
+		auto* v = veh::get(s_cars[car-1]);
+		v->directSet = distance >= 0;
+		v->directDistance = distance < 0 ? 0 : distance > 65535 ? 65535 : distance;
+	}
+	void modelBounds(int id, float* box) override {
+		if (id < 0) { world::scriptBounds(id,box); return; }
+		if (id < 300) {
+			box[0]=box[1]=-.35f; box[2]=-1.f;
+			box[3]=box[4]=.35f; box[5]=1.f;
+		}
+		for (int i=0; i<vehmdl::MAX_MODELS; ++i) {
+			const auto* m=vehmdl::get(i);
+			if (!m || m->state!=vehmdl::STATE_READY || m->info.modelId!=id) continue;
+			for (int j=0; j<3; ++j) { box[j]=m->bmin[j]; box[j+3]=m->bmax[j]; }
+			return;
+		}
+	}
+	bool missionObstruction(const float* p,const float* r) override {
+		auto overlaps=[&](float x,float y,float z,float w,float h) {
+			return fabsf(x-p[0])<=r[0]+w && fabsf(y-p[1])<=r[1]+w && fabsf(z-p[2])<=r[2]+h;
+		};
+		for (int id : s_cars) {
+			const auto* v=veh::get(id);
+			if (!v || !v->scriptOwned || !v->inArea(world::area())) continue;
+			const auto* m=vehmdl::get(v->model);
+			if (!m || m->state!=vehmdl::STATE_READY) {
+				if (overlaps(v->pos[0],v->pos[1],v->pos[2],2,1)) return true;
+				continue;
+			}
+			const float* axes[]={v->right,v->fwd,v->up};
+			bool hit=true;
+			for (int i=0; i<3; ++i) {
+				float lo=v->pos[i], hi=lo;
+				for (int j=0; j<3; ++j) {
+					const float a=axes[j][i]*m->bmin[j], b=axes[j][i]*m->bmax[j];
+					lo+=a<b?a:b; hi+=a>b?a:b;
+				}
+				if (lo>p[i]+r[i] || hi<p[i]-r[i]) { hit=false; break; }
+			}
+			if (hit) return true;
+		}
+		for (int i=0; i<MAX_SCRIPT_PEDS; ++i) {
+			const auto& ped=s_peds[i];
+			float x,y,z;
+			if (ped.used && !ped.hidden && ped.area==world::area() && getCharPos(100+i,x,y,z) &&
+			    overlaps(x,y,z+.9f,.35f,.9f)) return true;
+		}
+		for (const auto& o:objects.slots)
+			if (o.used && o.mission && o.area==world::area() &&
+			    overlaps(o.pos[0],o.pos[1],o.pos[2],.5f,.5f)) return true;
+		return false;
+	}
+	veh::Vehicle* plane(int h) {
+		auto* v=isCarDead(h) ? nullptr : veh::get(s_cars[h-1]);
+		return v && v->cls==veh::CLS_PLANE ? v : nullptr;
+	}
+	float gearPosition(int h) override {
+		const auto* v=plane(h);
+		return v && v->gearUp ? 1.f : 0.f;
+	}
+	void planeThrottle(int h,float amount) override {
+		if (auto* v=plane(h)) v->scriptThrottle=amount;
+	}
+	void planeStart(int h) override {
+		auto* v=plane(h);
+		if (!v || v->linked || v->playback || v->mods.engineBroken) return;
+		v->scriptThrottle=1.f;
+		v->handbrake=false;
+		v->exactPlacement=true;
+		veh::fullRotor(s_cars[h-1]);
+		if (v->speedFwd<.5f) veh::setForwardSpeed(s_cars[h-1],25.f);
+	}
+	void landingGear(int h,bool up) override {
+		if (!doesCarExist(h)) return;
+		auto* v=veh::get(s_cars[h-1]);
+		if (v->cls==veh::CLS_PLANE) v->gearUp=up;
+	}
+	int carriage(int h,int number) override {
+		if (isCarDead(h) || (unsigned)number>=veh::MAX) return -1;
+		const int engine=s_cars[h-1];
+		const auto* v=veh::get(engine);
+		if (v->modelId!=537 && v->modelId!=538) return -1;
+		if (!number) return h;
+		const int old=veh::findCarriage(engine,number);
+		if (old>=0) {
+			for (int i=0; i<MAX_SCRIPT_CARS; ++i) if (s_cars[i]==old) return i+1;
+			for (int i=0; i<MAX_SCRIPT_CARS; ++i) if (s_cars[i]<0) {
+				s_cars[i]=old;
+				veh::get(old)->scriptOwned=true;
+				return i+1;
+			}
+			return -1;
+		}
+		const int car=createCar(v->modelId==538 ? 570 : 569,v->pos[0],v->pos[1],v->pos[2]);
+		if (!car) return -1;
+		veh::linkCarriage(s_cars[car-1],engine,number);
+		return car;
+	}
+	int vehicleArea(int h) override {
+		return doesCarExist(h) ? veh::get(s_cars[h-1])->area : -1;
+	}
+	bool carAirborne(int h) override {
+		if (!doesCarExist(h)) return false;
+		const auto* v=veh::get(s_cars[h-1]);
+		if (v->cls==veh::CLS_TRAIN || v->inWater || v->linked || !vehmdl::ready(v->model)) return false;
+		if (!v->scriptFlight && (v->numContact || v->asleep)) return false;
+		const auto* model=vehmdl::get(v->model);
+		col::Hit hit{};
+		return !col::available() || !col::groundAt(v->pos[0],v->pos[1],v->pos[2],
+		                                           v->pos[2]+model->bmin[2]-.45f,hit);
+	}
+	float beamHit(scm::Searchlights::Point a,scm::Searchlights::Point b,scm::Searchlights::Point& normal) override {
+		const float from[]={a.x,a.y,a.z},to[]={b.x,b.y,b.z};
+		col::Hit hit{};
+		const auto axis=b-a;
+		if (axis.dot(axis)>320.f*320.f || !col::available() || !col::castSegment(from,to,hit)) return 1.f;
+		normal={hit.nx,hit.ny,hit.nz};
+		return hit.t;
+	}
+	void heliControl(int h,int op,float value) override {
+		if (isCarDead(h) || !isfinite(value)) return;
+		auto* v=veh::get(s_cars[h-1]);
+		if (v->cls!=veh::CLS_HELI) return;
+		if (op==0x07BB) v->heliBoost=uint8_t(fminf(100,fmaxf(0,value)));
+		else if (op==0x0564) {
+			Flight fall{v->pos[0],v->pos[1],v->pos[2],0,0,0};
+			fall.crash=true;
+			startFlight(h,fall);
+		}
+		else if (op==0x04DF) v->heliStable=value!=0;
+		else if (op==0x0853) v->arrivalRadius=fmaxf(0,value);
+		else if (op==0x04D1) v->heliFacing=false;
+		else {
+			v->heliFacing=true;
+			v->heliX=-sinf(value*DEG_TO_RAD);
+			v->heliY=cosf(value*DEG_TO_RAD);
+			if (!v->linked && !v->playback) setCarHeading(h,value);
+		}
+	}
+	void heliLand(int h,float x,float y,float z,float low,float high) override {
+		if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(low) || !isfinite(high)) return;
+		startFlight(h,{x,y,z,0,0,0,low,high,true,false});
+	}
+	void heliView(int h,int actor,int car,float low,float high) override {
+		if (!isfinite(low) || !isfinite(high)) return;
+		if (doesCharExist(actor)) car=0;
+		else if (doesCarExist(car) && h!=car) actor=0;
+		else return;
+		startFlight(h,{0,0,0,0,actor,car,low,high,false,true});
+	}
+	void cancelFlight(int i) {
+		s_flights[i]={};
+		if (auto* v=veh::get(s_cars[i])) v->scriptFlight=false;
+	}
+	void attackPlayer(int h,int op,float value) override {
+		if (isPlayerDead() || scm_host::rules().playerRemoved) return;
+		Flight g{0,0,0,op==0x08A2 ? 0.f : value,1,0};
+		g.attack=op;
+		g.wait=1000;
+		if (op==0x0724) g.chase=true;
+		else {
+			g.plane=scm::PlaneOrder::Follow;
+			g.low=op==0x08A2 ? 0.f : 12.f;
+			g.high=op==0x08A2 ? value : 0.f;
+		}
+		startFlight(h,g);
+	}
+	void planeOrder(int h,const scm::PlaneOrder& order) override {
+		Flight g{order.x,order.y,order.z,0,order.actor,order.car,order.low,order.high};
+		g.plane=order.mode;
+		if (g.plane==scm::PlaneOrder::Follow) {
+			if (doesCharExist(g.actor)) g.car=0;
+			else if (doesCarExist(g.car) && g.car!=h) g.actor=0;
+			else return;
+		}
+		startFlight(h,g);
+	}
+	void startFlight(int h,Flight goal) {
+		if (isCarDead(h) || isPlayerInCar(h)) return;
+		auto* v=veh::get(s_cars[h-1]);
+		const bool fixedWing=goal.plane!=scm::PlaneOrder::None;
+		if (v->cls!=(fixedWing ? veh::CLS_PLANE : veh::CLS_HELI) || v->linked ||
+		    (fixedWing && v->mods.engineBroken)) return;
+		stopPlayback(h,false);
+		s_flights[h-1]=goal;
+		v->scriptFlight=true;
+		v->handbrake=false;
+		veh::fullRotor(s_cars[h-1]);
+	}
+	void heliGoto(int h,float x,float y,float z,float low,float high) override {
+		if (!isfinite(x) || !isfinite(y) || !isfinite(z) || !isfinite(low) || !isfinite(high)) return;
+		if (low>0 && z<low) z=low;
+		if (high>0 && high>=low && z>high) z=high;
+		startFlight(h,{x,y,z,0,0,0});
+	}
+	void heliFollow(int h,int actor,int car,float radius) override {
+		followTarget(h,actor,car,radius,false);
+	}
+	void heliChase(int h,int actor,int car,float radius) override {
+		followTarget(h,actor,car,radius,true);
+	}
+	void followTarget(int h,int actor,int car,float radius,bool chase) {
+		if (!isfinite(radius)) return;
+		if (doesCharExist(actor)) car=0;
+		else if (doesCarExist(car) && h!=car) actor=0;
+		else return;
+		Flight goal{0,0,0,radius>0 ? radius : 0,actor,car};
+		goal.chase=chase;
+		startFlight(h,goal);
+	}
+	void updatePlane(int i,const Flight& g,veh::Vehicle& v,float dt) {
+		// Keep the last terrain sample while the next collision sector streams.
+		auto& ground=s_flights[i].ground;
+		col::Hit hit{};
+		if (col::available() && col::groundAt(v.pos[0],v.pos[1],v.pos[2]+5,v.pos[2]-180,hit))
+			ground=hit.z;
+		else {
+			float waterZ;
+			if (water::levelAt(v.pos[0],v.pos[1],waterZ)) ground=waterZ;
+		}
+		const float altitude=g.attack==0x08A2 ? fmaxf(g.z,ground+g.high) : g.z;
+		const scm::PlaneOrder order{g.plane,g.x,g.y,altitude,g.low,g.high,g.actor,g.car};
+		const float throttle=v.scriptThrottle>=0 ? v.scriptThrottle : .6f;
+		float velocity[3];
+		if (!v.engineOn || v.mods.engineBroken || v.linked ||
+		    !order.velocity(v.pos,v.fwd,ground,throttle,dt,velocity)) {
+			cancelFlight(i);
+			return;
+		}
+		float pos[3],forward[3];
+		for (int k=0;k<3;++k) {
+			pos[k]=v.pos[k]+velocity[k]*dt;
+			forward[k]=velocity[k];
+			velocity[k]*=.02f;
+		}
+		const float right[]={forward[1],-forward[0],0};
+		veh::playbackPose(s_cars[i],pos,right,forward,velocity);
+	}
+	// Fixed mission damage events share vehicle proofs and damage history.
+	void airHit(int source,bool secondary) {
+		const int id=player::g.inVehicle ? player::vehicleId() : -1;
+		const auto kind=secondary ? scm::EntityRules::Explosion : scm::EntityRules::Bullet;
+		const int cause=secondary ? scm::Blast : scm::UnknownDamage;
+		const auto& policy=scm_host::rules();
+		if (auto* v=veh::get(id)) {
+			if (id==source || v->status==veh::STATUS_WRECKED || !policy.allowsCar(v->rules,kind)) return;
+			scm_host::carDamaged(id,source,false,cause);
+			v->health-=secondary ? 60.f : 25.f;
+			if (v->health<=0) veh::blowUp(id);
+		} else if (policy.player.allows(kind)) player::takeDamage(secondary ? 10.f : 5.f,-1,cause);
+	}
+	void updateSite() {
+		const auto& policy=scm_host::rules();
+		if ((!policy.desertSite && !policy.carrierSite) || world::area() || cutscene::active() ||
+		    policy.playerRemoved || isPlayerDead() || !player::driving()) return;
+		const auto* v=veh::get(player::vehicleId());
+		if (!v || (v->cls!=veh::CLS_HELI && v->cls!=veh::CLS_PLANE) || v->numContact ||
+		    v->status==veh::STATUS_WRECKED) return;
+		if (scm_host::vm().sitePulse(v->pos[0],v->pos[1],v->pos[2])) airHit(-1,true);
+	}
+	void updateFlights(unsigned ms) {
+		if (!ms) return;
+		updateSite();
+		const float dt=(ms>100 ? 100 : ms)*.001f;
+		for (int i=0; i<MAX_SCRIPT_CARS; ++i) {
+			const int id=s_cars[i];
+			auto* v=veh::get(id);
+			if (!v || !v->scriptFlight) continue;
+			if (isCarDead(i+1) || player::vehicleId()==id || s_tracks[i].clip) { cancelFlight(i); continue; }
+			if (v->held() || !v->inArea(world::area())) continue;
+			auto g=s_flights[i];
+			if (g.crash) {
+				// Scripted descent ends at terrain, water or after 25 m of free fall.
+				const float drop=g.z-v->pos[2];
+				const float speed=fminf(24,4+drop);
+				float pos[]={v->pos[0],v->pos[1],v->pos[2]-speed*dt};
+				col::Hit hit{};
+				float waterZ;
+				if (drop>=25 || (col::available() && col::groundAt(pos[0],pos[1],v->pos[2]+1,pos[2]-1,hit)) ||
+				    (water::levelAt(pos[0],pos[1],waterZ) && pos[2]<=waterZ)) {
+					cancelFlight(i);
+					veh::blowUp(id);
+					continue;
+				}
+				const float velocity[]={0,0,-speed*.02f};
+				const float right[]={v->right[0],v->right[1],0},forward[]={v->fwd[0],v->fwd[1],0};
+				veh::playbackPose(id,pos,right,forward,velocity);
+				continue;
+			}
+			if ((g.actor && !getCharPos(g.actor,g.x,g.y,g.z)) ||
+			    (g.car && !getCarPos(g.car,g.x,g.y,g.z))) { cancelFlight(i); continue; }
+			if (g.attack) {
+				if (isPlayerDead() || scm_host::rules().playerRemoved) { cancelFlight(i); continue; }
+				if (cutscene::active() || world::area()) continue;
+				auto& wait=s_flights[i].wait;
+				wait=wait>ms ? wait-ms : 0;
+				const float dx=g.x-v->pos[0],dy=g.y-v->pos[1],dz=g.z-v->pos[2];
+				const float range=fmaxf(40,(g.attack==0x08A2 ? g.high : g.radius)+10);
+				if (!wait && dx*dx+dy*dy+dz*dz<=range*range) {
+					const bool secondary=v->targeting.selection!=0;
+					wait=secondary ? 2500 : 1500;
+					const float end[]={g.x,g.y,g.z+1};
+					if (clearSight(v->pos,end,scm::Sight::Buildings|scm::Sight::Objects)) {
+						weaponmodel::addTracer(v->pos,end,true);
+						airHit(id,secondary);
+					}
+				}
+			}
+			if (g.plane!=scm::PlaneOrder::None) { updatePlane(i,g,*v,dt); continue; }
+			const float dx=g.x-v->pos[0], dy=g.y-v->pos[1];
+			const float d=sqrtf(dx*dx+dy*dy);
+			g.radius=fmaxf(g.radius,v->arrivalRadius);
+			const bool descending=g.land && d<=fmaxf(.5f,g.radius);
+			if (descending) {
+				const auto* model=vehmdl::ready(v->model) ? vehmdl::get(v->model) : nullptr;
+				if (!model) continue;
+				col::Hit hit{};
+				if (col::available() && col::groundAt(v->pos[0],v->pos[1],g.z+3,g.z-6,hit)) g.z=hit.z;
+				g.z+=fmaxf(.5f,-model->bmin[2]);
+			} else if (g.view || g.land) {
+				const float low=fmaxf(1,g.low);
+				const float high=g.high>=low ? g.high : fmaxf(low,10);
+				g.z+=g.view ? (low+high)*.5f : fminf(high,fmaxf(low,v->pos[2]-g.z));
+			} else if (g.actor || g.car) g.z+=10.f;
+			const float dz=g.z-v->pos[2];
+			const float speed=(g.chase ? 22.f : 12.f)*(1+v->heliBoost*.01f);
+			const float step=d>g.radius ? fminf(d-g.radius,speed*dt) : 0;
+			const float x=d>.001f ? dx/d : v->fwd[0], y=d>.001f ? dy/d : v->fwd[1];
+			const float fx=v->heliFacing ? v->heliX : x, fy=v->heliFacing ? v->heliY : y;
+			const float right[]={fy,-fx,0}, forward[]={fx,fy,0};
+			float pos[]={v->pos[0]+step*x,v->pos[1]+step*y,v->pos[2]+fmaxf(-4*dt,fminf(dz,4*dt))};
+			float vel[3];
+			for (int k=0; k<3; ++k) vel[k]=(pos[k]-v->pos[k])*(.02f/dt);
+			veh::playbackPose(id,pos,right,forward,vel);
+			if (descending && fabsf(dz)<.05f) {
+				cancelFlight(i);
+				veh::holdPosition(id);
+				v->handbrake=true;
+				v->engineOn=false;
+			}
+		}
+	}
+	int createTrain(int type, float x, float y, float z, bool forward) override {
+		if ((unsigned)type > 15 || !isfinite(x) || !isfinite(y) || !isfinite(z)) return 0;
+		// Spawn additional coaches only when a script requests a handle.
+		const int model = type == 9 ? 449 : type == 13 || type == 3 || type == 5 ? 538 : 537;
+		const int h = createCar(model,x,y,z);
+		if (h) veh::missionTrain(s_cars[h-1],forward);
+		return h;
+	}
+	void setTrainPos(int car,float x,float y,float z) override {
+		veh::setTrainPos(trainId(car),x,y,z);
+	}
+	void trainSpeed(int car, float speed, bool cruise) override {
+		if (doesCarExist(car) && isfinite(speed)) veh::setTrainSpeed(s_cars[car-1],speed,cruise);
+	}
+	bool nearestPedNode(float& x, float& y, float& z) override {
+		const int i = peddata::nearestNode(x,y,z,100.f);
+		const auto* n = i >= 0 ? peddata::node(i) : nullptr;
+		if (!n) return false;
+		x = peddata::nodeX(n); y = peddata::nodeY(n); z = peddata::nodeZ(n);
+		return true;
+	}
+	void appropriateWeather() override {
+		weather::setToAppropriateTypeNow(player::g.x,player::g.y);
+	}
+	const char* messageText(const char* key) override {
+		const auto* s=(const char*)TheText.get(key);
+		return s && strcmp(s,"MISSING") ? s : nullptr;
+	}
+	int formattedWidth(const char* text,const scm::TextStyle& style) override {
+		return hudfont::scriptWidth(style,text);
+	}
+	int stringWidth(const char* key, const scm::TextStyle& style) override {
+		const auto* text = (const char*)TheText.get(key);
+		return text && strcmp(text,"MISSING") ? hudfont::scriptWidth(style,text) : 0;
+	}
+	int trainId(int h) {
+		return doesCarExist(h) ? veh::trainHead(s_cars[h-1]) : -1;
+	}
+	void finishTrains(int h,bool destroy) override {
+		const int selected=h ? trainId(h) : -1;
+		if (h && selected<0) return;
+		for (int i=0; i<MAX_SCRIPT_CARS; ++i) {
+			const int id=s_cars[i];
+			if (id<0 || (h && id!=selected) || s_refs[i]!=CarRef::Mission || veh::trainHead(id)!=id ||
+			    !veh::get(id)->scriptOwned) continue;
+			// Release coach handles before dropping the engine's ownership.
+			for (int j=0; j<MAX_SCRIPT_CARS; ++j)
+				if (j!=i && trainId(j+1)==id) {
+					if (destroy) deleteCar(j+1);
+					else releaseCar(j+1);
+				}
+			if (destroy) deleteCar(i+1);
+			else releaseCar(i+1);
+		}
+	}
+	int caboose(int h) override {
+		const int id=trainId(h);
+		if (id<0) return -1;
+		const int last=veh::lastCoach(id);
+		for (int i=0; i<MAX_SCRIPT_CARS; ++i)
+			if (s_cars[i]==id) return last ? carriage(i+1,last) : i+1;
+		return -1;
+	}
+	bool trainClockwise(int h) override { return veh::trainClockwise(trainId(h)); }
+	bool trainDerailed(int h) override { return veh::trainDerailed(trainId(h)); }
+	bool trainStation(int h,bool skip) override {
+		return veh::trainStation(trainId(h),getIntStat(181),skip);
+	}
+	void trainStops(int h,bool on) override { veh::trainStops(trainId(h),on); }
+
+	int boatId(int h) {
+		if (isCarDead(h)) return -1;
+		const int id=s_cars[h-1];
+		return veh::get(id)->cls==veh::CLS_BOAT ? id : -1;
+	}
+	void boatGoto(int h,float x,float y,float) override {
+		const int id=boatId(h);
+		if (id>=0) veh::scriptDrive(id,x,y,10.f);
+	}
+	void boatStop(int h) override {
+		const int id=boatId(h);
+		if (id<0) return;
+		veh::scriptDrive(id,0,0,0);
+		veh::get(id)->engineOn=false;
+	}
+	void boatCruise(int h,float speed) override {
+		if (boatId(h)>=0) setCruiseSpeed(h,speed);
+	}
+	void boatAnchor(int h,bool on) override { veh::anchorBoat(boatId(h),on); }
+	void removeTrains() override {
+		for (int id=0; id<veh::MAX; ++id)
+			if (auto* v=veh::get(id); v && v->cls == veh::CLS_TRAIN) veh::remove(id);
+	}
+	void carDirt(int handle,uint8_t dirt) override {
+		if (doesCarExist(handle)) veh::get(s_cars[handle-1])->dirt=dirt;
+	}
+	void selectCarWeapon(int handle,int selection) override {
+		if (doesCarExist(handle)) veh::get(s_cars[handle-1])->targeting.selection=selection;
+	}
+	void carPolicy(int handle, int op, bool enabled) override {
+		if (!doesCarExist(handle)) return;
+		auto* v = veh::get(s_cars[handle-1]);
+		if (op == 0x0428) veh::avoidTransitions(s_cars[handle-1],enabled);
+		else if (op == 0x09B0) v->ignoreEntry = !enabled;
+		else if (op == 0x0A1C) v->muteHeli = enabled;
+		else if (op==0x084E || op==0x08F2) {
+			v->targeting.set(op,enabled);
+			if (player::aimLock().vehicle==s_cars[handle-1] &&
+			    !v->targeting.eligible(player::g.weaponType==player::WEAPON_RLAUNCHER_HS))
+				player::clearAimLock();
+		}
+		else if (op == 0x08F3) v->freebies=enabled;
+		else if (op == 0x0A21) v->improvedHandling=enabled;
+		else v->lane.set(op,enabled);
+	}
+	void setDrivingStyle(int handle, int style) override {
+		if (doesCarExist(handle) && style >= 0 && style <= 6)
+			veh::get(s_cars[handle-1])->drivingStyle = style;
+	}
+	bool emergencyVehicle(int handle) override {
+		if (!doesCarExist(handle)) return false;
+		const auto* v = veh::get(s_cars[handle-1]);
+		return v->policePursuit || scm::TrafficRules::emergencyModel(v->modelId);
+	}
+	bool charTouchingCar(int actor, int car) override {
+		if (!doesCarExist(car) || charInAnyCar(actor)) return false;
+		float x, y, z;
+		if (!getCharPos(actor, x, y, z)) return false;
+		return veh::touchesPed(s_cars[car - 1], x, y, z + 1.f, col::PED_RADIUS);
+	}
+	bool carInWater(int car) override {
+		if (world::area() || !doesCarExist(car)) return false;
+		const auto* v = veh::get(s_cars[car - 1]);
+		float level;
+		return water::levelAt(v->pos[0], v->pos[1], level) && v->pos[2] < level;
+	}
+	bool recoverCar(int car, int nodes) override {
+		return !isCarDead(car) && !playingRecording(car) && veh::recoverOnRoad(s_cars[car - 1], nodes);
 	}
 	bool isCarUpsideDown(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return false;
@@ -573,7 +3392,7 @@ public:
 	void setCarEngineOn(int handle, bool on) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
 		veh::Vehicle* v = veh::get(s_cars[handle - 1]);
-		if (v) v->engineOn = on;
+		if (v) v->engineOn = on && !v->mods.engineBroken;
 	}
 	void explodeCar(int handle) override {
 		if (handle < 1 || handle > MAX_SCRIPT_CARS) return;
@@ -581,84 +3400,452 @@ public:
 	}
 
 	// Objects, Pickups & Mission Spheres
-	int createObject(int modelId, float x, float y, float z) override {
-		for (int i = 0; i < MAX_SCRIPT_OBJECTS; i++) {
-			if (s_objs[i].used) continue;
-			s_objs[i] = { true, modelId, x, y, z, 0.0f };
-			return i + 1;
+	void placeLinked(int h,const scm::ObjectPose& pose,int parent) override {
+		if (!doesCarExist(h)) return;
+		const int id=s_cars[h-1];
+		auto* v=veh::get(id);
+		if (!v->linked) {
+			stopPlayback(h,false);
+			cancelFlight(h-1);
+			v->linked=true;
 		}
-		return 0;
+		const auto* lead=doesCarExist(parent) ? veh::get(s_cars[parent-1]) : nullptr;
+		const float zero[3]={};
+		veh::playbackPose(id,pose.pos,pose.basis[0],pose.basis[1],lead ? lead->moveSpeed : zero);
 	}
-	void deleteObject(int handle) override {
-		if (handle >= 1 && handle <= MAX_SCRIPT_OBJECTS) s_objs[handle - 1].used = false;
+	void releaseLinked(int h,const float* impulse,bool spin) override {
+		if (doesCarExist(h)) veh::releaseLink(s_cars[h-1],impulse,spin);
 	}
-	bool doesObjectExist(int handle) override {
-		return handle >= 1 && handle <= MAX_SCRIPT_OBJECTS && s_objs[handle - 1].used;
-	}
-	bool getObjectPos(int handle, float& x, float& y, float& z) override {
-		if (!doesObjectExist(handle)) { x = y = z = 0.0f; return false; }
-		x = s_objs[handle - 1].x; y = s_objs[handle - 1].y; z = s_objs[handle - 1].z;
+	bool carPose(int h, scm::ObjectPose& pose) override {
+		if (!doesCarExist(h)) return false;
+		const auto* v = veh::get(s_cars[h-1]);
+		memcpy(pose.pos, v->pos, sizeof pose.pos);
+		memcpy(pose.basis[0], v->right, sizeof v->right);
+		memcpy(pose.basis[1], v->fwd, sizeof v->fwd);
+		memcpy(pose.basis[2], v->up, sizeof v->up);
+		pose.heading = veh::heading(*v) * RAD_TO_DEG;
 		return true;
 	}
-	void setObjectPos(int handle, float x, float y, float z) override {
-		if (doesObjectExist(handle)) {
-			s_objs[handle - 1].x = x; s_objs[handle - 1].y = y; s_objs[handle - 1].z = z;
+	bool objectInWater(const scm::Object& o) override {
+		float level;
+		return !world::area() && (!o.area || o.area == 13) &&
+		       water::levelAt(o.pos[0],o.pos[1],level) && o.pos[2] < level;
+	}
+	void objectBounds(const scm::Object& o, float* box) override {
+		const int model = world::scriptModel(o.model);
+		const auto* colModel = model >= 0 ? col::residentModel(model) : nullptr;
+		if (!colModel) return;
+		for (int i=0; i<3; ++i) {
+			box[i] = colModel->bmin[i]/128.f;
+			box[i+3] = colModel->bmax[i]/128.f;
 		}
 	}
-	float getObjectHeading(int handle) override {
-		return doesObjectExist(handle) ? s_objs[handle - 1].heading : 0.0f;
+	bool objectBlocked(int h, const scm::ObjectPose& next) override {
+		const auto* o = objects.get(h);
+		if (!o || (o->area != 13 && o->area != world::area())) return false;
+		const int model = world::scriptModel(o->model);
+		const auto* bounds = model >= 0 ? col::residentModel(model) : nullptr;
+		// Test the proposed pose against actors, never against the door's own
+		// previous COL. Use a small box while its COL is still streaming.
+		auto inside = [&](float x, float y, float z, float radius) {
+			for (int k = 0; k < 3; ++k) {
+				const auto* axis = next.basis[k];
+				const float d = (x-next.pos[0])*axis[0] + (y-next.pos[1])*axis[1] + (z-next.pos[2])*axis[2];
+				const float lo = bounds ? bounds->bmin[k] / 128.f : -0.5f;
+				const float hi = bounds ? bounds->bmax[k] / 128.f : 0.5f;
+				if (d < lo-radius || d > hi+radius) return false;
+			}
+			return true;
+		};
+		if (!player::driving() && inside(player::g.x, player::g.y, player::g.z + 1, col::PED_RADIUS)) return true;
+		for (int i = 0; i < peds::MAX; ++i) {
+			peds::Info p;
+			if (peds::info(i, p) && p.used && inside(p.x, p.y, p.z + 1, col::PED_RADIUS)) return true;
+		}
+		for (int i = 0; i < veh::MAX; ++i) {
+			const auto* v = veh::get(i);
+			if (v && v->inArea(world::area()) && !objectIgnoresVehicle(h, i) && inside(v->pos[0], v->pos[1], v->pos[2], 1.f)) return true;
+		}
+		return false;
 	}
-	void setObjectHeading(int handle, float deg) override {
-		if (doesObjectExist(handle)) s_objs[handle - 1].heading = deg;
+	scm::CameraView gameCamera() override {
+		scm::CameraView view;
+		float sy, cy, sp, cp;
+		trig::sincos(player::camYaw(), sy, cy);
+		trig::sincos(player::camPitch(), sp, cp);
+		const float dist = player::camDist();
+		view.target[0] = player::g.x;
+		view.target[1] = player::g.y;
+		view.target[2] = player::viewZ() + player::camLookH();
+		view.eye[0] = view.target[0] + sy*cp*dist;
+		view.eye[1] = view.target[1] - cy*cp*dist;
+		view.eye[2] = view.target[2] + sp*dist;
+		return view;
 	}
-	int createCarGenerator(float x, float y, float z, float heading, int modelId, int prim, int sec) override {
-		(void)prim; (void)sec;
+	void faceCamera(bool front) override {
+		player::positionEntryCamera(player::g.heading + (front ? 3.14159265f : 0.f));
+	}
+	void setIpl(const char* name, bool enabled, bool discreet) override {
+		world::setIpl(name,enabled,discreet);
+	}
+	int objectArea() const override { return world::area(); }
+	bool editBuilding(float x,float y,float z,float r,int from,int value,bool swap) override {
+		return world::editBuilding(x,y,z,r,from,value,swap);
+	}
+	bool worldOccupied(const scm::AreaBox& b,int mask) override {
+		using S=scm::Sight;
+		if ((mask&S::Buildings) && col::buildingInBox(b.lo,b.hi)) return true;
+		if (mask&S::Chars) {
+			const auto& g=player::g;
+			if (b.overlaps(g.x,g.y,g.z+.9f,.35f,.9f)) return true;
+			for (int i=0;i<peds::MAX;++i) {
+				peds::Info p;
+				if (peds::info(i,p) && b.overlaps(p.x,p.y,p.z+.9f,.35f,.9f)) return true;
+			}
+		}
+		if (mask&S::Cars) for (int i=0;i<veh::MAX;++i) {
+			const auto* v=veh::get(i);
+			if (!v || !v->inArea(world::area())) continue;
+			const auto* m=vehmdl::get(v->model);
+			if (!m || m->state!=vehmdl::STATE_READY) {
+				if (b.overlaps(v->pos[0],v->pos[1],v->pos[2],2,1)) return true;
+				continue;
+			}
+			const float* axes[]={v->right,v->fwd,v->up};
+			scm::AreaBox bounds{};
+			for (int k=0;k<3;++k) {
+				bounds.lo[k]=bounds.hi[k]=v->pos[k];
+				for (int j=0;j<3;++j) {
+					const float a=axes[j][k]*m->bmin[j],c=axes[j][k]*m->bmax[j];
+					bounds.lo[k]+=a<c ? a : c;
+					bounds.hi[k]+=a<c ? c : a;
+				}
+			}
+			if (bounds.intersects(b)) return true;
+		}
+		return false;
+	}
+	int bindObjectClip(int h, const char* name, const char* block) override {
+		if (!objects.get(h)) return 0;
+		auto* clip = animstore::acquire(animstore::scriptBlock(block), name);
+		if (!clip) return 0;
+		const int length = anim::objectDuration(animstore::entry(clip));
+		if (!length) { animstore::release(clip); return 0; }
+		releaseObjectClip(h);
+		s_objectClips[h-1] = clip;
+		return length;
+	}
+	void releaseObjectClip(int h) override {
+		if (h < 1 || h > scm::ObjectPool::Capacity) return;
+		animstore::release(s_objectClips[h-1]);
+		s_objectClips[h-1] = nullptr;
+	}
+	void deleteObject(int h) override {
+		if (!objects.get(h)) return;
+		if (player::aimLock().object==h) player::clearAimLock();
+		radar::script().detach(Radar::Object, h);
+		Host::deleteObject(h);
+	}
+	void parkRandomCar(const scm::CarGenerator& spec) override {
+		// Deduplicate repeated requests while the player approaches the lot.
+		for (const auto& g:s_carGens) if (g.used && g.oneShot && g.spec.x==spec.x &&
+		    g.spec.y==spec.y && g.spec.z==spec.z) return;
+		const int h=createCarGenerator(spec);
+		if (!h) return;
+		auto& g=s_carGens[h-1];
+		g.oneShot=true;
+		g.remaining=1;
+	}
+	void parkingNode(scm::ParkingSearch& box) override {
+		if (world::area()) return;
+		for (const auto& g:s_carGens) if (g.used)
+			box.consider(g.spec.x,g.spec.y,g.spec.z);
+		// DS road cells lack the original parking bit. Prefer known generators.
+		if (box.best>=0 || fabsf(box.center[0])>4096 || fabsf(box.center[1])>4096) return;
+		const float radius=fminf(160.f,fmaxf(box.hi[0]-box.center[0],box.hi[1]-box.center[1]));
+		peddata::forRoadNodesNear(box.center[0],box.center[1],radius,[&](int i) {
+			const auto* n=peddata::roadNode(i);
+			if (n && n->numLinks && !(n->flags & (peddata::ROAD_SWITCHED_OFF|peddata::ROAD_BLOCK|peddata::ROAD_WATER)))
+				box.consider(peddata::nodeX(n),peddata::nodeY(n),peddata::nodeZ(n));
+			return true;
+		});
+	}
+	int createCarGenerator(const scm::CarGenerator& spec) override {
 		for (int i = 0; i < MAX_SCRIPT_CARGENS; i++) {
 			if (s_carGens[i].used) continue;
-			s_carGens[i] = { true, false, (int16_t)modelId, -1, x, y, z, heading };
+			s_carGens[i] = { spec, timing::vblanks(), true, 0, -1 };
 			return i + 1;
 		}
 		return 0;
+	}
+	void setGeneratorOwned(int handle, bool owned) override {
+		if (handle < 1 || handle > MAX_SCRIPT_CARGENS) return;
+		auto& cg = s_carGens[handle - 1];
+		if (!cg.used) return;
+		cg.spec.owned = owned;
+		if (auto* v = veh::get(cg.spawnedVeh)) v->generatedUnowned = !owned;
+	}
+	void switchCarSiren(int handle, bool on) override {
+		if (doesCarExist(handle)) veh::switchSiren(s_cars[handle - 1], on);
+	}
+	void setCarVisible(int handle, bool on) override {
+		if (doesCarExist(handle)) veh::get(s_cars[handle - 1])->hidden = !on;
+	}
+	bool actorVisible(int h) override {
+		if (h==1) return !rules().playerRemoved && !rules().hidePlayer && !player::hiddenInVehicle();
+		if (h<100 || !doesCharExist(h)) return false;
+		const auto& p=s_peds[h-100];
+		return !p.hidden && !p.state.invisible && p.worldPed>=0;
+	}
+	float sightRange(int h) override {
+		if (h==1) return 30;
+		const auto& p=s_peds[h-100];
+		return p.state.customRange ? p.state.range : p.pedType==6 ? 30 :
+		       p.pedType>=7 && p.pedType<=16 ? 26 : 10;
+	}
+	bool seesDead(int actor,int type) override {
+		for (int i=0;i<peds::MAX;++i) {
+			peds::Info p;
+			if (!peds::info(i,p) || p.health>0 || p.pedType!=type) continue;
+			const float target[]={p.x,p.y,p.z+.25f};
+			if (sees(actor,target,true)) return true;
+		}
+		return false;
+	}
+	static int firstVehicle(const float* a,const float* b,float& limit,int skip) {
+		int found=-1;
+		for (int i=0;i<veh::MAX;++i) {
+			const auto* v=veh::get(i);
+			if (i==skip || !v || !v->inArea(world::area())) continue;
+			const auto* m=vehmdl::get(v->model);
+			if (!m) continue;
+			// Clip against the three slabs of the rotated body box.
+			float lo=0,hi=1;
+			const float* axes[]={v->right,v->fwd,v->up};
+			for (int j=0;j<3 && lo<=hi;++j) {
+				float start=0,d=0;
+				for (int k=0;k<3;++k) {
+					start+=(a[k]-v->pos[k])*axes[j][k];
+					d+=(b[k]-a[k])*axes[j][k];
+				}
+				if (fabsf(d)<.00001f) {
+					if (start<m->bmin[j] || start>m->bmax[j]) hi=-1;
+					continue;
+				}
+				float t0=(m->bmin[j]-start)/d,t1=(m->bmax[j]-start)/d;
+				if (lo<(d>0?t0:t1)) lo=d>0?t0:t1;
+				if (hi>(d>0?t1:t0)) hi=d>0?t1:t0;
+			}
+			if (lo<=hi && lo<limit) { limit=lo; found=i; }
+		}
+		return found;
+	}
+	void triggerCharge(const scm::WorldEffects::Charge& event) override {
+		if (event.vehicle<0) {
+			weaponmodel::spawnExplosion(event.x,event.y,event.z);
+			return;
+		}
+		const auto* v=veh::get(event.vehicle);
+		if (!v || !v->inArea(world::area()) || v->status==veh::STATUS_WRECKED ||
+		    !rules().allowsCar(v->rules,scm::EntityRules::Explosion,true)) return;
+		carDamaged(event.vehicle,-1,true,scm::Blast);
+		veh::blowUp(event.vehicle);
+	}
+	void scriptTrace(const float* a,const float* b,int amount,int source) override {
+		const int skip=source && doesCarExist(source) ? s_cars[source-1] : -1;
+		if (source && (skip<0 || !veh::get(skip)->inArea(world::area()))) return;
+		float delta[3],length=0;
+		for (int i=0;i<3;++i) {
+			if (!(fabsf(a[i])<=16000 && fabsf(b[i])<=16000)) return;
+			delta[i]=b[i]-a[i];
+			length+=delta[i]*delta[i];
+		}
+		if (length<.0001f) return;
+		col::Hit wall{};
+		const bool blocked=col::available() && col::castSegment(a,b,wall);
+		float limit=blocked ? wall.t : 1.001f;
+		const int car=firstVehicle(a,b,limit,skip);
+		// Same three body spheres as clearSight. Resolve only the first contact.
+		int actor=-1;
+		auto body=[&](int id,float x,float y,float z) {
+			for (int i=0;i<3;++i) {
+				const float dx=x-a[0],dy=y-a[1],dz=z+.4f+.55f*i-a[2];
+				const float t=(dx*delta[0]+dy*delta[1]+dz*delta[2])/length;
+				if (t<0 || t>1) continue;
+				const float r=i==2 ? .35f : .43f;
+				const float gap=r*r-(dx*dx+dy*dy+dz*dz-t*t*length);
+				if (gap<0) continue;
+				const float near=fmaxf(0,t-sqrtf(gap/length));
+				if (near<limit) { limit=near; actor=id; }
+			}
+		};
+		if (actorVisible(1) && !isPlayerDead()) body(peds::MAX,player::g.x,player::g.y,player::g.z);
+		for (int i=0;i<peds::MAX;++i) {
+			peds::Info p{};
+			if (peds::info(i,p) && p.health>0 && (skip<0 || !peds::inVehicle(i,skip))) body(i,p.x,p.y,p.z);
+		}
+		float end[3];
+		for (int i=0;i<3;++i) end[i]=a[i]+delta[i]*fminf(1,limit);
+		if (particles::enabled) weaponmodel::addTracer(a,end,limit<=1);
+		if (amount<=0) return;
+		if (actor==peds::MAX) {
+			if (rules().player.allows(scm::EntityRules::Bullet)) player::takeDamage(amount);
+		} else if (actor>=0) peds::scriptImpact(actor,amount,a);
+		else if (car>=0) {
+			auto* v=veh::get(car);
+			if (!v || v->status==veh::STATUS_WRECKED || !rules().allowsCar(v->rules,scm::EntityRules::Bullet)) return;
+			carDamaged(car,skip,false,scm::UnknownDamage);
+			v->health-=amount;
+			if (v->health<=0) veh::blowUp(car);
+		} else if (blocked && wall.object) {
+			if (auto* o=objects.get(wall.object)) o->hit(amount,scm::EntityRules::Bullet,scm::UnknownDamage,false);
+		}
+	}
+	bool clearSight(const float* a,const float* b,int mask) override {
+		using S=scm::Sight;
+		for (int k=0;k<3;++k)
+			if (!(fabsf(a[k])<=16000 && fabsf(b[k])<=16000)) return false;
+		col::Hit hit;
+		if ((mask&(S::Buildings|S::Objects)) &&
+		    col::castSegment(a,b,hit,mask&S::Buildings,mask&S::Objects)) return false;
+		if (mask&S::Cars) {
+			float limit=1.001f;
+			if (firstVehicle(a,b,limit,-1)>=0) return false;
+		}
+		auto sphere=[&](float x,float y,float z,float r) {
+			const float dx=b[0]-a[0],dy=b[1]-a[1],dz=b[2]-a[2];
+			x-=a[0]; y-=a[1]; z-=a[2];
+			const float dot=x*dx+y*dy+z*dz, len=dx*dx+dy*dy+dz*dz;
+			const float t=dot<=0 ? 0 : dot>=len ? 1 : dot/len;
+			x-=t*dx; y-=t*dy; z-=t*dz;
+			return x*x+y*y+z*z<=r*r;
+		};
+		if (mask&S::Chars) {
+			auto body=[&](float x,float y,float z,bool dead) {
+				return sphere(x,y,z+.4f,.43f) || (!dead &&
+				       (sphere(x,y,z+.95f,.43f) || sphere(x,y,z+1.5f,.35f)));
+			};
+			const auto& cj=player::g;
+			if (actorVisible(1) && body(cj.x,cj.y,cj.z,cj.health<=0)) return false;
+			for (int i=0;i<peds::MAX;++i) {
+				peds::Info p;
+				if (peds::info(i,p) && body(p.x,p.y,p.z,p.health<=0)) return false;
+			}
+		}
+		if (mask&S::Particles) for (const auto& s:vm().effects.slots)
+			if (s.area==world::area() && (s.playing || s.remaining) &&
+			    sphere(s.x,s.y,s.z,.5f)) return false;
+		return true;
+	}
+	void requestPhoto(bool) override { video::requestPhoto(); }
+	bool carOnScreen(int handle) override {
+		return doesCarExist(handle) && veh::onScreen(s_cars[handle - 1]);
 	}
 	void switchCarGenerator(int handle, int amount) override {
 		if (handle >= 1 && handle <= MAX_SCRIPT_CARGENS && s_carGens[handle - 1].used)
-			s_carGens[handle - 1].active = amount != 0;
+			s_carGens[handle - 1].remaining = amount <= 0 ? 0 : amount >= 101 ? 101 : amount;
 	}
 	void onMissionCleanup() override {
+		for (auto& g:s_carGens) if (g.used && g.oneShot) g={};
+		endRemote();
+		player::clearRecovery();
+		entryexits::resetScriptFlags();
+		cj::scriptTrack().stop();
+		animstore::clearScriptBlocks();
 		pedmodel::clearSpecialNames();
 		clearMissionUi();
-		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) if (s_peds[i].used) deleteChar(100 + i);
+		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) if (s_peds[i].used) {
+			if (s_peds[i].state.retained) continue;
+			if (s_peds[i].keepTask && s_peds[i].health > 0) {
+				s_peds[i].keepTask = false;
+				continue;
+			}
+			if (s_peds[i].recruited) releaseChar(100 + i);
+			else deleteChar(100 + i);
+		}
 		for (int i = 0; i < MAX_SCRIPT_CARS; i++) {
 			if (s_cars[i] >= 0) releaseCar(i + 1);
 		}
+		s_recordings.reset(*this);
 	}
-	int createPickup(int modelId, int type, float x, float y, float z, int ammo) override {
-		for (int i = 0; i < MAX_SCRIPT_PICKUPS; i++) {
-			if (s_pickups[i].used) continue;
-			s_pickups[i] = { true, false, modelId, type, ammo, x, y, z };
-			return i + 1;
-		}
-		return 0;
-	}
-	bool hasPickupCollected(int handle) override {
-		return handle >= 1 && handle <= MAX_SCRIPT_PICKUPS && s_pickups[handle - 1].collected;
-	}
+	uint32_t pickupMinutes() override { return player::gameMinutesPassed(); }
 	void removePickup(int handle) override {
-		if (handle >= 1 && handle <= MAX_SCRIPT_PICKUPS) s_pickups[handle - 1].used = false;
+		radar::script().detach(Radar::Pickup, handle);
+		Host::removePickup(handle);
+	}
+	// Share the ring renderer while keeping checkpoint and sphere handles distinct.
+	static ScriptSphere* checkpoint(int h) {
+		if (h<1 || h>MAX_SCRIPT_SPHERES) return nullptr;
+		auto& sp=s_spheres[h-1];
+		return sp.used && sp.checkpoint ? &sp : nullptr;
+	}
+	int createCheckpoint(int, float x, float y, float z, float nx, float ny, float, float radius) override {
+		const int h=addRing(x,y,z,radius,true);
+		const float dx=nx-x,dy=ny-y;
+		const float d2=dx*dx+dy*dy;
+		if ((nx!=0 || ny!=0) && isfinite(d2) && d2>.0001f) {
+			if (auto* sp=checkpoint(h)) {
+				const float scale=1.f/sqrtf(d2);
+				sp->dirX=dx*scale;
+				sp->dirZ=-dy*scale;
+			}
+		}
+		return h;
+	}
+	void moveCheckpoint(int h,float x,float y,float z) override {
+		if (auto* sp=checkpoint(h)) { sp->x=x; sp->y=y; sp->z=z; }
+	}
+	void setCheckpointHeading(int h,float degrees) override {
+		if (auto* sp=checkpoint(h)) {
+			const float angle=degrees*(3.14159265f/180.f);
+			sp->dirX=-sinf(angle);
+			sp->dirZ=-cosf(angle);
+		}
+	}
+	void deleteCheckpoint(int handle) override {
+		if (auto* sp=checkpoint(handle)) sp->used=false;
+	}
+	void drawAreaCorner(float x,float y) override {
+		if (s_locationCount>=sizeof s_locations/sizeof *s_locations) return;
+		const float dx=x-player::g.x, dy=y-player::g.y;
+		if (dx*dx+dy*dy<=60.f*60.f) drawLocation(x,y,getGroundZ(x,y,player::g.z),.2f);
+	}
+	void drawLocation(float x, float y, float z, float radius) override {
+		if (s_locationCount >= sizeof s_locations / sizeof *s_locations) return;
+		const float dx = x - player::g.x, dy = y - player::g.y;
+		if (dx*dx + dy*dy > 60.f*60.f || !isfinite(x+y+z+radius)) return;
+		s_locations[s_locationCount++] = { true, false, x, y, z, radius };
 	}
 	int addSphere(float x, float y, float z, float radius) override {
+		return addRing(x, y, z, radius, false);
+	}
+	int addRing(float x, float y, float z, float radius, bool checkpoint) {
 		for (int i = 0; i < MAX_SCRIPT_SPHERES; i++) {
 			if (s_spheres[i].used) continue;
-			s_spheres[i] = { true, x, y, z, radius > 0.3f ? radius : 1.5f };
+			s_spheres[i] = { true, checkpoint, x, y, z, radius > 0.3f ? radius : 1.5f };
 			return i + 1;
 		}
 		return 0;
 	}
 	void removeSphere(int handle) override {
-		if (handle >= 1 && handle <= MAX_SCRIPT_SPHERES) s_spheres[handle - 1].used = false;
+		if (handle >= 1 && handle <= MAX_SCRIPT_SPHERES && !s_spheres[handle - 1].checkpoint) s_spheres[handle - 1].used = false;
 	}
 
 	// World, Time, Weather, Area, Ground-Z, Stats & Entry-Exits
+	void advanceDay() override { player::advanceDay(); }
+	void readClock(scm::ClockSnapshot& c) override {
+		getTimeOfDay(c.hour, c.minute);
+		c.second = player::clockSeconds();
+		c.day = player::g_clockDay;
+		c.month = player::g_clockMonth;
+		c.weekday = player::g_weekday;
+	}
+	void restoreClock(const scm::ClockSnapshot& c) override {
+		player::setClock(c.hour, c.minute, c.second);
+		player::g_clockDay = c.day;
+		player::g_clockMonth = c.month;
+		player::g_weekday = c.weekday;
+	}
 	void setTimeOfDay(int h, int m) override { player::setClock((unsigned)(h % 24), (unsigned)(m % 60)); }
 	void getTimeOfDay(int& h, int& m) override { h = (int)player::g_clockH; m = (int)player::g_clockM; }
 	void forceWeather(int w, bool now) override {
@@ -667,21 +3854,113 @@ public:
 		else weather::forceWeather((weather::Type)w);
 	}
 	void releaseWeather() override { weather::releaseWeather(); }
-	void setArea(int area) override { world::setArea(area); }
+	void setArea(int area) override {
+		if (area == world::area() || area < 0 || area > 18) return;
+		world::setArea(area);
+		col::resetScene();
+		if (entryexits::destinationArea(entryexits::playerEntry()) != area)
+			entryexits::setPlayerEntry(-1);
+	}
+	int charArea(int actor) override {
+		if (actor == 1) return world::area();
+		return doesCharExist(actor) ? s_peds[actor - 100].area : 0;
+	}
+	void setCharArea(int actor, int area) override {
+		if (area < 0 || area > 18 || !doesCharExist(actor)) return;
+		if (actor == 1) { setArea(area); return; }
+		auto& p = s_peds[actor - 100];
+		if (p.area == area) return;
+		p.waitingCar = 0;
+		p.trip = Trip::None;
+		detach(p);
+		p.area = area;
+		p.entryPlusOne = 0;
+		if (p.worldPed >= 0 && !p.hidden) peds::setScriptArea(p.worldPed, area);
+	}
+	int nearestEntry(float x,float y,float radius) override { return entryexits::nearest(x,y,radius); }
+	void useEntry(int actor, float x, float y, float radius) override {
+		if (!doesCharExist(actor)) return;
+		const int index = entryexits::nearest(x, y, radius);
+		const int area = entryexits::destinationArea(index);
+		if (area < 0 || area > 18) return;
+		setCharArea(actor, area);
+		if (actor == 1) entryexits::setPlayerEntry(index);
+		else s_peds[actor - 100].entryPlusOne = index + 1;
+	}
+	void usedEntry(int actor, char* name, float* pos) override {
+		const int index = actor == 1 ? entryexits::playerEntry() :
+			doesCharExist(actor) ? s_peds[actor - 100].entryPlusOne - 1 : -1;
+		entryexits::describe(index, name, pos);
+	}
+	void disableEntries(bool disabled) override { entryexits::disableAll(disabled); }
+	void namedEntryFlag(const char* name, int mask, bool state) override {
+		entryexits::setNamedFlag(name, mask, state);
+	}
+	void closestEntryFlag(float x, float y, float radius, int mask, bool state) override {
+		entryexits::setFlag(entryexits::nearest(x, y, radius), mask, state);
+	}
 	int getArea() override { return world::area(); }
 	float getGroundZ(float x, float y, float z) override {
 		col::Hit h{};
 		if (col::available() && col::groundAt(x, y, z + 5.0f, z - 80.0f, h)) return h.z;
 		return z;
 	}
+	float totalRespect() override {
+		// Native story milestones are percentage points, stat 64 uses 0..1000.
+		return fmaxf(player::g.missionRespect * 10.f, getFloatStat(64));
+	}
+	bool canDismiss(int actor) override {
+		if (actor < 100 || !doesCharExist(actor)) return false;
+		const auto& p = s_peds[actor - 100];
+		return p.recruited && !(p.rules.flags & scm::EntityRules::NeverLeave);
+	}
+	void setGroupWarp(float x, float y, float radius, bool enable) override {
+		entryexits::setGroupWarp(x, y, radius, enable);
+	}
+	static void placeFollower(ScriptPed& p, int slot) {
+		const auto& g = player::g;
+		const float side = (slot & 1) ? -0.8f : 0.8f;
+		const float back = 0.8f * (1 + slot / 2);
+		const float c = cosf(g.heading), s = sinf(g.heading);
+		p.x = g.x + c * side + s * back;
+		p.y = g.y + s * side - c * back;
+		p.z = g.z;
+		p.area = world::area();
+		p.entryPlusOne = p.area ? entryexits::playerEntry() + 1 : 0;
+		p.heading = g.heading * RAD_TO_DEG;
+		if (p.worldPed < 0) {
+			p.restoring = true;
+			return;
+		}
+		peds::setGroupArea(p.worldPed, p.area, p.x, p.y, p.z);
+		peds::setScriptPedHeading(p.worldPed, g.heading);
+	}
+	void hideGang(bool hide) override {
+		auto& group = vm().groups().entries[0];
+		for (int i = 0; i < scm::Groups::Capacity; ++i) {
+			const int actor = group.members[i];
+			if (actor < 100 || !doesCharExist(actor)) continue;
+			auto& p = s_peds[actor - 100];
+			if (p.hidden == hide || isCharDead(actor)) continue;
+			p.hidden = hide;
+			if (hide) {
+				detach(p);
+				p.waitingCar = 0;
+				getCharPos(actor, p.x, p.y, p.z);
+				if (p.worldPed >= 0) peds::setGroupArea(p.worldPed, -1, p.x, p.y, p.z);
+			} else placeFollower(p, i);
+		}
+	}
 	void switchEntryExit(const char* name, bool enable) override {
 		entryexits::setScriptEnabled(name, enable);
 	}
 	void setIntStat(int statId, int value) override {
-		if (statId >= 0 && statId < MAX_STATS) s_intStats[statId] = value;
+		if (statId==326) aeradio::setFavourite(value);
+		else if (statId >= 0 && statId < MAX_INT_STATS) s_intStats[statId] = value;
 	}
 	int getIntStat(int statId) override {
-		return statId >= 0 && statId < MAX_STATS ? s_intStats[statId] : 0;
+		if (statId==326) return aeradio::favourite();
+		return statId >= 0 && statId < MAX_INT_STATS ? s_intStats[statId] : 0;
 	}
 	void setFloatStat(int statId, float value) override {
 		if (statId >= 0 && statId < MAX_STATS) s_floatStats[statId] = value;
@@ -693,8 +3972,33 @@ public:
 	// Cutscenes, Text, Audio & Blips
 	// Stage the SCM label here. START schedules the normal loading jobs, so
 	// scripts polling 06B9 can also progress when a scene was not converted.
+	bool explodeSceneCar(int handle, bool effect, bool sound) override {
+		if (!doesCarExist(handle)) return false;
+		const int id = s_cars[handle - 1];
+		if (veh::get(id)->status == veh::STATUS_WRECKED) return false;
+		veh::blowUpCutscene(id, effect, sound);
+		return true;
+	}
+	void appendSceneModel(const char* model, const char* anim) override {
+		cutscene::appendModel(model, anim);
+	}
+	void sceneOffset(float* xyz) override {
+		if (s_sceneState == SceneState::Staged) memcpy(xyz, s_stagedOffset, sizeof s_stagedOffset);
+		else cutscene::getOffset(xyz);
+	}
+	void preloadBeat(int id) override { audio::preloadBeat(id); }
+	void beatProximity(int offset, int& time, int& type, int& index) override {
+		audio::beatProximity(offset, time, type, index);
+	}
+	int beatStatus() override { return audio::beatStatus(); }
+	void playBeat() override { audio::playBeat(); }
+	void stopBeat() override { audio::stopBeat(); }
+	void pauseBeat(bool pause) override { audio::pauseBeat(pause); }
+
 	void loadCutscene(const char* name) override {
+		cutscene::clearSkip();
 		s_sceneState = SceneState::Missing;
+		memset(s_stagedOffset, 0, sizeof s_stagedOffset);
 		if (!name || !*name || strlen(name) >= sizeof s_sceneName) return;
 		char label[sizeof s_sceneName] = {};
 		for (int i = 0; name[i]; ++i) {
@@ -705,12 +4009,25 @@ public:
 		}
 		char path[64];
 		snprintf(path, sizeof path, "game:/anim/cuts/%s.cut", label);
-		FILE* f = fopen(path, "rb");
-		if (!f) {
-			hud::log("scm: skipping missing scene %s", label);
-			return;
+		if (cutscene::enabled()) {
+			FILE* f = fopen(path, "rb");
+			if (!f) {
+				hud::log("scm: skipping missing scene %s", label);
+				return;
+			}
+			// GET_CUTSCENE_OFFSET may run before START schedules the full scene.
+			char line[128];
+			for (int i = 0; i < 16 && fgets(line, sizeof line, f); ++i) {
+				float x, y, z;
+				if (sscanf(line, "offset %f %f %f", &x, &y, &z) == 3) {
+					s_stagedOffset[0] = x;
+					s_stagedOffset[1] = y;
+					s_stagedOffset[2] = z;
+					break;
+				}
+			}
+			fclose(f);
 		}
-		fclose(f);
 		memcpy(s_sceneName, label, sizeof label);
 		s_sceneState = SceneState::Staged;
 	}
@@ -718,12 +4035,13 @@ public:
 		return s_sceneState == SceneState::Staged || s_sceneState == SceneState::Missing;
 	}
 	void startCutscene() override {
+		if (s_sceneState == SceneState::Missing) cutscene::clearAppends();
 		if (s_sceneState != SceneState::Staged) return;
-		cutscene::triggerChain(s_sceneName);
-		s_sceneState = SceneState::Queued;
+		// Only a queued transition will call sceneTransitionDone().
+		s_sceneState = cutscene::triggerChain(s_sceneName) ? SceneState::Queued : SceneState::Idle;
 	}
 	bool hasCutsceneFinished() override { return s_sceneState != SceneState::Queued && !cutscene::active(); }
-	void clearCutscene() override { s_sceneState = SceneState::Idle; cutscene::stop(); }
+	void clearCutscene() override { s_sceneState = SceneState::Idle; cutscene::clearAppends(); cutscene::stop(); }
 
 	void loadMissionText(const char* table) override {
 		TheText.loadMission("game:/text/american.gxt", table);
@@ -737,113 +4055,202 @@ public:
 			                 (uint32_t)(durationMs > 0 ? durationMs * 60 / 1000 : 240));
 			return;
 		}
+		snprintf(s_printKey, sizeof s_printKey, "%s", key);
 		snprintf(s_text, sizeof s_text, "%s", show);
 		s_textUntil = timing::vblanks() + (uint32_t)(durationMs > 0 ? durationMs * 60 / 1000 : 120);
 	}
-	void printBigNumber(const char* key, int number, int durationMs, int style) override {
-		(void)style;
-		const uint32_t frames = (uint32_t)(durationMs > 0 ? durationMs * 60 / 1000 : 240);
-		if (!strcmp(key, "M_PASS") || !strcmp(key, "M_PASSD") || !strcmp(key, "M_PASSR")) {
-			chud::showBanner(chud::BANNER_MISSION_PASSED, "MISSION PASSED!", nullptr, number, 1, frames);
-		} else {
-			chud::showBanner(chud::BANNER_MISSION_PASSED, key, nullptr, number, 0, frames);
-		}
+	void printBigNumber(const char*, int number, int durationMs, int) override {
+		chud::showScriptReward(number, (uint32_t)((uint64_t)durationMs * 60 / 1000));
 	}
+	void clearScriptBanner() override { chud::clearScriptReward(); }
+	bool subtitlesOn() override { return FrontEndMenuManager.m_bShowSubtitles; }
+	int conversationAnswer() override {
+#ifdef GTASADS_SCMCHATTEST
+		static int frames;
+		if (++frames == 40) return scm::Conversation::hit(64, 125);
+#endif
+		const auto& in = input::get();
+		return hud::screen() == hud::Screen::GAME && in.tapped ? scm::Conversation::hit(in.touchX, in.touchY) : 0;
+	}
+
+	aesound::Sound* voices[7]{};
+	int speechModel(int actor) override {
+		return actor >= 100 && doesCharExist(actor) ? s_peds[actor - 100].modelId : -1;
+	}
+	bool scriptAudioAvailable() override { return aebank::available(); }
+	bool sampleReady(int bank, int id) override { return aebank::find(bank, id) >= 0; }
+	bool playVoice(int slot, int bank, int id, const float* pos) override {
+		aesound::Params p{};
+		p.bank = bank;
+		p.id = id;
+		if (pos) { p.x = pos[0]; p.y = pos[1]; p.z = pos[2]; }
+		else p.flags = aesound::SOUND_FRONT_END;
+		// The retained CJ bank has one variant per context. Modulate only
+		// his ambient replies, preserving the duration of mission audio.
+		if (bank==700 && slot>=5 && rules().playerMood)
+			p.speed=(rules().playerMood&1) ? 1.04f : .96f;
+		p.owner = aesound::OWNER_SPEECH;
+		p.client = &voices[slot];
+		auto* s = voices[slot] = aesound::play(p);
+		if (s) s->loop = false;
+		return s != nullptr;
+	}
+	bool voicePlaying(int slot) override {
+		const auto* s = voices[slot];
+		return s && s->active && s->p.client == &voices[slot];
+	}
+	void positionVoice(int slot, const float* pos) override {
+		if (!voicePlaying(slot)) return;
+		auto* s = voices[slot];
+		s->p.flags &= ~aesound::SOUND_FRONT_END;
+		s->setPosition(pos[0],pos[1],pos[2]);
+	}
+	void stopVoice(int slot) override {
+		if (voicePlaying(slot)) voices[slot]->stop();
+		voices[slot] = nullptr;
+	}
+	void timerBeep() override { sfx::select_(); }
 	void playMissionPassedTune(int tuneId) override {
 		const uint32_t track = tuneId == 2 ? 2u : 1u;
 		if (!aestream::play(track, 0.0f, false, false)) sfx::select_();
 	}
+	void clearPrint(const char* key) override {
+		if (s_text[0] && !strcasecmp(key, s_printKey)) clearPrints();
+	}
 	void clearPrints() override { s_text[0] = '\0'; s_textUntil = 0; }
 
-	int addBlipForCoord(float x, float y, float z, int sprite) override {
-		(void)z; (void)sprite;
-		for (int i = 0; i < MAX_SCRIPT_BLIPS; i++) {
-			if (s_blips[i].used) continue;
-			s_blips[i] = { true, 0, 0, x, y, 255, 220, 40 };
-			radar::setBlip(i, x, y, "", 255, 220, 40);
-			return i + 1;
+	Radar* scriptRadar() override { return &radar::script(); }
+	int addBlipForCoord(float x, float y, float z, int) override {
+		return radar::script().add(Radar::Coord, 0, x, y, z, world::area());
+	}
+	int addBlipForCar(int h) override {
+		float x, y, z;
+		if (!getCarPos(h, x, y, z)) return 0;
+		return radar::script().add(Radar::Car, h, x, y, z, veh::get(s_cars[h-1])->area);
+	}
+	int addBlipForChar(int h) override {
+		float x, y, z;
+		if (!getCharPos(h, x, y, z)) return 0;
+		return radar::script().add(Radar::Char, h, x, y, z, h == 1 ? world::area() : s_peds[h-100].area);
+	}
+	int addBlipForObject(int h) override {
+		const auto* o = objects.get(h);
+		return o ? radar::script().add(Radar::Object, h, o->pos[0], o->pos[1], o->pos[2], o->area) : 0;
+	}
+	int addBlipForPickup(int h) override {
+		const auto* p = pickups.get(h);
+		if (!p || !p->live()) return 0;
+		return radar::script().add(Radar::Pickup, h, p->x, p->y, p->z, p->area);
+	}
+	bool doesBlipExist(int h) override { return radar::script().get(h) != nullptr; }
+	void removeBlip(int h) override { radar::script().remove(h); }
+	int radioChannel() override {
+		int station=aeradio::station();
+		if (player::driving()) {
+			const auto* v=veh::get(player::vehicleId());
+			if (v && v->radioStation) station=v->radioStation;
 		}
-		return 0;
+		return station>=1 && station<aeradio::OFF ? station-1 : 12;
 	}
-	int addBlipForCar(int carHandle) override {
-		float x = 0, y = 0, z = 0;
-		if (!getCarPos(carHandle, x, y, z)) return 0;
-		for (int i = 0; i < MAX_SCRIPT_BLIPS; i++) {
-			if (s_blips[i].used) continue;
-			s_blips[i] = { true, carHandle, 0, x, y, 80, 180, 255 };
-			radar::setBlip(i, x, y, "", 80, 180, 255);
-			return i + 1;
+	void switchAudioZone(const char* name,bool on) override {
+		audiozones::switchZone(name,on);
+		audiozones::update(true,player::g.x,player::g.y,player::g.z);
+	}
+	float soundLevel(int actor,float x,float y,float z) override {
+		float ax,ay,az;
+		if (!getCharPos(actor,ax,ay,az) || charArea(actor)!=world::area()) return 0;
+		return aesound::levelAt(ax,ay,az,x,y,z);
+	}
+	void setRadioChannel(int channel) override {
+		if (player::driving()) aeradio::selectScriptChannel(channel);
+	}
+	void loadSceneInDirection(float x, float y, float, float heading) override {
+		world::requestScene(x, y, heading);
+	}
+	void setFriendlyBlip(int handle, bool friendly) override {
+		if (auto* b = radar::script().get(handle); b && b->friendly != friendly) {
+			b->friendly = friendly;
+			++radar::script().version;
 		}
-		return 0;
 	}
-	int addBlipForChar(int charHandle) override {
-		float x = 0, y = 0, z = 0;
-		if (!getCharPos(charHandle, x, y, z)) return 0;
-		for (int i = 0; i < MAX_SCRIPT_BLIPS; i++) {
-			if (s_blips[i].used) continue;
-			s_blips[i] = { true, 0, charHandle, x, y, 220, 50, 50 };
-			radar::setBlip(i, x, y, "", 220, 50, 50);
-			return i + 1;
-		}
-		return 0;
-	}
-	int addBlipForObject(int objHandle) override {
-		float x = 0, y = 0, z = 0;
-		if (!getObjectPos(objHandle, x, y, z)) return 0;
-		return addBlipForCoord(x, y, z, 0);
-	}
-	bool doesBlipExist(int blipHandle) override {
-		return blipHandle >= 1 && blipHandle <= MAX_SCRIPT_BLIPS && s_blips[blipHandle - 1].used;
-	}
-	void removeBlip(int blipHandle) override {
-		if (blipHandle < 1 || blipHandle > MAX_SCRIPT_BLIPS) return;
-		s_blips[blipHandle - 1].used = false;
-		radar::clearBlip(blipHandle - 1);
-	}
-	void changeBlipColour(int blipHandle, int colour) override {
-		if (blipHandle < 1 || blipHandle > MAX_SCRIPT_BLIPS) return;
-		BlipSlot& b = s_blips[blipHandle - 1];
-		if (!b.used) return;
+	void changeBlipColour(int handle, int colour) override {
+		auto* b = radar::script().get(handle);
+		if (!b) return;
 		static const uint8_t k_rgb[6][3] = {
 			{ 220, 40, 40 }, { 40, 200, 60 }, { 60, 140, 255 },
 			{ 255, 255, 255 }, { 255, 220, 40 }, { 220, 80, 220 }
 		};
-		const int c = (colour >= 0 && colour < 6) ? colour : 4;
-		b.r = k_rgb[c][0]; b.g = k_rgb[c][1]; b.b = k_rgb[c][2];
-		radar::setBlip(blipHandle - 1, b.x, b.y, "", b.r, b.g, b.b);
+		if ((unsigned)colour < 6) {
+			b->colour = {k_rgb[colour][0], k_rgb[colour][1], k_rgb[colour][2], 255};
+		} else {
+			const uint32_t rgba = (uint32_t)colour;
+			b->colour = {(uint8_t)(rgba >> 24), (uint8_t)(rgba >> 16), (uint8_t)(rgba >> 8), (uint8_t)rgba};
+		}
+		++radar::script().version;
 	}
 };
 
 static DsHost s_host;
 static scm::Vm s_vm;
 
-bool controlOn() { return s_controlOn; }
+bool controlOn() { return !s_vm.rules().playerRemoved && !s_vm.tripBusy() && !s_host.inCrane() && !s_vm.activePanel() && s_host.playerControlOn(); }
 
 void clearMissionUi() {
-	for (int i = 0; i < MAX_SCRIPT_BLIPS; ++i)
-		if (s_blips[i].used) s_host.removeBlip(i + 1);
+	audio::stopBeat();
+	cutscene::clearAppends();
+	scriptsprites::commands.clear();
+	radar::script().reset();
+	s_locationCount = 0;
 	for (auto& sp : s_spheres) sp.used = false;
 	s_host.clearPrints();
 	s_host.setPlayerControl(true);
 }
 
 static void clearRuntime() {
+	s_host.rumbleStrength=0;
+	cj::syncPlayerModel(0);
+	audio::stopBeat();
+	cutscene::clearAppends();
+	world::resetIpls();
+	pedmodel::resetAnimations();
+	s_garages.reset();
+	cutscene::clearSkip();
+	s_host.releaseMounts();
+	player::clearRecovery();
+	scriptsprites::commands.clear();
+	for (int i = 0; i < MAX_SCRIPT_CARS; ++i) s_host.stopPlayback(i + 1, false);
+	s_recordings.reset(s_host);
+	entryexits::resetScriptFlags();
+	cj::scriptTrack().stop();
+	for (int i = 0; i < MAX_SCRIPT_PEDS; ++i)
+		if (auto* t = s_host.track(100 + i)) t->stop();
+	animstore::clearScriptBlocks();
+	peddata::resetScriptZones();
 	pedmodel::clearSpecialNames();
-	for (int i = 0; i < MAX_SCRIPT_BLIPS; i++)
-		if (s_blips[i].used) radar::clearBlip(i);
+	radar::script().reset();
+	s_host.endRemote();
 	for (int& c : s_cars) c = -1;
+	for (auto& ref : s_refs) ref=CarRef::Mission;
 	memset(s_peds, 0, sizeof s_peds);
-	memset(s_objs, 0, sizeof s_objs);
-	memset(s_pickups, 0, sizeof s_pickups);
-	memset(s_spheres, 0, sizeof s_spheres);
-	memset(s_carGens, 0, sizeof s_carGens);
-	memset(s_blips, 0, sizeof s_blips);
+	for (int i=1; i<=scm::ObjectPool::Capacity; ++i) s_host.releaseObjectClip(i);
+	memset(&s_host.objects, 0, sizeof s_host.objects);
+	world::syncObjects();
+	s_host.pickups.reset();
+	s_nearCount = 0;
+	s_promptUntil = 0;
+	s_prompt[0] = 0;
+	s_locationCount = 0;
+	for (auto& sp:s_spheres) sp={};
+	s_generatorCheck = timing::vblanks();
+	for (auto& g:s_carGens) g={};
+	audiozones::reset();
+	aeradio::setFavourite(-1);
 	memset(s_intStats, 0, sizeof s_intStats);
 	memset(s_floatStats, 0, sizeof s_floatStats);
 	s_text[0] = '\0';
 	s_textUntil = 0;
 	s_lastVbl = timing::vblanks();
-	s_controlOn = true;
+	s_host.setPlayerControl(true);
 	s_sceneState = SceneState::Idle;
 }
 
@@ -860,6 +4267,10 @@ bool resetForLoad(bool hasGlobals) {
 
 bool init() {
 	shutdown();
+	if (!isDSiMode()) {
+		if (!peripheralSlot2IsDetected()) peripheralSlot2Init(SLOT2_PERIPHERAL_RUMBLE_PAK);
+		s_host.rumblePak=isRumbleInserted() && rumbleIsEdgeActivated();
+	}
 	s_vm.setHost(&s_host);
 	const bool ok = s_vm.openFile("game:/data/script/main.scm");
 	if (ok) {
@@ -884,8 +4295,365 @@ bool startCampaign() {
 void sceneTransitionDone() { s_sceneState = SceneState::Idle; }
 
 void shutdown() {
+	s_host.pickups.indexed = false;
 	clearRuntime();
 	s_vm.shutdown();
+}
+
+// Cutscenes and population resets can recycle a world slot outside DELETE_CHAR.
+void actorRemoved(int worldPed) {
+	for (int i = 0; i < MAX_SCRIPT_PEDS; ++i) {
+		auto& p = s_peds[i];
+		if (!p.used || p.worldPed != worldPed) continue;
+		const int slot = s_vm.groups().entries[0].slot(100 + i);
+		if (slot >= 0) {
+			float heading, hp;
+			if (peds::getScriptPed(worldPed, p.x, p.y, p.z, heading, hp)) p.health = (int)hp;
+			p.restoring = p.health > 0;
+			p.car = p.waitingCar = 0;
+			p.stage = Stage::None;
+			p.groupRide = false;
+		}
+		p.worldPed = -1;
+		if (p.recruited && !p.restoring) {
+			s_host.forgetThreat(100 + i);
+			vm().conversationActorRemoved(100 + i);
+			vm().entityRemoved(scm::Parent::Char, 100 + i);
+			s_host.objects.detachChildren(scm::Parent::Char, 100 + i);
+			s_vm.groups().detach(100 + i);
+			p.used = false;
+		}
+	}
+}
+
+// R + Y on foot toggles a nearby Grove member without spawning a duplicate.
+void toggleRecruit() {
+	const int idx = peds::nearbyRecruit();
+	if (idx < 0) return;
+	int freeSlot = -1;
+	for (int i = 0; i < MAX_SCRIPT_PEDS; ++i) {
+		const auto& p = s_peds[i];
+		if (p.used && p.recruited && p.worldPed == idx) {
+			s_host.releaseChar(100 + i);
+			sfx::select_();
+			return;
+		}
+		if (!p.used) freeSlot = i;
+	}
+	auto& groups = s_vm.groups();
+	peds::Info info{};
+	if (!groups.recruitment || groups.entries[0].size() >= groups.recruitLimit(s_host.totalRespect()) || freeSlot < 0 ||
+	    !peds::info(idx, info) || !groups.assign(0, 100 + freeSlot, false)) return;
+	auto& p = s_peds[freeSlot];
+	p = {};
+	p.used = p.recruited = true;
+	p.worldPed = idx;
+	p.modelId = info.modelId;
+	p.pedType = info.pedType;
+	p.x = info.x; p.y = info.y; p.z = info.z;
+	p.health = (int)info.health;
+	p.animGroup = -1;
+	peds::bindScriptActor(idx, p.pedType, &p.attitudes, &p.state);
+	sfx::select_();
+}
+
+bool objectIgnoresVehicle(int object, int vehicle) {
+	const auto* o = s_host.objects.get(object);
+	return o && o->ignoredCar > 0 && o->ignoredCar <= MAX_SCRIPT_CARS && s_cars[o->ignoredCar-1] == vehicle;
+}
+
+static int scriptCar(int id) {
+	if (id >= 0)
+		for (int i = 0; i < MAX_SCRIPT_CARS; ++i)
+			if (s_cars[i] == id) return i + 1;
+	return 0;
+}
+
+static int scriptActor(int ped) {
+	if (ped >= 0)
+		for (int i = 0; i < MAX_SCRIPT_PEDS; ++i)
+			if (s_peds[i].used && s_peds[i].worldPed == ped) return 100 + i;
+	return 0;
+}
+
+void carDamaged(int vehicle, int sourceCar, bool byPlayer, int cause) {
+	if (auto* v=veh::get(vehicle))
+		v->playerCausePlusOne=byPlayer && unsigned(cause)<=scm::Fall ? cause+1 : 0;
+	const int victim = scriptCar(vehicle);
+	if (!victim) return;
+	s_vm.damage.setCause(scm::Parent::Car, victim, cause);
+	s_vm.damage.record(scm::Parent::Car, victim, byPlayer ? scm::Parent::Char : scm::Parent::Car,
+	                   byPlayer ? 1 : scriptCar(sourceCar));
+}
+
+void pedDamaged(int ped, int sourcePed, int sourceCar, bool byPlayer, int cause) {
+	const int victim = ped < 0 ? 1 : scriptActor(ped);
+	if (!victim) return;
+	// A driver can be responsible for a crime, but the contact entity is the car.
+	s_vm.damage.setCause(scm::Parent::Char, victim, cause);
+	s_vm.damage.record(scm::Parent::Char, victim, sourceCar >= 0 ? scm::Parent::Car : scm::Parent::Char,
+	                   sourceCar >= 0 ? scriptCar(sourceCar) : byPlayer ? 1 : scriptActor(sourcePed));
+}
+
+void vehicleRemoved(int id) {
+	s_vm.effects.forgetVehicle(id);
+	if (player::aimLock().vehicle==id) player::clearAimLock();
+	for (auto& cg : s_carGens) {
+		if (!cg.used || cg.spawnedVeh != id) continue;
+		if (cg.oneShot) { cg={}; break; }
+		cg.spawnedVeh = -1;
+		const auto& g = cg.spec;
+		uint32_t delay = g.minDelay;
+		if (g.maxDelay > g.minDelay) delay += rand() % (g.maxDelay - g.minDelay + 1);
+		cg.readyAt = timing::vblanks() + (delay * 60 + 999) / 1000;
+		break;
+	}
+	if (s_garages.serviced == id) s_garages.serviced = -1;
+	for (int i = 0; i < MAX_SCRIPT_CARS; ++i) {
+		if (s_cars[i] != id) continue;
+		s_host.forgetRemote(i+1);
+		radar::script().detach(Radar::Car, i+1);
+		vm().entityRemoved(scm::Parent::Car, i + 1);
+		s_host.objects.detachChildren(scm::Parent::Car, i + 1);
+		s_tracks[i].stop();
+		s_host.clearPassengers(i + 1);
+		s_cars[i] = -1;
+		s_refs[i] = CarRef::Mission;
+	}
+}
+
+static int playerRide() {
+	if (!player::driving()) return 0;
+	const int id = player::vehicleId();
+	const auto* v = veh::get(id);
+	if (!v || veh::isRemote(v->modelId) ||
+	    (v->type != vehdata::VEH_CAR && v->type != vehdata::VEH_MTRUCK)) return 0;
+	return s_host.carUsing(1);
+}
+
+static void groupRide(ScriptPed& p, int actor, int car, int ms) {
+	if (p.declinedCar != car) p.declinedCar = 0;
+	if (p.groupRide && p.car) {
+		const auto* v = veh::get(s_cars[p.car - 1]);
+		if (!v) { s_host.detach(p); return; }
+		// Don't keep chasing a departing car or get out of a moving one.
+		if (p.stage == Stage::Walk && fabsf(v->speedFwd) >= 0.04f) {
+			s_host.detach(p);
+			p.retryMs = 500;
+		} else if (p.car != car && (p.stage != Stage::Seated || fabsf(v->speedFwd) < 0.04f)) {
+			s_host.taskLeaveCar(actor, p.car);
+			p.declinedCar = 0;
+		}
+		return;
+	}
+	if (p.retryMs > 0) { p.retryMs -= ms; return; }
+	if (!car || p.declinedCar == car || p.car || p.waitingCar || p.hasGoal || p.trip != Trip::None ||
+	    p.worldPed < 0 || world::area() || s_host.isCarDead(car)) return;
+	const auto* v = veh::get(s_cars[car - 1]);
+	if (!vehmdl::ready(v->model) || fabsf(v->speedFwd) >= 0.04f || v->up[2] < 0.5f ||
+	    (v->type != vehdata::VEH_CAR && v->type != vehdata::VEH_MTRUCK) ||
+	    !peds::canBoardWithGroup(p.worldPed, v->pos)) return;
+	p.approachMode = 0;
+	p.retryMs = 1000;
+	s_host.requestSeat(actor, car, 10000, -1, false, true);
+}
+
+static bool restoreActorModel(ScriptPed& p, int slot, int ms) {
+	if (!p.restoring || p.worldPed >= 0) return true;
+	if (p.retryMs > 0) { p.retryMs -= ms; return false; }
+	const int index = peddata::findModel(p.modelId);
+	if (index < 0) return false;
+	const int model = pedmodel::find(index);
+	if (model < 0) {
+		int h = pedmodel::request(index);
+		if (h < 0 && peds::freePopulationModel()) h = pedmodel::request(index);
+		if (h >= 0) pedmodel::release(h);
+		p.retryMs = 250;
+		return false;
+	}
+	if (!pedmodel::ready(model)) return false;
+	if (slot >= 0) DsHost::placeFollower(p, slot);
+	p.worldPed = peds::spawnReadyScriptPed(p.modelId, p.x, p.y, p.z);
+	if (p.worldPed < 0) { p.retryMs = 250; return false; }
+	p.restoring = false;
+	DsHost::restoreActor(p);
+	peds::setScriptPedHeading(p.worldPed, p.heading * DEG_TO_RAD);
+	return true;
+}
+
+// The ordinary VM tick is paused during the fade. Move the retained actors
+// when the destination has a floor, before its first visible frame.
+void warpGroup(int fromArea) {
+	const auto& groups = s_vm.groups();
+	for (int slot = 0; slot < scm::Groups::Capacity; ++slot) {
+		const int actor = groups.entries[0].members[slot];
+		if (actor < 100 || !s_host.doesCharExist(actor)) continue;
+		auto& p = s_peds[actor - 100];
+		if (p.area != fromArea || p.hidden || p.car || p.health <= 0) continue;
+		if (world::area() && groups.waiting && !(p.rules.flags & scm::EntityRules::IgnoreOrders)) continue;
+		DsHost::placeFollower(p, slot);
+	}
+}
+
+static bool syncGroup(ScriptPed& p, int actor, int ms) {
+	auto& groups = s_vm.groups();
+	int leader = -1, slot = -1, car = 0;
+	bool wait = false, singleFile = false;
+	for (const auto& group : groups.entries) {
+		if (!group.used || !group.leader) continue;
+		slot = group.slot(actor);
+		if (slot < 0) continue;
+		singleFile = group.allocator == 1;
+		if (group.leader == 1) {
+			leader = -2;
+			wait = groups.waiting && !(p.rules.flags & scm::EntityRules::IgnoreOrders);
+			if (p.hidden) return false;
+			if (p.area != world::area() || !restoreActorModel(p, slot, ms)) return false;
+			if (!wait && !group.noBoarding) car = playerRide();
+		} else if (group.leader >= 100 && s_host.doesCharExist(group.leader)) {
+			const auto& driver = s_peds[group.leader - 100];
+			leader = driver.worldPed;
+			if (!group.noBoarding && driver.stage == Stage::Seated && driver.seat == peds::DRIVER_SEAT)
+				car = driver.car;
+		}
+		if (group.separation > 0 && !(p.rules.flags & scm::EntityRules::NeverLeave)) {
+			float x, y, z, lx, ly, lz;
+			if (s_host.getCharPos(actor, x, y, z) && s_host.getCharPos(group.leader, lx, ly, lz)) {
+				const float dx = x - lx, dy = y - ly, dz = z - lz;
+				if (dx * dx + dy * dy + dz * dz > group.separation * group.separation) {
+					groups.detach(actor);
+					slot = leader = -1;
+					car = 0;
+				}
+			}
+		}
+		break;
+	}
+	if (p.recruited && (slot < 0 || s_host.isCharDead(actor))) {
+		s_host.releaseChar(actor);
+		return false;
+	}
+	if (p.hidden && slot < 0) {
+		p.hidden = false;
+		if (p.worldPed >= 0) peds::setGroupArea(p.worldPed, p.area, p.x, p.y, p.z);
+	}
+	if (p.worldPed >= 0) {
+		// Keep the actor's individual policy intact when entering or leaving a group.
+		int decision = p.decision;
+		auto reaction = p.reaction;
+		for (const auto& group : groups.entries) {
+			if (!group.used || !group.decision || (group.leader != actor && group.slot(actor) < 0)) continue;
+			if (s_vm.groupReaction(group.decision,reaction)) decision = group.decision;
+			break;
+		}
+		peds::setScriptReaction(p.worldPed,decision,reaction);
+	}
+	if (p.worldPed >= 0) peds::setGroupLeader(p.worldPed, leader, leader == -1 ? -1 : slot, wait, singleFile);
+	if (slot >= 0 || p.groupRide) groupRide(p, actor, car, ms);
+	return true;
+}
+
+static bool inViewfinder(const Pool::Point& p) {
+	const auto view = s_host.gameCamera();
+	const float d[] = {p.x-view.eye[0], p.y-view.eye[1], p.z-view.eye[2]};
+	float dot = 0, length = 0, distance = 0;
+	for (int k = 0; k < 3; ++k) {
+		const float axis = view.target[k]-view.eye[k];
+		length += axis*axis;
+		distance += d[k]*d[k];
+		dot += axis*d[k];
+	}
+	return dot > 0 && distance < 150*150 && dot*dot >= .96f*length*distance;
+}
+
+static void updatePickups(uint32_t vb) {
+	auto& pool = s_host.pickups;
+	auto& cj = player::g;
+	static uint32_t last, revision;
+	static int area = -1;
+	const auto now = player::gameMinutesPassed();
+	if ((int32_t)(vb-s_promptUntil) >= 0) s_prompt[0] = 0;
+	// CPickups::Update. Share a local list between collection and rendering.
+	if (vb-last >= 12 || area != world::area() || revision != pool.revision) {
+		last = vb;
+		area = world::area();
+		revision = pool.revision;
+		s_nearCount = 0;
+		for (int i = 0; i < Pool::Capacity; ++i) {
+			const auto& p = pool.points[i];
+			if (!p.live()) continue;
+			if (p.kind == Pool::Cash) {
+				const auto& e = pool.extra[i-Pool::Stock];
+				if (!e.type && now-e.minute >= 30) { s_host.removePickup(i+1); continue; }
+			}
+			if (p.kind == Pool::Income && (p.area != area || !p.near(cj.x,cj.y,cj.z,1.6f)))
+				pool.extra[i-Pool::Stock].inside = false;
+			const float range = p.kind == Pool::Snapshot ? 170 : 65;
+			if (p.area == area && fabsf(p.x-cj.x) < range && fabsf(p.y-cj.y) < range)
+				s_nearby[s_nearCount++] = i;
+		}
+	}
+	if (cj.health <= 0 || !controlOn()) return;
+	bool photo = cj.weaponType == player::WEAPON_CAMERA && cj.aiming && (input::get().frameDown & input::PRIMARY);
+	if (photo) s_vm.takePhoto();
+	bool buy = player::vehicleId() < 0 && (input::get().frameDown & input::INTERACT);
+	for (int j = 0; j < s_nearCount; ++j) {
+		const int i = s_nearby[j];
+		auto& p = pool.points[i];
+		if (!p.live()) continue;
+		auto* e = i >= Pool::Stock ? &pool.extra[i-Pool::Stock] : nullptr;
+		if (p.kind == Pool::Income) pool.accrue(i, now);
+		if (p.kind == Pool::Snapshot) {
+			if (!photo || !inViewfinder(p)) continue;
+			photo = false;
+		} else if (!p.near(cj.x,cj.y,cj.z,1.6f)) {
+			if (p.kind == Pool::Income) e->inside = false;
+			continue;
+		}
+		int reward = 0;
+		if (p.kind == Pool::Locked) {
+			const char* text = e && e->key[0] ? (const char*)TheText.get(e->key) : nullptr;
+			snprintf(s_prompt, sizeof s_prompt, "%s", text && strcmp(text, "MISSING") ? text : "NOT FOR SALE");
+			continue;
+		} else if (p.kind == Pool::Sale) {
+			if (player::vehicleId() >= 0) continue;
+			if (!buy || !pool.buy(i, cj.money)) {
+				snprintf(s_prompt, sizeof s_prompt, cj.money < pool.price(i) ? "NEED $%d" : "Y BUY $%d", pool.price(i));
+				continue;
+			}
+			snprintf(s_prompt, sizeof s_prompt, "PROPERTY PURCHASED");
+			s_promptUntil = vb+120;
+			buy = false;
+		} else if (p.kind == Pool::Income) {
+			if (!e->amount || e->inside) continue;
+			reward = e->amount;
+			e->amount = 0;
+			e->inside = e->notified = true;
+		} else if (p.kind == Pool::Cash) reward = e->amount;
+		else if (p.kind >= Pool::Horseshoe) reward = 100;
+		else if (e->model == 1240) cj.health = cj.maxHealth;
+		else if (e->model == 1242) cj.armour = cj.maxArmour;
+		else if (e->model == 1212) reward = e->amount > 0 ? e->amount : 100;
+		else {
+			const int wep = scm::Inventory::fromModel(e->model);
+			if (wep > 0) player::giveWeapon(wep, e->amount > 0 ? e->amount : 30);
+		}
+		if (reward > 0) cj.money = reward > 99999999-cj.money ? 99999999 : cj.money+reward;
+		if (p.kind != Pool::Income) {
+			p.collected = true;
+			if (e && e->deathDrop) p.removed=true;
+			if (p.kind >= Pool::Horseshoe && i < Pool::Stock) {
+				const int start = (p.kind-Pool::Horseshoe)*Pool::PerSet;
+				int count = 0;
+				for (int k = 0; k < Pool::PerSet; ++k) count += pool.points[start+k].collected;
+				const char* name = p.kind == Pool::Horseshoe ? "HORSESHOES" : p.kind == Pool::Snapshot ? "SNAPSHOTS" : "OYSTERS";
+				snprintf(s_prompt, sizeof s_prompt, "%s %d/%d", name, count, Pool::PerSet);
+				s_promptUntil = vb+120;
+			}
+			radar::script().detach(Radar::Pickup, i+1);
+		}
+		sfx::select_();
+	}
 }
 
 void update() {
@@ -894,18 +4662,88 @@ void update() {
 	uint32_t dv = vb - s_lastVbl;
 	if (dv > 6) dv = 6;
 	s_lastVbl = vb;
+	dv=s_vm.presentation().scaled(scm::Presentation::Scripts,dv);
 	const uint32_t dtMs = dv * 1000 / 60;
+	// Interior frames skip veh::update, so exterior holds cannot tick there.
+	if (world::area()) {
+		for (int id : s_cars) if (auto* v = veh::get(id)) v->collisionLoad.frames = 0;
+	}
+	s_host.updateRemote();
+	s_host.bikeImpacts();
+	s_host.updateRecordings(dtMs);
+	s_host.updateFlights(dtMs);
 	if (s_text[0] && (int32_t)(vb - s_textUntil) >= 0) s_text[0] = '\0';
 
 	// Advance script NPC walk goals
 	const float dtSec = (float)dv / 60.0f;
 	for (ScriptPed& p : s_peds) {
 		if (!p.used) continue;
-		if (p.waitingCar || p.car) {
-			s_host.updatePassenger(p, 100 + (int)(&p - s_peds), dv, dtMs);
+		const int actor = 100 + (int)(&p - s_peds);
+		if (p.state.retiring) {
+			float x,y,z;
+			if (dtMs >= 500u-p.state.fadeMs || p.area != world::area() || p.worldPed < 0 || p.state.invisible ||
+			    !s_host.getCharPos(actor,x,y,z) || !peds::visible(x,y,z+1.f,1.2f)) {
+				s_host.deleteChar(actor);
+				continue;
+			}
+			p.state.fadeMs += dtMs;
+		}
+		if (p.collisionLoad.frames) {
+			p.collisionLoad.tick(!p.car && !p.hidden && p.area == world::area() && col::pendingAt(p.x, p.y));
+			if (!p.collisionLoad.frames) s_host.freezeChar(actor, p.frozen);
+		}
+		if (s_host.mountFor(actor)) continue;
+		if (!syncGroup(p, actor, dtMs) || p.area != world::area() || p.hidden) continue;
+		if (s_host.updateDrowning(p, actor, dv)) continue;
+		if (p.area && p.worldPed < 0 && !p.car && p.health > 0) {
+			p.restoring = true;
+			restoreActorModel(p, -1, dtMs);
+		}
+		if (p.held() && !p.car) continue;
+		if (p.waitingCar || p.car || p.trip != Trip::None) {
+			s_host.updatePassenger(p, actor, dv, dtMs);
+			s_host.updateTrip(p, actor, dtMs);
+			if (p.driveBy) s_host.updateAimOrder(p,actor,dtMs);
 			if (p.car || p.waitingCar) continue;
 		}
 		if (!p.hasGoal || p.health <= 0) continue;
+		if (scm::AimOrder::handles(p.goalCommand)) {
+			s_host.updateAimOrder(p,actor,dtMs);
+			continue;
+		}
+		if (p.goalCommand == 0x0635 || p.goalCommand == 0x0668 ||
+		    p.goalCommand == 0x05C9 || (p.goalCommand>=0x05D9 && p.goalCommand<=0x05DD) ||
+		    p.goalCommand==0x06E4 || p.goalCommand==0x0772 || p.goalCommand==0x0850 || p.goalCommand==0x0859 ||
+		    p.goalCommand==0x0751 || p.goalCommand == 0x06A8) {
+			s_host.updateFootTask(p, actor, dtMs);
+			continue;
+		}
+		if (p.goalCommand==0x0A2E) {
+			float x,y,z;
+			if (!s_host.getCharPos(actor,x,y,z) ||
+			    (x-p.gx)*(x-p.gx)+(y-p.gy)*(y-p.gy)<=p.fleeRadius*p.fleeRadius) {
+				s_host.taskStand(actor,0);
+				continue;
+			}
+		}
+		if (p.goalTimeout >= 0) {
+			p.goalTimeout -= (int)dtMs;
+			if (p.goalTimeout <= 0) {
+				p.hasGoal = false;
+				if (p.worldPed >= 0 && peds::scriptWalking(p.worldPed)) peds::clearScriptPedTasks(p.worldPed);
+				continue;
+			}
+		}
+		if (p.worldPed >= 0) {
+			// Resident actors move through peds::taskStep and collision. Never
+			// finish a blocked walk using the off-world position estimate.
+			float heading, health;
+			if (peds::getScriptPed(p.worldPed, p.x, p.y, p.z, heading, health)) {
+				p.heading = heading * RAD_TO_DEG; p.health = (int)health;
+				p.hasGoal = peds::scriptWalking(p.worldPed);
+			} else p.hasGoal = false;
+			continue;
+		}
 		const float dx = p.gx - p.x, dy = p.gy - p.y;
 		const float d = sqrtf(dx * dx + dy * dy);
 		if (d < 0.4f) { p.hasGoal = false; continue; }
@@ -915,54 +4753,123 @@ void update() {
 		p.heading = atan2f(-dx, dy) * RAD_TO_DEG;
 	}
 
-	// Script pickup collection (health, armour, cash, weapons)
-	for (ScriptPickup& pk : s_pickups) {
-		if (!pk.used || pk.collected) continue;
-		const float dx = player::g.x - pk.x, dy = player::g.y - pk.y, dz = player::g.z - pk.z;
-		if (dx * dx + dy * dy < 1.6f * 1.6f && fabsf(dz) < 2.2f) {
-			pk.collected = true;
-			sfx::select_();
-			if (pk.modelId == 1240) player::g.health = player::g.maxHealth;
-			else if (pk.modelId == 1242) player::g.armour = player::g.maxArmour;
-			else if (pk.modelId == 1212) player::g.money += (pk.ammo > 0 ? pk.ammo : 100);
-			else {
-				const int wep = pickupModelToWeapon(pk.modelId);
-				if (wep > 0) player::giveWeapon(wep, pk.ammo > 0 ? pk.ammo : 30);
-			}
+	for (int i = 0; i < MAX_SCRIPT_CARS; ++i) {
+		if (s_refs[i]!=CarRef::Ride || s_cars[i] == player::vehicleId()) continue;
+		bool occupied = false;
+		for (const auto& p : s_peds)
+			if (p.used && (p.car == i + 1 || p.waitingCar == i + 1)) { occupied = true; break; }
+		if (!occupied && s_host.mounted)
+			for (const auto& m : s_host.mounts)
+				if (m.kind == scm::Parent::Car && m.handle == i + 1) { occupied = true; break; }
+		if (!occupied) s_host.releaseCar(i + 1);
+	}
+
+	updatePickups(vb);
+
+	// CTheCarGenerators::Process. A frame can cross a 32-vblank boundary.
+	if (!world::area() && vb - s_generatorCheck >= 32) {
+		s_generatorCheck = vb;
+		const int count = veh::count();
+		for (auto& cg : s_carGens) {
+			if (!cg.used || !cg.remaining || cg.spawnedVeh >= 0 || (int32_t)(vb - cg.readyAt) < 0) continue;
+			const auto& g = cg.spec;
+			if (count >= veh::MAX - (g.forceSpawn ? 1 : 2)) continue;
+			const float dx = player::g.x - g.x, dy = player::g.y - g.y;
+			const float d2 = dx * dx + dy * dy;
+			if (d2 > 38.f * 38.f || d2 < 6.f * 6.f) continue;
+			const int vid = veh::spawnGenerated(g);
+			if (vid < 0) continue;
+			cg.spawnedVeh = (int8_t)vid;
+			if (cg.remaining < 101) --cg.remaining;
+			break;
 		}
 	}
 
-	// Spawn active parked cars from SCM car generators when CJ approaches within 38 m
-	if (world::area() == 0 && (vb & 31) == 0 && veh::count() < veh::MAX - 2) {
-		for (ScriptCarGen& cg : s_carGens) {
-			if (!cg.used || !cg.active || cg.spawnedVeh >= 0) continue;
-			const float dx = player::g.x - cg.x, dy = player::g.y - cg.y;
-			if (dx * dx + dy * dy > 38.0f * 38.0f || dx * dx + dy * dy < 6.0f * 6.0f) continue;
-			const int idx = cg.modelId > 0 ? vehdata::findModel(cg.modelId) : -1;
-			if (idx >= 0) {
-				const int vid = veh::spawn(idx, cg.x, cg.y, cg.z + 0.5f, cg.heading * DEG_TO_RAD);
-				if (vid >= 0) { cg.spawnedVeh = (int8_t)vid; break; }
+	// Sweep moving prop origins against the nearby world. Only stationary
+	// props join the COL list, so the sweep cannot hit its own model.
+	for (auto& o : s_host.objects.slots) {
+		if (!o.used || !o.health || o.frozen || o.locked || o.parent != scm::Parent::None || !dv ||
+		    (o.area != world::area() && o.area != 13)) continue;
+		if (o.door) {
+			if (o.collision && s_host.objectBlocked(int(&o-s_host.objects.slots)+1,o)) {
+				o.rotate(0,0,o.heading+90.f);
+				o.door=false;
 			}
+			continue;
 		}
+		if (!o.dynamic) continue;
+		o.turn(dtSec);
+		o.velocity[2] -= 9.81f * dtSec;
+		float dest[3];
+		for (int i = 0; i < 3; ++i) dest[i] = o.pos[i] + dtSec * o.velocity[i];
+		col::Hit hit;
+		if (o.collision && s_vm.rules().table.roll(o.model,world::area(),o.pos,dest,o.velocity,dtSec)) {
+			if (fabsf(o.velocity[0])+fabsf(o.velocity[1])<.01f) {
+				memset(o.velocity,0,sizeof o.velocity);
+				o.dynamic=false;
+				o.stopTurning();
+			}
+		} else if (o.collision && col::available() && col::castSegment(o.pos, dest, hit)) {
+			o.impact(fabsf(hit.nx*o.velocity[0] + hit.ny*o.velocity[1] + hit.nz*o.velocity[2]));
+			dest[0] = hit.x + hit.nx * 0.01f;
+			dest[1] = hit.y + hit.ny * 0.01f;
+			dest[2] = hit.z + hit.nz * 0.01f;
+			memset(o.velocity, 0, sizeof o.velocity);
+			o.dynamic = false;
+			o.stopTurning();
+		}
+		memcpy(o.pos, dest, sizeof dest);
+		o.dirty = true;
 	}
 
-	// Refresh car-attached and char-attached blips
-	for (int i = 0; i < MAX_SCRIPT_BLIPS; i++) {
-		BlipSlot& b = s_blips[i];
-		if (!b.used) continue;
-		float x = 0, y = 0, z = 0;
-		if (b.carHandle && s_host.getCarPos(b.carHandle, x, y, z)) {
-			b.x = x; b.y = y;
-			radar::setBlip(i, x, y, "", b.r, b.g, b.b);
-		} else if (b.charHandle && s_host.getCharPos(b.charHandle, x, y, z)) {
-			b.x = x; b.y = y;
-			radar::setBlip(i, x, y, "", b.r, b.g, b.b);
-		}
-	}
+	animstore::serviceScriptBlocks();
+	s_locationCount = 0;
+	if (!world::area()) s_vm.wanderMarks.resolve(player::g.x,player::g.y,[](float x,float y,float z) {
+		return peddata::nearestNode(x,y,z,40.f);
+	});
+	// Sample the actual driven vehicle, including ambient cars without SCM handles.
+	const int driven=player::driving() && !world::area() ? player::vehicleId() : -1;
+	const auto* vehicle=driven>=0 ? veh::get(driven) : nullptr;
+	if (vehicle && (vehicle->cls==veh::CLS_BIKE || vehicle->cls==veh::CLS_AUTOMOBILE) &&
+	    vehicle->health>0 && vehicle->up[2]>.25f) {
+		unsigned contacts=0;
+		for (int i=0;i<4;++i) if (vehicle->susp[i]<1.f) contacts|=1u<<i;
+		s_vm.stunts.sample(driven,vehicle->cls==veh::CLS_BIKE,contacts,vehicle->fwd[2],
+		                   vehicle->right[2],vehicle->speedFwd,dtMs);
+	} else s_vm.stunts.active=scm::StuntStats::None;
 	s_vm.update(dtMs, 128);
+	cj::syncPlayerModel(s_vm.rules().playerModel);
+	s_host.pulsePad(vb);
+	world::syncObjects();
+
+	// Only integer position or area changes invalidate the cached radar.
+	auto& markers = radar::script();
+	markers.area = world::area();
+	for (auto& b : markers.slots) {
+		float x, y, z;
+		int level = 0;
+		const int h = b.handle;
+		if (b.target == Radar::Car) {
+			if (!s_host.getCarPos(h, x, y, z)) continue;
+			level = veh::get(s_cars[h-1])->area;
+		} else if (b.target == Radar::Char) {
+			if (!s_host.getCharPos(h, x, y, z)) continue;
+			level = h == 1 ? markers.area : s_peds[h-100].area;
+		} else if (b.target == Radar::Object) {
+			if (!s_host.getObjectPos(h, x, y, z)) continue;
+			level = s_host.objects.get(h)->area;
+		} else continue;
+		if ((int)b.x != (int)x || (int)b.y != (int)y || b.area != level) ++markers.version;
+		b.x = x; b.y = y; b.z = z; b.area = level;
+	}
 }
 
-static void drawRing(float cx, float cy, float cz, float r, float h, u16 col, int alpha, int id) {
+void drawOverlay() {
+	if (!cutscene::active()) scriptsprites::draw(s_vm.fade(),s_vm.rules(),s_vm.visibility().crosshair);
+}
+
+static void drawRing(float cx, float cy, float cz, float r, float h, u16 col, int alpha, int id,
+                     float dirX=0, float dirZ=0) {
 	glPushMatrix();
 	glTranslatef(cx, cy, cz);
 	glDisable(GL_TEXTURE_2D);
@@ -981,29 +4888,162 @@ static void drawRing(float cx, float cy, float cz, float r, float h, u16 col, in
 		glVertex3v16(floattov16(x0), floattov16(h), floattov16(z0));
 	}
 	glEnd();
+	if (dirX!=0 || dirZ!=0) {
+		const float x=dirX*r*.85f, z=dirZ*r*.85f;
+		const v16 y=floattov16(h*.6f);
+		glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(id & 63));
+		glColor(RGB15(31,27,4));
+		glBegin(GL_TRIANGLES);
+		glVertex3v16(floattov16(x),y,floattov16(z));
+		glVertex3v16(floattov16(-.5f*x+.45f*z),y,floattov16(-.5f*z-.45f*x));
+		glVertex3v16(floattov16(-.5f*x-.45f*z),y,floattov16(-.5f*z+.45f*x));
+		glEnd();
+	}
 	glEnable(GL_TEXTURE_2D);
 	glPopMatrix(1);
 }
 
+// Eight-sided tapered beam. Scale relative coordinates into GX v16 range.
+static void drawSearchlights(float ox,float oy,float oz) {
+	using Point=scm::Searchlights::Point;
+	static constexpr float ring[8][2]={
+		{1,0},{.7071f,.7071f},{0,1},{-.7071f,.7071f},
+		{-1,0},{-.7071f,-.7071f},{0,-1},{.7071f,-.7071f}
+	};
+	int id=37;
+	for (const auto& l:s_vm.searchlights.slots) {
+		if (!l.handle || (l.area!=13 && l.area!=world::area())) continue;
+		const Point axis=l.end()-l.origin, offset=l.origin-Point{ox,oy,oz};
+		const float len2=axis.dot(axis);
+		if (len2<.0001f || len2>320.f*320.f || offset.dot(offset)>360.f*360.f) continue;
+		int polys,verts;
+		glGetInt(GL_GET_POLYGON_RAM_COUNT,&polys);
+		glGetInt(GL_GET_VERTEX_RAM_COUNT,&verts);
+		if (polys>2016 || verts>6000) break;
+		const Point n=axis*(1.f/sqrtf(len2));
+		Point u=fabsf(n.z)<.95f ? Point{-n.y,n.x,0} : Point{0,-n.z,n.y};
+		u=u*(1.f/sqrtf(u.dot(u)));
+		const Point v{n.y*u.z-n.z*u.y,n.z*u.x-n.x*u.z,n.x*u.y-n.y*u.x};
+		Point start[8],end[8];
+		for (int i=0; i<8; ++i) {
+			const Point radial=u*ring[i][0]+v*ring[i][1];
+			start[i]=radial*l.nearRadius;
+			end[i]=axis+radial*l.endRadius();
+		}
+		auto vertex=[](Point p) {
+			glVertex3v16(floattov16(p.x/64.f),floattov16(p.z/64.f),floattov16(-p.y/64.f));
+		};
+		glPushMatrix();
+		video::setBlend(true);
+		glTranslatef(offset.x,offset.z,-offset.y);
+		glScalef(64,64,64);
+		glDisable(GL_TEXTURE_2D);
+		glColor(RGB15(31,31,25));
+		glPolyFmt(POLY_ALPHA(6)|POLY_CULL_NONE|POLY_ID(id++));
+		glBegin(GL_QUADS);
+		for (int i=0; i<8; ++i) {
+			const int j=(i+1)&7;
+			vertex(start[i]); vertex(start[j]); vertex(end[j]); vertex(end[i]);
+		}
+		glEnd();
+		if (l.surface) {
+			const Point centre=l.spot-l.origin+l.normal*.06f;
+			const float length=(l.aim-l.origin).dot(l.aim-l.origin);
+			const Point groundAxis=l.spot-l.origin;
+			const float radius=l.nearRadius+(l.farRadius-l.nearRadius)*sqrtf(groundAxis.dot(groundAxis)/length);
+			const float r=fminf(radius,12.f);
+			glPolyFmt(POLY_ALPHA(12)|POLY_CULL_NONE|POLY_ID(33+int(&l-s_vm.searchlights.slots)));
+			glBegin(GL_TRIANGLES);
+			for (int i=0;i<8;++i) {
+				vertex(centre);
+				for (int j=i;j<=i+1;++j) {
+					const float x=r*ring[j&7][0],y=r*ring[j&7][1];
+					const float z=-(l.normal.x*x+l.normal.y*y)/l.normal.z;
+					vertex(centre+Point{x,y,z});
+				}
+			}
+			glEnd();
+		}
+		glEnable(GL_TEXTURE_2D);
+		glPopMatrix(1);
+	}
+}
+
 void drawWorldEffects(float ox, float oy, float oz) {
+	auto rope=[&](float wx,float wy,float top,float length,bool hook) {
+		const float x=wx-ox, z=oy-wy;
+		if (length<=0 || x*x+z*z > 60*60) return;
+		glPushMatrix();
+		glTranslatef(x,top-length-oz,z);
+		glScalef(16,16,16);
+		glDisable(GL_TEXTURE_2D);
+		glPolyFmt(POLY_ALPHA(31)|POLY_CULL_NONE);
+		glBegin(GL_QUADS);
+		auto cross = [](int w, int h) {
+			glVertex3v16(-w,0,0); glVertex3v16(w,0,0);
+			glVertex3v16(w,h,0); glVertex3v16(-w,h,0);
+			glVertex3v16(0,0,-w); glVertex3v16(0,0,w);
+			glVertex3v16(0,h,w); glVertex3v16(0,h,-w);
+		};
+		glColor(RGB15(6,6,7));
+		cross(10,int(length*256));
+		glColor(RGB15(30,19,2));
+		if (hook) cross(85,64);
+		glEnd();
+		glEnable(GL_TEXTURE_2D);
+		glPopMatrix(1);
+	};
+	for (const auto& r:s_host.hoists) if (r.kind!=scm::Parent::None) rope(r.x,r.y,r.z,r.length,true);
+	for (const auto& d:s_vm.descents) if (d.actor && d.area==world::area())
+		rope(d.x,d.y,d.top,d.top-d.z,false);
+	drawSearchlights(ox,oy,oz);
 	int id = 42;
 	// Red glowing GTA SA mission spheres/cylinders
-	for (const ScriptSphere& sp : s_spheres) {
+	for (unsigned i = 0; i < MAX_SCRIPT_SPHERES + s_locationCount; ++i) {
+		const auto& sp = i < MAX_SCRIPT_SPHERES ? s_spheres[i] : s_locations[i - MAX_SCRIPT_SPHERES];
 		if (!sp.used) continue;
 		const float dx = sp.x - ox, dy = sp.z - oz, dz = -(sp.y - oy);
 		if (dx * dx + dz * dz > 60.0f * 60.0f) continue;
 		const float r = sp.radius > 3.5f ? 3.5f : sp.radius;
 		// Keep the service marker below CJ's knees in tight shop cameras.
 		const float height = entryexits::insideMissionEntrance() ? 0.18f : 1.6f;
-		drawRing(dx, dy, dz, r, height, RGB15(31, 4, 4), 16, id++);
+		drawRing(dx, dy, dz, r, height, RGB15(31, 4, 4), 16, id++,sp.dirX,sp.dirZ);
+	}
+	// Display modes 1 and 3 also request a world marker.
+	const float range=s_vm.visibility().distantMarkers ? 120.f : 45.f;
+	for (const auto& m:s_vm.userMarkers.slots) {
+		if (!m.handle || (m.area!=world::area() && m.area!=13)) continue;
+		const float dx=m.x-ox,dz=oy-m.y;
+		const float pos[]={m.x,m.y,m.z+.6f};
+		if (dx*dx+dz*dz>range*range || !s_host.sight.contains(pos,1.5f)) continue;
+		const auto c=scm::hudColour(m.colour);
+		drawRing(dx,m.z-oz,dz,.5f,1.2f,RGB15(c.r>>3,c.g>>3,c.b>>3),15,id++);
+	}
+	for (const auto& b : radar::script().slots) {
+		if (b.target == Radar::Contact && radar::script().onMission) continue;
+		if (b.target == Radar::Free || b.target == Radar::Pickup || !(b.display & 1) ||
+		    (b.area != world::area() && b.area != 13)) continue;
+		const float dx = b.x - ox, dz = oy - b.y;
+		if (dx*dx + dz*dz > range*range) continue;
+		const auto c = b.tint();
+		drawRing(dx, b.z - oz, dz, 0.8f, 1.2f, RGB15(c.r >> 3, c.g >> 3, c.b >> 3), 17, id++);
 	}
 	// Glowing pickup beacons (gold/green spinning diamond ring)
-	for (const ScriptPickup& pk : s_pickups) {
-		if (!pk.used || pk.collected) continue;
+	for (int j = 0; j < s_nearCount; ++j) {
+		const int i = s_nearby[j];
+		const auto& pk = s_host.pickups.points[i];
+		if (!pk.live() || pk.area != world::area()) continue;
+		const bool photo = pk.kind == Pool::Snapshot;
+		if (photo && player::g.weaponType != player::WEAPON_CAMERA) continue;
 		const float dx = pk.x - ox, dy = pk.z - oz + 0.5f, dz = -(pk.y - oy);
-		if (dx * dx + dz * dz > 45.0f * 45.0f) continue;
-		const u16 col = pk.modelId == 1240 ? RGB15(31, 6, 6) :
-		                pk.modelId == 1242 ? RGB15(8, 22, 31) : RGB15(10, 31, 10);
+		if (dx*dx + dz*dz > (photo ? 150*150 : 45*45)) continue;
+		const auto* e = i >= Pool::Stock ? &s_host.pickups.extra[i-Pool::Stock] : nullptr;
+		if (pk.kind == Pool::Income && !e->amount) continue;
+		const int model = e ? e->model : 0;
+		const u16 col = pk.kind == Pool::Locked || model == 1240 ? RGB15(31,6,6) :
+		                pk.kind == Pool::Oyster || model == 1242 ? RGB15(8,22,31) :
+		                pk.kind == Pool::Horseshoe ? RGB15(31,25,4) :
+		                photo ? RGB15(30,8,30) : RGB15(10,31,10);
 		drawRing(dx, dy, dz, 0.35f, 0.45f, col, 22, id++);
 	}
 	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK);
@@ -1011,7 +5051,22 @@ void drawWorldEffects(float ox, float oy, float oz) {
 
 bool ready() { return s_vm.ready(); }
 scm::Vm& vm() { return s_vm; }
+const scm::WorldRules& rules() { return s_vm.rules(); }
+
+bool driverProtected(int vehicle) {
+	for (const auto& p : s_peds)
+		if (p.used && p.car && s_cars[p.car - 1] == vehicle && p.seat == peds::DRIVER_SEAT &&
+		    p.stage == Stage::Seated && (p.rules.flags & scm::EntityRules::NoDrag)) return true;
+	return false;
+}
 scm::Host& host() { return s_host; }
+#ifdef GTASADS_SCMCHATTEST
+int activeSpeechBank() {
+	if (!s_host.voicePlaying(0)) return 0;
+	const auto* s = s_host.voices[0];
+	return s->started && s->channel >= 0 ? s->p.bank : 0;
+}
+#endif
 #ifdef GTASADS_RYDERTEST
 void passengerTrace(int handle, char* buf, int n) {
 	buf[0] = 0;
@@ -1026,7 +5081,11 @@ void passengerTrace(int handle, char* buf, int n) {
 	         (int)p.stage, p.worldPed, x, y, z, v ? v->door[veh::DOOR_RF] : 0.f, p.waitMs);
 }
 #endif
-const char* activeText() { return s_text[0] ? s_text : nullptr; }
+const char* activeText() {
+	if (s_text[0]) return s_text;
+	if (s_prompt[0]) return s_prompt;
+	return s_vm.tripOffered() ? "L + RIGHT  SKIP TRIP" : nullptr;
+}
 
 void statsLine(char* buf, int n) {
 	const scm::Stats& st = s_vm.stats();

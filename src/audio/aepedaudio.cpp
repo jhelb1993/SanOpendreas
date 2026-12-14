@@ -74,6 +74,7 @@ static void play(uint16_t bank, uint16_t id, const Pos& p, float volume, float s
 }
 
 void footstep(bool left, float volume, float speed, uint8_t surface, const Pos& p) {
+	if (!audio::enabled()) return;
 	const int16_t event = left ? ae::AE_PED_FOOTSTEP_LEFT : ae::AE_PED_FOOTSTEP_RIGHT;
 	audio::stats().footsteps++;
 	volume += ae::defaultVolume(event) + (float)ae::randInt(-3, 3);
@@ -116,6 +117,7 @@ void footstep(bool left, float volume, float speed, uint8_t surface, const Pos& 
 }
 
 void landing(bool collapse, uint8_t surface, const Pos& p) {
+	if (!audio::enabled()) return;
 	const int16_t event = collapse ? ae::AE_PED_COLLAPSE_AFTER_FALL : ae::AE_PED_LAND_ON_FEET_AFTER_FALL;
 	const float volume = ae::defaultVolume(event);
 	audio::stats().landings++;
@@ -128,6 +130,7 @@ void landing(bool collapse, uint8_t surface, const Pos& p) {
 }
 
 void swing(int weaponType, const Pos& p) {
+	if (!audio::enabled()) return;
 	// eWeaponType: fists / knuckles swish, blades ring, the rest whoosh
 	uint16_t id = ae::SND_WEAPONS_WEAPON_SWIPE;
 	audio::stats().swings++;
@@ -157,6 +160,7 @@ static const PainCtx k_pain[] = {
 static uint32_t s_lastPain[sizeof k_pain / sizeof k_pain[0]];
 
 void sayPain(Pain ctx, const Pos& p) {
+	if (!audio::enabled()) return;
 	const PainCtx& c = k_pain[ctx];
 	const uint32_t now = ae::timeMs();
 	if (s_lastPain[ctx] && now - s_lastPain[ctx] < c.repeatMs) return;
@@ -188,6 +192,7 @@ static const PainCtx k_pedPain[4][2] = {
 };
 
 void sayPedPain(bool female, PedPain ctx, const Pos& p) {
+	if (!audio::enabled()) return;
 	const PainCtx& c = k_pedPain[ctx][female ? 1 : 0];
 	const uint16_t bank = female ? ae::BANK_PAIN_A_FEMALE : ae::BANK_PAIN_A_MALE;
 	if (aesound::playing(ae::AE_UNDEFINED, aesound::OWNER_SPEECH) >= 2) return;
@@ -204,6 +209,7 @@ void sayPedPain(bool female, PedPain ctx, const Pos& p) {
 }
 
 void pedHit(const Pos& p) {
+	if (!audio::enabled()) return;
 	const uint16_t id = (uint16_t)(ae::SND_WEAPONS_BODY_PUNCH1 + ae::randInt(0, 3));
 	if (aebank::find(ae::BANK_GENRL_WEAPONS, id) < 0) return;
 	Params s;
@@ -218,6 +224,7 @@ void pedHit(const Pos& p) {
 }
 
 void bulletHitPed(const Pos& p) {
+	if (!audio::enabled()) return;
 	const uint16_t id = (uint16_t)ae::randInt(7, 9);   // BULPED1L..3L
 	if (aebank::find(ae::BANK_GENRL_BULLET_HITS, id) < 0) return;
 	Params s;

@@ -10,6 +10,15 @@
 // the ambience track manager are serviced, the pause menu pauses the mix.
 namespace audio {
 
+void preloadBeat(int id);
+void beatProximity(int offset, int& time, int& type, int& index);
+int beatStatus();
+void playBeat();
+void pauseBeat(bool paused);
+void stopBeat();
+
+bool enabled();
+void setEnabled(bool on);     // session preference shared by title and pause menus
 void init();
 bool initGameStep();          // resumable loading job, true when done
 void setGameActive(bool on);  // in game (listener + entities) vs frontend only

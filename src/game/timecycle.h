@@ -7,7 +7,7 @@
 // samples around the clock are blended for the old and the new weather, and
 // the result is blended by CWeather::InterpolationValue. All blends are 8-bit
 // integer lerps over a flat byte layout (no soft-float per field).
-// Not ported: timecycle boxes (IPL "tcyc"), extra colours (scripts),
+// Not ported: timecycle boxes (IPL "tcyc"),
 // underwater/tunnel sets, post-FX colour correction (no DS equivalent).
 namespace timecycle {
 

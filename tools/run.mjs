@@ -125,7 +125,7 @@ export async function prepare(mode, storage, env = process.env) {
             join(root, 'build/gtasads')), join(sdRoot, 'gtasads'));
     settings = setValue(settings, 'Emu', 'ConsoleType', mode === 'dsi' ? '1' : '0');
     settings = setValue(settings, 'Emu', 'ExternalBIOSEnable',
-        mode === 'dsi' || externalDS.every(Boolean) ? 'true' : 'false');
+        externalDS.every(Boolean) ? 'true' : 'false');
     settings = setValue(settings, 'DLDI', 'Enable', storage === 'sd' ? 'true' : 'false');
     settings = setValue(settings, 'DLDI', 'FolderSync', storage === 'sd' ? 'true' : 'false');
     settings = setValue(settings, 'DLDI', 'FolderPath', JSON.stringify(sdRoot));

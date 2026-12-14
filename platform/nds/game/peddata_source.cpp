@@ -1,4 +1,6 @@
+#include <strings.h>
 #include "game/peddata.h"
+#include "game/scm_rules.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +9,7 @@
 #include "assets/ds_formats.h"
 #include "hud/hud.h"
 #include "game/player.h"
+#include "game/zones.h"
 #include "mem/mem.h"
 #include "platform/timing.h"
 
@@ -28,6 +31,9 @@ static AnimGroup* s_anims;
 static ds::PedGroup* s_groups;
 static uint16_t* s_members;
 static Zone* s_zones;
+// Only the fields writable by SCM need a reset copy, never a second DPED.
+struct ZoneDefaults { uint8_t population, races, dealer, gang[10]; };
+static ZoneDefaults* s_zoneDefaults;
 static ds::PedGroup* s_carGroups;
 static uint16_t* s_carMembers;
 static int s_step;
@@ -129,6 +135,11 @@ static bool stepChunk() {
 	if (p.stage == 2 && !readAt((kind ? s_hdr.roadLinkOffset : s_hdr.linkOffset) +
 	                            p.linkFirst * sizeof(uint16_t), p.links, p.linkCount * sizeof(uint16_t)))
 		return false;
+	const auto& paths = scm_host::rules().traffic.paths;
+	for (int i = 0; i < p.cell.count; ++i) {
+		p.nodes[i].pad = p.nodes[i].flags;
+		if (paths.count) paths.apply(p.nodes[i], kind != 0);
+	}
 	*c = { p.cx, p.cy, p.cell, p.linkFirst, p.linkCount,
 	       p.cell.count * sizeof(PathNode) + p.linkCount * sizeof(uint16_t), p.nodes, p.links, true };
 	s_st.bytes += c->bytes;
@@ -155,6 +166,24 @@ static bool service(float x, float y) {
 				if (c.used && (abs(c.cx - cx) > CACHE_RADIUS || abs(c.cy - cy) > CACHE_RADIUS))
 					clearChunk(c);
 	}
+	// Prioritise requested cells inside the resident window, without
+	// displacing the player's central cells or starting a second I/O job.
+	const auto& area = scm_host::rules().pathRequest;
+	if (area.active && !s_pending.active && chunk(0,cx,cy) && chunk(1,cx,cy)) {
+		for (int dy=-CACHE_RADIUS; dy<=CACHE_RADIUS; ++dy)
+			for (int dx=-CACHE_RADIUS; dx<=CACHE_RADIUS; ++dx) {
+				const int xx=cx+dx, yy=cy+dy;
+				if (xx<0 || yy<0 || xx>=s_hdr.gridW || yy>=s_hdr.gridH) continue;
+				const int left=s_hdr.gridX0+xx*s_hdr.cellSize, bottom=s_hdr.gridY0+yy*s_hdr.cellSize;
+				if (left>area.x2 || left+s_hdr.cellSize<area.x1 ||
+				    bottom>area.y2 || bottom+s_hdr.cellSize<area.y1) continue;
+				for (int k=1; k>=0; --k) if (!chunk(k,xx,yy)) {
+					s_pending = {(int16_t)xx,(int16_t)yy,(uint8_t)k,0,{},0,0,nullptr,nullptr,true};
+					stepChunk();
+					return false;
+				}
+			}
+	}
 	if (s_pending.active) { stepChunk(); return false; }
 	for (int i = 0; i < 2; i++) {
 		const int kind = (i + s_nextKind) & 1;
@@ -175,6 +204,15 @@ static bool service(float x, float y) {
 void update(float x, float y) {
 	if (!ready()) return;
 	const u32 t0 = timing::ticks();
+	// Apply changes once to resident nodes. Path lookups remain constant cost.
+	static uint32_t revision;
+	const auto& paths = scm_host::rules().traffic.paths;
+	if (revision != paths.revision) {
+		for (int kind = 0; kind < 2; ++kind)
+			for (auto& c : s_paths[kind]) if (c.used)
+				for (int i = 0; i < c.cell.count; ++i) paths.apply(c.nodes[i], kind != 0);
+		revision = paths.revision;
+	}
 	service(x, y);
 	s_st.pathUs = (uint16_t)timing::usSince(t0);
 	if (s_st.pathUs > s_st.pathPeakUs) s_st.pathPeakUs = s_st.pathUs;
@@ -204,8 +242,22 @@ bool initStep() {
 		ok = ok && table(s_members, s_hdr.groupOffset + s_hdr.numGroups * sizeof(ds::PedGroup), members);
 		break;
 	}
-	case 3: ok = table(s_zones, s_hdr.zoneOffset, s_hdr.numZones); break;
-	case 4: break;
+	case 3:
+		ok = table(s_zones, s_hdr.zoneOffset, s_hdr.numZones);
+		if (ok) for (int i = 0; i < s_hdr.numZones; ++i) s_zones[i].noCops = 0;
+		break;
+	case 4:
+		if (s_hdr.numZones) {
+			s_zoneDefaults = (ZoneDefaults*)mem::alloc(s_hdr.numZones * sizeof(ZoneDefaults), mem::TAG_PED);
+			if (!s_zoneDefaults) { hud::log("SCM zone overrides unavailable"); break; }
+			for (int i = 0; i < s_hdr.numZones; ++i) {
+				const Zone& z = s_zones[i];
+				auto& d = s_zoneDefaults[i];
+				d.population = z.popType; d.races = z.races; d.dealer = z.dealer;
+				memcpy(d.gang, z.gang, sizeof d.gang);
+			}
+		}
+		break;
 	case 5: {
 		ok = table(s_carGroups, s_hdr.carGroupOffset, 29);
 		uint32_t count = 0;
@@ -260,6 +312,13 @@ const Stat* stat(int i) {
 	return &s_stats[(unsigned)i < s_hdr.numStats ? i : 0];
 }
 
+int findAnimGroup(const char* name) {
+	if (s_anims)
+		for (int i = 0; i < s_hdr.numAnimGroups; ++i)
+			if (!strcasecmp(s_anims[i].name, name)) return i;
+	return -1;
+}
+
 const AnimGroup* animGroup(int i) {
 	if (!s_anims || !s_hdr.numAnimGroups) return nullptr;
 	return &s_anims[(unsigned)i < s_hdr.numAnimGroups ? i : 0];
@@ -277,6 +336,32 @@ bool popRow(int zoneType, int weekend, int slot, PopRow& out) {
 	}
 	out = s_row;
 	return true;
+}
+
+Zone* scriptZone(const char* label) {
+	if (!s_zoneDefaults) return nullptr;
+	int16_t bounds[4];
+	const int index = zones::findInfo(label, bounds);
+	if (index < 0) return nullptr;
+	auto matches = [&](const Zone& z) {
+		return z.x1 == bounds[0] && z.y1 == bounds[1] && z.x2 == bounds[2] && z.y2 == bounds[3];
+	};
+	if (index < s_hdr.numZones && matches(s_zones[index])) return &s_zones[index];
+	// Regional packs omit zones outside the conversion bounds.
+	for (int i = 0; i < s_hdr.numZones; ++i)
+		if (matches(s_zones[i])) return &s_zones[i];
+	return nullptr;
+}
+
+void resetScriptZones() {
+	if (!s_zoneDefaults) return;
+	for (int i = 0; i < s_hdr.numZones; ++i) {
+		const auto& d = s_zoneDefaults[i];
+		Zone& z = s_zones[i];
+		z.noCops = 0;
+		z.popType = d.population; z.races = d.races; z.dealer = d.dealer;
+		memcpy(z.gang, d.gang, sizeof z.gang);
+	}
 }
 
 const Zone* zoneTable(int& count) {

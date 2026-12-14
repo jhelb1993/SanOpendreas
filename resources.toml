@@ -89,7 +89,8 @@ remove = []
 
 [[gta3_img.rule]]         # vehicles: low poly, small textures, lit (normals). *_dam parts are kept:
 match_ide = "data/vehicles.ide"   # the runtime swaps ok -> dam per panel (CDamageManager)
-model = { ratio = 0.25, min_tris = 24, max_tris = 320, normals = true, drop_damage = false }
+# Rigid QEM preserves panel borders and keeps UVs and normals separate at seams.
+model = { ratio = 0.20, min_tris = 24, max_tris = 300, decimate = "rigid", normals = true, drop_damage = false }
 texture = { max_size = 64 }
 
 [[gta3_img.rule]]         # peds: one skinned mesh each, tinted by the ped light like CJ (no normals); ~270 tris
@@ -285,8 +286,17 @@ out = ""
 kind = "sfx"
 src = "audio"
 out = "audio/sfx"
-remove = ["SPC_EA", "SPC_FA", "SPC_GA", "SPC_NA"]
+remove = ["SPC_EA", "SPC_NA"]
 audio = { sample_rate = 11025, format = "adpcm" }
+
+[[audio_sfx.rule]]
+# GFMEET and DEAL use global BankLkup.dat IDs. Keep the source sample indices.
+match = "SPC_FA"
+audio = { sample_rate = 8000, track_ids = [411, 417, 418, 419] }
+
+[[audio_sfx.rule]]
+match = "SPC_GA"
+audio = { sample_rate = 8000, track_ids = [439, 456, 498, 621] }
 
 [[audio_sfx.rule]]
 match = "SCRIPT"
@@ -305,7 +315,7 @@ out = ""
 kind = "streams"
 src = "audio"
 out = "audio/streams"
-remove = ["ADVERTS", "BEATS", "CH", "CO", "CR", "DS", "HC", "MH", "MR", "NJ", "RE", "RG", "TK"]
+remove = ["ADVERTS", "CH", "CO", "CR", "DS", "HC", "MH", "MR", "NJ", "RE", "RG", "TK"]
 audio = { sample_rate = 16000, format = "adpcm" }
 
 [[audio_streams.rule]]

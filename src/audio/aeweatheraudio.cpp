@@ -140,6 +140,7 @@ static void ensure(uint16_t id, int16_t event, int16_t playTime, float x, aesoun
 }
 
 void thunder() {
+	if (!audio::enabled()) return;
 	// the claps are only requested while it rains: a flash out of the blue
 	// (debug) waits up to 2 s for them to stream in
 	const bool near = aebank::find(ae::BANK_GENRL_EXPLOSIONS, ae::SND_EXPLOSIONS_NEAR_L) >= 0;

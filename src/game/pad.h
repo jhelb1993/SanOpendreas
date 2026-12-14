@@ -16,6 +16,8 @@
 //   X          jump (PC: LSHIFT)
 //   A          attack / fire (PC: LMB / LCTRL)
 //   R          target / aim (PC: RMB)
+//   R + Y      recruit / dismiss a nearby Grove member
+//   R + L tap  toggle wait / follow on foot with a group
 //   Y          enter / exit vehicle (PC: F / ENTER)
 //   touch      look around (PC: mouse); idle stylus = camera returns behind
 namespace pad {

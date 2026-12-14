@@ -30,7 +30,7 @@ bool loadStep();
 // Sky + sprites, first thing in the frame. Also latches the frame's fog,
 // clear colour and manual translucent sort (video::). Leaves the modelview
 // matrix undefined; the projection is restored.
-void draw(const View& v, bool cinematic);
+void draw(const View& v, bool cinematic, float nearClip);
 // Rain / sandstorm streaks, after the world (depth-tested against it). Uses
 // the world projection; sets up its own modelview from the view.
 void drawWeatherFx(const View& v);

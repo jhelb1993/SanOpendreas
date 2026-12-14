@@ -7,7 +7,12 @@
 // Skinned on the geometry engine: each part is a prebuilt display list that
 // restores one matrix-stack slot per dominant bone, so the CPU never touches
 // a vertex after load.
+namespace scriptanim { struct Track; }
+namespace scm { struct Animation; struct Clothes; }
 namespace cj {
+
+scriptanim::Track& scriptTrack();
+bool playScriptAnimation(const scm::Animation& request);
 
 // One clip in this frame's pose. Up to four play at once; their weights are
 // applied as given (a crossfade is just two weights moving in opposite
@@ -43,12 +48,14 @@ struct Motion {
 bool initStep();
 bool init();
 void shutdown();
+void syncPlayerModel(int model);
 
 // Debug outfits (player.img presets, 0 = SCM default). setOutfit reloads
 // the parts synchronously and keeps the fat/muscle stats.
 int outfitCount();
 int outfit();
 const char* outfitName(int i);
+void applyClothes(const scm::Clothes& clothes);
 void setOutfit(int i);
 
 // Replaces the pose targets with these clips. A clip already playing keeps its

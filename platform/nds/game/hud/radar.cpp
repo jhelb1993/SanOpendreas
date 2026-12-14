@@ -15,6 +15,8 @@
 #include "game/hud/hudtex.h"
 #include "game/hud/subfb.h"
 #include "game/entryexits.h"
+#include "game/scm_hud.h"
+#include "game/scm_host.h"
 #include "game/missions.h"
 #include "game/world.h"
 #include "game/player.h"
@@ -44,6 +46,25 @@ struct Blip {
 	subfb::Sprite spr;   // decoded sprite, empty = square
 	char spriteName[24];
 };
+static scm::ScriptRadar s_script;
+scm::ScriptRadar& script() { return s_script; }
+
+// CRadar::GetActualBlipSprite position override for an interior destination.
+static bool mapPosition(const scm::ScriptRadar::Marker& m,float& x,float& y) {
+	if (m.target==scm::ScriptRadar::Free || !(m.display&2) ||
+	    (s_script.onMission && m.target==scm::ScriptRadar::Contact)) return false;
+	if (m.entry>=0 && m.area!=s_script.area && m.area!=13 &&
+	    entryexits::entranceOnLevel(m.entry,s_script.area,x,y)) return true;
+	x=m.x; y=m.y;
+	return s_script.visible(m);
+}
+
+static void drawMarker(const scm::ScriptRadar::Marker& m, int x, int y) {
+	const auto c = m.tint();
+	const int r = m.radius;
+	subfb::rect(x-r-1, y-r-1, 2*r+3, 2*r+3, subfb::rgb(0, 0, 0));
+	subfb::rect(x-r, y-r, 2*r+1, 2*r+1, subfb::rgb(c.r, c.g, c.b));
+}
 static Blip s_blips[16];
 static ds::MapPoint* s_points;
 static int s_pointCount;
@@ -98,6 +119,7 @@ static constexpr int isqrt(u32 v) {
 
 bool init() {
 	s_sea = rgb(111, 137, 170);
+	s_script.reset();
 	memset(s_blips, 0, sizeof s_blips);
 	memset(s_full, 0, sizeof s_full);
 	memset(s_mip, 0, sizeof s_mip);
@@ -160,6 +182,7 @@ void drawLegendIcon(int type, int x, int y, int size) {
 }
 
 int legendTypes(float centerX, float centerY, bool full, u8* out, int capacity) {
+	if (s_script.hideFrontend) return 0;
 	bool seen[MAP_TYPE_COUNT] = {};
 	for (int i = 0; i < s_pointCount; i++) {
 		const ds::MapPoint& p = s_points[i];
@@ -281,9 +304,11 @@ void update() {
 	float target = p.speed * 0.6666f + 340.0f;
 	if (target < RMIN) target = RMIN;
 	if (target > RMAX) target = RMAX;
+	if (s_script.zoom) target = s_script.zoom < 50 ? 50 : s_script.zoom > RMAX ? RMAX : s_script.zoom;
 	s_range += (target - s_range) * 0.06f;
 	const bool mip = s_range > (float)MIP_RANGE;
 	s_frame++;
+	if (scm_host::rules().stadium) return;
 	u32 budget = IO_BUDGET;
 	stream(p.x, p.y, s_range + 150.0f, s_range + 150.0f, !mip || s_range < MIP_RANGE + MIP_HYST, mip || s_range > MIP_RANGE - MIP_HYST, budget);
 }
@@ -298,6 +323,10 @@ u32 signature() {
 	mix((u32)(int)(p.y * 2.0f));
 	mix((u32)((int)(p.heading * 32768.0f / (2.0f * 3.14159265f)) >> 6));
 	mix((u32)(int)s_range);
+	mix(s_script.version);
+	mix(scm_host::rules().stadium);
+	const auto& war=scm_host::rules().war;
+	if (war.visible()) { mix(war.local.started); mix(war.local.phase); }
 	mix(s_blipVersion);
 	mix(s_tileLoads);
 	mix((u32)world::area() * 2 + (u32)entryexits::unlocked());
@@ -421,6 +450,15 @@ void presentAffine() {
 #endif
 
 static void drawMap() {
+	if (scm_host::rules().stadium) {
+		for (int y=-R;y<=R;++y) {
+			const int half=disc.half[abs(y)];
+			subfb::rect(CX-half,CY+y,2*half+1,1,rgb(112,112,112));
+		}
+		subfb::circle(CX,CY,R+1,rgb(0,0,0));
+		subfb::circle(CX,CY,R,rgb(40,40,40));
+		return;
+	}
 	const player::State& p = player::g;
 	// mip when a texel would cover more than ~1.4 fb pixels
 	const bool mip = s_range > (float)MIP_RANGE;
@@ -480,6 +518,13 @@ void streamPauseMap(float centerX, float centerY) {
 	stream(centerX, centerY, 520.0f, 392.0f, true, false, budget);
 }
 
+// Mark the local encounter before icons. Training missions suppress this layer.
+static void drawGangArea(int x,int y,int radius) {
+	const auto& e=scm_host::rules().war.local;
+	const auto colour=e.phase==scm::GangWar::Fighting ? subfb::rgb(255,75,54) : subfb::rgb(255,199,50);
+	subfb::circle(x,y,radius,colour);
+}
+
 void drawPauseMap(float centerX, float centerY) {
 	constexpr int step = 4 << 12;
 	const s64 texPerUnit = ((s64)64 << 16) / 500;
@@ -504,23 +549,35 @@ void drawPauseMap(float centerX, float centerY) {
 			dst[x] = t ? t[row | ((U >> 12) & 63)] : s_sea;
 		}
 	}
-	for (int i = 0; i < s_pointCount; i++) {
-		const ds::MapPoint& p = s_points[i];
-		if (!entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
-		if (p.icon >= MAP_TYPE_COUNT - 2) continue;
-		const int x = subfb::W / 2 + (int)((p.x - centerX) / 4.0f);
-		const int y = subfb::H / 2 - (int)((p.y - centerY) / 4.0f);
-		if ((unsigned)x >= subfb::W || (unsigned)y >= subfb::H) continue;
-		const subfb::Sprite& icon = s_pointSprites[p.icon];
-		if (icon.col) subfb::blit(icon, x - icon.w / 2, y - icon.h / 2);
-	}
-	for (const Blip& b : s_blips) {
-		if (!b.on) continue;
-		const int x = subfb::W / 2 + (b.x - (int)centerX) / 4;
-		const int y = subfb::H / 2 - (b.y - (int)centerY) / 4;
-		if ((unsigned)x >= subfb::W || (unsigned)y >= subfb::H) continue;
-		subfb::rect(x - 3, y - 3, 7, 7, rgb(0, 0, 0));
-		subfb::rect(x - 2, y - 2, 5, 5, rgb(b.r, b.g, b.b));
+	if (!s_script.hideFrontend) {
+		const auto& war=scm_host::rules().war;
+		if (war.visible()) drawGangArea(subfb::W/2+(int)((war.local.x-centerX)*.25f),
+		                              subfb::H/2-(int)((war.local.y-centerY)*.25f),11);
+		for (int i = 0; i < s_pointCount; i++) {
+			const ds::MapPoint& p = s_points[i];
+			if (!entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
+			if (p.icon >= MAP_TYPE_COUNT - 2) continue;
+			const int x = subfb::W / 2 + (int)((p.x - centerX) / 4.0f);
+			const int y = subfb::H / 2 - (int)((p.y - centerY) / 4.0f);
+			if ((unsigned)x >= subfb::W || (unsigned)y >= subfb::H) continue;
+			const subfb::Sprite& icon = s_pointSprites[p.icon];
+			if (icon.col) subfb::blit(icon, x - icon.w / 2, y - icon.h / 2);
+		}
+		for (const Blip& b : s_blips) {
+			if (!b.on) continue;
+			const int x = subfb::W / 2 + (b.x - (int)centerX) / 4;
+			const int y = subfb::H / 2 - (b.y - (int)centerY) / 4;
+			if ((unsigned)x >= subfb::W || (unsigned)y >= subfb::H) continue;
+			subfb::rect(x - 3, y - 3, 7, 7, rgb(0, 0, 0));
+			subfb::rect(x - 2, y - 2, 5, 5, rgb(b.r, b.g, b.b));
+		}
+		for (const auto& m : s_script.slots) {
+			float wx,wy;
+			if (!mapPosition(m,wx,wy)) continue;
+			const int x = subfb::W / 2 + (int)((wx - centerX) / 4.f);
+			const int y = subfb::H / 2 - (int)((wy - centerY) / 4.f);
+			if ((unsigned)x < subfb::W && (unsigned)y < subfb::H) drawMarker(m, x, y);
+		}
 	}
 	const int playerX = subfb::W / 2 + (int)((player::g.x - centerX) / 4.0f);
 	const int playerY = subfb::H / 2 - (int)((player::g.y - centerY) / 4.0f);
@@ -531,6 +588,10 @@ void drawPauseMap(float centerX, float centerY) {
 }
 
 void drawFullPoints(int left, int top, int size) {
+	if (s_script.hideFrontend) return;
+	const auto& war=scm_host::rules().war;
+	if (war.visible()) drawGangArea(left+((int)war.local.x+3000)*size/6000,
+	                              top+(3000-(int)war.local.y)*size/6000,3);
 	for (int i = 0; i < s_pointCount; i++) {
 		const ds::MapPoint& p = s_points[i];
 		if (!entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
@@ -539,6 +600,13 @@ void drawFullPoints(int left, int top, int size) {
 		const int y = top + (3000 - p.y) * size / 6000;
 		const subfb::Sprite& icon = s_pointSprites[p.icon];
 		if (icon.col) subfb::blitScaled(icon, x - 4, y - 4, 8, 8);
+	}
+	for (const auto& m : s_script.slots) {
+		float wx,wy;
+		if (!mapPosition(m,wx,wy)) continue;
+		const int x = ((int)wx + 3000) * size / 6000;
+		const int y = (3000 - (int)wy) * size / 6000;
+		if ((unsigned)x < (unsigned)size && (unsigned)y < (unsigned)size) drawMarker(m, left + x, top + y);
 	}
 }
 
@@ -565,6 +633,29 @@ static void drawSprite(const subfb::Sprite& s, float u, float v, float clamp_r) 
 }
 
 static void drawBlips() {
+	const auto& war=scm_host::rules().war;
+	if (war.visible() && !world::area()) {
+		float u,v;
+		worldToRadar(war.local.x,war.local.y,u,v);
+		const int r=(int)(45.f*R/s_range);
+		const float limit=(R-r-1)/(float)R;
+		if (u*u+v*v<=limit*limit) drawGangArea(CX+(int)(u*R),CY-(int)(v*R),r);
+	}
+	const float c = cosf(player::g.heading), s = sinf(player::g.heading);
+	const float k = R / s_range;
+	for (const auto& m : s_script.slots) {
+		float wx,wy;
+		if (!mapPosition(m,wx,wy)) continue;
+		const float dx = wx - player::g.x, dy = wy - player::g.y;
+		float u = (dx*c + dy*s) * k, v = (-dx*s + dy*c) * k;
+		const float d = u*u + v*v, limit = R - m.radius - 1;
+		if (d > limit*limit) {
+			if (m.shortRange && !(m.always && s_script.zoom)) continue;
+			const float scale = limit / sqrtf(d);
+			u *= scale; v *= scale;
+		}
+		drawMarker(m, CX + (int)u, CY - (int)v);
+	}
 	for (int i = 0; i < 16; i++) {
 		const Blip& b = s_blips[i];
 		if (!b.on) continue;
@@ -607,7 +698,7 @@ static void drawPoints() {
 u32 mapUs, mapDraws;
 #endif
 
-void draw() {
+void draw(bool showBlips) {
 #ifdef GTASADS_ASMTEST
 	const u32 start = timing::ticks();
 #endif
@@ -616,13 +707,13 @@ void draw() {
 	mapUs += timing::usSince(start);
 	++mapDraws;
 #endif
-	drawPoints();
+	if (!scm_host::rules().stadium) drawPoints();
 	// north indicator on the rim (world-north direction -> radar space)
 	if (s_north.col) {
 		const float c = cosf(player::g.heading), s = sinf(player::g.heading);
 		drawSprite(s_north, s * 0.88f, c * 0.88f, -1);
 	}
-	drawBlips();
+	if (showBlips) drawBlips();
 	if (s_arrow.col) subfb::blit(s_arrow, CX - s_arrow.w / 2, CY - s_arrow.h / 2);
 	else subfb::circle(CX, CY, 3, rgb(255, 255, 255));
 }

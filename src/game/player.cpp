@@ -1,3 +1,5 @@
+#include "game/scm_host.h"
+#include "game/sfx.h"
 #include "game/player.h"
 
 #include <math.h>
@@ -10,8 +12,10 @@
 #include "backend/math.h"
 #include "engine/clock.h"
 #include "game/cj.h"
+#include "game/scriptanim.h"
 #include "game/collision.h"
 #include "game/debugopts.h"
+#include "game/entryexits.h"
 #include "game/hud/chud.h"
 #include "game/melee.h"
 #include "game/menu/menu.h"
@@ -150,6 +154,7 @@ static float s_betaSpeed;
 static int s_betaSign;
 static int s_zoneTimer;
 static int s_teleportWait;
+static bool s_preserveHeight;
 static bool s_camDrag;
 static int s_lastTx, s_lastTy;
 
@@ -173,6 +178,7 @@ static int s_fireCd;
 static bool s_queued;            // CTaskSimpleFight::m_nNextCommand: the next move of the combo is asked for
 static const char* s_hitClip;    // the be-hit / knock-down / death clip
 static const char* s_getupClip;
+static int s_recoveryOp, s_groundTicks;
 static int s_downSteps;          // lying on the floor before the getup
 static int s_downTotal;          // steps since the knock-down, floor kicks included
 
@@ -218,6 +224,7 @@ static float s_footPhase = -1.0f; // lead cycle phase at the last step (CPed::Pl
 static bool s_swung;             // AE_PED_SWING raised for the current punch
 static bool s_struck;            // CTaskSimpleFight::FightHitPed done for the current punch
 static uint32_t s_chaos;         // CWanted::m_ChaosLevel
+static uint32_t s_paroleTicks, s_paroleChaos;
 static uint32_t s_wantedMs;      // vblanks toward the next chaos decrease
 static bool s_saidFall;          // CTX_GLOBAL_PAIN_CJ_HIGH_FALL said during this fall
 static float s_viewZ = SPAWN_Z;  // smoothed feet z: render / camera reference
@@ -238,7 +245,16 @@ static bool s_crouching;
 static bool s_diving;
 static float s_rollDir;
 static int s_rollTicks;
-static bool s_hasLock;
+static AimLock s_lock;
+static scm::ActorStep s_step;
+static bool s_scriptLaunch;
+static int s_swimState, s_swimFraction;
+const AimLock& aimLock() { return s_lock; }
+void clearAimLock() {
+	s_lock={};
+	weaponmodel::setLockTarget(false,0,0,0,0);
+}
+float speedOnFoot() { return math_backend::squareRoot(s_step.squared())/DT; }
 static float s_lockPos[3];
 static pad::Pad s_goPad;
 static float s_camCarDist = 6.0f, s_lookH = CAM_LOOK_H;
@@ -265,7 +281,7 @@ static bool floorAt(float top, float bottom, float& z) {
 		return z <= top && z >= bottom;
 	}
 	col::Hit h;
-	if (!col::groundAt(g.x, g.y, top, bottom, h)) return false;
+	if (!col::groundAt(g.x, g.y, top, bottom, h, scm_host::rules().playerCombat.ignoredObject)) return false;
 	z = h.z;
 	s_surface = h.surface;
 	timecycle::setSurfaceLight(h.light);
@@ -327,13 +343,54 @@ static void equip(int slot) {
 	aeweapon::prepare(s_slots[slot].type);   // the gun's sounds stream in before the first shot
 }
 
+bool ownsWeapon(int type) {
+	if (type == WEAPON_UNARMED) return true;
+	const auto* d = defFor(type);
+	return d && s_slots[d->slot].type == type;
+}
+
+int weaponInSlot(int slot) {
+	return unsigned(slot)<NUM_SLOTS ? s_slots[slot].type : WEAPON_UNARMED;
+}
+
+int weaponAmmo(int type) {
+	return type>0 && ownsWeapon(type) ? s_slots[defFor(type)->slot].total : 0;
+}
+
+void setAmmo(int type,int amount) {
+	const auto* d=defFor(type);
+	if (!d || d->melee || !ownsWeapon(type)) return;
+	auto& s=s_slots[d->slot];
+	s.total=scm::Inventory::amount(0,amount);
+	if (s.clip>s.total || (!s.clip && (s_slot!=d->slot || !s_reload)))
+		s.clip=s.total<s.clipSize ? s.total : s.clipSize;
+	if (s_slot==d->slot) {
+		if (!s.total) s_reload=0;
+		syncWeapon();
+	}
+}
+
+void removeWeapon(int type) {
+	if (type==-1) { clearWeapons(); return; }
+	if (type<=0 || !ownsWeapon(type)) return;
+	const int slot=defFor(type)->slot;
+	s_slots[slot]={};
+	if (!slot) s_slots[0].melee=true;
+	if (s_slot==slot) equip(0);
+}
+
+void selectWeapon(int type) {
+	if (ownsWeapon(type)) equip(defFor(type)->slot);
+}
+
 void giveWeapon(int type, int ammo) {
 	const WepDef* d = defFor(type);
 	if (!d || type == WEAPON_UNARMED) return;
-	if (ammo < 0) ammo = 0;
+	ammo=scm::Inventory::amount(0,ammo);
 	Slot& s = s_slots[d->slot];
 	if (s.type == type && !d->melee) {
-		s.total += ammo;
+		s.total=scm::Inventory::amount(s.total,ammo);
+		if (!s.clip) s.clip=s.total<s.clipSize ? s.total : s.clipSize;
 	} else {
 		s.type = type;
 		s.total = d->melee ? 1 : ammo;
@@ -397,7 +454,7 @@ void refillSprint() {
 }
 
 // CRestart: authentic GTA SA hospital and police station respawn coordinates
-struct RestartPoint { float x, y, z, heading; };
+using scm::RestartPoint;
 static const RestartPoint k_hospitals[] = {
 	{ 1178.0f, -1324.0f, 14.1f, 4.71f },  // All Saints General (Los Santos)
 	{ 2033.0f, -1405.0f, 17.2f, 3.14f },  // County General (Jefferson, LS)
@@ -432,41 +489,67 @@ static const RestartPoint& nearestRestart(bool police) {
 	return list[best];
 }
 
+// Resolve before the failure handler releases the mission's SCM threads.
+// The banner lasts three seconds and mission cleanup can run on its first frame.
+static RestartPoint s_destination;
+static void selectRestart(bool police) {
+	constexpr int STAT_CITIES_UNLOCKED = 181;
+	auto& restarts = scm_host::vm().restarts();
+	if (!restarts.choose(police, g.x, g.y, g.heading, scm_host::host().getIntStat(STAT_CITIES_UNLOCKED), s_destination))
+		s_destination = nearestRestart(police);
+}
+
 static void poseOne(const char* name, bool loop, bool extract, bool restart);
 static void exitSwim();
 
 // CTaskSimpleClimb: probes a low (0.50..1.45 m) or high (1.45..2.65 m) wall ledge ahead of CJ
-static bool tryStartClimb() {
-	if (!physics() || s_carTask != CT_NONE || g.health <= 0.0f) return false;
+bool climbTarget(float x,float y,float z,float heading,float& tx,float& ty,float& tz) {
+	if (!physics()) return false;
 	float sn, cs;
-	trig::sincos(g.heading, sn, cs);
+	trig::sincos(heading, sn, cs);
 	const float fx = -sn, fy = cs;
 	col::Hit wall{};
 	bool hitWall = false;
 	const float probeHeights[2] = { 0.85f, 1.55f };
 	for (float ph : probeHeights) {
-		const float a[3] = { g.x, g.y, g.z + ph };
-		const float b[3] = { g.x + fx * 1.15f, g.y + fy * 1.15f, g.z + ph };
+		const float a[3] = { x, y, z + ph };
+		const float b[3] = { x + fx * 1.15f, y + fy * 1.15f, z + ph };
 		if (col::castSegment(a, b, wall) && fabsf(wall.nz) < 0.45f) {
 			hitWall = true;
 			break;
 		}
 	}
 	if (!hitWall) return false;
-	const float tx = wall.x + fx * 0.45f;
-	const float ty = wall.y + fy * 0.45f;
+	tx = wall.x + fx * 0.45f;
+	ty = wall.y + fy * 0.45f;
 	col::Hit top{};
-	if (!col::groundAt(tx, ty, g.z + 2.85f, g.z + 0.45f, top) || top.nz < 0.65f) return false;
-	const float dh = top.z - g.z;
+	if (!col::groundAt(tx, ty, z + 2.85f, z + 0.45f, top) || top.nz < 0.65f) return false;
+	const float dh = top.z - z;
 	if (dh < 0.50f || dh > 2.65f) return false;
 	// Verify headroom above ledge
 	const float ha[3] = { tx, ty, top.z + 0.25f }, hb[3] = { tx, ty, top.z + 1.65f };
 	col::Hit ceil{};
 	if (col::castSegment(ha, hb, ceil)) return false;
 
+	tz=top.z;
+	return true;
+}
+
+static bool tryStartClimb();
+
+bool scriptClimb() {
+	if (s_action != ACT_NONE && s_action != ACT_SWIM) return false;
+	return tryStartClimb();
+}
+
+static bool tryStartClimb() {
+	if (s_carTask != CT_NONE || g.health <= 0.0f) return false;
+	float tx,ty,tz;
+	if (!climbTarget(g.x,g.y,g.z,g.heading,tx,ty,tz)) return false;
+	const float dh=tz-g.z;
 	if (s_action == ACT_SWIM) exitSwim();
 	s_climbStart[0] = g.x; s_climbStart[1] = g.y; s_climbStart[2] = g.z;
-	s_climbTarget[0] = tx; s_climbTarget[1] = ty; s_climbTarget[2] = top.z;
+	s_climbTarget[0] = tx; s_climbTarget[1] = ty; s_climbTarget[2] = tz;
 	s_climbHigh = dh > 1.45f;
 	s_climbTicks = 0;
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
@@ -480,6 +563,8 @@ static bool tryStartClimb() {
 static void enterSwim(float wz) {
 	if (s_action == ACT_SWIM) return;
 	s_action = ACT_SWIM;
+	s_swimFraction=0;
+	s_swimState=6; // JustEnteredWater
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
 	s_stepVX = s_stepVY = 0.0f;
 	g.z = wz - 1.25f;
@@ -507,9 +592,11 @@ void eatMeal(float health) {
 void respawn() {
 	if (s_carTask != CT_NONE) endCarTask(false);
 	if (s_action == ACT_SWIM || s_action == ACT_PARACHUTE) exitSwim();
-	s_crouching = s_diving = s_hasLock = false;
-	weaponmodel::setLockTarget(false, 0, 0, 0, 0);
+	s_crouching = s_diving = false;
+	s_step={}; s_scriptLaunch=false;
+	clearAimLock();
 	s_teleportWait = 0;
+	s_preserveHeight=false;
 	g.x = SPAWN_X; g.y = SPAWN_Y; g.z = SPAWN_Z;
 	g.heading = 0.0f;
 	s_camYaw = 0.0f;
@@ -519,11 +606,13 @@ void respawn() {
 	placeOnGround();
 }
 
-void teleport(float x, float y, float z, float heading) {
+void teleport(float x, float y, float z, float heading, bool preserveHeight) {
+	s_preserveHeight=preserveHeight;
 	if (s_carTask != CT_NONE) endCarTask(false);
 	if (s_action == ACT_SWIM || s_action == ACT_PARACHUTE) exitSwim();
-	s_crouching = s_diving = s_hasLock = false;
-	weaponmodel::setLockTarget(false, 0, 0, 0, 0);
+	s_crouching = s_diving = false;
+	s_step={}; s_scriptLaunch=false;
+	clearAimLock();
 	g.x = x; g.y = y; g.z = z;
 	g.heading = s_camYaw = wrap(heading);
 	s_action = ACT_NONE;
@@ -537,6 +626,12 @@ void teleport(float x, float y, float z, float heading) {
 	pedmove::reset(s_move);
 	poseOne(cj::motion().idle, true, false, true);
 	s_teleportWait = 300;
+}
+
+bool waitingCollision() { return s_teleportWait != 0; }
+void loadCollision(bool enabled) {
+	if (!enabled) { s_teleportWait=0; s_preserveHeight=false; }
+	else if (!s_teleportWait && s_carTask == CT_NONE && col::pendingAt(g.x, g.y)) s_teleportWait = 300;
 }
 
 void faceEntry(float heading) { g.heading = wrap(heading); }
@@ -575,6 +670,7 @@ static bool fireOne() {
 	if (s.melee) return false;
 	if (s_reload > 0) return false;
 	if (s.clip <= 0 || s.total <= 0) return false;
+	g.fired = true;
 	s.clip--;
 	s.total--;
 	if (s.clip == 0 && s.total > 0) {
@@ -600,6 +696,12 @@ static float sprintResults() {
 // decay keeps it there. Another tap while held pushes past it, up to the cap,
 // and that extra bleeds off — so tapping outruns holding.
 static float controlSprint(bool held, bool justDown) {
+	const auto& controls = scm_host::rules().controls;
+	if (controls.neverTired) {
+		s_timeCanRun = energyMax();
+		s_spent = false;
+	}
+	if (!controls.sprint) { s_moveSpeed = 0; return 0; }
 	const float ts = CAM_TIMESTEP;
 	if (justDown) {
 		s_moveSpeed += SP_TAP;
@@ -619,7 +721,7 @@ static float controlSprint(bool held, bool justDown) {
 	if (!(held && s_moveSpeed > 0.0f)) return sprintResults();
 
 	// HandleSprintEnergy(true, 1): one timestep per call, floor at 0.
-	s_timeCanRun -= ts;
+	if (!controls.neverTired) s_timeCanRun -= ts;
 	if (s_timeCanRun <= 0.0f) {
 		s_timeCanRun = 0.0f;
 		s_spent = true;
@@ -666,11 +768,20 @@ static void exercise(bool sprinting, bool running, uint32_t ms) {
 
 unsigned clockSeconds() { return s_clockAcc; }   // 60 vblanks per game minute -> 1 vblank = 1 game second
 uint32_t gameMinutesPassed() { return s_gameMinutes; }
+void advanceDay() {
+	sa_clock clock = {g_clockH, g_clockM, g_clockDay, g_clockMonth, (unsigned)g_weekday, s_gameMinutes};
+	sa_clock_next_day(&clock);
+	g_clockDay = clock.day;
+	g_clockMonth = clock.month;
+	g_weekday = (int)clock.weekday;
+	s_gameMinutes += 1440;
+}
 float minutesToday() { return (float)(g_clockH * 60 + g_clockM) + (float)s_clockAcc / 60.0f; }
-void setClock(unsigned h, unsigned m) {
+void setClock(unsigned h, unsigned m) { setClock(h, m, 0); }
+void setClock(unsigned h, unsigned m, unsigned seconds) {
 	g_clockH = h % 24;
 	g_clockM = m % 60;
-	s_clockAcc = 0;
+	s_clockAcc = seconds % 60;
 }
 
 // CClock::Update. dbg::opts.clockRate scales it (0 = gbFreezeTime).
@@ -741,16 +852,22 @@ static void poseOne(const char* name, bool loop, bool extract, bool restart) {
 	cj::pose(&c, 1);
 }
 
-static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee,
-                         bool moveHeld, bool sprintHeld) {
+static void advanceFireTimers() {
 	if (s_reload > 0) {
-		if (--s_reload == 0) {
+		s_reload-=scm_host::rules().playerCombat.fastReload ? 4 : 1;
+		if (s_reload<=0) {
+			s_reload=0;
 			refillClip();
 			const aeped::Pos p = pedPos();
 			aeweapon::reload(s_slots[s_slot].type, true, p.x, p.y, p.z);
 		}
 	}
 	if (s_fireCd > 0) s_fireCd--;
+}
+
+static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee,
+                         bool moveHeld, bool sprintHeld) {
+	advanceFireTimers();
 
 	if (s_action == ACT_PUNCH) {
 		// CTaskSimpleFight with melee.dat's UNARMED_1: the strike lands at the
@@ -793,9 +910,13 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 	}
 	if (s_action == ACT_DOWN) {
 		// on the floor until the knock-down (or floor hit) clip ends + ~1 s
-		poseOne(s_hitClip, false, false, false);
+		poseOne(s_hitClip, false, (s_recoveryOp == 0x0673 || s_recoveryOp == 0x06A5), false);
 		const bool lying = cj::clipEnded(s_hitClip) || cj::clipPhase(s_hitClip) < 0.0f;
-		if ((lying && ++s_downSteps > 60) || ++s_downTotal > 240) {
+		if (s_recoveryOp) {
+			if (!lying || s_groundTicks < 0) return;
+			if (s_groundTicks > 0 && --s_groundTicks > 0) return;
+		}
+		if (s_recoveryOp || (lying && ++s_downSteps > 60) || ++s_downTotal > 240) {
 			s_action = ACT_GETUP;
 			poseOne(s_getupClip, false, false, true);
 		}
@@ -803,6 +924,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 	}
 	if (s_action == ACT_GETUP) {
 		if (cj::clipEnded(s_getupClip) || cj::clipPhase(s_getupClip) < 0.0f) {
+			s_recoveryOp = 0;
 			s_action = ACT_NONE;
 			pedmove::resume(s_move, false);
 		} else {
@@ -844,7 +966,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		// CTaskSimpleInAir: hold a minimum forward speed while rising
 		const float fx = -sinf(g.heading), fy = cosf(g.heading);
 		const float fwd = s_jumpVX * fx + s_jumpVY * fy;
-		if (s_jumpVZ > 0.0f && fwd < JUMP_MIN_RISE_FWD) {
+		if (!s_scriptLaunch && s_jumpVZ > 0.0f && fwd < JUMP_MIN_RISE_FWD) {
 			s_jumpVX += fx * (JUMP_MIN_RISE_FWD - fwd);
 			s_jumpVY += fy * (JUMP_MIN_RISE_FWD - fwd);
 		}
@@ -919,7 +1041,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 	if (attackDown && melee) {
 		// a ped on the floor in front gets the kick (AGROUND), else the combo starts
 		s_action = ACT_PUNCH;
-		s_combo = peds::downedInFront(g.x, g.y, g.z, g.heading, melee::REACH) ? melee::MOVE_GROUND : melee::MOVE_HIT_1;
+		s_combo = peds::downedInFront(g.x, g.y, g.z, g.heading, melee::REACH) ? int(melee::MOVE_GROUND) : scm_host::rules().playerCombat.firstMove();
 		s_queued = s_swung = s_struck = false;
 		poseOne(melee::k_unarmed[s_combo].clip, false, true, true);
 	}
@@ -945,12 +1067,87 @@ static void playFootSteps() {
 	if (crossed(0.5f + 1.0f / 15.0f)) aeped::footstep(false, vol, speed, s_surface, pedPos());
 }
 
+static void updateBreath(bool submerged) {
+	if (submerged && scm_host::rules().player.canDrown()) {
+		g.breath = fmaxf(0.0f, g.breath - 10.0f * DT);
+		if (g.breath <= 0.0f) takeDamage(12.0f * DT, -1, scm::Drowning);
+	} else if (g.breath < g.maxBreath) {
+		g.breath = fminf(g.maxBreath, g.breath + 18.0f * DT);
+	}
+}
+
+// CTaskSimpleJetPack reduced to direct flight with collision and ground clearance.
+static void jetpackStep(const input::State& in) {
+	const auto& pd=pad::get();
+	g.aiming=false;
+	g.speed=0;
+	if (pd.walkLR || pd.walkUD) {
+		const float wish=wrap(s_camYaw+trig::atan2(-(float)pd.walkLR,(float)pd.walkUD));
+		pedmove::turn(g.heading,wish,DT,false);
+		float sn,cs;
+		trig::sincos(wish,sn,cs);
+		g.speed=6.f;
+		g.x-=sn*g.speed*DT;
+		g.y+=cs*g.speed*DT;
+	}
+	const float dz=(in.held & input::JUMP) ? 4.f : (in.held & input::PRIMARY) ? -4.f : 0.f;
+	g.z+=dz*DT;
+	float z;
+	if (floorAt(g.z+.5f,g.z-.35f,z) && g.z<z+.25f) g.z=z+.25f;
+	if (col::available()) col::pushSphere(g.x,g.y,g.z+1.f,col::PED_RADIUS, scm_host::rules().playerCombat.ignoredObject);
+	poseOne("JUMP_glide",true,false,false);
+	cj::advance(1);
+}
+
+static int vehicleLock(bool heat,float& x,float& y,float& z,float& hp) {
+	float sn,cs;
+	trig::sincos(s_camYaw,sn,cs);
+	float best=25.f*25.f;
+	int found=-1;
+	for (int i=0;i<veh::MAX;++i) {
+		const auto* v=veh::get(i);
+		if (!v || !v->targeting.eligible(heat) || !v->inArea(world::area()) || !v->scriptAlpha ||
+		    v->status==veh::STATUS_WRECKED || v->health<=0) continue;
+		const float dx=v->pos[0]-g.x,dy=v->pos[1]-g.y,dz=v->pos[2]-g.z;
+		const float d=dx*dx+dy*dy+dz*dz,forward=dy*cs-dx*sn;
+		if (d>=best || forward<=0 || forward*forward<.8f*d) continue;
+		best=d;
+		x=v->pos[0]; y=v->pos[1]; z=v->pos[2]; hp=fminf(1,v->health*.001f);
+		found=i;
+	}
+	return found;
+}
+
+static int objectLock(float& x,float& y,float& z,float& hp) {
+	float sn,cs;
+	trig::sincos(s_camYaw,sn,cs);
+	float best=25.f*25.f;
+	int found=0;
+	const auto& slots=scm_host::host().objects.slots;
+	for (const auto& o : slots) {
+		if (!o.used || !o.targetable || !o.visible || o.area!=world::area() || o.health<=0) continue;
+		const float dx=o.pos[0]-g.x, dy=o.pos[1]-g.y, dz=o.pos[2]-g.z;
+		const float d=dx*dx+dy*dy+dz*dz, forward=dy*cs-dx*sn;
+		if (d>=best || forward<=0 || forward*forward<.8f*d) continue;
+		best=d;
+		x=o.pos[0]; y=o.pos[1]; z=o.pos[2]; hp=1.f;
+		found=int(&o-slots)+1;
+	}
+	return found;
+}
+
 static void updateMove(const input::State& in) {
 	const pad::Pad& pd = pad::get();
 	const bool inAction = s_action != ACT_NONE;
+	const auto& controls = scm_host::rules().controls;
 
 	g.aiming = pd.target && !inAction && !g.inVehicle;
-	if (pd.nextWeaponJustDown && !dbg::opts.alwaysRadio) nextWeapon();
+	if (pd.nextWeaponJustDown && !dbg::opts.alwaysRadio) {
+		auto& groups = scm_host::vm().groups();
+		if (pd.target && groups.entries[0].size()) {
+			if (groups.toggleWait()) sfx::select_();
+		} else if (controls.cycle) nextWeapon();
+	}
 	const Slot& wep = s_slots[s_slot];
 	const bool melee = wep.melee || wep.type == WEAPON_UNARMED;
 
@@ -960,7 +1157,7 @@ static void updateMove(const input::State& in) {
 	if (in.touching && hud::screen() == hud::Screen::GAME) {
 		if (s_camDrag) {
 			s_camYaw = wrap(s_camYaw + (float)(in.touchX - s_lastTx) * 0.012f * FrontEndMenuManager.m_touchSensitivity);
-			s_camPitch += (float)(in.touchY - s_lastTy) * 0.010f * FrontEndMenuManager.m_touchSensitivity;
+			s_camPitch += (float)(in.touchY - s_lastTy) * (FrontEndMenuManager.m_bInvertMouseY ? -0.010f : 0.010f) * FrontEndMenuManager.m_touchSensitivity;
 		}
 		s_lastTx = in.touchX;
 		s_lastTy = in.touchY;
@@ -1055,7 +1252,8 @@ static void updateMove(const input::State& in) {
 		return;
 	}
 	if (s_action == ACT_SWIM) {
-		if (pd.jumpJustDown && !s_diving && tryStartClimb()) return;
+		if (controls.jump && pd.jumpJustDown && !s_diving && tryStartClimb()) return;
+		const bool diveStart=pd.attackJustDown && !s_diving;
 		if (pd.attackJustDown) {
 			s_diving = !s_diving;
 			if (s_diving) {
@@ -1064,20 +1262,20 @@ static void updateMove(const input::State& in) {
 			}
 		}
 		s_footPhase = -1.0f;
+		updateBreath(s_diving);
+		s_swimState=diveStart ? 3 : s_diving ? 4 : !hasMoveInput ? 0 : pd.sprint ? 2 : 1;
+		const int rate=scm_host::rules().playerCombat.swimScale();
+		const float swimSpeed=rate/256.f;
 		if (s_diving) {
-			g.breath = fmaxf(0.0f, g.breath - 10.0f * DT);
-			if (g.breath <= 0.0f) takeDamage(12.0f * DT);
-			if (in.held & input::PRIMARY) g.z -= 1.8f * DT;
-			if (in.held & input::JUMP) g.z += 2.4f * DT;
-		} else {
-			g.breath = fminf(g.maxBreath, g.breath + 18.0f * DT);
+			if (in.held & input::PRIMARY) g.z -= 1.8f * DT * swimSpeed;
+			if (in.held & input::JUMP) g.z += 2.4f * DT * swimSpeed;
 		}
 		if (hasMoveInput) {
 			const float ix = (float)pd.walkLR, iy = (float)pd.walkUD;
 			const float wish = wrap(s_camYaw + trig::atan2(-ix, iy));
 			pedmove::turn(g.heading, wish, DT, false);
 			const bool fast = pd.sprint;
-			const float spd = s_diving ? (fast ? 3.8f : 2.6f) : (fast ? 4.8f : 2.8f);
+			const float spd = swimSpeed*(s_diving ? (fast ? 3.8f : 2.6f) : (fast ? 4.8f : 2.8f));
 			float s, c;
 			trig::sincos(g.heading, s, c);
 			g.x -= s * spd * DT;
@@ -1088,7 +1286,9 @@ static void updateMove(const input::State& in) {
 			g.speed = 0.0f;
 			poseOne(s_diving ? "Swim_Glide" : "Swim_Tread", true, false, false);
 		}
-		cj::advance(1);
+		s_swimFraction+=hasMoveInput ? rate : 256;
+		cj::advance(s_swimFraction>>8);
+		s_swimFraction&=255;
 		if (FrontEndMenuManager.m_cameraFollowDpad && !looking && camFollows(pd.walkUD, hasMoveInput))
 			followCam(g.heading);
 		return;
@@ -1103,7 +1303,7 @@ static void updateMove(const input::State& in) {
 		const pedmove::Input mi = { (float)pd.walkLR, (float)pd.walkUD, pd.pedWalk, !g.aiming, s_camYaw };
 		float wish = g.heading;
 		moving = pedmove::control(s_move, mi, CAM_TIMESTEP, wish);
-		if (moving) pedmove::turn(g.heading, wish, DT, false);
+		if (moving) pedmove::turn(g.heading, wish+scm_host::rules().playerCombat.sway(timing::vblanks()), DT, false);
 		else if (g.aiming) pedmove::turn(g.heading, s_camYaw, DT, true);
 	}
 
@@ -1119,7 +1319,7 @@ static void updateMove(const input::State& in) {
 	if (g.sprint > 100.0f) g.sprint = 100.0f;
 
 	// Aiming + Jump: combat roll left/right or toggle crouch!
-	if (g.aiming && !inAction && pd.jumpJustDown) {
+	if (controls.duck && !scm_host::rules().playerCombat.noDuck && g.aiming && !inAction && pd.jumpJustDown) {
 		if (pd.walkLR != 0) {
 			s_action = ACT_ROLL;
 			s_rollDir = pd.walkLR > 0 ? 1.0f : -1.0f;
@@ -1132,25 +1332,41 @@ static void updateMove(const input::State& in) {
 	}
 
 	// Auto-aim lock-on when holding R with a firearm (except Sniper which uses scope zoom)
-	s_hasLock = false;
+	s_lock={};
 	if (g.aiming && !inAction && !melee && wep.type != WEAPON_SNIPERRIFLE) {
 		float lx = 0, ly = 0, lz = 0, lhp = 1.0f;
-		if (peds::findLockTarget(g.x, g.y, g.z, s_camYaw, 25.0f, lx, ly, lz, lhp) >= 0) {
-			s_hasLock = true;
+		const bool heat=wep.type==WEAPON_RLAUNCHER_HS || wep.type==WEAPON_SATCHEL;
+		if (!heat) {
+			s_lock.ped=peds::findLockTarget(g.x,g.y,g.z,s_camYaw,25.f,lx,ly,lz,lhp);
+			if (s_lock.ped<0) s_lock.object=objectLock(lx,ly,lz,lhp);
+		}
+		if (!s_lock.active()) s_lock.vehicle=vehicleLock(heat,lx,ly,lz,lhp);
+		if (s_lock.active()) {
 			s_lockPos[0] = lx; s_lockPos[1] = ly; s_lockPos[2] = lz;
 			const float wantH = wrap(trig::atan2(-(lx - g.x), ly - g.y));
 			pedmove::turn(g.heading, wantH, DT, true);
 			weaponmodel::setLockTarget(true, lx, ly, lz, lhp);
 		}
 	}
-	if (!s_hasLock) weaponmodel::setLockTarget(false, 0, 0, 0, 0);
+	if (!s_lock.active()) weaponmodel::setLockTarget(false, 0, 0, 0, 0);
 
-	if (!melee && !inAction) {
+	if (controls.fire && !melee && !inAction && wep.type != WEAPON_CAMERA) {
 		const bool trigger = wep.automatic ? pd.attack : pd.attackJustDown;
 		const int gap = wep.type == WEAPON_FLAMETHROWER || wep.type == WEAPON_SPRAYCAN || wep.type == WEAPON_EXTINGUISHER ? 3
 		              : wep.type == WEAPON_GRENADE || wep.type == WEAPON_MOLOTOV || wep.type == WEAPON_RLAUNCHER || wep.type == WEAPON_RLAUNCHER_HS ? 32
 		              : wep.automatic ? 5 : 16;
-		if (trigger && s_fireCd == 0 && fireOne()) {
+		if (trigger && !s_fireCd && wep.type==WEAPON_DETONATOR) {
+			scm_host::vm().useDetonator();
+			s_fireCd=16;
+		} else if (trigger && !s_fireCd && wep.type==WEAPON_SATCHEL) {
+			auto& effects=scm_host::vm().effects;
+			if (wep.clip>0 && wep.total>0 && !s_reload &&
+			    effects.addCharge(g.x,g.y,g.z,s_lock.vehicle,world::area())) {
+				fireOne();
+				s_fireCd=16;
+				giveWeapon(WEAPON_DETONATOR,1);
+			}
+		} else if (trigger && s_fireCd == 0 && fireOne()) {
 			s_fireCd = gap;
 			const aeped::Pos p = pedPos();
 			aeweapon::fire(wep.type, p.x, p.y, p.z);   // CAEWeaponAudioEntity::WeaponFire
@@ -1159,21 +1375,21 @@ static void updateMove(const input::State& in) {
 			const float muzzleZ = s_crouching ? 0.92f : 1.32f;
 			const float a[3] = { g.x - sn * 0.45f + cs * 0.15f, g.y + cs * 0.45f + sn * 0.15f, g.z + muzzleZ };
 			float dir[3] = { -sn * cp, cs * cp, -sinf(pitch) };
-			if (s_hasLock) {
+			if (s_lock.active()) {
 				const float dx = s_lockPos[0] - a[0], dy = s_lockPos[1] - a[1], dz = s_lockPos[2] - a[2];
 				const float dl = sqrtf(dx * dx + dy * dy + dz * dz);
 				if (dl > 0.2f) { dir[0] = dx / dl; dir[1] = dy / dl; dir[2] = dz / dl; }
 			}
 			if (wep.type == WEAPON_GRENADE || wep.type == WEAPON_TEARGAS || wep.type == WEAPON_MOLOTOV) {
 				const float v[3] = { dir[0] * 14.0f, dir[1] * 14.0f, dir[2] * 10.0f + 6.5f };
-				weaponmodel::spawnProjectile(wep.type == WEAPON_MOLOTOV ? weaponmodel::PROJ_MOLOTOV : weaponmodel::PROJ_GRENADE, a, v);
+				weaponmodel::spawnProjectile(wep.type == WEAPON_MOLOTOV ? weaponmodel::PROJ_MOLOTOV : weaponmodel::PROJ_GRENADE, a, v, wep.type);
 				peds::gunShot(g.x, g.y, g.z);
 			} else if (wep.type == WEAPON_RLAUNCHER || wep.type == WEAPON_RLAUNCHER_HS) {
 				const float v[3] = { dir[0] * 34.0f, dir[1] * 34.0f, dir[2] * 34.0f };
-				weaponmodel::spawnProjectile(weaponmodel::PROJ_ROCKET, a, v);
+				weaponmodel::spawnProjectile(weaponmodel::PROJ_ROCKET, a, v, wep.type);
 				peds::gunShot(g.x, g.y, g.z);
 			} else if (wep.type == WEAPON_FLAMETHROWER || wep.type == WEAPON_SPRAYCAN || wep.type == WEAPON_EXTINGUISHER) {
-				weaponmodel::addSpray(a, dir, wep.type == WEAPON_FLAMETHROWER);
+				weaponmodel::addSpray(a, dir, wep.type);
 			} else {
 				const bool shotgun = wep.type == WEAPON_SHOTGUN || wep.type == WEAPON_SAWNOFF || wep.type == WEAPON_SPAS12;
 				const int pellets = shotgun ? 4 : 1;
@@ -1189,7 +1405,12 @@ static void updateMove(const input::State& in) {
 						for (int k = 0; k < 3; k++) b[k] = a[k] + (b[k] - a[k]) * h.t;
 					}
 					const bool hitPed = peds::bulletHit(a, b, wep.type);
-					const bool hitVeh = veh::bulletHit(a, b, shotgun ? 18.0f : 25.0f);
+					const bool hitVeh = veh::bulletHit(a, b, shotgun ? 18.0f : 25.0f, wep.type);
+					if (hitWall && !h.object && !hitPed && !hitVeh) scm_host::vm().buildingHit(h.model);
+					if (hitWall && h.object && !hitPed && !hitVeh) {
+						if (auto* o = scm_host::host().objects.get(h.object))
+							o->hit(shotgun ? 18 : 25, scm::EntityRules::Bullet, wep.type, true);
+					}
 					weaponmodel::addTracer(a, b, hitWall || hitPed || hitVeh, pi == 0);
 				}
 				peds::gunShot(g.x, g.y, g.z);      // CEventGunShot
@@ -1197,7 +1418,10 @@ static void updateMove(const input::State& in) {
 		}
 	}
 
-	updateAction(pd.jumpJustDown && !g.aiming, pd.attackJustDown, g.aiming, melee, hasMoveInput,
+	// X and A also deploy a parachute in free fall.
+	const bool falling = s_action == ACT_GLIDE;
+	updateAction((controls.jump || falling) && pd.jumpJustDown && !g.aiming,
+	             (controls.fire || falling) && pd.attackJustDown, g.aiming, melee, hasMoveInput,
 	             pd.sprint && sprinting);
 	if (s_action != ACT_NONE) {
 		s_footPhase = -1.0f;   // bIsInTheAir / an action owns the legs: no steps
@@ -1302,18 +1526,33 @@ static void startFall() {
 	poseOne(s_glideClip, true, false, true);
 }
 
+int swimState() { return isSwimming() ? s_swimState : 0; }
+void scriptVelocity(float* out) { s_step.velocity(DT,out); }
+
+void setScriptVelocity(const float* v) {
+	if (s_carTask!=CT_NONE || g.health<=0 || scm_host::rules().playerFrozen) return;
+	if (v[2] || s_action==ACT_GLIDE) {
+		if (s_action==ACT_SWIM || s_action==ACT_PARACHUTE) exitSwim();
+		if (s_action!=ACT_GLIDE) startFall();
+		s_jumpVX=v[0]; s_jumpVY=v[1]; s_jumpVZ=v[2];
+		s_scriptLaunch=true;
+	}
+	s_step.set(v,DT);
+	if (s_action==ACT_GLIDE) s_step.slideX=s_step.slideY=0;
+}
+
 // After every step: walls, then the feet (the glide lands by itself).
 static void collide() {
 	if (s_action == ACT_CLIMB || s_action == ACT_BUSTED || s_action == ACT_PARACHUTE) return;
 	if (physics())
-		for (const float hz : col::PED_SPHERE_Z) col::pushSphere(g.x, g.y, g.z + hz, col::PED_RADIUS);
+		for (const float hz : col::PED_SPHERE_Z) col::pushSphere(g.x, g.y, g.z + hz, col::PED_RADIUS, scm_host::rules().playerCombat.ignoredObject);
 	// hit by a moving vehicle: knocked back and hurt (CPed::KillPedWithCar, reduced)
 	veh::PedHit hit;
 	veh::pushPed(g.x, g.y, g.z + 1.0f, col::PED_RADIUS, vehicleId(), &hit);
 	static uint32_t s_lastHit;
 	if (hit.id >= 0 && hit.speed > 0.08f && timing::vblanks() - s_lastHit > 30) {
 		s_lastHit = timing::vblanks();
-		hitByVehicle(hit.vx * 60.0f, hit.vy * 60.0f, hit.speed * 120.0f);
+		hitByVehicle(hit.vx * 60.0f, hit.vy * 60.0f, hit.speed * 120.0f, hit.id);
 		veh::pedHitSound(hit.id, g.x, g.y, g.z);
 	}
 	peds::pushPlayer(g.x, g.y, g.z, col::PED_RADIUS);
@@ -1364,7 +1603,9 @@ static void collide() {
 // between pulls the camera in at once; it eases back out when clear.
 static void updateCamera(bool snap = false) {
 	const bool inCar = s_carTask != CT_NONE && s_carTask != CT_GOTO;
-	const float want = inCar ? s_camCarDist : dbg::opts.camDist;
+	const int zoom=scm_host::rules().presentation.zoom;
+	const float zoomScale=zoom==0 ? .55f : zoom==1 ? .78f : zoom==3 ? 1.35f : 1.f;
+	const float want = inCar ? s_camCarDist : dbg::opts.camDist*zoomScale;
 	float d = want;
 	if (physics()) {
 		float sp, cp, sy, cy;
@@ -1407,12 +1648,26 @@ void positionEntryCamera(float yaw) {
 enum EntryStyle : uint8_t { ES_CAR, ES_BIKE, ES_DIRECT };
 static EntryStyle s_style;
 static char s_animPrefix[12];     // bike group clip prefix ("BIKEs_", "BMX_", "QUAD_"...)
+static int s_waterCheck;
+static bool s_submerged;
+static bool s_restoreRemote;
+static float s_returnX, s_returnY, s_returnZ, s_returnHeading;
 static bool s_remote;             // RC: CJ hidden while driving
 static unsigned s_pedalTicks;
 static bool s_pedalBike;          // BMX / MTB / choppa: the pedal cycle while accelerating
 
 int vehicleId() { return s_carTask == CT_NONE ? -1 : s_car; }
+bool stoppedOnFoot() {
+	if (s_carTask != CT_NONE) return false;
+	return scm_host::rules().playerFrozen ||
+	       (g.speed < .2f && s_action != ACT_GLIDE && s_action != ACT_CLIMB && s_action != ACT_PARACHUTE);
+}
+
 bool driving() { return s_carTask == CT_DRIVE; }
+bool enteringCar() { return s_carTask >= CT_GOTO && s_carTask <= CT_CLOSE; }
+bool canStartMission() {
+	return g.health > 0 && !s_teleportWait && s_action == ACT_NONE && (s_carTask == CT_NONE || driving());
+}
 float camLookH() { return s_lookH; }
 bool hiddenInVehicle() { return s_remote && s_carTask == CT_DRIVE; }
 
@@ -1470,6 +1725,15 @@ static void placeAt(const veh::Vehicle& v, const float l[3]) {
 	g.y = w[1];
 	g.z = w[2] - cj::lift();
 	g.heading = veh::heading(v);
+}
+
+void syncTripSeat() {
+	const auto* v=veh::get(s_car);
+	float seat[3],door[3];
+	if (!driving() || !v || !carPoints(*v,seat,door)) return;
+	placeAt(*v,seat);
+	s_viewZ=g.z;
+	positionEntryCamera(g.heading);
 }
 
 bool attachedMatrix(float ox, float oy, float oz, s32 out[12]) {
@@ -1542,6 +1806,11 @@ static void endCarTask(bool onFoot) {
 	g.inVehicle = false;
 	g.vehicleName = nullptr;
 	s_action = ACT_NONE;
+	if (s_restoreRemote) {
+		s_restoreRemote = false;
+		teleport(s_returnX, s_returnY, s_returnZ, s_returnHeading);
+		return;
+	}
 	if (onFoot) {
 		placeOnGround();
 		pedmove::reset(s_move);
@@ -1551,14 +1820,24 @@ static void endCarTask(bool onFoot) {
 
 void leaveVehicleNow() { endCarTask(true); }
 
-static void startDriving() {
+static void startDriving(bool scripted = false) {
+	s_waterCheck = 0;
 	s_carTask = CT_DRIVE;
 	s_pedalTicks = 0;
 	s_wantExit = false;
 	g.inVehicle = true;
-	veh::setDriver(s_car, true);
+	veh::setDriver(s_car, true, scripted);
 	vehdata::Info info;
-	const veh::Vehicle* v = veh::get(s_car);
+	auto* v = veh::get(s_car);
+	if (v && v->freebies && !scripted) {
+		v->freebies=false;
+		switch (v->modelId) {
+		case 420: case 438: if (g.money<=99999899) g.money+=100; break;
+		case 416: if (g.health<100) g.health=fminf(100,g.health+20); break;
+		case 427: if (g.armour<100) g.armour=100; break;
+		case 596: case 597: case 598: case 599: giveWeapon(WEAPON_SHOTGUN,5); break;
+		}
+	}
 	if (v && vehdata::read(v->vehIndex, info)) g.vehicleName = TheText.get(info.gxt);
 }
 
@@ -1584,6 +1863,16 @@ static void chooseStyle(const veh::Vehicle& v, const vehdata::Info& info) {
 	else s_style = ES_DIRECT;
 }
 
+bool takeRemote(int id) {
+	const float x=g.x, y=g.y, z=g.z, heading=g.heading;
+	enterVehicleNow(id);
+	if (!driving() || vehicleId()!=id) return false;
+	s_returnX=x; s_returnY=y; s_returnZ=z; s_returnHeading=heading;
+	s_restoreRemote=s_remote=true;
+	s_style=ES_DIRECT;
+	return true;
+}
+
 void enterVehicleNow(int id) {
 	veh::Vehicle* v = veh::get(id);
 	if (!v || v->status == veh::STATUS_WRECKED || !vehmdl::ready(v->model)) return;
@@ -1592,7 +1881,7 @@ void enterVehicleNow(int id) {
 	if (!vehdata::read(v->vehIndex, info)) return;
 	s_car = id;
 	chooseStyle(*v, info);
-	startDriving();
+	startDriving(true);
 }
 
 static void startCarTask(CarTask t) {
@@ -1615,12 +1904,37 @@ static void tryEnter() {
 	s_action = ACT_NONE;
 }
 
+// SCM 0501 opts into the DS X button action. Leave steering, throttle,
+// horn and the aircraft controls untouched.
+static void driveBy(const veh::Vehicle& v, u32 held) {
+	const auto& controls = scm_host::rules().controls;
+	if (!controls.driveBy || !controls.fire || s_remote || v.cls != veh::CLS_AUTOMOBILE ||
+	    v.status == veh::STATUS_WRECKED || g.health <= 0.f) return;
+	advanceFireTimers();
+	if (!(held & input::JUMP) || s_fireCd || s_wantExit) return;
+	const int type = g.weaponType;
+	if (type != WEAPON_MICRO_UZI && type != WEAPON_MP5 && type != WEAPON_TEC9) return;
+	if (!fireOne()) return;
+	s_fireCd = 5;
+	const float side = held & input::RIGHT ? 1.f : -1.f;
+	const float a[3] = {g.x, g.y, g.z + 1.f};
+	float b[3] = {a[0]+side*v.right[0]*25.f, a[1]+side*v.right[1]*25.f, a[2]};
+	col::Hit wall;
+	const bool blocked = col::castSegment(a,b,wall);
+	if (blocked) for (int k=0; k<3; ++k) b[k]=a[k]+(b[k]-a[k])*wall.t;
+	const bool hit = peds::bulletHit(a,b,type);
+	if (blocked && !hit && !wall.object) scm_host::vm().buildingHit(wall.model);
+	weaponmodel::addTracer(a,b,blocked || hit,true);
+	aeweapon::fire(type,a[0],a[1],a[2]);
+	peds::gunShot(g.x,g.y,g.z);
+}
+
 // CTaskSimpleCarDrive per vehicle type: the pad -> veh::Controls and the pose
 static void driveStep(veh::Vehicle& v, u32 held) {
 	const pad::Pad& pd = pad::raw();
 	const bool flying = v.cls == veh::CLS_HELI || v.cls == veh::CLS_PLANE;
 	veh::Controls c = {};
-	c.steer = (float)pd.walkLR / 128.0f;
+	c.steer = (float)scm_host::vm().presentation().steer(pd.walkLR) / 128.0f;
 	if (flying) {
 		// A throttle, B descend / brake, d-pad up/down pitch (up = nose down), left/right roll, L / R yaw
 		c.accel = held & input::PRIMARY ? 1.0f : 0.0f;
@@ -1633,7 +1947,8 @@ static void driveStep(veh::Vehicle& v, u32 held) {
 		c.handbrake = held & input::AIM;
 		c.horn = pad::hornHeld();
 	}
-	if (pd.enterExitJustDown) s_wantExit = true;
+	if (!v.access.canPlayerExit()) s_wantExit = false;
+	else if (scm_host::rules().controls.enterExit && pd.enterExitJustDown) s_wantExit = true;
 	if (s_wantExit) { c.accel = 0.0f; c.brake = v.speedFwd > 0.0f && !flying ? 1.0f : 0.0f; c.steer = 0.0f; }
 	veh::setControls(s_car, c);
 	const float s = v.rawSteer;
@@ -1680,6 +1995,10 @@ static bool carStep(u32 held) {
 		endCarTask(true);
 		return false;
 	}
+	if ((s_carTask == CT_GOTO || s_carTask == CT_OPEN) && !v->access.canEnter(true)) {
+		endCarTask(true);
+		return false;
+	}
 	s_taskSteps++;
 	if (s_carTask == CT_GOTO) {
 		// CTaskComplexGoToCarDoorAndStandStill: walk at the door point with a
@@ -1707,6 +2026,19 @@ static bool carStep(u32 held) {
 	}
 	pad::setOverride(nullptr);
 	if (s_carTask == CT_DRIVE) {
+		if (s_remote && scm_host::rules().controls.rcDetonate && (held & input::JUMP)) {
+			veh::blowUp(s_car);
+			return true;
+		}
+		if (!s_remote) {
+			if (!s_waterCheck) {
+				s_submerged = veh::cabinSubmerged(*v);
+				s_waterCheck = 15; // sample the water mesh at 4 Hz
+			}
+			--s_waterCheck;
+			updateBreath(s_submerged && !(v->rules.flags & scm::EntityRules::Watertight));
+		}
+		driveBy(*v, held);
 		driveStep(*v, held);
 		placeAt(*v, seat);
 		g.speed = fabsf(v->speedFwd) * 50.0f;
@@ -1725,7 +2057,7 @@ static bool carStep(u32 held) {
 				veh::setDriver(s_car, false);
 				g.vehicleName = nullptr;
 				endCarTask(true);
-				takeDamage(dmg);
+				if (scm_host::rules().player.allows(scm::EntityRules::Collision)) takeDamage(dmg, -1, scm::Fall);
 				s_action = ACT_GLIDE;
 				s_jumpVX = bvx; s_jumpVY = bvy; s_jumpVZ = 1.8f;
 				s_glideClip = "CAR_rollout_LHS";
@@ -1789,11 +2121,18 @@ static bool carStep(u32 held) {
 
 void vehicleExploded(int id) {
 	if (id != s_car) return;
+	const bool remote = s_remote;
 	endCarTask(true);
-	g.health = 0.0f;
+	if (remote) return;
+	if (scm_host::rules().player.allows(scm::EntityRules::Explosion)) {
+		scm_host::pedDamaged(-1, -1, id, false, scm::Blast);
+		g.health = 0.0f;
+	}
 }
 
-void explosionDamage(float x, float y, float, float damage) {
+void explosionDamage(float x, float y, float, float damage, int sourceCar) {
+	if (!scm_host::rules().player.allows(scm::EntityRules::Explosion)) return;
+	if (damage > 0.f && g.health > 0.f) scm_host::pedDamaged(-1, -1, sourceCar, false, scm::Blast);
 	g.health -= damage;
 	if (g.health < 0.0f) g.health = 0.0f;
 	if (s_carTask != CT_NONE) return;
@@ -1806,9 +2145,11 @@ void explosionDamage(float x, float y, float, float damage) {
 	poseOne(s_glideClip, true, false, true);
 }
 
-void hitByVehicle(float vx, float vy, float damage) {
+void hitByVehicle(float vx, float vy, float damage, int sourceCar) {
+	if (!scm_host::rules().player.allows(scm::EntityRules::Collision)) return;
 	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) return;
 	if (s_carTask == CT_GOTO) endCarTask(false);
+	if (damage > 0.f && g.health > 0.f) scm_host::pedDamaged(-1, -1, sourceCar, false, scm::RunOver);
 	g.health -= damage;
 	if (g.health < 0.0f) g.health = 0.0f;
 	s_action = ACT_GLIDE;
@@ -1819,8 +2160,9 @@ void hitByVehicle(float vx, float vy, float damage) {
 	poseOne(s_glideClip, true, false, true);
 }
 
-void takeDamage(float damage) {
+void takeDamage(float damage, int attacker, int cause) {
 	if (damage <= 0.0f || g.health <= 0.0f) return;
+	scm_host::pedDamaged(-1, attacker, -1, false, cause);
 	const float a = g.armour < damage ? g.armour : damage;
 	g.armour -= a;
 	g.health -= damage - a;
@@ -1831,6 +2173,62 @@ bool isDown() { return s_action == ACT_DOWN || s_action == ACT_GETUP || s_action
 bool isBusted() { return s_action == ACT_BUSTED; }
 bool isClimbing() { return s_action == ACT_CLIMB; }
 bool isSwimming() { return s_action == ACT_SWIM; }
+int recoveryTask() { return s_action == ACT_DOWN || s_action == ACT_GETUP ? s_recoveryOp : 0; }
+
+void clearRecovery() {
+	if (recoveryTask()) {
+		s_action = ACT_NONE;
+		pedmove::resume(s_move, false);
+	}
+	s_recoveryOp = 0;
+}
+
+void scriptRecover(int op, bool front, float dx, float dy, int ticks) {
+	if (g.inVehicle || g.health <= 0 || s_carTask != CT_NONE || (s_action != ACT_NONE && !recoveryTask())) return;
+	cj::scriptTrack().stop();
+	if (dx || dy) g.heading = trig::atan2(-dx, dy);
+	s_crouching = false;
+	s_recoveryOp = op;
+	s_groundTicks = ticks;
+	s_action = ACT_DOWN;
+	s_hitClip = (op == 0x0673 || op == 0x06A5) ? "EV_dive" : front ? "KO_skid_back" : "KO_skid_front";
+	s_getupClip = front ? "getup_front" : "getup";
+	s_downSteps = s_downTotal = 0;
+	pedmove::suspend(s_move);
+	poseOne(s_hitClip, false, (op == 0x0673 || op == 0x06A5), true);
+}
+
+void beginScriptMount() {
+	if (s_carTask != CT_NONE) endCarTask(false);
+	if (s_action == ACT_SWIM || s_action == ACT_PARACHUTE) exitSwim();
+	clearRecovery();
+	s_action = ACT_NONE;
+	s_crouching = s_diving = false;
+	s_teleportWait = 0;
+	s_preserveHeight=false;
+	s_step={}; s_scriptLaunch=false;
+	s_stepVX = s_stepVY = s_jumpVX = s_jumpVY = s_jumpVZ = g.speed = 0;
+	pedmove::reset(s_move);
+	poseOne(cj::motion().idle, true, false, true);
+}
+
+void scriptJump() {
+	if (g.inVehicle || g.health <= 0 || s_action != ACT_NONE || s_carTask != CT_NONE || !physics()) return;
+	s_crouching = false;
+	s_launchClip = "JUMP_launch";
+	s_jumpH = JUMP_H_STAND;
+	s_action = ACT_LAUNCH;
+	poseOne(s_launchClip, false, true, true);
+}
+
+bool inAir() { return s_action == ACT_GLIDE || s_action == ACT_PARACHUTE; }
+
+bool jumping() { return s_action == ACT_LAUNCH || s_action == ACT_GLIDE || s_action == ACT_LAND; }
+
+void scriptCrouch(bool enabled) {
+	if (!enabled || (!g.inVehicle && g.health > 0 && s_action == ACT_NONE)) s_crouching = enabled;
+}
+
 bool isCrouching() { return s_crouching && s_action == ACT_NONE && !g.inVehicle; }
 bool isDiving() { return s_action == ACT_SWIM && s_diving; }
 bool isParachuting() { return s_action == ACT_PARACHUTE; }
@@ -1840,6 +2238,7 @@ void bust() {
 	if (s_action == ACT_BUSTED || s_action == ACT_DEAD || g.health <= 0.0f) return;
 	if (s_carTask != CT_NONE) endCarTask(true);
 	if (s_action == ACT_SWIM) exitSwim();
+	selectRestart(true);
 	s_bustedStars = g.wantedLevel > 0 ? g.wantedLevel : 1;
 	s_bustedT = 0.0f;
 	s_action = ACT_BUSTED;
@@ -1864,11 +2263,12 @@ static void dieNow(float rel) {
 	poseOne(s_hitClip, false, false, true);
 }
 
-void meleeHitBy(float fx, float fy, int move, float damage) {
+void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int cause) {
+	if (!scm_host::rules().player.allows(scm::EntityRules::Melee)) return;
 	if (s_action == ACT_DEAD || g.health <= 0.0f) return;
-	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) { takeDamage(damage); return; }
+	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) { takeDamage(damage, attacker, cause); return; }
 	if (s_carTask == CT_GOTO) endCarTask(false);
-	takeDamage(damage);
+	takeDamage(damage, attacker, cause);
 	aeped::pedHit(pedPos());
 	const float rel = relHeading(fx, fy);
 	const bool front = fabsf(rel) < 0.785f, back = fabsf(rel) > 2.356f;
@@ -1894,6 +2294,7 @@ void meleeHitBy(float fx, float fy, int move, float damage) {
 		s_hitClip = back ? "KO_skid_back" : "KO_skid_front";
 		s_getupClip = back ? "getup_front" : "getup";
 		s_action = ACT_DOWN;
+		s_recoveryOp = 0;
 		s_downSteps = s_downTotal = 0;
 		aeped::sayPain(aeped::PAIN_CJ_GENERIC_HIGH, pedPos());
 	} else {
@@ -1907,22 +2308,42 @@ void meleeHitBy(float fx, float fy, int move, float damage) {
 
 // CWanted::UpdateWantedLevel
 static void updateWanted() {
-	if (s_chaos > 4600) s_chaos = 4600;   // MaximumChaosLevel
+	// Cap chaos too, so raising the limit cannot resurrect blocked stars.
+	static const uint32_t limit[] = {0, 179, 549, 1199, 2399, 4599, 4600};
+	const uint32_t maximum = limit[scm_host::rules().maxWanted];
+	if (s_chaos > maximum) s_chaos = maximum;
 	static const uint32_t k_stars[6] = { 50, 180, 550, 1200, 2400, 4600 };
 	int w = 0;
 	while (w < 6 && s_chaos >= k_stars[w]) w++;
 	g.wantedLevel = w;
 }
 
+// CWanted::Suspend: a new offence during parole restores the previous chaos.
+void suspendWanted() {
+	if (!s_chaos) return;
+	s_paroleChaos = s_chaos;
+	s_paroleTicks = 20 * 60;
+	s_chaos = s_wantedMs = 0;
+	updateWanted();
+}
+
 void registerCrime(Crime c) {
-	static const uint8_t k_mult[] = { 5, 45, 35, 100, 18, 25, 2 };   // ReportCrimeNow, m_Multiplier 1
-	s_chaos += k_mult[c];
+	static const uint8_t k_mult[] = { 5, 45, 35, 100, 18, 25, 2, 70 };   // ReportCrimeNow, m_Multiplier 1
+	const int points = (int)(k_mult[c] * scm_host::rules().wanted + 0.5f);
+	if (points <= 0) return;
+	if (s_paroleTicks) {
+		s_chaos = s_paroleChaos;
+		s_paroleTicks = 0;
+	}
+	s_chaos += points;
 	updateWanted();
 }
 
 void setWantedLevel(int level) {
+	s_paroleTicks = 0;
 	static const uint32_t k_chaos[7] = { 0, 70, 200, 570, 1220, 2420, 4620 };
-	s_chaos = k_chaos[level < 0 ? 0 : level > 6 ? 6 : level];
+	const int cap = scm_host::rules().maxWanted;
+	s_chaos = k_chaos[level < 0 ? 0 : level > cap ? cap : level];
 	updateWanted();
 }
 
@@ -1933,6 +2354,8 @@ static void updateCarCamera(const veh::Vehicle& v, bool looking) {
 	const vehmdl::Model* m = vehmdl::get(v.model);
 	const float len = m ? m->bmax[1] - m->bmin[1] : 4.5f;
 	const float top = m ? m->bmax[2] : 1.0f;
+	const auto& tweak=scm_host::rules().presentation.tweak;
+	const bool custom=tweak.model && tweak.model==v.modelId;
 	const float sp = math_backend::squareRoot(v.moveSpeed[0] * v.moveSpeed[0] + v.moveSpeed[1] * v.moveSpeed[1]);
 	const bool flying = v.cls == veh::CLS_HELI || v.cls == veh::CLS_PLANE;
 	float target = veh::heading(v);
@@ -1940,15 +2363,51 @@ static void updateCarCamera(const veh::Vehicle& v, bool looking) {
 	if (!looking && FrontEndMenuManager.m_cameraFollowDpad) {
 		const float d = wrap(target - s_camYaw);
 		s_camYaw = wrap(s_camYaw + d * (sp > 0.02f ? 0.12f : 0.05f));
-		const float wantPitch = flying ? 0.3f - v.fwd[2] * 0.6f : 0.22f;
+		const float wantPitch = custom ? tweak.angle : flying ? 0.3f - v.fwd[2] * 0.6f : 0.22f;
 		s_camPitch += (wantPitch - s_camPitch) * 0.05f;
 	}
-	const float want = len * (flying ? 1.4f : 1.05f) + (flying ? 4.0f : 2.2f) + sp * 4.0f;
+	const int mode = scm_host::rules().carCamera;
+	const float scale = mode == 0 ? .55f : mode == 1 ? .78f : mode == 3 ? 1.35f : 1.f;
+	const float want = custom ? tweak.distance : (len * (flying ? 1.4f : 1.05f) + (flying ? 4.0f : 2.2f) + sp * 4.0f) * scale;
 	s_camCarDist += (want - s_camCarDist) * 0.1f;
-	s_lookH += (top + 0.9f - s_lookH) * 0.2f;
+	s_lookH += ((custom ? tweak.altitude : top + 0.9f) - s_lookH) * 0.2f;
+}
+
+void resetUponResurrection() {
+	scm_host::pedDamaged(-1);
+	g.health = g.maxHealth;
+	g.breath = g.maxBreath;
+	s_bustedT = s_wastedT = 0;
+	if (s_action == ACT_DEAD || s_action == ACT_BUSTED) {
+		s_action = ACT_NONE;
+		pedmove::reset(s_move);
+		poseOne(cj::motion().idle, true, false, true);
+	}
+	setWantedLevel(0);
+	chud::clearBanner();
+}
+
+static void finishRestart(bool arrested) {
+	auto& rules = scm_host::vm().restarts();
+	const bool penalties = arrested ? rules.arrestPenalties : rules.deathPenalties;
+	const int fine = rules.restartFine(arrested, s_bustedStars);
+	if (penalties) {
+		g.armour = 0;
+		if (fine) g.money = g.money >= fine ? g.money - fine : 0;
+		clearWeapons();
+	}
+	hud::log("%s -> %.0f,%.0f (-$%d)", arrested ? "busted" : "wasted", s_destination.x, s_destination.y, fine);
+	setClock((g_clockH + 12) % 24, g_clockM);
+	world::setArea(0);
+	entryexits::setPlayerEntry(-1);
+	col::resetScene();
+	teleport(s_destination.x, s_destination.y, s_destination.z, s_destination.heading);
+	resetUponResurrection();
 }
 
 void init() {
+	s_step={}; s_scriptLaunch=false;
+	s_bustedT = s_wastedT = 0;
 	g = {};
 	g.x = SPAWN_X; g.y = SPAWN_Y; g.z = SPAWN_Z;
 	g.health = g.maxHealth = 100.0f;     // STAT_MAX_HEALTH 569 -> 100
@@ -1958,7 +2417,7 @@ void init() {
 	g.breath = g.maxBreath;              // on land the breath bar stays hidden
 	g.money = 0;
 	g.wantedLevel = 0;
-	s_chaos = s_wantedMs = 0;
+	s_chaos = s_wantedMs = s_paroleTicks = 0;
 	g.fat = 0.0f;
 	g.muscle = 0.0f;
 	g_clockH = 12; g_clockM = 0;
@@ -1973,6 +2432,7 @@ void init() {
 	s_betaSign = 0;
 	s_zoneTimer = 0;
 	s_teleportWait = 0;
+	s_preserveHeight=false;
 	s_camDrag = false;
 	pedmove::reset(s_move);
 	s_spent = false;
@@ -2006,13 +2466,22 @@ void init() {
 }
 
 void update(bool control) {
+	g.fired = false;
 	// Keep simulation and script button polling live while CJ ignores the pad.
 	static const input::State neutral{};
+	if (g.health<=0 || g.inVehicle) scm_host::vm().endJetpack();
+	static uint32_t lastBleed;
+	if (scm_host::rules().playerCombat.bleeding && g.health>0 && timing::vblanks()-lastBleed>=16) {
+		lastBleed=timing::vblanks();
+		weaponmodel::addBlood(g.x,g.y,g.z+1.f);
+	}
+	const bool frozen = (scm_host::rules().playerRemoved || scm_host::rules().playerFrozen || scm_host::host().mountFor(1)) && s_carTask == CT_NONE;
+	if (frozen) control = false;
 	const auto& in = control ? input::get() : neutral;
 	pad::update(in, s_carTask == CT_DRIVE || dbg::opts.alwaysRadio);
 	if (!control) pad::consumeEdges();
 	if ((s_carTask == CT_DRIVE || dbg::opts.alwaysRadio) && pad::raw().nextWeaponJustDown) aeradio::nextStation();
-	g.vehicleRequest = pad::get().enterExitJustDown;
+	g.vehicleRequest = scm_host::rules().controls.enterExit && pad::get().enterExitJustDown;
 	// inVehicle stays false until a car exists to enter. Y is the edge the
 	// vehicle port will consume; pressing it on foot changes nothing else.
 
@@ -2020,6 +2489,7 @@ void update(bool control) {
 	uint32_t dv = v - s_lastVbl;
 	s_lastVbl = v;
 	if (dv > 6) dv = 6; // a stall shouldn't skip the clock or the exercise timers
+	dv=scm_host::vm().presentation().scaled(scm::Presentation::Player,dv);
 	tickClock(dv);
 
 	if (s_teleportWait) {
@@ -2034,9 +2504,10 @@ void update(bool control) {
 				return;
 			}
 		} else {
-			if (col::available()) g.z = hit.z;
+			if (col::available() && !s_preserveHeight) g.z = hit.z;
 			s_teleportWait = 0;
 		}
+		s_preserveHeight=false;
 		s_viewZ = g.z;
 	}
 
@@ -2056,10 +2527,29 @@ void update(bool control) {
 	if (steps > stepCap) steps = stepCap;
 	for (uint32_t i = 0; i < steps; i++) {
 		// Y on foot (not mid-jump / punch): CTaskComplexEnterCarAsDriver
-		if (s_carTask == CT_NONE && s_action == ACT_NONE && pad::raw().enterExitJustDown && g.health > 0.0f) tryEnter();
-		if (!(s_carTask != CT_NONE && carStep(in.held))) {
+		if (!frozen && s_carTask == CT_NONE && s_action == ACT_NONE && pad::raw().enterExitJustDown && g.health > 0.0f) {
+			if (scm_host::rules().playerCombat.jetpack) scm_host::vm().endJetpack();
+			else if (pad::raw().target) scm_host::toggleRecruit();
+			else if (scm_host::rules().controls.enterExit) tryEnter();
+		}
+		if (s_lock.active() && (frozen || s_carTask!=CT_NONE || scm_host::rules().playerCombat.jetpack))
+			clearAimLock();
+		if (s_carTask!=CT_NONE) s_step={};
+		else s_step.dx=s_step.dy=s_step.dz=0;
+		const float px=g.x, py=g.y, pz=g.z;
+		if (frozen) cj::advance(1); // script clips keep ticking without applying root motion
+		else if (scm_host::rules().playerCombat.jetpack && g.health>0 && s_carTask==CT_NONE &&
+		         s_action==ACT_NONE) jetpackStep(in);
+		else if (!(s_carTask != CT_NONE && carStep(in.held))) {
+			if (s_action != ACT_SWIM && g.breath < g.maxBreath) updateBreath(false);
 			updateMove(in);
+			if (s_action!=ACT_GLIDE) s_scriptLaunch=false;
+			s_step.slide(g.x,g.y,1,DT);
 			collide();
+		}
+		if (!frozen && s_carTask==CT_NONE) {
+			const float dx=g.x-px,dy=g.y-py,dz=g.z-pz;
+			s_step.dx=dx; s_step.dy=dy; s_step.dz=dz;
 		}
 		if (world::area() == 0) veh::step();
 		if (s_carTask == CT_DRIVE) {   // the driver follows the car it just moved
@@ -2080,34 +2570,11 @@ void update(bool control) {
 			dieNow(0.0f);
 			chud::showBanner(chud::BANNER_WASTED, "WASTED", nullptr, 0, 0, 210);
 		}
-		if ((s_wastedT += (float)dv / 60.0f) > 3.0f) {
-			const RestartPoint& hosp = nearestRestart(false);
-			hud::log("wasted -> hospital %.0f,%.0f", hosp.x, hosp.y);
-			s_wastedT = 0.0f;
-			if (g.money >= 100) g.money -= 100; else g.money = 0;
-			setClock((g_clockH + 12) % 24, g_clockM);
-			world::setArea(0);
-			teleport(hosp.x, hosp.y, hosp.z, hosp.heading);
-			g.health = g.maxHealth;
-			setWantedLevel(0);
-			chud::clearBanner();
-		}
+		if (s_wastedT == 0.f && dv) selectRestart(false);
+		if ((s_wastedT += (float)dv / 60.0f) > 3.0f) finishRestart(false);
 	} else if (s_action == ACT_BUSTED) {
 		s_wastedT = 0.0f;
-		if ((s_bustedT += (float)dv / 60.0f) > 3.0f) {
-			const RestartPoint& pol = nearestRestart(true);
-			const int fine = s_bustedStars * 100;
-			hud::log("busted -> police %.0f,%.0f (-$%d)", pol.x, pol.y, fine);
-			s_bustedT = 0.0f;
-			g.money = g.money >= fine ? g.money - fine : 0;
-			clearWeapons();
-			setClock((g_clockH + 12) % 24, g_clockM);
-			world::setArea(0);
-			teleport(pol.x, pol.y, pol.z, pol.heading);
-			g.health = g.maxHealth;
-			setWantedLevel(0);
-			chud::clearBanner();
-		}
+		if ((s_bustedT += (float)dv / 60.0f) > 3.0f) finishRestart(true);
 	} else {
 		s_wastedT = 0.0f;
 		s_bustedT = 0.0f;
@@ -2122,10 +2589,13 @@ void update(bool control) {
 	}
 	updateCamera();
 
+	if (s_paroleTicks) s_paroleTicks = dv < s_paroleTicks ? s_paroleTicks - dv : 0;
+	if (g.health>0 && g.wantedLevel<4 && g.wantedLevel<scm_host::rules().maxWanted && !world::area() &&
+	    scm_host::rules().militaryZone(g.x,g.y,g.z)) setWantedLevel(4);
 	// CWanted::Update: a chaos point goes every second nobody from the police is near
 	if (s_chaos && (s_wantedMs += dv) >= 60) {
 		s_wantedMs = 0;
-		if (!peds::copNear(g.x, g.y, 18.0f)) {
+		if (scm_host::rules().ignoresPlayer(true) || !peds::copNear(g.x, g.y, 18.0f)) {
 			s_chaos--;
 			updateWanted();
 		}

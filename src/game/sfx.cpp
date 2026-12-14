@@ -22,6 +22,16 @@ static bool s_ok;
 static int s_tunePair = -1, s_tuneLoaded;
 static aesound::Sound* s_tune[2];
 
+void queueMenuSounds() {
+	// The same A press plays Select before the next audio service tick.
+	// Prime just that stereo pair (888 bytes per channel) immediately.
+	aebank::loadNow(ae::BANK_GENRL_FRONTEND_MENU, 6, true);
+	aebank::loadNow(ae::BANK_GENRL_FRONTEND_MENU, 7, true);
+	for (uint16_t i = 0; i < MENU_SOUNDS; ++i) aebank::pin(ae::BANK_GENRL_FRONTEND_MENU, i);
+	aebank::pin(ae::BANK_GENRL_FRONTEND_GAME, SND_WHOOSH_L);
+	aebank::pin(ae::BANK_GENRL_FRONTEND_GAME, SND_WHOOSH_R);
+}
+
 void init() {
 	if (s_ok) return;
 	audio::init();
@@ -71,7 +81,7 @@ static void forgetTune(aesound::Sound& s, int pos) {
 // LOADING bank, looped. One channel is read per call so the loading screen
 // spreads the ~100 KB over two frames; both sides start together.
 bool tuneStep() {
-	if (!s_ok || s_tune[0] || s_tune[1]) return true;
+	if (!audio::enabled() || !s_ok || s_tune[0] || s_tune[1]) return true;
 	if (s_tunePair < 0) {
 		s_tunePair = (rand() % 4) * 2;
 		s_tuneLoaded = 0;
