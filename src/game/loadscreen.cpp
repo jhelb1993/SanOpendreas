@@ -19,6 +19,7 @@
 #include "game/menu/menu.h"
 #include "game/missions.h"
 #include "game/peds.h"
+#include "game/peddata.h"
 #include "game/player.h"
 #include "game/scm_host.h"
 #include "game/sfx.h"
@@ -213,7 +214,11 @@ static bool jobVehicles() {
 	return vehdata::initStep();
 }
 static bool jobTracks() { veh::loadTracks(); return true; }
-static bool jobPeds() { return peds::initStep(); }        // peds.dped, first ped models, start-of-game crowd
+static bool jobPedData() {
+	if (!peddata::initStep()) return false;
+	peds::init();
+	return true;
+}
 static bool jobCutsceneActors() { return cutscene::preloadActorsStep(); }
 static bool jobCutsceneVehicles() { return cutscene::preloadVehiclesStep(); }
 static bool jobAudio() { return audio::initGameStep(); }   // surfaces, audio zones, in-game sounds
@@ -256,10 +261,13 @@ static bool (*const s_jobs[])() = {
 	jobAudio,     // reserve pinned samples and the stream ring before map caches fill STREAM
 	world::openIndex,
 	col::initIndex, // reserve both contiguous tables before map display lists fragment STREAM
+	// Reserve path pages and actor pools before optional map display lists.
+	// Without peddata, INTRO2 waits forever for RYDER2 at HAS_SPECIAL_CHARACTER_LOADED.
+	jobPedData,
+	jobVehicles, vehdata::indexModelsStep, jobTracks,
 	world::initStep,
 	jobCol,
-	jobVehicles, vehdata::indexModelsStep, jobTracks,
-	jobPeds,
+	peds::initStep, // spawn only after ground collision is ready
 };
 static bool (*const s_castJobs[])() = {
 	jobCutsceneActors, jobCutsceneVehicles, jobReport,

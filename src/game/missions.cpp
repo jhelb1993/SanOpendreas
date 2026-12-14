@@ -41,7 +41,7 @@ static constexpr Point SWEET = {2515.07f, -1673.98f, 12.71f};
 static constexpr Point BARBER = {2077.84f, -1792.59f, 12.38f};
 static constexpr Point SHOP = {2070.86f, -1793.84f, 12.661f};
 static constexpr Point PIZZA = {2105.32f, -1806.49f, 12.694f};
-static constexpr Point CHAIR = {413.64f, -19.94f, 1000.8f};
+static constexpr Point CHAIR = {414.3f, -19.9f, 1000.806f}; // Ryder fallback if BARB cannot load
 static constexpr Point COUNTER = {372.f, -120.1f, 1000.45f};
 static bool s_inShop, s_served;
 static constexpr Point HOME = {2473.88f, -1692.81f, 12.52f};
@@ -279,15 +279,34 @@ const char* title() {
 	if (!s_ready) return "SCM NOT AVAILABLE";
 	return s_passed == 0 ? "IN THE BEGINNING" : s_passed == 1 ? "BIG SMOKE" : s_passed == 2 ? "RYDER" : "SWEET";
 }
-static bool atService() {
-	const Point& p = s_objective == HAIRCUT ? CHAIR : COUNTER;
+static bool nearService(const Point& p) {
 	const float dx = player::g.x - p.x, dy = player::g.y - p.y;
 	return fabsf(player::g.z - p.z) < 2.f && dx * dx + dy * dy <= 1.5f * 1.5f;
 }
 
+static bool atService() {
+	const auto& visit=scm_host::vm().barber();
+	if (s_objective==FOOD) return nearService(COUNTER);
+	if (!visit.actor) return s_objective==HAIRCUT && nearService(CHAIR);
+	return nearService({visit.chair[0],visit.chair[1],visit.chair[2]});
+}
+
+static int barberBranch() {
+	const int area=world::area();
+	if ((area!=2 && area!=3 && area!=12) || entryexits::busy() ||
+	    player::g.health<=0 || player::isBusted()) return 0;
+	char name[8]{};
+	float pos[4];
+	entryexits::describe(entryexits::playerEntry(),name,pos);
+	if (area==2 && !strncmp(name,"barbers",8)) return 1;
+	if (area==3 && !strncmp(name,"barber2",8)) return 2;
+	if (area==12 && !strncmp(name,"barber3",8)) return 3;
+	return 0;
+}
+
 // shopping.dat HIGHFAD and PIZHEAL. Ryder covers the cost if CJ is broke.
 static int servicePrice() {
-	if (s_objective == HAIRCUT) return player::g.highFade ? 0 : 150;
+	if (s_objective == HAIRCUT) return player::g.highFade ? 0 : scm_host::vm().haircutPrice(true);
 	return 10;
 }
 
@@ -296,7 +315,19 @@ const char* instruction() {
 	if (s_failed) return s_passed == 2 ? "Failed - return to Ryder" : "Mission failed - retrying";
 	if (s_warping) return "Loading Jefferson";
 	if (s_passed == 0) return "Get to Grove Street";
-	if (s_passed >= 3) return "Sweet unlocked";
+	if (s_passed >= 3) {
+		auto& vm=scm_host::vm();
+		const auto& visit=vm.barber();
+		if (!visit.branch) return "Sweet unlocked";
+		if (visit.served) return "Leave the barber";
+		if (visit.thread>=0) return "Waiting for barber";
+		if (!visit.actor || scm_host::host().isCharDead(visit.actor)) return "Barber unavailable";
+		const int price=vm.haircutPrice(!player::g.highFade);
+		if (price<0) return "No new styles here";
+		if (!atService()) return "Walk to the chair";
+		if (player::g.money<price) return "Not enough money";
+		return player::g.highFade ? "Y  Original $50" : "Y  High fade $150";
+	}
 	if (s_passed == 2) {
 		if (s_inShop) {
 			const bool hair = s_objective == HAIRCUT;
@@ -443,7 +474,7 @@ static void updateRyder(bool interact) {
 		}
 		if (!scm_host::controlOn() || !s_car || !s_ryder || !host.charInCar(s_ryder, s_car)) return;
 		// INTRO2 has created the cast and returned control. The native route
-		// owns the outdoor objectives until the two shop scripts are supported.
+		// owns the route and hands the barber setup to BARB on entry.
 		vm.stopAllThreads();
 		s_thread = -1;
 		ryderStage(GET_CAR);
@@ -470,16 +501,20 @@ static void updateRyder(bool interact) {
 		break;
 	case HAIRCUT: case FOOD: {
 		const bool inside = entryexits::insideMissionEntrance();
+		if (s_objective==HAIRCUT) vm.enterBarber(inside ? 1 : 0);
 		if (s_inShop != inside) {
 			s_inShop = inside;
 			if (!s_inShop && s_served && !world::area())
 				ryderStage(s_objective == HAIRCUT ? FOOD : RETURN_CAR);
 			else target();
 		} else if (s_inShop && !s_served && interact && atService()) {
-			const int price = servicePrice();
-			if (player::g.money >= price) player::g.money -= price;
-			if (s_objective == HAIRCUT) player::g.highFade = true;
-			else player::eatMeal(40.f);
+			if (s_objective==HAIRCUT) {
+				if (!vm.haircut(true,true)) break;
+			} else {
+				const int price=servicePrice();
+				if (player::g.money>=price) player::g.money-=price;
+				player::eatMeal(40.f);
+			}
 			s_served = true;
 			sfx::select_();
 			target();
@@ -502,7 +537,30 @@ static void updateRyder(bool interact) {
 }
 
 void update(bool interact) {
-	if (!s_ready || s_passed > 2) return;
+	if (!s_ready) return;
+	if (s_passed>2) {
+		auto& vm=scm_host::vm();
+		const auto& visit=vm.barber();
+		const int branch=barberBranch();
+		if (visit.branch!=branch || (s_inShop && !branch)) {
+			s_inShop=branch!=0;
+			vm.enterBarber(branch);
+			if (visit.branch) radar::clearBlip(BLIP);
+			else target();
+		}
+		if (!visit.branch) return;
+		const bool fade=!player::g.highFade;
+		const bool available=visit.actor && !visit.served && !scm_host::host().isCharDead(visit.actor)
+		                     && vm.haircutPrice(fade)>=0;
+		if (available && interact && atService() && vm.haircut(fade,false)) sfx::select_();
+		if (available && !visit.served) {
+			if (!s_ring) s_ring=scm_host::host().addSphere(visit.chair[0],visit.chair[1],visit.chair[2],1.5f);
+		} else if (s_ring) {
+			scm_host::host().removeSphere(s_ring);
+			s_ring=0;
+		}
+		return;
+	}
 	if (s_passed == 2) { updateRyder(interact); return; }
 	if (s_failed) {
 		if (player::g.health <= 0.0f || (int32_t)(timing::vblanks() - s_retryAt) < 0) return;

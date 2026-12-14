@@ -158,7 +158,7 @@ void Vm::releaseLocals(Thread& t) {
 		clearSequence(sequence(t.recording));
 		t.recording = 0;
 	}
-	if (!t.isMission || !t.locals) return;
+	if (!t.locals || t.locals==t.inlineLocals) return;
 	if (t.localsFromHost) m_host->freeBytes(t.locals);
 	else free(t.locals);
 	t.locals = nullptr;
@@ -726,10 +726,21 @@ void Vm::readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx) 
 	if (!advanceIp) t.ip = savedIp;
 }
 
-// The stock map scripts use locals 0..9 and scalar MAIN variables.
+// Outdoor map scripts use locals 0..9 and scalar MAIN variables.
 // Give this ambient thread private scratch words so a visit neither allocates
 // MAIN's globals/page cache nor overwrites the campaign's saved variables.
 Param* Vm::mapGlobal(Thread& t, uint16_t off) {
+	if (t.mapScript==Thread::Barber) {
+		// BARB setup uses no local variables. Keep its camera and position
+		// block after timer B, with room for both eight-byte shop labels.
+		if (off>=38916 && off<=39220 && !(off&3))
+			return &t.locals[MAX_LOCAL_VARS+MAX_TIMERS+(off-38916)/4];
+		static constexpr uint16_t words[]={8,616,2712,2716,2720,2824,2828,9660,9668,9672,9676,9680,10176,10180,11004};
+		for (unsigned i=0;i<sizeof words/sizeof *words;++i)
+			if (words[i]==off) return &t.locals[i];
+		t.faulted=true;
+		return nullptr;
+	}
 	// Both instances of GATEOS share the opening counter, never save it.
 	if (off==2836 && t.mapScript==Thread::Gates && events.brainThread>=0)
 		return &m_threads[events.brainThread].locals[30];
@@ -748,6 +759,7 @@ Param* Vm::varPtr(Thread& t, uint32_t accessBytes) {
 	case PARAM_GLOBAL_SHORT_STR:
 	case PARAM_GLOBAL_LONG_STR: {
 		const uint16_t off = readU16(t);
+		if (t.mapScript==Thread::Barber && accessBytes==8 && (off==2824 || off==38960)) return mapGlobal(t,off);
 		if (t.mapScript) return accessBytes==4 ? mapGlobal(t,off) : nullptr;
 		return (Param*)globalPtr(off, accessBytes);
 	}
@@ -881,7 +893,9 @@ void Vm::readTextLabel(Thread& t, char* out, uint16_t outCap) {
 	case PARAM_GLOBAL_LONG_STR: {
 		const uint16_t off = readU16(t);
 		const uint8_t maxLen = type == PARAM_GLOBAL_LONG_STR ? 16 : 8;
-		const uint8_t* p = globalPtr(off, maxLen);
+		const uint8_t* p = t.mapScript==Thread::Barber ?
+		    (maxLen==8 && (off==2824 || off==38960) ? (const uint8_t*)mapGlobal(t,off) : nullptr) :
+		    globalPtr(off, maxLen);
 		if (p) {
 			const uint8_t n = outCap - 1 < maxLen ? (uint8_t)(outCap - 1) : maxLen;
 			memcpy(out, p, n);
@@ -1030,10 +1044,10 @@ int Vm::startThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool is
 	return allocateThread(entryIp,baseIp,name,isMission,streamSlot);
 }
 
-int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot) {
+int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot, unsigned extraWords) {
 	// CRunningScript uses a larger local space for the current mission.
 	// INTRO2 already addresses slot 92 during its opening sequence.
-	uint32_t count = MAX_LOCAL_VARS + MAX_TIMERS;
+	uint32_t count = MAX_LOCAL_VARS + MAX_TIMERS + extraWords;
 	if (isMission) {
 		count = m_hdr.missionLocals ? m_hdr.missionLocals : MAX_MISSION_LOCALS;
 		if (count < MAX_LOCAL_VARS + MAX_TIMERS) count = MAX_LOCAL_VARS + MAX_TIMERS;
@@ -1047,7 +1061,7 @@ int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool
 			t = {};
 			t.localCount = count;
 			t.locals = t.inlineLocals;
-			if (isMission) {
+			if (isMission || extraWords) {
 				// MAIN can launch INITIAL and INITIL2 in the same tick.
 				const size_t bytes = count * sizeof(Param);
 				t.locals = m_host ? (Param*)m_host->allocBytes(bytes) : nullptr;
@@ -1057,7 +1071,7 @@ int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool
 #endif
 				if (!t.locals) { t.localCount = 0; return -1; }
 				memset(t.locals, 0, bytes);
-				m_missionRunning = true;
+				if (isMission) m_missionRunning = true;
 			}
 			copyLowerName(t.name, name ? name : "noname");
 			t.baseIp = baseIp;
@@ -1076,6 +1090,7 @@ int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool
 int Vm::startMission(uint16_t missionId) {
 	const uint32_t off = missionOffset(missionId);
 	if (!off || off >= m_hdr.fileSize) return -1;
+	leaveBarber();
 	finishBrain();
 	return startThread(off, off, "mission", true);
 }
@@ -2481,6 +2496,84 @@ void Vm::initClothes() {
 	m_dressed=true;
 }
 
+// CStreamedScripts: stock BARB setup ends at SET_CHAR_HEADING. The later
+// sequence, cutscene camera and menu would compete with the native Ryder route.
+static constexpr const char* barberNames[]={"BARBERS","BARBER2","BARBER3"};
+
+const Shop* Vm::barberShop() const {
+	if (!m_barber.branch) return nullptr;
+	for (const auto& shop:shops)
+		if (eqNoCase(shop.name,barberNames[m_barber.branch-1])) return &shop;
+	return nullptr;
+}
+
+void Vm::enterBarber(int branch) {
+	if (branch==m_barber.branch) return;
+	leaveBarber();
+	if (branch<1 || branch>3 || !m_host || m_missionRunning || hasForegroundThreads()) return;
+	finishBrain();
+	// Keep the native Ryder service available if streaming runs out of RAM.
+	m_barber.branch=branch;
+	if (!barberShop() || !loadStreamedScript(Thread::Barber)) return;
+	const int slot=findStreamSlot(Thread::Barber);
+	const auto& code=m_streamSlots[slot];
+	// The private globals and the handoff are specific to this setup prefix.
+	uint32_t hash=2166136261u;
+	if (code.size>=1858)
+		for (unsigned i=0;i<1858;++i) hash=(hash^code.data[i])*16777619u;
+	if (hash==0x6a7107f4u)
+		m_barber.thread=allocateThread(0,0,"barb",false,slot,(39220-38916)/4+1);
+	if (m_barber.thread<0) { unloadStreamedScript(Thread::Barber); return; }
+	auto& t=m_threads[m_barber.thread];
+	t.mapScript=Thread::Barber;
+	memcpy(mapGlobal(t,2824),barberNames[branch-1],8);
+	m_barberDeadline=m_timeMs+5000;
+}
+
+void Vm::leaveBarber() {
+	if (!m_barber.branch) return;
+	if (m_barber.thread>=0) {
+		auto& t=m_threads[m_barber.thread];
+		t.active=false;
+		releaseLocals(t);
+		unloadStreamedScript(Thread::Barber);
+	}
+	const int actor=m_barber.actor;
+	m_barber={};
+	if (actor && m_host) m_host->deleteChar(actor);
+}
+
+const ShopItem* Vm::haircutItem(bool fade) const {
+	const auto* shop=barberShop();
+	if (!shop) return nullptr;
+	const auto key=Clothes::key(fade ? "highfade" : "player_face");
+	for (int i=0;i<shop->count;++i) {
+		const auto& item=shopItems[shopStock[shop->start+i]];
+		if (item.kind==ShopItem::Hair && item.id==key) return &item;
+	}
+	return nullptr;
+}
+
+int Vm::haircutPrice(bool fade) const {
+	const auto* item=haircutItem(fade);
+	return item ? priceOf(*item) : -1;
+}
+
+bool Vm::haircut(bool fade, bool ryder) {
+	if (!m_host || m_barber.served || m_missionRunning) return false;
+	if (ryder && (!fade || m_barber.branch!=1)) return false;
+	if (!ryder && (!m_barber.actor || m_host->isCharDead(m_barber.actor))) return false;
+	const auto* item=haircutItem(fade);
+	if (!item) return false;
+	if (fade!=m_host->highFade()) {
+		const bool broke=m_host->getMoney()<priceOf(*item);
+		if (broke && !ryder) return false;
+		buyItem(*item,broke);
+	} else if (!ryder) return false;
+	m_barber.served=true;
+	return true;
+}
+
 // CShopping. The ID belongs to the currently loaded shop, not the row number.
 const ShopItem* Vm::shopItem(uint32_t id) const {
 	if (m_shop) for (int i=0; i<m_shop->count; ++i) {
@@ -2499,8 +2592,8 @@ int Vm::priceOf(const ShopItem& item) const {
 	return item.price;
 }
 
-void Vm::buyItem(const ShopItem& item) {
-	const int price=priceOf(item);
+void Vm::buyItem(const ShopItem& item, bool sponsored) {
+	const int price=sponsored ? 0 : priceOf(item);
 	if (!m_host || m_host->getMoney()<price) return;
 	auto addStat=[&](int stat, int delta) {
 		if (delta) m_host->setFloatStat(stat,fmaxf(0,m_host->getFloatStat(stat)+delta));
@@ -2678,6 +2771,7 @@ void Vm::updateDescents(uint32_t ms) {
 }
 
 void Vm::stopAllThreads() {
+	leaveBarber();
 	finishFrenzy(Frenzy::Failed);
 	frenzy={};
 	for (auto& d:descents) {
@@ -2758,6 +2852,7 @@ bool Vm::resetForLoad(bool hasGlobals) {
 
 void Vm::terminateByName(const char* name) {
 	if (!name) return;
+	if (m_barber.branch && eqNoCase(name,"barb")) leaveBarber();
 	for (Thread& t : m_threads) {
 		if (t.active && eqNoCase(t.name, name)) {
 			if (t.isMission) m_missionRunning = false;
@@ -3879,6 +3974,11 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 				if (r != 0) break;
 			}
 		}
+		if (t.mapScript==Thread::Barber && (!t.active || t.faulted || (int32_t)(m_timeMs-m_barberDeadline)>=0)) {
+			t.active=false;
+			m_barber.thread=-1;
+			unloadStreamedScript(Thread::Barber);
+		}
 		if (t.active) activeCount++;
 		else if (events.brainThread != i && events.pairThread != i) releaseLocals(t);
 	}
@@ -3981,6 +4081,41 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		m_params[0].f = v;
 		storeParams(t, 1);
 	};
+
+	if (t.mapScript==Thread::Barber) {
+		// Keep the HUD, clothes snapshot and mission voice slots with Ryder.
+		switch (op) {
+		case 0x03CF: collectParams(t,2); return 0;
+		case 0x03F0: case 0x08F8: collectParams(t,1); return 0;
+		case 0x038B: case 0x0793: return 0;
+		case 0x0247:
+			collectParams(t,1);
+			m_host->prepareVendor(m_params[0].i);
+			return 0;
+		case 0x075F:
+			storeGlobalOrLocalInt(barberShop()->count);
+			return 0;
+		case 0x009A: {
+			collectParams(t,5);
+			if (!m_host->prepareVendor(m_params[1].i)) {
+				t.ip=opIp;
+				t.wakeTimeMs=m_timeMs+100;
+				return 1;
+			}
+			m_barber.actor=m_host->createVendor(m_params[0].i,m_params[1].i,
+			    m_params[2].f,m_params[3].f,m_params[4].f);
+			if (!m_barber.actor) { t.active=false; return 2; }
+			storeGlobalOrLocalInt(m_barber.actor);
+			for (int i=0;i<3;++i) m_barber.chair[i]=mapGlobal(t,2712+i*4)->f;
+			return 0;
+		}
+		case 0x0173:
+			collectParams(t,2);
+			m_host->turnChar(m_params[0].i,m_params[1].f);
+			t.active=false;
+			return 2;
+		}
+	}
 
 	switch (op) {
 	// --- Control flow & threads ---------------------------------------------

@@ -1,10 +1,14 @@
 // g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -I. -Isrc tools/tests/entry_access_test.cpp src/game/entryexits.cpp -o /tmp/gtasands-entry-test
 #include "game/entryexits.h"
 #include "game/player.h"
+#include "game/scm_rules.h"
 #include "platform/entry_source.h"
 #include <cassert>
 #include <cstring>
 
+namespace scm_host {
+const scm::WorldRules& rules() { static const scm::WorldRules defaults{}; return defaults; }
+}
 namespace player {
 State g{};
 unsigned g_clockH;
@@ -19,7 +23,7 @@ bool entryAllowed(const char*, float, float) { return false; }
 }
 namespace entry_source {
 bool load(entryexits::Entry*& out, uint16_t& count) {
-	static entryexits::Entry rows[3]{};
+	static entryexits::Entry rows[5]{};
 	for (int i = 0; i < 3; ++i) {
 		auto& e = rows[i];
 		strcpy(e.name, "fdpiza");
@@ -32,8 +36,17 @@ bool load(entryexits::Entry*& out, uint16_t& count) {
 		e.timeOn = 20;
 		e.timeOff = 6;
 	}
+	for (int i=3;i<5;++i) {
+		auto& e=rows[i];
+		strcpy(e.name,"barbers");
+		e.sourceArea=i==3 ? 0 : 2;
+		e.area=e.sourceArea;
+		e.link=i==3 ? 4 : 3;
+		e.entrance[0]=i==3 ? 2070.86f : 411.626f;
+		e.entrance[1]=i==3 ? -1793.84f : -23.3333f;
+	}
 	out = rows;
-	count = 3;
+	count = 5;
 	return true;
 }
 }
@@ -108,4 +121,22 @@ int main() {
 	assert(!insideMissionEntrance());
 	setMissionEntrance("fdpiza", 100, 0);
 	assert(insideMissionEntrance());
+	assert(init());
+	world::current=0;
+	player::g.x=2070.86f;
+	player::g.y=-1793.84f;
+	assert(!marker(m));
+	setMissionEntrance("barbers",player::g.x,player::g.y);
+	assert(marker(m) && destinationArea(3)==2);
+	world::current=2;
+	setPlayerEntry(3);
+	assert(insideMissionEntrance());
+	setMissionEntrance(nullptr,0,0);
+	assert(!insideMissionEntrance());
+	describe(playerEntry(),name,pos);
+	assert(!strcmp(name,"barbers"));
+	world::current=0;
+	setPlayerEntry(-1);
+	setScriptEnabled("BARBERS",true);
+	assert(marker(m));
 }

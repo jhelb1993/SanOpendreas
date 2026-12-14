@@ -1040,10 +1040,12 @@ static void campaignTest(int f) {
 			veh::positionCutscene(id, state == 23 ? 2077.84f : 2473.88f, state == 23 ? -1792.59f : -1692.81f,
 			                      13.4f, v->right, v->fwd, v->up);
 	}
-	if (state == 24 || state == 25) {
+	// Revisit the same chair in free roam after two reloads.
+	const bool revisit = state == 30 && reloads == 2 && age >= 90;
+	if (state == 24 || state == 25 || revisit) {
 		static int insideFrames;
-		const bool hair = state == 24;
-		if (age == 12) {
+		const bool hair = state == 24 || revisit;
+		if (age == (revisit ? 90 : 12)) {
 			insideFrames = 0;
 			if (hair) player::teleport(2070.86f, -1793.84f, 12.66f, 0);
 			else player::teleport(2105.32f, -1806.49f, 12.69f, 0);
@@ -1052,6 +1054,15 @@ static void campaignTest(int f) {
 			++insideFrames;
 			const float x = hair ? 411.63f : 372.35f, z = hair ? 1000.8f : 1000.45f;
 			if (insideFrames == 20) player::teleport(hair ? 413.64f : 372.f, hair ? -19.94f : -120.1f, z, 0);
+			if (hair && (insideFrames==45 || insideFrames==60)) {
+				if (FILE* out=fopen("fat:/gtasads_campaign.txt","a")) {
+					const auto& visit=vm.barber();
+					fprintf(out,"BARB state=%d frame=%d actor=%d served=%d cash=%d fade=%d control=%d heap=%d\n",
+					        state,insideFrames,visit.actor,visit.served,player::g.money,player::g.highFade,
+					        scm_host::controlOn(),(int)mem::check());
+					fclose(out);
+				}
+			}
 			if (insideFrames == 50) input::debugHold(KEY_Y);
 			if (insideFrames == 53) input::debugHold(0);
 			if (insideFrames == 75) player::teleport(x, hair ? -23.33f : -133.55f, z, 0);

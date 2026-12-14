@@ -16,6 +16,21 @@ struct StoryHost : scm::Host {
 	bool control = true, car = false, rider = false, boarded = false, driving = false;
 	int cleanups = 0, lines = 0, exits = 0;
 	int modelPolls = -1;
+	int barber=0, builds=0;
+	bool modelReady=true;
+	bool prepareVendor(int) override { return modelReady; }
+	int createVendor(int, int model, float x, float y, float z) override {
+		assert(!barber && x>414 && x<422 && y<-17 && y>-80 && z>1000 && z<1001);
+		barber=model;
+		return 101;
+	}
+	bool highFade() override { return player::g.highFade; }
+	int getMoney() override { return player::g.money; }
+	void addMoney(int n) override { player::g.money+=n; }
+	void buildClothes(const scm::Clothes& c) override {
+		++builds;
+		player::g.highFade=c.parts[1].texture==scm::Clothes::key("highfade");
+	}
 	void loadSpecialCharacter(int slot, const char* name) override {
 		assert(slot == 1 && !strcmp(name, "RYDER2"));
 		modelPolls = 0;
@@ -57,7 +72,7 @@ struct StoryHost : scm::Host {
 		boarded = true;
 	}
 	int passengerCar(int id) override { return id == 100 && boarded ? 1 : 0; }
-	void deleteChar(int) override { rider = boarded = false; }
+	void deleteChar(int id) override { if (id==101) barber=0; else rider = boarded = false; }
 	void deleteCar(int) override { car = driving = false; }
 	void onMissionCleanup() override { ++cleanups; control = true; }
 } story;
@@ -101,6 +116,10 @@ int area() { return current; }
 }
 namespace entryexits {
 static int shop;
+static const char* outside="";
+int playerEntry() { return 0; }
+bool busy() { return false; }
+void describe(int, char name[8], float[4]) { memcpy(name,outside,strlen(outside)+1); }
 void setMissionEntrance(const char* name, float, float) {
 	shop = !name ? 0 : !strcmp(name, "barbers") ? 2 : 5;
 }
@@ -201,11 +220,16 @@ static void testRyder() {
 	world::setArea(0);
 	missions::update(); // left without buying
 	assert(missions::objective() == 4);
-	auto purchase = [](int area, float x, float y, int cash) {
+	auto purchase = [&](int area, float x, float y, int cash) {
 		world::setArea(area);
 		missions::update();
 		missions::update(true);
 		assert(player::g.money == cash);
+		if (area==2) {
+			for (int i=0;i<6;i++) vm.update(33,128);
+			assert(story.barber==156 && story.rider && story.control && !vm.isStreamedScriptLoaded(62));
+			assert(vm.barber().chair[0]==414.3f && vm.barber().chair[1]==-19.9f);
+		}
 		player::teleport(x, y, 1000.5f, 0);
 		missions::update(true);
 		missions::update(true);
@@ -214,7 +238,7 @@ static void testRyder() {
 		missions::update();
 	};
 	purchase(2, 413.64f, -19.94f, 600);
-	assert(player::g.highFade && player::g.money == 450 && entryexits::shop == 5);
+	assert(!story.barber && story.builds==1 && player::g.highFade && player::g.money == 450 && entryexits::shop == 5);
 	go(2102, -1807, false);
 	assert(missions::objective() == 5);
 	purchase(5, 372.f, -120.1f, 450);
@@ -240,7 +264,66 @@ static void testRyder() {
 		go(2459.55f, -1687.75f, false);
 		assert(!vm.thread(0)->active);
 	}
+	// The stock setup must not write BARB scratch variables to the save.
+	vm.setGlobalInt(2824,123);
+	vm.setGlobalInt(38976,456);
+	auto visit=[&](int area,const char* door,int model,float x,float y) {
+		world::setArea(area);
+		entryexits::outside=door;
+		missions::update();
+		assert(vm.isStreamedScriptLoaded(62));
+		for (int i=0;i<8;++i) vm.update(33,128);
+		assert(story.barber==model && vm.barber().actor==101 && !vm.isStreamedScriptLoaded(62));
+		assert(vm.globalInt(2824)==123 && vm.globalInt(38976)==456);
+		assert(story.control && !vm.hasForegroundThreads());
+		player::teleport(x,y,1000.8f,0);
+	};
+	auto exitShop=[&]() {
+		world::setArea(0);
+		missions::update();
+		assert(!vm.barber().branch && !story.barber && !vm.isStreamedScriptLoaded(62));
+	};
+	visit(3,"barber2",177,421.29f,-81.3f);
+	missions::update(true);
+	missions::update(true);
+	assert(!player::g.highFade && player::g.money==390 && story.builds==1);
+	exitShop();
+	visit(12,"barber3",176,414.67f,-51.32f);
+	missions::update(true);
+	assert(!vm.barber().served && player::g.money==390); // No HIGHFAD here.
+	exitShop();
+	visit(2,"barbers",156,414.3f,-19.9f);
+	player::g.money=149;
+	missions::update(true);
+	assert(!vm.barber().served && player::g.money==149);
+	player::g.money=150;
+	missions::update(true);
+	missions::update(true);
+	assert(vm.barber().served && player::g.money==0 && player::g.highFade);
+	exitShop();
+	story.modelReady=false;
+	world::setArea(2);
+	missions::update();
+	for (int i=0;i<6;++i) vm.update(33,128);
+	assert(!story.barber && vm.isStreamedScriptLoaded(62));
+	exitShop();
+	vm.enterBarber(1);
+	for (int i=0;i<55;++i) vm.update(100,128);
+	assert(!vm.isStreamedScriptLoaded(62) && !story.barber);
+	player::g.highFade=false;
+	player::g.money=10;
+	assert(vm.haircut(true,true) && !vm.haircut(true,true));
+	assert(player::g.highFade && player::g.money==10);
+	vm.leaveBarber();
+	story.modelReady=true;
+	visit(2,"barbers",156,414.3f,-19.9f);
+	const int builds=story.builds;
+	assert(vm.haircut(true,true) && story.builds==builds && player::g.money==10);
+	assert(vm.startMission(12)>=0 && !vm.barber().branch && !story.barber);
+	assert(missions::loadSlot(0));
+	entryexits::outside="";
 	vm.setHost(nullptr);
+	puts("BARB branches, purchases, model timeout, Ryder sponsorship and mission preemption passed");
 	puts("Ryder launch, failed car, retry, active save, shop purchases, completion and repeated reload passed");
 }
 
@@ -264,6 +347,7 @@ int main(int argc, char** argv) {
 	fs::create_directory_symlink(root / "nitrofs", "game:");
 	auto& vm = scm_host::vm();
 	assert(vm.openFile("game:/data/script/main.scm"));
+	assert(vm.openScriptImg("game:/data/script/script.img"));
 	missions::init();
 	assert(missions::newGame() && !vm.globalSpace() && player::g.money == 350);
 

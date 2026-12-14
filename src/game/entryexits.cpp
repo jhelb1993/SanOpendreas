@@ -7,6 +7,8 @@
 #include "game/collision.h"
 #include "game/missions.h"
 #include "game/pad.h"
+#include "game/peds.h"
+#include "game/scm_host.h"
 #include "game/scm_rules.h"
 #include "game/player.h"
 #include "game/world.h"
@@ -372,13 +374,18 @@ int exteriorCount() {
 
 bool busy() { return s_phase != IDLE; }
 
+static bool barberDoor() {
+	return s_outside>=0 && !strncmp(s_entries[s_outside].name,"barber",6);
+}
+
 bool update() {
 	if (s_phase == IDLE) {
 		if (!world::ready() || (!s_unlocked && !scm_host::rules().burglary && !s_anyScriptOn && s_missionDoor < 0 && s_outside < 0 && !missions::completed())) return true;
 		const player::State& p = player::g;
 		if (!s_armed) {
 			const float dx = p.x - s_rearmPos[0], dy = p.y - s_rearmPos[1];
-			const float distance = s_missionDoor >= 0 ? 0.75f : 3.5f;
+			// In Idlewood the chair is only 3 m from the arrival point.
+			const float distance = s_missionDoor >= 0 || barberDoor() ? 0.75f : 3.5f;
 			s_armed = dx * dx + dy * dy >= distance * distance || fabsf(p.z - s_rearmPos[2]) >= 2.5f;
 			if (!s_armed) return true;
 		}
@@ -408,6 +415,12 @@ bool update() {
 		s_wait += elapsed > 4 ? 4 : elapsed;
 		if (s_wait >= FADE_FRAMES) {
 			world::clearDoorAnimation();
+			// The exterior population and interior preloads compete for the
+			// same STREAM blocks. Release before changing area, while faded.
+			if (barberDoor()) {
+				scm_host::vm().leaveBarber();
+				peds::suspendForShop();
+			}
 			world::setArea(s_dstArea);
 			col::resetScene();
 			player::teleport(s_dst[0], s_dst[1], s_dst[2], s_dst[3]);

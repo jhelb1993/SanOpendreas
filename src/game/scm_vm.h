@@ -123,7 +123,7 @@ struct Thread {
 	int8_t codeSlot() const { return inMain ? -1 : streamSlot; }
 	int32_t switchVal, switchRemaining, switchDefault;
 	bool switchHasDefault;
-	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10 } mapScript;
+	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, Barber=62 } mapScript;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
 	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
 	Param* locals; // inline or mission bank, timers at slots 32 and 33
@@ -1164,6 +1164,7 @@ public:
 		}
 		if (kind == Parent::Object && h > 0)
 			for (auto& a : m_spots) if (a.object == h) clearSpot(a);
+		if (kind==Parent::Char && m_barber.actor==h) m_barber.actor=0;
 		if (kind==Parent::Char && events.brainThread>=0) {
 			auto& t=m_threads[events.brainThread];
 			if (t.mapScript==Thread::FoodVendor && t.locals[2].i==h) {
@@ -1216,6 +1217,18 @@ public:
 	bool indexEventBatch(int batch, uint8_t* buf, size_t size);
 	bool indexPickups(uint8_t* scratch, size_t size);
 	bool usedObjectName(int32_t negModelId, char out[25]);
+
+	// BARB owns the shop setup. The DS controller owns interaction and payment.
+	struct BarberVisit {
+		int branch=0, actor=0, thread=-1;
+		float chair[3]{};
+		bool served=false;
+	};
+	const BarberVisit& barber() const { return m_barber; }
+	void enterBarber(int branch);
+	void leaveBarber();
+	int haircutPrice(bool fade) const;
+	bool haircut(bool fade, bool ryder);
 
 	// Streamed scripts (script.img)
 	bool isStreamMetadata(int id);
@@ -1280,7 +1293,7 @@ private:
 	float readF32(Thread& t);
 
 	uint8_t* globalPtr(uint32_t byteOffset, uint32_t accessBytes);
-	int allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot);
+	int allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot, unsigned extraWords=0);
 	Param* varPtr(Thread& t, uint32_t accessBytes = 4);
 	void readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx);
 	void collectParams(Thread& t, int count);
@@ -1490,7 +1503,11 @@ private:
 	uint16_t m_panelSerial = 0;
 	uint8_t m_menuKeys = 0;
 	const ShopItem* shopItem(uint32_t id) const;
-	void buyItem(const ShopItem& item);
+	void buyItem(const ShopItem& item, bool sponsored=false);
+	BarberVisit m_barber{};
+	const Shop* barberShop() const;
+	const ShopItem* haircutItem(bool fade) const;
+	uint32_t m_barberDeadline=0;
 	void initClothes();
 	int fitUpgrade(int car, int model);
 	const Shop* m_shop = nullptr;

@@ -1892,14 +1892,12 @@ void init() {
 	s_stats = {};
 }
 
-// Loading job: tables, the first ped models (read and compiled now, their
+// After jobPedData: the first ped models (read and compiled now, their
 // textures go up in the loading screen's vblanks), then
 // CPopulation::GeneratePedsAtStartOfGame.
 bool initStep() {
 	static int s_step, s_wait;
 	if (s_step == 0) {
-		if (!peddata::initStep()) return false;
-		init();
 		s_step = peddata::ready() ? 1 : 3;
 		s_wait = 0;
 		return s_step == 3 ? (s_step = 0, true) : false;
@@ -3111,6 +3109,19 @@ int spawnNear(float x, float y, float z, int modelId) {
 void removeAll() {
 	for (int i = 0; i < MAX; i++)
 		if (Ped* p = s_pool.at(i)) removePed(*p);
+}
+
+// Drop only the outgoing area's ambient population during a shop fade.
+void suspendForShop() {
+	for (int i=0;i<MAX;++i) {
+		auto* p=pedAt(i);
+		if (p && !p->scriptOwned && !p->groupSlot) removePed(*p);
+	}
+	for (auto& h:s_held) {
+		if (h>=0) pedmodel::release(h);
+		h=-1;
+	}
+	pedmodel::discardUnused();
 }
 
 void suspendForCutscene() {

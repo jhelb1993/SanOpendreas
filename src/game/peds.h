@@ -50,8 +50,8 @@ bool canRunBrain(int i);
 bool info(int i, Info& out);
 bool visible(float x, float y, float z, float radius);
 
-// New game: empty pool, ped model streaming reset. Loading job: tables, the
-// first models (synchronous) and CPopulation::GeneratePedsAtStartOfGame.
+// Reserve the pool after peddata loads. Once collision is ready, initStep
+// streams the first models and runs CPopulation::GeneratePedsAtStartOfGame.
 void init();
 bool initStep();
 // Once per in-game frame after player::update (dt60 = elapsed 1/60 s ticks).
@@ -158,6 +158,7 @@ void clearScriptPedTasks(int idx, int ticks = 300);
 void carjackEject(float x, float y, float z, float heading, bool low, bool isCop);
 void removeAll();
 void suspendForCutscene();
+void suspendForShop();
 void debugPlace(int i, float x, float y, float z, float heading);   // headless tests
 void debugAttackPlayer(int i);
 struct Stats {

@@ -748,6 +748,24 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   is required. DEBUG QUICKTEST with `-DGTASADS_GATETEST` approaches from
   the east, walks through, then returns from the west after the gates
   close. It logs positions and a collision ray in `fat:/gates.txt`.
+- Entering a barber after Ryder matches the exterior door name and interior
+  area (BARBERS/2, BARBER2/3, BARBER3/12). During Ryder only the mission
+  entrance in Idlewood starts the visit. CStreamedScripts runs the stock
+  BARBER stream (62, 10 KiB) through SET_CHAR_HEADING. A hash of its first
+  1,858 bytes guards the private global layout. The thread uses 77 extra
+  words after the timers and keeps both shop labels out of saved MAIN data.
+  BARB selects the barber model and computes the chair and actor positions.
+  Model loading retries asynchronously for up to five seconds. Setup releases
+  its code and local bank, leaving just the actor and visit state. Exit, a
+  mission start or a load cancels setup and releases the actor. During
+  the barber door fade, release the outgoing ambient population and unused
+  ped models before preloading the destination. Preserve script actors and
+  followers. Re-entering after an aborted exit can restart BARB setup.
+  The DS controller handles Y at the chair and uses CShopping prices, stock,
+  clothes and spending stats. Only HIGHFAD ($150 at BARBERS) and HEAD
+  ($50 at all three branches) have DS textures. Free roam requires a live
+  barber and offers the other style once per visit if stocked. The stock
+  menu, chair sequences, camera and voice playback are still pending.
 - Named map points share the 16 slots and bind to a visible, live script
   object in the same area. One actor reserves the object and becomes its
   user on arrival within 1.5 units. Disabling the point releases its user.
@@ -1313,8 +1331,11 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   preloaded by CJ's loading job. PIZHEAL costs $10, restores up to 40 health
   and resets hunger. An existing fade gets a free touch-up. If CJ cannot
   afford a service, it is free for this mission. Each purchase counts once
-  per stage. Return to the Picador and drive home. Shop scenes, the remaining
-  conversation and free-roam shopping menus are pending.
+  per stage. The Idlewood service remains available at the stock chair if
+  BARB or the actor cannot load. GTASADS_CAMPAIGNTEST logs the barber
+  handle, payment, control and heap checks before and after the Y press.
+  Return to the Picador and drive home. Shop scenes, the remaining
+  conversation and full free-roam shopping menus are pending.
   Death, arrest, loss of the actor or vehicle and script startup failure restore
   control and clear mission targets. The marker returns after 180 vblanks.
   The return awards three story respect points, enables the shop entrances
@@ -2468,8 +2489,9 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   27.5..33 m, off screen 10..16.5 m = PC distances x0.65; spawn points with a different population/race/gang
   zone are rejected; gangs spawn 2-3 with followers), ManagePed (off screen past
   35.5 m, not needed 4 s outside 16 m and off screen, dead after 30 s offscreen). Visible peds are retained
-  even at longer distances; the camera-frustum check is shared with vehicle population. Loading job `jobPeds`: tables,
-  the first models, GeneratePedsAtStartOfGame.
+  even at longer distances; the camera-frustum check is shared with vehicle population. `jobPedData` loads tables and
+  initial path pages and reserves the actor pool. After collision preload,
+  `peds::initStep` loads the first models and runs GeneratePedsAtStartOfGame.
 - **Drawing**: before the map is submitted, visible ready pedestrian models and
   up to two visible NPC drivers reserve their estimated GX polygons (capped at
   320 and the configured ped budget). Ped draw then chooses the nearest models
@@ -2639,7 +2661,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   an origin record for returning from reused interior layouts. Unpaired area-changing
   or distant warps get a session-only reverse marker at the destination. The entry/exit marker
   uses the original oriented rectangle and height; on arrival, the destination marker
-  remains hidden until CJ moves 3.5 m away (0.75 m for Ryder’s shop visits). CJ turns toward a nearby hinged door,
+  remains hidden until CJ moves 3.5 m away (0.75 m for Ryder’s shop visits and barber interiors). CJ turns toward a nearby hinged door,
   walks and plays `Walk_DoorPartial`; separate doors rotate around the verified hinge
   on the world-up axis, away from CJ, synchronized with his partial-door clip.
   The `DOOR_LHinge_O` clip animates a door bone, not CJ's skeleton. A door without
@@ -2688,9 +2710,11 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   free frontend, splash, loading tune, open gta3 + sparse TOC index, player/anim packs, ped anim
   block, CJ (part per slice), player init, weather init, timecyc (weather per slice), sky
   textures (+ first timecycle update), HUD init, zones, script and mission setup, radar prefetch,
-  gameplay audio, world index, collision index and model references, nearby
-  world models, nearby collision records, ground placement outside cutscenes,
-  vehicles and pedestrians. The two resident collision tables need contiguous
+  gameplay audio, world index, collision index and model references,
+  pedestrian tables and path pages, vehicle data and tracks, nearby world
+  models, nearby collision records, ground placement outside cutscenes,
+  then the first crowd. Loading path pages before map display lists keeps
+  the RYDER2 model request from waiting on a failed pedestrian database. The two resident collision tables need contiguous
   STREAM blocks (~150 and 100 KiB). Reserve them before display lists fragment
   the heap so skipping PROLOG1 retains exterior collision in Jefferson. When an original scene
   is queued at boot, fade to black and release the splash and loading tune
