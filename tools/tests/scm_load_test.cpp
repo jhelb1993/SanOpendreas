@@ -79,7 +79,7 @@ bool resetForLoad(bool saved) {
 namespace player {
 State g{};
 unsigned g_clockH, g_clockM, g_clockDay, g_clockMonth;
-void teleport(float x, float y, float z, float h) { g.x = x; g.y = y; g.z = z; g.heading = h; }
+void teleport(float x, float y, float z, float h, bool) { g.x = x; g.y = y; g.z = z; g.heading = h; }
 void setClock(unsigned h, unsigned m) { g_clockH = h; g_clockM = m; }
 void setWantedLevel(int level) { g.wantedLevel = level; }
 void importWeapons(const int16_t*, const int16_t*, uint8_t) {}
@@ -94,7 +94,7 @@ void placeOnGround() {}
 void leaveVehicleNow() { g.inVehicle = false; }
 }
 namespace world {
-bool preloadAreaStep(float, float, float, bool) { return true; }
+bool preloadAreaStep(float, float, float, bool, bool) { return true; }
 static int current;
 void setArea(int a) { current = a; }
 int area() { return current; }

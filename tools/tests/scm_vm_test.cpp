@@ -3879,6 +3879,254 @@ static void testCityAndPlayerCommands() {
 	assert(host.look.parts[0].model==scm::Clothes::key("VEST"));
 }
 
+static void testGatePair() {
+	struct GateHost : scm::Host {
+		float x=-5;
+		int model=-1;
+		bool resident=true, obstruction=false;
+		bool ambientEvents() override { return true; }
+		bool allowMapBrains() override { return true; }
+		bool isPlayerInAnyCar() override { return model>=0; }
+		scm::VehicleInfo occupiedVehicle(int) override {
+			scm::VehicleInfo info{};
+			info.model=model;
+			return info;
+		}
+		bool nearbyGates(scm::ObjectPose (&p)[2]) override {
+			for (int i=0;i<2;++i) {
+				p[i].pos[1]=i ? 3.96f : -4.f;
+				p[i].pos[2]=1.71f;
+				p[i].rotate(0,0,90);
+			}
+			return resident;
+		}
+		void getPlayerPos(float& px,float& y,float& z) override { px=x; y=z=0; }
+		bool objectBlocked(int,const scm::ObjectPose&) override { return obstruction; }
+	} host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	uint8_t buf[2048];
+	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
+	auto& e=vm.events;
+	auto tick=[&](int frames) {
+		while (frames--) {
+			vm.update(40,128);
+			assert(!vm.hasForegroundThreads());
+			assert(e.script==10 && e.brainThread>=0 && e.pairThread>=0 && e.owner!=e.pairOwner);
+			assert(!vm.thread(e.brainThread)->faulted && !vm.thread(e.pairThread)->faulted);
+		}
+	};
+	tick(5);
+	auto* left=host.objects.get(e.owner);
+	auto* right=host.objects.get(e.pairOwner);
+	assert(left && right && left->collision && right->collision);
+	assert(left->pos[1]==-4 && right->pos[1]==3.96f);
+	host.x=5;
+	tick(10);
+	assert(left->pos[1]<-4 && right->pos[1]>4);
+	tick(40);
+	assert(left->pos[1]<-11.8f && right->pos[1]>11.6f);
+	assert(!vm.globalSpace());
+	host.x=25;
+	host.obstruction=true;
+	tick(10);
+	assert(left->pos[1]<-11.8f && right->pos[1]>11.6f);
+	host.obstruction=false;
+	tick(45);
+	assert(left->pos[1]==-4 && right->pos[1]==3.96f);
+	host.resident=false;
+	vm.update(1100);
+	assert(!left->used && !right->used && e.pairThread<0 && e.brainThread<0 && !vm.isStreamedScriptLoaded(10));
+	host.resident=true;
+	host.x=-5;
+	host.model=470;
+	vm.update(5100);
+	tick(45);
+	assert(host.objects.get(e.owner)->pos[1]<-11.8f && host.objects.get(e.pairOwner)->pos[1]>11.6f);
+	assert(vm.startMission(12)>=0 && e.brainThread<0 && e.pairThread<0);
+	for (const auto& o:host.objects.slots) assert(!o.used);
+	assert(vm.resetForLoad(false));
+	// With room for just one leaf, roll back the whole pair.
+	for (int i=0;i<scm::ObjectPool::Capacity-1;++i) assert(host.createObject(-3,0,0,0));
+	vm.update(40);
+	assert(e.brainThread<0 && e.pairThread<0 && !vm.isStreamedScriptLoaded(10));
+	assert(host.objects.available()==scm::ObjectPool::Capacity);
+	vm.shutdown();
+	puts("PASS GATES_SCRIPT paired movement, obstruction, unloading and mission priority");
+}
+
+static void testFoodVendor() {
+	struct CartHost : scm::Host {
+		int money=10, hp=40, model=-22, created=0, deleted=0;
+		bool live=false, loaded=false, ready=false, present=true, blocked=false, full=false;
+		float px=4;
+		bool ambientEvents() override { return true; }
+		bool allowMapBrains() override { return true; }
+		int nearbyMapShop(scm::ObjectPose& pose) override {
+			pose.rotate(0,0,0);
+			pose.pos[2]=1.12f;
+			return present ? model : 0;
+		}
+		bool worldOccupied(const scm::AreaBox&,int mask) override { return blocked && (mask&scm::Sight::Chars); }
+		bool prepareVendor(int id) override { assert(id==168); return ready; }
+		int createChar(int type,int id,float x,float y,float z) override {
+			assert(!live && type==4 && id==168 && x==-1 && y==0 && fabsf(z-.12f)<.001f);
+			if (full) return 0;
+			++created;
+			live=true;
+			return 100;
+		}
+		bool doesCharExist(int h) override { return h==1 || (h==100 && live); }
+		bool isCharDead(int h) override { return !doesCharExist(h); }
+		void deleteChar(int h) override { assert(h==100 && live); live=false; ++deleted; }
+		void releaseChar(int) override { assert(false); }
+		void getPlayerPos(float& x,float& y,float& z) override { x=px; y=z=0; }
+		void requestAnimation(const char* name) override { loaded=!strcmp(name,"VENDING"); }
+		bool animationLoaded(const char*) override { return loaded; }
+		void removeAnimation(const char*) override { loaded=false; }
+		int getMoney() override { return money; }
+		void addMoney(int d) override { money+=d; }
+		int getPlayerHealth() override { return hp; }
+		void setPlayerHealth(int n) override { hp=n; }
+	} host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	uint8_t buf[2048];
+	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
+	auto& e=vm.events;
+	auto tick=[&](unsigned ms=33) {
+		vm.update(ms,128);
+		assert(e.brainThread<0 || !vm.thread(e.brainThread)->faulted);
+	};
+	tick(); tick();
+	assert(e.script==9 && !host.created && !vm.globalSpace());
+	host.ready=true;
+	tick();
+	assert(host.live && host.created==1 && host.money==10);
+	host.px=1;
+	tick();
+	assert(host.money==9 && host.hp==90 && !vm.globalSpace());
+	tick(3100); tick(28000); tick();
+	assert(host.money==9 && host.created==1);
+	host.px=80;
+	tick();
+	assert(e.brainThread<0 && !host.live && host.deleted==1 && !host.loaded && !vm.isStreamedScriptLoaded(9));
+	host.px=4;
+	host.model=-21;
+	host.blocked=true;
+	tick(5100); tick();
+	assert(!host.live && host.created==1);
+	host.blocked=false;
+	host.full=true;
+	tick(5100); tick();
+	assert(e.brainThread<0 && !host.live && host.money==9);
+	host.full=false;
+	tick(5100); tick();
+	assert(host.live && host.created==2);
+	host.present=false;
+	tick(1100);
+	assert(!host.live && host.deleted==2);
+	host.present=true;
+	host.model=-23;
+	tick(5100); tick();
+	assert(host.live && host.created==3);
+	assert(vm.startMission(12)>=0 && !host.live && host.deleted==3);
+	assert(!vm.isStreamedScriptLoaded(9) && !host.loaded);
+	assert(vm.resetForLoad(false));
+	tick(); tick();
+	assert(host.live && host.created==4);
+	assert(vm.resetForLoad(false) && !host.live && host.deleted==4);
+	for (const auto& o:host.objects.slots) assert(!o.used);
+	vm.shutdown();
+	puts("PASS stock FOOD_VENDOR sale, cooldown, cart ownership and interruption");
+}
+
+static void testMapVending() {
+	struct VendingHost : scm::Host {
+		float px=0,y=-1,pz=0;
+		bool present=true, pressed=false, loaded=false;
+		int money=10, hp=50, model=-20;
+		bool ambientEvents() override { return true; }
+		bool allowMapBrains() override { return true; }
+		int nearbyMapShop(scm::ObjectPose& pose) override {
+			pose.rotate(0,0,0);
+			return present ? model : 0;
+		}
+		void getPlayerPos(float& x,float& py,float& z) override { x=px; py=y; z=pz; }
+		void setCharPos(int h,float x,float py,float z) override { assert(h==1); px=x; y=py; pz=z; }
+		void requestAnimation(const char* name) override { loaded=!strcmp(name,"VENDING"); }
+		bool animationLoaded(const char*) override { return loaded; }
+		void removeAnimation(const char*) override { loaded=false; }
+		bool isButtonPressed(int p,int b) override { return !p && b==15 && pressed; }
+		int getMoney() override { return money; }
+		void addMoney(int delta) override { money+=delta; }
+		int getPlayerHealth() override { return hp; }
+		void setPlayerHealth(int value) override { hp=value; }
+	} host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	uint8_t buf[2048];
+	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
+	auto& e=vm.events;
+	auto tick=[&] {
+		vm.update(33,128);
+		assert(e.brainThread<0 || !vm.thread(e.brainThread)->faulted);
+	};
+	tick();
+	assert(e.brainThread>=0 && e.script==8 && host.objects.get(e.owner)->mapOwner);
+	const int owner=e.owner;
+	tick();
+	assert(!vm.hasForegroundThreads() && !vm.globalSpace());
+	assert(!strcmp(vm.missionHud().help.key,"SLOT_05") && !vm.rules().controls.enterExit);
+	host.pressed=true;
+	tick();
+	host.pressed=false;
+	assert(host.money==9);
+	for (int i=0;i<150 && host.hp==50;++i) tick();
+	assert(host.hp==80 && host.money==9);
+	for (int i=0;i<15;++i) tick();
+	for (const auto& o:host.objects.slots) assert(!o.used || o.mapOwner);
+	host.y=10;
+	tick();
+	assert(e.brainThread<0 && !host.objects.get(owner) && !vm.isStreamedScriptLoaded(8));
+	assert(vm.rules().controls.enterExit && !host.loaded && !vm.globalSpace());
+	host.y=-1;
+	vm.update(5100);
+	tick();
+	assert(e.brainThread>=0 && !vm.rules().controls.enterExit);
+	host.present=false;
+	vm.update(1100);
+	assert(e.brainThread<0 && vm.rules().controls.enterExit && !vm.missionHud().help.active());
+	host.present=true;
+	vm.update(5100);
+	tick();
+	assert(e.brainThread>=0 && vm.startMission(12)>=0);
+	assert(e.brainThread<0 && !host.loaded && vm.rules().controls.enterExit && !vm.missionHud().help.active());
+
+	// A loaded campaign already owns MAIN's scratch words. Do not save
+	// the machine's position, task handles or timer into that state.
+	assert(vm.resetForLoad(true));
+	vm.setGlobalInt(64,456);
+	vm.setGlobalInt(292,789);
+	host.model=-19;
+	host.money=0;
+	tick();
+	tick();
+	assert(!strcmp(vm.missionHud().help.key,"SLOT_04"));
+	host.pressed=true;
+	tick();
+	assert(host.money==0 && host.hp==80);
+	assert(vm.globalInt(64)==456 && vm.globalInt(292)==789);
+	assert(vm.resetForLoad(false));
+	assert(e.brainThread<0 && !host.loaded && !vm.isStreamedScriptLoaded(8));
+	for (const auto& o:host.objects.slots) assert(!o.used);
+	vm.shutdown();
+	puts("PASS stock VENDING_MACHINE purchase, unload and mission priority");
+}
+
 static void testWorldEvents() {
 	struct EventHost : scm::Host {
 		float px = 0, actorX = 0, heading = 0;
@@ -8595,6 +8843,9 @@ int main(int argc, char** argv) {
 	testFireAndParticles();
 	testScriptPlacementsAndGroups();
 	testCityAndPlayerCommands();
+	testGatePair();
+	testFoodVendor();
+	testMapVending();
 	testWorldEvents();
 	testWorldPickups();
 	testVehicleCommands();

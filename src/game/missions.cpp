@@ -591,6 +591,7 @@ void update(bool interact) {
 }
 
 bool busy() { return s_warping; }
+bool active() { return s_active; }
 
 void drawFade() {
 	if (!s_warping) return;

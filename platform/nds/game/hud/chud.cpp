@@ -483,6 +483,13 @@ static const char* labelText(const char* key) {
 static void formatMessage(const scm::HudMessage& message, char* out, unsigned size) {
 	const char* insert=*message.replacement ? labelText(message.replacement) : nullptr;
 	message.format(labelText(message.key),insert,out,size);
+	// The stock vending prompts use the vehicle entry binding (pad button 15).
+	static constexpr char enter[] = "~k~~VEHICLE_ENTER_EXIT~";
+	for (char* p=out; (p=strstr(p,enter)); p+=3) {
+		char* tail=p+sizeof enter-1;
+		memmove(p+3,tail,strlen(tail)+1);
+		memcpy(p,"[Y]",3);
+	}
 	for (char* c = out; *c; ++c) if (*c == '\n') *c = ' ';
 }
 
@@ -530,7 +537,12 @@ static int overlayMask(const scm::MissionHud& h) {
 	int rows = h.timer.ref ? 1 : 0;
 	for (const auto& c : h.counters) rows += c.ref != nullptr;
 	if ((big || bannerActive()) && !h.force) rows = 0;
-	const bool longHelp = h.help.active() && (h.helpWidth > 0 || strlen(labelText(h.help.key)) > 34);
+	bool longHelp=false;
+	if (h.help.active()) {
+		char text[128];
+		formatMessage(h.help,text,sizeof text);
+		longHelp=h.helpWidth>0 || strlen(text)>34;
+	}
 	return rows | (big ? 8 : 0) | (h.help.active() ? (longHelp ? 16|64 : 16) : h.statMs ? 32 : 0);
 }
 

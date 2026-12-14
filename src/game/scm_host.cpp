@@ -22,6 +22,7 @@
 #include "game/collision_types.h"
 #include "game/cutscene.h"
 #include "game/entryexits.h"
+#include "game/missions.h"
 #include "game/hud/hudfont.h"
 #include "game/hud/chud.h"
 #include "game/menu/menu.h"
@@ -643,6 +644,32 @@ public:
 	}
 
 	// Script Characters (player = 1, script NPCs = 100..115 -> real 3D peds in peds.cpp!)
+	bool allowMapBrains() override {
+		return !missions::active() && !missions::busy() && !entryexits::busy() && !player::waitingCollision();
+	}
+	static void placementPose(const world::Instance& in,scm::ObjectPose& pose) {
+		for (int k=0; k<3; ++k) {
+			pose.pos[k]=in.pos[k]/4096.f;
+			pose.basis[k][0]=in.m[k*3]/4096.f;
+			pose.basis[k][1]=-in.m[k*3+2]/4096.f;
+			pose.basis[k][2]=in.m[k*3+1]/4096.f;
+		}
+		pose.updateHeading();
+	}
+	int nearbyMapShop(scm::ObjectPose& pose) override {
+		world::Instance in;
+		const auto& p=player::g;
+		const int model=world::nearbyMapShop(p.x,p.y,p.z,in);
+		if (model) placementPose(in,pose);
+		return model;
+	}
+	bool nearbyGates(scm::ObjectPose (&poses)[2]) override {
+		world::Instance in[2];
+		const auto& p=player::g;
+		if (!world::nearbyGates(p.x,p.y,p.z,in)) return false;
+		for (int i=0;i<2;++i) placementPose(in[i],poses[i]);
+		return true;
+	}
 	bool ambientEvents() override { return !cutscene::active() && s_sceneState == SceneState::Idle; }
 	bool charMale(int h) override {
 		if (h==1) return true;
@@ -807,11 +834,30 @@ public:
 		}
 		return false;
 	}
+	bool prepareVendor(int model) override {
+		const int index=peddata::findModel(model);
+		if (index<0) return false;
+		const int slot=pedmodel::find(index);
+		if (slot>=0) return pedmodel::ready(slot);
+		int h=pedmodel::request(index);
+		if (h<0 && peds::freePopulationModel()) h=pedmodel::request(index);
+		if (h>=0) pedmodel::release(h);
+		return false;
+	}
+	int createVendor(int type,int model,float x,float y,float z) override {
+		return spawnActor(type,model,x,y,z,true);
+	}
 	int createChar(int pedType, int modelId, float x, float y, float z) override {
+		return spawnActor(pedType,modelId,x,y,z,false);
+	}
+	int spawnActor(int pedType,int modelId,float x,float y,float z,bool vendor) {
 		for (int i = 0; i < MAX_SCRIPT_PEDS; i++) {
 			if (s_peds[i].used) continue;
-			const int wp = world::area() == 0 ? peds::spawnScriptPed(modelId, x, y, z) :
+			const int wp = !vendor && world::area() == 0 ? peds::spawnScriptPed(modelId, x, y, z) :
 			               peds::spawnReadyScriptPed(modelId, x, y, z);
+			// A cart must never sell food through an invisible actor handle.
+			if (vendor && wp<0) return 0;
+			if (vendor) peds::setScriptStay(wp,true);
 			ScriptPed& p = s_peds[i];
 			p = {};
 			p.used = true;

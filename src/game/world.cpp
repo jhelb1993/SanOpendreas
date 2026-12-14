@@ -220,12 +220,25 @@ int scriptModel(int model) {
 	return index < s_hdr.numModels ? index : -1;
 }
 
+static void invalidateGeometry();
+static bool s_movingGates;
+static bool replacedGate(const Instance& in) {
+	return s_movingGates && (in.model==s_scriptModels[24] || in.model==s_scriptModels[25]);
+}
+
 void syncObjects() {
+	const bool gates=scm_host::vm().events.pairThread>=0;
+	if (gates!=s_movingGates) {
+		s_movingGates=gates;
+		invalidateGeometry();
+		col::invalidateObjects();
+	}
 	auto& objects = scm_host::host().objects;
 	for (int i = 0; i < scm::ObjectPool::Capacity; ++i) {
 		auto& o = objects.slots[i];
 		auto& p = s_props[i];
-		const int model = o.used ? scriptModel(o.model) : -1;
+		// Static shops keep their sector mesh. Moving gate leaves replace it.
+		const int model = o.used && (!o.mapOwner || o.collision) ? scriptModel(o.model) : -1;
 		const bool active = model >= 0 && o.health && (o.area == s_area || o.area == 13);
 		const bool solid = active && !o.detail && o.collision && o.parent == scm::Parent::None && (!o.dynamic || o.frozen);
 		if (solid != p.solid || (solid && o.dirty)) col::invalidateObjects();
@@ -1215,12 +1228,67 @@ struct PlacementEdit {
 static PlacementEdit s_edits[16];
 static unsigned s_editCount;
 
-bool collisionEnabled(const Instance& in) {
+// CStreamedScripts object brains. Copy the placement, never retain a sector
+// pointer across streaming updates. Use 1/128 m to square the 70 m range
+// in 32 bits. Prefer the nearest owner within its own activation radius.
+int nearbyMapShop(float x, float y, float z, Instance& out) {
+	if (!ready()) return 0;
+	const int px=int(x*128), py=int(y*128), pz=int(z*128);
+	constexpr int range=70*128;
+	int best=range*range, model=0;
+	for (const auto& sc : s_sectors) {
+		if (!sc.used) continue;
+		for (int i=0; i<sc.count; ++i) {
+			const auto& in=sc.inst[i];
+			const int dx=(in.pos[0]>>5)-px, dy=(in.pos[1]>>5)-py, dz=(in.pos[2]>>5)-pz;
+			if (abs(dx)>range || abs(dy)>range || abs(dz)>range) continue;
+			const int d=dx*dx+dy*dy+dz*dz;
+			if (d>best) continue;
+			const int first=d<=6*128*6*128 ? 14 : 21;
+			for (int j=first; j<=23; ++j) {
+				if (in.model!=s_scriptModels[j] || !collisionEnabled(in)) continue;
+				best=d;
+				model=-j;
+				out=in;
+				break;
+			}
+		}
+	}
+	return model;
+}
+
+static bool placementEnabled(const Instance& in) {
 	for (unsigned i=0;i<s_editCount;++i) {
 		const auto& e=s_edits[i];
 		if (e.disabled && e.current==in.model && e.matches(in)) return false;
 	}
 	return true;
+}
+
+bool collisionEnabled(const Instance& in) {
+	return !replacedGate(in) && placementEnabled(in);
+}
+
+// Both leaves must be resident before replacing either static placement.
+bool nearbyGates(float x,float y,float z,Instance (&out)[2]) {
+	if (!ready() || s_area) return false;
+	const int px=int(x*128), py=int(y*128), pz=int(z*128);
+	constexpr int range=80*128;
+	int found=0;
+	for (const auto& sc:s_sectors) {
+		if (!sc.used) continue;
+		for (int i=0;i<sc.count;++i) {
+			const auto& in=sc.inst[i];
+			const int side=in.model==s_scriptModels[24] ? 0 : in.model==s_scriptModels[25] ? 1 : -1;
+			if (side<0 || !placementEnabled(in)) continue;
+			const int dx=(in.pos[0]>>5)-px,dy=(in.pos[1]>>5)-py,dz=(in.pos[2]>>5)-pz;
+			if (abs(dx)>range || abs(dy)>range || abs(dz)>range || dx*dx+dy*dy+dz*dz>range*range) continue;
+			out[side]=in;
+			found|=1<<side;
+			if (found==3) return true;
+		}
+	}
+	return false;
 }
 
 bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap) {
@@ -1647,6 +1715,7 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 		}
 		for (int i = 0; i < sc.count; i++) {
 			const Inst& in = sc.inst[i];
+			if (replacedGate(in)) continue;
 			if constexpr (stride > 1)
 				if (s_slotOf[in.model] != NONE) continue;
 			const ModelLite& ml = s_models[in.model];

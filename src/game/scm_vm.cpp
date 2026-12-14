@@ -479,7 +479,9 @@ bool Vm::loadStreamedScript(int id) {
 	}
 	uint8_t* buf = (uint8_t*)(m_host ? m_host->allocBytes(ie.size) : nullptr);
 	const bool fromHost = buf != nullptr;
+#ifndef ARM9
 	if (!buf) buf = (uint8_t*)malloc(ie.size);
+#endif
 	if (!buf) return false;
 	if (fseek(m_imgFile, (long)ie.offset, SEEK_SET) != 0 || fread(buf, 1, ie.size, m_imgFile) != ie.size) {
 		if (fromHost && m_host) m_host->freeBytes(buf); else free(buf);
@@ -724,6 +726,21 @@ void Vm::readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx) 
 	if (!advanceIp) t.ip = savedIp;
 }
 
+// The stock map scripts use locals 0..9 and scalar MAIN variables.
+// Give this ambient thread private scratch words so a visit neither allocates
+// MAIN's globals/page cache nor overwrites the campaign's saved variables.
+Param* Vm::mapGlobal(Thread& t, uint16_t off) {
+	// Both instances of GATEOS share the opening counter, never save it.
+	if (off==2836 && t.mapScript==Thread::Gates && events.brainThread>=0)
+		return &m_threads[events.brainThread].locals[30];
+	static constexpr uint16_t offsets[] = {8,12,64,288,292,296,300,1664,13580,13584,
+	                                       13604,13608,13612,13616,13620,13624,6084};
+	for (unsigned i=0; i<sizeof offsets/sizeof *offsets; ++i)
+		if (offsets[i]==off) return &t.locals[10+i];
+	t.faulted=true;
+	return nullptr;
+}
+
 Param* Vm::varPtr(Thread& t, uint32_t accessBytes) {
 	const uint8_t type = readU8(t);
 	switch (type) {
@@ -731,6 +748,7 @@ Param* Vm::varPtr(Thread& t, uint32_t accessBytes) {
 	case PARAM_GLOBAL_SHORT_STR:
 	case PARAM_GLOBAL_LONG_STR: {
 		const uint16_t off = readU16(t);
+		if (t.mapScript) return accessBytes==4 ? mapGlobal(t,off) : nullptr;
 		return (Param*)globalPtr(off, accessBytes);
 	}
 	case PARAM_LOCAL_VAR:
@@ -780,7 +798,9 @@ void Vm::collectParams(Thread& t, int count) {
 			break;
 		case PARAM_GLOBAL_VAR: {
 			const uint16_t off = readU16(t);
-			m_params[i].i = globalInt(off);
+			if (t.mapScript) {
+				if (auto* value=mapGlobal(t,off)) m_params[i]=*value;
+			} else m_params[i].i = globalInt(off);
 			break;
 		}
 		case PARAM_LOCAL_VAR: {
@@ -1007,6 +1027,10 @@ int Vm::startThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool is
 	const uint32_t limit = (streamSlot >= 0 && streamSlot < MAX_STREAM_SLOTS)
 	                       ? m_streamSlots[streamSlot].size : m_hdr.fileSize;
 	if (!m_ready || entryIp >= limit || !ensureStorage()) return -1;
+	return allocateThread(entryIp,baseIp,name,isMission,streamSlot);
+}
+
+int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot) {
 	// CRunningScript uses a larger local space for the current mission.
 	// INTRO2 already addresses slot 92 during its opening sequence.
 	uint32_t count = MAX_LOCAL_VARS + MAX_TIMERS;
@@ -1016,7 +1040,7 @@ int Vm::startThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool is
 		if (count > MAX_MISSION_LOCALS) return -1;
 	}
 	for (int i = 0; i < MAX_THREADS; i++) {
-		if (!m_threads[i].active && events.brainThread != i) {
+		if (!m_threads[i].active && events.brainThread != i && events.pairThread != i) {
 			Thread& t = m_threads[i];
 			if (m_minigame == &t) m_minigame = nullptr;
 			releaseLocals(t);
@@ -1506,12 +1530,11 @@ void Vm::advancePendingAnim(uint32_t ms) {
 		const float step = s.speed * ms * .001f;
 		if (distance > step && distance > .01f) {
 			const float k = step / distance;
-			if (s.clip.task==0x07CD) m_host->moveScripted(actor,x+dx*k,y+dy*k,z+dz*k);
-			else m_host->setCharPos(actor,x+dx*k,y+dy*k,z+dz*k);
+			// A slide is continuous. Teleporting each step restarts CJ's collision wait.
+			m_host->moveScripted(actor,x+dx*k,y+dy*k,z+dz*k);
 			continue;
 		}
-		if (s.clip.task==0x07CD) m_host->moveScripted(actor,s.x,s.y,s.z);
-		else m_host->setCharPos(actor,s.x,s.y,s.z);
+		m_host->moveScripted(actor,s.x,s.y,s.z);
 		m_host->turnChar(actor, s.heading);
 		if (s.clip.task==0x07CD) m_host->taskStand(actor,0);
 		else m_host->playAnimation(actor, s.clip);
@@ -2113,16 +2136,89 @@ void Vm::advanceSpots() {
 	}
 }
 
+int Vm::startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose, int& owner) {
+	if (!loadStreamedScript(binding.id)) return -1;
+	const int slot=findStreamSlot(binding.id);
+	if (slot<0) return -1;
+	const auto& code=m_streamSlots[slot];
+	// Script IDs can differ in modified archives. Verify SCRIPT_NAME first.
+	const bool cart=binding.id==Thread::FoodVendor;
+	const bool gate=binding.id==Thread::Gates;
+	const char* name=gate ? "GATEOS\0" : cart ? "FODVEND" : "VENDING";
+	if (code.size!=2048 || memcmp(code.data,"\xa4\x03\x09",3) || memcmp(code.data+3,name,8)) return -1;
+
+	const int h=m_host->createObject(binding.model,pose.pos[0],pose.pos[1],pose.pos[2]);
+	if (!h) return -1;
+	entityRemoved(Parent::Object,h);
+	auto& o=*m_host->objects.get(h);
+	static_cast<ObjectPose&>(o)=pose;
+	o.mapOwner=true;
+	o.breakable=false;
+	o.collision=gate;
+	const int tid=allocateThread(0,0,name,false,(int8_t)slot);
+	if (tid<0) {
+		m_host->deleteObject(h);
+		return -1;
+	}
+	owner=h;
+	auto& thread=m_threads[tid];
+	thread.locals[0].i=h;
+	thread.mapScript=gate ? Thread::Gates : cart ? Thread::FoodVendor : Thread::Vending;
+	mapGlobal(thread,12)->i=1; // $PLAYER_ACTOR
+	return tid;
+}
+
 void Vm::finishBrain() {
 	auto& e = events;
 	if (e.brainThread < 0) return;
+	if (e.pairThread>=0) {
+		auto& pair=m_threads[e.pairThread];
+		pair.active=false;
+		releaseLocals(pair);
+		e.pairThread=-1;
+		if (e.pairOwner && m_host) {
+			const int h=e.pairOwner;
+			e.pairOwner=0;
+			entityRemoved(Parent::Object,h);
+			m_host->deleteObject(h);
+		}
+	}
 	auto& thread = m_threads[e.brainThread];
+	if (thread.mapScript && m_host) {
+		if (thread.mapScript==Thread::FoodVendor) {
+			const int actor=thread.locals[2].i;
+			thread.locals[2].i=0;
+			if (actor && m_host->doesCharExist(actor)) m_host->deleteChar(actor);
+		}
+		// The script handles ordinary exits. A mission or unloaded sector can
+		// interrupt it before its cleanup branch gets a chance to execute.
+		if (thread.mapScript==Thread::Vending && thread.locals[1].i>=2) {
+			m_rules.controls.enterExit=true;
+			if (eqNoCase(m_hud.help.key,"SLOT_04") || eqNoCase(m_hud.help.key,"SLOT_05")) m_hud.help={};
+			clearVoice(4);
+		}
+		if (thread.mapScript==Thread::Vending && thread.locals[1].i==3) {
+			cancelRun(1);
+			const int item=thread.locals[3].i;
+			if (auto* o=m_host->objects.get(item); o && o->model==-172 && !o->released) {
+				entityRemoved(Parent::Object,item);
+				m_host->deleteObject(item);
+			}
+		}
+		if (thread.mapScript!=Thread::Gates && thread.locals[1].i>0) m_host->removeAnimation("VENDING");
+		if (e.owner) {
+			const int h=e.owner;
+			entityRemoved(Parent::Object,h);
+			m_host->deleteObject(h);
+		}
+	}
 	thread.active = false;
 	releaseLocals(thread);
 	e.brainThread = -1;
 	if (e.owner && !e.object && m_host) m_host->releaseChar(e.owner);
 	e.owner = 0;
 	if (e.borrowed) unloadStreamedScript(e.script);
+	e.script=-1;
 	e.nextBrain = m_timeMs+5000;
 }
 
@@ -2191,8 +2287,31 @@ void Vm::advanceEvents() {
 		return;
 	}
 	const bool active = m_host->playerControlOn() && !m_host->isPlayerDead();
-	if (e.brainThread >= 0 && (!e.owner || !m_threads[e.brainThread].active || m_missionRunning ||
+	if (e.brainThread >= 0 && (!e.owner || !m_threads[e.brainThread].active || m_threads[e.brainThread].faulted || m_missionRunning ||
 	    (e.object ? !m_host->objects.get(e.owner) : m_host->isCharDead(e.owner)))) finishBrain();
+	if (e.pairThread>=0 && (!e.pairOwner || !m_threads[e.pairThread].active ||
+	    m_threads[e.pairThread].faulted || !m_host->objects.get(e.pairOwner))) finishBrain();
+	if (e.brainThread>=0 && m_threads[e.brainThread].mapScript) {
+		const auto& t=m_threads[e.brainThread];
+		const int seller=t.mapScript==Thread::FoodVendor ? t.locals[2].i : 0;
+		const auto* o=m_host->objects.get(e.owner);
+		if (!active || !m_host->allowMapBrains() || hasForegroundThreads() ||
+		    (seller && (!m_host->doesCharExist(seller) || m_host->isCharDead(seller))) ||
+		    !o || !o->mapOwner || !o->health || o->area!=m_host->objectArea()) finishBrain();
+		else if (int32_t(m_timeMs-e.nextBrain)>=0) {
+			e.nextBrain=m_timeMs+1000;
+			if (t.mapScript==Thread::Gates) {
+				ObjectPose gates[2]{};
+				const auto* other=m_host->objects.get(e.pairOwner);
+				if (!other || !other->health || !m_host->nearbyGates(gates) ||
+				    memcmp(gates[0].pos,o->spawn,sizeof o->spawn) ||
+				    memcmp(gates[1].pos,other->spawn,sizeof other->spawn)) finishBrain();
+			} else {
+				ObjectPose pose{};
+				if (m_host->nearbyMapShop(pose)!=o->model || memcmp(pose.pos,o->pos,sizeof pose.pos)) finishBrain();
+			}
+		}
+	}
 	if (!active) { e.jumping = -1; return; }
 	float x,y,z;
 	m_host->getPlayerPos(x,y,z);
@@ -2232,6 +2351,49 @@ void Vm::advanceEvents() {
 		best = &b;
 		owner = (int)(o-m_host->objects.slots)+1;
 	}
+	// GATEOS needs one instance per leaf, sharing a single script.img slot.
+	// The pair is also eligible while driving. Roll back a partial allocation.
+	if (!best && e.indexed && m_host->allowMapBrains()) {
+		ObjectPose gates[2]{};
+		if (m_host->nearbyGates(gates)) {
+			const WorldEvents::Brain* binding[2]{};
+			for (int i=0;i<e.brainCount;++i) {
+				const auto& b=e.brains[i];
+				if (b.object && !b.disabled && b.id==Thread::Gates && (b.model==-24 || b.model==-25))
+					binding[-24-b.model]=&b;
+			}
+			if (binding[0] && binding[1]) {
+				e.borrowed=!isStreamedScriptLoaded(Thread::Gates);
+				e.brainThread=startMapScript(*binding[0],gates[0],e.owner);
+				if (e.brainThread<0) {
+					if (e.borrowed) unloadStreamedScript(Thread::Gates);
+					return;
+				}
+				e.script=Thread::Gates;
+				e.object=true;
+				e.pairThread=startMapScript(*binding[1],gates[1],e.pairOwner);
+				if (e.pairThread<0) { finishBrain(); return; }
+				return;
+			}
+		}
+	}
+	// Only validated shop scripts may borrow other static map placements.
+	ObjectPose placement{};
+	bool mapShop=false;
+	if (!best && e.indexed && m_host->allowMapBrains() && !m_host->isPlayerInAnyCar() &&
+	    m_rules.controls.enterExit && !m_hud.help.active() && !m_voices[4].busy()) {
+		const int model=m_host->nearbyMapShop(placement);
+		if (model<=-14 && model>=-23) {
+			const int script=model<=-21 ? Thread::FoodVendor : Thread::Vending;
+			for (int i=0; i<e.brainCount; ++i) {
+				const auto& b=e.brains[i];
+				if (!b.object || b.disabled || b.model!=model || b.id!=script) continue;
+				best=&b;
+				mapShop=true;
+				break;
+			}
+		}
+	}
 	for (int i = 0; i < e.brainCount; ++i) {
 		const auto& b = e.brains[i];
 		if (b.object || (best && b.priority <= best->priority)) continue;
@@ -2239,11 +2401,12 @@ void Vm::advanceEvents() {
 		if (!actor) continue;
 		if (best && !best->object) m_host->releaseChar(owner);
 		best = &b;
+		mapShop=false;
 		owner = actor;
 	}
 	if (!best) return;
 	e.borrowed = !isStreamedScriptLoaded(best->id);
-	const int tid = startStreamedScript(best->id);
+	const int tid=mapShop ? startMapScript(*best,placement,owner) : startStreamedScript(best->id);
 	if (tid < 0) {
 		if (!best->object) m_host->releaseChar(owner);
 		if (e.borrowed) unloadStreamedScript(best->id);
@@ -3717,7 +3880,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			}
 		}
 		if (t.active) activeCount++;
-		else if (events.brainThread != i) releaseLocals(t);
+		else if (events.brainThread != i && events.pairThread != i) releaseLocals(t);
 	}
 	if (m_host) m_host->updateAttachments();
 	for (int i=0; i<WorldEffects::Count; ++i) {
@@ -3725,7 +3888,8 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 		if (s.kind!=WorldEffects::Free && effects.bindings[i].parent!=Parent::None && !locateParticle(i))
 			s={};
 	}
-	if (events.brainThread >= 0 && !m_threads[events.brainThread].active) finishBrain();
+	if ((events.brainThread>=0 && !m_threads[events.brainThread].active) ||
+	    (events.pairThread>=0 && !m_threads[events.pairThread].active)) finishBrain();
 	if (auto* radar = m_host ? m_host->scriptRadar() : nullptr) {
 		if (searchlights.serial) for (auto& marker:radar->slots) if (marker.target==ScriptRadar::Searchlight) {
 			auto* l=searchlights.get(marker.handle);
@@ -3781,6 +3945,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			updateCompareFlag(t, false);
 			return 0;
 		}
+		// Stock cart markers compare against the actor centre, while the DS
+		// host supplies CJ's feet. Keep the marker at the original position.
+		if (t.mapScript==Thread::FoodVendor && subject==Parent::Char && id==1 && dims==3) point[2]+=.9f;
 		const bool draw = m_params[radius + dims].i != 0;
 		float size = 0.f;
 		bool inside = true;
@@ -7448,7 +7615,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				const int id=m_params[0].i;
 				float p[3];
 				inside=position(object ? Parent::Object : Parent::Char,id,p) &&
-				       region.contains(p[0],p[1],p[2]);
+				       region.contains(p[0],p[1],p[2]+(t.mapScript==Thread::Gates && id==1 ? .9f : 0.f));
 				if (inside && !object) {
 					const int variant=op-(xyz ? 0x05FC : 0x05F6);
 					const int mode=variant%3;
@@ -8089,7 +8256,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	case 0x0248: // HAS_MODEL_LOADED modelId
 		collectParams(t, 1);
-		updateCompareFlag(t, !m_host || m_host->hasModelLoaded(m_params[0].i));
+		updateCompareFlag(t, !m_host || (t.mapScript==Thread::FoodVendor ?
+			m_host->prepareVendor(m_params[0].i) : m_host->hasModelLoaded(m_params[0].i)));
 		return 0;
 	case 0x0249: // MARK_MODEL_AS_NO_LONGER_NEEDED modelId
 		collectParams(t, 1);
@@ -8365,7 +8533,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x009A: { // CREATE_CHAR pedType modelId x y z -> handle
 		collectParams(t, 5);
-		const int h = m_host ? m_host->createChar(m_params[0].i, m_params[1].i, m_params[2].f, m_params[3].f, m_params[4].f) : 0;
+		int h=0;
+		if (t.mapScript==Thread::FoodVendor) {
+			h=m_host->createVendor(m_params[0].i,m_params[1].i,m_params[2].f,m_params[3].f,m_params[4].f);
+			if (!h) { t.active=false; return 2; }
+		} else if (m_host) h=m_host->createChar(m_params[0].i,m_params[1].i,m_params[2].f,m_params[3].f,m_params[4].f);
 		storeGlobalOrLocalInt(h);
 		return 0;
 	}
@@ -8377,6 +8549,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	case 0x01C2: // MARK_CHAR_AS_NO_LONGER_NEEDED handle
 		collectParams(t, 1);
+		// A map cart owns its seller exclusively. Let finishBrain remove it
+		// instead of releasing it into the population on every return visit.
+		if (t.mapScript==Thread::FoodVendor && m_params[0].i==t.locals[2].i) return 0;
 		cancelRun(m_params[0].i);
 		m_groups.detach(m_params[0].i);
 		if (m_host) m_host->releaseChar(m_params[0].i);
@@ -8980,6 +9155,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, 1);
 		if (auto* o = m_host ? m_host->objects.get(m_params[0].i) : nullptr) {
 			o->released = op == 0x01C4;
+			if (t.mapScript==Thread::Vending && o->released && o->model==-172) o->removal=Object::RemovalMs;
 			o->mission = false;
 		}
 		return 0;
@@ -9254,6 +9430,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		if (op == 0x0804 && (!isfinite(task.slide.x) || !isfinite(task.slide.y) ||
 		    !isfinite(task.slide.z) || !isfinite(task.slide.heading) || !isfinite(task.slide.speed))) return 0;
+		if (t.mapScript==Thread::Vending && slide) {
+			// The cabinet origin is above the pavement. CJ's DS position is at his feet.
+			float x,y;
+			m_host->getPlayerPos(x,y,task.slide.z);
+		}
 		a.task = op;
 		a.blend = m_params[0].f;
 		if (op == 0x0829) {
@@ -9791,8 +9972,15 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,2);
 		if (t.faulted) return 2;
 		const auto* o=currentObject(m_params[0].i);
-		// DWLD does not store the numbered 2DFX points. Use the creation anchor.
-		for (int i=0;i<3;++i) m_params[i].f=o ? o->spawn[i] : 0;
+		// C2dEffect type 8. Transform the numbered DFF marker from the
+		// original placement, so an opening gate never moves its own target.
+		const int point=m_params[1].i;
+		const auto* offset=o && (o->model==-24 || o->model==-25) && unsigned(point)<8 && point!=4 ?
+			gatePoints1024[(-24-o->model)*8+point] : nullptr;
+		for (int i=0;i<3;++i) {
+			m_params[i].f=o ? o->spawn[i] : 0;
+			if (offset) for (int j=0;j<3;++j) m_params[i].f+=o->basis[j][i]*offset[j]/1024.f;
+		}
 		storeParams(t,3);
 		return 0;
 	}

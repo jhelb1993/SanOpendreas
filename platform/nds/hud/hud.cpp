@@ -1752,6 +1752,101 @@ static void scmEventTest(int frame) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_GATETEST)
+static void gateTest(int frame) {
+	auto& vm=scm_host::vm();
+	const auto& e=vm.events;
+	const auto& p=player::g;
+	if (frame==1) {
+		cutscene::stop();
+		player::teleport(2508.f,2773.1f,10.f,1.570796f);
+	}
+	static int ready;
+	if (!ready && e.pairThread>=0) ready=frame;
+	if (frame>900) return;
+	const int elapsed=ready ? frame-ready : 0;
+	static int returning;
+	if (!returning && p.x<2469.f && elapsed>155) {
+		returning=frame;
+		player::debugSetView(-1.570796f,player::camPitch());
+	}
+	const bool walk=returning ? frame>returning+40 : elapsed>40 && (p.x>2502.f || elapsed>155);
+	input::debugHold(walk && frame<880 ? uint32_t(input::UP) : 0u);
+	if (frame!=1 && frame%20) return;
+	auto* f=fopen("fat:/gates.txt",frame==1 ? "w" : "a");
+	if (!f) return;
+	const auto* left=scm_host::host().objects.get(e.owner);
+	const auto* right=scm_host::host().objects.get(e.pairOwner);
+	const float a[]={2498.4f,2772.5f,11.f}, b[]={2496.4f,2772.5f,11.f};
+	col::Hit hit{};
+	const bool blocked=col::castSegment(a,b,hit);
+	fprintf(f,"%d xyz=%.2f,%.2f,%.2f script=%d pair=%d y=%.2f,%.2f blocked=%d object=%d heap=%d\n",
+	        frame,p.x,p.y,p.z,e.script,e.pairThread,left?left->pos[1]:0.f,right?right->pos[1]:0.f,
+	        blocked,int(hit.object),mem::check());
+	fclose(f);
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_FOODTEST)
+static void foodTest(int frame) {
+	auto& vm=scm_host::vm();
+	auto& host=scm_host::host();
+	const auto& e=vm.events;
+	auto& p=player::g;
+	if (frame==1) {
+		cutscene::stop();
+		player::teleport(1589.7f,-1295.f,16.6f,3.14f);
+		p.health=40;
+		p.money=10;
+	}
+	const auto* t=vm.thread(e.brainThread);
+	static int actor, arrival;
+	if (!arrival && t && t->mapScript==scm::Thread::FoodVendor && t->locals[2].i) {
+		actor=t->locals[2].i;
+		arrival=frame;
+		player::debugSetView(0,player::camPitch());
+	}
+	if (arrival && frame<=arrival+150)
+		input::debugHold(p.y< -1288.65f && frame<arrival+130 ? uint32_t(input::UP) : 0u);
+	if (arrival && frame==arrival+400) player::teleport(1589.7f,-1380.f,16.f,0);
+	if (frame>550 || (frame!=1 && frame!=arrival && frame%20)) return;
+	if (auto* f=fopen("fat:/food.txt",frame==1 ? "w" : "a")) {
+		float x=0,y=0,z=0;
+		const bool live=actor && host.getCharPos(actor,x,y,z);
+		fprintf(f,"%d pos=%.2f,%.2f,%.2f script=%d owner=%d stage=%d vendor=%d live=%d xyz=%.2f,%.2f,%.2f cash=%d hp=%.0f heap=%d\n",
+		        frame,p.x,p.y,p.z,e.script,e.owner,t?int(t->locals[1].i):-1,actor,live,x,y,z,p.money,p.health,mem::check());
+		fclose(f);
+	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_VENDINGTEST)
+static void vendingTest(int frame) {
+	auto& vm=scm_host::vm();
+	const auto& e=vm.events;
+	auto& p=player::g;
+	if (frame==1) {
+		cutscene::stop();
+		player::teleport(2353.18f,-1357.156f,23.40f,1.57f,true);
+		p.health=50;
+		p.money=10;
+	}
+	static bool pressed;
+	const bool buy=!pressed && !vm.rules().controls.enterExit && vm.missionHud().help.active();
+	input::debugHold(buy ? uint32_t(input::INTERACT) : 0u);
+	pressed|=buy;
+	if (frame==180) player::teleport(2359.5f,-1357.156f,23.40f,1.57f);
+	if (frame>220 || (frame!=1 && !buy && frame%20)) return;
+	if (auto* f=fopen("fat:/vending.txt",frame==1 ? "w" : "a")) {
+		const auto* t=vm.thread(e.brainThread);
+		fprintf(f,"%d pos=%.2f,%.2f,%.2f script=%d owner=%d stage=%d help=%s enter=%d cash=%d hp=%.0f heap=%d\n",
+		        frame,p.x,p.y,p.z,e.script,e.owner,t?int(t->locals[1].i):-1,vm.missionHud().help.key,
+		        vm.rules().controls.enterExit,p.money,p.health,mem::check());
+		fclose(f);
+	}
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPICKTEST)
 static void scmPickTest(int frame) {
 	if (frame == 1) cutscene::stop();
@@ -3638,6 +3733,15 @@ void draw() {
 			// the SD so headless test runs can confirm the full path rendered
 			static int s_gameFrames;
 			++s_gameFrames;
+#ifdef GTASADS_GATETEST
+			gateTest(s_gameFrames);
+#endif
+#ifdef GTASADS_FOODTEST
+			foodTest(s_gameFrames);
+#endif
+#ifdef GTASADS_VENDINGTEST
+			vendingTest(s_gameFrames);
+#endif
 #ifdef GTASADS_SCMCHATTEST
 			scriptChatTest(s_gameFrames);
 #endif

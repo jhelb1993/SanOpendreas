@@ -46,6 +46,7 @@ struct WorldEvents {
 	bool reached = false;
 	uint32_t started = 0, nextPiece = 0, nextBrain = 0;
 	int brainThread = -1, owner = 0, script = -1;
+	int pairThread = -1, pairOwner = 0;
 	bool object = false, borrowed = false;
 
 	void reset() {
@@ -55,8 +56,8 @@ struct WorldEvents {
 		nameCount = indexed ? 22 : 0;
 		for (int i=0; i<brainCount; ++i) brains[i].disabled=false;
 		if (!indexed) memset(done, 0, sizeof done);
-		jumping = vehicle = brainThread = -1;
-		owner = 0;
+		jumping = vehicle = brainThread = pairThread = -1;
+		owner = pairOwner = 0;
 		nextPiece = nextBrain = 0;
 	}
 	static int fixed(float f) {

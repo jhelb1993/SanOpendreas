@@ -14,6 +14,7 @@ const char* instruction();
 bool entryAllowed(const char* name, float x, float y);
 bool pointAllowed(float x, float y);
 bool busy();
+bool active();
 void drawFade();
 bool saveNow();
 bool saveSlot(int slot);

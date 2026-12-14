@@ -123,6 +123,7 @@ struct Thread {
 	int8_t codeSlot() const { return inMain ? -1 : streamSlot; }
 	int32_t switchVal, switchRemaining, switchDefault;
 	bool switchHasDefault;
+	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10 } mapScript;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
 	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
 	Param* locals; // inline or mission bank, timers at slots 32 and 33
@@ -347,6 +348,11 @@ struct Host {
 	virtual bool swimSurface(float,float,float&) { return false; }
 	virtual int actorType(int) { return -1; }
 	virtual bool ambientEvents() { return false; }
+	virtual bool allowMapBrains() { return false; }
+	virtual int nearbyMapShop(ObjectPose&) { return 0; }
+	virtual bool nearbyGates(ObjectPose (&)[2]) { return false; }
+	virtual bool prepareVendor(int model) { return hasModelLoaded(model); }
+	virtual int createVendor(int type,int model,float x,float y,float z) { return createChar(type,model,x,y,z); }
 	virtual void scriptExplosion(float,float,float,bool) {}
 	virtual void scriptTrace(const float*,const float*,int,int) {}
 	virtual void triggerCharge(const WorldEffects::Charge&) {}
@@ -1158,6 +1164,17 @@ public:
 		}
 		if (kind == Parent::Object && h > 0)
 			for (auto& a : m_spots) if (a.object == h) clearSpot(a);
+		if (kind==Parent::Char && events.brainThread>=0) {
+			auto& t=m_threads[events.brainThread];
+			if (t.mapScript==Thread::FoodVendor && t.locals[2].i==h) {
+				t.locals[2].i=0;
+				t.active=false;
+			}
+		}
+		if (kind==Parent::Object && h>0 && events.pairOwner==h) {
+			events.pairOwner=0;
+			if (events.pairThread>=0) m_threads[events.pairThread].active=false;
+		}
 		if (events.owner == h && kind == (events.object ? Parent::Object : Parent::Char)) {
 			events.owner = 0;
 			if (events.brainThread >= 0) m_threads[events.brainThread].active = false;
@@ -1185,7 +1202,7 @@ public:
 	void serviceTripLoad();
 	bool hasForegroundThreads() const {
 		for (int i = 0; i < MAX_THREADS; ++i)
-			if (i != events.brainThread && m_threads[i].active) return true;
+			if (i != events.brainThread && i != events.pairThread && m_threads[i].active) return true;
 		return false;
 	}
 	const Stats& stats() const { return m_stats; }
@@ -1263,6 +1280,7 @@ private:
 	float readF32(Thread& t);
 
 	uint8_t* globalPtr(uint32_t byteOffset, uint32_t accessBytes);
+	int allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot);
 	Param* varPtr(Thread& t, uint32_t accessBytes = 4);
 	void readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx);
 	void collectParams(Thread& t, int count);
@@ -1423,6 +1441,8 @@ private:
 	void runSequence(int actor, Cursor cursor);
 	void advanceGangWar();
 	void advanceEvents();
+	int startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose, int& owner);
+	Param* mapGlobal(Thread& thread, uint16_t offset);
 	void finishBrain();
 	Sequence* m_sequences[24]{};
 	struct Look {

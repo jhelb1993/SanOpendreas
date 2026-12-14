@@ -54,6 +54,8 @@ int debugIplCount(int mask);
 void resetIpls();
 bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap);
 bool collisionEnabled(const Instance& in);
+bool nearbyGates(float x, float y, float z, Instance (&out)[2]);
+int nearbyMapShop(float x, float y, float z, Instance& out);
 void syncObjects();
 #ifdef GTASADS_SCMOBJECTTEST
 bool objectReady(int h);

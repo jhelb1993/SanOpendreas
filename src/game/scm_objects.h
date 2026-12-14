@@ -111,7 +111,7 @@ struct Object : ObjectPose {
 	EntityRules rules;
 	bool used, mission, released, visible, collision, dynamic, frozen, record, attractorsDisabled;
 	bool collided, damaged, breakable, dirty;
-	bool drawLast, scorched;
+	bool drawLast, scorched, mapOwner;
 	uint8_t cause; // SCM damage type + 1, zero if cleared
 	Parent parent;
 	int parentHandle;

@@ -550,8 +550,8 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   props and three interior line segments against nearby building collision.
   095B retains the last 0392 toggle even after a prop comes to rest.
   0905 holds a script door or allows one quarter-turn on contact.
-  080A returns the initial position for all indices because numbered
-  level-design points are absent from DWLD.
+  080A transforms the gate models' numbered 2DFX points from their
+  placement pose. Other models and missing points use the creation anchor.
 - 03B7 gates normal world drawing while cutscene actors continue to draw.
   0A19 sends a GXT override to the zone name fade for five seconds.
   07DF clears named oil puddle effects in the active area, without
@@ -709,11 +709,46 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   retains its sequence after CLEAR_SEQUENCE_TASK. The fifth ADD_ATTRACTOR
   argument is treated as a proximity radius when plausible. CREATE_CHAR_AT_ATTRACTOR
   uses the point sequence and ignores the task override. Brain registrations
-  use separate code and attractor name tables. Only model bindings for live
-  script objects and idle street peds launch automatically. One ambient stream
-  gets the owner handle in local zero. A mission takes precedence. Object brain groups gate new launches
-  and player range tests. A running stream keeps its owner until normal cleanup.
-  Named map points share the 16 slots and bind to a visible, live script
+  use separate code and attractor name tables. Live script objects, idle
+  street peds, vending machines and food carts in loaded sectors can start an ambient
+  stream. One stream gets the owner handle in local zero. A mission takes
+  precedence. Paired gates use a second thread for the same stream. Object
+  brain groups gate new launches and player range tests.
+- The stock `VENDING_MACHINE` stream (ID 8, 2 KiB) binds to seven models
+  (-14 through -20). Once per second the host checks loaded placements
+  within six metres. It copies the nearest pose into a temporary object
+  handle. The sector retains the mesh and collision. No pointer survives
+  a sector update. Map scripts use spare local words 10–26 for their
+  scalar globals, including CJ's handle. This avoids starting MAIN, allocating
+  its pages or changing saved mission variables. The script requests the
+  VENDING animation, shows SLOT_04 or SLOT_05 and reads Y (pad button 15).
+  Mission starts, area changes and owner loss interrupt the interaction.
+  DEBUG QUICKTEST with `-DGTASADS_VENDINGTEST` visits an East Los Santos vending
+  machine, presses Y once at the prompt and leaves at frame 180. Inspect
+  `fat:/vending.txt` for the balance, health, handle and control state.
+- The stock `FOOD_VENDOR` stream (ID 9, `FODVEND`) runs on ice cream,
+  chili dog and noodle carts (-21 through -23) within 70 m. The script checks
+  that the seller position is free and off screen. Model 168 streams before
+  the actor gets a handle. The cart owns its seller until shutdown, including
+  mission preemption and save reload. The seller never joins street traffic.
+  CJ's on-foot position uses his body centre for the 3D sale check. The script
+  charges $1, adds up to 50 health and requires both a cooldown and leaving
+  the marker before another purchase. The DS runs one ambient stream at a time.
+  DEBUG QUICKTEST with `-DGTASADS_FOODTEST` visits a chili dog cart, walks
+  through the sale check and logs the seller and transaction to `fat:/food.txt`.
+- `GATES_SCRIPT` (stream 10, `GATEOS`) uses two threads in one archive
+  slot for the stock gate pair. Both placements must be loaded within 80 m.
+  The threads share the opening counter at global offset 2836 in private
+  local word 30 of the first thread. They keep independent slide targets and
+  return positions. Mission preemption or losing either leaf releases both.
+  The static placements are excluded from rendering and collision while the
+  two script props own the moving geometry. Switching invalidates the cached
+  sector view and the collision list. `tools/scm_world_data.py` reads type 8
+  points by ID from the two DFF files into `gatePoints1024`. No DWLD change
+  is required. DEBUG QUICKTEST with `-DGTASADS_GATETEST` approaches from
+  the east, walks through, then returns from the west after the gates
+  close. It logs positions and a collision ray in `fat:/gates.txt`.
+- Named map points share the 16 slots and bind to a visible, live script
   object in the same area. One actor reserves the object and becomes its
   user on arrival within 1.5 units. Disabling the point releases its user.
   Static IPL effects and per-model interaction offsets are still missing.
