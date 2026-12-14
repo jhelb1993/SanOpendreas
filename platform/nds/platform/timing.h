@@ -7,7 +7,7 @@ namespace timing {
 
 void init();
 void frameStart();
-void frameEnd();
+void frameEnd(bool rendered);
 
 u32 frameUs();      // CPU time of the last frame, microseconds
 u32 fps();          // presented frames during the last second

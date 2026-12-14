@@ -510,18 +510,23 @@ static void performanceMenuTest(int frame) {
 	}
 	// Pause, wrap to Options, wrap past Back, open Performancesettings.
 	constexpr u32 keys[] = { KEY_START, KEY_UP, KEY_A, KEY_UP, KEY_UP, KEY_A, KEY_A,
-	                         KEY_DOWN, KEY_A, KEY_B, KEY_START };
+	                         KEY_DOWN, KEY_A, KEY_DOWN, KEY_DOWN, KEY_DOWN,
+	                         KEY_A, KEY_RIGHT, KEY_B, KEY_START };
 	const int t = frame - (frame >= 90 ? 90 : 20);
 	if (t >= 0 && t < 4 * (int)(sizeof keys / sizeof keys[0])) input::debugHold(t % 4 ? 0 : keys[t / 4]);
 	if (!out) return;
-	if (frame == 18 || t == 22 || t == 26 || t == 34 || t == 38 || t == 60) {
+	if (frame == 18 || t == 22 || t == 26 || t == 34 || t == 50 || t == 54 || t == 58 || t == 60) {
 		char line[320];
 		audio::statsLine(line, sizeof line);
 		const auto& m = FrontEndMenuManager;
-		fprintf(out, "%d screen=%d row=%d enabled=%d scenes=%d bytes=%lu heap=%d %s\n", frame,
-		        m.m_nCurrentScreen, m.m_nCurrentScreenItem, audio::enabled(), cutscene::enabled(),
+		fprintf(out, "%d screen=%d row=%d enabled=%d scenes=%d skip=%d bytes=%lu heap=%d %s\n", frame,
+		        m.m_nCurrentScreen, m.m_nCurrentScreenItem, audio::enabled(), cutscene::enabled(), m.m_frameSkip,
 		        (unsigned long)mem::tagBytes(mem::TAG_AUDIO), mem::check(), line);
 	}
+	if (frame>=84 && frame<90)
+		fprintf(out,"game frame=%d 3d=%lu sim=%lu heap=%d\n",frame,
+		        (unsigned long)timing::sectionUs(timing::SEC_3D),
+		        (unsigned long)timing::sectionUs(timing::SEC_SIM),mem::check());
 	if (frame == 150) { fclose(out); out = nullptr; }
 }
 #endif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game/menu/screens.h"
+#include "game/menu/frameskip.h"
 #include "game/text/gxt.h"
 
 // CMenuManager port for DS. Same aScreens data, navigation and options logic as
@@ -29,6 +30,7 @@ public:
 	int32_t m_PrefsBrightness = 0;
 	float m_fDrawDistance = 1.2f;
 	bool m_bPrefsFrameLimiter = true, m_bShowSubtitles = true, m_bWidescreenOn = false;
+	FrameSkip::Mode m_frameSkip = FrameSkip::Off;
 	bool m_cameraFollowDpad = true;
 	float m_touchSensitivity = 1.0f;
 	bool m_bRadioEq = true, m_bRadioAutoSelect = true, m_bMapLegend = false, m_bHudOn = true;

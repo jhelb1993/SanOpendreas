@@ -39,11 +39,17 @@ static const GxtChar* menuText(const char* key) {
 	if (!strcmp(key, "DS_SND")) return (const GxtChar*)(spanish ? "Sonidos" : "Sounds");
 	if (!strcmp(key, "DS_CUT")) return (const GxtChar*)(spanish ? "Escenas" : "Cutscenes");
 	if (!strcmp(key, "DS_PART")) return (const GxtChar*)(spanish ? "Particulas" : "Particles");
+	if (!strcmp(key, "DS_SKIP")) return (const GxtChar*)(spanish ? "Salto de cuadros" : "Frameskip");
 	if (!strcmp(key, "DS_FIRE")) return (const GxtChar*)(spanish ? "Llamas" : "Flames");
 	return TheText.get(key);
 }
 
 CMenuManager FrontEndMenuManager;
+
+static const GxtChar* frameSkipText(FrameSkip::Mode mode) {
+	if (mode==FrameSkip::Off) return TheText.get("FEM_OFF");
+	return (const GxtChar*)(mode==FrameSkip::Auto ? "Auto" : mode==FrameSkip::One ? "1" : "2");
+}
 
 // SA menu colours (MenuManager.h / HudColours)
 static constexpr sprite::RGBA MENU_BG{ 0, 0, 0, 255 };
@@ -547,6 +553,9 @@ void CMenuManager::processMenuOptions(int8_t lr, bool& cancel, bool accept) {
 	case MENU_ACTION_PARTICLES:
 		particles::enabled = lr ? lr > 0 : !particles::enabled;
 		return;
+	case MENU_ACTION_FRAME_SKIP:
+		m_frameSkip = FrameSkip::cycle(m_frameSkip, lr);
+		return;
 	case MENU_ACTION_FLAMES:
 		particles::flames = lr ? lr > 0 : !particles::flames;
 		return;
@@ -883,6 +892,7 @@ void CMenuManager::drawDsMenus() {
 		case MENU_ACTION_SOUNDS: value = onOff(audio::enabled()); break;
 		case MENU_ACTION_CUTSCENES: value = onOff(cutscene::enabled()); break;
 		case MENU_ACTION_PARTICLES: value = onOff(particles::enabled); break;
+		case MENU_ACTION_FRAME_SKIP: value = frameSkipText(m_frameSkip); break;
 		case MENU_ACTION_FLAMES: value = onOff(particles::flames); break;
 		case MENU_ACTION_SUBTITLES: value = onOff(m_bShowSubtitles); break;
 		case MENU_ACTION_WIDESCREEN: value = onOff(m_bWidescreenOn); break;
@@ -1100,6 +1110,7 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		case MENU_ACTION_SOUNDS: rightText = onOff(audio::enabled()); break;
 		case MENU_ACTION_CUTSCENES: rightText = onOff(cutscene::enabled()); break;
 		case MENU_ACTION_PARTICLES: rightText = onOff(particles::enabled); break;
+		case MENU_ACTION_FRAME_SKIP: rightText = frameSkipText(m_frameSkip); break;
 		case MENU_ACTION_FLAMES: rightText = onOff(particles::flames); break;
 		case MENU_ACTION_SUBTITLES: rightText = onOff(m_bShowSubtitles); break;
 		case MENU_ACTION_WIDESCREEN: rightText = onOff(m_bWidescreenOn); break;

@@ -23,6 +23,7 @@ void init();
 void beginFrame();   // resets the per-frame render environment to the defaults
 void requestPhoto();
 bool photoPending();
+bool canRepeatFrame();
 void endFrame();     // flush + vblank, then applies the environment (see below)
 
 // Per-frame render environment. The 3D engine reads DISP3DCNT, the fog table

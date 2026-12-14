@@ -178,6 +178,13 @@ static void savePhoto() {
 	else ++next;
 }
 
+bool canRepeatFrame() {
+#ifdef GTASADS_DEBUG
+	if (s_capState) return false;
+#endif
+	return !s_photoRequested && !s_photoFrame;
+}
+
 void endFrame() {
 	glFlush(s_manualSort ? GL_TRANS_MANUALSORT : 0);
 #ifdef GTASADS_ASMTEST

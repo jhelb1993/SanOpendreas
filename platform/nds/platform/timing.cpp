@@ -21,9 +21,9 @@ void frameStart() {
 	s_section[SEC_PLAYER] = s_section[SEC_AUDIO] = 0;
 }
 
-void frameEnd() {
+void frameEnd(bool rendered) {
 	s_frameUs = timerTicks2usec(cpuGetTiming() - s_frameStart);
-	s_frames++;
+	if (rendered) s_frames++;
 	if (s_vblanks - s_lastSecond >= 60) {
 		s_fps = s_frames;
 		s_frames = 0;

@@ -211,6 +211,13 @@ world::vblank()     // staged map textures -> VRAM while the 3D engine is idle (
 vehmdl::vblank()    // staged vehicle textures (asks world::evictTexture when VRAM is full)
 hud::present()      // DMA bottom framebuffer to VRAM C inside vblank
 ```
+Frameskip gates only the top-screen drawing and presentation path. A repeat
+keeps the previous polygon list, fog, clear colour and texture contents by
+omitting beginFrame, drawing, glFlush and 3D texture uploads. The loop still
+waits for VBlank and presents the bottom HUD. Input, simulation, streaming,
+SCM and audio run on every iteration. The FPS counter counts new submissions.
+Menus, loading, cutscenes, door transitions, mission warps, trip transitions,
+script fades and captures reset the cadence and force a fresh frame.
 SCM 0434 starts the bottom-screen credits using 561 local GXT keys. Only visible
 rows are looked up. 0435 stops the scroll and 0436 tests completion. Timing and
 typography are DS-specific. Script props flagged by 0418 draw after all other
@@ -2760,6 +2767,13 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   can be queued again on demand after 60 VBlanks. Invalid IDs and read errors
   stay failed. Player gear sweeps are requested only by the player car engine.
 - **Performancesettings** is available in both title and pause Options.
+  Frameskip defaults to Off at boot. A or Right cycles Off, Auto, 1, 2.
+  Left cycles backwards. Auto repeats once if the previous rendered gameplay
+  iteration took at least three VBlanks. Fixed modes repeat each submitted
+  frame for one or two simulation iterations. This trades visual smoothness
+  for more CPU time between draws. Test the policy with
+  `tools/tests/frameskip_test.cpp` and the pause controls with
+  `GTASADS_PERFMENUTEST`.
   Particles and Flames are independent session switches, both on at boot.
   Particles controls smoke, dust, sparks, spray, splashes and blood. Flames controls
   fire sprites and explosion flashes. Vehicle lights, mission markers, fire damage,

@@ -16,7 +16,7 @@ namespace timing {
 static u32 s_vbl, s_us;
 void init() {}
 void frameStart() {}
-void frameEnd() {}
+void frameEnd(bool) {}
 void tick() { s_vbl++; }      // host harness: advance one emulated frame
 u32 frameUs() { return s_us; }
 u32 fps() { return 60; }

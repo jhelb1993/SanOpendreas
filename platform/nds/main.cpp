@@ -96,6 +96,7 @@ int main() {
 	hud::setScreen(hud::Screen::GAME);
 #endif
 
+	FrameSkip skip;
 	while (true) {
 		timing::frameStart();
 		input::poll();
@@ -164,22 +165,28 @@ int main() {
 		    FrontEndMenuManager.m_bTexturesLoaded) closePauseMenu();
 
 		bool streamed = false;
-		video::beginFrame();
+		const bool gameplay = s_state == AppState::INGAME && !FrontEndMenuManager.m_bMenuActive &&
+		                      !cutscene::active() && !entryexits::busy() && !missions::busy() &&
+		                      !scm_host::vm().tripBusy() && !scm_host::vm().fade().active() && video::canRepeatFrame();
+		const bool render = skip.draw(FrontEndMenuManager.m_frameSkip, gameplay, timing::vblanks());
 		u32 t = timing::ticks();
-		if (FrontEndMenuManager.m_bMenuActive) {
-			FrontEndMenuManager.drawFrontEnd();
-		} else if (s_state == AppState::TITLE || s_state == AppState::LOADING) {
-			loadscreen::draw();
-		} else {
-			renderer::draw();
-			if (!video::photoPending()) {
-				scm_host::drawOverlay();
-				entryexits::drawFade();
-				missions::drawFade();
-				cutscene::drawOverlay();
+		if (render) {
+			video::beginFrame();
+			if (FrontEndMenuManager.m_bMenuActive) {
+				FrontEndMenuManager.drawFrontEnd();
+			} else if (s_state == AppState::TITLE || s_state == AppState::LOADING) {
+				loadscreen::draw();
+			} else {
+				renderer::draw();
+				if (!video::photoPending()) {
+					scm_host::drawOverlay();
+					entryexits::drawFade();
+					missions::drawFade();
+					cutscene::drawOverlay();
+				}
 			}
 		}
-		timing::setSection(timing::SEC_3D, timing::usSince(t));
+		timing::setSection(timing::SEC_3D, render ? timing::usSince(t) : 0);
 		t = timing::ticks();
 		if (s_state == AppState::INGAME && !FrontEndMenuManager.m_bMenuActive) {
 			const bool loadingTrip = scm_host::vm().tripLoading();
@@ -284,12 +291,18 @@ int main() {
 		scriptsprites::service();
 		timing::setSection(timing::SEC_HUD, timing::usSince(t));
 		if (streamed) world::finishFrame();
-		timing::frameEnd();   // cpu = everything the frame did (3D + sim + HUD)
-		video::endFrame();
-		scriptsprites::vblank();
-		world::vblank();      // texture uploads while the 3D engine is idle
-		vehmdl::vblank();
-		peds::vblank();       // ped model textures
+		timing::frameEnd(render);
+		if (render) {
+			video::endFrame();
+			scriptsprites::vblank();
+			world::vblank();
+			vehmdl::vblank();
+			peds::vblank();
+		} else {
+			// Keep the previous polygon list, fog and texture contents together.
+			// The bottom screen still needs its normal VBlank transfer.
+			swiWaitForVBlank();
+		}
 		hud::present();
 		if (openingSave) scm_host::vm().saveMenuShown();
 	}
