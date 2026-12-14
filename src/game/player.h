@@ -182,6 +182,7 @@ enum Crime : uint8_t { CRIME_DAMAGED_PED, CRIME_DAMAGED_COP, CRIME_STAB_PED, CRI
                        CRIME_EXPLOSION, CRIME_AIM_GUN, CRIME_STOLEN_CAR };
 void registerCrime(Crime c);
 void suspendWanted();
+int suspendedStars();
 void setWantedLevel(int level);   // CWanted::SetWantedLevel (chaos 0 / 70 / 200 / 570 / 1220 / 2420 / 4620)
 // Puts CJ on the floor under him (collision probe around g.z, else from
 // 60 m above). The loading screen calls it once the collision is in.

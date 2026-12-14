@@ -166,6 +166,12 @@ static void drawMoney() {
 // DrawWanted's level/flash bookkeeping, once per frame; returns the visual
 // state (0 = no stars, 1 = steady, 2/3 = flash phases) for dirty checks.
 static int updateWanted() {
+	const int suspended = player::suspendedStars();
+	if (suspended) {
+		s_wantedShown = 0;
+		s_wantedFlash = (s_wantedFlash + 1) % 12;
+		return 4 + suspended * 2 + s_wantedFlash / 6;
+	}
 	const int lvl = player::g.wantedLevel;
 	if (lvl == 0) { s_wantedShown = 0; return 0; } // PC: no stars at all at 0
 	if (lvl != s_wantedShown) {
@@ -177,7 +183,8 @@ static int updateWanted() {
 }
 
 static void drawWanted(int y) {
-	const int lvl = player::g.wantedLevel;
+	const int suspended = player::suspendedStars();
+	const int lvl = suspended ? suspended : player::g.wantedLevel;
 	if (lvl == 0) return;
 	// 6 stars under the bars, evenly spaced STAR_W apart with the last
 	// quad's right edge pinned to RCOL; the newest star flashes ~5x like
@@ -189,7 +196,7 @@ static void drawWanted(int y) {
 		u16 c = c_black;
 		if (i < lvl) {
 			c = c_gold;
-			if (i == lvl - 1 && s_wantedFlash < 60 && (s_wantedFlash / 6) % 2) c = c_darkGray;
+			if ((suspended || i == lvl - 1) && s_wantedFlash < 60 && (s_wantedFlash / 6) % 2) c = c_darkGray;
 		} else {
 			c = c_darkGray;
 		}

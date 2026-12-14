@@ -10,7 +10,7 @@ namespace scm { struct ScriptRadar; }
 namespace radar {
 
 scm::ScriptRadar& script();
-constexpr int MAP_TYPE_COUNT = 15;
+constexpr int MAP_TYPE_COUNT = 16;
 #if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
 void presentAffine();
 extern u32 bgFrames, bgCopies, bgTicks, bgDeferred, bgOverruns;

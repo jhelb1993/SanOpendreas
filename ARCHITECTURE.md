@@ -1422,10 +1422,20 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   names. The local pack has 52 records, 11 initially of type 5. Custom
   IPLs outside that list or with earlier grge sections need loader changes.
   SCM controls garage activation, type, logical door state, target vehicle
-  and price. Door geometry and collision do not yet follow the logical state.
-  Pay ’n’ Spray checks the driven vehicle centre and charges $100 once per
-  visit when damaged, on a burst tyre or wanted, unless a free flag applies.
-  Repair uses veh::repair. Paint comes from DVEH colour pairs unless locked.
+  and price. Pay ’n’ Spray uses ten stock door model names for the eleven
+  original type-5 placements. Automatic doors open within 24 m of the bay
+  centre. The door mask changes rendering and collision together, invalidating
+  both caches. The DS hides the door immediately without a moving shutter.
+  Other garage doors still have logical state only. Active resprays appear
+  on the radar, pause maps and legends using radar_spray and LG_34.
+  Drive a civilian car or motorbike slowly into the bay and stop. Service
+  costs $100 once per visit for damage, engine failure, burst tyres or wanted
+  stars, subject to SCM free flags and target restrictions. Bicycles, remote
+  vehicles, police and emergency models are refused. Repair uses veh::repair.
+  Paint comes from DVEH colour pairs unless locked. CWanted::Suspend makes
+  the old stars flash for 20 seconds. Another offence restores the old chaos
+  before adding the new offence. GTASADS_SCMGARAGETEST logs the Idlewood
+  transaction, open door and parole behaviour to fat:/scmgarage.txt.
   The first 0A15 read consumes the event before the next vehicle update.
   Garage state resets on game load and is outside the save format.
 - SCM 04D8 controls drowning for CJ and script peds. CJ shares his diving

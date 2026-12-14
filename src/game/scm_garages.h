@@ -41,6 +41,14 @@ struct Garage {
 		return det > 0 ? u >= 0 && v >= 0 && u <= det && v <= det
 		               : det < 0 && u <= 0 && v <= 0 && u >= det && v >= det;
 	}
+	// Centre in eighths of a metre, including rotated garages.
+	int centerX() const { return x + (ax + bx) / 2; }
+	int centerY() const { return y + (ay + by) / 2; }
+	bool near(int px, int py, int radius) const {
+		const int dx = px - centerX(), dy = py - centerY();
+		return dx >= -radius && dx <= radius && dy >= -radius && dy <= radius &&
+		       dx * dx + dy * dy <= radius * radius;
+	}
 	bool open(bool noSprays) const {
 		if (inactive || (type == Respray && noSprays)) return false;
 		return door == Open || (door == Auto && type == Respray);
@@ -54,9 +62,37 @@ struct Garages {
 	bool freeSprays = false, noSprays = false;
 	int serviced = -1; // vehicle pool index, until the car leaves the bay
 
+	enum Result { Unavailable = -1, Poor = -2, Stop = -3, Rejected = -4, Clean = -5 };
+	int lastResult = Unavailable;
+	int visit = -1;
+	uint64_t doors = 0;
+	static_assert(Capacity <= 64);
+	// CGarage::Update. Only toggle geometry when the proximity mask changes.
+	bool updateDoors(int px, int py) {
+		uint64_t next = 0;
+		for (int i = 0; i < count; ++i) {
+			const auto& g = entries[i];
+			if (g.originalType != Garage::Respray || !g.open(noSprays)) continue;
+			if (g.door == Garage::Open || g.near(px, py, 24 * 8)) next |= uint64_t(1) << i;
+		}
+		if (doors == next) return false;
+		doors = next;
+		return true;
+	}
+	bool openDoorAt(int x, int y, int z) const {
+		for (uint64_t bits = doors; bits; bits &= bits - 1) {
+			const auto& g = entries[__builtin_ctzll(bits)];
+			if (z >= g.bottom - 8 && z <= g.top + 8 && g.near(x, y, 10 * 8)) return true;
+		}
+		return false;
+	}
+	void leave() {
+		visit = serviced = -1;
+		lastResult = Unavailable;
+	}
 	void reset() {
 		freeSprays = noSprays = false;
-		serviced = -1;
+		leave();
 		for (int i = 0; i < count; i++) entries[i].reset();
 	}
 	void release(int handle) {
@@ -105,21 +141,26 @@ struct Garages {
 		}
 	}
 	// A negative quote means the service cannot start. Charge only once per visit.
-	int quote(int id, int handle, const float* pos, int cash) {
+	int quote(int id, int handle, const float* pos, int cash,
+	          bool eligible = true, bool needed = true, bool stopped = true) {
 		for (int i = 0; i < 3; ++i)
-			if (!(pos[i] > -4096.f && pos[i] < 4096.f)) return -1;
+			if (!(pos[i] > -4096.f && pos[i] < 4096.f)) { leave(); return Unavailable; }
 		const int x = (int)(pos[0]*8.f), y = (int)(pos[1]*8.f), z = (int)(pos[2]*8.f);
 		for (int i = 0; i < count; ++i) {
 			const auto& g = entries[i];
 			if (g.type != Garage::Respray || !g.contains(x, y, z)) continue;
-			if (serviced == id || !g.open(noSprays) || (g.target && g.target != handle)) return -1;
+			if (visit != i) { leave(); visit = i; }
+			if (serviced == id || !g.open(noSprays) || (g.target && g.target != handle)) return Unavailable;
+			if (!eligible) return Rejected;
+			if (!needed) return Clean;
+			if (!stopped) return Stop;
 			const int fee = freeSprays || g.free ? 0 : 100;
-			if (cash < fee) return -1;
+			if (cash < fee) return Poor;
 			serviced = id;
 			return fee;
 		}
-		serviced = -1;
-		return -1;
+		leave();
+		return Unavailable;
 	}
 };
 

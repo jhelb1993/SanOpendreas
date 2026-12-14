@@ -2310,16 +2310,24 @@ void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int ca
 	poseOne(s_hitClip, false, false, true);
 }
 
+static int starsForChaos(uint32_t chaos) {
+	static const uint32_t k_stars[6] = { 50, 180, 550, 1200, 2400, 4600 };
+	int w = 0;
+	while (w < 6 && chaos >= k_stars[w]) w++;
+	return w;
+}
+
+int suspendedStars() {
+	return s_paroleTicks ? starsForChaos(s_paroleChaos) : 0;
+}
+
 // CWanted::UpdateWantedLevel
 static void updateWanted() {
 	// Cap chaos too, so raising the limit cannot resurrect blocked stars.
 	static const uint32_t limit[] = {0, 179, 549, 1199, 2399, 4599, 4600};
 	const uint32_t maximum = limit[scm_host::rules().maxWanted];
 	if (s_chaos > maximum) s_chaos = maximum;
-	static const uint32_t k_stars[6] = { 50, 180, 550, 1200, 2400, 4600 };
-	int w = 0;
-	while (w < 6 && s_chaos >= k_stars[w]) w++;
-	g.wantedLevel = w;
+	g.wantedLevel = starsForChaos(s_chaos);
 }
 
 // CWanted::Suspend: a new offence during parole restores the previous chaos.

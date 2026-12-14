@@ -1816,11 +1816,23 @@ void update() {
 	auto& garages = scm_host::garages();
 	const int id = player::driving() ? player::vehicleId() : -1;
 	auto* car = get(id);
-	if (!car || car->status != STATUS_PLAYER) garages.serviced = -1;
+	if (!car || car->status != STATUS_PLAYER || world::area() || cutscene::active()) garages.leave();
 	else {
-		const bool needed = car->health < 1000.f || car->burst || player::g.wantedLevel > 0;
-		const int fee = (needed || garages.serviced == id)
-		              ? garages.quote(id, scm_host::host().getPlayerCarHandle(), car->pos, player::g.money) : -1;
+		using Bays = scm::Garages;
+		const bool eligible = (car->cls == CLS_AUTOMOBILE || car->cls == CLS_BIKE) &&
+		                      car->type != vehdata::VEH_BMX && !isRemote(car->modelId) &&
+		                      !scm::TrafficRules::emergencyModel(car->modelId) &&
+		                      !scm::TrafficRules::policeModel(car->modelId);
+		const bool needed = car->health < 1000.f || car->burst || car->mods.engineBroken || player::g.wantedLevel > 0;
+		const int fee = garages.quote(id, scm_host::host().getPlayerCarHandle(), car->pos, player::g.money,
+		                              eligible, needed, fabsf(car->speedFwd) < .04f);
+		if (fee != garages.lastResult && fee != Bays::Unavailable && fee < 0) {
+			const char* text = fee == Bays::Poor ? "YOU NEED $100" : fee == Bays::Stop ? "STOP INSIDE" :
+			                   fee == Bays::Clean ? "NO REPAIRS NEEDED" : "VEHICLE REFUSED";
+			chud::showBanner(chud::BANNER_MISSION_PASSED, "PAY 'N' SPRAY", text, 0, 0, 90);
+			if (fee == Bays::Poor || fee == Bays::Rejected) sfx::error();
+		}
+		garages.lastResult = fee;
 		if (fee >= 0) {
 			repair(id);
 			if (!car->keepColour) {
@@ -1835,10 +1847,10 @@ void update() {
 				}
 			}
 			player::g.money -= fee;
-			player::setWantedLevel(0);
+			if (player::g.wantedLevel) player::suspendWanted();
 			car->resprayed = true;
 			sfx::select_();
-			chud::showBanner(chud::BANNER_MISSION_PASSED, "PAY 'N' SPRAY", "VEHICLE REPAIRED", 0, 0, 150);
+			chud::showBanner(chud::BANNER_MISSION_PASSED, "PAY 'N' SPRAY", fee ? "REPAIRED - $100" : "FREE REPAIR", 0, 0, 150);
 		}
 	}
 	skid::update();

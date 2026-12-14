@@ -51,13 +51,19 @@ static constexpr u32 NORMAL_UP = 0x1FFu << 10;
 
 struct ModelLite { uint16_t drawDist, radius; uint8_t on, off, loaded, detail; };
 
-enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8 };
+enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8, SPRAY_DOOR = 16 };
 
 static bool starts(const char* name, const char* prefix) {
 	return strncmp(name, prefix, strlen(prefix)) == 0;
 }
 
 static uint8_t detailKind(const char* name) {
+	// Stock type-5 IPL entrances. Shared door models are matched by position at runtime.
+	static const char* const doors[] = {
+		"vgsespdr01", "vgwspry1", "spraydoor_law2", "lawnspraydoor1", "laespraydoor1",
+		"cxf_spraydoor1", "ce_spraydoor1", "modshopdoor1_sfs", "sprayshpdr2_sfse", "spdr_sfw"
+	};
+	for (auto door : doors) if (!strcasecmp(name, door)) return SPRAY_DOOR;
 	if ((strstr(name, "road") || strstr(name, "landhub") || strstr(name, "freeway") ||
 	     strstr(name, "highway") || strstr(name, "bridg") || strstr(name, "pavement")) &&
 	    !strstr(name, "alpha") && !strstr(name, "sign")) return SURFACE;
@@ -223,12 +229,15 @@ int scriptModel(int model) {
 static void invalidateGeometry();
 static bool s_movingGates;
 static bool replacedGate(const Instance& in) {
-	return s_movingGates && (in.model==s_scriptModels[24] || in.model==s_scriptModels[25]);
+	if (s_movingGates && (in.model==s_scriptModels[24] || in.model==s_scriptModels[25])) return true;
+	return (s_models[in.model].detail & SPRAY_DOOR) &&
+	       scm_host::garages().openDoorAt(in.pos[0] >> 9, in.pos[1] >> 9, in.pos[2] >> 9);
 }
 
 void syncObjects() {
 	const bool gates=scm_host::vm().events.pairThread>=0;
-	if (gates!=s_movingGates) {
+	const bool doorsChanged = scm_host::garages().updateDoors((int)(player::g.x * 8), (int)(player::g.y * 8));
+	if (doorsChanged || gates!=s_movingGates) {
 		s_movingGates=gates;
 		invalidateGeometry();
 		col::invalidateObjects();

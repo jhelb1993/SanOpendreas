@@ -75,7 +75,7 @@ static const struct { const char* icon, *key; } s_types[MAP_TYPE_COUNT] = {
 	{ "radar_gym", "LG_53" }, { "radar_tshirt", "LG_42" },
 	{ "radar_police", "LG_27" }, { "radar_tattoo", "LG_36" },
 	{ "radar_saveGame", "LG_32" }, { "radar_modGarage", "LG_24" },
-	{ "radar_propertyG", "LG_32" }, { "radar_centre", "LG_01" }, { "radar_waypoint", "LG_64" },
+	{ "radar_propertyG", "LG_32" }, { "radar_spray", "LG_34" }, { "radar_centre", "LG_01" }, { "radar_waypoint", "LG_64" },
 };
 static subfb::Sprite s_pointSprites[MAP_TYPE_COUNT - 2];
 
@@ -181,12 +181,28 @@ void drawLegendIcon(int type, int x, int y, int size) {
 	if (icon && icon->col) subfb::blitScaled(*icon, x, y, size, size);
 }
 
+// Append active IPL resprays to the static DPOI list for all map views.
+static constexpr int SprayIcon = MAP_TYPE_COUNT - 3;
+static bool sprayVisible(const scm::Garages& bays, int index) {
+	const auto& g = bays.entries[index];
+	return g.type == scm::Garage::Respray && g.open(bays.noSprays);
+}
+static int pointCount() { return s_pointCount + scm_host::garages().count; }
+static ds::MapPoint mapPoint(int index) {
+	if (index < s_pointCount) return s_points[index];
+	const auto& bays = scm_host::garages();
+	index -= s_pointCount;
+	if (!sprayVisible(bays, index)) return {0, 0, 255, 0};
+	const auto& g = bays.entries[index];
+	return {(int16_t)(g.centerX() / 8), (int16_t)(g.centerY() / 8), SprayIcon, 0};
+}
+
 int legendTypes(float centerX, float centerY, bool full, u8* out, int capacity) {
 	if (s_script.hideFrontend) return 0;
 	bool seen[MAP_TYPE_COUNT] = {};
-	for (int i = 0; i < s_pointCount; i++) {
-		const ds::MapPoint& p = s_points[i];
-		if (!entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
+	for (int i = 0, n = pointCount(); i < n; i++) {
+		const auto p = mapPoint(i);
+		if (p.icon != SprayIcon && !entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
 		if (p.icon < MAP_TYPE_COUNT - 2 &&
 		    (full || (fabsf(p.x - centerX) < 512 && fabsf(p.y - centerY) < 384)))
 			seen[p.icon] = true;
@@ -210,12 +226,12 @@ int legendRadarTypes(u8* out, int capacity) {
 	const int reach = (int)(s_range * (R - 9) / R), reach2 = reach * reach;
 	const int px = (int)player::g.x, py = (int)player::g.y;
 	const bool all = entryexits::unlocked();
-	for (int i = 0; i < s_pointCount; i++) {
-		const ds::MapPoint& p = s_points[i];
+	for (int i = 0, n = pointCount(); i < n; i++) {
+		const auto p = mapPoint(i);
 		if (p.icon >= MAP_TYPE_COUNT - 2 || seen[p.icon]) continue;
 		const int dx = p.x - px, dy = p.y - py;
 		if (dx > reach || dx < -reach || dy > reach || dy < -reach || dx * dx + dy * dy >= reach2) continue;
-		if (all || missions::pointAllowed(p.x, p.y)) seen[p.icon] = true;
+		if (p.icon == SprayIcon || all || missions::pointAllowed(p.x, p.y)) seen[p.icon] = true;
 	}
 	seen[MAP_TYPE_COUNT - 2] = true;
 	for (const Blip& b : s_blips) {
@@ -327,6 +343,10 @@ u32 signature() {
 	mix(scm_host::rules().stadium);
 	const auto& war=scm_host::rules().war;
 	if (war.visible()) { mix(war.local.started); mix(war.local.phase); }
+	// Scripts can disable a blip even when CJ is outside door range.
+	const auto& bays = scm_host::garages();
+	for (int i = 0; i < bays.count; ++i)
+		if (sprayVisible(bays, i)) mix(i + 1);
 	mix(s_blipVersion);
 	mix(s_tileLoads);
 	mix((u32)world::area() * 2 + (u32)entryexits::unlocked());
@@ -553,9 +573,9 @@ void drawPauseMap(float centerX, float centerY) {
 		const auto& war=scm_host::rules().war;
 		if (war.visible()) drawGangArea(subfb::W/2+(int)((war.local.x-centerX)*.25f),
 		                              subfb::H/2-(int)((war.local.y-centerY)*.25f),11);
-		for (int i = 0; i < s_pointCount; i++) {
-			const ds::MapPoint& p = s_points[i];
-			if (!entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
+		for (int i = 0, n = pointCount(); i < n; i++) {
+			const auto p = mapPoint(i);
+			if (p.icon != SprayIcon && !entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
 			if (p.icon >= MAP_TYPE_COUNT - 2) continue;
 			const int x = subfb::W / 2 + (int)((p.x - centerX) / 4.0f);
 			const int y = subfb::H / 2 - (int)((p.y - centerY) / 4.0f);
@@ -592,9 +612,9 @@ void drawFullPoints(int left, int top, int size) {
 	const auto& war=scm_host::rules().war;
 	if (war.visible()) drawGangArea(left+((int)war.local.x+3000)*size/6000,
 	                              top+(3000-(int)war.local.y)*size/6000,3);
-	for (int i = 0; i < s_pointCount; i++) {
-		const ds::MapPoint& p = s_points[i];
-		if (!entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
+	for (int i = 0, n = pointCount(); i < n; i++) {
+		const auto p = mapPoint(i);
+		if (p.icon != SprayIcon && !entryexits::unlocked() && !missions::pointAllowed(p.x, p.y)) continue;
 		if (p.icon >= MAP_TYPE_COUNT - 2) continue;
 		const int x = left + (p.x + 3000) * size / 6000;
 		const int y = top + (3000 - p.y) * size / 6000;
@@ -680,12 +700,12 @@ static void drawPoints() {
 	const int reachI = (int)reach, reach2 = reachI * reachI;
 	const int px = (int)player::g.x, py = (int)player::g.y;
 	const bool all = entryexits::unlocked();
-	for (int i = 0; i < s_pointCount; i++) {
-		const ds::MapPoint& p = s_points[i];
+	for (int i = 0, n = pointCount(); i < n; i++) {
+		const auto p = mapPoint(i);
 		if (p.icon >= MAP_TYPE_COUNT - 2) continue;
 		const int ix = p.x - px, iy = p.y - py;
 		if (ix > reachI || ix < -reachI || iy > reachI || iy < -reachI || ix * ix + iy * iy >= reach2) continue;
-		if (!all && !missions::pointAllowed(p.x, p.y)) continue;
+		if (p.icon != SprayIcon && !all && !missions::pointAllowed(p.x, p.y)) continue;
 		const float dx = p.x - player::g.x, dy = p.y - player::g.y;
 		const subfb::Sprite& icon = s_pointSprites[p.icon];
 		if (icon.col)

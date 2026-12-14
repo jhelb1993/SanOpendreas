@@ -2429,12 +2429,12 @@ static void scmDamageTest(int frame) {
 
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMGARAGETEST)
 static void scmGarageTest(int frame) {
-	if (frame == 1) cutscene::stop();
-	if (frame < 35) return;
+	if (frame == 1) { cutscene::stop(); dbg::opts.peds = false; }
+	if (frame < 3) return;
 	auto& host = scm_host::host();
 	auto& garages = scm_host::garages();
 	static int car, entered;
-	if (frame == 35) {
+	if (frame == 3) {
 		car = host.createCar(492, player::g.x + 2, player::g.y, player::g.z);
 		if (auto* f = fopen("fat:/scmgarage.txt", "w")) {
 			fprintf(f, "garages=%d car=%d\n", garages.count, car);
@@ -2444,7 +2444,15 @@ static void scmGarageTest(int frame) {
 	if (!car || (entered && frame > entered + 8)) return;
 	if (!entered) {
 		host.warpPlayerIntoCar(car);
-		if (!player::driving()) return;
+		if (!player::driving()) {
+			if (frame % 60 == 0) {
+				if (auto* f = fopen("fat:/scmgarage.txt", "a")) {
+					fprintf(f, "waiting=%d exists=%d ready=%u\n", frame, host.doesCarExist(car), vehmdl::stats().ready);
+					fclose(f);
+				}
+			}
+			return;
+		}
 		entered = frame;
 		host.freezeCar(car, true);
 		host.setCarPos(car, 2064.f, -1831.f, 13.5f);
@@ -2481,7 +2489,17 @@ static void scmGarageTest(int frame) {
 		host.fixCar(car);
 		host.setCarPos(car, 2064.f, -1831.f, 13.5f);
 	}
-	if (step == 8) host.deleteCar(car);
+	if (step == 8) {
+		const int stars = player::suspendedStars();
+		// Five chaos points alone cannot yield a star. This checks restoration.
+		player::registerCrime(player::CRIME_DAMAGED_PED);
+		if (auto* f = fopen("fat:/scmgarage.txt", "a")) {
+			fprintf(f, "door=%d suspended=%d restored=%d\n",
+			        garages.openDoorAt(2071 * 8, -1831 * 8, 15 * 8), stars, player::g.wantedLevel);
+			fclose(f);
+		}
+		host.deleteCar(car);
+	}
 }
 #endif
 
