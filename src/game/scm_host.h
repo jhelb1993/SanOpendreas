@@ -10,6 +10,8 @@
 // entry-exit, stats and GXT subsystems within fixed memory pools.
 namespace scm_host {
 
+// Supplies a world-space movement request to the normal player controller.
+int playerWalk(float& dx, float& dy);
 bool objectIgnoresVehicle(int object, int vehicle);
 void objectPose(int slot, const scm::Object& o, scm::ObjectPose& out);
 scm::Garages& garages();
@@ -29,6 +31,7 @@ bool pullDriver(int vehicle, bool low);
 void warpGroup(int fromArea);
 // Damage hooks use live pool indices. A negative victim ped denotes CJ.
 void carDamaged(int vehicle, int sourceCar = -1, bool byPlayer = false, int cause = scm::UnknownDamage);
+bool ambientSpeechMuted(int ped);
 void pedDamaged(int ped, int sourcePed = -1, int sourceCar = -1, bool byPlayer = false, int cause = scm::UnknownDamage);
 void actorRemoved(int worldPed);
 void clearMissionUi();

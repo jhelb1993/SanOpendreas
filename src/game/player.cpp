@@ -1,3 +1,4 @@
+#include "game/contact_log.h"
 #include "game/scm_host.h"
 #include "game/sfx.h"
 #include "game/player.h"
@@ -565,7 +566,7 @@ static bool tryStartClimb() {
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
 	s_stepVX = s_stepVY = 0.0f;
 	s_action = ACT_CLIMB;
-	aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
+	if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
 	poseOne(s_climbHigh ? "CLIMB_Pull" : "CLIMB_Stand", false, false, true);
 	return true;
 }
@@ -616,6 +617,7 @@ void respawn() {
 }
 
 void teleport(float x, float y, float z, float heading, bool preserveHeight) {
+	contacts::recent.forget(contacts::Player);
 	s_preserveHeight=preserveHeight;
 	if (s_carTask != CT_NONE) endCarTask(false);
 	if (s_action == ACT_SWIM || s_action == ACT_PARACHUTE) exitSwim();
@@ -640,7 +642,8 @@ void teleport(float x, float y, float z, float heading, bool preserveHeight) {
 bool waitingCollision() { return s_teleportWait != 0; }
 void loadCollision(bool enabled) {
 	if (!enabled) { s_teleportWait=0; s_preserveHeight=false; }
-	else if (!s_teleportWait && s_carTask == CT_NONE && col::pendingAt(g.x, g.y)) s_teleportWait = 300;
+	else if (!s_teleportWait && s_carTask == CT_NONE && col::available() &&
+	         (!col::inWindow(g.x,g.y) || col::nearPending())) s_teleportWait = 300;
 }
 
 void faceEntry(float heading) { g.heading = wrap(heading); }
@@ -879,7 +882,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		if (!s_swung && t >= melee::hitTicks(mv) - 4) {
 			s_swung = true;
 			aeped::swing(s_slots[s_slot].type, pedPos());
-			aeped::sayPain(aeped::PAIN_CJ_BOXING, pedPos());
+			if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_BOXING, pedPos());
 		}
 		if (!s_struck && t >= melee::hitTicks(mv)) {
 			s_struck = true;
@@ -974,7 +977,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		// CTaskSimpleInAir: a long fall (-20 m/s) makes CJ yell, once
 		if (s_jumpVZ <= -20.0f && !s_saidFall) {
 			s_saidFall = true;
-			aeped::sayPain(aeped::PAIN_CJ_HIGH_FALL, pedPos());
+			if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_HIGH_FALL, pedPos());
 		}
 		g.x += s_jumpVX * DT;
 		g.y += s_jumpVY * DT;
@@ -1100,7 +1103,7 @@ static void jetpackStep(const input::State& in) {
 	g.z+=dz*DT;
 	float z;
 	if (floorAt(g.z+.5f,g.z-.35f,z) && g.z<z+.25f) g.z=z+.25f;
-	if (col::available()) col::pushSphere(g.x,g.y,g.z+1.f,col::PED_RADIUS, scm_host::rules().playerCombat.ignoredObject);
+	if (col::available() && !scm_host::rules().playerCombat.noCollision) col::pushSphere(g.x,g.y,g.z+1.f,col::PED_RADIUS, scm_host::rules().playerCombat.ignoredObject, contacts::Player);
 	poseOne("JUMP_glide",true,false,false);
 	cj::advance(1);
 }
@@ -1179,7 +1182,9 @@ static void updateMove(const input::State& in) {
 	if (s_camPitch < -0.45f) s_camPitch = -0.45f;
 	if (s_camPitch > 1.05f) s_camPitch = 1.05f;
 
-	const bool hasMoveInput = pd.walkLR || pd.walkUD;
+	float goalX=0,goalY=0;
+	const int goalMode=inAction ? 0 : scm_host::playerWalk(goalX,goalY);
+	const bool hasMoveInput = goalMode || pd.walkLR || pd.walkUD;
 
 	if (s_action == ACT_BUSTED) {
 		poseOne("handsup", true, false, false);
@@ -1310,7 +1315,11 @@ static void updateMove(const input::State& in) {
 	// the run resumes at it) and the heading stays put (no air steering).
 	bool moving = false;
 	if (!inAction) {
-		const pedmove::Input mi = { (float)pd.walkLR, (float)pd.walkUD, pd.pedWalk, !g.aiming, s_camYaw };
+		pedmove::Input mi = { (float)pd.walkLR, (float)pd.walkUD, pd.pedWalk, !g.aiming, s_camYaw };
+		if (goalMode) {
+			const float scale=128.f/math_backend::squareRoot(goalX*goalX+goalY*goalY);
+			mi={goalX*scale,goalY*scale,goalMode==4,true,0.f};
+		}
 		float wish = g.heading;
 		moving = pedmove::control(s_move, mi, CAM_TIMESTEP, wish);
 		if (moving) pedmove::turn(g.heading, wish+scm_host::rules().playerCombat.sway(timing::vblanks()), DT, false);
@@ -1319,7 +1328,7 @@ static void updateMove(const input::State& in) {
 
 	// sprint keeps its pace through a jump while the button stays held
 	const bool sprintable = (moving || (inAction && hasMoveInput)) && !g.aiming;
-	const bool wantSprint = sprintable && pd.sprint;
+	const bool wantSprint = sprintable && (goalMode>=7 || pd.sprint);
 	const bool tapSprint = sprintable && pd.sprintJustDown;
 	const float sprintR = controlSprint(wantSprint, tapSprint);
 	const bool sprinting = sprintR >= 1.0f;
@@ -1569,18 +1578,20 @@ void setScriptVelocity(const float* v) {
 // After every step: walls, then the feet (the glide lands by itself).
 static void collide() {
 	if (s_action == ACT_CLIMB || s_action == ACT_BUSTED || s_action == ACT_PARACHUTE) return;
-	if (physics())
-		for (const float hz : col::PED_SPHERE_Z) col::pushSphere(g.x, g.y, g.z + hz, col::PED_RADIUS, scm_host::rules().playerCombat.ignoredObject);
+	const bool solid = !scm_host::rules().playerCombat.noCollision;
+	if (solid && physics())
+		for (const float hz : col::PED_SPHERE_Z) col::pushSphere(g.x, g.y, g.z + hz, col::PED_RADIUS, scm_host::rules().playerCombat.ignoredObject, contacts::Player);
 	// hit by a moving vehicle: knocked back and hurt (CPed::KillPedWithCar, reduced)
-	veh::PedHit hit;
-	veh::pushPed(g.x, g.y, g.z + 1.0f, col::PED_RADIUS, vehicleId(), &hit);
+	veh::PedHit hit{};
+	hit.id = -1;
+	if (solid) veh::pushPed(g.x, g.y, g.z + 1.0f, col::PED_RADIUS, vehicleId(), &hit, contacts::Player);
 	static uint32_t s_lastHit;
 	if (hit.id >= 0 && hit.speed > 0.08f && timing::vblanks() - s_lastHit > 30) {
 		s_lastHit = timing::vblanks();
 		hitByVehicle(hit.vx * 60.0f, hit.vy * 60.0f, hit.speed * 120.0f, hit.id);
 		veh::pedHitSound(hit.id, g.x, g.y, g.z);
 	}
-	peds::pushPlayer(g.x, g.y, g.z, col::PED_RADIUS);
+	if (solid) peds::pushPlayer(g.x, g.y, g.z, col::PED_RADIUS);
 	// Water surface buoyancy / swimming transition (CTaskSimpleSwim-lite)
 	if (world::area() == 0 && s_action != ACT_DEAD) {
 		float wz = 0.0f;
@@ -2194,7 +2205,7 @@ void vehicleExploded(int id) {
 // CPedDamageResponseCalculator::AccountForPedDamageStats / AccountForPedArmour.
 // Keep the original attacker and vehicle for SCM damage queries.
 static void applyDamage(float damage, int attacker, int cause, int sourceCar) {
-	if (damage <= 0.0f || g.health <= 0.0f) return;
+	if (damage <= 0.0f || g.health <= 0.0f || !scm_host::rules().player.allows(0)) return;
 	scm_host::pedDamaged(-1, attacker, sourceCar, false, cause);
 	damage *= 0.33f;
 	if (cause != scm::Fall && cause != scm::Drowning) {
@@ -2326,7 +2337,7 @@ static void dieNow(float rel) {
 	s_action = ACT_DEAD;
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
 	pedmove::suspend(s_move);
-	aeped::sayPain(aeped::PAIN_CJ_DEATH, pedPos());
+	if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_DEATH, pedPos());
 	poseOne(s_hitClip, false, false, true);
 }
 
@@ -2347,7 +2358,7 @@ void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int ca
 	if (s_action == ACT_GETUP) {
 		// CTaskSimpleGetUp::MakeAbortable: once the getup is under way a
 		// non-fatal hit does not put CJ back on the floor
-		aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
+		if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
 		return;
 	}
 	pedmove::suspend(s_move);
@@ -2359,7 +2370,7 @@ void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int ca
 		// keep him down forever, CTaskSimpleGetUp still starts)
 		s_hitClip = !strcmp(s_getupClip, "getup") ? "FLOOR_hit" : "FLOOR_hit_f";
 		s_action = ACT_DOWN;
-		aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
+		if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
 	} else if (melee::knocksDown(style, move)) {
 		// CTaskComplexFallAndGetUp: hit from the front = on the back
 		s_hitClip = back ? "KO_skid_back" : "KO_skid_front";
@@ -2367,12 +2378,12 @@ void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int ca
 		s_action = ACT_DOWN;
 		s_recoveryOp = 0;
 		s_downSteps = s_downTotal = 0;
-		aeped::sayPain(aeped::PAIN_CJ_GENERIC_HIGH, pedPos());
+		if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_GENERIC_HIGH, pedPos());
 	} else {
 		// CTaskSimpleBeHit::StartAnim: the attacker's combo move from the front
 		s_hitClip = front ? melee::frontHitClip(move) : back ? "HIT_back" : rel > 0.0f ? "HIT_L" : "HIT_R";
 		s_action = ACT_BEHIT;
-		aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
+		if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_GENERIC_LOW, pedPos());
 	}
 	poseOne(s_hitClip, false, false, true);
 }
@@ -2572,8 +2583,10 @@ void update(bool control) {
 		col::Hit hit;
 		// only what CJ stands in has to be there: waiting for the whole
 		// ~180 m sector window held him for up to 300 frames after a warp
+		// A centre-based teleport can deliberately target open air. Wait
+		// for streaming, but only require a floor if we intend to snap to it.
 		if (s_teleportWait == 300 || (col::available() && (col::nearPending() ||
-		    !col::groundAt(g.x, g.y, g.z + 4.0f, g.z - 30.0f, hit)))) {
+		    (!s_preserveHeight && !col::groundAt(g.x, g.y, g.z + 4.0f, g.z - 30.0f, hit))))) {
 			if (--s_teleportWait) {
 				input::consumeEdges();
 				pad::consumeEdges();
@@ -2628,7 +2641,7 @@ void update(bool control) {
 			const float dx=g.x-px,dy=g.y-py,dz=g.z-pz;
 			s_step.dx=dx; s_step.dy=dy; s_step.dz=dz;
 		}
-		if (world::area() == 0) veh::step();
+		veh::step();
 		if (s_carTask == CT_DRIVE) {   // the driver follows the car it just moved
 			float seat[3], door[3];
 			const veh::Vehicle* cv = veh::get(s_car);

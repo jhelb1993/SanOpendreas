@@ -21,6 +21,7 @@ uint8_t type(int i);
 bool indexModelsStep();
 bool inArchive(int index);
 int carClass(int index);
+int frequency(int index);
 int findModel(int modelId);              // -1 if not a vehicle
 // Reads record i (one small cached read). False if out of range / no file.
 bool read(int i, Info& out);

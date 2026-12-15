@@ -1,5 +1,7 @@
 #pragma once
 
+#include "game/world_area.h"
+
 #include "game/scm_rules.h"
 #include "engine/types.h"
 #include <stdint.h>
@@ -103,7 +105,7 @@ struct Vehicle {
 	bool paintApplied, directSet;
 	uint8_t paintIndex, scriptAlpha, playerCausePlusOne;
 	float componentOffset, scriptThrottle; // normalized, negative throttle uses normal controls
-	bool inArea(int level) const { return area == level || area == 13; }
+	bool inArea(int level) const { return world::visibleInArea(area, level); }
 	uint8_t drivingStyle;
 	scm::LanePolicy lane;
 	bool muteHeli;
@@ -150,7 +152,7 @@ void missionTrain(int id, bool forward);
 void setTrainSpeed(int id, float speed, bool cruise);
 void fullRotor(int id);
 void setPaint(int id, int paint);
-bool approachRoad(int id, float destX, float destY, float& x, float& y);
+bool approachRoad(int id, float destX, float destY, float& x, float& y, float cutoff);
 void update();
 // Inside renderer::draw with the view loaded (player-local GL space).
 struct View { float originX, originY, originZ; float eyeX, eyeY, eyeZ, yaw, pitch; };
@@ -168,6 +170,7 @@ bool cabinSubmerged(const Vehicle& v);
 void setControls(int id, const Controls& c);
 void ejectDriver(int id);
 void holdPosition(int id);
+void loadCollision(int id, bool enabled);
 bool waitingForCollision(int id);
 void releaseLink(int id,const float* impulse,bool spin);
 void playbackPose(int id, const float* pos, const float* right, const float* forward, const float* velocity);
@@ -176,12 +179,15 @@ void setForwardSpeed(int id, float speed);
 float handlingMass(int id);
 bool carsTouching(int first,int second);
 int blockingCar(int id);
+bool passingPoint(int id,int obstacle,float& x,float& y);
 void applyScriptForce(int id,const float* force,const float* offset);
 void setTurnSpeed(int id, const float* world, bool add);
 void syncScriptPose(int id);
+void setArea(int id, int area);
+void teleportExact(int id, float x, float y, float z);
 void setAITraction(int id, float factor);
 void setRouteSeed(int id, int seed);
-void scriptDrive(int id, float x, float y, float speed);
+void scriptDrive(int id, float x, float y, float speed, scm::DriveMode mode=scm::DriveMode::Normal);
 bool scriptMoving(int id);
 bool roadTraffic(int id);
 bool onScreen(int id);
@@ -205,8 +211,8 @@ void setDoor(int id, int door, float ratio);
 // moving vehicle touched (CPed::KillPedWithCar input; id -1 = none), speed
 // per 1/50 s step. True if touched.
 struct PedHit { int id; float vx, vy, speed; };
-bool touchesPed(int id, float x, float y, float z, float radius);
-bool pushPed(float& x, float& y, float z, float r, int skip = -1, PedHit* hit = nullptr);
+bool touchesPed(int id, float x, float y, float footZ, bool prone);
+bool pushPed(float& x, float& y, float z, float r, int skip = -1, PedHit* hit = nullptr, int body = -1);
 // AE_PED_HIT from vehicle `id` (the bump of a ped going under / over it)
 void pedHitSound(int id, float x, float y, float z);
 // CWeapon::DoBulletImpact on vehicles: segment a -> b (SA world). A tyre in
@@ -231,6 +237,7 @@ bool underCar(float x,float y,float z);
 void avoidTransitions(int id,bool enabled);
 void placeOnRoad(int id,float x,float y,float z,float fx,float fy);
 bool recoverOnRoad(int id, int nodes);
+void tryUnstick(int id);
 void flip(int id);
 void setHealth(int id, float h);
 void changePart(int id, int comp, CompState state, bool debris);

@@ -1,9 +1,11 @@
+#include "game/contact_geometry.h"
 #include "../../platform/nds/assets/ds_formats.h"
 #include "../../engine/clock.h"
 #include "game/carrec.h"
 #include "game/particles.h"
 #include "game/scm_vm.h"
-#include "game/ped_types.h"
+#include "game/scene_search.h"
+#include "game/peddata.h"
 
 #include <assert.h>
 #include <math.h>
@@ -758,7 +760,7 @@ static void testActorMovementAndGroup() {
 	one(0x07CD,-1); xyz(2,0); b.pF32(90); b.pF32(2);
 	two(0x085B,-1,1);
 	b.op(0x0616); b.pGlobal(12);
-	one(0x087D,0); b.pGlobal(12); one(1,0);
+	one(0x087D,0); b.pGlobal(12); status(100,0x0618,44); one(1,0);
 	status(100,0x07CD,16); one(1,0);
 	status(100,0x07CD,20); one(1,0);
 	two(0x078F,100,1); one(0x07E1,101); xyz(6,0); one(1,0);
@@ -774,7 +776,7 @@ static void testActorMovementAndGroup() {
 	assert(vm.globalInt(4) && vm.globalInt(8) && host.cash==350 && !host.ducks);
 	assert(host.hold[0] && host.x[0]==1 && !host.z[0] && !host.x[1]);
 	vm.update(16);
-	assert(host.ducks==1 && !host.combat.noDuck);
+	assert(host.ducks==1 && !host.combat.noDuck && vm.globalInt(44)==4);
 	vm.update(250);
 	assert(vm.globalInt(16)==1 && host.x[0]==1.5f && host.x[1]==.5f);
 	vm.update(250);
@@ -1068,6 +1070,9 @@ static void testConversation() {
 	slot(0x03CF); b.pI32(33600);
 	slot(0x03D0); wait();
 	slot(0x03D0); wait();
+	slot(0x03D2); wait(); // retained, not played yet
+	slot(0x03D1); slot(0x03D2); wait();
+	slot(0x03D2); wait();
 	slot(0x03D1); slot(0x03D2); wait();
 	slot(0x040D); slot(0x03D2); wait();
 	slot(0x03CF); b.pI16(7007); wait();
@@ -1094,7 +1099,14 @@ static void testConversation() {
 	vm.update(16);
 	assert(vm.thread(tid)->condResult);
 	vm.update(16);
+	assert(!vm.thread(tid)->condResult && !host.playing[1]);
+	vm.update(16);
 	assert(!vm.thread(tid)->condResult && host.playing[1] && host.bank == 305 && host.sample == 0);
+	host.playing[1]=false;
+	vm.update(16);
+	assert(vm.thread(tid)->condResult);
+	vm.update(16);
+	assert(!vm.thread(tid)->condResult && host.playing[1]);
 	vm.update(16);
 	assert(vm.thread(tid)->condResult && !host.playing[1]);
 	host.ready = false;
@@ -3661,7 +3673,7 @@ static void testDriverAndAudioPolicies() {
 	tick();
 	assert(host.hold && host.keep && host.mute && host.lane.scale()<1 && host.x[1]==4);
 	host.actor=6; tick(); assert(host.x[1]==6);
-	tick(); assert(host.x[1]==8 && host.lane.scale() < -1);
+	tick(); assert(host.x[1]==8 && host.lane.scale() > 1 && host.lane.scale(true) < -1);
 	host.car=9; tick(); assert(host.x[1]==9);
 	tick(); assert(host.x[1]==11 && host.lane.scale()==1);
 	assert(host.bank[5]==310 && host.sample[5]==1 && host.x[5]==11 && host.x[6]==6);
@@ -3828,7 +3840,10 @@ static void testCityAndPlayerCommands() {
 		int cityAt(float x,float,float) override { return x>0 ? 3 : 2; }
 		int populationZone(float,float) override { return 11; }
 		void refreshPopulation(bool reset) override { refresh += reset ? 10 : 1; }
-		bool inZone(const char* key,float,float,bool info) override { return !strcmp(key,info ? "GAN" : "GAN1"); }
+		void getPlayerPos(float& x,float& y,float& z) override { x=-2400; y=-1700; z=14; }
+		bool inZone(const char* key,float x,float y,float z,bool info) override {
+			return x==-2400 && y==-1700 && z==14 && !strcmp(key,info ? "GAN" : "GAN1");
+		}
 		void readClock(scm::ClockSnapshot& c) override { c.weekday=5; }
 		void attachModelAnimation(int id,const char* name) override { if (!strcmp(name,"DEALER")) attached=id; }
 		void buildClothes(const scm::Clothes& c) override { look=c; }
@@ -3852,6 +3867,11 @@ static void testCityAndPlayerCommands() {
 	b.op(0x0a0f); wait();
 	one(0x0154,1); b.pShortStr("GAN1"); wait();
 	one(0x0583,0); b.pShortStr("GAN"); wait();
+	one(0x0583,1); b.pShortStr("GAN"); wait();
+	one(0x0154,99); b.pShortStr("GAN1"); wait();
+	one(0x06DF,0);
+	one(0x0583,0); b.pShortStr("GAN"); wait();
+	b.op(0x0154,true); b.pI8(1); b.pShortStr("GAN1"); wait();
 	one(0x087b,0); b.pShortStr("VEST"); b.pShortStr("vest"); b.pI8(0);
 	b.op(0x0793);
 	one(0x0784,0); b.pI32(1234); b.pI32(2345); b.pI8(0);
@@ -3874,6 +3894,7 @@ static void testCityAndPlayerCommands() {
 	host.lang=4;
 	assert(tick() && !tick());
 	assert(tick() && tick());
+	assert(!tick() && !tick() && !tick() && tick());
 	assert(!tick() && host.look.parts[0].texture==1234 && vm.globalInt(20)==1234 && vm.globalInt(24)==2345);
 	tick();
 	assert(host.look.parts[0].model==scm::Clothes::key("VEST"));
@@ -3881,6 +3902,7 @@ static void testCityAndPlayerCommands() {
 
 static void testGatePair() {
 	struct GateHost : scm::Host {
+		bool modelResident(int id) override { return resident && (id==-24 || id==-25); }
 		float x=-5;
 		int model=-1;
 		bool resident=true, obstruction=false;
@@ -3954,6 +3976,83 @@ static void testGatePair() {
 	assert(host.objects.available()==scm::ObjectPool::Capacity);
 	vm.shutdown();
 	puts("PASS GATES_SCRIPT paired movement, obstruction, unloading and mission priority");
+}
+
+static void testFreeRoamServices() {
+	struct Street : scm::Host {
+		float x=2090,y=2405,z=10.82f;
+		int created=0, cleared=0, released=0, stood=0;
+		bool machine=false, borrowed=false;
+		bool ambientEvents() override { return true; }
+		bool allowMapBrains() override { return true; }
+		void getPlayerPos(float& a,float& b,float& c) override { a=x; b=y; c=z; }
+		void parkRandomCar(const scm::CarGenerator& g) override {
+			assert(g.parkingLot && g.modelId==-1 && fabsf(g.z-z+1)<.01f);
+			++created;
+		}
+		void clearParkedLot() override { ++cleared; }
+		int nearbyMapShop(scm::ObjectPose& pose) override {
+			pose.rotate(0,0,0);
+			return machine ? -20 : 0;
+		}
+		int nearestIdlePed(float a,float b,float,float) override {
+			assert(!borrowed && a==0 && b==-1);
+			borrowed=true;
+			return 100;
+		}
+		bool doesCharExist(int h) override { return h==1 || (h==100 && borrowed); }
+		bool isCharDead(int h) override { return !doesCharExist(h); }
+		bool getCharPos(int h,float& a,float& b,float& c) override {
+			if (h==1) getPlayerPos(a,b,c);
+			else { a=c=0; b=-1; }
+			return doesCharExist(h);
+		}
+		void taskStand(int actor,int) override { if (actor==100) ++stood; }
+		void releaseChar(int actor) override { assert(actor==100 && borrowed); borrowed=false; ++released; }
+	} host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	uint8_t buf[2048];
+	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
+	auto& e=vm.events;
+	assert(e.shop(-20,36) && !e.shop(-20,37) && e.shop(-21,4900));
+	const float decks[]={9.820f,14.117f,18.422f,22.719f,27.023f,31.320f,35.617f,39.922f,44.219f,48.523f};
+	for (int i=0;i<10;++i) {
+		host.z=decks[i]+1;
+		vm.update(550);
+		vm.update(550);
+		assert(e.parkingLevel==i && host.created==3+6*i && host.cleared==i);
+		assert(!vm.isStreamedScriptLoaded(70));
+	}
+	host.x=host.y=host.z=0;
+	vm.update(550);
+	assert(host.cleared==10 && e.parkingLevel==-1);
+	for (int i=0;i<21;++i) {
+		vm.visitRestaurant(scm::Vm::Restaurant(1+i%3));
+		assert(vm.dining().attractor && vm.dining().model);
+		vm.leaveRestaurant();
+	}
+	assert(scm::VoiceClip::speech(28,84).sample==106 && scm::VoiceClip::speech(254,83,3).sample==59);
+	assert(scm::VoiceClip::speech(155,333).sample==32 && scm::VoiceClip::speech(155,333,9).sample==41);
+	assert(!scm::VoiceClip::speech(155,324).bank && scm::VoiceClip::speech(179,323).bank==424);
+	assert(scm::VoiceClip::speech(156,323).bank==412 && scm::VoiceClip::speech(156,323).sample==0);
+	host.machine=true;
+	host.y=-4;
+	vm.update(1100);
+	vm.update(33);
+	vm.update(33);
+	assert(e.customer==100 && host.stood==1);
+	host.y=-1;
+	vm.update(33);
+	assert(!e.customer && host.released==1);
+	e.allocate(8,-20,100,true,6,5);
+	for (auto& b:e.brains) if (b.group==5) b.disabled=true;
+	e.allocate(8,-20,100,true,6,5);
+	assert(!e.shop(-20,1));
+	vm.update(1100);
+	assert(e.brainThread<0 && !host.borrowed);
+	printf("  [PASS] CARPARK1 decks, FOODBRAINS counters, shop voices and ambient customers\n");
 }
 
 static void testFoodVendor() {
@@ -4338,6 +4437,60 @@ static void testVehicleCommands() {
 	puts("  [PASS] SCM traffic commands, timed controls, follow distance and lane clearance");
 }
 
+static void testExactTeleports() {
+	struct ExactHost : MockHost {
+		int moves=0, carMoves=0;
+		float followerX=0, followerY=0, followerZ=0, carZ=0;
+		bool doesCharExist(int h) override { return h==1 || (h>=100 && h<=105); }
+		bool isCharDead(int h) override { return h==101; }
+		bool canWarpFollower(int h) override { return h!=102; }
+		int charArea(int h) override { return h==103 ? 4 : 0; }
+		int passengerCar(int h) override { return h==104 ? 7 : 0; }
+		float charLift(int) override { return .75f; }
+		void setCharPos(int h,float x,float y,float z) override {
+			if (h==1) { setPlayerPos(x,y,z); return; }
+			assert(h==100);
+			followerX=x; followerY=y; followerZ=z; ++moves;
+		}
+		void setCarExact(int h,float x,float y,float z) override {
+			assert(h==7 && x==12 && y==-16);
+			carZ=z; ++carMoves;
+		}
+	} host;
+	Builder b;
+	auto move=[&](int op,int id,float z) {
+		b.op(op); b.pI8(id); b.pF32(12); b.pF32(-16); b.pF32(z);
+	};
+	auto wait=[&] { b.op(1); b.pI8(0); };
+	move(0x0972,1,40.25f); wait();
+	move(0x09BC,1,47.25f); wait();
+	move(0x0972,1,50.25f); wait();
+	move(0x0972,104,-2.25f); wait();
+	move(0x088C,7,8.125f);
+	move(0x088C,7,NAN); move(0x088C,7,32768);
+	move(0x0972,1,INFINITY); move(0x0972,1,-32768); move(0x0972,110,0);
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	for (int i=100;i<=104;++i) assert(vm.groups().assign(0,i,false));
+	vm.update(16);
+	assert(host.pz==39.5f && host.moves==1 && host.followerZ==host.pz);
+	assert(fabsf(host.followerX-12.8f)<.001f && fabsf(host.followerY+16.8f)<.001f);
+	vm.update(16);
+	assert(host.pz==46.5f && host.moves==1);
+	vm.groups().waiting=true;
+	vm.update(16);
+	assert(host.pz==49.5f && host.moves==1);
+	vm.update(16);
+	assert(host.carMoves==1 && host.carZ==-2.25f);
+	vm.update(16);
+	assert(host.carMoves==2 && host.carZ==8.125f && host.pz==49.5f);
+	assert(!vm.stats().activeThreads && !vm.stats().unknownOpcodes && !vm.stats().stubbedOpcodes);
+	puts("  [PASS] exact character and car origins, followers, seats and invalid coordinates");
+}
+
 static void testActorMotion() {
 	struct MotionHost : scm::Host {
 		scm::ActorStep step{};
@@ -4433,6 +4586,7 @@ static void testMarkerAndHudCommands() {
 		R* scriptRadar() override { return &radar; }
 		int addBlipForChar(int h) override { return radar.add(R::Char,h,1,2,3,7); }
 		int nearestEntry(float x,float y,float radius) override {
+			if (radius < 0) return -1;
 			assert(x==4 && y==5 && radius==6);
 			return 9;
 		}
@@ -4449,6 +4603,7 @@ static void testMarkerAndHudCommands() {
 	b.op(0x0570); b.pF32(7); b.pF32(8); b.pF32(9); b.pI8(0); b.pGlobal(16);
 	marker(8);
 	one(1,0);
+	one(0x08DC,1); b.pF32(4); b.pF32(5); b.pF32(-1);
 	b.op(0x0A41); b.pGlobal(8);
 	marker(12);
 	b.op(0x0A41); b.pGlobal(8); // stale handle
@@ -4472,6 +4627,7 @@ static void testMarkerAndHudCommands() {
 	r.detach(R::Char,100);
 	assert(r.get(1)->target==R::Coord && !r.get(1)->handle);
 	vm.update(250);
+	assert(r.get(1)->entry==-1 && r.get(1)->x==1 && r.get(1)->y==2);
 	assert(v.hidden()==V::None && v.flashMs==1750);
 	assert(s.handle==vm.globalInt(12) && s.handle!=vm.globalInt(8));
 	vm.update(16);
@@ -4718,6 +4874,314 @@ static void testCameraAttachments() {
 	printf("  [PASS] camera mounts, moving targets, transitions and entity removal\n");
 }
 
+static void testMissionSceneCommands() {
+	struct Host : MockHost {
+		scm::ScriptRadar radar;
+		scm::ScriptRadar* scriptRadar() override { return &radar; }
+		int clears=0;
+		void clearAmbient(const scm::FireRegion& r) override {
+			assert(r.sphere && r.contains(3,4,0) && !r.contains(4,4,0) && !r.contains(0,0,6));
+			++clears;
+		}
+	} host;
+	using Fx=scm::WorldEffects;
+	Builder b;
+	auto wait=[&] { b.op(1); b.pI8(0); };
+	auto vec=[&](float x,float y,float z) { b.pF32(x); b.pF32(y); b.pF32(z); };
+	for (int mode : {0,1,2,3}) {
+		b.op(0x018B); b.pI8(1); b.pI8(mode);
+		if (mode<2) { b.op(0x0395); vec(0,0,0); b.pF32(5); b.pI8(mode); }
+		wait();
+	}
+	for (int i=0;i<2;++i) {
+		b.op(0x015F); vec(i*10,0,1); vec(i,0,0);
+		b.op(0x0160); vec(i*10,10,1); b.pI8(i ? 1 : 2);
+		wait();
+	}
+	for (auto key:{"DROP","KEEP","DROP"}) {
+		b.op(0x00BB); b.pShortStr(key); b.pI16(2000); b.pI8(0);
+	}
+	b.op(0x03D5); b.pShortStr("drop"); wait();
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	auto& radar=host.radar;
+	assert(radar.add(scm::ScriptRadar::Pickup,1,0,0,0,0)==1);
+	auto* local=vm.effects.allocate(Fx::Smoke,3,4,0,0);
+	auto* far=vm.effects.allocate(Fx::Smoke,4,4,0,0);
+	auto* interior=vm.effects.allocate(Fx::Smoke,0,1,0,1);
+	local->playing=far->playing=interior->playing=true;
+	for (int mode=0;mode<4;++mode) {
+		vm.update(16);
+		const auto& m=*radar.get(1);
+		assert(radar.visible(m)==bool(mode&2) && radar.worldMarker(m,0)==bool(mode&1));
+		assert(!radar.worldMarker(m,1) && local->playing==(mode==0) && far->playing && interior->playing);
+	}
+	assert(host.clears==2 && vm.effects.find(local->handle,false)==local);
+	auto sample=[&](int ms) { vm.update(ms); scm::CameraView view{}; vm.camera().apply(view); return view; };
+	auto first=sample(16);
+	auto transition=sample(16);
+	assert(first.eye[0]==0 && transition.eye[0]==0);
+	auto middle=sample(250);
+	assert(fabsf(middle.eye[0]-5)<.01f && fabsf(middle.roll-22.5f)<.01f);
+	auto end=sample(250);
+	assert(end.eye[0]==10 && fabsf(end.roll-45)<.01f);
+	assert(!strcmp(vm.missionHud().small.key,"KEEP") && !vm.missionHud().subtitles.count);
+	puts("  [PASS] scene radius, particle isolation, pickup display, fixed camera blend and queued prints");
+}
+
+static void testMissionSlotOwnership() {
+	struct Host : MockHost {
+		int refs=0, plays=0;
+		bool active[5]{};
+		bool scriptAudioAvailable() override { return true; }
+		bool retainMissionSample(int slot,int bank,int id) override {
+			assert(slot>=1 && slot<=2 && bank==147 && id==1);
+			++refs; return true;
+		}
+		void releaseMissionSample(int slot) override { assert(!active[slot]); --refs; }
+		bool playVoice(int slot,int,int,const float*) override { ++plays; active[slot]=true; return true; }
+		bool voicePlaying(int slot) override { return active[slot]; }
+		void stopVoice(int slot) override { active[slot]=false; }
+	} host;
+	Builder b;
+	auto cmd=[&](int op,int slot) { b.op(op); b.pI8(slot); };
+	for (int slot:{1,2}) { cmd(0x03CF,slot); b.pI16(2001); }
+	cmd(0x03D0,1); cmd(1,0);
+	cmd(0x03D1,1); cmd(0x03D1,1); cmd(0x03D1,2); cmd(1,0);
+	cmd(0x040D,1); cmd(0x03D0,1); cmd(1,0);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	int tid=vm.startThread(0);
+	vm.update(16); assert(vm.thread(tid)->condResult && host.refs==2);
+	vm.update(16); assert(host.plays==2 && host.refs==2);
+	vm.update(16); assert(!vm.thread(tid)->condResult && !host.active[1] && host.active[2] && host.refs==1);
+	vm.stopAllThreads();
+	assert(!host.refs && !host.active[2]);
+	puts("  [PASS] mission audio shared sample ownership, duplicate play and clear");
+}
+
+static void testReportedEventsAndSpeech() {
+	struct Host : MockHost {
+		bool active[7]{};
+		int bank[7]{}, sample[7]{}, plays=0, music=0;
+		float x[7]{};
+		bool doesCharExist(int a) override { return a==1 || a==100; }
+		bool isCharDead(int a) override { return !doesCharExist(a); }
+		bool getCharPos(int,float& a,float& b,float& c) override { a=7; b=c=0; return true; }
+		int speechModel(int) override { return 28; }
+		bool scriptAudioAvailable() override { return true; }
+		bool sampleReady(int,int) override { return true; }
+		void missionAmbience(int id) override { music=id; }
+		bool playVoice(int i,int b,int s,const float* pos) override {
+			assert(i==5 || i==6);
+			bank[i]=b; sample[i]=s; x[i]=pos ? pos[0] : -1;
+			++plays;
+			return active[i]=true;
+		}
+		bool voicePlaying(int i) override { return active[i]; }
+		void stopVoice(int i) override { active[i]=false; }
+	} host;
+	Builder b;
+	auto wait=[&]{ b.op(1); b.pI8(0); };
+	auto mute=[&](int on){ b.op(0x0A09); b.pI8(100); b.pI8(on); };
+	auto ambient=[&](int off){ b.op(0x0947); b.pI8(100); b.pI8(75); b.pGlobal(off); };
+	auto event=[&](int id,int x){ b.op(0x097A); b.pF32(x); b.pF32(0); b.pF32(0); b.pI16(id); };
+	ambient(0); wait();
+	mute(1); ambient(4);
+	b.op(0x09D5); b.pI8(100); b.pI8(75); b.pI8(1); b.pI8(1); b.pI8(1); b.pGlobal(8); wait();
+	b.op(0x09D6); b.pI8(100); b.pI16(2203); b.pI8(0); b.pI8(0); b.pI8(0);
+	mute(1); wait();
+	mute(0); ambient(12); wait();
+	event(1161,21); event(1161,21); event(1058,99); event(1185,0); wait();
+	event(1162,21); event(1064,0); event(1186,0); wait();
+	event(1035,3); wait();
+	event(1036,3); wait();
+	mute(1); wait();
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	int tid=vm.startThread(0);
+	auto tick=[&]{ vm.update(16); assert(!vm.thread(tid)->faulted); };
+	tick(); assert(host.active[5] && vm.globalInt(0)==55);
+	tick(); assert(!host.active[5] && vm.ambientSpeechMuted(100) && !vm.ambientSpeechMuted(1));
+	assert(vm.globalInt(4)==-1 && vm.globalInt(8)==-1);
+	tick(); assert(host.active[5] && host.bank[5]==148 && host.sample[5]==3);
+	host.active[5]=false;
+	tick(); assert(vm.globalInt(12)==55 && !vm.ambientSpeechMuted(100));
+	host.active[5]=false;
+	tick(); assert(host.plays==5 && host.music==142 && host.bank[5]==351 && host.x[5]==21);
+	assert(host.bank[6]==59 && host.sample[6]==18 && host.x[6]==-1);
+	tick(); assert(host.music==-142 && host.bank[5]==222 && host.sample[5]==6 && host.x[5]==-1);
+	host.active[5]=false;
+	tick(); assert(host.bank[5]==51 && host.sample[5]==0 && host.x[5]==3);
+	tick(); assert(host.bank[5]==51 && host.sample[5]==2 && host.x[5]==3);
+	tick(); assert(vm.ambientSpeechMuted(100));
+	vm.entityRemoved(scm::Parent::Char,100);
+	assert(!vm.ambientSpeechMuted(100));
+	puts("  [PASS] speech reservation, scripted lines, positional loops, frontend cues and ambience");
+}
+
+static void testMissionBankEvents() {
+	struct Host : MockHost {
+		bool ready=false,playing=false;
+		int held=0, released=0;
+		bool scriptAudioAvailable() override { return true; }
+		bool retainMissionBank(int slot,int bank) override {
+			assert(bank==226 && (slot==3 || slot==4));
+			held|=1<<slot;
+			return ready;
+		}
+		void releaseMissionBank(int slot) override {
+			assert(held&(1<<slot));
+			held&=~(1<<slot);
+			++released;
+		}
+		bool sampleReady(int bank,int sample) override { return bank==226 && sample==2; }
+		bool playVoice(int slot,int bank,int sample,const float*) override {
+			assert(slot==5 && bank==226 && sample==2);
+			playing=true;
+			return true;
+		}
+		bool voicePlaying(int slot) override { return slot==5 && playing; }
+		void stopVoice(int slot) override { assert(slot==5); playing=false; }
+	} host;
+	for (int i=1800;i<=1829;++i) assert(scm::VoiceClip::mission(i).whole());
+	assert(!scm::VoiceClip::mission(1830).bank && !scm::VoiceClip::mission(2001).whole());
+	Builder b;
+	auto cmd=[&](int op,int slot) { b.op(op); b.pI8(slot); };
+	auto wait=[&] { cmd(1,0); };
+	for (int slot:{3,4}) { cmd(0x03CF,slot); b.pI16(1820); }
+	cmd(0x03D0,3); wait();
+	cmd(0x03D0,3); cmd(0x03D1,3); wait();
+	b.op(0x097A); for(int i=0;i<3;++i) b.pF32(0); b.pI16(1115);
+	cmd(0x03D2,3); wait();
+	cmd(0x040D,3); cmd(0x03D0,4); wait();
+	cmd(0x03CF,4); b.pI16(1820); wait();
+	cmd(0x03D0,4); wait();
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	int tid=vm.startThread(0);
+	auto tick=[&](int ms=16) { vm.update(ms); return vm.thread(tid)->condResult; };
+	assert(!tick() && host.held==24);
+	host.ready=true;
+	assert(tick() && !host.playing);
+	assert(!tick() && host.playing);
+	assert(tick() && !host.playing && host.held==16);
+	host.ready=false;
+	tick();
+	assert(tick(2000) && !host.held && host.released==3);
+	puts("  [PASS] mission banks, shared ownership, linked one-shots and partial-load timeout");
+}
+
+static void testSpecialProfilesAndStages() {
+	struct Host : MockHost {
+		int decision=-2;
+		bool doesCharExist(int actor) override { return actor==100; }
+		bool isCharDead(int actor) override { return actor!=100; }
+		bool getCharPos(int actor,float& x,float& y,float& z) override {
+			x=y=z=0;
+			return actor==100;
+		}
+		void setCharReaction(int actor,int id,scm::Reaction) override {
+			assert(actor==100); decision=id;
+		}
+		float animationCommand(int,int,const char*,float task) override { return task==0x0A1A ? 1 : 7; }
+	} host;
+	Builder b;
+	auto wait=[&] { b.op(1); b.pI8(0); };
+	auto status=[&](int task,int offset) { b.op(0x062E); b.pI8(100); b.pI16(task); b.pGlobal(offset); };
+	b.op(0x07E5); b.pI32(65543); b.pGlobal(0);
+	b.op(0x060B); b.pI8(100); b.pGlobal(0);
+	b.op(0x060A); b.pI8(4); b.pGlobal(4);
+	b.op(0x05BA); b.pI8(100); b.pI8(32);
+	status(-1,8); wait();
+	status(0x05BA,12); wait();
+	status(0x05BA,16); status(0x0A1A,20);
+	b.op(0x060B); b.pI8(100); b.pI8(-1);
+	b.op(0x061D); for (int i=0;i<5;++i) b.pF32(0); b.pI8(0); b.pGlobal(24);
+	b.op(0x074C); b.pI8(100); b.pGlobal(24);
+	status(0x074C,28); wait();
+	status(0x074C,32); wait();
+	b.op(0x05B9); b.pI8(100); b.pI8(-1); status(0x05B9,36); wait();
+	status(0x05B9,40); wait();
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	vm.update(16);
+	using R=scm::Reaction;
+	assert(host.decision>0 && host.decision==vm.globalInt(0));
+	assert(vm.pedEventTask(host.decision,R::Normal,31,0,false,49)==413);
+	assert(vm.pedEventTask(host.decision,R::Normal,31,0,false,50)==427);
+	assert(vm.pedEventTask(vm.globalInt(4),R::Normal,9,2,false,0)==1028);
+	assert(vm.pedEventTask(65536,R::Tough,15,1,false,0)==1200);
+	assert(vm.pedEventTask(65537,R::Tough,31,3,false,0)==1105);
+	assert(vm.pedEventTask(65541,R::Normal,12,2,false,0)==412);
+	assert(vm.globalInt(8)==1);
+	vm.update(16); assert(vm.globalInt(12)==1);
+	vm.update(16); assert(vm.globalInt(16)==7 && vm.globalInt(20)==6 && !host.decision);
+	vm.update(16); assert(vm.globalInt(28)==1 && vm.globalInt(32)==5);
+	vm.update(16); assert(vm.globalInt(36)==1);
+	vm.entityRemoved(scm::Parent::Char,100);
+	vm.update(16); assert(vm.globalInt(40)==7);
+	puts("  [PASS] specialised profiles, reset, timed, wildcard, secondary and attractor task status");
+}
+
+static void testDeferredSequence() {
+	struct Host : MockHost {
+		bool blocked=true;
+		int playing=0;
+		bool doesCharExist(int h) override { return h==100; }
+		bool isCharDead(int h) override { return h!=100; }
+		bool deferAnimation(int,const scm::Animation&) override { return blocked; }
+		bool animationBlocked(int) override { return blocked && seen; }
+		bool seen=false;
+		void playAnimation(int,const scm::Animation& a) override { playing=a.task; }
+		float animationCommand(int,int,const char*,float op) override { return playing==op ? 1 : 7; }
+	} host;
+	using R=scm::Reaction;
+	scm::Vm vm;
+	assert(vm.pedEventTask(65542,R::Passive,15,1,false,10)==200);
+	assert(vm.pedEventTask(65540,R::Weak,9,1,false,49)==911);
+	assert(vm.pedEventTask(65540,R::Weak,9,1,true,50)==726);
+	assert(vm.pedEventTask(65539,R::Tough,9,1,false,50)==1000);
+	scm::Combat c{};
+	assert(c.hitChance(.4f)==.4f);
+	c.accuracy=scm::Combat::percent(0); assert(!c.hitChance(.5f));
+	c.accuracy=scm::Combat::percent(100); assert(c.hitChance(.7f)==1.f);
+	Builder b;
+	b.op(0x0615); b.pGlobal(0);
+	for (int op : {0x0605,0x0812}) {
+		b.op(op); b.pI8(-1); b.pShortStr("IDLE_chat"); b.pShortStr("ped");
+		b.pF32(4); for (int i:{0,1,1,0,-1}) b.pI8(i);
+	}
+	b.op(0x0616); b.pGlobal(0);
+	b.op(0x0618); b.pI8(100); b.pGlobal(0);
+	b.op(0x061B); b.pGlobal(0);
+	for (int i=0;i<6;++i) {
+		b.op(0x062E); b.pI8(100); b.pI16(0x0618); b.pGlobal(4);
+		b.op(0x062E); b.pI8(100); b.pI16(i<3 ? 0x0605 : 0x0812); b.pGlobal(8);
+		b.op(1); b.pI8(0);
+	}
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	for (int i=0;i<6;++i) {
+		host.blocked=i<2 || i==3;
+		host.seen=i>=3;
+		if (i==3 || i==5) host.playing=0;
+		vm.update(16);
+		assert(host.playing==(i==2 ? 0x0605 : i==4 ? 0x0812 : 0));
+		constexpr int clipStatus[]={0,0,1,2,1,7};
+		assert(vm.globalInt(4)==(i==5 ? 7 : 1) && vm.globalInt(8)==clipStatus[i]);
+	}
+	puts("  [PASS] decision profiles, accuracy limits and deferred sequence animation status");
+}
+
 static void testCameraCommands() {
 	struct CameraHost : MockHost {
 		int facing = 0;
@@ -4894,6 +5358,10 @@ static void testRoadRoutes() {
 			goals[a-100].push_back(int(x));
 		}
 		void setDrivingStyle(int h,int s) override { assert(h==8); style=s; }
+		void driveTo(int a,int h,float x,float y,float z,float speed,scm::DriveMode mode,int model,int s) override {
+			assert(mode==scm::DriveMode::Accurate && model==400 && s==3);
+			scm::Host::driveTo(a,h,x,y,z,speed,mode,model,s);
+		}
 		void taskDrive(int a,int h,float x,float,float,float speed) override {
 			assert(a==h+94 && speed==6);
 			goals[a-100].push_back(int(x));
@@ -4945,6 +5413,12 @@ static void testRoadRoutes() {
 	wait(); wait();
 	b.op(0x0792); b.pI8(100);
 	status(100,0x0817,76);
+	wait();
+	b.op(0x05D6);
+	for (int i=0; i<9; ++i) { b.op(0x05D7); point(60+i); }
+	b.op(0x05D8); b.pI8(100); b.pI8(4); b.pI8(0);
+	b.op(0x05D6);
+	for (int i=0;i<9;++i) wait();
 	b.op(0x004E);
 	scm::Vm vm;
 	vm.setHost(&host);
@@ -4963,6 +5437,9 @@ static void testRoadRoutes() {
 	assert(!host.busy && host.goals[4].size()==1 && host.clips==1);
 	assert(host.goals[0]==std::vector<int>({10,20,10,40,50,40}) && vm.globalInt(76)==7);
 	assert(!vm.stats().stubbedOpcodes && !vm.stats().unknownOpcodes);
+	host.goals[0].clear();
+	for (int i=0;i<9;++i) vm.update(16);
+	assert(host.goals[0]==std::vector<int>({60,61,62,63,64,65,66,67}));
 	puts("  [PASS] Road queries, route snapshots, patrols, driver loss and cancellation");
 }
 
@@ -5949,6 +6426,47 @@ static void testSequences() {
 	puts("  [PASS] shared sequences, captured arguments, independent waits, early release, repeats and cancellation");
 }
 
+static void testFacingSequence() {
+	struct FacingHost : scm::Host {
+		int op=0, started=0;
+		bool doesCharExist(int h) override { return h==1 || h==100; }
+		bool isCharDead(int h) override { return !doesCharExist(h); }
+		void taskFace(int actor,int target,float x,float y) override {
+			assert(actor==100 && !op);
+			if (!started) assert(target==1);
+			else assert(!target && x==-5 && y==4);
+			op=target ? 0x0639 : 0x06BA;
+			++started;
+		}
+		bool walkActive(int actor,int command) override { return actor==100 && op==command; }
+	} host;
+	Builder b;
+	b.op(0x0615); b.pGlobal(0);
+	b.op(0x0639); b.pI8(-1); b.pI8(1);
+	b.op(0x06BA); b.pI8(-1); b.pF32(-5); b.pF32(4); b.pF32(1);
+	b.op(0x0616); b.pGlobal(0);
+	b.op(0x0618); b.pI8(100); b.pGlobal(0);
+	for (int i=0;i<3;++i) {
+		b.op(1); b.pI8(0);
+		for (int op:{0x0639,0x06BA}) {
+			b.op(0x062E); b.pI8(100); b.pI16(op); b.pGlobal(4+i*8+(op==0x0639 ? 0 : 4));
+		}
+	}
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false) && vm.startThread(0)>=0);
+	vm.update(16); vm.update(16);
+	assert(host.started==1 && vm.globalInt(4)==1 && vm.globalInt(8)==7);
+	host.op=0;
+	vm.update(16);
+	assert(host.started==2 && vm.globalInt(12)==7 && vm.globalInt(16)==1);
+	host.op=0;
+	vm.update(16);
+	assert(vm.globalInt(20)==7 && vm.globalInt(24)==7);
+	puts("  [PASS] face character and coordinate tasks block a sequence until aligned");
+}
+
 static void testNestedSequences() {
 	struct NestedHost : MockHost {
 		int walks = 0, turns = 0, stays = 0, wanders = 0;
@@ -6151,6 +6669,155 @@ static void testRecordings() {
 	puts("  [PASS] 15 vehicle commands, IMG loading, interpolation, signed skip, reverse loop and release");
 }
 
+static void testContacts() {
+	using namespace contacts;
+	static_assert(sizeof(Log)==128 && scm::ObjectPool::Capacity==16);
+	const int p=ped(11), a=car(0), b=car(7);
+	Log log{};
+	log.record(p,a); log.record(b,p); log.record(-1,b);
+	log.object(p,16); log.object(b,16);
+	assert(log.hit(a,p) && log.hit(p,b) && !log.hit(a,b) && !log.hit(-1,b));
+	log.forget(a);
+	assert(!log.hit(p,a) && log.hit(p,b) && log.hitObject(p,16));
+	log.forgetObject(16);
+	assert(!log.hitObject(p,16) && !log.hitObject(b,16));
+	log.forget(p);
+	assert(!log.hit(b,p));
+
+	const float axes[3][3]={{1,0,0},{0,1,0},{0,0,1}};
+	const float lohi[]={-1,-1,-1,1,1,1}, origin[]={0,0,0};
+	const float up[]={0,0,1}, foot[]={0,0,-1.35f}, edge[]={1,0,-1.35f}, gap[]={0,0,-2};
+	assert(trapped(foot,up,lohi,lohi+3) && !trapped(edge,up,lohi,lohi+3));
+	assert(!trapped(gap,up,lohi,lohi+3) && !trapped(lohi+3,up,lohi,lohi+3));
+	const float corner[]={1.3f,1.3f,0}, high[]={0,0,2};
+	assert(!capsuleBox(corner,false,origin,axes,lohi,.36f));
+	assert(capsuleBox(origin,false,high,axes,lohi,.36f));
+	assert(!capsuleBox(origin,true,high,axes,lohi,.36f));
+	scm::ObjectPose rotated{};
+	rotated.rotate(0,0,45);
+	const float narrow[]={.2f,2,.7f}, miss[]={1.5f,1.5f,0};
+	assert(!boxes(miss,rotated.basis,narrow,origin,axes,lohi));
+	assert(boxes(origin,rotated.basis,narrow,origin,axes,lohi));
+	// Near a separating plane, rounding must not depend on argument order.
+	uint32_t seed=14;
+	auto sample=[&] {
+		seed=seed*1664525u+1013904223u;
+		return float(seed>>8)*(8.f/16777216.f)-4.f;
+	};
+	for (int i=0; i<20000; ++i) {
+		scm::ObjectPose first{}, second{};
+		first.rotate(sample()*40,sample()*40,sample()*40);
+		second.rotate(sample()*40,sample()*40,sample()*40);
+		const float center[]={sample(),sample(),sample()};
+		assert(boxes(center,first.basis,lohi+3,origin,second.basis,lohi)==
+		       boxes(origin,second.basis,lohi+3,center,first.basis,lohi));
+	}
+
+	struct Host : scm::Host {
+		int area=13;
+		bool down=false;
+		scm::Combat state{};
+		bool doesCharExist(int h) override { return h==1 || h==100; }
+		bool prone(int h) override { return h==100 && down; }
+		int charArea(int h) override { return h==100 ? area : 0; }
+		bool getCharPos(int h,float& x,float& y,float& z) override {
+			x=y=0; z=h==100 ? 0 : 1.2f; return doesCharExist(h);
+		}
+		scm::Combat* actorCombat(int h) override { return h==100 ? &state : nullptr; }
+		int contactSlot(scm::Parent,int h) override { return h==100 ? ped(11) : Player; }
+		bool contactEnabled(scm::Parent,int h) override { return h!=100 || !state.noCollision; }
+	} host;
+	Builder code;
+	auto check=[&](int op) {
+		code.op(op); code.pI8(100); code.pI8(1);
+		code.op(1); code.pI8(0);
+	};
+	check(0x0A1B); check(0x0A1B); check(0x0A1B); check(0x0A1B);
+	code.op(0x0619); code.pI8(100); code.pI8(0);
+	check(0x0A1B);
+	code.op(0x0619); code.pI8(100); code.pI8(1);
+	check(0x023B); check(0x0179); check(0x023B); check(0x0179);
+	code.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(code.buf.data(),code.pos(),1024,false));
+	const int tid=vm.startThread(0);
+	assert(tid>=0 && host.createObject(-2,.95f,0,1)==1);
+	auto tick=[&] { vm.update(16); assert(!vm.thread(tid)->faulted); return vm.thread(tid)->condResult; };
+	assert(tick());
+	host.down=true;
+	assert(!tick());
+	recent.record(Player,p);
+	assert(tick());
+	host.area=5;
+	assert(!tick());
+	host.area=13;
+	assert(!tick() && !recent.hit(Player,p));
+	host.down=false;
+	assert(!tick());
+	host.objects.get(1)->scale=2;
+	assert(tick());
+	host.state.ignoredObject=1;
+	recent.object(p,1);
+	assert(!tick());
+	host.state.ignoredObject=0;
+	host.setObjectPos(1,50,0,1);
+	assert(!tick() && !recent.hitObject(p,1));
+	puts("  [PASS] collision contacts, posture, area 13, rotated boxes, scale and slot reuse");
+}
+
+static void testAreaCommands() {
+	struct AreaHost : MockHost {
+		int ped=0, car=0, changes=0;
+		void setCharArea(int actor,int area) override {
+			assert(actor==100);
+			ped=area;
+			++changes;
+		}
+		void carArea(int id,int area) override {
+			assert(id==3);
+			car=area;
+			++changes;
+		}
+		int charArea(int actor) override { assert(actor==100); return ped; }
+	} host;
+	Builder b;
+	auto change=[&](int op,int id,int level) {
+		b.op(op); b.pI8(id); b.pI8(level);
+	};
+	for (int level:{5,13,18,0}) {
+		change(0x0860,100,level);
+		change(0x0840,3,level);
+		change(0x0860,100,-1);
+		change(0x0840,3,19);
+		change(0x0860,0,4);
+		change(0x0840,-1,4);
+		b.op(0x09E8); b.pI8(100); b.pGlobal(0);
+		b.op(1); b.pI8(0);
+	}
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	scm::ScriptRadar radar;
+	for (int level:{5,13,18,0}) {
+		vm.update(16);
+		assert(vm.globalInt(0)==level && host.ped==level && host.car==level);
+		for (auto type:{scm::ScriptRadar::Car,scm::ScriptRadar::Char}) {
+			const auto* m=radar.get(radar.add(type,3,1,2,3,level));
+			assert(m);
+			for (int active:{0,5,13,18}) {
+				radar.area=active;
+				assert(radar.visible(*m)==(level==13 || level==active));
+			}
+		}
+	}
+	assert(host.changes==8 && world::shareArea(13,5) && world::shareArea(5,13));
+	assert(!world::shareArea(-1,13) && !world::shareArea(5,0));
+	puts("  [PASS] character and vehicle area changes, invalid IDs and shared radar visibility");
+}
+
 static void testEntryCommands() {
 	struct DoorHost : MockHost {
 		int area = 0, calls = 0;
@@ -6176,6 +6843,9 @@ static void testEntryCommands() {
 	Builder b;
 	b.op(0x0860); b.pI8(101); b.pI8(3);
 	b.op(0x09E8); b.pI8(101); b.pGlobal(0);
+	b.op(0x08AD); b.pI8(0); b.pF32(7); b.pF32(-9); b.pF32(2);
+	b.op(0x094C); b.pI8(-1);
+	for (int i = 32; i < 48; i += 4) b.pGlobal(i);
 	b.op(0x08AD); b.pI8(101); b.pF32(7); b.pF32(-9); b.pF32(2);
 	b.op(0x09E8); b.pI8(101); b.pGlobal(4);
 	b.op(0x094B); b.pI8(101); b.u8(scm::PARAM_GLOBAL_SHORT_STR); b.u16(8);
@@ -6190,6 +6860,7 @@ static void testEntryCommands() {
 	assert(vm.openBuffer(b.buf.data(), b.pos(), 1024, false));
 	assert(vm.startThread(0) >= 0);
 	vm.update(16);
+	for (int i = 32; i < 48; i += 4) assert(vm.globalFloat(i) == 0);
 	assert(host.calls == 3 && vm.globalInt(0) == 3 && vm.globalInt(4) == 5);
 	assert(vm.globalInt(8) == 0x44434241 && vm.globalInt(12) == 0x48474645);
 	assert(vm.globalFloat(16) == 7 && vm.globalFloat(20) == -9 &&
@@ -6511,8 +7182,170 @@ static void testTraffic() {
 	puts("  [PASS] driving commands, occupants, suppression and overlapping traffic switches");
 }
 
+// Isolate group membership from the DS file reader. Use distinct DVEH
+// indices for the last ordinary group and the first and last gang groups.
+namespace peddata {
+int carGroupSize(int group) { return group==17 || group==18 || group==27 ? 2 : 0; }
+int carGroupMember(int group,int k) { return k ? group+50 : 42; }
+}
+
+static void testLoadedCarSelection() {
+	peddata::Zone zone{};
+	peddata::PopRow row{};
+	assert(!peddata::carInZone(42,zone,row));
+	row.group[17]=1;
+	assert(peddata::carInZone(67,zone,row) && !peddata::carInZone(68,zone,row));
+	row.group[17]=0;
+	zone.gang[0]=1;
+	zone.gang[9]=2;
+	assert(!peddata::carInZone(67,zone,row) && peddata::carInZone(68,zone,row));
+	assert(peddata::carInZone(77,zone,row) && !peddata::carInZone(-1,zone,row));
+
+	scm::TrafficRules traffic;
+	scm::LoadedCarChoices choices(true);
+	int cls=42, draws=0;
+	auto first = [&] { ++draws; return 0u; };
+	for (int excluded : {-1,3,4,5,6,7,9,10,11}) choices.add(400,excluded,10,false);
+	choices.add(401,1,0,false);
+	assert(choices.pick(traffic,first,cls)==-1 && cls==-1 && draws==0);
+	choices.add(400,0,1,false);
+	choices.add(400,0,7,false); // one entry per model
+	choices.add(492,1,3,false);
+	choices.add(405,2,2,true);
+	choices.add(522,8,2,false);
+	assert(choices.total==8 && choices.count==4);
+	auto pick = [&](unsigned ticket) { return choices.pick(traffic,[=]{ return ticket<<12; },cls); };
+	assert(pick(1)==400 && cls==0);
+	assert(pick(2)==492 && cls==1);
+	assert(pick(4)==492 && cls==1);
+	assert(pick(5)==-1 && cls==-1);
+	assert(pick(7)==522 && cls==8);
+	traffic.suppress(400,true);
+	assert(choices.pick(traffic,first,cls)==-1 && cls==-1 && draws==10);
+	draws=0;
+	auto retry = [&] { ++draws; return draws<9 ? 0u : draws==9 ? 5u<<12 : 32767u; };
+	assert(choices.pick(traffic,retry,cls)==522 && cls==8 && draws==10);
+
+	struct Host final : scm::Host {
+		void loadedCars(scm::LoadedCarChoices& pool) override { pool.add(492,1,10,false); }
+	} host;
+	Builder b;
+	for (int op : {0x0732,0x0733}) {
+		b.op(op); b.pI16(492);
+		b.op(0x09B2); b.pI8(1); b.pGlobal(0); b.pGlobal(4);
+		b.op(0x0099); b.pGlobal(8);
+		b.op(1); b.pI8(0);
+	}
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	uint32_t rng=0x12345678u;
+	auto advance = [&] { rng=rng*1664525u+1013904223u; return int((rng>>16)&32767); };
+	vm.update(16);
+	for (int i=0;i<10;++i) advance();
+	assert(vm.globalInt(0)==-1 && vm.globalInt(4)==-1 && vm.globalInt(8)==advance());
+	vm.update(16);
+	advance();
+	assert(vm.globalInt(0)==492 && vm.globalInt(4)==1 && vm.globalInt(8)==advance());
+	puts("  [PASS] 09B2 weighted draws, phase-out, suppression, retry limit and VM RNG");
+}
+
+static void testStreamingRequests() {
+	struct Host final : scm::Host {
+		int started=0, released=0, busy=0;
+		bool ready=false, fail=false;
+		int requestModel(int id) override {
+			if (id==999) return ModelMissing;
+			if (busy>0) { --busy; return ModelBusy; }
+			++started;
+			return id+1000;
+		}
+		ModelState modelState(int id,int handle) override {
+			assert(handle==id+1000);
+			return fail ? Failed : ready ? Ready : Pending;
+		}
+		bool modelDefined(int id) override { return id==492 || id==-17; }
+		bool modelResident(int id) override { return ready && id!=999; }
+		bool modelInArchive(int id) override { return id!=999; }
+		void releaseModel(int id,int handle) override {
+			assert(handle==id+1000);
+			++released;
+		}
+	} host;
+	Builder b;
+	auto model=[&](int op,int id) { b.op(op); b.pI16(id); };
+	auto wait=[&] { b.op(1); b.pI8(0); };
+	auto mark=[&](int offset) { b.op(4); b.pGlobal(offset); b.pI8(1); };
+	model(0x0247,492); model(0x0247,492);
+	model(0x0248,492); wait();
+	b.op(0x038B); mark(0);
+	model(0x0248,492); wait();
+	model(0x0249,492); b.op(0x004E);
+	const auto second=b.pos();
+	model(0x0247,492); model(0x07DE,492); wait();
+	mark(4); model(0x0488,492); wait();
+	b.op(0x038B); wait(); wait();
+	b.op(0x004E);
+	const auto single=b.pos();
+	model(0x0247,-17); b.op(0x038B); mark(8); model(0x0248,-17); wait();
+	b.op(0x00D8); wait(); b.op(0x004E);
+	const auto missing=b.pos();
+	model(0x0247,999); b.op(0x038B); mark(12); model(0x0248,999); wait(); b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	auto reset=[&] { assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false)); };
+	reset();
+	int a=vm.startThread(0), c=vm.startThread(second);
+	assert(a>=0 && c>=0);
+	vm.update(16);
+	assert(!vm.thread(a)->condResult && vm.thread(c)->condResult);
+	vm.update(16);
+	assert(!vm.globalInt(0) && vm.globalInt(4) && vm.thread(c)->condResult && !host.ready);
+	assert(host.started==1 && !host.released);
+	host.ready=true;
+	vm.update(16);
+	assert(vm.globalInt(0) && vm.thread(a)->condResult);
+	vm.update(16);
+	assert(!host.released);
+	vm.update(16);
+	assert(host.released==1);
+	reset();
+	host.busy=2;
+	a=vm.startThread(single,0,"mission",true);
+	for (int n=0;n<3;++n) vm.update(16);
+	assert(!vm.globalInt(8));
+	vm.update(16);
+	assert(vm.globalInt(8) && vm.thread(a)->condResult && host.started==2);
+	vm.update(16);
+	assert(host.released==2);
+	reset();
+	host.ready=false;
+	a=vm.startThread(missing);
+	vm.update(16); vm.update(16);
+	assert(vm.globalInt(12) && !vm.thread(a)->condResult && host.released==2);
+	reset();
+	host.fail=true;
+	a=vm.startThread(single);
+	vm.update(16); vm.update(16);
+	assert(vm.globalInt(8) && !vm.thread(a)->condResult && host.released==3);
+	reset();
+	host.fail=false;
+	a=vm.startThread(single);
+	for (int n=0;n<181;++n) vm.update(16);
+	assert(vm.globalInt(8) && !vm.thread(a)->condResult && host.released==4);
+	reset();
+	assert(vm.startThread(single)>=0);
+	vm.update(16); vm.update(16);
+	vm.stopAllThreads();
+	assert(host.released==5 && host.started==5);
+	puts("  [PASS] model streaming, shared requests, cooperative wait, pool pressure and cleanup");
+}
+
 static void testModelQueries() {
 	struct ModelHost : scm::Host {
+		bool modelDefined(int model) override { return model == 492 || model == -17 || model == 320; }
 		bool modelInArchive(int model) override { return model == 492 || model == -17; }
 		bool modelResident(int model) override { return model == 492; }
 		uint8_t vehicleType(int model) override {
@@ -6525,11 +7358,7 @@ static void testModelQueries() {
 			default: return vehdata::VEH_UNKNOWN;
 			}
 		}
-		int randomLoadedCar(bool normal, uint32_t, int& cls) override {
-			if (normal) return -1;
-			cls = 1;
-			return 492;
-		}
+		void loadedCars(scm::LoadedCarChoices& pool) override { pool.add(425,-1,5,false); }
 	} host;
 	const int prop = host.createObject(-17, 0, 0, 0);
 	Builder b;
@@ -6538,7 +7367,10 @@ static void testModelQueries() {
 		if (op == 0x09CC) b.pI16(-17);
 		b.op(1); b.pI8(0);
 	};
-	check(0x07DE, -17); check(0x0488, -17); check(0x0488, 492); check(0x07DE, 999);
+	// Registered without a packed file, then packed without residency.
+	check(0x0488,320); check(0x07DE,320); check(0x0248,320);
+	check(0x07DE,-17); check(0x0488,-17); check(0x0248,-17);
+	check(0x0488,492); check(0x0248,492); check(0x0488,999); check(0x0488,999,true);
 	check(0x081E, 430); check(0x081E, 460); check(0x081F, 460); check(0x0820, 425);
 	check(0x0A01, 492); check(0x0A01, 481); check(0x0A01, -1, true);
 	check(0x09CC, prop); check(0x09CC, prop);
@@ -6550,7 +7382,8 @@ static void testModelQueries() {
 	assert(vm.openBuffer(b.buf.data(), b.pos(), 1024, false));
 	const int tid = vm.startThread(0);
 	assert(tid >= 0);
-	for (bool expected : {true, false, true, false, true, false, true, true, true, false, true, true}) {
+	for (bool expected : {true,false,false, true,true,false, true,true,false,true,
+	                      true,false,true,true, true,false,true, true}) {
 		vm.update(16);
 		assert(!vm.thread(tid)->faulted && vm.thread(tid)->condResult == expected);
 	}
@@ -6558,7 +7391,7 @@ static void testModelQueries() {
 	vm.update(16);
 	assert(!vm.thread(tid)->condResult);
 	vm.update(16);
-	assert(vm.globalInt(0) == 492 && vm.globalInt(4) == 1);
+	assert(vm.globalInt(0) == 425 && vm.globalInt(4) == -1);
 	assert(vm.globalInt(8) == -1 && vm.globalInt(12) == -1);
 }
 
@@ -6774,6 +7607,7 @@ static void testScriptRules() {
 	proofs(0x02AC, 1, 4); toggle(0x03F5, 1, 0);
 	b.op(0x0001); b.pI8(0);
 	toggle(0x04D8, 1, 1); toggle(0x04D8, 100, 1);
+	toggle(0x02A9, 100, 0);
 	toggle(0x039C, 1, 0); toggle(0x03AB, 1, 0);
 	toggle(0x03F5, 1, 1); toggle(0x0446, 100, 1);
 	b.op(0x03F4); b.pI8(0);
@@ -6796,6 +7630,7 @@ static void testScriptRules() {
 	assert(!world.allowsCar(host.car, R::Bullet, true));
 	vm.update(16);
 	assert(!(host.ped.flags & (R::NoCritical | R::NoDrown)));
+	assert(host.ped.allows(0) && !host.ped.allows(R::Bullet));
 	assert(world.player.canDrown() && host.car.collisionScale() == 1.f);
 	scm::Submersion air{};
 	for (int i = 0; i < 40; ++i) assert(!air.sample(true));
@@ -6841,7 +7676,9 @@ static void testTextCommands() {
 	display(0x07FC); b.pF32(12.25f); b.pI8(2);
 	b.op(0x03D5); b.pShortStr("SUBTITLE");
 	flag(0x0001, 0);
-	for (int i = 0; i < 10; ++i) { display(0x045A); b.pI8(i); }
+	b.op(0x033E); b.pF32(20); b.pF32(480); b.pShortStr("OUTSIDE");
+	display(0x033E);
+	for (int i = 0; i < 18; ++i) { display(0x045A); b.pI8(i); }
 	flag(0x0001, 0);
 	display(0x033E);
 	flag(0x03F0, 0);
@@ -6871,7 +7708,8 @@ static void testTextCommands() {
 	text.lines[3].format("~1~.~1~", out, sizeof out);
 	assert(!strcmp(out, "12.25"));
 	vm.update(16);
-	assert(text.count == scm::TextCommands::MAX_LINES && text.lines[7].numbers[0] == 7);
+	assert(text.count == scm::TextCommands::MAX_LINES && text.lines[15].numbers[0] == 14);
+	assert(!strcmp(text.lines[0].key,"LOAD_01"));
 	vm.update(16);
 	assert(!text.enabled && !text.count && !vm.stats().activeThreads && !vm.stats().stubbedOpcodes);
 	assert(vm.visibility().hud && vm.visibility().radar && !vm.visibility().zones);
@@ -7478,6 +8316,45 @@ static void testPoliceRules() {
 }
 
 static void testCollisionLoading() {
+	// Two remote owners can share a scan, but a different target must not
+	// inherit its completion. An older ticket must not wait for a newer job.
+	ds::WorldHeader h{};
+	h.gridW = h.gridH = 10;
+	h.sectorSize = 50;
+	world::EntityCollisionSearch remote{};
+	scm::CollisionLoad first{}, second{}, neighbour{};
+	first.begin(true,true);
+	second.begin(true,true);
+	neighbour.begin(true,true);
+	assert(remote.poll(h,25,50,10,first.ticket) && first.ticket);
+	assert(remote.poll(h,25.5f,50,10,neighbour.ticket) && first.ticket==neighbour.ticket);
+	assert(remote.poll(h,25,50,24,second.ticket) && !second.ticket);
+	assert(remote.poll(h,300,400,10,second.ticket) && !second.ticket);
+	remote.search.ticks = 0;
+	assert(remote.poll(h,300,400,10,second.ticket) && second.ticket != first.ticket);
+	first.tick(remote.poll(h,25,50,10,first.ticket));
+	assert(!first.frames && !first.ticket);
+	neighbour.begin(false,false);
+	assert(!neighbour.ticket && !neighbour.frames && neighbour.mode==scm::CollisionLoad::Skip);
+	assert(remote.poll(h,300,400,10,second.ticket));
+	for (int i=0;i<240;++i) second.tick(true);
+	assert(!second.frames && !second.ticket);
+	remote.search = {};
+	assert(!remote.poll(h,NAN,0,10,first.ticket));
+	assert(!remote.poll(h,500,0,10,first.ticket));
+	remote.serial = UINT16_MAX;
+	assert(remote.poll(h,20,20,10,first.ticket) && first.ticket==1);
+	remote.search.count = 2;
+	remote.search.candidates[0] = {7,0};
+	remote.search.candidates[1] = {12,1};
+	assert(!remote.verify([](uint16_t id) { return id==7; }));
+	assert(remote.search.collisionCursor==1);
+	assert(remote.verify([](uint16_t) { return true; }));
+	remote.serviceOwners();
+	remote.serviceOwners();
+	assert(remote.poll(h,20,20,10,first.ticket));
+	for (int i=0;i<3;++i) remote.serviceOwners();
+	assert(!remote.poll(h,20,20,10,first.ticket));
 	struct CollisionHost : MockHost {
 		scm::CollisionLoad car{}, ped{};
 		bool carFrozen = false, pedFrozen = false;
@@ -7989,6 +8866,122 @@ static void testSocialTasks() {
 	strcpy(host.body.name, "phone_talk");
 	vm.update(16);
 	assert(host.body.task == 0x05C4 && host.body.ms == 1200);
+}
+
+static void testDrivingPolicy() {
+	assert(scm::cruiseSpeed(-1)==0 && scm::cruiseSpeed(15)>.29f && scm::cruiseSpeed(90)<.401f);
+	const float closing=scm::followingSpeed(.3f,12,7,.2f,0,0,false);
+	assert(closing>=0 && closing<scm::followingSpeed(.3f,12,7,.2f,.2f,0,false));
+	assert(scm::followingSpeed(.3f,7,7,.2f,.2f,0,false)==0);
+	assert(scm::followingSpeed(.3f,13,6,.2f,.2f,0,true)==.2f);
+	assert(scm::followingSpeed(.3f,9,6,.2f,.2f,0,true)<.2f);
+	assert(scm::followingSpeed(.3f,18,6,.2f,.2f,0,true)>.2f);
+	scm::TempDrive t{};
+	struct Pad { float steer,accel,brake,pitch,yaw; bool handbrake,horn; } pad{};
+	t.set(20,750);
+	t.controls(pad,.1f);
+	assert(pad.steer==-1 && pad.accel==1);
+	for (int i=0;i<18;++i) t.tick();
+	t.controls(pad,.1f);
+	assert(pad.steer==1 && pad.handbrake && pad.brake==1);
+	t.set(11,1000);
+	t.controls(pad,0);
+	assert(t.phase==0 && pad.steer==1 && pad.accel==1);
+	struct Monitor : MockHost {
+		int attempts=0,warps=0;
+		float position=0;
+		bool isCarDead(int) override { return false; }
+		bool getCarPos(int,float& x,float& y,float& z) override { x=position; y=z=0; return true; }
+		void tryUnstick(int) override { ++attempts; }
+		bool recoverCar(int,int n) override { assert(n==8); ++warps; return true; }
+	} host;
+	scm::CarCheck check{};
+	check.watch(host,3,1,3000,scm::CarCheck::Stuck,12);
+	check.tick(host,3,1499); assert(!host.attempts);
+	check.tick(host,3,1); check.tick(host,3,250); assert(host.attempts==1 && !host.warps);
+	host.position=2;
+	check.tick(host,3,1500); assert(!host.warps);
+	check.tick(host,3,1500); assert(host.attempts==2);
+	check.tick(host,3,1500); assert(host.warps==1 && !check.stuck());
+	puts("  [PASS] cruise, braking, convoy, temporary actions and pre-warp recovery");
+}
+
+static void testVehicleMissionTypes() {
+	for (int m=0;m<=68;++m) {
+		const int modes=int(scm::planeMission(m))+int(scm::heliMission(m))+
+		                int(scm::formationMission(m))+int(scm::coordinateMission(m));
+		assert(modes<=1);
+		if (scm::parkingMission(m)) assert(scm::coordinateMission(m));
+	}
+	for (int i=0;i<4;++i) {
+		assert(scm::formationSide(29+i)==scm::Escort(i));
+		assert(scm::formationSide(65+i)==scm::Escort(i));
+	}
+	assert(scm::formationSide(52)==scm::Escort::Rear);
+	assert(scm::heliMission(47) && scm::heliMission(58) && !scm::planeMission(58));
+	assert(scm::planeMission(62) && !scm::heliMission(62));
+	const float point[]={5,7}, boat[]={25,7};
+	auto g=scm::boatGoal(boat,point,true,6);
+	assert(g.x==21 && g.y==17 && g.speed==6);
+	g=scm::boatGoal(point,point,false,6);
+	assert(!g.speed && isfinite(g.x) && isfinite(g.y));
+	puts("  [PASS] SCM mission families, escort sides and boat steering");
+}
+
+static void testPursuitSteering() {
+	const float here[]={0,0,0}, north[]={0,1,0}, east[]={1,0,0};
+	const float target[]={0,20,0}, velocity[]={.1f,0,0};
+	const auto far=scm::pursuitGoal(15,here,target,north,velocity,8);
+	const auto close=scm::pursuitGoal(16,here,target,north,velocity,8);
+	assert(far.x==5 && close.x==2.5f && far.y==20);
+	const auto block=scm::pursuitGoal(17,here,target,north,velocity,8);
+	assert(block.y==26 && block.speed==8);
+	const float front[]={0,26,0},near[]={0,15,0};
+	assert(!scm::pursuitGoal(18,front,target,north,velocity,8).speed);
+	assert(!scm::pursuitGoal(43,near,target,north,velocity,8).speed);
+	assert(scm::pursuitGoal(24,here,target,north,velocity,8).speed==3);
+	const auto braking=scm::escortGoal(scm::Escort::Rear,here,target,east,north,0,17);
+	assert(braking.speed==3);
+	float gap=12,side=0;
+	bool opposite=false;
+	const float cross[]={4,9,0}, closer[]={0,5,0};
+	assert(!scm::inLane(here,north,east,cross,north,gap,side,opposite,5));
+	assert(scm::inLane(here,north,east,cross,east,gap,side,opposite,5));
+	assert(scm::inLane(here,north,east,closer,north,gap,side,opposite));
+	assert(!scm::inLane(here,north,east,cross,east,gap,side,opposite,5) && gap==5);
+	puts("  [PASS] pursuit lead, intercept, spacing, crossing and nearest blocker");
+}
+
+static void testDriveModes() {
+	struct Driver : MockHost {
+		int calls=0;
+		int driverOf(int car) override { return car==3 ? 100 : 1; }
+		void driveTo(int a,int car,float x,float y,float z,float speed,scm::DriveMode mode,int model,int style) override {
+			assert(a==100 && car==3 && x==10 && y==20 && z==30);
+			assert(int(mode)==calls);
+			assert(speed==(calls<2 ? 8.f : 7.f));
+			assert(model==(calls<2 ? -1 : 492) && style==(calls<2 ? -1 : 6));
+			++calls;
+		}
+	} host;
+	Builder b;
+	auto point=[&]() { b.pF32(10); b.pF32(20); b.pF32(30); };
+	for (int op : {0x00A7,0x02C2}) {
+		b.op(op); b.pI8(3); point();
+		b.op(op); b.pI8(4); point();
+	}
+	for (int mode : {2,3}) {
+		b.op(0x05D1); b.pI8(100); b.pI8(3); point(); b.pF32(7); b.pI8(mode); b.pI16(492); b.pI8(6);
+	}
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	assert(vm.startThread(0)>=0);
+	vm.update(16);
+	assert(host.calls==4);
+	assert(scm::arrivalRadius(scm::DriveMode::Accurate)<scm::arrivalRadius(scm::DriveMode::Normal));
+	puts("  [PASS] SCM vehicle destination modes and driver selection");
 }
 
 static void testTrafficTasks() {
@@ -8598,8 +9591,58 @@ struct AuditVehicles {
 	}
 };
 
+static void testVehicleModelTypes() {
+	struct Host final : scm::Host {
+		AuditVehicles data;
+		uint8_t vehicleType(int id) override { return data.types.at(id); }
+	} host;
+	FILE* f = fopen("nitrofs/data/vehicles.ide", "r");
+	if (!f || host.data.types.empty()) {
+		if (f) fclose(f);
+		puts("  [SKIP] vehicle IDE checks require converted assets");
+		return;
+	}
+	Builder b;
+	std::vector<bool> expected;
+	auto check = [&](int id, const char* type) {
+		for (auto query : {std::pair{0x081E,"boat"}, {0x081F,"plane"}, {0x0820,"heli"}, {0x0A01,"car"}}) {
+			b.op(query.first); b.pI16(id); b.op(1); b.pI8(0);
+			expected.push_back(!strcasecmp(type,query.second));
+		}
+	};
+	char line[512], type[32];
+	int id;
+	while (fgets(line,sizeof line,f)) {
+		for (char* c=line; *c; ++c) if (*c==',') *c=' ';
+		if (sscanf(line," %d %*s %*s %31s",&id,type)==2 && host.data.types.count(id))
+			check(id,type);
+	}
+	fclose(f);
+	assert(expected.size()==4*host.data.types.size());
+	host.data.types[900]=vehdata::VEH_FPLANE;
+	host.data.types[901]=vehdata::VEH_FHELI;
+	check(900,"f_plane"); check(901,"f_heli");
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+	const int tid=vm.startThread(0);
+	assert(tid>=0);
+	for (bool result : expected) {
+		vm.update(16);
+		assert(!vm.thread(tid)->faulted && vm.thread(tid)->condResult==result);
+	}
+	printf("  [PASS] vehicle IDE and synthetic subtype queries (%zu)\n",expected.size());
+}
+
 struct MissionHost : MockHost {
+	// Startup traces simulate one successful load per VM service tick.
+	std::set<int> loaded;
+	int requestModel(int id) override { loaded.insert(id); return 0; }
+	bool modelResident(int id) override { return loaded.count(id)!=0; }
+	void releaseModel(int id,int) override { loaded.erase(id); }
 	static const AuditVehicles& vehicles() { static const AuditVehicles data; return data; }
+	bool modelDefined(int id) override { return vehicles().types.count(id) != 0; }
 	bool modelInArchive(int id) override { return vehicles().packed.count(id) != 0; }
 	uint8_t vehicleType(int id) override {
 		const auto& types = vehicles().types;
@@ -8698,7 +9741,8 @@ static void testZeroCamera() {
 	if (!vm.openFile("nitrofs/data/script/main.scm") || !vm.openScriptImg("nitrofs/data/script/script.img")) return;
 	const int tid = vm.startMission(73);
 	assert(tid >= 0);
-	for (int i = 0; i < 10 && !vm.camera().move.running(); ++i) vm.update(16);
+	// Mission 73 first streams five models, one acquisition per tick.
+	for (int i = 0; i < 15 && !vm.camera().move.running(); ++i) vm.update(16);
 	assert(!vm.thread(tid)->faulted);
 	auto camera = vm.camera();
 	assert(camera.move.duration == 5000 && camera.track.duration == 5000);
@@ -8807,6 +9851,104 @@ static void traceStartup(int mission) {
 	for (const auto& call : host.calls) printf("  0x%04X %u\n", (unsigned)call.first, call.second);
 }
 
+static void testSceneStreaming() {
+	struct Host : scm::Host {
+		uint32_t ticket = 0;
+		int collisions = 0, loads = 0, cancelled = 0;
+		void requestCollision(float x, float y) override {
+			assert(x == 23 && y == -45);
+			++collisions;
+		}
+		void loadScene(float x, float y, float z) override {
+			assert(!ticket && x == 23 && y == -45 && z == 12);
+			ticket = ++loads;
+		}
+		void loadSceneInDirection(float x, float y, float z, float a) override {
+			assert(a == 90);
+			loadScene(x,y,z);
+		}
+		uint32_t loadingScene() const override { return ticket; }
+		void cancelScene(uint32_t id) override {
+			assert(ticket == id);
+			ticket = 0;
+			++cancelled;
+		}
+	} host;
+	Builder b;
+	auto xy = [&] { b.pF32(23); b.pF32(-45); };
+	b.op(0x03AF); b.pI8(0);
+	b.op(0x04E4); xy();
+	b.op(0x03CB); xy(); b.pF32(12);
+	b.op(0x03AF); b.pI8(1);
+	b.op(0x004E);
+	const auto other = b.pos();
+	b.op(0x04E4); b.pF32(NAN); b.pF32(1);
+	b.op(0x04E4); xy();
+	b.op(0x0A0B); xy(); b.pF32(12); b.pF32(90);
+	b.op(0x004E);
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openBuffer(b.buf.data(), b.pos(), 1024, false));
+	const int a = vm.startThread(0), c = vm.startThread(other);
+	assert(a >= 0 && c >= 0);
+	vm.update(16);
+	vm.update(16);
+	assert(!vm.rules().streaming && host.collisions == 2 && host.loads == 1);
+	assert(vm.thread(a)->sceneTicket == 1 && vm.thread(c)->active);
+	host.ticket = 0;
+	vm.update(16);
+	assert(vm.rules().streaming && !vm.thread(a)->active && vm.thread(c)->sceneTicket == 2);
+	vm.stopAllThreads();
+	assert(!host.ticket && host.cancelled == 1);
+
+	ds::WorldHeader h{};
+	h.gridW = h.gridH = 3;
+	h.sectorSize = 50;
+	world::SceneSearch q{};
+	assert(!q.start(h,-1,50,0,false));
+	assert(q.start(h,75,75,0,false,90,true));
+	ds::WorldInstance in{};
+	in.pos[1] = 75*4096;
+	in.pos[0] = 43*4096;
+	in.model = 1;
+	q.consider(in,0);
+	in.pos[0] = 107*4096;
+	in.model = 2;
+	q.consider(in,0);
+	assert(q.count == 2 && q.candidates[0].model == 1 && q.candidates[0].key == 0);
+	in.pos[0] = 75*4096;
+	q.consider(in,0);
+	assert(q.count == 2 && q.candidates[1].key == 0 && q.contains(1) && !q.contains(3));
+	in.pos[2] = 200*4096;
+	in.model = 3;
+	q.consider(in,0);
+	assert(q.count == 2);
+	assert(q.start(h,75,75,0,true));
+	q.consider(in,0);
+	assert(q.count == 1);
+
+	// Optional integration check against the converted Ganton placements.
+	if (auto* f = fopen("nitrofs/data/world.dwld","rb")) {
+		assert(fread(&h,sizeof h,1,f) == 1);
+		assert(q.start(h,2495,-1687,13,false));
+		ds::WorldInstance buf[world::SceneSearch::Batch];
+		int steps = 0;
+		while (q.scanning()) {
+			assert(++steps < 120);
+			assert(q.scan(f,h,buf,[&](auto& inst) {
+				if (!inst.area) q.consider(inst,0);
+			}));
+		}
+		fclose(f);
+		assert(q.count > 0);
+		for (int i=0; i<q.count; ++i) {
+			assert(!i || q.candidates[i-1].key <= q.candidates[i].key);
+			for (int j=0; j<i; ++j) assert(q.candidates[i].model != q.candidates[j].model);
+		}
+	}
+	printf("  [PASS] scene streaming\n");
+}
+
 int main(int argc, char** argv) {
 	if (argc == 2 && !strcmp(argv[1], "--audit")) return auditScripts();
 	if (argc == 2 && !strcmp(argv[1], "--trace")) {
@@ -8814,6 +9956,7 @@ int main(int argc, char** argv) {
 		return 0;
 	}
 	printf("Running SCM VM host tests...\n");
+	testSceneStreaming();
 	testPropAndActorAnimations();
 	testSceneAndBeats();
 	testCoreLanguage();
@@ -8856,11 +9999,13 @@ int main(int argc, char** argv) {
 	testScriptPlacementsAndGroups();
 	testCityAndPlayerCommands();
 	testGatePair();
+	testFreeRoamServices();
 	testFoodVendor();
 	testMapVending();
 	testWorldEvents();
 	testWorldPickups();
 	testVehicleCommands();
+	testExactTeleports();
 	testActorMotion();
 	testMarkerAndHudCommands();
 	testScriptRadar();
@@ -8879,6 +10024,12 @@ int main(int argc, char** argv) {
 	testConversation();
 	testCameraAttachments();
 	testCameraCommands();
+	testMissionSceneCommands();
+	testMissionSlotOwnership();
+	testDeferredSequence();
+	testSpecialProfilesAndStages();
+	testReportedEventsAndSpeech();
+	testMissionBankEvents();
 	testZeroCamera();
 	testNpcMovementCommands();
 	testRoadRoutes();
@@ -8897,16 +10048,22 @@ int main(int argc, char** argv) {
 	testEventRules();
 	testScriptEffects();
 	testSequences();
+	testFacingSequence();
 	testNestedSequences();
 	testSprites();
 	testRecordings();
+	testContacts();
+	testAreaCommands();
 	testEntryCommands();
 	testGangLifecycle();
 	testGroupOrders();
 	testGroups();
 	testIntroCommands();
 	testTraffic();
+	testLoadedCarSelection();
+	testStreamingRequests();
 	testModelQueries();
+	testVehicleModelTypes();
 	testParkedCarRules();
 	testVehicleSearchCommands();
 	testCarGenerators();
@@ -8932,6 +10089,10 @@ int main(int argc, char** argv) {
 	testActorActions();
 	testLookTasks();
 	testSocialTasks();
+	testDrivingPolicy();
+	testVehicleMissionTypes();
+	testPursuitSteering();
+	testDriveModes();
 	testTrafficTasks();
 	testSeatCommands();
 	testPassenger();

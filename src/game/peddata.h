@@ -62,6 +62,19 @@ const PathNode* roadNode(int i);
 int roadLink(const PathNode* n, int k);
 int carGroupSize(int group);
 int carGroupMember(int group, int k); // vehicle index in vehicles.dveh
+
+// CStreaming::IsCarModelNeededInCurrentZone. DPED stores 18 population
+// groups followed by ten gang groups, all indexed by DVEH record.
+inline bool carInZone(int index, const Zone& zone, const PopRow& row) {
+	if (index < 0) return false;
+	for (int group = 0; group < NUM_PERC_GROUPS + 10; ++group) {
+		if (!(group < NUM_PERC_GROUPS ? row.group[group] : zone.gang[group - NUM_PERC_GROUPS])) continue;
+		const int n = carGroupSize(group);
+		for (int k = 0; k < n; ++k)
+			if (carGroupMember(group,k) == index) return true;
+	}
+	return false;
+}
 // Calls fn(index) for every node in the grid cells overlapping the square
 // [x - r, x + r] x [y - r, y + r]. Stops when fn returns false.
 template <typename F> void forNodesNear(float x, float y, float r, F fn);

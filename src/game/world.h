@@ -1,5 +1,9 @@
 #pragma once
 
+#include "game/world_area.h"
+
+namespace scm { struct WorldEvents; }
+
 #include <stdint.h>
 
 // Streamed map (CWorld + CStreaming + CRenderer, heavily reduced). The map
@@ -44,7 +48,11 @@ struct SectorView {
 	int32_t c[3], reach;      // bounding sphere (render radii), 1/16 m
 	uint16_t object = 0;      // SCM handle for a single script prop
 };
+bool scriptModelDefined(int model);
 bool scriptModelAvailable(int model, bool resident);
+int pinModel(int model);
+void unpinModel(int index);
+int pinnedState(int index); // failed -1, pending 0, ready 1
 bool scriptBounds(int model, float* box);
 int scriptModel(int model);
 void setIpl(const char* name, bool enable, bool discreet);
@@ -55,7 +63,7 @@ void resetIpls();
 bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap);
 bool collisionEnabled(const Instance& in);
 bool nearbyGates(float x, float y, float z, Instance (&out)[2]);
-int nearbyMapShop(float x, float y, float z, Instance& out);
+int nearbyMapShop(float x, float y, float z, Instance& out, const scm::WorldEvents& events);
 void syncObjects();
 #ifdef GTASADS_SCMOBJECTTEST
 bool objectReady(int h);
@@ -101,7 +109,14 @@ void resetForNewGame();
 // Sector window + model streaming (time-boxed). Once per in-game frame.
 // x/y center the sector window. The separate lead vector (metres) biases model requests.
 void requestScene(float x, float y, float heading);
-void update(float x, float y, float leadX = 0, float leadY = 0);
+void requestCollision(float x, float y);
+bool entityCollisionModel(uint16_t model);
+bool entityCollisionPending(float x, float y, float z, uint16_t& ticket);
+void loadScene(float x, float y, float z, float heading = 0, bool directional = false);
+uint32_t loadingScene();
+void cancelScene(uint32_t ticket);
+void resetRequests();
+bool update(float x, float y, float leadX = 0, float leadY = 0, bool automatic = true);
 void finishFrame(); // optional GX work before the next VBlank
 void setArea(int area);
 int area();
@@ -124,7 +139,7 @@ bool evictTexture();
 // Reclaim stale map slots within this frame's read budget. Critical
 // requests (e.g. collision directly under the player) may evict visible models.
 // True if anything was freed.
-bool releaseRam(uint32_t bytes, bool critical = false);
+bool releaseRam(uint32_t bytes, bool critical = false, bool entity = false);
 const Stats& stats();
 
 }

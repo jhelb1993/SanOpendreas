@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/contact_log.h"
 #include "game/vehicle_types.h"
 #include "game/scm_rules.h"
 #include "game/scm_restart.h"
@@ -123,7 +124,7 @@ struct Thread {
 	int8_t codeSlot() const { return inMain ? -1 : streamSlot; }
 	int32_t switchVal, switchRemaining, switchDefault;
 	bool switchHasDefault;
-	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, Barber=62, Gym=255 } mapScript;
+	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, CarPark=70, Barber=62, Gym=255 } mapScript;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
 	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
 	Param* locals; // inline or mission bank, timers at slots 32 and 33
@@ -131,7 +132,7 @@ struct Thread {
 	int32_t skipLabel;
 	uint8_t skipDepth;
 	bool skipArmed, skipInMain;
-	uint32_t wakeTimeMs;
+	uint32_t wakeTimeMs, sceneTicket;
 	uint8_t andOrState;       // 0 = none, 1..8 = AND, 21..28 = OR
 	bool active;
 	bool condResult;
@@ -333,6 +334,7 @@ struct Host {
 	virtual void claimCar(int) {}
 	virtual int modelValue(int) { return 0; }
 	virtual void parkingNode(ParkingSearch&) {}
+	virtual void clearParkedLot() {}
 	virtual void parkRandomCar(const CarGenerator&) {}
 	virtual VehicleInfo occupiedVehicle(int actor) {
 		return carInfo(actor == 1 ? getPlayerCarHandle() : passengerCar(actor));
@@ -399,7 +401,11 @@ struct Host {
 	virtual void setCharVelocity(int,const float*) {}
 	virtual void setCharRotation(int h,float,float,float yaw) { turnChar(h,yaw); }
 	virtual float charLift(int) { return .9f; }
-	virtual void setCharCentre(int h,float x,float y,float z) { setCharPos(h,x,y,z-charLift(h)); }
+	virtual void setCharCentre(int h,float x,float y,float z) {
+		if (charInAnyCar(h)) setCarExact(carUsing(h),x,y,z);
+		else setCharPos(h,x,y,z-charLift(h));
+	}
+	virtual bool canWarpFollower(int) { return true; }
 	virtual int swimState(int) { return 0; }
 	virtual bool charsNear(int,float) { return false; }
 	virtual bool bodyPosition(int h,float& x,float& y,float& z) {
@@ -411,6 +417,10 @@ struct Host {
 	virtual void carVelocity(int, float (&)[3]) {}
 	virtual float waterHeight(float, float, bool) { return 0; }
 	virtual void setMaxHealth(int, int) {}
+	virtual void requestCollision(float, float) {}
+	virtual void loadScene(float, float, float) {}
+	virtual uint32_t loadingScene() const { return 0; }
+	virtual void cancelScene(uint32_t) {}
 	virtual void loadSceneInDirection(float, float, float, float) {}
 	virtual void boardCar(int actor, int car, int timeout, int seat, int) {
 		if (seat == -2) taskEnterDriver(actor, car, timeout, false);
@@ -434,6 +444,7 @@ struct Host {
 	virtual void carIdle(int) {}
 	virtual void tempDrive(int,int,int,int) {}
 	virtual void setCarStatus(int,int) {}
+	virtual void clearAmbient(const FireRegion&) {}
 	virtual void clearCars(const float*,const float*) {}
 	virtual void forceCar(int,const float*,const float*) {}
 	virtual void followCar(int,int,float) {}
@@ -490,6 +501,11 @@ struct Host {
 	virtual void taskLook(int, int) {}
 	virtual void lookDirection(int, float, float) {}
 	virtual void taskDrive(int, int, float, float, float, float) {}
+	virtual int driveVehicle(int actor,int car,int) { return car>0 ? car : carUsing(actor); }
+	virtual void driveTo(int actor,int car,float x,float y,float z,float speed,DriveMode,int,int style) {
+		if (style>=0) setDrivingStyle(car,style);
+		taskDrive(actor,car,x,y,z,speed);
+	}
 	virtual bool closestRoad(float,float,float,int,float*) { return false; }
 	virtual bool straightRoad(float,float,float,float,float,float*) { return false; }
 	virtual bool spawnEmergency(int,float,float,float) { return false; }
@@ -547,7 +563,7 @@ struct Host {
 	virtual void zoneName(float,float,float,bool,char[8]) {}
 	virtual const peddata::Zone* gangZones(int& count) { count=0; return nullptr; }
 	virtual int populationZone(float,float) { return 0; }
-	virtual bool inZone(const char*,float,float,bool) { return false; }
+	virtual bool inZone(const char*,float,float,float,bool) { return false; }
 	virtual void refreshPopulation(bool) {}
 	virtual void eatShopMeal(int health, bool calories) {
 		setCharHealth(1,getPlayerHealth()+health);
@@ -690,7 +706,11 @@ struct Host {
 	virtual void setDrivingStyle(int, int) {}
 	virtual bool emergencyVehicle(int) { return false; }
 	virtual bool charTouchingCar(int, int) { return false; }
+	virtual int contactSlot(Parent, int) { return -1; }
+	virtual bool contactEnabled(Parent, int) { return true; }
+	virtual bool prone(int h) { return isCharDead(h); }
 	virtual bool carInWater(int) { return false; }
+	virtual void tryUnstick(int) {}
 	virtual bool recoverCar(int, int) { return false; }
 	virtual bool isCarUpsideDown(int handle) { (void)handle; return false; }
 	virtual void setCarEngineOn(int handle, bool on) { (void)handle; (void)on; }
@@ -757,6 +777,7 @@ struct Host {
 	bool wouldCycle(Parent child, int id, Parent kind, int handle);
 	void tickMountedHeading(unsigned ms);
 	void turnChar(int actor, float heading);
+	virtual void taskFace(int actor, int target, float x, float y);
 	virtual void mountChanged(int, bool) {}
 	virtual void placeMounted(int actor, float x, float y, float z, float heading) {
 		setCharPos(actor, x, y, z);
@@ -765,9 +786,11 @@ struct Host {
 	virtual void setIpl(const char*, bool, bool) {}
 	virtual int objectArea() const { return 0; }
 	int createObject(int model, float x, float y, float z) {
+		static_assert(ObjectPool::Capacity <= 16);
 		const int h = objects.available();
 		if (!h) return 0;
 		if (objects.get(h)) deleteObject(h);
+		contacts::recent.forgetObject(h);
 		auto& o = objects.slots[h-1];
 		o = {};
 		o.scale = o.mass = o.turnMass = 1.f;
@@ -784,6 +807,7 @@ struct Host {
 	virtual void releaseObjectClip(int) {}
 	virtual void deleteObject(int h) {
 		if (auto* o = objects.get(h)) {
+			contacts::recent.forgetObject(h);
 			releaseMounts(Parent::Object, h);
 			releaseObjectClip(h);
 			objects.unlinkLods(h);
@@ -804,7 +828,7 @@ struct Host {
 	virtual bool worldOccupied(const AreaBox&,int) { return false; }
 	bool areaOccupied(const AreaBox& box,int mask,const Object* skip=nullptr);
 	virtual bool editBuilding(float,float,float,float,int,int,bool) { return false; }
-	bool touchesObject(Parent kind, int h, const Object& o);
+	bool touchesObject(Parent kind, int h, const Object& o, int object=0);
 	void dropHeld(int actor, int hand, bool throwing);
 	virtual bool objectBlocked(int, const ObjectPose&) { return false; }
 	bool parentPose(Parent kind, int h, ObjectPose& pose);
@@ -818,6 +842,7 @@ struct Host {
 		return true;
 	}
 	void setObjectPos(int h, float x, float y, float z) {
+		contacts::recent.forgetObject(h);
 		if (auto* o = objects.get(h)) {
 			o->pos[0] = x; o->pos[1] = y; o->pos[2] = z;
 			o->dirty = true;
@@ -889,13 +914,17 @@ struct Host {
 	virtual float totalRespect() { return getFloatStat(64); }
 	virtual int nearestEntry(float,float,float) { return -1; }
 	virtual void switchEntryExit(const char* name, bool enable) { (void)name; (void)enable; }
+	virtual bool modelDefined(int) { return false; }
 	virtual bool modelInArchive(int) { return false; }
 	virtual bool modelResident(int) { return false; }
 	virtual uint8_t vehicleType(int) { return vehdata::VEH_UNKNOWN; }
-	virtual int randomLoadedCar(bool, uint32_t, int& carClass) { carClass = -1; return -1; }
-	virtual void requestModel(int modelId) { (void)modelId; }
-	virtual bool hasModelLoaded(int modelId) { (void)modelId; return true; }
-	virtual void releaseModel(int modelId) { (void)modelId; }
+	virtual void loadedCars(LoadedCarChoices&) {}
+	enum ModelState { Pending, Ready, Failed };
+	enum { ModelMissing = -2, ModelBusy = -1 };
+	virtual int requestModel(int) { return ModelMissing; }
+	virtual ModelState modelState(int id, int) { return modelResident(id) ? Ready : Pending; }
+	virtual bool hasModelLoaded(int id) { return modelResident(id); }
+	virtual void releaseModel(int, int) {}
 	virtual void setIntStat(int statId, int value) { (void)statId; (void)value; }
 	virtual int getIntStat(int statId) { (void)statId; return 0; }
 	virtual void setFloatStat(int statId, float value) { (void)statId; (void)value; }
@@ -903,6 +932,8 @@ struct Host {
 
 	// Camera, fade, cutscenes, text, audio & blips
 	virtual void playAnimation(int, const Animation&) {}
+	virtual bool animationBlocked(int) { return false; }
+	virtual bool deferAnimation(int, const Animation&) { return false; }
 	virtual void stopFacialTalk(int) {}
 	virtual void threatScanner(int, bool, bool, bool) {}
 	virtual float animationCommand(int, int op, const char*, float) { return op == 0x062E ? 7 : 0; }
@@ -936,8 +967,14 @@ struct Host {
 	virtual bool subtitlesOn() { return true; }
 	virtual int conversationAnswer() { return 0; }
 	virtual int speechModel(int) { return -1; }
+	virtual void missionAmbience(int) {}
+	virtual void configureEvent(int, int) {}
 	virtual bool scriptAudioAvailable() { return false; }
 	virtual bool sampleReady(int, int) { return false; }
+	virtual bool retainMissionSample(int, int bank, int id) { return sampleReady(bank,id); }
+	virtual void releaseMissionSample(int) {}
+	virtual bool retainMissionBank(int, int) { return false; }
+	virtual void releaseMissionBank(int) {}
 	virtual bool playVoice(int, int, int, const float*) { return false; }
 	virtual void positionVoice(int, const float*) {}
 	virtual bool voicePlaying(int) { return false; }
@@ -1049,6 +1086,7 @@ public:
 	const Header& header() const { return m_hdr; }
 	// Returns -1 for the native response and 200 for an explicitly empty rule.
 	bool groupReaction(int handle, Reaction& out) const { return decisionReaction(handle,out,true); }
+	int pedEventTask(int decision, Reaction profile, int event, int relation, bool inCar, uint32_t roll) const;
 	int eventTask(int decision, int event, int relation, bool inCar, uint32_t roll) const;
 	StuntStats stunts{};
 	Groups& groups() { return m_groups; }
@@ -1161,10 +1199,12 @@ public:
 	}
 	const MissionHud& missionHud() const { return m_hud; }
 	const HudVisibility& visibility() const { return m_visibility; }
+	bool ambientSpeechMuted(int actor) const;
 	const TextCommands& textCommands() const { return m_text; }
 	void refreshCamera();
 	void takePhoto();
 	void entityRemoved(Parent kind, int h) {
+		if (kind==Parent::Char && events.customer==h) events.customer=0;
 		if (kind==Parent::Char) for (auto& d:descents) if (d.actor==h) d={};
 		if (kind==Parent::Object && h>0) {
 			if (m_rules.playerCombat.ignoredObject==h) m_rules.playerCombat.ignoredObject=0;
@@ -1190,7 +1230,7 @@ public:
 		if (kind == Parent::Char) {
 			leaveAttractor(h);
 			cancelRun(h);
-			stopSpeech(h);
+			conversationActorRemoved(h);
 		}
 		if (kind == Parent::Object && h > 0)
 			for (auto& a : m_spots) if (a.object == h) clearSpot(a);
@@ -1270,6 +1310,7 @@ public:
 	const ShopItem* ammuItem(int row) const;
 	int ammuPrice(int row) const;
 	struct Dining : Counter {
+		uint8_t attractor=0;
 		Restaurant branch=Outside;
 		uint32_t nextOrder=0;
 		int initialHealth=0;
@@ -1376,6 +1417,14 @@ private:
 	uint32_t nextRand();
 	int findStreamSlot(int id) const;
 
+	static constexpr unsigned ModelCapacity = 16;
+	static_assert(MAX_THREADS <= 32);
+	struct ModelRequest { uint32_t owners; int id, handle; uint8_t wait; bool ready; };
+	ModelRequest m_models[ModelCapacity]{};
+	uint8_t m_nextModel = 0;
+	void releaseModels(Thread&, const int32_t* id = nullptr);
+	void requestModel(Thread&, int id);
+	void serviceModels();
 	Host* m_host = nullptr;
 	FILE* m_file = nullptr;
 	FILE* m_imgFile = nullptr;
@@ -1439,19 +1488,22 @@ private:
 	void advanceSocial(uint32_t ms);
 	bool touchingActors(int first,int second);
 	// CPointRoute snapshots are shared until a script edits its builder.
-	struct RoutePoint {
-		float x,y,z;
-		char anim[24], block[24];
-	};
+	struct RoutePoint { float x,y,z; };
+	struct PatrolClip { char anim[24], block[24]; };
 	struct Route {
-		RoutePoint points[8];
+		static constexpr unsigned Capacity = 8;
+		RoutePoint points[Capacity];
 		uint8_t count, refs;
 		bool fromHost;
 	};
+	struct PatrolRoute : Route { PatrolClip clips[Capacity]; };
 	struct RouteTask {
 		Route* path;
 		float speed;
-		int car, move, mode, style;
+		int car, move, mode;
+		int16_t model;
+		int8_t style;
+		DriveMode driveMode;
 	};
 	struct Follower {
 		RouteTask task;
@@ -1463,7 +1515,7 @@ private:
 	Route* m_routes[2]{};
 	Follower m_followers[8]{};
 	void releaseRoute(Route* path);
-	void extendRoute(bool patrol,const RoutePoint& point);
+	void extendRoute(const RoutePoint& point,const PatrolClip* clip);
 	Follower* follower(int actor);
 	void stopRoute(Follower& r);
 	void routeLeg(Follower& r);
@@ -1482,11 +1534,14 @@ private:
 		bool closed, repeat, fromHost;
 		Task tasks[8];
 	};
+	// Sanny Builder TaskStatus. Vacant is internal to the task pool.
+	enum TaskStage : uint8_t { Queued, Performing, Dormant, Vacant, GroupStage, AttractorStage, Secondary, Finished };
 	struct Run {
 		Cursor stack[MAX_SEQUENCE_DEPTH];
 		int actor;
 		uint32_t started;
 		uint8_t depth;
+		TaskStage stage;
 		const Task& current() const {
 			const Cursor& c = stack[depth - 1];
 			return c.seq->tasks[c.index];
@@ -1519,13 +1574,26 @@ private:
 	bool useAttractor(int actor, Attractor& a, bool there);
 	bool atSpot(int actor, const Attractor& a);
 	void advanceSpots();
-	void runSequence(int actor, Cursor cursor);
+	void runSequence(int actor, Cursor cursor, TaskStage stage=Performing);
+	int scriptTaskStatus(int actor,int command);
+	struct DirectTask {
+		uint16_t command;
+		uint32_t started;
+		int duration;
+	} m_direct[17]{};
+	DirectTask* directTask(int actor) {
+		return actor==1 ? m_direct : actor>=100 && actor<116 ? &m_direct[actor-99] : nullptr;
+	}
 	void advanceGangWar();
 	void advanceEvents();
 	int startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose, int& owner);
 	Param* mapGlobal(Thread& thread, uint16_t offset);
 	static Param* gymGlobal(Thread& thread, uint16_t offset);
 	void finishBrain();
+	bool usingMapAttractor(int actor);
+	void releaseCustomer();
+	void advanceCustomer();
+	void advanceParking(bool enabled);
 	Sequence* m_sequences[24]{};
 	struct Look {
 		int actor, target, ms;
@@ -1553,7 +1621,7 @@ private:
 	void cancelRun(int actor);
 	void submit(Thread& t, int actor, const Task& task);
 	void startTask(int actor, const Task& task);
-	void perform(Thread& thread, int actor, Sequence* s, int first, int last);
+	void perform(Thread& thread, int actor, Sequence* s, int first, int last, TaskStage stage=Performing);
 	void startCurrent(Run& r);
 	bool waiting(const Run& r);
 	void advanceSequences();
@@ -1643,7 +1711,8 @@ private:
 	void advanceMessage(bool big,uint32_t ms);
 	void clearMessage(bool big,const char* key,const int* style);
 	HudVisibility m_visibility{};
-	struct Decision { int handle; Reaction reaction; bool group; };
+	struct Decision { int handle; Reaction reaction; bool group; uint8_t profile; };
+	int decisionProfile(int handle) const;
 	Decision m_decisions[16]{};
 	struct Response {
 		uint16_t handle, task;

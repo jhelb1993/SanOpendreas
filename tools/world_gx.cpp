@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -399,16 +400,79 @@ static Bytes bake(const World &world, const WorldModel &wm, Data data) {
 	return bytes;
 }
 
+// Preserve positive IDE numbers without expanding the resident DWLD tables.
+// IDs index a flat file so a cache miss needs only one four-byte entry.
+static void writeModelIds(const fs::path& root, Data data) {
+	const auto& h = *data.get<WorldHeader>(0);
+	check(h.magic == DS_FOURCC('D','W','L','D') && (h.version == 6 || h.version == 7));
+	auto models = data.get<WorldModel>(h.modelsOffset,h.numModels);
+	std::unordered_map<std::string,uint16_t> names;
+	for (unsigned i=0; i<h.numModels; ++i) names.emplace(name(models[i].name),i);
+	std::vector<WorldId> ids;
+	std::vector<std::array<char,24>> loose;
+	auto readIde = [&](const fs::path& file) {
+		std::ifstream src(file);
+		std::string line;
+		bool objects = false;
+		while (std::getline(src,line)) {
+			std::replace(line.begin(),line.end(),',',' ');
+			char key[25]{};
+			if (std::sscanf(line.c_str(),"%24s",key)!=1 || key[0]=='#') continue;
+			const auto section = name(key);
+			if (section=="end") { objects=false; continue; }
+			if (section=="objs" || section=="tobj" || section=="anim" || section=="weap" || section=="hier") { objects=true; continue; }
+			int id;
+			if (!objects || std::sscanf(line.c_str(),"%d %24s",&id,key)!=2 || id<=0 || id>65535) continue;
+			auto it = names.find(name(key));
+			if (ids.size()<=unsigned(id)) ids.resize(id+1);
+			if (it==names.end()) {
+				if (ids[id].modelPlusOne) continue;
+				check(loose.size()<UINT16_MAX);
+				loose.emplace_back();
+				const auto model = name(key);
+				std::copy(model.begin(),model.end(),loose.back().begin());
+				ids[id] = {0,uint16_t(loose.size())};
+				continue;
+			}
+			ids[id] = {uint16_t(it->second+1),uint16_t(fnv1a(it->first.c_str()))};
+		}
+	};
+	readIde(root/"data/default.ide");
+	std::ifstream gta(root/"data/gta.dat");
+	std::string line;
+	while (std::getline(gta,line)) {
+		char path[256]{};
+		if (std::sscanf(line.c_str()," IDE %255s",path)!=1) continue;
+		std::replace(path,path+std::strlen(path),'\\','/');
+		const auto file = name(path);
+		if (file.rfind("data/maps/",0)==0 && file.find("..")==std::string::npos) readIde(root/file);
+	}
+	const WorldIdHeader header{WORLD_ID_MAGIC, WORLD_ID_VERSION, h.numModels, uint32_t(ids.size())};
+	const auto file = root/"data/world.dids";
+	const auto tmp = file.string()+".tmp";
+	std::ofstream dst(tmp,std::ios::binary);
+	dst.write(reinterpret_cast<const char*>(&header),sizeof header);
+	dst.write(reinterpret_cast<const char*>(ids.data()),ids.size()*sizeof(WorldId));
+	dst.write(reinterpret_cast<const char*>(loose.data()),loose.size()*24);
+	dst.close();
+	if (!dst) throw std::runtime_error("cannot write " + tmp);
+	fs::rename(tmp,file);
+	std::cout << std::count_if(ids.begin(),ids.end(),[](WorldId id){return id.modelPlusOne!=0;})
+	          << " IDE model IDs, " << loose.size() << " loose names\n";
+}
+
 int main(int argc, char **argv) try {
-	if (argc != 3) throw std::runtime_error("usage: world_gx ASSET_ROOT BUDGET_MIB");
+	if (argc != 3) throw std::runtime_error("usage: world_gx ASSET_ROOT BUDGET_MIB|--ids-only");
 	const fs::path root = argv[1], file = root / "data/world.dgx";
+	const auto bytes = readFile(root / "data/world.dwld");
+	writeModelIds(root,{bytes.data(),bytes.size()});
+	if (!std::strcmp(argv[2],"--ids-only")) return 0;
 	auto tmp = file;
 	tmp += ".tmp";
 	fs::remove(tmp);
 	int64_t left = (std::stoll(argv[2]) - 2) * 1024 * 1024;
 	for (const auto &e : fs::recursive_directory_iterator(root))
 		if (e.is_regular_file() && e.path() != file) left -= e.file_size();
-	const auto bytes = readFile(root / "data/world.dwld");
 	World world({bytes.data(), bytes.size()}, root);
 	const auto &h = world.h;
 	auto inst = world.data.get<WorldInstance>(h.instancesOffset, h.numInstances);

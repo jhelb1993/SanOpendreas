@@ -71,10 +71,10 @@ ifeq ($(ASSETS),0)
 nitrofs/.stamp:
 	@mkdir -p nitrofs && touch $@
 else
-nitrofs/data/world.dgx: nitrofs/.stamp $(GX_BAKER) $(wildcard nitrofs/data/world.dwld nitrofs/models/gta3.dspk nitrofs/models/gta_int.dspk)
+nitrofs/data/world.dgx nitrofs/data/world.dids &: nitrofs/.stamp $(GX_BAKER) $(wildcard nitrofs/data/world.dwld nitrofs/models/gta3.dspk nitrofs/models/gta_int.dspk)
 	$(GX_BAKER) nitrofs $(GX_BUDGET)
-NITRO_FILES += nitrofs/data/world.dgx
-stage-sd: nitrofs/data/world.dgx
+NITRO_FILES += nitrofs/data/world.dgx nitrofs/data/world.dids
+stage-sd: nitrofs/data/world.dgx nitrofs/data/world.dids
 nitrofs/.stamp: $(ASSET_DEPS)
 	@$(MAKE) -f tools/portable/Makefile build/asset_build$(HOST_EXE)
 	build/asset_build$(HOST_EXE) --source "$(SOURCE)" --output nitrofs

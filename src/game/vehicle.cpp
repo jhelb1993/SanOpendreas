@@ -1,3 +1,5 @@
+#include "game/contact_log.h"
+#include "game/contact_geometry.h"
 #include "game/particles.h"
 #include "game/vehicle.h"
 
@@ -297,6 +299,7 @@ void linkCarriage(int id,int engine,int number) {
 
 void remove(int id) {
 	if (!get(id)) return;
+	contacts::recent.forget(contacts::car(id));
 	Car& c = g_cars[id];
 	if (c.v.cls == CLS_TRAIN) {
 		for (int child=0; child<MAX; ++child)
@@ -404,6 +407,49 @@ void syncScriptPose(int id) {
 	c.v.asleep=false;
 }
 
+static void clearContacts(Car& c) {
+	contacts::recent.forget(contacts::car(int(&c-g_cars)));
+	auto* v = &c.v;
+	v->numContact = 0;
+	c.numContact = c.driveOnGround = 0;
+	c.impactJ = c.immersion = 0;
+	v->inWater = false;
+	v->skid = 0;
+	for (int i=0;i<NUM_WHEELS;++i) {
+		c.wheelPlaneValid[i] = 0;
+		c.wheelCounts[i] = c.slip[i] = 0;
+		c.skidMark[i] = -1;
+		c.susp[i] = c.frac[i] = fx::ONE;
+		v->susp[i] = 1.f;
+	}
+}
+
+void setArea(int id, int area) {
+	auto* v = get(id);
+	if (!v || !world::validArea(area) || v->area == area) return;
+	v->area = area;
+	clearContacts(g_cars[id]);
+	v->collisionLoad.tick(false);
+	if (v->collisionLoad.mode == scm::CollisionLoad::Request) loadCollision(id,true);
+}
+
+// CAutomobile::Teleport. Keep orientation and motion, discard contact information
+// from the old location before importing the new origin into fixed point.
+void teleportExact(int id, float x, float y, float z) {
+	auto* v = get(id);
+	if (!v) return;
+	auto& c = g_cars[id];
+	v->pos[0]=x; v->pos[1]=y; v->pos[2]=z;
+	v->exactPlacement = !c.placed;
+	clearContacts(c);
+	syncScriptPose(id);
+	if (v->collisionLoad.mode == scm::CollisionLoad::Request) {
+		v->collisionLoad = {};
+		loadCollision(id,true);
+	}
+	if (player::driving() && player::vehicleId()==id) player::syncTripSeat();
+}
+
 void setTurnSpeed(int id, const float* world, bool add) {
 	if (!get(id)) return;
 	Car& c=g_cars[id];
@@ -463,7 +509,7 @@ void setPaint(int id, int paint) {
 	v->paintApplied = true;
 }
 
-void scriptDrive(int id, float x, float y, float speed) {
+void scriptDrive(int id, float x, float y, float speed, scm::DriveMode mode) {
 	Vehicle* v = get(id);
 	if (!v || !v->scriptOwned || v->npcDriver || v->status != STATUS_PHYSICS) return;
 	Car& c = g_cars[id];
@@ -471,9 +517,10 @@ void scriptDrive(int id, float x, float y, float speed) {
 	v->engineOn = !v->mods.engineBroken;
 	v->asleep = false;
 	c.fakePhysics = 0;
+	c.driveMode = mode;
 	c.goalX = x;
 	c.goalY = y;
-	c.goalSpeed = clampf(speed * 0.02f, 0.f, 0.2f);
+	c.goalSpeed = scm::cruiseSpeed(speed);
 }
 
 bool scriptMoving(int id) {
@@ -1033,6 +1080,36 @@ void placeOnRoad(int id,float x,float y,float z,float fx,float fy) {
 	publish(c);
 }
 
+static bool allowedLink(const Vehicle& v,const peddata::PathNode* a,const peddata::PathNode* b);
+
+// Only back out of a genuine stalled drive, never a scripted stop.
+void tryUnstick(int id) {
+	auto* v=get(id);
+	if (!v || !scriptMoving(id) || v->status!=STATUS_PHYSICS || v->cls!=CLS_AUTOMOBILE ||
+	    !g_cars[id].placed || v->linked || v->held() || v->playback || v->temporary.ticks ||
+	    (v->cruiseSet && !v->cruiseLimit) || fabsf(v->speedFwd)>.01f || v->up[2]<.7f ||
+	    !inRange(*v) || !col::available() || player::vehicleId()==id) return;
+	auto behind=[&](float x,float y,float z) {
+		x-=v->pos[0]; y-=v->pos[1];
+		const float d=x*v->fwd[0]+y*v->fwd[1];
+		return d<0 && d>-8.f && fabsf(x*v->right[0]+y*v->right[1])<3.5f && fabsf(z-v->pos[2])<3.f;
+	};
+	if (behind(player::g.x,player::g.y,player::g.z)) return;
+	for (int i=0;i<MAX;++i) {
+		const auto* o=get(i);
+		if (o && o!=v && o->inArea(world::area()) && !o->noCollision && behind(o->pos[0],o->pos[1],o->pos[2])) return;
+	}
+	for (int side=-1;side<=1;++side) {
+		const float a[]={v->pos[0]+side*v->right[0],v->pos[1]+side*v->right[1],v->pos[2]+.3f};
+		const float b[]={a[0]-5*v->fwd[0],a[1]-5*v->fwd[1],a[2]};
+		col::Hit hit{};
+		if (col::castSegment(a,b,hit)) return;
+	}
+	const auto& c=g_cars[id];
+	const float lateral=(c.goalX-v->pos[0])*v->right[0]+(c.goalY-v->pos[1])*v->right[1];
+	v->temporary.set(lateral<0 ? 14 : 13,550);
+}
+
 // CStuckCarCheck::WarpVehicle. Consider only resident roads and keep the
 // search bounded even when a mission supplies a large node count.
 bool recoverOnRoad(int id, int nodes) {
@@ -1040,15 +1117,17 @@ bool recoverOnRoad(int id, int nodes) {
 	if (!v || world::area() || v->held() || v->playback || v->status == STATUS_WRECKED ||
 	    (v->cls != CLS_AUTOMOBILE && v->cls != CLS_BIKE)) return false;
 	Car& c = g_cars[id];
-	if (!c.placed || c.cutscene) return false;
+	if (!c.placed || c.cutscene || v->linked || !v->inArea(world::area())) return false;
 	RoadCandidate nearest[8];
 	const int count=nearbyRoads(v->pos,60.f,nearest,nodes>8 ? 8 : nodes);
 	for (int i = 0; i < count; ++i) {
 		const auto* a = peddata::roadNode(nearest[i].index);
+		if (!roadOpen(a) || (v->avoidTransitions && zones::cityAt(v->pos[0],v->pos[1],v->pos[2])!=
+		    zones::cityAt(roadX(a),roadY(a),peddata::nodeZ(a)))) continue;
 		float best = -2.f, fx = 0, fy = 0;
 		for (int k = 0; k < a->numLinks; ++k) {
 			const auto* b = peddata::roadNode(peddata::roadLink(a, k));
-			if (!roadOpen(b)) continue;
+			if (!allowedLink(*v,a,b)) continue;
 			const float dx = roadX(b) - roadX(a), dy = roadY(b) - roadY(a);
 			const float len = sqrtf(dx*dx + dy*dy);
 			if (len < 1.f || fabsf(peddata::nodeZ(b) - peddata::nodeZ(a)) > .5f * len) continue;
@@ -1075,6 +1154,8 @@ bool recoverOnRoad(int id, int nodes) {
 		}
 		if (!clear) continue;
 		placeOnRoad(id,x,y,z,fx,fy);
+		v->temporary={};
+		c.route={};
 		c.roadTo = nearest[i].index;
 		return true;
 	}
@@ -1150,8 +1231,10 @@ void avoidTransitions(int id,bool enabled) {
 static bool allowedLink(const Vehicle& v,const peddata::PathNode* a,const peddata::PathNode* b) {
 	if (!roadOpen(b)) return false;
 	if (!v.avoidTransitions) return true;
-	return zones::cityAt(roadX(a),roadY(a),peddata::nodeZ(a))==
-	       zones::cityAt(roadX(b),roadY(b),peddata::nodeZ(b));
+	if (!a) return false;
+	const int city=zones::cityAt(v.pos[0],v.pos[1],v.pos[2]);
+	return city==zones::cityAt(roadX(a),roadY(a),peddata::nodeZ(a)) &&
+	       city==zones::cityAt(roadX(b),roadY(b),peddata::nodeZ(b));
 }
 
 static int chooseRoad(Car& c, int from, int at) {
@@ -1171,11 +1254,11 @@ static int chooseRoad(Car& c, int from, int at) {
 
 // CCarCtrl::JoinCarWithRoadSystem. Reuse traffic links without giving
 // population management ownership of a mission car or its driver.
-bool approachRoad(int id, float destX, float destY, float& x, float& y) {
+bool approachRoad(int id, float destX, float destY, float& x, float& y, float cutoff) {
 	const auto* v = get(id);
-	if (!v || !v->directSet) return false;
+	if (!v) return false;
 	const float dx = destX-v->pos[0], dy = destY-v->pos[1];
-	const float d2 = dx*dx+dy*dy, cutoff = v->directDistance;
+	const float d2 = dx*dx+dy*dy;
 	if (d2 <= cutoff*cutoff) return false;
 	// Pick a loaded forward link only at waypoint boundaries. A dead end
 	// falls back to direct steering instead of repeatedly visiting a node.
@@ -1256,20 +1339,64 @@ static void nextRoad(Car& c) {
 	c.roadNext = -1;
 }
 
-int blockingCar(int id) {
-	const auto* v=get(id);
-	if (!v) return -1;
+// The script query and CCarCtrl must agree about the closest obstacle.
+static int laneObstacle(const Vehicle& v,float& gap,float& side,bool& opposing) {
 	int best=-1;
-	float gap=12.f,side=0;
 	for (int i=0;i<MAX;++i) {
 		const auto* other=get(i);
-		if (!other || i==id || !g_cars[i].placed || other->hidden || other->noCollision ||
-		    !other->inArea(world::area())) continue;
-		bool opposing;
-		if (trafficLaneCandidate(v->pos,v->fwd,v->right,other->pos) &&
-		    scm::inLane(v->pos,v->fwd,v->right,other->pos,other->fwd,gap,side,opposing)) best=i;
+		if (!other || other==&v || !g_cars[i].placed || other->hidden || other->noCollision ||
+		    !world::shareArea(v.area,other->area)) continue;
+		const auto* m=vehmdl::get(other->model);
+		const float length=m ? fmaxf(m->bmax[1],-m->bmin[1]) : 0.f;
+		if (length<=2.75f && !trafficLaneCandidate(v.pos,v.fwd,v.right,other->pos)) continue;
+		bool oncoming;
+		if (!scm::inLane(v.pos,v.fwd,v.right,other->pos,other->fwd,gap,side,oncoming,length)) continue;
+		best=i;
+		opposing=oncoming;
 	}
 	return best;
+}
+
+int blockingCar(int id) {
+	const auto* v=get(id);
+	if (!v || v->hidden || !v->inArea(world::area()) || !g_cars[id].placed) return -1;
+	float gap=12.f,side=0;
+	bool opposing=false;
+	return laneObstacle(*v,gap,side,opposing);
+}
+
+// Bounded local bypass. Only pass a stopped car when a clear shoulder
+// exists. Check both edges of the path against resident world collision.
+bool passingPoint(int id,int obstacle,float& x,float& y) {
+	const auto* v=get(id);
+	const auto* b=get(obstacle);
+	if (!v || !b || fabsf(b->speedFwd)>.015f || !inRange(*v) || !col::available()) return false;
+	const float dx=b->pos[0]-v->pos[0], dy=b->pos[1]-v->pos[1];
+	const float along=dx*v->fwd[0]+dy*v->fwd[1];
+	if (along<4.f) return false;
+	const float side=dx*v->right[0]+dy*v->right[1];
+	float shift=side>0 ? -4.f : 4.f;
+	for (int attempt=0;attempt<2;++attempt,shift=-shift) {
+		if (fabsf(shift-side)<3.5f) continue;
+		const float tx=b->pos[0]+(shift-side)*v->right[0]-2.f*v->fwd[0];
+		const float ty=b->pos[1]+(shift-side)*v->right[1]-2.f*v->fwd[1];
+		bool clear=true;
+		for (int i=0;i<MAX && clear;++i) {
+			const auto* o=get(i);
+			if (!o || o==v || o==b || o->hidden || o->noCollision || !world::shareArea(v->area,o->area)) continue;
+			const float ox=o->pos[0]-tx,oy=o->pos[1]-ty;
+			if (fabsf(ox*v->right[0]+oy*v->right[1])<3.f &&
+			    fabsf(ox*v->fwd[0]+oy*v->fwd[1])<10.f && fabsf(o->pos[2]-v->pos[2])<3.f) clear=false;
+		}
+		for (int edge=-1;edge<=1 && clear;edge+=2) {
+			const float a[]={v->pos[0]+edge*v->right[0],v->pos[1]+edge*v->right[1],v->pos[2]+.4f};
+			const float end[]={tx+edge*v->right[0],ty+edge*v->right[1],a[2]};
+			col::Hit hit{};
+			clear=!col::castSegment(a,end,hit);
+		}
+		if (clear) { x=tx; y=ty; return true; }
+	}
+	return false;
 }
 
 static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
@@ -1284,31 +1411,57 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	float gap = 100.0f, obstacleSide = 0.f;
 	const Vehicle* leader=nullptr;
 	const int mode = v.drivingStyle;
-	for (const Car& other : g_cars) {
-		if (&other == &c || other.v.status == STATUS_FREE || !other.v.inArea(0) || !other.placed) continue;
-		bool opposing;
-		if (trafficLaneCandidate(v.pos,v.fwd,v.right,other.v.pos) &&
-		    scm::inLane(v.pos,v.fwd,v.right,other.v.pos,other.v.fwd,gap,obstacleSide,opposing))
-			leader = v.convoy && other.v.convoy && !opposing ? &other.v : nullptr;
-	}
+	bool opposing=false;
+	const auto* obstacle=get(laneObstacle(v,gap,obstacleSide,opposing));
+	if (obstacle && v.convoy && obstacle->convoy && !opposing) leader=obstacle;
 	const float dist = sqrtf(tx * tx + ty * ty);
 	// CCarCtrl driving modes. The DS graph has no traffic signal phases.
 	if (mode == 3 && !leader) gap = 100.f;
 	if (mode == 6 && peds::inDrivingLane(v)) gap = 0;
 	const bool avoid = !leader && (mode == 2 || mode == 5 || mode == 6);
-	const float stop = leader ? 6.f : mode == 1 ? 4.f : avoid ? 3.f : 7.f;
-	if (avoid && gap < 12.f && gap > stop) {
-		const float correction = (obstacleSide > 0 ? -1.f : 1.f) * (12.f - gap) * .055f;
+	const bool passing=v.scriptDriver && c.driveMode==scm::DriveMode::Passing;
+	// CAutomobile squares steering input. Use the full lock while
+	// leaving the lane so the nose clears the stopped vehicle in time.
+	if (passing) c.pad.steer=trafficSteer(angle*2.5f,1.f);
+	const float stop = leader ? 6.f : (passing || mode==1) ? 4.f : avoid ? 3.f : 7.f;
+	if (!passing && avoid && gap < 12.f && gap > stop) {
+		// 073B grants permission to pass. Never mirror the whole route.
+		float side=obstacleSide>0 ? -1.f : 1.f;
+		if (v.lane.against && !opposing) {
+			bool clear=true;
+			for (const auto& o:g_cars) {
+				if (&o==&c || &o.v==obstacle || !o.placed || o.v.status==STATUS_FREE || o.v.hidden ||
+				    o.v.noCollision || !world::shareArea(v.area,o.v.area) || fabsf(o.v.pos[2]-v.pos[2])>3.f) continue;
+				const float x=o.v.pos[0]-v.pos[0],y=o.v.pos[1]-v.pos[1];
+				const float ahead=x*v.fwd[0]+y*v.fwd[1],across=x*v.right[0]+y*v.right[1];
+				if (ahead>-6.f && ahead<32.f && across<-.5f && across>-6.f) { clear=false; break; }
+			}
+			if (clear && obstacleSide>-.5f) side=v.lane.scale(true);
+			else if (!clear && side<0) side=0;
+		} else if (side<0) side=0;
+		const float correction=side*(12.f-gap)*.055f;
 		c.pad.steer = trafficSteer(c.pad.steer + correction, .8f);
 	}
 	float cruise = v.mods.engineBroken ? 0.f : v.scriptDriver ? c.goalSpeed : 0.09f;
-	// Match the preceding convoy car near a ten metre gap.
-	if (leader && gap<18.f) cruise=fminf(cruise,fmaxf(0.f,leader->speedFwd+(gap-10.f)*.02f));
-	if (v.cruiseSet) cruise = fminf(cruise, v.cruiseLimit);
-	const float turnSpeed = v.scriptDriver ? fminf(dist * 0.017f, cruise / (1.f + fabsf(angle))) :
-	                        dist < 14.0f ? 0.09f - 0.055f * fminf(corner, 1.0f) : 0.09f;
+	if (v.cruiseSet && !v.mods.engineBroken)
+		cruise=v.scriptDriver ? fminf(cruise,v.cruiseLimit) : v.cruiseLimit;
+	if (obstacle && gap<30.f && !passing) {
+		const float projected=opposing ? 0.f : obstacle->moveSpeed[0]*v.fwd[0]+obstacle->moveSpeed[1]*v.fwd[1];
+		cruise=scm::followingSpeed(cruise,gap,stop,v.speedFwd,projected,mode,leader!=nullptr);
+	}
+	float turnSpeed;
+	if (v.scriptDriver) {
+		const bool race=c.driveMode==scm::DriveMode::Racing;
+		const float approach=dist*(race ? .035f : .017f);
+		turnSpeed=fminf(approach,cruise/(1.f+fabsf(angle)*(race ? .55f : 1.f)));
+	} else turnSpeed=dist<14.f ? cruise*(1.f-.61f*fminf(corner,1.f)) : cruise;
 	const float targetSpeed = trafficTarget(gap, stop, turnSpeed, cruise);
-	if (!cruise || trafficBrake(gap, stop, v.speedFwd, physics ? targetSpeed + 0.01f : FLT_MAX)) {
+	// Ease off as the car reaches cruise. A fixed throttle and a wide
+	// braking dead band otherwise overshoot low speed orders repeatedly.
+	if (physics && v.cruiseSet)
+		c.pad.accel=clampf((targetSpeed-v.speedFwd)*22.f,0.f,.35f);
+	const float tolerance=v.cruiseSet ? .002f : .01f;
+	if (!cruise || trafficBrake(gap, stop, v.speedFwd, physics ? targetSpeed+tolerance : FLT_MAX)) {
 		c.pad.accel = 0.0f;
 		if ((v.scriptDriver || !cruise) && v.speedFwd <= 0.02f) c.pad.handbrake = true;
 		else c.pad.brake = gap < 4.0f ? 0.8f : 0.2f;
@@ -1321,13 +1474,37 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	const float sn = sinf(h), cs = cosf(h);
 	v.fwd[0] = -sn; v.fwd[1] = cs;
 	v.right[0] = cs; v.right[1] = sn;
-	v.pos[0] += v.fwd[0] * speed;
-	v.pos[1] += v.fwd[1] * speed;
+	v.pos[0] += v.fwd[0] * speed * (50.f/60.f);
+	v.pos[1] += v.fwd[1] * speed * (50.f/60.f);
 	v.moveSpeed[0] = v.fwd[0] * speed;
 	v.moveSpeed[1] = v.fwd[1] * speed;
 	v.moveSpeed[2] = 0.0f;
 	v.speedFwd = speed;
 	v.skid = 0.0f;
+	pull(c);
+}
+
+// Outside the nearby collision window, temporary actions still have
+// to advance the pose. Keep signed velocity so reverse turns work.
+static void distantAction(Car& c) {
+	auto& v=c.v;
+	const bool stop=c.pad.handbrake || v.mods.engineBroken;
+	const float limit=v.cruiseSet ? v.cruiseLimit : .2f;
+	const float desired=stop ? 0.f : c.pad.brake ? -fminf(.085f,limit) : c.pad.accel*limit;
+	const float speed=trafficSignedAdvance(v.speedFwd,desired-v.speedFwd,stop ? .012f : .005f);
+	const float turn=c.pad.steer*clampf(speed*.32f,-.035f,.035f);
+	const float h=heading(v)-turn, sn=sinf(h),cs=cosf(h);
+	v.right[0]=cs; v.right[1]=sn;
+	v.fwd[0]=-sn; v.fwd[1]=cs;
+	v.speedFwd=speed;
+	for (int k=0;k<2;++k) {
+		v.moveSpeed[k]=v.fwd[k]*speed;
+		v.pos[k]+=v.moveSpeed[k]*(50.f/60.f);
+	}
+	if (v.cls==CLS_PLANE) {
+		v.moveSpeed[2]=c.pad.pitch*fabsf(speed)*.3f;
+		v.pos[2]+=v.moveSpeed[2]*(50.f/60.f);
+	} else v.moveSpeed[2]=0;
 	pull(c);
 }
 
@@ -1372,13 +1549,19 @@ static void driveTraffic(Car& c, bool physics) {
 	}
 	const peddata::PathNode* a = peddata::roadNode(c.roadFrom);
 	const peddata::PathNode* b = peddata::roadNode(c.roadTo);
-	if (!roadOpen(a) || !roadOpen(b)) {
+	if (!roadOpen(a) || !allowedLink(v,a,b)) {
+		if (roadOpen(a) && v.avoidTransitions) {
+			const int to=chooseRoad(c,-1,c.roadFrom);
+			if (to>=0) { c.roadTo=to; c.roadNext=-1; }
+		}
 		c.pad = {};
 		c.pad.handbrake = true;
 		return;
 	}
 	if (!c.route.segment(*a, *b)) { nextRoad(c); return; }
-	float tx = c.route.targetX - v.pos[0], ty = c.route.targetY - v.pos[1];
+	const float shift=v.lane.scale()-1.f;
+	float tx=c.route.targetX+shift*c.route.laneX-v.pos[0];
+	float ty=c.route.targetY+shift*c.route.laneY-v.pos[1];
 	const float distance2 = tx * tx + ty * ty;
 	if (distance2 < 9.0f) { nextRoad(c); return; }
 	if (!roadOpen(peddata::roadNode(c.roadNext))) c.roadNext = (int16_t)chooseRoad(c, c.roadFrom, c.roadTo);
@@ -1387,36 +1570,49 @@ static void driveTraffic(Car& c, bool physics) {
 }
 
 void step() {
+	const int area = world::area();
+	// Street traffic remains outside. Do not integrate an indoor car until
+	// the new collision window has caught up with the player.
+	if (area) {
+		if (col::available() && col::nearPending()) return;
+		bool any = false;
+		for (const auto& c : g_cars) {
+			if (c.v.status != STATUS_FREE && c.placed && c.v.inArea(area)) { any = true; break; }
+		}
+		if (!any) return;
+	}
 	const u32 t0 = timing::ticks();
 	uint16_t awake = 0;
 	for (int i = 0; i < MAX; i++) {
 		Car& c = g_cars[i];
 		Vehicle& v = c.v;
-		if (v.status == STATUS_FREE || !v.inArea(0) || !c.placed || v.playback || v.linked || v.held()) continue;
-		if (c.anchored) continue;
+		if (v.status == STATUS_FREE || !v.inArea(area) || !c.placed || v.playback || v.linked || v.held()) continue;
+		if (c.anchored || (area && (v.cls == CLS_TRAIN || (v.npcDriver && !v.scriptDriver)))) continue;
 		const bool remote = player::vehicleId() == i;   // driven / remote-controlled: always simulated
 		if (v.scriptFlight && !remote && v.status != STATUS_WRECKED) {
 			c.rotorAngle += c.rotorSpeed * 6;
 			if (c.rotorAngle > fx::fromFloat(6.2831853f)) c.rotorAngle -= fx::fromFloat(6.2831853f);
 			continue;
 		}
-		if (v.noCollision && v.cls!=CLS_TRAIN) {
-			physStep(c);
-			++awake;
-			continue;
-		}
 		if (v.temporary.ticks && !remote && (v.scriptDriver || v.npcDriver)) {
 			v.temporary.controls(c.pad,v.speedFwd);
 			v.asleep=false;
 			c.fakePhysics=0;
-			if (inRange(v) && col::available()) { physStep(c); ++awake; }
+			if (v.noCollision || (inRange(v) && col::available())) { physStep(c); ++awake; }
+			else distantAction(c);
 			v.temporary.tick();
 			continue;
 		}
+		if (v.noCollision && v.cls!=CLS_TRAIN && !v.scriptDriver && !v.npcDriver) {
+			physStep(c);
+			++awake;
+			continue;
+		}
 		if (v.scriptDriver && !remote) {
-			const bool physics = inRange(v) && col::available();
+			const bool physics = v.noCollision || (inRange(v) && col::available());
 			const float dx = c.goalX - v.pos[0], dy = c.goalY - v.pos[1];
-			if (c.goalSpeed > 0.f && dx * dx + dy * dy > 4.f) {
+			const float radius=scm::arrivalRadius(c.driveMode);
+			if (c.goalSpeed > 0.f && dx * dx + dy * dy > radius*radius) {
 				steerTo(c, physics, dx, dy, 0.f);
 			} else {
 				c.goalSpeed = 0.f;
@@ -1436,7 +1632,7 @@ void step() {
 			c.pad.handbrake = true;
 			if (v.speedFwd > 0.02f) c.pad.brake = 1.0f;
 		} else if (v.npcDriver) {
-			const bool physics = inRange(v) && col::available();
+			const bool physics = v.noCollision || (inRange(v) && col::available());
 #ifdef GTASADS_ASMTEST
 			const u32 start = timing::ticks();
 #endif
@@ -1448,7 +1644,7 @@ void step() {
 #endif
 			if (!v.npcDriver || !physics) continue;
 		}
-		if (!remote && v.cls != CLS_TRAIN && (!inRange(v) || !col::available())) continue;
+		if (!remote && !v.noCollision && v.cls != CLS_TRAIN && (!inRange(v) || !col::available())) continue;
 		if (v.asleep && !remote) continue;
 		physStep(c);
 		awake++;
@@ -1465,7 +1661,7 @@ void step() {
 			Car& A = g_cars[a];
 			Car& B = g_cars[b];
 			if (A.v.status == STATUS_FREE || B.v.status == STATUS_FREE || !A.placed || !B.placed) continue;
-			if (!A.v.inArea(0) || !B.v.inArea(0)) continue;
+			if (!A.v.inArea(area) || !B.v.inArea(area)) continue;
 			if (A.v.noCollision || B.v.noCollision || A.v.playback || B.v.playback || A.v.linked || B.v.linked || A.v.held() || B.v.held()) continue;
 			if (A.v.cls == CLS_TRAIN && B.v.cls == CLS_TRAIN) continue;
 			if (A.v.asleep && B.v.asleep) continue;
@@ -1490,7 +1686,7 @@ void step() {
 #endif
 	// debris (CObject flying panels): gravity, tumble, bounce on the ground
 	for (Debris& d : s_debris) {
-		if (!d.used) continue;
+		if (area || !d.used) continue;
 		const float dt = 1.0f / 60.0f;
 		d.life -= dt;
 		if (d.life <= 0.0f || !vehmdl::ready(d.model)) { d.used = false; continue; }
@@ -1763,9 +1959,23 @@ static bool groundReady(const Vehicle& v) {
 	return col::groundAt(v.pos[0], v.pos[1], v.pos[2] + 1.5f, v.pos[2] - 4.0f, h);
 }
 
+static bool collisionPending(Vehicle& v) {
+	if (v.playback || v.status == STATUS_WRECKED || !v.inArea(world::area()) ||
+	    v.cls == CLS_TRAIN || v.cls == CLS_BOAT) return false;
+	if (col::inWindow(v.pos[0],v.pos[1]) && groundReady(v)) return false;
+	return col::entityPending(v.pos[0],v.pos[1],v.pos[2],v.collisionLoad.ticket);
+}
+
+void loadCollision(int id, bool enabled) {
+	auto* v = get(id);
+	if (!v || (enabled && v->collisionLoad.frames)) return;
+	v->collisionLoad.begin(enabled,enabled);
+	if (enabled && !collisionPending(*v)) v->collisionLoad.tick(false);
+}
+
 bool waitingForCollision(int id) {
 	const auto* v = get(id);
-	if (!v || v->playback || v->status == STATUS_WRECKED) return false;
+	if (!v || !v->inArea(world::area()) || v->playback || v->status == STATUS_WRECKED) return false;
 	if (v->collisionLoad.mode != scm::CollisionLoad::Normal) return v->collisionLoad.frames != 0;
 	// A normal spawn can already be waiting before the first SCM flag change.
 	return !g_cars[id].placed && col::pendingAt(v->pos[0], v->pos[1]) && !groundReady(*v);
@@ -1819,13 +2029,21 @@ void advanceCutsceneWheels(int id, float distMoved) {
 }
 
 void updateInterior() {
-	for (auto& c : g_cars) {
-		if (c.v.status == STATUS_FREE || !c.v.inArea(world::area())) continue;
-		vehmdl::update();
-		for (auto& pending : g_cars)
-			if (pending.v.status != STATUS_FREE && pending.v.inArea(world::area()) &&
-			    !pending.placed && vehmdl::ready(pending.v.model)) setupFromModel(pending);
-		break;
+	const int area = world::area();
+	bool serviced = false;
+	for (int i=0; i<MAX; ++i) {
+		auto& c = g_cars[i];
+		auto& v = c.v;
+		if (v.status == STATUS_FREE) continue;
+		if (v.collisionLoad.frames) v.collisionLoad.tick(collisionPending(v));
+		if (!v.inArea(area)) continue;
+		if (!serviced) { vehmdl::update(); serviced = true; }
+		if (c.placed || v.collisionLoad.frames) continue;
+		const Model* m = vehmdl::get(v.model);
+		if (!m || m->state == STATE_FAILED) { remove(i); continue; }
+		if (m->state == STATE_READY && (v.exactPlacement || v.noCollision ||
+		    v.collisionLoad.mode != scm::CollisionLoad::Normal || !col::nearPending() ||
+		    groundReady(v) || ++c.placeWait > 240)) setupFromModel(c);
 	}
 }
 
@@ -1939,9 +2157,8 @@ void update() {
 		}
 		active++;
 		traffic += v.npcDriver;
+		if (v.collisionLoad.frames) v.collisionLoad.tick(collisionPending(v));
 		if (!v.inArea(0)) continue;
-		if (v.collisionLoad.frames)
-			v.collisionLoad.tick(!v.playback && col::pendingAt(v.pos[0], v.pos[1]) && !groundReady(v));
 		if (!c.placed) {
 			const Model* m = vehmdl::get(v.model);
 			if (!m || m->state == STATE_FAILED) { hud::log("\x1b[33mveh #%d: model failed\x1b[39m", i); remove(i); continue; }
@@ -1950,7 +2167,7 @@ void update() {
 			// (invisible, not enterable) for as long as anything streamed
 			// Distant traffic already has a road height and follows its route kinematically.
 			const bool bypass = v.collisionLoad.mode != scm::CollisionLoad::Normal && !v.collisionLoad.frames;
-			if (m->state == STATE_READY && (bypass || v.exactPlacement || v.noCollision || v.playback || v.linked || v.scriptFlight || ((v.npcDriver || v.scriptDriver) && !inRange(v)) || !col::nearPending() ||
+			if (!v.collisionLoad.frames && m->state == STATE_READY && (bypass || v.exactPlacement || v.noCollision || v.playback || v.linked || v.scriptFlight || ((v.npcDriver || v.scriptDriver) && !inRange(v)) || !col::nearPending() ||
 			    groundReady(v) || (++c.placeWait > 240 && !inRange(v))))
 				setupFromModel(c);
 			continue;
@@ -1999,12 +2216,9 @@ void update() {
 	s_stats.skids = (uint16_t)skid::active();
 }
 
-// Ped vs the vehicle bodies: box in vehicle space, horizontal push.
-// Same expanded body box as pushPed, including its resolved boundary.
-// Test the lower body against the footprint in vehicle coordinates.
-// Actors beside a door or on the roof do not count as trapped.
+// Intersect the vertical line above the feet with the oriented body.
 bool underCar(float x,float y,float z) {
-	const float point[]={x,y,z+.25f};
+	const float point[]={x,y,z};
 	for (const auto& c:g_cars) {
 		const auto& v=c.v;
 		if (v.status==STATUS_FREE || !c.placed || v.hidden || v.noCollision ||
@@ -2013,33 +2227,33 @@ bool underCar(float x,float y,float z) {
 		if (!m || fabsf(v.pos[2]-z)>2.5f || z>=v.pos[2]) continue;
 		float local[3];
 		toLocal(v,point,local);
-		if (local[0]<m->bmin[0] || local[0]>m->bmax[0] ||
-		    local[1]<m->bmin[1] || local[1]>m->bmax[1]) continue;
-		if (local[2]>=m->bmin[2]-.4f && local[2]<=m->bmax[2]+.4f) return true;
+		const float up[]={v.right[2],v.fwd[2],v.up[2]};
+		if (contacts::trapped(local,up,m->bmin,m->bmax)) return true;
 	}
 	return false;
 }
 
+// pedVehicleCandidate uses these contiguous blocks in pushPed.
 static_assert(offsetof(Vehicle, right) == offsetof(Vehicle, pos) + 12 &&
               offsetof(Vehicle, fwd) == offsetof(Vehicle, pos) + 24 &&
               offsetof(Model, bmax) == offsetof(Model, bmin) + 12);
 
-bool touchesPed(int id, float x, float y, float z, float radius) {
-	const Vehicle* v = get(id);
+bool touchesPed(int id, float x, float y, float footZ, bool prone) {
+	const auto* v=get(id);
 	if (!v || v->noCollision || !v->inArea(world::area()) || !g_cars[id].placed) return false;
-	const Model* m = vehmdl::get(v->model);
+	const auto* m=vehmdl::get(v->model);
 	if (!m) return false;
-	const float w[] = {x, y, z};
-	const float r = radius + .01f;
-	if (!pedVehicleCandidate(v->pos, m->bmin, w, r)) return false;
-	float l[3];
-	toLocal(*v, w, l);
-	return l[2] >= m->bmin[2] - .3f && l[2] <= m->bmax[2] + .2f &&
-	       l[0] >= m->bmin[0] - r && l[0] <= m->bmax[0] + r &&
-	       l[1] >= m->bmin[1] - r && l[1] <= m->bmax[1] + r;
+	const float foot[]={x,y,footZ};
+	float axes[3][3], box[6];
+	memcpy(axes[0],v->right,sizeof axes[0]);
+	memcpy(axes[1],v->fwd,sizeof axes[1]);
+	memcpy(axes[2],v->up,sizeof axes[2]);
+	memcpy(box,m->bmin,sizeof m->bmin);
+	memcpy(box+3,m->bmax,sizeof m->bmax);
+	return contacts::capsuleBox(foot,prone,v->pos,axes,box,col::PED_RADIUS+.01f);
 }
 
-bool pushPed(float& x, float& y, float z, float r, int skip, PedHit* hit) {
+bool pushPed(float& x, float& y, float z, float r, int skip, PedHit* hit, int body) {
 	bool touched = false;
 	if (hit) hit->id = -1;
 	for (int i = 0; i < MAX; i++) {
@@ -2055,6 +2269,7 @@ bool pushPed(float& x, float& y, float z, float r, int skip, PedHit* hit) {
 		if (l[2] < m->bmin[2] - 0.3f || l[2] > m->bmax[2] + 0.2f) continue;
 		const float x0 = m->bmin[0] - r, x1 = m->bmax[0] + r, y0 = m->bmin[1] - r, y1 = m->bmax[1] + r;
 		if (l[0] <= x0 || l[0] >= x1 || l[1] <= y0 || l[1] >= y1) continue;
+		contacts::recent.record(body,contacts::car(i));
 		const float px[4] = { x0 - l[0], x1 - l[0], y0 - l[1], y1 - l[1] };
 		int best = 0;
 		for (int k = 1; k < 4; k++)
@@ -2635,6 +2850,8 @@ bool preloadTrafficStep() {
 }
 
 void init() {
+	static_assert(MAX == contacts::Cars);
+	contacts::recent = {};
 	removeAll();
 	vehmdl::init();
 	s_trafficFrame = 0;

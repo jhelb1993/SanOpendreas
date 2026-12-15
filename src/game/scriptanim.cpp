@@ -129,6 +129,7 @@ float Track::command(int op, const char* name, float value) {
 	if (op == 0x062E) return state && (float)state->task == value && !state->finished ? 1 : 7;
 	if (!name) return 0;
 	const uint32_t hash = sa_hash::fnv1a(name);
+	if (op == 0x0611 && face && face->hash == hash) return 1;
 	State* layer = upper && upper->hash == hash ? upper : state;
 	if (!layer || layer->hash != hash) return 0;
 	auto& s = *layer;

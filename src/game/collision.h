@@ -49,6 +49,9 @@ bool initIndex();
 bool initStep();
 bool available();
 // Once per in-game frame, before the player moves.
+bool hasRecord(uint16_t model);
+int nearbyRadius(uint16_t model, const int32_t* pos, int x, int y, int z);
+bool prefetchModel(uint16_t model, bool entity = false);
 void update(float x, float y, float z);
 void resetScene();
 void resetForNewGame();
@@ -61,7 +64,9 @@ bool pending();
 void invalidateObjects();
 bool buildingInBox(const float* lo,const float* hi);
 bool nearPending();
-// A remote entity cannot wait for records outside the active near list.
+// Local probes never schedule I/O. Explicit script requests also cover remote points.
+bool inWindow(float x, float y);
+bool entityPending(float x, float y, float z, uint16_t& ticket);
 bool pendingAt(float x, float y);
 
 // First front-facing hit from a to b (SA world).
@@ -70,7 +75,7 @@ bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings=tr
 bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit, int ignoredObject = 0);
 // Sphere at (x, y, z) radius r vs walls (faces with |n.z| < 0.6), boxes and
 // spheres: (x, y) is pushed out horizontally. True if anything was touched.
-bool pushSphere(float& x, float& y, float z, float r, int ignoredObject = 0);
+bool pushSphere(float& x, float& y, float z, float r, int ignoredObject = 0, int body = -1);
 // Vehicle body spheres (CCollision::ProcessColModels, reduced): sphere at c
 // radius r vs every near face (front side), box and sphere. `out` = the 3D
 // displacement (m) that resolves the overlap (its direction is the contact
@@ -81,7 +86,7 @@ bool sphereContact(const float c[3], float r, float out[3], uint8_t& surface);
 // (1/128 m). t = 16.16 fraction, p = hit point (cu), n = world normal (4.12).
 struct HitCu { int32_t t; int32_t p[3]; int32_t n[3]; uint8_t surface, light; uint16_t model, object; };
 bool castSegmentCu(const int32_t a[3], const int32_t b[3], HitCu& hit, bool buildings=true, bool objects=true, int ignoredObject = 0);
-bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface);
+bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface, int body = -1);
 // Restricts the following queries to the near instances overlapping the
 // world box [lo, hi] (cu) until unfocus(): one broad phase per vehicle step
 // instead of one per wheel line / body sphere.

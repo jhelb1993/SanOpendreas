@@ -5,7 +5,10 @@
 namespace entryexits {
 
 struct Entry {
-	float entrance[3], entranceAngle, range[2], unused, exit[3], exitAngle;
+	float entrance[3], entranceAngle, range[2];
+	// Reuse the unused DENX float after loading. Keep the IPL flags for reset.
+	union { float unused; uint16_t runtimeFlags; };
+	float exit[3], exitAngle;
 	uint16_t flags;
 	int16_t area;
 	char name[8];
@@ -24,7 +27,7 @@ void resetScriptFlags();
 void disableAll(bool disabled);
 int nearest(float x, float y, float radius);
 int destinationArea(int index);
-bool entranceOnLevel(int index,int area,float& x,float& y);
+bool blipPosition(int index, int area, float& x, float& y);
 int playerEntry();
 float limitExitCamera(float distance);
 void setPlayerEntry(int index);

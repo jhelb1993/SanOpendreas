@@ -5,6 +5,7 @@
 // the original lose their m; ApplyTurnForce divides by m_fTurnMass, which
 // becomes `kTurn` = m / turnMass on a per-mass impulse). Floats only at the
 // edges: spawn, publish() for the rest of the game, damage bookkeeping.
+#include "game/contact_log.h"
 #include <stddef.h>
 #include <initializer_list>
 #include <math.h>
@@ -926,7 +927,7 @@ static void collideWorld(Car& c) {
 		int32_t wc[3], disp[3];
 		cuOf(c, rel, wc);
 		uint8_t surf;
-		if (!col::sphereContactCu(wc, c.sphR[s] >> 17, disp, surf)) return;
+		if (!col::sphereContactCu(wc, c.sphR[s] >> 17, disp, surf, contacts::car(int(&c-g_cars)))) return;
 		V n = { fromCu(disp[0]), fromCu(disp[1]), fromCu(disp[2]) };
 		const V D = n;
 		if (!normalise(n)) return;
@@ -1065,6 +1066,7 @@ static bool railContact(const Car& car, const Car& train, V delta, q margin, Rai
 static void collideTrain(Car& car, const Car& train, V delta) {
 	RailContact hit;
 	if (!railContact(car, train, delta, 0, hit)) return;
+	contacts::recent.record(contacts::car(int(&car-g_cars)),contacts::car(int(&train-g_cars)));
 	const V correction = hit.normal * hit.depth;
 	for (int k = 0; k < 3; ++k) car.pos[k] += correction[k];
 	const V cw = rot(car, car.com);
@@ -1085,7 +1087,8 @@ bool carsTouching(int first,int second) {
 	const auto& a=g_cars[first];
 	const auto& b=g_cars[second];
 	if (!a.placed || !b.placed || a.v.noCollision || b.v.noCollision ||
-	    (a.v.area!=b.v.area && a.v.area!=13 && b.v.area!=13)) return false;
+	    !world::shareArea(a.v.area,b.v.area)) return false;
+	if (contacts::recent.hit(contacts::car(first),contacts::car(second))) return true;
 	V delta;
 	if (!vehPairDelta(a.pos, b.pos, F(32), &delta)) return false;
 	RailContact hit;
@@ -1123,6 +1126,7 @@ void physPair(Car& A, Car& B) {
 	V cwA{}, cwB{};
 	auto resolve = [&](V n, q depth, V pa) {
 		if (!prepared) {
+			contacts::recent.record(contacts::car(int(&A-g_cars)),contacts::car(int(&B-g_cars)));
 			// SET_CAR_HEAVY affects contact response without changing handling.cfg.
 			const float ma = A.h.mass * (A.v.heavy ? 2.f : 1.f);
 			const float mb = B.h.mass * (B.v.heavy ? 2.f : 1.f);

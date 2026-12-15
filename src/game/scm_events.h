@@ -47,6 +47,8 @@ struct WorldEvents {
 	uint32_t started = 0, nextPiece = 0, nextBrain = 0;
 	int brainThread = -1, owner = 0, script = -1;
 	int pairThread = -1, pairOwner = 0;
+	int parkingLevel=-1, customer=0;
+	uint32_t nextParking=0, nextCustomer=0;
 	bool object = false, borrowed = false;
 
 	void reset() {
@@ -58,7 +60,9 @@ struct WorldEvents {
 		if (!indexed) memset(done, 0, sizeof done);
 		jumping = vehicle = brainThread = pairThread = -1;
 		owner = pairOwner = 0;
-		nextPiece = nextBrain = 0;
+		nextPiece = nextBrain = nextParking = nextCustomer = 0;
+		parkingLevel=-1;
+		customer=0;
 	}
 	static int fixed(float f) {
 		if (!(f >= -4095 && f <= 4095)) return 0;
@@ -131,13 +135,27 @@ struct WorldEvents {
 			if (names[i].attractor == attractor && !strcmp(names[i].key,key)) return names[i].id;
 		return -1;
 	}
+	// CStreaming object brains for the static placements we can safely run.
+	const Brain* shop(int model, float distance2) const {
+		if (model>-14 || model<-23) return nullptr;
+		const int id=model<=-21 ? 9 : 8;
+		for (int i=0;i<brainCount;++i) {
+			const auto& b=brains[i];
+			if (b.object && !b.disabled && b.model==model && b.id==id && distance2<=b.radius*b.radius)
+				return &b;
+		}
+		return nullptr;
+	}
 	void allocate(int id, int model, int priority, bool obj, float radius, int group) {
-		if (id < 0 || model < -32768 || model > 32767 || !(radius > 0)) return;
+		if (id < 0 || model < -32768 || model > 32767 || !(radius > 0) || !isfinite(radius)) return;
 		int i = 0;
 		while (i < brainCount && (brains[i].object != obj || brains[i].model != model || brains[i].id != id)) ++i;
 		if (i == 48) return;
 		if (i == brainCount) ++brainCount;
-		brains[i] = {(int16_t)model,(int16_t)group,id,priority,radius,obj,false};
+		bool disabled=false;
+		if (obj) for (int j=0;j<brainCount;++j)
+			if (brains[j].object && brains[j].group==group && brains[j].disabled) disabled=true;
+		brains[i] = {(int16_t)model,(int16_t)group,id,priority,radius,obj,disabled};
 	}
 };
 }

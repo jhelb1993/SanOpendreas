@@ -5,6 +5,7 @@
 #include "platform/entry_source.h"
 #include <cassert>
 #include <cstring>
+#include <cmath>
 
 namespace scm_host {
 const scm::WorldRules& rules() { static const scm::WorldRules defaults{}; return defaults; }
@@ -22,8 +23,9 @@ int completed() { return 2; }
 bool entryAllowed(const char*, float, float) { return false; }
 }
 namespace entry_source {
+static entryexits::Entry rows[5]{};
 bool load(entryexits::Entry*& out, uint16_t& count) {
-	static entryexits::Entry rows[5]{};
+	memset(rows, 0, sizeof rows);
 	for (int i = 0; i < 3; ++i) {
 		auto& e = rows[i];
 		strcpy(e.name, "fdpiza");
@@ -57,6 +59,7 @@ int main() {
 	assert(init());
 	assert(nearest(50, 0, 50) == 0 && nearest(51, 0, 50) == 1);
 	assert(nearest(0, 0, -1) == -1 && nearest(0, 5, 4) == -1);
+	assert(nearest(NAN, 0, 10) == -1 && nearest(0, 0, INFINITY) == -1);
 	assert(destinationArea(1) == 5 && destinationArea(2) == 0 && destinationArea(-1) == -1);
 	char name[8];
 	float pos[4];
@@ -82,6 +85,14 @@ int main() {
 	assert(playerEntry() == 1 && !skyColour());
 	world::current = 5;
 	assert(skyColour() == 13);
+	float x = 211, y = 12;
+	assert(blipPosition(1, 5, x, y) && x == 211 && y == 12);
+	assert(!blipPosition(0, 5, x, y)); // same interior, different shop
+	assert(!blipPosition(1, 2, x, y) && !blipPosition(-1, 0, x, y));
+	assert(blipPosition(1, 0, x, y) && x == 100 && y == 0);
+	setPlayerEntry(0);
+	describe(playerEntry(), name, pos);
+	assert(pos[0] == 0 && blipPosition(0, 5, x, y) && !blipPosition(1, 5, x, y));
 	world::current = 0;
 	setPlayerEntry(-1);
 	player::g.x = 0;
@@ -89,12 +100,22 @@ int main() {
 	setGroupWarp(2.f, 0.f, 2.f, true);
 	assert(groupWarpEnabled(0) && !groupWarpEnabled(1) && !groupWarpEnabled(2));
 	setGroupWarp(150.f, 0.f, 50.f, true);
-	assert(groupWarpEnabled(1) && groupWarpEnabled(2));
+	assert(groupWarpEnabled(1) && !groupWarpEnabled(2)); // tie picks one
+	setGroupWarp(152.f, 0.f, 60.f, true);
+	assert(groupWarpEnabled(2));
 	setGroupWarp(100.f, 0.f, 1.f, false);
 	assert(groupWarpEnabled(0) && !groupWarpEnabled(1) && groupWarpEnabled(2));
 	assert(!groupWarpEnabled(-1) && !groupWarpEnabled(3));
 	clearGroupWarps();
 	assert(!groupWarpEnabled(0) && !groupWarpEnabled(2));
+	setNamedFlag("FdPiZa", 256 | 512, true);
+	assert(groupWarpEnabled(1));
+	assert((entry_source::rows[1].runtimeFlags & 768) == 768);
+	setFlag(1, 512, false);
+	assert(!(entry_source::rows[1].runtimeFlags & 512));
+	assert(groupWarpEnabled(1));
+	resetScriptFlags();
+	assert(!groupWarpEnabled(1) && !entry_source::rows[1].runtimeFlags);
 	setScriptEnabled("FDPIZA", false);
 	setMissionEntrance("fdpiza", 100.f, 0);
 	assert(!marker(m));

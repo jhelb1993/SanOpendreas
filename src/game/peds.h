@@ -22,7 +22,7 @@
 // per model (game/pedmodel); poses are evaluated only for drawn peds, less
 // often far away.
 namespace scriptanim { struct Track; }
-namespace scm { struct Attitudes; enum class Reaction : uint8_t; struct Animation; }
+namespace scm { struct FireRegion; struct Attitudes; enum class Reaction : uint8_t; struct Animation; }
 
 namespace veh { struct Vehicle; }
 
@@ -102,6 +102,7 @@ int count();
 int spawnNear(float x, float y, float z, int modelId = -1);   // a random / given model on the nearest path
 // Script-owned 3D mission NPCs (pinned against random despawn)
 int spawnScriptPed(int modelId, float x, float y, float z);
+void clearAmbientSphere(const scm::FireRegion& region);
 void clearAmbientArea(const float* lo, const float* hi);
 void removeScriptPed(int idx, bool releaseOnly = false);
 constexpr int DRIVER_SEAT = 3; // internal, outside the three SCM passenger indices
@@ -111,6 +112,7 @@ void setScriptPassenger(int idx, int vehicle, int seat);
 int spawnReadyScriptPed(int modelId, float x, float y, float z);
 bool getScriptPed(int idx, float& x, float& y, float& z, float& heading, float& health);
 void setScriptPedPos(int idx, float x, float y, float z);
+void resetScriptMotion(int idx);
 void setScriptPedHeading(int idx, float heading);
 void setScriptPedHealth(int idx, float hp);
 void setScriptPedWeapon(int idx, int weaponType);
@@ -136,7 +138,7 @@ void setScannerMask(int idx, uint8_t blocked);
 void setScriptRules(int idx, scm::EntityRules rules);
 int scriptEvent(int idx);
 void setScriptReaction(int idx, int decision, scm::Reaction reaction);
-void setScriptPedGoal(int idx, float x, float y, float z, int mode, bool path);
+void setScriptPedGoal(int idx, float x, float y, float z, int mode, bool path, float radius = .4f);
 void freezeScriptPed(int idx, bool frozen);
 void mountScriptPed(int idx, bool attached);
 void scriptFlee(int idx, float x, float y);
@@ -149,6 +151,9 @@ float scriptLift(int idx);
 void scriptVelocity(int idx,float* out);
 void setScriptVelocity(int idx,const float* velocity);
 bool scriptStopped(int idx);
+bool playingClip(int idx, const char* name);
+bool scriptWandering(int idx);
+bool scriptAttacking(int idx);
 bool scriptWalking(int idx);
 bool shooting(int idx);
 bool scriptAim(int idx, float x, float y, float z, bool fire, int target=-1,

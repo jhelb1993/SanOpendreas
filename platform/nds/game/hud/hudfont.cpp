@@ -332,7 +332,12 @@ void printScript(const scm::TextDraw& line, const char* source, int fade) {
 			subfb::rectBlend((int)px - 2, y, (int)(justify ? maxWidth : width) + 4, height, subfb::rgb(0,0,0), alpha / 2);
 		for (const u8* p = start; p < end; ++p) {
 			if (*p == '~' && end - p >= 3 && p[2] == '~') {
-				codeColor((char)p[1], r, g, b);
+				const char code = p[1] >= 'A' && p[1] <= 'Z' ? p[1] + 32 : p[1];
+				if (code == 's') { r = s.colour.r; g = s.colour.g; b = s.colour.b; }
+				else if (code == 'h') {
+					auto brighten = [](int c) { return c > 170 ? 255 : c + c / 2; };
+					r = brighten(r); g = brighten(g); b = brighten(b);
+				} else codeColor(code, r, g, b);
 				p += 2;
 				continue;
 			}

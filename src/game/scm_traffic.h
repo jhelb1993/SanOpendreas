@@ -6,14 +6,44 @@
 
 namespace scm {
 
+// CTaskComplexCarDriveToPoint. Independent of CAutoPilot's traffic style.
+enum class DriveMode : uint8_t { Normal, Accurate, Straightline, Racing, Passing };
+constexpr float arrivalRadius(DriveMode mode) {
+	return mode==DriveMode::Accurate ? .6f : mode==DriveMode::Racing ? 3.f : 2.f;
+}
+
+// DS speeds in metres per 1/50 s step. Keep a bounded top speed
+// even when a script supplies a PC highway speed.
+constexpr float maxCruise=20.f;
+inline float cruiseSpeed(float metresPerSecond) {
+	return fminf(maxCruise,fmaxf(0.f,metresPerSecond))*.02f;
+}
+
+// CCarCtrl::SlowCarDownForOtherCar. Reduce the target before the
+// emergency stopping gap. Speed error matters more than absolute speed.
+inline float followingSpeed(float cruise,float gap,float stop,float own,float other,int mode,bool convoy) {
+	if (gap<=stop) return 0.f;
+	other=fmaxf(0.f,other);
+	const float closing=fmaxf(0.f,own-other);
+	if (convoy) {
+		const float spacing=8.f+fmaxf(0.f,own)*25.f;
+		return fminf(cruise,fmaxf(0.f,other+(gap-spacing)*.015f));
+	}
+	const float margin=gap-stop;
+	const float headway=mode==1 ? .035f : mode==2 || mode==5 || mode==6 ? .045f : .021f;
+	return fminf(cruise,fmaxf(0.f,other+margin*headway-closing*.35f));
+}
+
 // CAutoPilot temporary controls. Count simulation ticks, independently of
 // the mission thread, so a WAIT cannot leave the driver stuck in reverse.
 struct TempDrive {
 	uint32_t ticks;
 	uint8_t action;
+	uint16_t phase;
 	void set(int id,int ms) {
 		if (id<=0 || id==2 || id>23 || !ms) { *this={}; return; }
 		action=id;
+		phase=0;
 		ticks=ms<0 ? UINT32_MAX : uint32_t((int64_t(ms)*60+999)/1000);
 	}
 	template<class Pad> void controls(Pad& pad,float speed) const {
@@ -28,34 +58,48 @@ struct TempDrive {
 			pad.brake=1;
 			pad.steer=action==13 ? -1 : action==14 ? 1 : 0;
 			break;
-		case 4: case 5: case 6: case 20: case 21:
+		case 4: case 5: case 6:
 			pad.handbrake=true;
-			pad.steer=action==6 ? 0 : action==4 || action==20 ? -1 : 1;
+			pad.steer=action==6 ? 0 : action==4 ? -1 : 1;
 			break;
+		case 10: case 11: case 20: case 21: {
+			const int side=action==10 || action==20 ? -1 : 1;
+			pad.steer=phase<18 ? side : phase<36 ? -side : 0;
+			if (action>=20 && phase>=18) {
+				pad.handbrake=true;
+				if (speed>.02f) pad.brake=1;
+			} else pad.accel=1;
+			break;
+		}
 		default:
 			pad.accel=1;
-			if (action==7 || action==10 || action==17) pad.steer=-1;
-			if (action==8 || action==11 || action==18) pad.steer=1;
+			if (action==7 || action==17) pad.steer=-1;
+			if (action==8 || action==18) pad.steer=1;
 			if (action==15) pad.pitch=1;
 			if (action==23) pad.steer=steer;
 			break;
 		}
 	}
 	void tick() {
-		if (ticks && ticks!=UINT32_MAX && !--ticks) action=0;
+		if (ticks && phase<UINT16_MAX) ++phase;
+		if (ticks && ticks!=UINT32_MAX && !--ticks) *this={};
 	}
 };
 
 // Longitudinal clearance used by both steering and GET_CAR_BLOCKING_CAR.
 inline bool inLane(const float* p,const float* f,const float* right,const float* other,
-                   const float* direction,float& gap,float& side,bool& opposing) {
+                   const float* direction,float& gap,float& side,bool& opposing,float halfLength=0.f) {
 	if (fabsf(p[2]-other[2])>3.f) return false;
 	const float dx=other[0]-p[0],dy=other[1]-p[1];
 	const float ahead=dx*f[0]+dy*f[1];
 	if (ahead<=0 || ahead>=gap) return false;
 	opposing=f[0]*direction[0]+f[1]*direction[1]<-.75f;
 	const float lateral=dx*right[0]+dy*right[1];
-	if (fabsf(lateral)>=(opposing ? 2.3f : 3.2f)) return false;
+	// A long vehicle across the road may occupy our lane even if its
+	// centre is in the next lane. Keep the parallel lane threshold.
+	const float cross=fabsf(right[0]*direction[0]+right[1]*direction[1]);
+	const float width=fmaxf(opposing ? 2.3f : 3.2f,1.f+halfLength*cross);
+	if (fabsf(lateral)>=width) return false;
 	gap=ahead; side=lateral;
 	return true;
 }
@@ -71,13 +115,34 @@ struct LanePolicy {
 		if (enabled) mode = requested;
 		else if (mode == requested) mode = Normal;
 	}
-	float scale() const {
+	float scale(bool passing=false) const {
 		const float offset = mode == Fast ? 0.8f : mode == Slow ? 1.65f : 1.f;
-		return against ? -offset : offset;
+		return against && passing ? -offset : offset;
 	}
 };
 
 enum class Escort : uint8_t { Left, Right, Rear, Front };
+
+// eCarMission, road orders which reuse an existing destination.
+constexpr bool coordinateMission(int m) {
+	return m==8 || m==9 || (m>=12 && m<=14) || m==33 ||
+	       m==45 || m==46 || m==49 || m==50;
+}
+constexpr bool parkingMission(int m) { return m==45 || m==46 || m==49 || m==50; }
+constexpr bool planeMission(int m) {
+	return m==22 || (m>=35 && m<=37) || m==57 || m==59 || m==62 || m==63;
+}
+constexpr bool heliMission(int m) {
+	return m==20 || m==23 || (m>=38 && m<=42) || m==47 || m==48 || m==51 || m==56 || m==58;
+}
+constexpr bool formationMission(int m) {
+	return (m>=27 && m<=32) || m==52 || m==53 || (m>=65 && m<=68);
+}
+constexpr Escort formationSide(int m) {
+	if (m==28) return Escort::Front;
+	if (m==27 || m==52 || m==53) return Escort::Rear;
+	return Escort(m>=65 ? m-65 : m-29);
+}
 
 struct EscortGoal {
 	float x, y, speed;
@@ -97,10 +162,43 @@ inline EscortGoal escortGoal(Escort side, const float* follower, const float* po
 	const float speed = fmaxf(0.f, speedFwd * 50.f);
 	// Slow down when ahead instead of turning back across the convoy.
 	if (behind < -2.f && behind > -15.f && lateral < 5.f) return {x, y, 0.f};
-	if (speed < .25f) return {x, y, dx*dx + dy*dy <= 4.f ? 0.f : 10.f};
-	const float aim = fminf(12.f, 4.f + speed);
+	if (speed < .25f) {
+		const float d2=dx*dx+dy*dy;
+		return {x,y,d2<=4.f ? 0.f : fminf(10.f,sqrtf(d2))};
+	}
+	// Shorten the look-ahead when out of line to avoid cutting a bend.
+	const float aim=fmaxf(3.f,fminf(12.f,4.f+speed)-lateral*.6f);
 	const float desired = speed + behind * .8f + fminf(2.f, lateral * .5f);
 	return {x + forward[0] * aim, y + forward[1] * aim, fminf(10.f, fmaxf(0.f, desired))};
+}
+
+// CBoat::ProcessControl. A tangent plus radial correction keeps the
+// steering point on a moving orbit even if both origins initially match.
+inline EscortGoal boatGoal(const float* from,const float* pos,bool circle,float speed) {
+	const float dx=from[0]-pos[0],dy=from[1]-pos[1];
+	const float d=sqrtf(dx*dx+dy*dy);
+	const float x=d>.01f ? dx/d : 1.f,y=d>.01f ? dy/d : 0.f;
+	if (!circle) return {pos[0]+5*x,pos[1]+5*y,d>7 ? speed : 0.f};
+	return {pos[0]+16*x-10*y,pos[1]+16*y+10*x,speed};
+}
+
+// CCarCtrl pursuit steering. Velocity is in metres per 1/50 s tick.
+// Aim further ahead on approach and reduce prediction near the target.
+inline EscortGoal pursuitGoal(int mission,const float* from,const float* pos,const float* fwd,
+                              const float* velocity,float speed) {
+	const float dx=pos[0]-from[0],dy=pos[1]-from[1];
+	const float d2=dx*dx+dy*dy;
+	const bool far=mission==2 || mission==4 || mission==15 || mission==17 || mission==43;
+	const bool block=mission==4 || mission==5 || mission==17 || mission==18 || mission==26;
+	const bool approach=mission==43 || mission==44;
+	const float ticks=fminf(far ? 50.f : 25.f,d2*.125f);
+	float ahead=block ? 6.f : 0.f;
+	if (mission==26 && dx*fwd[0]+dy*fwd[1]<-6.f) ahead=-4.f;
+	if (mission==24 || mission==25) speed=fminf(speed,3.f);
+	if (approach) speed=d2<=36.f ? 0.f : fminf(speed,(d2-36.f)*.08f);
+	if (block && d2<100.f && fabsf(dx*fwd[0]+dy*fwd[1]+ahead)<2.f &&
+	    fabsf(dx*fwd[1]-dy*fwd[0])<2.f) speed=0.f;
+	return {pos[0]+velocity[0]*ticks+ahead*fwd[0],pos[1]+velocity[1]*ticks+ahead*fwd[1],speed};
 }
 
 // A scripted route must not depend on random draws made by other cars.
@@ -240,6 +338,46 @@ struct TrafficRules {
 	static bool emergencyModel(int model) {
 		return model == 407 || model == 416 || model == 427 || model == 490 ||
 		       model == 528 || model == 523 || model == 601 || (model >= 596 && model <= 599);
+	}
+};
+
+// Snapshot the appropriate loaded group once per 09B2, without pinning slots.
+// The rejected entries retain their weight for all ten draws.
+struct LoadedCarChoices {
+	static constexpr int Capacity = 4;
+	struct Choice { uint16_t model; int8_t cls; uint8_t weight; };
+	Choice cars[Capacity];
+	unsigned count = 0, total = 0, retiring = 0;
+	bool normalOnly;
+
+	explicit LoadedCarChoices(bool normal) : normalOnly(normal) {}
+	void add(int model, int cls, int weight, bool phaseOut) {
+		// Normal, poor family, rich family and motorbike.
+		if (normalOnly && cls != 0 && cls != 1 && cls != 2 && cls != 8) return;
+		if (model < 0 || model > UINT16_MAX || weight <= 0 || weight > 255 || count >= Capacity) return;
+		for (unsigned i = 0; i < count; ++i) if (cars[i].model == model) return;
+		if (phaseOut) retiring |= 1u << count;
+		cars[count++] = {uint16_t(model), int8_t(cls), uint8_t(weight)};
+		total += weight;
+	}
+
+	// CLoadedCarGroup::PickRandomCar. Scale the VM's 15-bit draw as
+	// CGeneral::GetRandomNumberInRange does, including the original tie rule.
+	template<class Random>
+	int pick(const TrafficRules& traffic, Random random, int& cls) const {
+		cls = -1;
+		if (!total) return -1;
+		for (int attempt = 0; attempt < 10; ++attempt) {
+			unsigned ticket = (random() * total) >> 15;
+			for (unsigned i = 0; i < count; ++i) {
+				const auto& car = cars[i];
+				if (ticket > car.weight) { ticket -= car.weight; continue; }
+				if ((retiring & (1u << i)) || traffic.blocked(car.model)) break;
+				cls = car.cls;
+				return car.model;
+			}
+		}
+		return -1;
 	}
 };
 

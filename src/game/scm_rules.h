@@ -78,12 +78,15 @@ struct EntityRules {
 struct CollisionLoad {
 	enum Mode : uint8_t { Normal, Skip, Request } mode;
 	uint8_t frames;
+	uint16_t ticket;
 	void begin(bool enabled, bool pending) {
+		ticket = 0;
 		mode = enabled ? Request : Skip;
 		frames = enabled && pending ? 240 : 0;
 	}
 	void tick(bool pending) {
 		if (frames) frames = pending ? frames - 1 : 0;
+		if (!frames) ticket = 0;
 	}
 };
 
@@ -99,7 +102,7 @@ struct Combat {
 	uint8_t accuracy, rate, skill, style, moves;
 	bool hideWeapon, protectedInCar, noDuck;
 	bool bleeding, dropWeapon, upperOnly, signalAfterKill, jetpack;
-	bool persistDrops, fastReload;
+	bool persistDrops, fastReload, noCollision;
 	bool vest, priority, dieInCar, drugged, wanted, informCustom;
 	uint8_t informCount;
 	float informRadius;
@@ -107,6 +110,12 @@ struct Combat {
 		if (!drugged) return 0;
 		const int phase=tick&127;
 		return (phase<64 ? phase-32 : 96-phase)*.009f;
+	}
+	// A stored zero means the actor has no scripted override.
+	float hitChance(float base) const {
+		if (!accuracy) return base;
+		const float adjusted = base * (accuracy-1) * .02f;
+		return adjusted > 1.f ? 1.f : adjusted;
 	}
 	static uint8_t percent(int n) { return n<0 ? 1 : n>100 ? 101 : n+1; }
 	int delay(int fallback) const {
@@ -136,7 +145,7 @@ struct CarGenerator {
 	int16_t modelId, prim, sec;
 	uint16_t minDelay, maxDelay;
 	uint8_t alarmChance, lockChance;
-	bool forceSpawn, owned;
+	bool forceSpawn, owned, parkingLot;
 	char plate[9];
 };
 
@@ -225,7 +234,7 @@ struct ActorStep {
 // ScriptPed owns this state even when its world model streams out.
 struct ActorState {
 	Inventory inventory;
-	bool dropped;
+	bool dropped, stay;
 	float tiltX,tiltY;
 	Combat combat;
 	float armour, range, followRange;

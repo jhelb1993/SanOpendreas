@@ -1,3 +1,4 @@
+#include "game/contact_geometry.h"
 #include "game/particles.h"
 #include "game/text/key.h"
 #include "../../engine/hash.h"
@@ -7,6 +8,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <new>
+#include <initializer_list>
 #include <stdlib.h>
 #include <string.h>
 
@@ -152,7 +154,60 @@ bool Vm::allocStorage(uint32_t globalBytes, bool needPages) {
 	return true;
 }
 
+// CStreaming requests are shared by script threads. One bit per owner
+// keeps repeated REQUEST_MODEL loops from growing the backend refcount.
+void Vm::releaseModels(Thread& t, const int32_t* id) {
+	const uint32_t owner = 1u << (&t - m_threads);
+	for (auto& r : m_models) {
+		if (!(r.owners & owner) || (id && *id != r.id)) continue;
+		r.owners &= ~owner;
+		if (!r.owners && r.handle >= 0 && m_host) m_host->releaseModel(r.id,r.handle);
+	}
+}
+
+void Vm::requestModel(Thread& t, int id) {
+	if (!m_host) return;
+	const uint32_t owner = 1u << (&t - m_threads);
+	ModelRequest* free = nullptr;
+	for (auto& r : m_models) {
+		if (!r.owners) { if (!free) free = &r; continue; }
+		if (r.id == id) { r.owners |= owner; return; }
+	}
+	if (free) *free = {owner,id,Host::ModelBusy,0,false};
+}
+
+void Vm::serviceModels() {
+	if (!m_host) return;
+	// Start at most one new request per tick. Rotate past saturated pools
+	// so a pending vehicle cannot prevent a ped or building from loading.
+	bool started = false;
+	const unsigned first = m_nextModel;
+	for (unsigned k=0; k<ModelCapacity; ++k) {
+		const unsigned i = (first+k) % ModelCapacity;
+		auto& r = m_models[i];
+		if (!r.owners) continue;
+		if (r.handle == Host::ModelBusy && !started) {
+			r.handle = m_host->requestModel(r.id);
+			m_nextModel = (i+1) % ModelCapacity;
+			started = true;
+		}
+		const auto state = r.handle == Host::ModelBusy ? Host::Pending :
+		                   r.handle < 0 ? Host::Failed : m_host->modelState(r.id,r.handle);
+		r.ready = state == Host::Ready;
+		if (r.ready) { r.wait = 0; continue; }
+		// Never spin on missing assets or an exhausted DS pool. A timeout
+		// ends the barrier, but never makes HAS_MODEL_LOADED succeed.
+		if (state == Host::Failed || ++r.wait >= 180) {
+			if (r.handle >= 0) m_host->releaseModel(r.id,r.handle);
+			r.owners = 0;
+		}
+	}
+}
+
 void Vm::releaseLocals(Thread& t) {
+	if (t.sceneTicket && m_host) m_host->cancelScene(t.sceneTicket);
+	t.sceneTicket = 0;
+	releaseModels(t);
 	if (t.locals) m_hud.release(t.locals, t.localCount * sizeof(Param));
 	if (t.recording) {
 		clearSequence(sequence(t.recording));
@@ -1092,6 +1147,7 @@ int Vm::startMission(uint16_t missionId) {
 	if (!off || off >= m_hdr.fileSize) return -1;
 	leaveServices();
 	finishBrain();
+	advanceParking(false);
 	return startThread(off, off, "mission", true);
 }
 
@@ -1128,6 +1184,38 @@ int Vm::eventTask(int decision, int event, int relation, bool inCar, uint32_t ro
 		if (r.handle != decision || r.event != event || !(r.modes & (inCar ? 1 : 2))) continue;
 		choice -= r.weights[relation];
 		if (choice < 0) return r.task;
+	}
+	return 200;
+}
+
+// CDecisionMakerTypesFileLoader installs the eight shared ped profiles
+// before the mission-specific files. Preserve that identity across copies.
+int Vm::decisionProfile(int handle) const {
+	if (handle>=65536 && handle<=65543) return handle-65536;
+	for (const auto& d:m_decisions) if (handle && d.handle==handle) return d.profile;
+	return -1;
+}
+
+int Vm::pedEventTask(int decision, Reaction profile, int event, int relation, bool inCar, uint32_t roll) const {
+	if (!decision || (unsigned)relation>=4) return -1;
+	const int custom=eventTask(decision,event,relation,inCar,roll);
+	if (custom>=0) return custom;
+	const int id=decisionProfile(decision);
+	if (id<0) return profile==Reaction::Passive ? 200 : -1;
+	if (id==6) return 200;
+	struct DecisionRow { uint16_t task; uint8_t event, modes, weight[4]; };
+#include "game/scm_decisions.inc"
+	const unsigned mode=inCar ? 1 : 2;
+	int total=0;
+	for (int i=offsets[id];i<offsets[id+1];++i) {
+		const auto& r=rows[i];
+		if (r.event==event && (r.modes&mode)) total+=r.weight[relation];
+	}
+	if (!total) return -1;
+	int choice=roll%total;
+	for (int i=offsets[id];i<offsets[id+1];++i) {
+		const auto& r=rows[i];
+		if (r.event==event && (r.modes&mode) && (choice-=r.weight[relation])<0) return r.task;
 	}
 	return 200;
 }
@@ -1212,23 +1300,34 @@ void Vm::releaseRoute(Route* path) {
 	else free(path);
 }
 
-void Vm::extendRoute(bool patrol,const RoutePoint& point) {
-	auto*& path=m_routes[patrol];
-	if (path && path->count>=8) return;
+void Vm::extendRoute(const RoutePoint& point,const PatrolClip* clip) {
+	// CPointRoute contains positions only. Keep animation labels off the
+	// common path, including copies held by active tasks and sequences.
+	auto*& path=m_routes[clip != nullptr];
+	if (path && path->count>=Route::Capacity) return;
 	if (!path || path->refs>1) {
-		void* data=m_host ? m_host->allocBytes(sizeof(Route)) : nullptr;
+		const auto size=clip ? sizeof(PatrolRoute) : sizeof(Route);
+		void* data=m_host ? m_host->allocBytes(size) : nullptr;
 		const bool managed=data!=nullptr;
 #ifndef ARM9
-		if (!data) data=malloc(sizeof(Route));
+		if (!data) data=malloc(size);
 #endif
 		if (!data) return;
-		auto* copy=new (data) Route{};
-		if (path) *copy=*path;
+		Route* copy;
+		if (clip) {
+			auto* patrol=new (data) PatrolRoute{};
+			if (path) *patrol=*static_cast<const PatrolRoute*>(path);
+			copy=patrol;
+		} else {
+			copy=new (data) Route{};
+			if (path) *copy=*path;
+		}
 		copy->fromHost=managed;
 		copy->refs=1;
 		releaseRoute(path);
 		path=copy;
 	}
+	if (clip) static_cast<PatrolRoute*>(path)->clips[path->count]=*clip;
 	path->points[path->count++]=point;
 }
 
@@ -1247,7 +1346,9 @@ void Vm::stopRoute(Follower& r) {
 
 void Vm::routeLeg(Follower& r) {
 	const auto& p=r.task.path->points[r.index];
-	if (r.task.car) m_host->taskDrive(r.actor,r.task.car,p.x,p.y,p.z,r.task.speed);
+	if (r.op==0x07E7)
+		m_host->driveTo(r.actor,r.task.car,p.x,p.y,p.z,r.task.speed,r.task.driveMode,r.task.model,r.task.style);
+	else if (r.task.car) m_host->taskDrive(r.actor,r.task.car,p.x,p.y,p.z,r.task.speed);
 	else m_host->taskWalk(r.actor,p.x,p.y,p.z,r.task.move,r.op,-1);
 }
 
@@ -1272,10 +1373,12 @@ void Vm::advanceRoutes() {
 				stopRoute(r);
 				continue;
 			}
-			if (r.op==0x0817 && p.anim[0] && strcmp(p.anim,"NULL") && strcmp(p.anim,"null")) {
+			const auto* labels = r.op==0x0817 ?
+			    &static_cast<const PatrolRoute*>(r.task.path)->clips[r.index] : nullptr;
+			if (labels && labels->anim[0] && !eqNoCase(labels->anim,"NULL")) {
 				Animation clip{"","",r.op,-1,8,false,true,true,false,false,false};
-				strcpy(clip.name,p.anim);
-				strcpy(clip.block,p.block);
+				strcpy(clip.name,labels->anim);
+				strcpy(clip.block,labels->block);
 				m_host->playAnimation(r.actor,clip);
 				r.animating=true;
 				continue;
@@ -1296,7 +1399,7 @@ void Vm::advanceRoutes() {
 
 bool Host::sees(int actor,const float* target,bool front) {
 	float eye[3];
-	if (!actorVisible(actor) || isCharDead(actor) || charArea(actor)!=objectArea() ||
+	if (!actorVisible(actor) || isCharDead(actor) || !world::visibleInArea(charArea(actor),objectArea()) ||
 	    !getCharPos(actor,eye[0],eye[1],eye[2])) return false;
 	eye[2]+=1.5f;
 	const float x=target[0]-eye[0], y=target[1]-eye[1], z=target[2]-eye[2], range=sightRange(actor);
@@ -1324,7 +1427,7 @@ bool Host::onScreen(bool object,int h,bool photo) {
 		}
 		radius=.5f*fabsf(o->scale)*sqrtf(sum);
 	} else {
-		if (!actorVisible(h) || charArea(h)!=objectArea() || !getCharPos(h,p[0],p[1],p[2])) return false;
+		if (!actorVisible(h) || !world::visibleInArea(charArea(h),objectArea()) || !getCharPos(h,p[0],p[1],p[2])) return false;
 		p[2]+=isCharDead(h) ? .25f : .9f;
 	}
 	// Aim at the centre. Exclude the photographed object's own collision.
@@ -1355,6 +1458,7 @@ void Vm::resetSequences() {
 	if (m_host) m_host->releaseMounts();
 	for (auto& g : m_looks) if (g.op) clearLook(g.actor);
 	for (auto& r : m_runs) r = {};
+	for (auto& task : m_direct) task = {};
 	for (auto& t : m_threads) { t.recording = 0; t.nextMove = 0; }
 	for (auto* s : m_sequences) if (s) clearSequence(s);
 }
@@ -1386,6 +1490,7 @@ Vm::Run* Vm::running(int actor) {
 }
 
 void Vm::cancelRun(int actor) {
+	if (auto* d=directTask(actor)) *d={};
 	for (auto& a : m_spots) if (a.object && a.actor == actor) clearSpot(a);
 	cancelSocial(actor);
 	if (auto* r=follower(actor)) stopRoute(*r);
@@ -1403,6 +1508,74 @@ void Vm::cancelRun(int actor) {
 	}
 }
 
+// CPedScriptedTaskRecord::GetStatus. Query live tasks, including
+// secondary layers that can outlive the primary command.
+int Vm::scriptTaskStatus(int actor,int command) {
+	if (!m_host || actor<=0) return Finished;
+	const auto* run=running(actor);
+	const auto* d=directTask(actor);
+	if (command==-1) {
+		if (run) return run->stage;
+		if (d && d->command) {
+			const int status=scriptTaskStatus(actor,d->command);
+			if (status!=Finished) return status;
+		}
+		if (lookFor(actor) || speechSlot(actor)>=0) return Performing;
+		for (int op : {0x0A1A,0x0967})
+			if (m_host->animationCommand(actor,0x062E,nullptr,op)==1) return Secondary;
+		return Finished;
+	}
+	if (command==0x0618 || command==0x07A0 || command==0x087D)
+		return run && (command!=0x087D || run->stage==GroupStage) ? run->stage : Finished;
+	if (command==0x074C || command==0x08A0) {
+		for (const auto& a : m_spots)
+			if (a.actor==actor && a.used && (command==0x08A0)==bool(a.object))
+				return a.arrived ? AttractorStage : Performing;
+		return Finished;
+	}
+	if (command==0x05B9 || command==0x05BA) {
+		if (run && run->current().op==command) return waiting(*run) ? Performing : Finished;
+		return d && d->command==command && m_host->doesCharExist(actor) && !m_host->isCharDead(actor) &&
+		       (d->duration<0 || m_timeMs-d->started<(uint32_t)d->duration) ? Performing : Finished;
+	}
+	if (command==0x05E2 && run && run->current().op==command) return waiting(*run) ? Performing : Finished;
+	if (command==0x0A1A || command==0x0967)
+		return m_host->animationCommand(actor,0x062E,nullptr,command)==1 ? Secondary : Finished;
+	if (const auto* p=pendingAnim(actor); p && p->slide.clip.task==command) {
+		if (command==0x0605 || command==0x0812)
+			return m_host->animationBlocked(actor) ? Dormant : Queued;
+		return Performing;
+	}
+	if (command==0x05C1) {
+		const int slot=speechSlot(actor);
+		return slot>=0 && m_voices[slot].speechOp==0x05C1 ? Performing : Finished;
+	}
+	if (socialPending(actor,command)) return Performing;
+	if (const auto* r=follower(actor); r && r->op==command)
+		return Performing;
+	if (command == 0x06E2 || command == 0x07C9) {
+		const auto* w = objectWalk(actor);
+		return w && w->op == command ? Performing : Finished;
+	}
+	if (const auto* g = lookFor(actor); g && g->op == command)
+		return Performing;
+	if (command == 0x05BB || command == 0x0673 || command == 0x06A5)
+		return m_host->recoveryTask(actor) == command ? Performing : Finished;
+	if (command==0x078F || command==0x07CD || command==0x07E1)
+		return actor==1 && command==0x078F && m_host->playerClimbing() ? Performing : Finished;
+	if (command == 0x05BC)
+		return m_host->jumping(actor) ? Performing : Finished;
+	if (command == 0x05CB || command == 0x05CA || command == 0x05CD || command == 0x0633 || command == 0x072B)
+		return m_host->passengerBusy(actor) ? Performing : Finished;
+	if (command==0x05DE || command==0x05E2 || command==0x0639 || command==0x06BA || AimOrder::handles(command) || (command>=0x05D9 && command<=0x05DC) || command==0x0751 ||
+	         command==0x06E4 || command==0x0772 || command==0x0850 || command==0x0859 ||
+	         command==0x0A2E || command==0x06C7 || command == 0x0635 || command == 0x0668 ||
+	         command == 0x06E1 || command == 0x06A8 || command == 0x05C9 || command == 0x05D2 || command == 0x05DD ||
+	         command == 0x05CF || command == 0x05D1 || command == 0x05D3 || command == 0x05F5 || command == 0x0603)
+		return m_host->walkActive(actor, command) ? Performing : Finished;
+	return (int)m_host->animationCommand(actor,0x062E,nullptr,(float)command);
+}
+
 void Vm::submit(Thread& t, int actor, const Task& task) {
 	if (t.faulted) return;
 	if (actor == -1) {
@@ -1414,8 +1587,16 @@ void Vm::submit(Thread& t, int actor, const Task& task) {
 		return;
 	}
 	if (!m_host) return;
-	if (task.op != 0x085B && task.op != 0x099F && task.op != 0x07BC && task.op != 0x05C1 && task.op != 0x0A1A && task.op != 0x05BF && task.op != 0x05C0 && task.op != 0x0655 && task.op != 0x06A9)
+	if (task.op != 0x085B && task.op != 0x099F && task.op != 0x07BC && task.op != 0x05C1 && task.op != 0x0A1A && task.op != 0x05BF && task.op != 0x05C0 && task.op != 0x0655 && task.op != 0x06A9) {
 		cancelRun(actor);
+		if (auto* d=directTask(actor)) {
+			d->command=task.op;
+			if (task.op==0x05B9 || task.op==0x05BA) {
+				d->started=m_timeMs;
+				d->duration=task.args[0].i;
+			}
+		}
+	}
 	startTask(actor, task);
 }
 
@@ -1508,6 +1689,12 @@ void Vm::advancePendingAnim(uint32_t ms) {
 		const int actor = p.actor;
 		if (!s.clip.task) continue;
 		if (!m_host->doesCharExist(actor) || m_host->isCharDead(actor)) { p = {}; continue; }
+		if (s.clip.task == 0x0605 || s.clip.task == 0x0812) {
+			if (!m_host->deferAnimation(actor,s.clip)) m_host->playAnimation(actor,s.clip);
+			else if (ms < 2000-p.elapsed) { p.elapsed+=ms; continue; }
+			p={};
+			continue;
+		}
 		if (s.clip.task == 0x0829) {
 			if (m_host->animationCommand(actor, 0x062E, nullptr, 0x0829) == 1) continue;
 			p = {};
@@ -1559,15 +1746,18 @@ void Vm::advancePendingAnim(uint32_t ms) {
 
 bool Vm::touchingActors(int first,int second) {
 	if (!m_host || first==second || !m_host->doesCharExist(first) || !m_host->doesCharExist(second) ||
-	    m_host->charArea(first)!=m_host->charArea(second) || m_host->charInAnyCar(first) ||
+	    !world::shareArea(m_host->charArea(first),m_host->charArea(second)) ||
+	    !m_host->contactEnabled(Parent::Char,first) || !m_host->contactEnabled(Parent::Char,second) ||
+	    m_host->charInAnyCar(first) ||
 	    m_host->charInAnyCar(second)) return false;
+	if (contacts::recent.hit(m_host->contactSlot(Parent::Char,first),m_host->contactSlot(Parent::Char,second))) return true;
 	float x,y,z,a,b,c;
 	if (!m_host->getCharPos(first,x,y,z) || !m_host->getCharPos(second,a,b,c)) return false;
 	// Two vertical capsules, including a small tolerance for separation by physics.
-	const float heightA=m_host->isCharDead(first) ? .45f : 1.55f;
-	const float heightB=m_host->isCharDead(second) ? .45f : 1.55f;
+	const float heightA=m_host->prone(first) ? .45f : 1.55f;
+	const float heightB=m_host->prone(second) ? .45f : 1.55f;
 	const float dz=fmaxf(0,fmaxf(z+.35f-c-heightB,c+.35f-z-heightA));
-	return (x-a)*(x-a)+(y-b)*(y-b)+dz*dz<=.74f*.74f;
+	return (x-a)*(x-a)+(y-b)*(y-b)+dz*dz<=.71f*.71f;
 }
 
 bool Vm::socialPending(int actor,int op) const {
@@ -1648,9 +1838,8 @@ void Vm::startTask(int actor, const Task& task) {
 			r.op=task.op;
 			++r.task.path->refs;
 			if (r.op==0x06BB || r.op==0x07E7) {
-				if (r.task.car<=0) r.task.car=m_host->carUsing(actor);
+				r.task.car=m_host->driveVehicle(actor,r.task.car,r.task.model);
 				if (r.task.car<=0 || m_host->isCarDead(r.task.car)) { stopRoute(r); return; }
-				if (r.op==0x07E7) m_host->setDrivingStyle(r.task.car,r.task.style);
 			}
 			routeLeg(r);
 			break;
@@ -1847,10 +2036,14 @@ void Vm::startTask(int actor, const Task& task) {
 		break;
 	case 0x0A2E:
 		if (isfinite(a[0].f) && isfinite(a[1].f) && isfinite(a[2].f) && isfinite(a[5].f))
-			m_host->taskPathRadius(actor,a[0].f,a[1].f,a[2].f,a[3].i,a[4].i,fmaxf(.4f,a[5].f));
+			m_host->taskPathRadius(actor,a[0].f,a[1].f,a[2].f,a[3].i,a[4].i,fmaxf(.05f,a[5].f));
 		break;
 	case 0x0622: m_host->taskLeaveNow(actor, a[0].i); break;
-	case 0x05D1: m_host->taskDrive(actor, a[0].i, a[1].f, a[2].f, a[3].f, a[4].f); break;
+	case 0x05D1:
+		if (isfinite(a[1].f) && isfinite(a[2].f) && isfinite(a[3].f) && isfinite(a[4].f))
+			m_host->driveTo(actor,a[0].i,a[1].f,a[2].f,a[3].f,a[4].f,
+			                unsigned(a[5].i)<=3 ? DriveMode(a[5].i) : DriveMode::Normal,a[6].i,a[7].i);
+		break;
 	case 0x072B: m_host->warpPassenger(actor,a[0].i,a[1].i); break;
 	case 0x0676: m_host->shuffleSeat(actor,a[0].i); break;
 	case 0x05CF: m_host->leaveAndFlee(actor,a[0].i,a[1].f,a[2].f,a[3].f); break;
@@ -1859,10 +2052,12 @@ void Vm::startTask(int actor, const Task& task) {
 	case 0x085B: m_host->actorPolicy(actor,0x0816,a[0].i!=0); break;
 	case 0x0638: m_host->taskStay(actor, a[0].i != 0); break;
 	case 0x0603:
-		m_host->taskAnyMeans(actor, a[0].f, a[1].f, a[2].f, a[3].i, a[4].i);
+		if (isfinite(a[0].f) && isfinite(a[1].f) && isfinite(a[2].f))
+			m_host->taskAnyMeans(actor, a[0].f, a[1].f, a[2].f, a[3].i, a[4].i);
 		break;
 	case 0x05D3: case 0x05F5:
-		m_host->taskWalk(actor, a[0].f, a[1].f, a[2].f, a[3].i, task.op, a[4].i);
+		if (isfinite(a[0].f) && isfinite(a[1].f) && isfinite(a[2].f))
+			m_host->taskWalk(actor, a[0].f, a[1].f, a[2].f, a[3].i, task.op, a[4].i);
 		break;
 	case 0x05D4: m_host->turnChar(actor, a[0].f); break;
 	case 0x06E4: m_host->taskApproach(actor,task.op,a[0].i,-1,1.8f); break;
@@ -1920,15 +2115,30 @@ void Vm::startTask(int actor, const Task& task) {
 		if (death) m_host->taskDie(actor, true);
 		break;
 	}
+	case 0x0605: case 0x0812:
+		if (m_host->deferAnimation(actor,task.anim)) {
+			for (auto& p : m_pendingAnim) if (!p.slide.clip.task) {
+				p.actor=actor;
+				p.slide.clip=task.anim;
+				p.elapsed=0;
+				break;
+			}
+			break;
+		}
+		[[fallthrough]];
 	case 0x088A:
-	case 0x06E3: case 0x0605: case 0x0812: case 0x0A1A: m_host->playAnimation(actor, task.anim); break;
-	case 0x0677: case 0x0A1D: // Chat / gesture toward another actor
-	case 0x0639: case 0x06BA: {
+	case 0x06E3: case 0x0A1A: m_host->playAnimation(actor, task.anim); break;
+	case 0x0639:
+		if (actor!=a[0].i && m_host->doesCharExist(a[0].i))
+			m_host->taskFace(actor,a[0].i,0,0);
+		break;
+	case 0x06BA:
+		if (isfinite(a[0].f) && isfinite(a[1].f) && isfinite(a[2].f))
+			m_host->taskFace(actor,0,a[0].f,a[1].f);
+		break;
+	case 0x0677: case 0x0A1D: { // Chat / gesture toward another actor
 		float x, y, z, tx, ty, tz;
-		if (!m_host->getCharPos(actor, x, y, z)) break;
-		if (task.op != 0x06BA) {
-			if (!m_host->getCharPos(a[0].i, tx, ty, tz)) break;
-		} else { tx = a[0].f; ty = a[1].f; }
+		if (!m_host->getCharPos(actor,x,y,z) || !m_host->getCharPos(a[0].i,tx,ty,tz)) break;
 		if (x != tx || y != ty) m_host->turnChar(actor, atan2f(x - tx, ty - y) * RAD_TO_DEG);
 		if (task.op == 0x0677) {
 			m_host->playAnimation(actor, {"IDLE_chat", "ped", task.op, -1, 8, false, true, true, false, false, false});
@@ -1942,7 +2152,7 @@ void Vm::startTask(int actor, const Task& task) {
 	}
 }
 
-void Vm::perform(Thread& thread, int actor, Sequence* s, int first, int last) {
+void Vm::perform(Thread& thread, int actor, Sequence* s, int first, int last, TaskStage stage) {
 	if (thread.faulted || !s || !s->closed || first < 0 || first >= s->count) return;
 	if (last < 0 || last >= s->count) last = s->count - 1;
 	if (last < first) return;
@@ -1959,15 +2169,16 @@ void Vm::perform(Thread& thread, int actor, Sequence* s, int first, int last) {
 		return;
 	}
 	if (!m_host || !m_host->doesCharExist(actor) || m_host->isCharDead(actor)) return;
-	runSequence(actor,cursor);
+	runSequence(actor,cursor,stage);
 }
 
-void Vm::runSequence(int actor, Cursor cursor) {
+void Vm::runSequence(int actor, Cursor cursor, TaskStage stage) {
 	cancelRun(actor);
 	for (auto& r : m_runs) {
 		if (r.depth) continue;
 		r.actor = actor;
 		r.depth = 1;
+		r.stage = stage;
 		r.stack[0] = cursor;
 		startCurrent(r);
 		return;
@@ -2016,10 +2227,10 @@ bool Vm::waiting(const Run& r) {
 	case 0x05C2: case 0x05C7: case 0x06B0: case 0x0823:
 	case 0x05C4: case 0x0677: case 0x0A1D:
 	case 0x070A: case 0x09A0:
-	case 0x0804: case 0x0829: case 0x088A:
+	case 0x0804: case 0x0829: case 0x088A: case 0x0605: case 0x0812:
 		if (pendingAnim(r.actor) || socialPending(r.actor,task.op)) return true;
 		[[fallthrough]];
-	case 0x06E3: case 0x0605: case 0x0812: case 0x0A1A:
+	case 0x06E3: case 0x0A1A:
 		return m_host->animationCommand(r.actor, 0x062E, nullptr, task.op) == 1;
 	case 0x08A0:
 		for (const auto& p : m_spots) if (p.object && p.actor == r.actor) return !p.arrived;
@@ -2039,6 +2250,7 @@ bool Vm::waiting(const Run& r) {
 	case 0x06C7: case 0x05C9: case 0x05D2: case 0x05DD:
 	case 0x06E1:
 	case 0x05CF:
+	case 0x0639: case 0x06BA:
 	case 0x05D1: return m_host->walkActive(r.actor, task.op);
 	case 0x05E2: return !m_host->isCharDead(a[0].i);
 	case 0x05D3: case 0x05F5: case 0x0603: {
@@ -2046,7 +2258,7 @@ bool Vm::waiting(const Run& r) {
 			m_host->taskClear(r.actor);
 			return false;
 		}
-		return m_host->walkingToGoal(r.actor);
+		return m_host->walkActive(r.actor,task.op);
 	}
 	default: return false;
 	}
@@ -2058,6 +2270,7 @@ Vm::Attractor* Vm::spot(int h) {
 }
 
 void Vm::clearSpot(Attractor& a) {
+	if (spot(m_restaurant.attractor)==&a) m_restaurant.attractor=0;
 	if (a.seq && !--a.seq->parents && !a.seq->handle) clearSequence(a.seq);
 	if (a.actor && m_host && ((!a.arrived && m_host->walkActive(a.actor,0x074C)) || (a.arrived && !a.seq)))
 		m_host->taskClear(a.actor);
@@ -2136,7 +2349,7 @@ void Vm::advanceSpots() {
 				clearSpot(a);
 				continue;
 			}
-			a.x=o->pos[0]; a.y=o->pos[1]; a.z=o->pos[2];
+			if (actor!=events.customer) { a.x=o->pos[0]; a.y=o->pos[1]; a.z=o->pos[2]; }
 		}
 		if (!atSpot(actor,a)) {
 			if (a.arrived || !m_host->doesCharExist(actor) || m_host->isCharDead(actor) ||
@@ -2146,7 +2359,7 @@ void Vm::advanceSpots() {
 		if (a.arrived) continue;
 		a.arrived = true;
 		m_host->setCharHeading(actor,a.heading);
-		if (a.seq && a.seq->count) runSequence(actor,{a.seq,0,0,(uint8_t)(a.seq->count-1)});
+		if (a.seq && a.seq->count) runSequence(actor,{a.seq,0,0,(uint8_t)(a.seq->count-1)},AttractorStage);
 		else m_host->taskStand(actor,-1);
 	}
 }
@@ -2183,7 +2396,67 @@ int Vm::startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose
 	return tid;
 }
 
+bool Vm::usingMapAttractor(int actor) {
+	if (!m_host || actor<=0) return false;
+	for (const auto& a:m_spots) if (a.object && a.actor==actor && a.arrived) {
+		const auto* o=m_host->objects.get(a.object);
+		return o && o->visible && o->health && !o->attractorsDisabled &&
+		       (o->area==a.area || o->area==13) && atSpot(actor,a);
+	}
+	return false;
+}
+
+void Vm::releaseCustomer() {
+	const int actor=events.customer;
+	if (!actor) return;
+	events.customer=0;
+	events.nextCustomer=m_timeMs+15000;
+	for (auto& a:m_spots) if (a.object && a.actor==actor) clearSpot(a);
+	if (m_host && m_host->doesCharExist(actor)) m_host->releaseChar(actor);
+}
+
+// Borrow one idle passer-by for a short visit. Give the player immediate priority.
+void Vm::advanceCustomer() {
+	auto& e=events;
+	if (e.brainThread<0 || !m_threads[e.brainThread].mapScript ||
+	    (e.script!=Thread::Vending && e.script!=Thread::FoodVendor)) return;
+	const auto* o=m_host->objects.get(e.owner);
+	if (!o) return;
+	float x,y,z;
+	m_host->getPlayerPos(x,y,z);
+	x-=o->pos[0]; y-=o->pos[1]; z-=o->pos[2];
+	const float d=x*x+y*y+z*z;
+	if (d<6.25f || d>225 || o->attractorsDisabled || !o->visible || !m_rules.controls.enterExit) {
+		releaseCustomer();
+		return;
+	}
+	if (e.customer) {
+		if (int32_t(m_timeMs-e.nextCustomer)>=0 ||
+		    (!usingMapAttractor(e.customer) && !m_host->walkActive(e.customer,0x074C))) releaseCustomer();
+		return;
+	}
+	if (int32_t(m_timeMs-e.nextCustomer)<0) return;
+	e.nextCustomer=m_timeMs+2000;
+	for (const auto& a:m_spots) if (a.object==e.owner) return;
+	for (auto& a:m_spots) if (!a.used) {
+		const float px=o->pos[0]-o->basis[1][0],py=o->pos[1]-o->basis[1][1];
+		const int actor=m_host->nearestIdlePed(px,py,o->pos[2],6.f);
+		if (!actor) return;
+		a={};
+		a.used=true;
+		a.object=e.owner;
+		a.x=px; a.y=py; a.z=o->pos[2];
+		a.heading=o->heading; a.area=o->area; a.radius=.8f;
+		strcpy(a.name,e.script==Thread::Vending ? "VENDING" : "FODVEND");
+		if (!useAttractor(actor,a,false)) { a={}; m_host->releaseChar(actor); return; }
+		e.customer=actor;
+		e.nextCustomer=m_timeMs+8000;
+		return;
+	}
+}
+
 void Vm::finishBrain() {
+	releaseCustomer();
 	auto& e = events;
 	if (e.brainThread < 0) return;
 	if (e.pairThread>=0) {
@@ -2294,9 +2567,62 @@ void Vm::advanceGangWar() {
 	} else if (m_timeMs-e.lastContact>=(e.phase==GangWar::Fighting ? 5000u : 12000u)) e={};
 }
 
+// CARPARK1 runs one block per deck. Keep its generators separate from
+// mission vehicles and never run the script's general area clear.
+void Vm::advanceParking(bool enabled) {
+	auto& e=events;
+	int level=-1;
+	if (enabled && e.indexed && !m_missionRunning && !m_host->objectArea() && m_host->allowMapBrains()) {
+		if (int32_t(m_timeMs-e.nextParking)<0) return;
+		e.nextParking=m_timeMs+500;
+		float x,y,z;
+		m_host->getPlayerPos(x,y,z);
+		if (x>=2037.568f && x<=2119.283f && y>=2366.152f && y<=2472.418f) {
+			static constexpr float decks[]={9.820f,14.117f,18.422f,22.719f,27.023f,
+			                               31.320f,35.617f,39.922f,44.219f,48.523f};
+			for (int i=0;i<10;++i) {
+				if (i && (x<2052.432f || y>2441.002f)) break;
+				if (z>=decks[i]-.6f && z<=decks[i]+3.2f) { level=i; break; }
+			}
+		}
+	}
+	if (level==e.parkingLevel) return;
+	if (e.parkingLevel>=0 && m_host) m_host->clearParkedLot();
+	e.parkingLevel=-1;
+	if (level<0) return;
+	const bool borrowed=!isStreamedScriptLoaded(Thread::CarPark);
+	if (!loadStreamedScript(Thread::CarPark)) return;
+	const int slot=findStreamSlot(Thread::CarPark);
+	const auto& code=m_streamSlots[slot];
+	uint32_t hash=2166136261u;
+	if (code.size>=2778)
+		for (unsigned i=0;i<2778;++i) hash=(hash^code.data[i])*16777619u;
+	if (hash==0x8473c451u) {
+		Thread t{};
+		t.streamSlot=slot;
+		t.ip=level ? 374+269*(level-1) : 171;
+		t.locals=t.inlineLocals;
+		t.localCount=MAX_LOCAL_VARS+MAX_TIMERS;
+		t.active=true;
+		t.mapScript=Thread::CarPark;
+		bool traced=false;
+		e.parkingLevel=level;
+		for (int j=0;j<(level ? 6 : 3);++j) {
+			if (stepThread(t,traced)!=0 || t.faulted) {
+				m_host->clearParkedLot();
+				e.parkingLevel=-1;
+				break;
+			}
+		}
+	}
+	if (borrowed) unloadStreamedScript(Thread::CarPark);
+}
+
 void Vm::advanceEvents() {
 	auto& e = events;
-	if (!m_host->ambientEvents()) {
+	const bool ambient=m_host->ambientEvents();
+	advanceParking(ambient);
+	if (!ambient) {
 		if (e.brainThread >= 0) finishBrain();
 		e.jumping = -1;
 		return;
@@ -2304,6 +2630,15 @@ void Vm::advanceEvents() {
 	const bool active = m_host->playerControlOn() && !m_host->isPlayerDead();
 	if (e.brainThread >= 0 && (!e.owner || !m_threads[e.brainThread].active || m_threads[e.brainThread].faulted || m_missionRunning ||
 	    (e.object ? !m_host->objects.get(e.owner) : m_host->isCharDead(e.owner)))) finishBrain();
+	if (e.brainThread>=0 && e.object && int32_t(m_timeMs-e.nextBrain)>=0) {
+		const auto* obj=m_host->objects.get(e.owner);
+		bool enabled=false;
+		for (int i=0;obj && i<e.brainCount;++i) {
+			const auto& b=e.brains[i];
+			if (b.object && b.id==e.script && b.model==obj->model && !b.disabled) { enabled=true; break; }
+		}
+		if (!enabled) finishBrain();
+	}
 	if (e.pairThread>=0 && (!e.pairOwner || !m_threads[e.pairThread].active ||
 	    m_threads[e.pairThread].faulted || !m_host->objects.get(e.pairOwner))) finishBrain();
 	if (e.brainThread>=0 && m_threads[e.brainThread].mapScript) {
@@ -2323,11 +2658,12 @@ void Vm::advanceEvents() {
 				    memcmp(gates[1].pos,other->spawn,sizeof other->spawn)) finishBrain();
 			} else {
 				ObjectPose pose{};
-				if (m_host->nearbyMapShop(pose)!=o->model || memcmp(pose.pos,o->pos,sizeof pose.pos)) finishBrain();
+				if (!e.shop(o->model,0) || m_host->nearbyMapShop(pose)!=o->model || memcmp(pose.pos,o->pos,sizeof pose.pos)) finishBrain();
 			}
 		}
 	}
 	if (!active) { e.jumping = -1; return; }
+	advanceCustomer();
 	float x,y,z;
 	m_host->getPlayerPos(x,y,z);
 	if (!m_host->objectArea()) {
@@ -2398,16 +2734,9 @@ void Vm::advanceEvents() {
 	if (!best && e.indexed && m_host->allowMapBrains() && !m_host->isPlayerInAnyCar() &&
 	    m_rules.controls.enterExit && !m_hud.help.active() && !m_voices[4].busy()) {
 		const int model=m_host->nearbyMapShop(placement);
-		if (model<=-14 && model>=-23) {
-			const int script=model<=-21 ? Thread::FoodVendor : Thread::Vending;
-			for (int i=0; i<e.brainCount; ++i) {
-				const auto& b=e.brains[i];
-				if (!b.object || b.disabled || b.model!=model || b.id!=script) continue;
-				best=&b;
-				mapShop=true;
-				break;
-			}
-		}
+		const float dx=placement.pos[0]-x,dy=placement.pos[1]-y,dz=placement.pos[2]-z;
+		best=e.shop(model,dx*dx+dy*dy+dz*dz);
+		mapShop=best!=nullptr;
 	}
 	for (int i = 0; i < e.brainCount; ++i) {
 		const auto& b = e.brains[i];
@@ -2808,6 +3137,7 @@ void Vm::stopAllThreads(bool keepStyle) {
 	}
 	searchlights.reset();
 	finishBrain();
+	advanceParking(false);
 	events.reset();
 	for (auto& c : m_checks) c = {};
 	damage = {};
@@ -2840,6 +3170,7 @@ void Vm::stopAllThreads(bool keepStyle) {
 	m_text.style = {};
 	for (auto& d : m_decisions) d = {};
 	for (Thread& t : m_threads) releaseLocals(t);
+	m_nextModel = 0;
 	memset(m_threads, 0, sizeof m_threads);
 	m_missionRunning = false;
 	m_stats.activeThreads = 0;
@@ -3240,6 +3571,13 @@ void Host::tickMountedHeading(unsigned ms) {
 	else m->turn=remainderf(m->turn+copysignf(step,delta),360.f);
 }
 
+void Host::taskFace(int actor, int target, float x, float y) {
+	float px,py,z;
+	if (target && !getCharPos(target,x,y,z)) return;
+	if (getCharPos(actor,px,py,z) && (x!=px || y!=py))
+		turnChar(actor,atan2f(px-x,y-py)*RAD_TO_DEG);
+}
+
 void Host::turnChar(int actor, float heading) {
 	auto* m = mountFor(actor);
 	if (!m) { setCharHeading(actor, heading); return; }
@@ -3289,40 +3627,36 @@ bool Host::areaOccupied(const AreaBox& box,int mask,const Object* skip) {
 	return worldOccupied(box,mask);
 }
 
-// Project the actor or vehicle box onto the prop's three local axes.
-// Query only resident COL data. The streaming fallback is a one-metre cube.
-bool Host::touchesObject(Parent kind, int h, const Object& o) {
-	if (kind == Parent::Car && o.ignoredCar && o.ignoredCar == h) return false;
-	if (!o.health || !o.collision || o.removal) return false;
-	ObjectPose p;
-	if (!parentPose(kind,h,p)) return false;
+// Prefer contacts recorded before separation. Stationary props and script
+// teleports also need a geometric query, without streaming models here.
+bool Host::touchesObject(Parent kind, int h, const Object& o, int object) {
 	const bool car = kind == Parent::Car;
-	if (o.area != 13 && o.area != (car ? vehicleArea(h) : charArea(h))) return false;
+	if (h<=0 || !o.health || !o.collision || o.removal || !contactEnabled(kind,h)) return false;
+	if (car && o.ignoredCar == h) return false;
+	if (!world::shareArea(o.area,car ? vehicleArea(h) : charArea(h))) return false;
+	if (object && contacts::recent.hitObject(contactSlot(kind,h),object)) return true;
 	float box[6]={-.5f,-.5f,-.5f,.5f,.5f,.5f};
 	objectBounds(o,box);
-	float half[3]={.35f,.35f,.9f};
-	if (car) {
-		const int model = carInfo(h).model;
-		if (model>=400 && model<=611 && model!=594) {
-			const auto& b = vehicleBounds256[model-400];
-			for (int i=0; i<3; ++i) {
-				half[i]=(b[i+3]-b[i])/512.f;
-				const float center=(b[i+3]+b[i])/512.f;
-				for (int j=0; j<3; ++j) p.pos[j]+=center*p.basis[i][j];
-			}
-		} else { half[0]=1; half[1]=2; half[2]=.8f; }
-	} else p.pos[2]+=.9f;
-	for (int i=0; i<3; ++i) {
-		const auto& axis=o.basis[i];
-		float d=0, extent=0;
-		for (int j=0; j<3; ++j) {
-			d+=(p.pos[j]-o.pos[j])*axis[j];
-			const auto& v=p.basis[j];
-			extent+=half[j]*fabsf(axis[0]*v[0]+axis[1]*v[1]+axis[2]*v[2]);
-		}
-		if (d < box[i]-extent || d > box[i+3]+extent) return false;
+	if (!(o.scale>0 && isfinite(o.scale))) return false;
+	for (auto& coord:box) coord*=o.scale;
+	if (!car) {
+		float foot[3];
+		return getCharPos(h,foot[0],foot[1],foot[2]) &&
+		       contacts::capsuleBox(foot,prone(h),o.pos,o.basis,box,.36f);
 	}
-	return true;
+	ObjectPose p;
+	if (!carPose(h,p)) return false;
+	float half[3]={1,2,.8f};
+	const int model = carInfo(h).model;
+	if (model>=400 && model<=611 && model!=594) {
+		const auto& b = vehicleBounds256[model-400];
+		for (int i=0; i<3; ++i) {
+			half[i]=(b[i+3]-b[i])/512.f;
+			const float center=(b[i+3]+b[i])/512.f;
+			for (int j=0; j<3; ++j) p.pos[j]+=center*p.basis[i][j];
+		}
+	}
+	return contacts::boxes(p.pos,p.basis,half,o.pos,o.basis,box);
 }
 
 void Host::dropHeld(int actor, int hand, bool throwing) {
@@ -3509,7 +3843,7 @@ void Vm::bindCamera(const CameraRig& rig, int style) {
 		m_camera.apply(previous);
 		m_camera.beginBlend(previous);
 	} else m_camera.remaining = 0;
-	m_camera.pointing = false;
+	m_camera.pendingEye = m_camera.pointing = false;
 	m_camera.move = {};
 	m_camera.track = {};
 	m_camera.rig = rig;
@@ -3520,12 +3854,21 @@ void Vm::bindCamera(const CameraRig& rig, int style) {
 void Vm::clearVoice(int slot) {
 	auto& v = m_voices[slot];
 	if (v.playing && m_host) m_host->stopVoice(slot);
+	if (slot>=1 && slot<=4 && m_host) {
+		if (v.clip.whole()) {
+			for (int i=5;i<VoiceCount;++i) if (m_voices[i].bankSlot==slot) clearVoice(i);
+			m_host->releaseMissionBank(slot);
+		} else if (v.ready) m_host->releaseMissionSample(slot);
+	}
 	v = {};
 }
 
 void Vm::loadVoice(int slot, VoiceClip clip, bool play) {
 	clearVoice(slot);
-	if (!m_host || !m_host->scriptAudioAvailable() || !clip.bank) return;
+	if (!m_host || !m_host->scriptAudioAvailable() || !clip.bank) {
+		m_voices[slot].unavailable = true;
+		return;
+	}
 	auto& v = m_voices[slot];
 	v.clip = clip;
 	v.requested = play;
@@ -3535,6 +3878,11 @@ void Vm::loadVoice(int slot, VoiceClip clip, bool play) {
 void Vm::serviceVoice(int slot, uint32_t ms) {
 	auto& v = m_voices[slot];
 	if (!v.clip.bank || !m_host) return;
+	if (!m_host->scriptAudioAvailable()) {
+		clearVoice(slot);
+		v.unavailable = true;
+		return;
+	}
 	auto& src = v.source;
 	if (src.spatial && src.parent != Parent::None && v.busy()) {
 		float x,y,z;
@@ -3546,24 +3894,36 @@ void Vm::serviceVoice(int slot, uint32_t ms) {
 	}
 	if (v.playing) {
 		v.playing = m_host->voicePlaying(slot);
+		v.ended = !v.playing;
 		if (v.playing && src.spatial) m_host->positionVoice(slot,src.xyz);
 		if (!v.playing && slot > 4) v = {};
 		return;
 	}
 	if (v.ready && !v.requested) return;
-	v.ready = m_host->sampleReady(v.clip.bank, v.clip.sample);
+	if (!v.ready) {
+		if (v.clip.whole()) v.ready=m_host->retainMissionBank(slot,v.clip.bank);
+		else if (slot>=1 && slot<=4) v.ready=m_host->retainMissionSample(slot,v.clip.bank,v.clip.sample);
+		else v.ready=m_host->sampleReady(v.clip.bank,v.clip.sample);
+	}
 	if (v.ready && (!v.requested || m_host->playVoice(slot, v.clip.bank, v.clip.sample, src.spatial ? src.xyz : nullptr))) {
 		v.playing = v.requested;
+		if (v.playing && slot>=5) m_host->configureEvent(slot,v.event);
 		v.requested = false;
 		v.waitMs = 0;
 	} else if (ms >= 2000 - v.waitMs) {
 		// A missing sample must not trap a mission in a polling loop.
 		clearVoice(slot);
+		v.unavailable = true;
 	} else v.waitMs += ms;
 }
 
 static int speechIndex(int actor) {
 	return actor == 1 ? 0 : actor >= 100 && actor < 116 ? actor-99 : -1;
+}
+
+bool Vm::ambientSpeechMuted(int actor) const {
+	const int index=speechIndex(actor);
+	return m_silence || (index>=0 && m_mutes[index]);
 }
 
 int Vm::speechSlot(int actor) const {
@@ -3585,11 +3945,14 @@ int Vm::say(int actor,int sound,int op,bool overrideSilence,bool ignoreMute,bool
 	const int index=speechIndex(actor);
 	if (!m_host || index<0 || !m_host->doesCharExist(actor) || m_host->isCharDead(actor) ||
 	    !m_host->scriptAudioAvailable() || (m_silence && !overrideSilence) ||
-	    (!ignoreMute && (m_mutes[index] & (op==0x09D6 ? 6 : 5))) ||
+	    // DisablePedSpeechForScriptSpeech reserves the actor for explicit
+	    // AddScriptSayEvent lines, even against forced ambient contexts.
+	    (op!=0x09D6 && (m_mutes[index] & 2)) ||
+	    (!ignoreMute && (m_mutes[index] & 5)) ||
 	    (m_voices[0].busy() && m_chat.speaker()==actor)) return -1;
 	const bool priority=op==0x09D5 || op==0x09D6;
 	const VoiceClip clip=op==0x09D6 ? (sound>=2000 ? VoiceClip::script(sound) : VoiceClip::event(sound)) :
-	                     VoiceClip::speech(index ? m_host->speechModel(actor) : 0,sound);
+	                     VoiceClip::speech(index ? m_host->speechModel(actor) : 0,sound,m_timeMs);
 	if (!clip.bank) return -1;
 	int slot=speechSlot(actor);
 	if (slot>=0 && !priority) return -1;
@@ -3617,6 +3980,7 @@ void Vm::clearConversation() {
 }
 
 void Vm::resetDialogue() {
+	if (m_host) m_host->missionAmbience(0);
 	clearConversation();
 	for (int i = 1; i < VoiceCount; ++i) clearVoice(i);
 	m_silence = false;
@@ -3648,7 +4012,7 @@ void Vm::startLine(Conversation::Stage stage) {
 	c.remaining = stage == Conversation::Reply ? 900 : 3000;
 	clearVoice(0);
 	const int i = speechIndex(c.speaker());
-	if (i < 0 || m_mutes[i]) return;
+	if (i < 0 || (m_mutes[i] & (node.scripted ? 5 : 7))) return;
 	const int sound = node.sound[stage == Conversation::Reply ? 1+c.choice : 0];
 	const auto clip = node.scripted ? VoiceClip::script(sound)
 	                                : VoiceClip::speech(i == 0 ? 0 : m_host->speechModel(c.actor), sound);
@@ -3716,12 +4080,16 @@ void CarCheck::tick(Host& host, int car, uint32_t dt) {
 	float px, py, pz;
 	if (!host.getCarPos(car, px, py, pz)) { *this = {}; return; }
 	const float dx = px - x, dy = py - y, dz = pz - z;
+	const uint32_t before=elapsed;
 	// Measure cumulative displacement from the anchor, not per-frame movement.
 	if (dx*dx + dy*dy + dz*dz > distance2) {
 		x = px; y = py; z = pz;
 		elapsed = 0;
 	} else elapsed += dt > limit - elapsed ? limit - elapsed : dt;
 	if (!warp) return;
+	// Give the driver one chance to back out before the scripted warp.
+	if ((warp & Stuck) && limit>=2000 && before<limit/2 && elapsed>=limit/2 &&
+	    elapsed<limit && !flipped && !host.carInWater(car)) host.tryUnstick(car);
 	retryMs = dt >= retryMs ? 0 : retryMs - dt;
 	if (retryMs) return;
 	const bool recover = ((warp & Stuck) && stuck()) || warpRoofMs > 2000 ||
@@ -3951,6 +4319,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 	}
 	advanceTrip(dtMs);
 	m_stats.ticks++;
+	serviceModels();
 	uint8_t activeCount = 0;
 	for (int i = 0; i < MAX_THREADS; i++) {
 		Thread& t = m_threads[i];
@@ -3962,13 +4331,17 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			// Stock targets point at 0701. Interrupt WAIT and unwind only
 			// subroutine calls made inside this thread's skippable block.
 			t.skipArmed = false;
+			if (t.sceneTicket) m_host->cancelScene(t.sceneTicket);
+			t.sceneTicket = 0;
 			t.wakeTimeMs = m_timeMs;
 			t.stackDepth = t.skipDepth;
 			t.andOrState = 0;
 			updatePc(t,t.skipLabel);
 			if (t.skipLabel < 0) t.inMain = t.skipInMain;
 		}
-		if (!t.faulted && (int32_t)(m_timeMs - t.wakeTimeMs) >= 0) {
+		if (!t.faulted && (int32_t)(m_timeMs - t.wakeTimeMs) >= 0 &&
+		    !(t.sceneTicket && m_host && m_host->loadingScene() == t.sceneTicket)) {
+			t.sceneTicket = 0;
 			uint32_t ops = 0;
 			bool traced=false;
 			while (t.active && !t.faulted && ops < maxOpsPerThread) {
@@ -3994,6 +4367,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			m_barber.thread=-1;
 			unloadStreamedScript(Thread::Barber);
 		}
+		if (t.faulted) releaseModels(t);
 		if (t.active) activeCount++;
 		else if (events.brainThread != i && events.pairThread != i) releaseLocals(t);
 	}
@@ -4101,12 +4475,13 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		// Keep the HUD, clothes snapshot and mission voice slots with Ryder.
 		switch (op) {
 		case 0x03CF: collectParams(t,2); return 0;
-		case 0x03F0: case 0x08F8: collectParams(t,1); return 0;
-		case 0x038B: case 0x0793: return 0;
-		case 0x0247:
+		case 0x03D0: case 0x03D2:
 			collectParams(t,1);
-			m_host->prepareVendor(m_params[0].i);
+			if (!t.faulted) updateCompareFlag(t,true);
 			return 0;
+		case 0x03D1: case 0x040D: collectParams(t,1); return 0;
+		case 0x03F0: case 0x08F8: collectParams(t,1); return 0;
+		case 0x0793: return 0;
 		case 0x075F:
 			storeGlobalOrLocalInt(barberShop()->count);
 			return 0;
@@ -4326,6 +4701,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				if (o && o->mission) m_host->deleteObject(h);
 			}
 			if (auto* radar = m_host->scriptRadar()) radar->reset(true);
+			for (auto& thread : m_threads) if (thread.isMission) releaseModels(thread);
 			m_host->onMissionCleanup();
 		}
 		return 0;
@@ -5410,7 +5786,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		}
 		else {
 			float x,y,z,height=0;
-			if (valid && m_host->charArea(h)==m_host->objectArea() && m_host->getCharPos(h,x,y,z))
+			if (valid && world::visibleInArea(m_host->charArea(h),m_host->objectArea()) && m_host->getCharPos(h,x,y,z))
 				height=fmaxf(0,z-m_host->getGroundZ(x,y,z));
 			storeGlobalOrLocalFloat(height);
 		}
@@ -5484,10 +5860,28 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const float x=m_params[1].f,y=m_params[2].f,z=m_params[3].f;
 		if (!m_host || !isfinite(x) || !isfinite(y) || !isfinite(z)) return 0;
 		if (op!=0x00A1 && !m_host->doesCharExist(h)) return 0;
-		// setCharPos only moves this actor. Group warps belong to entry transitions.
+		const bool centre = op==0x0972 || op==0x09BC;
+		if (centre && (fabsf(x)>32767.f || fabsf(y)>32767.f || fabsf(z)>32767.f)) return 0;
 		m_host->detachChar(h);
-		if (op==0x0972 || op==0x09BC) m_host->setCharCentre(h,x,y,z);
+		if (centre) m_host->setCharCentre(h,x,y,z);
 		else m_host->setCharPos(h,x,y,z);
+		// SET_CHAR_COORDINATES_DONT_WARP_GANG_NO_OFFSET (09BC) moves only
+		// the actor or occupied vehicle. 0972 also brings active followers.
+		if (op!=0x0972 || (h==1 && m_groups.waiting)) return 0;
+		for (const auto& group : m_groups.entries) {
+			if (!group.used || group.leader!=h || !group.size()) continue;
+			const float yaw=m_host->getCharHeading(h)*DEG_TO_RAD;
+			const float c=cosf(yaw), s=sinf(yaw);
+			const float feet=z-(m_host->charInAnyCar(h) ? 0.f : m_host->charLift(h));
+			for (int i=0;i<Groups::Capacity;++i) {
+				const int actor=group.members[i];
+				if (actor<=1 || actor==h || !m_host->doesCharExist(actor) ||
+				    m_host->isCharDead(actor) || m_host->charInAnyCar(actor) ||
+				    !world::shareArea(m_host->charArea(actor),m_host->charArea(h)) || !m_host->canWarpFollower(actor)) continue;
+				const float side=(i&1) ? -.8f : .8f, back=.8f*(1+i/2);
+				m_host->setCharPos(actor,x+c*side+s*back,y+s*side-c*back,feet);
+			}
+		}
 		return 0;
 	}
 	case 0x0172: // GET_CHAR_HEADING char -> deg
@@ -5538,7 +5932,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		case 0x0337: m_host->actorPolicy(h,op,n != 0); break;
 		case 0x035F: m_host->addArmour(h,n); break;
 		case 0x060F: m_host->senseRange(h,m_params[1].f); break;
-		case 0x0840: if ((unsigned)n <= 18) m_host->carArea(h,n); break;
+		case 0x0840: if (h>0 && world::validArea(n)) m_host->carArea(h,n); break;
 		case 0x04E0: m_host->directDistance(h,n); break;
 		case 0x06ED: m_host->paintjob(h,n); break;
 		}
@@ -5635,7 +6029,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int actor=m_params[0].i;
 		float x,y,z;
-		updateCompareFlag(t,m_host && !m_host->charInAnyCar(actor) && m_host->charArea(actor)==m_host->objectArea() &&
+		updateCompareFlag(t,m_host && m_host->doesCharExist(actor) && m_host->contactEnabled(Parent::Char,actor) &&
+		                  !m_host->charInAnyCar(actor) && world::visibleInArea(m_host->charArea(actor),m_host->objectArea()) &&
 		                  m_host->getCharPos(actor,x,y,z) && m_host->underCar(x,y,z));
 		return 0;
 	}
@@ -6535,9 +6930,13 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,1);
 		char label[9]{};
 		if (!t.faulted) readTextLabel(t,label,sizeof label);
+		if (t.faulted) return 2;
+		const bool player = op == 0x0583;
+		const int id = m_params[0].i;
+		const int handle = player ? 1 : id;
 		float x,y,z;
-		updateCompareFlag(t,!t.faulted && m_host && m_host->getCharPos(op == 0x0154 ? m_params[0].i : 1,x,y,z) &&
-		                  m_host->inZone(label,x,y,op == 0x0583));
+		updateCompareFlag(t, m_host && (!player || id == 0) && !(handle == 1 && m_rules.playerRemoved) &&
+		                  m_host->getCharPos(handle,x,y,z) && m_host->inZone(label,x,y,z,player));
 		return 0;
 	}
 	case 0x08CA: // INIT_ZONE_POPULATION_SETTINGS
@@ -6928,8 +7327,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x00A7: case 0x02C2: { // CAR_GOTO_COORDINATES[_ACCURATE]
 		collectParams(t, 4);
-		const int driver = m_host ? m_host->driverOf(m_params[0].i) : 0;
-		if (driver > 1) m_host->taskDrive(driver, m_params[0].i, m_params[1].f, m_params[2].f, m_params[3].f, 8.f);
+		if (t.faulted) return 2;
+		if (!m_host || !isfinite(m_params[1].f) || !isfinite(m_params[2].f) || !isfinite(m_params[3].f)) return 0;
+		const int driver=m_host->driverOf(m_params[0].i);
+		if (driver>1) m_host->driveTo(driver,m_params[0].i,m_params[1].f,m_params[2].f,m_params[3].f,8.f,
+		                             op==0x02C2 ? DriveMode::Accurate : DriveMode::Normal,-1,-1);
 		return 0;
 	}
 	case 0x00D9: // STORE_CAR_CHAR_IS_IN char -> car
@@ -7482,13 +7884,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0755: { // EXTEND_PATROL_ROUTE
 		collectParams(t,3);
 		if (t.faulted) return 2;
-		RoutePoint p{m_params[0].f,m_params[1].f,m_params[2].f,{},{}};
+		const RoutePoint p{m_params[0].f,m_params[1].f,m_params[2].f};
+		PatrolClip labels{};
 		if (op==0x0755) {
-			readTextLabel(t,p.anim,sizeof p.anim);
-			if (!t.faulted) readTextLabel(t,p.block,sizeof p.block);
+			readTextLabel(t,labels.anim,sizeof labels.anim);
+			if (!t.faulted) readTextLabel(t,labels.block,sizeof labels.block);
 			if (t.faulted) return 2;
 		}
-		if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z)) extendRoute(op==0x0755,p);
+		if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z)) extendRoute(p,op==0x0755 ? &labels : nullptr);
 		return 0;
 	}
 	case 0x05D8: // TASK_FOLLOW_POINT_ROUTE
@@ -7501,12 +7904,16 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (!path) return 0;
 		Task task{};
 		task.op=op;
-		task.route={path,0,0,0,0,0};
+		task.route={path,0,0,0,0,-1,-1,DriveMode::Normal};
 		if (op==0x06BB || op==0x07E7) {
 			task.route.car=m_params[1].i;
 			task.route.speed=m_params[2].f;
 			if (!isfinite(task.route.speed) || task.route.speed<=0) return 0;
-			if (op==0x07E7) task.route.style=m_params[5].i;
+			if (op==0x07E7) {
+				if (unsigned(m_params[3].i)<=3) task.route.driveMode=DriveMode(m_params[3].i);
+				if (unsigned(m_params[4].i)<=32767) task.route.model=m_params[4].i;
+				if (unsigned(m_params[5].i)<=6) task.route.style=m_params[5].i;
+			}
 		} else {
 			task.route.move=m_params[1].i;
 			task.route.mode=m_params[2].i;
@@ -7616,6 +8023,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		CarGenerator g{};
 		g.x=m_params[0].f; g.y=m_params[1].f; g.z=m_params[2].f; g.heading=m_params[3].f;
 		g.modelId=g.prim=g.sec=-1;
+		g.parkingLot=t.mapScript==Thread::CarPark;
+		if (m_host && g.z<-100.f) {
+			float x,y,z;
+			m_host->getPlayerPos(x,y,z);
+			g.z=m_host->getGroundZ(g.x,g.y,z);
+		}
 		if (m_host) m_host->parkRandomCar(g);
 		return 0;
 	}
@@ -8078,7 +8491,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		float p[3];
 		if (op==0x0480) seen=m_host && m_host->seesDead(actor,target);
 		else if (m_host && actor!=target && m_host->actorVisible(target) &&
-		         m_host->charArea(target)==m_host->objectArea() && m_host->getCharPos(target,p[0],p[1],p[2])) {
+		         world::visibleInArea(m_host->charArea(target),m_host->objectArea()) && m_host->getCharPos(target,p[0],p[1],p[2])) {
 			p[2]+=m_host->isCharDead(target) ? .25f : 1.2f;
 			seen=m_host->sees(actor,p,op==0x09ED);
 		}
@@ -8253,7 +8666,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x0860: // SET_CHAR_AREA_VISIBLE
 		collectParams(t, 2);
-		if (!t.faulted && m_host) m_host->setCharArea(m_params[0].i, m_params[1].i);
+		if (t.faulted) return 2;
+		if (m_host && m_params[0].i>0 && world::validArea(m_params[1].i))
+			m_host->setCharArea(m_params[0].i, m_params[1].i);
 		return 0;
 	case 0x09E8: // GET_CHAR_AREA_VISIBLE
 		collectParams(t, 1);
@@ -8261,22 +8676,23 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	case 0x08AD: // SET_CHAR_HAS_USED_ENTRY_EXIT
 		collectParams(t, 4);
-		if (!t.faulted && m_host) m_host->useEntry(m_params[0].i, m_params[1].f, m_params[2].f, m_params[3].f);
+		if (t.faulted) return 2;
+		if (m_host && m_params[0].i > 0) m_host->useEntry(m_params[0].i, m_params[1].f, m_params[2].f, m_params[3].f);
 		return 0;
 	case 0x094B: // GET_NAME_OF_ENTRY_EXIT_CHAR_USED
 	case 0x094C: { // GET_POSITION_OF_ENTRY_EXIT_CHAR_USED
 		collectParams(t, 1);
-		if (t.faulted) return 0;
+		if (t.faulted) return 2;
 		char name[8]{};
 		float pos[4]{};
-		if (m_host) m_host->usedEntry(m_params[0].i, name, pos);
+		if (m_host && m_params[0].i > 0) m_host->usedEntry(m_params[0].i, name, pos);
 		if (op == 0x094B) {
 			if (auto* dst = varPtr(t, 8)) memcpy(dst, name, 8);
 		} else {
 			for (int i = 0; i < 4; ++i) m_params[i].f = pos[i];
 			storeParams(t, 4);
 		}
-		return 0;
+		return t.faulted ? 2 : 0;
 	}
 	case 0x08E7: // DISABLE_ALL_ENTRY_EXITS
 		collectParams(t, 1);
@@ -8286,12 +8702,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		char name[16];
 		readTextLabel(t, name, sizeof name);
 		collectParams(t, 2);
-		if (!t.faulted && m_host) m_host->namedEntryFlag(name, m_params[0].i, m_params[1].i != 0);
+		if (t.faulted) return 2;
+		if (m_host) m_host->namedEntryFlag(name, m_params[0].i, m_params[1].i != 0);
 		return 0;
 	}
 	case 0x09B4: // SET_CLOSEST_ENTRY_EXIT_FLAG
 		collectParams(t, 5);
-		if (!t.faulted && m_host) m_host->closestEntryFlag(m_params[0].f, m_params[1].f,
+		if (t.faulted) return 2;
+		if (m_host) m_host->closestEntryFlag(m_params[0].f, m_params[1].f,
 			m_params[2].f, m_params[3].i, m_params[4].i != 0);
 		return 0;
 	case 0x0390: // LOAD_TEXTURE_DICTIONARY
@@ -8370,8 +8788,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x09B2: { // GET_RANDOM_CAR_MODEL_IN_MEMORY
 		collectParams(t, 1);
 		if (t.faulted) return 2;
-		int carClass = -1;
-		const int model = m_host ? m_host->randomLoadedCar(m_params[0].i != 0, nextRand(), carClass) : -1;
+		LoadedCarChoices choices(m_params[0].i != 0);
+		if (m_host) m_host->loadedCars(choices);
+		int carClass;
+		const int model = choices.pick(m_rules.traffic, [this] { return nextRand(); }, carClass);
 		storeGlobalOrLocalInt(model);
 		storeGlobalOrLocalInt(carClass);
 		return 0;
@@ -8386,41 +8806,61 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int model = m_params[0].i;
 		bool match = false;
-		if (m_host && op == 0x07DE) match = m_host->modelInArchive(model);
-		else if (m_host && op == 0x0488) match = m_host->modelResident(model);
-		else if (m_host) {
-			const auto type = m_host->vehicleType(model);
-			switch (op) {
-			case 0x081E: match = type == vehdata::VEH_BOAT; break;
-			case 0x081F: match = type == vehdata::VEH_PLANE || type == vehdata::VEH_FPLANE; break;
-			case 0x0820: match = type == vehdata::VEH_HELI || type == vehdata::VEH_FHELI; break;
-			case 0x0A01: match = type == vehdata::VEH_CAR || type == vehdata::VEH_MTRUCK; break;
-			}
+		if (op == 0x07DE) match = m_host && m_host->modelInArchive(model);
+		else if (op == 0x0488) match = m_host && m_host->modelDefined(model);
+		else if (m_host && model > 0) {
+			// CModelInfo::Is*Model uses the exact IDE subtype, even when
+			// another subtype shares the same DS physics implementation.
+			const auto expected = op == 0x081E ? vehdata::VEH_BOAT :
+			                      op == 0x081F ? vehdata::VEH_PLANE :
+			                      op == 0x0820 ? vehdata::VEH_HELI : vehdata::VEH_CAR;
+			match = m_host->vehicleType(model) == expected;
 		}
 		updateCompareFlag(t, match);
 		return 0;
 	}
 	case 0x0247: // REQUEST_MODEL modelId
 		collectParams(t, 1);
-		if (m_host) m_host->requestModel(m_params[0].i);
+		if (t.faulted) return 2;
+		requestModel(t,m_params[0].i);
 		return 0;
 	case 0x0248: // HAS_MODEL_LOADED modelId
 		collectParams(t, 1);
-		updateCompareFlag(t, !m_host || (t.mapScript==Thread::FoodVendor ?
+		if (t.faulted) return 2;
+		updateCompareFlag(t, m_host && (t.mapScript==Thread::FoodVendor ?
 			m_host->prepareVendor(m_params[0].i) : m_host->hasModelLoaded(m_params[0].i)));
 		return 0;
 	case 0x0249: // MARK_MODEL_AS_NO_LONGER_NEEDED modelId
 		collectParams(t, 1);
-		if (m_host) m_host->releaseModel(m_params[0].i);
+		if (t.faulted) return 2;
+		releaseModels(t,&m_params[0].i);
 		return 0;
 	case 0x038B: // LOAD_ALL_MODELS_NOW
+		for (const auto& request : m_models) if (request.owners && !request.ready) {
+			t.ip = opIp;
+			return 1; // yield only the caller while normal streaming advances
+		}
 		return 0;
 	case 0x04E4: // REQUEST_COLLISION x y
 		collectParams(t, 2);
+		if (t.faulted) return 2;
+		if (m_host && isfinite(m_params[0].f) && isfinite(m_params[1].f))
+			m_host->requestCollision(m_params[0].f, m_params[1].f);
 		return 0;
 	case 0x03CB: // LOAD_SCENE x y z
-		collectParams(t, 3);
-		return 0;
+	case 0x0A0B: { // LOAD_SCENE_IN_DIRECTION
+		const int n = op == 0x03CB ? 3 : 4;
+		collectParams(t, n);
+		if (t.faulted) return 2;
+		if (!m_host) return 0;
+		for (int i=0; i<n; ++i) if (!isfinite(m_params[i].f)) return 0;
+		// Serialize destination scans. Only the issuing thread waits for its ticket.
+		if (m_host->loadingScene()) { t.ip = opIp; return 1; }
+		if (n == 3) m_host->loadScene(m_params[0].f, m_params[1].f, m_params[2].f);
+		else m_host->loadSceneInDirection(m_params[0].f, m_params[1].f, m_params[2].f, m_params[3].f);
+		t.sceneTicket = m_host->loadingScene();
+		return t.sceneTicket ? 1 : 0;
+	}
 	case 0x046D: { // GET_NUMBER_OF_FOLLOWERS
 		collectParams(t,1);
 		if (t.faulted) return 2;
@@ -8490,7 +8930,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x0864: // ENABLE_ENTRY_EXIT_PLAYER_GROUP_WARPING
 		collectParams(t, 4);
-		if (!t.faulted && m_host) m_host->setGroupWarp(m_params[0].f, m_params[1].f,
+		if (t.faulted) return 2;
+		if (m_host) m_host->setGroupWarp(m_params[0].f, m_params[1].f,
 		                                             m_params[2].f, m_params[3].i != 0);
 		return 0;
 	case 0x0940: { // SET_GROUP_FOLLOW_STATUS
@@ -8649,11 +9090,6 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x09D2: // ENABLE_AMBIENT_CRIME
 		collectParams(t, 1);
 		if (!t.faulted) m_rules.ambientCrime = m_params[0].i != 0;
-		return 0;
-	case 0x0A0B: // LOAD_SCENE_IN_DIRECTION
-		collectParams(t, 4);
-		if (!t.faulted && m_host) m_host->loadSceneInDirection(m_params[0].f, m_params[1].f,
-			m_params[2].f, m_params[3].f);
 		return 0;
 	case 0x023C: { // LOAD_SPECIAL_CHARACTER slot name
 		collectParams(t, 1);
@@ -8957,11 +9393,19 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const auto* o = currentObject(m_params[1].i);
 		const int h = m_params[0].i;
 		bool hit = false;
-		if (o && m_host) {
-			if (op == 0x0897) hit = m_host->touchesObject(Parent::Car,h,*o);
-			else if (!m_host->charInAnyCar(h)) hit = m_host->touchesObject(Parent::Char,h,*o);
-			else if (op == 0x0179)
-				hit = m_host->touchesObject(Parent::Car,h == 1 ? m_host->getPlayerCarHandle() : m_host->passengerCar(h),*o);
+		const int object=m_params[1].i;
+		if (o && h>0) {
+			if (op == 0x0897) hit = m_host->touchesObject(Parent::Car,h,*o,object);
+			else if (m_host->doesCharExist(h)) {
+				const auto* policy=h==1 ? &m_rules.playerCombat : m_host->actorCombat(h);
+				if (!m_host->charInAnyCar(h)) {
+					if (!policy || (!policy->noCollision && policy->ignoredObject!=object))
+						hit = m_host->touchesObject(Parent::Char,h,*o,object);
+				} else if (op == 0x0179) {
+					const int car=h==1 ? m_host->getPlayerCarHandle() : m_host->passengerCar(h);
+					hit = m_host->touchesObject(Parent::Car,car,*o,object);
+				}
+			}
 		}
 		updateCompareFlag(t,hit);
 		return 0;
@@ -9341,6 +9785,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				o->velocity[i] += x*o->basis[0][i] + y*o->basis[1][i] + z*o->basis[2][i];
 			o->dynamic = true;
 		} else if (o && op == 0x0453) {
+			contacts::recent.forgetObject(m_params[0].i);
 			o->rotate(x, y, z);
 		} else if (o) {
 			o->dynamic = true;
@@ -9381,7 +9826,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		case 0x0654: o->scorched = value != 0; break;
 		case 0x0750: o->visible = value != 0; break;
 		case 0x0566: o->area = value; break;
-		case 0x0382: o->collision = value != 0; break;
+		case 0x0382:
+			o->collision = value != 0;
+			if (!o->collision) contacts::recent.forgetObject(m_params[0].i);
+			break;
 		case 0x0550: o->frozen = value != 0; break;
 		case 0x0905:
 			o->door=true;
@@ -9488,7 +9936,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const auto* g=m_groups.find(m_params[0].i);
 		auto* s=sequence(m_params[1].i);
 		if (g && s && s->closed)
-			for (int actor : g->members) if (actor>0) perform(t,actor,s,0,-1);
+			for (int actor : g->members) if (actor>0) perform(t,actor,s,0,-1,GroupStage);
 		return 0;
 	}
 	case 0x0618: case 0x07A0: // PERFORM_SEQUENCE_TASK[_FROM_PROGRESS]
@@ -9627,38 +10075,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x062E: // GET_SCRIPT_TASK_STATUS
 		collectParams(t, 2);
-		if (m_params[1].i == 0x0618 || m_params[1].i == 0x07A0)
-			storeGlobalOrLocalInt(running(m_params[0].i) ? 1 : 7);
-		else if (m_params[1].i==0x05C1) {
-			const int slot=speechSlot(m_params[0].i);
-			storeGlobalOrLocalInt(slot>=0 && m_voices[slot].speechOp==0x05C1 ? 1 : 7);
-		}
-		else if (socialPending(m_params[0].i,m_params[1].i)) storeGlobalOrLocalInt(1);
-		else if (const auto* r=follower(m_params[0].i); r && r->op==m_params[1].i)
-			storeGlobalOrLocalInt(1);
-		else if (m_params[1].i == 0x06E2 || m_params[1].i == 0x07C9) {
-			const auto* w = objectWalk(m_params[0].i);
-			storeGlobalOrLocalInt(w && w->op == m_params[1].i ? 1 : 7);
-		}
-		else if (const auto* p = pendingAnim(m_params[0].i); p && p->slide.clip.task == m_params[1].i)
-			storeGlobalOrLocalInt(1);
-		else if (const auto* g = lookFor(m_params[0].i); g && g->op == m_params[1].i)
-			storeGlobalOrLocalInt(1);
-		else if (m_params[1].i == 0x05BB || m_params[1].i == 0x0673 || m_params[1].i == 0x06A5)
-			storeGlobalOrLocalInt(m_host && m_host->recoveryTask(m_params[0].i) == m_params[1].i ? 1 : 7);
-		else if (m_params[1].i==0x078F || m_params[1].i==0x07CD || m_params[1].i==0x07E1)
-			storeGlobalOrLocalInt(m_host && m_params[0].i==1 && m_params[1].i==0x078F && m_host->playerClimbing() ? 1 : 7);
-		else if (m_params[1].i == 0x05BC)
-			storeGlobalOrLocalInt(m_host && m_host->jumping(m_params[0].i) ? 1 : 7);
-		else if (m_params[1].i == 0x05CB || m_params[1].i == 0x05CA || m_params[1].i == 0x05CD || m_params[1].i == 0x0633 || m_params[1].i == 0x072B)
-			storeGlobalOrLocalInt(m_host && m_host->passengerBusy(m_params[0].i) ? 1 : 7);
-		else if (AimOrder::handles(m_params[1].i) || (m_params[1].i>=0x05D9 && m_params[1].i<=0x05DC) || m_params[1].i==0x0751 ||
-		         m_params[1].i==0x06E4 || m_params[1].i==0x0772 || m_params[1].i==0x0850 || m_params[1].i==0x0859 ||
-		         m_params[1].i==0x0A2E || m_params[1].i==0x06C7 || m_params[1].i == 0x0635 || m_params[1].i == 0x0668 ||
-		         m_params[1].i == 0x06E1 || m_params[1].i == 0x06A8 || m_params[1].i == 0x05C9 || m_params[1].i == 0x05D2 || m_params[1].i == 0x05DD ||
-		         m_params[1].i == 0x05CF || m_params[1].i == 0x05D1 || m_params[1].i == 0x05D3 || m_params[1].i == 0x05F5 || m_params[1].i == 0x0603)
-			storeGlobalOrLocalInt(m_host && m_host->walkActive(m_params[0].i, m_params[1].i) ? 1 : 7);
-		else storeGlobalOrLocalInt(m_host ? (int)m_host->animationCommand(m_params[0].i, op, nullptr, (float)m_params[1].i) : 7);
+		if (t.faulted) return 2;
+		storeGlobalOrLocalInt(scriptTaskStatus(m_params[0].i,m_params[1].i));
 		return 0;
 	case 0x0717: // START_SETTING_UP_CONVERSATION
 		collectParams(t, 1);
@@ -9747,16 +10165,17 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x094E: // DISABLE_CHAR_SPEECH
 	case 0x094F: { // ENABLE_CHAR_SPEECH
 		collectParams(t, op == 0x094F ? 1 : 2);
+		if (t.faulted) return 2;
 		const int i = speechIndex(m_params[0].i);
-		if (i < 0) return 0;
+		if (i < 0 || !m_host || !m_host->doesCharExist(m_params[0].i)) return 0;
 		const uint8_t bit = op == 0x0489 ? 1 : op == 0x0A09 ? 2 : 4;
 		const bool mute = op == 0x094E || (op != 0x094F && m_params[1].i);
 		if (mute) m_mutes[i] |= bit;
 		else m_mutes[i] &= ~bit;
 		if (mute && (op!=0x094E || m_params[1].i)) {
 			const int actor=m_params[0].i,slot=speechSlot(actor);
-			if (slot>=0 && (bit==4 || (bit==2)==(m_voices[slot].speechOp==0x09D6))) clearVoice(slot);
-			if (m_chat.speaker()==actor) clearVoice(0);
+			if (slot>=0 && (bit!=2 || m_voices[slot].speechOp!=0x09D6)) clearVoice(slot);
+			if (m_chat.speaker()==actor && (bit!=2 || !m_chat.nodes[m_chat.index].scripted)) clearVoice(0);
 		}
 		return 0;
 	}
@@ -9805,13 +10224,33 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			m_rules.muteHelis = event == 1000;
 			return 0;
 		}
-		const auto clip = op==0x018C && event>=2000 ? VoiceClip::script(event) : VoiceClip::event(event);
+		if (const int track=ScriptEvent::track(event)) {
+			if (track<0 || m_host->scriptAudioAvailable()) m_host->missionAmbience(track);
+			return 0;
+		}
+		if (const int stop=ScriptEvent::stops(event))
+			for (int i=5;i<VoiceCount;++i) if (m_voices[i].event==stop) clearVoice(i);
+		const auto clip=ScriptEvent::clip(event);
 		if (!clip.bank || !m_host->scriptAudioAvailable()) return 0;
+		if (clip.bank==59 || clip.bank==60 || event==1134 || event==1164 ||
+			    (op==0x097A && !src.xyz[0] && !src.xyz[1] && !src.xyz[2])) src={};
+		if (src.spatial && (!isfinite(src.xyz[0]) || !isfinite(src.xyz[1]) || !isfinite(src.xyz[2]))) return 0;
+		if (ScriptEvent::loop(event)) {
+			for (int i=5;i<VoiceCount;++i) if (m_voices[i].event==event && m_voices[i].busy()) {
+				m_voices[i].source=src;
+				return 0;
+			}
+		}
 		for (int i=5; i<VoiceCount; ++i) {
 			auto& v = m_voices[i];
 			if (v.busy()) continue;
 			v = {};
 			v.clip = clip;
+			v.event = event;
+			for (int j=1;j<=4;++j) {
+				const auto& bank=m_voices[j].clip;
+				if (bank.whole() && bank.bank==clip.bank) { v.bankSlot=j; break; }
+			}
 			v.source = src;
 			v.requested = true;
 			serviceVoice(i,0);
@@ -9825,20 +10264,31 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x03D2: // HAS_MISSION_AUDIO_FINISHED
 	case 0x040D: { // CLEAR_MISSION_AUDIO
 		collectParams(t, op == 0x03CF ? 2 : 1);
+		if (t.faulted) return 2;
 		const int slot = m_params[0].i;
 		if (slot < 1 || slot > 4) {
-			if (op == 0x03D0 || op == 0x03D2) updateCompareFlag(t, true);
+			if (op == 0x03D0 || op == 0x03D2) updateCompareFlag(t, op == 0x03D2);
 			return 0;
 		}
 		auto& v = m_voices[slot];
-		if (op == 0x03CF) loadVoice(slot, VoiceClip::script(m_params[1].i), false);
-		else if (op == 0x03D0) updateCompareFlag(t, v.ready || !v.clip.bank);
-		else if (op == 0x03D2) updateCompareFlag(t, !v.busy());
+		if (op == 0x03CF) loadVoice(slot, VoiceClip::mission(m_params[1].i), false);
+		else if (op == 0x03D0) updateCompareFlag(t, v.ready || v.unavailable);
+		else if (op == 0x03D2) {
+			// A loaded sample has not finished until playback actually ends.
+			// Whole banks instead track all one-shots linked to the slot.
+			bool done = !v.clip.bank || v.unavailable || v.ended;
+			if (v.clip.whole()) {
+				done = v.ready;
+				for (int i=5; i<VoiceCount && done; ++i)
+					if (m_voices[i].bankSlot == slot && m_voices[i].busy()) done = false;
+			}
+			updateCompareFlag(t, done);
+		}
 		else if (op == 0x040D) clearVoice(slot);
-		else if (v.clip.bank) {
-			if (v.playing && m_host) m_host->stopVoice(slot);
-			v.playing = false;
+		else if (v.clip.bank && !v.clip.whole()) {
+			if (v.playing || v.requested) return 0;
 			v.requested = true;
+			v.ended = false;
 			v.waitMs = 0;
 			serviceVoice(slot,0);
 		}
@@ -9940,7 +10390,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			for (int i = 0; i < m_params[1].i && i < 6; ++i) factor *= 10;
 			line.numbers[1] = (int32_t)(fabsf(value - line.numbers[0]) * factor);
 		} else for (int i = 0; i < line.count; ++i) line.numbers[i] = m_params[i].i;
-		if (m_text.enabled && m_text.count < TextCommands::MAX_LINES) {
+		if (m_text.enabled && m_text.count < TextCommands::MAX_LINES && line.key[0] &&
+		    line.x >= -640 && line.x <= 1280 && line.y >= -480 && line.y < 480 &&
+		    m_text.style.width > 0 && m_text.style.height > 0 && m_text.style.colour.a) {
 			line.style = m_text.style;
 			m_text.lines[m_text.count++] = line;
 		}
@@ -9999,11 +10451,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0A2A: { // IS_THIS_HELP_MESSAGE_BEING_DISPLAYED
 		char key[17];
 		readTextLabel(t, key, sizeof key);
-		if (t.faulted) return 0;
+		if (t.faulted) return 2;
 		if (op == 0x0A2A) updateCompareFlag(t, m_hud.help.active() && eqNoCase(key, m_hud.help.key));
 		else {
 			clearMessage(op==0x03D6,key,nullptr);
-			if (op!=0x03D6 && m_host) m_host->clearPrint(key);
+			if (op==0x03D5 && m_host && *key) m_host->clearPrint(key);
 		}
 		return 0;
 	}
@@ -10147,6 +10599,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		auto* o = currentObject(m_params[0].i);
 		if (!o) return 0;
 		for (int i=1; i<=3; ++i) if (!isfinite(m_params[i].f)) return 0;
+		contacts::recent.forgetObject(m_params[0].i);
 		// Keep the rotation and derive m/s from the script's displacement.
 		const float rate = m_objectStep > 0 ? 50.f / m_objectStep : 0.f;
 		for (int i=0; i<3; ++i) {
@@ -10601,10 +11054,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x09C5: { // IS_CHAR_USING_MAP_ATTRACTOR
 		collectParams(t,1);
 		if (t.faulted) return 2;
-		bool usingPoint=false;
-		for (const auto& a : m_spots)
-			if (a.object && a.actor == m_params[0].i && a.arrived && atSpot(a.actor,a)) usingPoint=true;
-		updateCompareFlag(t,usingPoint);
+		updateCompareFlag(t,usingMapAttractor(m_params[0].i));
 		return 0;
 	}
 	case 0x0A0A: { // ENABLE_DISABLED_ATTRACTORS_ON_OBJECT
@@ -10648,14 +11098,22 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, 6);
 		if (t.faulted) return 2;
 		int h = 0;
+		for (int i=0;i<5;++i) if (!isfinite(m_params[i].f)) { storeGlobalOrLocalInt(0); return 0; }
 		for (auto& a : m_spots) {
 			if (a.used) continue;
 			a = {};
 			a.used = true;
 			a.area = m_host ? m_host->objectArea() : 0;
 			a.x = m_params[0].f; a.y = m_params[1].f; a.z = m_params[2].f;
-			a.heading = m_params[3].f;
-			a.radius = m_params[4].f > 0.5f && m_params[4].f <= 3 ? m_params[4].f : 1.f;
+			if (m_host && a.z<-100.f) {
+				float x,y,z;
+				m_host->getPlayerPos(x,y,z);
+				a.z=m_host->getGroundZ(a.x,a.y,z);
+			}
+			a.heading=fmodf(m_params[3].f,360.f);
+			if (a.heading<0) a.heading+=360.f;
+			// FOODBRAINS passes 360 in parameter five. It is not a distance.
+			a.radius=1.f;
 			auto* s = sequence(m_params[5].i);
 			if (s && s->closed) { a.seq = s; ++s->parents; }
 			h = (int)(&a-m_spots)+1;
@@ -10742,12 +11200,36 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		storeGlobalOrLocalInt(cnt);
 		return 0;
 	}
-	case 0x0619: // SET_CHAR_COLLISION char flag
+	case 0x0619: { // SET_CHAR_COLLISION
 		collectParams(t, 2);
+		if (t.faulted) return 2;
+		const int actor=m_params[0].i;
+		if (!m_host || !m_host->doesCharExist(actor)) return 0;
+		auto* c=actor==1 ? &m_rules.playerCombat : m_host->actorCombat(actor);
+		if (c) {
+			c->noCollision=!m_params[1].i;
+			if (c->noCollision) contacts::recent.forget(m_host->contactSlot(Parent::Char,actor));
+		}
 		return 0;
-	case 0x0395: // CLEAR_AREA x y z radius clearParticles
+	}
+	case 0x0395: { // CWorld::ClearCarsFromArea / ClearPedsFromArea
 		collectParams(t, 5);
+		if (t.faulted) return 2;
+		const FireRegion region{m_params[0].f,m_params[1].f,m_params[2].f,m_params[3].f,0,0,true};
+		if (!m_host || !isfinite(region.x) || !isfinite(region.y) || !isfinite(region.z) ||
+		    !isfinite(region.a) || region.a < 0) return 0;
+		m_host->clearAmbient(region);
+		if (m_params[4].i) {
+			const int area = m_host->getArea();
+			for (auto& p : effects.puffs)
+				if (p.life && p.area == area && region.contains(p.sprite.x,p.sprite.y,p.sprite.z)) p = {};
+			// Stop local emitters without invalidating their SCM handles.
+			for (auto& s : effects.slots)
+				if (s.playing && s.kind != WorldEffects::Fire && s.area == area &&
+				    region.contains(s.x,s.y,s.z)) s.playing = false;
+		}
 		return 0;
+	}
 	case 0x0581: // DISPLAY_RADAR
 	case 0x0826: // DISPLAY_HUD
 	case 0x09B9: // DISPLAY_CAR_NAMES
@@ -10859,7 +11341,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		bool valid = false;
 		const bool group = op == 0x06AE || op == 0x07E6;
 		const bool copy = op == 0x0978 || op == 0x07E5 || op == 0x07E6;
-		if (copy) valid = decisionReaction(src, reaction, group);
+		if (copy && src==-1 && !group) valid=true; // default mission pedestrian
+		else if (copy) valid = decisionReaction(src, reaction, group);
 		else if (src >= 0 && src <= 5) {
 			// Empty, normal, tough, weak, steal and mission.
 			static constexpr Reaction types[] = { Reaction::Passive, Reaction::Normal, Reaction::Tough,
@@ -10876,7 +11359,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			                            groupReaction(m_nextDecision, reactionScratch));
 			if (copy && !copyResponses(src, m_nextDecision)) break;
 			handle = m_nextDecision;
-			d = {handle, reaction, group};
+			const int profile=copy ? (src==-1 ? 8 : decisionProfile(src)) : src ? src+7 : 6;
+			d = {handle, reaction, group, (uint8_t)profile};
 			break;
 		}
 		storeGlobalOrLocalInt(handle);
@@ -10894,7 +11378,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, 2);
 		if (t.faulted) return 2;
 		Reaction reaction{};
-		if (m_host && decisionReaction(m_params[1].i, reaction))
+		if (m_host && m_params[1].i==-1)
+			m_host->setCharReaction(m_params[0].i,0,Reaction::Normal);
+		else if (m_host && decisionReaction(m_params[1].i, reaction))
 			m_host->setCharReaction(m_params[0].i, m_params[1].i, reaction);
 		return 0;
 	}
@@ -11015,21 +11501,37 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x015F: // SET_FIXED_CAMERA_POSITION
 		collectParams(t, 6);
+		if (t.faulted) return 2;
+		for (int i=0;i<6;++i) if (!isfinite(m_params[i].f)) return 0;
+		// Preserve the displayed eye until POINT_CAMERA_AT_POINT starts
+		// the next transition, including consecutive fixed shots.
+		if (m_camera.pointing && !m_camera.pendingEye) {
+			m_camera.mounted = m_camera.fixed;
+			if (!m_camera.positioned && m_host) {
+				const auto view=m_host->gameCamera();
+				for (int i=0;i<3;++i) m_camera.mounted.eye[i]=view.eye[i];
+			}
+			m_camera.pendingEye = true;
+		}
 		m_camera.positioned = true;
-		for (int i = 0; i < 3; ++i) m_camera.fixed.eye[i] = m_params[i].f;
+		for (int i = 0; i < 3; ++i) {
+			m_camera.fixed.eye[i] = m_params[i].f;
+			m_camera.upOffset[i] = m_params[i+3].f;
+		}
 		return 0;
-	case 0x0160: // POINT_CAMERA_AT_POINT
+	case 0x0160: { // POINT_CAMERA_AT_POINT
 		collectParams(t, 4);
 		if (t.faulted) return 2;
+		const float target[]={m_params[0].f,m_params[1].f,m_params[2].f};
+		for (float v : target) if (!isfinite(v)) return 0;
 		if (m_params[3].i==1 && m_host) {
 			CameraView from=m_host->gameCamera();
-			m_camera.apply(from);
+			m_camera.apply(from, true);
 			m_camera.beginBlend(from);
 		} else m_camera.remaining = 0;
-		m_camera.rig = {};
-		m_camera.pointing = true;
-		for (int i = 0; i < 3; ++i) m_camera.fixed.target[i] = m_params[i].f;
+		m_camera.point(target);
 		return 0;
+	}
 	case 0x0920: // CAMERA_SET_VECTOR_TRACK
 	case 0x0936: { // CAMERA_SET_VECTOR_MOVE
 		collectParams(t, 8);
@@ -11332,7 +11834,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			marker->always=m_params[1].i!=0;
 		} else {
 			const int index=m_host->nearestEntry(m_params[1].f,m_params[2].f,m_params[3].f);
-			if (index<0 || index>32767 || index==marker->entry) return 0;
+			// A failed rebind clears the previous door, keeping the target intact.
+			if (index < -1 || index > 32767 || index == marker->entry) return 0;
 			marker->entry=index;
 		}
 		++radar->version;
@@ -11492,9 +11995,9 @@ void Vm::visitRestaurant(Restaurant branch) {
 	const int slot=findStreamSlot(script);
 	const auto& code=m_streamSlots[slot];
 	uint32_t hash=2166136261u;
-	if (code.size>=552)
-		for (unsigned i=0;i<552;++i) hash=(hash^code.data[i])*16777619u;
-	if (hash==0xc7a06f91u) {
+	if (code.size>=597)
+		for (unsigned i=0;i<597;++i) hash=(hash^code.data[i])*16777619u;
+	if (hash==0x4036b4d6u) {
 		Thread t{};
 		t.streamSlot=slot;
 		t.ip=81+157*(branch-1);
@@ -11504,6 +12007,10 @@ void Vm::visitRestaurant(Restaurant branch) {
 		bool traced=false;
 		for (int i=0;i<6;++i) if (stepThread(t,traced)!=0 || t.faulted) break;
 		if (!t.faulted && t.locals[11].i>0) {
+			// Run FOODBRAINS' ADD_ATTRACTOR with the native counter handling its sequence.
+			t.ip=574;
+			t.locals[8].i=0;
+			if (!stepThread(t,traced) && !t.faulted) r.attractor=t.locals[9].i;
 			r.model=t.locals[11].i;
 			for (int i=0;i<3;++i) r.counter[i]=t.locals[3+i].f;
 			r.counter[1]-=2.f; // customer side of the south-facing till
@@ -11523,6 +12030,7 @@ void Vm::closeCounter(Counter& r) {
 void Vm::leaveRestaurant() {
 	if (!m_restaurant.branch) return;
 	closeCounter(m_restaurant);
+	if (auto* a=spot(m_restaurant.attractor)) clearSpot(*a);
 	const auto previous=m_restaurant;
 	m_restaurant={};
 	if (!m_host) return;
@@ -11640,6 +12148,7 @@ void Vm::browseAmmu(bool near,bool interact) {
 		panel->interactive=panel->background=true;
 		panel->count=1;
 		ammuPage(*panel,0);
+		say(r.actor,333,0x0947);
 		m_menuKeys=16;
 		return;
 	}
@@ -11654,6 +12163,8 @@ void Vm::browseAmmu(bool near,bool interact) {
 		r.feedback=AmmuShop::Full;
 	else if (m_host->getMoney()<priceOf(*item)) r.feedback=AmmuShop::Poor;
 	else r.feedback=buyItem(*item) ? AmmuShop::Bought : AmmuShop::Unavailable;
+	if (r.feedback==AmmuShop::Bought || r.feedback==AmmuShop::Poor)
+		say(r.actor,r.feedback==AmmuShop::Bought ? 323 : 324,0x0947);
 }
 
 bool Vm::atCounter(Counter& r,bool near,const float* clerk) {
@@ -11665,6 +12176,9 @@ bool Vm::atCounter(Counter& r,bool near,const float* clerk) {
 		r.actor=m_host->createVendor(4,r.model,clerk[0],clerk[1],clerk[2]);
 		if (!r.actor) return false;
 		m_host->setCharHeading(r.actor,clerk[1]>r.counter[1] ? 180.f : 0.f);
+		if (&r==&m_restaurant) {
+			if (auto* a=spot(m_restaurant.attractor)) useAttractor(r.actor,*a,true);
+		}
 		if (&r==&m_restaurant && !m_host->animationLoaded("food")) {
 			m_host->requestAnimation("food");
 			m_restaurant.requested=true;
@@ -11694,6 +12208,7 @@ void Vm::orderFood(bool near, bool interact) {
 		auto* p=createPanel();
 		if (!p) return;
 		m_host->setPlayerHeading(0.f);
+		say(r.actor,333,0x0947);
 		r.panel=p->handle;
 		p->interactive=p->background=true;
 		p->count=1;
@@ -11713,7 +12228,7 @@ void Vm::orderFood(bool near, bool interact) {
 	const auto* item=meal(r.branch,row);
 	if (!item) return;
 	r.broke=m_host->getMoney()<priceOf(*item);
-	if (r.broke) return;
+	if (r.broke) { say(r.actor,324,0x0947); return; }
 	if (!r.meals) {
 		r.initialHealth=m_host->getPlayerHealth();
 		r.initialFat=m_host->getFloatStat(21);
@@ -11727,6 +12242,7 @@ void Vm::orderFood(bool near, bool interact) {
 		m_host->setCharHealth(1,r.initialHealth>20 ? r.initialHealth-10 : 10);
 		closeCounter(r);
 	}
+	say(r.actor,r.full ? 325 : 323,0x0947);
 	if (m_host->animationLoaded("food")) {
 		static constexpr const char* clips[]={"EAT_Pizza","EAT_Chicken","EAT_Burger"};
 		Animation a{};

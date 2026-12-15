@@ -7,6 +7,7 @@
 namespace aeambience {
 
 void reset();
+void missionTrack(int command); // start ID, stop -ID, reset 0
 void service(bool paused);   // once per frame in game
 int wantedTrack();           // last requested track (-1 none), debug
 

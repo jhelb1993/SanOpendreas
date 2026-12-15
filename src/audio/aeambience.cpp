@@ -13,18 +13,23 @@ namespace aeambience {
 static int s_track = -1;      // m_RequestedSettings.TrackID while starting/playing
 static int s_want = -1;
 static int s_failed = -1;
+static int s_mission = -1;
+
+void missionTrack(int command) {
+	if (command > 0) s_mission = command;
+	else if (!command || s_mission == -command) s_mission = -1;
+}
 static float s_volume = ae::VOLUME_SILENCE;
 
 void reset() {
 	aestream::stop();
-	s_track = s_want = -1;
+	s_track = s_want = s_mission = -1;
 	s_volume = ae::VOLUME_SILENCE;
 }
 
 int wantedTrack() { return s_want; }
 
-// UpdateAmbienceTrackAndVolume's audio zone -> track table (radio zones and
-// the special mission tracks are not ported)
+// UpdateAmbienceTrackAndVolume's audio zone -> track table (radio zones excluded)
 static int trackForZone(int zone, float& vol) {
 	float sx, sy, sz;
 	switch (zone) {
@@ -71,7 +76,8 @@ void service(bool paused) {
 
 	float vol = -6.0f;
 	int want = -1;
-	if (weather::g.sandstorm > 0.0f) {
+	if (s_mission >= 0) want = s_mission;
+	else if (weather::g.sandstorm > 0.0f) {
 		want = 167;   // the desert storm loop
 		vol = log10f(2.0f) * log2f(weather::g.sandstorm);
 	} else {

@@ -1,3 +1,4 @@
+#include "game/contact_log.h"
 #include "game/collision.h"
 
 #include <math.h>
@@ -78,10 +79,20 @@ bool pending() { return s_stats.missing != 0 || world::sectorsPending(); }
 void invalidateObjects() { s_nearDirty = true; }
 bool nearPending() { return s_stats.missing != 0 || world::nearSectorsPending() || s_nearDirty; }
 
-bool pendingAt(float x, float y) {
-	if (!available() || !nearPending()) return false;
+bool inWindow(float x, float y) {
 	const float dx = x - s_gatherX, dy = y - s_gatherY;
 	return dx * dx + dy * dy < GATHER_M * GATHER_M;
+}
+
+bool pendingAt(float x, float y) {
+	return available() && nearPending() && inWindow(x,y);
+}
+
+bool entityPending(float x, float y, float z, uint16_t& ticket) {
+	if (!available()) return false;
+	if (!inWindow(x,y)) return world::entityCollisionPending(x,y,z,ticket);
+	ticket = 0;
+	return nearPending();
 }
 
 static inline int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
@@ -431,7 +442,7 @@ static void closestOnSegment(const int16_t* p, const int16_t* q, const int32_t c
 
 // walls: faces with |n.z| < 0.6 only and a horizontal push (CJ, the floor is
 // groundAt's); otherwise every face, pushed along the contact normal (cars).
-static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0) {
+static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0, int body=-1) {
 	bool touched = false;
 	forSphere(w, rc, [&](const Near& n) {
 		if (n.object && n.object==ignoredObject) return;
@@ -454,6 +465,7 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			w[0] += pw[0];
 			w[1] += pw[1];
 			if (!walls) w[2] += pw[2];
+			if (n.object) contacts::recent.object(body,n.object);
 			toLocal(n, w, C);
 			touched = true;
 		};
@@ -562,11 +574,11 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 	return touched;
 }
 
-bool pushSphere(float& x, float& y, float z, float r, int ignoredObject) {
+bool pushSphere(float& x, float& y, float z, float r, int ignoredObject, int body) {
 	if (!s_numNear) return false;
 	const perf::Tick t0 = perf::ticks();
 	int32_t w[3] = { cu(x), cu(y), cu(z) };
-	const bool touched = sphereCore(w, (int32_t)(r * 128.0f), true, nullptr, ignoredObject);
+	const bool touched = sphereCore(w, (int32_t)(r * 128.0f), true, nullptr, ignoredObject, body);
 	x = (float)w[0] * (1.0f / 128.0f);
 	y = (float)w[1] * (1.0f / 128.0f);
 	const u32 us = perf::usSince(t0);
@@ -575,12 +587,12 @@ bool pushSphere(float& x, float& y, float z, float r, int ignoredObject) {
 	return touched;
 }
 
-bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface) {
+bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface, int body) {
 	if (!s_numNear || !s_numSub) return false;
 	const perf::Tick t0 = perf::ticks();
 	int32_t w[3] = { c[0], c[1], c[2] };
 	surface = 0;
-	const bool touched = sphereCore(w, rc, false, &surface);
+	const bool touched = sphereCore(w, rc, false, &surface, 0, body);
 	for (int k = 0; k < 3; k++) out[k] = w[k] - c[k];
 	const u32 us = perf::usSince(t0);
 	s_queryUs += us;
@@ -626,17 +638,31 @@ static void addWant(uint16_t model, int32_t key) {
 #endif
 }
 
-static bool evictOne(bool urgent) {
+static bool evictOne(bool urgent, bool entity = false) {
 	// Only linked records can be evicted. Keep the link to the oldest
 	// eligible entry so removal does not require a second traversal.
 	uint16_t* victim = nullptr;
 	// The current near list may span several frames. Never evict its records.
 	uint32_t oldest = urgent ? s_frame - s_gatherFrame : 2 * GATHER_FRAMES;
 	for (uint16_t* link = &s_resident; *link != UINT16_MAX; link = &s_index[*link].nextResident) {
+		if (entity && world::entityCollisionModel(*link)) continue;
 		const uint32_t age = s_frame - s_refs[*link].lastUse;
 		if (age > oldest) {
 			victim = link;
 			oldest = age;
+		}
+	}
+	// The wider speculative ring also refreshes lastUse. Only a scripted
+	// entity may displace that ring, never records referenced by live physics.
+	if (!victim && entity) {
+		uint32_t largest = 0;
+		for (uint16_t* link = &s_resident; *link != UINT16_MAX; link = &s_index[*link].nextResident) {
+			if (s_index[*link].size <= largest || world::entityCollisionModel(*link)) continue;
+			int i = 0;
+			while (i < s_numNear && s_near[i].model != *link) ++i;
+			if (i < s_numNear) continue;
+			largest = s_index[*link].size;
+			victim = link;
 		}
 	}
 	if (!victim) return false;
@@ -650,19 +676,19 @@ static bool evictOne(bool urgent) {
 	return true;
 }
 
-static bool load(uint16_t model, bool close) {
+static bool load(uint16_t model, bool close, bool entity = false) {
 	const ModelIndex& ix = s_index[model];
 	if (s_refs[model].data || !ix.offset) return true;
 	while (s_bytes + ix.size > COL_CACHE_BYTES)
-		if (!evictOne(close)) return false;
+		if (!evictOne(close,entity)) return false;
 	Model* c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 	// Reclaim stale collision data before displacing visible geometry.
-	while (!c && evictOne(close)) {
+	while (!c && evictOne(close,entity)) {
 		c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 		if (!close) break;
 	}
 	// collision under CJ matters more than a far map model
-	if (!c && world::releaseRam(ix.size, close)) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
+	if (!c && world::releaseRam(ix.size, close, entity)) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 	if (!c) {
 		logging::message("\x1b[33mcol: no RAM for model %u (%luB)\x1b[39m", model, (unsigned long)ix.size);
 		return false;
@@ -680,6 +706,30 @@ static bool load(uint16_t model, bool close) {
 	s_stats.models++;
 	s_stats.loads++;
 	return true;
+}
+
+bool hasRecord(uint16_t model) {
+	return s_index && s_refs && model < s_numModels && s_index[model].offset;
+}
+
+// Same 3D broad phase as gather(), in sixteenths of a metre.
+int nearbyRadius(uint16_t model, const int32_t* pos, int x, int y, int z) {
+	if (!hasRecord(model)) return -1;
+	const int radius = s_index[model].radius;
+	const int reach = GATHER_M * 16 + radius;
+	const int dx = (pos[0] >> 8) - x, dy = (pos[1] >> 8) - y, dz = (pos[2] >> 8) - z;
+	if (reach > 0x6000 || iabs(dx) > reach || iabs(dy) > reach || iabs(dz) > reach ||
+	    distanceSquared(dx,dy,dz) >= reach * reach) return -1;
+	return (radius + 15) >> 4;
+}
+
+bool prefetchModel(uint16_t model, bool entity) {
+	if (!hasRecord(model)) return true;
+	if (s_refs[model].data) {
+		s_refs[model].lastUse = s_frame;
+		return true;
+	}
+	return load(model, false, entity);
 }
 
 static void gather(float x, float y, float z) {
@@ -838,6 +888,7 @@ void update(float x, float y, float z) {
 }
 
 void resetScene() {
+	contacts::recent = {};
 	s_numNear = s_numWant = 0;
 	s_numSub = -1;
 	s_nearDirty = true;

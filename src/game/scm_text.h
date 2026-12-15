@@ -47,7 +47,7 @@ struct TextWindow {
 };
 
 struct TextCommands {
-	static constexpr int MAX_LINES = 8;
+	static constexpr int MAX_LINES = 16;
 	TextStyle style;
 	TextDraw lines[MAX_LINES];
 	TextWindow windows[4];

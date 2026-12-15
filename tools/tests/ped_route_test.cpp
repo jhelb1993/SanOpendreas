@@ -8,6 +8,11 @@ namespace peddata {
 static PathNode nodes[70]{};
 static int links[70][3]{};
 static int unloaded = -1;
+static int lookups;
+int nearestNode(float x,float,float,float,bool) {
+	++lookups;
+	return node(int(x)) ? int(x) : -1;
+}
 const PathNode* node(int i) { return i >= 0 && i < 70 && i != unloaded ? &nodes[i] : nullptr; }
 int link(const PathNode* n, int k) { return links[n - nodes][k]; }
 static void edge(int a, int b) { links[a][nodes[a].numLinks++] = b; }
@@ -38,5 +43,28 @@ int main() {
 	assert(route.plan(5, 28) && route.count == 24);
 	assert(!route.plan(5, 29) && !route.count);
 	assert(!route.plan(5, 69));
-	puts("Ped routes passed: detour, cycle, discarded page, shortest link count and limits");
+	assert(route.plan(5,69,true) && route.partial && route.count==24);
+	assert(route.target(5,0,dx,dy) && dx==1);
+	route.begin(true,0,.4f);
+	for (int i=5;i<69;++i) {
+		assert(route.steer(i,0,0,69,0,false,2,dx,dy));
+		assert(dx>0 && !dy);
+	}
+	assert(!route.steer(69,0,0,69,0,false,2,dx,dy));
+	route.begin(true,0,1.5f);
+	assert(!route.steer(3,0,0,4,0,false,2,dx,dy));
+	route.begin(false,0,.1f);
+	lookups=0;
+	assert(route.steer(3.8f,0,0,4,0,false,2,dx,dy) && !lookups);
+	assert(!route.steer(3.95f,0,0,4,0,false,2,dx,dy));
+	route.begin(true,0,.4f);
+	unloaded=4;
+	assert(route.steer(0,0,0,4,0,false,1,dx,dy) && dx==4 && lookups==2);
+	unloaded=-1;
+	assert(route.steer(0,0,0,4,0,false,10,dx,dy) && lookups==2);
+	assert(route.steer(0,0,0,4,0,false,20,dx,dy) && dx==1 && lookups==4);
+	nodes[1].flags=PATHNODE_SWITCHED_OFF;
+	assert(route.steer(0,0,0,4,0,false,1,dx,dy));
+	assert(route.steer(0,0,0,4,0,false,1,dx,dy) && dx==2);
+	puts("Ped routes passed (detour, cycle, page reload, multi-stage paths and arrival radius)");
 }

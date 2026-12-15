@@ -1,8 +1,11 @@
 #include "game/world.h"
+#include "game/scm_events.h"
+#include "game/scene_search.h"
 #include "game/scm_ipl.h"
 #include "game/scm_host.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits.h>
 #include <math.h>
 #include <nds.h>
@@ -281,7 +284,126 @@ struct Prop {
 };
 static Prop s_props[scm::ObjectPool::Capacity];
 
+bool readAt(uint32_t offset, void* dst, uint32_t bytes);
+
+// One disk lookup on a miss. Keep just the recent positive IDs in RAM,
+// since scripted props may be queried on every draw.
+static FILE* s_ids;
+static uint32_t s_idCount;
+static ds::WorldId positiveModel(unsigned id) {
+	if (!s_ids || id >= s_idCount) return {};
+	struct CachedId { uint16_t id; ds::WorldId index; };
+	static CachedId cache[16];
+	auto& entry = cache[id % 16];
+	if (entry.id == id) return entry.index;
+	ds::WorldId index{};
+	if (fseek(s_ids, sizeof(ds::WorldIdHeader) + id*sizeof index, SEEK_SET) ||
+	    fread(&index,sizeof index,1,s_ids)!=1) return {};
+	if (index.modelPlusOne > s_hdr.numModels) return {};
+	if (index.modelPlusOne) {
+		char name[25]{};
+		if (!readAt(s_hdr.modelsOffset + (index.modelPlusOne-1)*sizeof(ds::WorldModel),name,24) ||
+		    uint16_t(ds::fnv1a(name)) != index.nameHash) return {};
+	}
+	entry = {uint16_t(id),index};
+	return entry.index;
+}
+
+bool scriptModelDefined(int model) {
+	if (model <= 0) return scriptModel(model) >= 0;
+	const auto entry = positiveModel(model);
+	// For a loose IDE definition the second field holds its one-based name index.
+	return entry.modelPlusOne || entry.nameHash;
+}
+
+// Models outside the placement table (default.ide and script-only names)
+// have no DWLD geometry slot. Retain their native DMDL while requested.
+struct LooseModel {
+	uint8_t* data;
+	Pack* pack;
+	int id;
+	uint32_t offset, bytes, done;
+};
+static LooseModel s_loose[4];
+static constexpr int LOOSE_BASE = 65536;
+
+static bool looseSource(int id, Pack*& pack, ds::PackEntry& entry) {
+	char name[29]{};
+	if (id < 0) {
+		if (!scm_host::vm().usedObjectName(id,name)) return false;
+	} else {
+		const auto index = positiveModel(id);
+		if (index.modelPlusOne || !index.nameHash) return false;
+		const auto offset = sizeof(ds::WorldIdHeader)+s_idCount*sizeof index+(index.nameHash-1)*24;
+		if (fseek(s_ids,offset,SEEK_SET) || fread(name,1,24,s_ids)!=24) return false;
+	}
+	if (!name[0]) return false;
+	strcat(name,".dff");
+	pack = &streaming::g_models;
+	if (!pack->find(name,entry)) {
+		pack = &streaming::g_interiors;
+		if (!pack->find(name,entry)) return false;
+	}
+	return entry.size >= sizeof(ds::ModelHeader);
+}
+
+static int pinLoose(int id) {
+	Pack* pack;
+	ds::PackEntry entry{};
+	if (!looseSource(id,pack,entry)) return scm::Host::ModelMissing;
+	for (unsigned i=0; i<std::size(s_loose); ++i) {
+		auto& m = s_loose[i];
+		if (m.data) continue;
+		auto* data = (uint8_t*)mem::alloc(entry.size,mem::TAG_MODEL);
+		if (!data) return scm::Host::ModelBusy;
+		m = {data,pack,id,entry.offset,entry.size,0};
+		return LOOSE_BASE+i;
+	}
+	return scm::Host::ModelBusy;
+}
+
+static int pollLoose(LooseModel& m) {
+	if (!m.data) return -1;
+	if (m.done == m.bytes) return 1;
+	const auto n = std::min<uint32_t>(2048,m.bytes-m.done);
+	if (!m.pack->read(m.offset+m.done,m.data+m.done,n)) return -1;
+	m.done += n;
+	const auto* h = reinterpret_cast<const ds::ModelHeader*>(m.data);
+	if (h->magic != DS_FOURCC('D','M','D','L') || h->version != 2) return -1;
+	return m.done == m.bytes;
+}
+
+// Pins store DWLD indices plus one. A slot can move during an area reset.
+static uint16_t s_pins[16];
+int pinModel(int model) {
+	if (!ready()) return scm::Host::ModelBusy;
+	const int index = scriptModel(model);
+	if (index < 0) return pinLoose(model);
+	for (auto& pin : s_pins) if (!pin) { pin=index+1; return index; }
+	return -1;
+}
+void unpinModel(int index) {
+	if (index >= LOOSE_BASE) {
+		auto& m = s_loose[index-LOOSE_BASE];
+		mem::free(m.data);
+		m = {};
+		return;
+	}
+	for (auto& pin : s_pins) if (pin == index+1) { pin=0; return; }
+}
+int pinnedState(int index) {
+	if (index >= LOOSE_BASE) return pollLoose(s_loose[index-LOOSE_BASE]);
+	if (!ready() || (unsigned)index >= s_hdr.numModels) return -1;
+	const int slot = s_models[index].slotIndex();
+	if (slot == NONE) return 0;
+	auto& s = s_slots[slot];
+	if (s.state == SLOT_FAILED) return -1;
+	s.lastUse = s_frame;
+	return s.state == SLOT_READY;
+}
+
 int scriptModel(int model) {
+	if (model > 0) return int(positiveModel(model).modelPlusOne)-1;
 	if (model >= 0 || model <= -512) return -1;
 	const auto index = s_scriptModels[-model];
 	return index < s_hdr.numModels ? index : -1;
@@ -860,7 +982,14 @@ static void dropPrediction() {
 bool scriptModelAvailable(int model, bool resident) {
 	if (!ready()) return false;
 	const int index = scriptModel(model);
-	if (index < 0) return false;
+	if (index < 0) {
+		for (const auto& m : s_loose)
+			if (m.data && m.id==model) return !resident || m.done==m.bytes;
+		if (resident) return false;
+		Pack* pack;
+		ds::PackEntry entry{};
+		return looseSource(model,pack,entry);
+	}
 	const int slot = s_models[index].slotIndex();
 	if (slot != NONE && s_slots[slot].state == SLOT_READY) return true;
 	ModelSource source{};
@@ -1844,11 +1973,11 @@ static unsigned s_editCount;
 // CStreamedScripts object brains. Copy the placement, never retain a sector
 // pointer across streaming updates. Use 1/128 m to square the 70 m range
 // in 32 bits. Prefer the nearest owner within its own activation radius.
-int nearbyMapShop(float x, float y, float z, Instance& out) {
+int nearbyMapShop(float x, float y, float z, Instance& out, const scm::WorldEvents& events) {
 	if (!ready()) return 0;
 	const int px=int(x*128), py=int(y*128), pz=int(z*128);
 	constexpr int range=70*128;
-	int best=range*range, model=0;
+	int best=range*range, model=0, priority=INT_MIN;
 	for (const auto& sc : s_sectors) {
 		if (!sc.used) continue;
 		for (int i=0; i<sc.count; ++i) {
@@ -1856,10 +1985,13 @@ int nearbyMapShop(float x, float y, float z, Instance& out) {
 			const int dx=(in.pos[0]>>5)-px, dy=(in.pos[1]>>5)-py, dz=(in.pos[2]>>5)-pz;
 			if (abs(dx)>range || abs(dy)>range || abs(dz)>range) continue;
 			const int d=dx*dx+dy*dy+dz*dz;
-			if (d>best) continue;
-			const int first=d<=6*128*6*128 ? 14 : 21;
-			for (int j=first; j<=23; ++j) {
-				if (in.model!=s_scriptModels[j] || !collisionEnabled(in)) continue;
+			if (d>range*range) continue;
+			for (int j=14; j<=23; ++j) {
+				if (in.model!=s_scriptModels[j]) continue;
+				const auto* b=events.shop(-j,d*(1.f/16384));
+				if (!b || b->priority<priority || (b->priority==priority && d>=best && model) ||
+				    !collisionEnabled(in)) continue;
+				priority=b->priority;
 				best=d;
 				model=-j;
 				out=in;
@@ -2042,6 +2174,18 @@ static bool loadSector(int sx, int sy, uint32_t& totals) {
 	return true;
 }
 
+static SceneSearch destination, collisionRequest;
+static EntityCollisionSearch entityCollision;
+static uint32_t nextTicket;
+static uint8_t arrivalFrames;
+static void clearView(const SceneSearch* keep);
+
+static bool arriving(float x, float y) {
+	if (!arrivalFrames && !destination.ticks) return false;
+	const float dx = x - destination.x / 16.f, dy = y - destination.y / 16.f;
+	return dx*dx + dy*dy <= 48.f*48.f;
+}
+
 // Keeps every sector within the view distance (+ margin) of (x, y) loaded.
 // `maxLoads` bounds the file reads per call.
 static void updateSectors(float x, float y, int maxLoads) {
@@ -2061,7 +2205,7 @@ static void updateSectors(float x, float y, int maxLoads) {
 	};
 	if (cx != s_centerX || cy != s_centerY || r != s_windowR) {
 		if (s_centerX != -9999 && (iabs(cx - s_centerX) > r || iabs(cy - s_centerY) > r))
-			suspend();
+			clearView(arriving(x,y) ? &destination : nullptr);
 		for (Sector& sc : s_sectors)
 			if (sc.used && !inWindow(sc.sx, sc.sy)) freeSector(sc);
 		s_centerX = cx;
@@ -2797,6 +2941,9 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		if (timing::usSince(t0) < budgetUs) worked |= finishLoad(s_slots[i], t0, budgetUs);
 		pendingLoads += s_slots[i].state == SLOT_LOADING || s_slots[i].state == SLOT_READING;
 	}
+	// Script objects outside the camera still use the normal read/compile budget.
+	for (auto pin : s_pins) if (pin && s_models[pin-1].slotIndex() == NONE)
+		addWant(pin-1, -128*16);
 	for (int i = 0; i < s_numWant && maxStarts > 0 && pendingLoads < (s_area == 14 ? 1 : MAX_LOADING) && timing::usSince(t0) < budgetUs; i++) {
 		if (s_models[s_want[i].model].slotIndex() != NONE) continue;
 #ifdef GTASADS_DEBUG
@@ -2831,8 +2978,131 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 	s_stats.texVram = s_texVram;
 }
 
-void update(float x, float y, float leadX, float leadY) {
+void resetRequests() {
+	arrivalFrames = 0;
+	destination = {};
+	collisionRequest = {};
+	entityCollision.search = {};
+}
+
+uint32_t loadingScene() { return destination.ticks ? nextTicket : 0; }
+
+void cancelScene(uint32_t ticket) {
+	if (ticket == loadingScene()) destination = {};
+}
+
+bool entityCollisionModel(uint16_t model) {
+	return entityCollision.search.ticks && entityCollision.search.contains(model);
+}
+
+bool entityCollisionPending(float x, float y, float z, uint16_t& ticket) {
+	return ready() && entityCollision.poll(s_hdr,x,y,z,ticket);
+}
+
+void requestCollision(float x, float y) {
 	if (!ready()) return;
+	SceneSearch request;
+	if (!request.start(s_hdr,x,y,0,true)) return;
+	if (collisionRequest.ticks && collisionRequest.x == request.x && collisionRequest.y == request.y) return;
+	collisionRequest = request;
+}
+
+void loadScene(float x, float y, float z, float heading, bool directional) {
+	arrivalFrames = 0;
+	if (!ready() || !destination.start(s_hdr,x,y,z,false,heading,directional)) return;
+	if (!++nextTicket) ++nextTicket;
+}
+
+static void serviceRequest(SceneSearch& q) {
+	// CStreaming::LoadScene / CColStore::RequestCollision. Bound the wait even
+	// if the destination cannot coexist with the current view in the DS heap.
+	if (!q.ticks) return;
+	if (!--q.ticks) {
+		// Preserve partial progress across the warp even if the last slots
+		// could not be allocated alongside the source scene.
+		if (!q.collisionOnly && !q.scanning()) arrivalFrames = 30;
+		return;
+	}
+	if (q.scanning()) {
+		mem::Scratch scratch;
+		auto* buf = (ds::WorldInstance*)scratch.alloc(sizeof(ds::WorldInstance)*q.Batch);
+		if (!buf) return;
+		if (!q.scan(s_file,s_hdr,buf,[&](ds::WorldInstance& in) {
+			if (in.model >= s_hdr.numModels || (in.area != s_area && in.area != 13)) return;
+			if (s_hdr.version == 6) in.ipl = 0;
+			if (in.ipl && !(in.ipl & s_iplActive)) return;
+			if (s_editCount) {
+				Inst placement{};
+				memcpy(placement.pos,in.pos,sizeof in.pos);
+				placement.area = in.area;
+				placement.ipl = in.ipl;
+				for (unsigned i=0; i<s_editCount; ++i) {
+					const auto& edit = s_edits[i];
+					if (edit.original != in.model || !edit.matches(placement)) continue;
+					if (edit.disabled || edit.current >= s_hdr.numModels) return;
+					in.model = edit.current;
+					break;
+				}
+			}
+			const auto& m = s_models[in.model];
+			if (m.detail & s_lastDetailFilter) return;
+			if (&q == &entityCollision.search) {
+				const int radius = col::nearbyRadius(in.model,in.pos,q.x,q.y,q.z);
+				if (radius >= 0) q.consider(in,radius,true);
+			} else if (!q.collisionOnly || col::hasRecord(in.model)) q.consider(in,m.radius);
+		})) q.ticks = 0;
+		return;
+	}
+	// A large record may not fit until the player leaves the source. Let
+	// smaller records through and let the local gather retry on arrival.
+	if (q.collisionCursor < q.count &&
+	    (col::prefetchModel(q.candidates[q.collisionCursor].model, &q == &entityCollision.search) || ++q.retries >= 3)) {
+		++q.collisionCursor;
+		q.retries = 0;
+	}
+	bool done = q.collisionCursor == q.count;
+	if (done && &q == &entityCollision.search) {
+		// The local gather can reclaim a remote record during a scan.
+		// Retry missing records within the existing 120-step deadline.
+		done = entityCollision.verify([](uint16_t model) {
+			return !col::hasRecord(model) || col::residentModel(model);
+		});
+	}
+	if (!q.collisionOnly) {
+		int requested = 0, readyCount = 0;
+		bool pending = false;
+		for (int i=0; i<q.count; ++i) {
+			const auto model = q.candidates[i].model;
+			const int state = pinnedState(model);
+			if (state > 0) ++readyCount;
+			if (state) continue; // ready or failed
+			pending = true;
+			if (s_models[model].slotIndex() == NONE && requested++ < 2) addWant(model,-96*16+i);
+		}
+		// The source view can occupy the last usable slots. After collision
+		// prefetch, allow the warp to release them if nothing else becomes ready.
+		if (readyCount > q.bestReady) {
+			q.bestReady = readyCount;
+			q.stalled = 0;
+		}
+		if (done && pending && ++q.stalled < 24) done = false;
+	}
+	if (done) {
+		q.ticks = 0;
+		if (!q.collisionOnly) arrivalFrames = 30;
+	}
+}
+
+bool update(float x, float y, float leadX, float leadY, bool automatic) {
+	if (!ready()) return false;
+	const bool arrival = arriving(x,y);
+	if (arrivalFrames && !arrival) --arrivalFrames;
+	if (!automatic) {
+		s_numWant = 0;
+		leadDx = leadDy = 0;
+		if (!arrival && !destination.ticks && !collisionRequest.ticks && !entityCollision.search.ticks &&
+		    std::none_of(std::begin(s_pins),std::end(s_pins),[](uint16_t pin){ return pin != 0; })) return false;
+	}
 	// draw() precedes update(). The previous tick's cost only reflects
 	// a complete frame if a draw was submitted on that tick.
 	if (s_previousDraw) s_renderedUs = timing::frameUs();
@@ -2858,14 +3128,21 @@ void update(float x, float y, float leadX, float leadY) {
 		s_stats.compileUs = s_stats.startUs = 0;
 	const u32 sectorT0 = timing::ticks();
 #endif
-	updateSectors(x, y, s_boost ? 4 : 2);
+	if (automatic || arrival) updateSectors(x, y, s_boost ? 4 : 2);
+	else updateIpls();
+	if (arrivalFrames && arrival) --arrivalFrames;
+	entityCollision.serviceOwners();
+	if (destination.ticks) serviceRequest(destination);
+	else if (entityCollision.search.ticks && (!collisionRequest.ticks || (s_frame & 1)))
+		serviceRequest(entityCollision.search);
+	else if (collisionRequest.ticks) serviceRequest(collisionRequest);
 #ifdef GTASADS_DEBUG
 	s_stats.sectorUs = timing::usSince(sectorT0);
 #endif
 	// Driving allows one new model per update to bound heap pressure.
 	const bool fastDrive = player::driving();
 	// Bias the existing queue without moving the collision window away from CJ.
-	const bool scripted = sceneHint.frames > 0;
+	const bool scripted = automatic && sceneHint.frames > 0;
 	if (scripted) {
 		--sceneHint.frames;
 		leadX = fmaxf(-48.f, fminf(48.f, sceneHint.x - x));
@@ -2873,7 +3150,7 @@ void update(float x, float y, float leadX, float leadY) {
 	}
 	leadDx = (int)(leadX * 16);
 	leadDy = (int)(leadY * 16);
-	if (leadDx * leadDx + leadDy * leadDy < 16 * 16 || s_area || (!fastDrive && !scripted)) leadDx = leadDy = 0;
+	if (!automatic || leadDx * leadDx + leadDy * leadDy < 16 * 16 || s_area || (!fastDrive && !scripted)) leadDx = leadDy = 0;
 #ifdef GTASADS_PREDICTTEST
 	if (disablePrediction) leadDx = leadDy = 0;
 #endif
@@ -2906,6 +3183,7 @@ void update(float x, float y, float leadX, float leadY) {
 	stream(budget, starts, leadDx, leadDy);
 	if (s_boost) s_boost--;
 	s_stats.updateUs = timing::usSince(t0);
+	return true;
 }
 
 // After the HUD, only resume an existing GX job. Never issue a file
@@ -2938,6 +3216,7 @@ void finishFrame() {
 
 int area() { return s_area; }
 static void resetArea(int area) {
+	resetRequests();
 	s_door = nullptr;
 	suspend();
 	for (Sector& sc : s_sectors)
@@ -3101,6 +3380,15 @@ static bool open() {
 		}
 	}
 	if (s_hdr.numTxds && fread(s_txds, sizeof(ds::WorldTxd), s_hdr.numTxds, s_file) != s_hdr.numTxds) return false;
+	s_ids = fopen("game:/data/world.dids","rb");
+	if (s_ids) {
+		ds::WorldIdHeader h{};
+		if (fread(&h,sizeof h,1,s_ids)!=1 || h.magic!=ds::WORLD_ID_MAGIC ||
+		    h.version!=ds::WORLD_ID_VERSION || h.models!=s_hdr.numModels || h.entries>65536) {
+			fclose(s_ids);
+			s_ids=nullptr;
+		} else s_idCount=h.entries;
+	}
 	for (int i = 0; i < WORLD_MODEL_SLOTS; i++) s_slots[i].model = NONE;
 	return true;
 }
@@ -3160,7 +3448,7 @@ static bool fitsAfterRelease(const Slot& s, uint32_t bytes) {
 	return false;
 }
 
-bool releaseRam(uint32_t bytes, bool critical) {
+bool releaseRam(uint32_t bytes, bool critical, bool entity) {
 	critical = critical || cutscene::active();
 	if (!ready()) return false;
 	bool freed = false;
@@ -3168,15 +3456,19 @@ bool releaseRam(uint32_t bytes, bool critical) {
 		int slot = lruSlot();   // prefer undrawn slots first
 		if (slot < 0) {
 			// Only essential allocations may displace the visible set.
-			if (!critical) break;
+			if (!critical && !entity) break;
 			bool fits = false;
 			int32_t farthest = INT_MIN;
 			for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
 				const Slot& s = s_slots[i];
-				if (s.state != SLOT_READY) continue;
+				if (s.state != SLOT_READY || std::find(std::begin(s_pins),std::end(s_pins),s.model+1) != std::end(s_pins)) continue;
+				// A scripted collision request can displace one fitting
+				// visible list per attempt, excluding foreground surfaces.
+				if (entity && (s_models[s.model].detail & (SURFACE | FRONT | TERMINAL))) continue;
 				const int priority = s.priority - ((s_models[s.model].detail & (SURFACE | FRONT | TERMINAL)) ? 48 * 16 : 0);
 				if (fits && priority <= farthest) continue;
 				const bool enough = fitsAfterRelease(s, bytes);
+				if (entity && !enough) continue;
 				if ((enough && !fits) || (enough == fits && priority > farthest)) {
 					fits = enough;
 					farthest = priority;
@@ -3188,11 +3480,14 @@ bool releaseRam(uint32_t bytes, bool critical) {
 		freeSlot(s_slots[slot]);
 		if (!critical) ++s_readEvictions;
 		freed = true;
+		if (entity) break;
 	}
 	return freed;
 }
 
-void suspend() {
+void suspend() { clearView(nullptr); }
+
+static void clearView(const SceneSearch* keep) {
 	sceneHint = {};
 	if (!ready()) return;
 	dropPrediction();
@@ -3203,10 +3498,16 @@ void suspend() {
 	s_blockedRequests = 0;
 	s_boost = 90;
 	memset(s_deferred, 0, sizeof s_deferred);
-	for (int i = 0; i < WORLD_MODEL_SLOTS; i++)
-		if (s_slots[i].state != SLOT_FREE) freeSlot(s_slots[i]);
+	// A long teleport normally discards the complete view. Preserve only the
+	// requested destination models and their referenced textures on arrival.
+	for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
+		auto& slot = s_slots[i];
+		if (slot.state == SLOT_FREE) continue;
+		if (keep && slot.state == SLOT_READY && keep->contains(slot.model)) continue;
+		freeSlot(slot);
+	}
 	for (int i = 0; i < WORLD_TEX_ENTRIES; i++)
-		if (s_tex[i].state != TEX_FREE) freeTex(s_tex[i]);
+		if (s_tex[i].state != TEX_FREE && (!keep || !s_tex[i].refs)) freeTex(s_tex[i]);
 	for (TxdDir& d : s_dirs) {
 		mem::free(d.e);
 		d = {};

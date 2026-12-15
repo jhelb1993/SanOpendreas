@@ -243,6 +243,12 @@ struct WorldModel {
 	uint16_t radius;         // m, bounding sphere around the model origin (|center| + r)
 	uint32_t flags;          // IDE flags; high bit = model from gta_int.dspk
 };
+// Optional world.dids v2. WorldId[entries] by IDE ID, then 24-byte loose names.
+constexpr uint32_t WORLD_ID_MAGIC = DS_FOURCC('D','I','D','S');
+constexpr uint16_t WORLD_ID_VERSION = 2;
+struct WorldIdHeader { uint32_t magic; uint16_t version, models; uint32_t entries; };
+struct WorldId { uint16_t modelPlusOne, nameHash; }; // if no DWLD model, nameHash = loose index + 1 or zero
+static_assert(sizeof(WorldIdHeader)==12 && sizeof(WorldId)==4);
 struct WorldTxd {
 	char name[24];           // pack entry = name + ".txd"
 	int16_t parent;          // txdp parent index, -1 = none

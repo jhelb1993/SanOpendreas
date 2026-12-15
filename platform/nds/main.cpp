@@ -268,8 +268,7 @@ int main() {
 						wy -= lateral;
 					}
 				}
-				streamed = scene || scm_host::rules().streaming;
-				if (streamed) world::update(worldX, worldY, wx, wy);
+				streamed = world::update(worldX, worldY, wx, wy, scene || scm_host::rules().streaming);
 				if (!scene && world::area()) veh::updateInterior();
 				else if (!scene) veh::update();             // vehicle models, timers, audio
 				const u32 vb = timing::vblanks();

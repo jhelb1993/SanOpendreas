@@ -130,6 +130,14 @@ int scriptBlock(const char* name) {
 	return NO_BLOCK;
 }
 
+bool scriptBlockPending(const char* name) {
+	if (!name || !*name) return false;
+	const uint32_t h=sa_hash::fnv1a(name);
+	for (int i=0;i<SCRIPT_COUNT;++i)
+		if (s_requests[i].file[0] && s_requests[i].hash==h) return !validBlock(SCRIPT_BASE+i);
+	return false;
+}
+
 void requestScriptBlock(const char* name) {
 	if (!name || !*name || findBlock(name) != NO_BLOCK) return;
 	const size_t len = strlen(name);

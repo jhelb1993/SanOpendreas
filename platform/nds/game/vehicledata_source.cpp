@@ -20,7 +20,10 @@ static_assert(sizeof(WaterPolygon) == sizeof(ds::WaterPoly) &&
               sizeof(TrackInfo) == sizeof(ds::TrackInfo) &&
               sizeof(TrackNode) == sizeof(ds::TrackNode));
 
-struct Index { uint16_t modelId; uint8_t type, flags; };
+// DVEH subtype in bits 0..3 (15 = unknown), archive bit 4,
+// IDE class + 1 in bits 5..8, spawn frequency in bits 9..15.
+struct Index { uint16_t modelId, flags; };
+static_assert(sizeof(Index) == 4 && VEH_TRAILER < 15);
 
 static FILE* s_file;
 static ds::VehHeader s_hdr;
@@ -35,7 +38,10 @@ static bool s_indexReady;
 bool ready() { return s_indexReady; }
 int count() { return ready() ? s_hdr.numVehicles : 0; }
 int modelId(int i) { return (unsigned)i < (unsigned)count() ? s_index[i].modelId : -1; }
-uint8_t type(int i) { return (unsigned)i < (unsigned)count() ? s_index[i].type : (uint8_t)VEH_UNKNOWN; }
+uint8_t type(int i) {
+	const unsigned t = (unsigned)i < (unsigned)count() ? s_index[i].flags & 15 : 15;
+	return t <= VEH_TRAILER ? (uint8_t)t : (uint8_t)VEH_UNKNOWN;
+}
 
 static bool readAt(uint32_t offset, void* out, uint32_t size) {
 	return s_file && !fseek(s_file, (long)offset, SEEK_SET) && fread(out, 1, size, s_file) == size;
@@ -98,10 +104,9 @@ uint8_t skidmark(uint8_t surface) {
 	return s_surf && surface < s_hdr.numSurfaces ? s_surf[surface].skidmark : 0;
 }
 
-// Reuse the index padding. Bit 7 records DFF presence, low bits store
-// the IDE vehicle class plus one (zero for "ignore" or missing metadata).
-bool inArchive(int i) { return (unsigned)i < (unsigned)count() && (s_index[i].flags & 128); }
-int carClass(int i) { return (unsigned)i < (unsigned)count() ? (s_index[i].flags & 127) - 1 : -1; }
+bool inArchive(int i) { return (unsigned)i < (unsigned)count() && (s_index[i].flags & 16); }
+int carClass(int i) { return (unsigned)i < (unsigned)count() ? ((s_index[i].flags >> 5) & 15) - 1 : -1; }
+int frequency(int i) { return (unsigned)i < (unsigned)count() ? s_index[i].flags >> 9 : 0; }
 
 static void parseClass(char* line) {
 	static const char* const classes[] = {
@@ -116,9 +121,13 @@ static void parseClass(char* line) {
 	if (index < 0) return;
 	for (int col = 1; col <= 7 && token; ++col) token = strtok_r(nullptr, sep, &cursor);
 	if (!token) return;
+	const char* weight = strtok_r(nullptr, sep, &cursor);
+	const int freq = weight ? atoi(weight) : 1;
+	auto& flags = s_index[index].flags;
+	flags = (flags & 31) | ((freq < 0 ? 0 : freq > 127 ? 127 : freq) << 9);
 	for (unsigned k = 0; k < sizeof classes / sizeof *classes; ++k) {
 		if (strcasecmp(token, classes[k])) continue;
-		s_index[index].flags = (s_index[index].flags & 128) | (k + 1);
+		flags |= (k + 1) << 5;
 		break;
 	}
 }
@@ -145,8 +154,9 @@ bool indexModelsStep() {
 			char name[32];
 			snprintf(name, sizeof name, "%.24s.dff", v.model);
 			ds::PackEntry entry;
-			const uint8_t flags = streaming::g_models.find(name, entry) ? 128 : 0;
-			s_index[next + k] = { v.modelId, v.type, flags };
+			const unsigned type = v.type <= VEH_TRAILER ? v.type : 15;
+			const unsigned archive = streaming::g_models.find(name, entry) ? 16 : 0;
+			s_index[next + k] = { v.modelId, uint16_t(type | archive | (1 << 9)) };
 		}
 		next += n;
 		if (next < s_hdr.numVehicles) return false;

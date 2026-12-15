@@ -80,6 +80,7 @@ struct Car {
 	// driver input
 	Controls pad;
 	float goalX, goalY, goalSpeed;
+	scm::DriveMode driveMode;
 	// contact of the step: strongest impulse (per unit mass) and where
 	q impactJ;
 	V impactRel;

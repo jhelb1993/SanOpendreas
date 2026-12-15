@@ -53,9 +53,9 @@ scm::ScriptRadar& script() { return s_script; }
 static bool mapPosition(const scm::ScriptRadar::Marker& m,float& x,float& y) {
 	if (m.target==scm::ScriptRadar::Free || !(m.display&2) ||
 	    (s_script.onMission && m.target==scm::ScriptRadar::Contact)) return false;
-	if (m.entry>=0 && m.area!=s_script.area && m.area!=13 &&
-	    entryexits::entranceOnLevel(m.entry,s_script.area,x,y)) return true;
 	x=m.x; y=m.y;
+	if (m.entry >= 0 && m.area != 13)
+		return entryexits::blipPosition(m.entry, s_script.area, x, y) || s_script.allLevels;
 	return s_script.visible(m);
 }
 
@@ -417,6 +417,7 @@ u32 signature() {
 	mix((u32)((int)(p.heading * 32768.0f / (2.0f * 3.14159265f)) >> 6));
 	mix((u32)(int)s_range);
 	mix(s_script.version);
+	mix(u32(entryexits::playerEntry() + 1));
 	mix(scm_host::rules().stadium);
 	const auto& war=scm_host::rules().war;
 	if (war.visible()) { mix(war.local.started); mix(war.local.phase); }

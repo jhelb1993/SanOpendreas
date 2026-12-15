@@ -130,7 +130,7 @@ test('browser rules match the configured model and texture selections', async ()
                       max_seconds: 0, volume: 1}, overrides: [], removed: false}],
         ['audio_sfx', 'audio', 'SPC_FA',
             {params: {sample_rate: 8000, format: 'adpcm', max_seconds: 0,
-                      volume: 1, track_ids: [411, 417, 418, 419]}, overrides: [], removed: false}],
+                      volume: 1, track_ids: [411, 412, 413, 414, 417, 418, 419, 422, 423, 424, 425, 426, 427, 428]}, overrides: [], removed: false}],
         ['audio_sfx', 'audio', 'SPC_GA',
             {params: {sample_rate: 8000, format: 'adpcm', max_seconds: 0,
                       volume: 1, track_ids: [439, 456, 498, 621]}, overrides: [], removed: false}],

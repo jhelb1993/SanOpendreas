@@ -1,5 +1,7 @@
 #pragma once
 
+#include "game/world_area.h"
+
 #include <stdint.h>
 #include <string.h>
 #include "game/scm_text.h"
@@ -62,8 +64,12 @@ struct ScriptRadar {
 	Marker* get(int h) {
 		return h > 0 && h <= Capacity && slots[h-1].target != Free ? &slots[h-1] : nullptr;
 	}
+	bool worldMarker(const Marker& m, int level) const {
+		return m.target != Free && !(onMission && m.target == Contact) &&
+		       (m.display & 1) && world::visibleInArea(m.area, level);
+	}
 	bool visible(const Marker& m) const {
-		return m.target != Free && !(onMission && m.target == Contact) && (m.display & 2) && (allLevels || m.area == area || m.area == 13);
+		return m.target != Free && !(onMission && m.target == Contact) && (m.display & 2) && (allLevels || world::visibleInArea(m.area, area));
 	}
 	int add(Target target, int handle, float x, float y, float z, int level) {
 		for (int i = 0; i < Capacity; ++i) {

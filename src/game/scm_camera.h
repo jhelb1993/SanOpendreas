@@ -63,7 +63,26 @@ struct ScriptCamera {
 	CameraTrack<3> move{}, track{};
 	CameraTrack<1> zoom{};
 	CameraView fixed{}, previous{};
-	bool positioned = false, pointing = false, cinema = false, bumper = false;
+	float upOffset[3]{};
+	// CCamera::SetCamPositionForFixedMode. Project world up + offset onto
+	// the plane perpendicular to the sight line. DS uses degrees of roll.
+	void point(const float* target) {
+		rig = {};
+		move = {};
+		track = {};
+		pendingEye = false;
+		pointing = true;
+		for (int i=0;i<3;++i) fixed.target[i]=target[i];
+		fixed.roll=0;
+		if (!positioned || (!upOffset[0] && !upOffset[1] && upOffset[2]>=-1.f)) return;
+		const float x=target[0]-fixed.eye[0], y=target[1]-fixed.eye[1], z=target[2]-fixed.eye[2];
+		const float xy=x*x+y*y;
+		if (xy<1.e-8f) return;
+		const float right=(upOffset[0]*y-upOffset[1]*x)*sqrtf(xy+z*z);
+		const float up=(1.f+upOffset[2])*xy-z*(x*upOffset[0]+y*upOffset[1]);
+		if (right || up) fixed.roll=atan2f(right,up)*57.29578f;
+	}
+	bool positioned = false, pendingEye = false, pointing = false, cinema = false, bumper = false;
 	static constexpr uint32_t ReturnMs = 500;
 	uint32_t remaining = 0, blendMs = ReturnMs, nextMs = ReturnMs;
 	float stop = 0, nextStop = 0;
@@ -83,12 +102,13 @@ struct ScriptCamera {
 		remaining = 0;
 	}
 	void tick(uint32_t ms) {
+		pendingEye = false;
 		move.tick(ms);
 		track.tick(ms);
 		zoom.tick(ms);
 		remaining = ms < remaining ? remaining-ms : 0;
 	}
-	void apply(CameraView& view) const {
+	void apply(CameraView& view, bool beforePosition = false) const {
 		if (rig.active()) {
 			for (int i = 0; i < 3; ++i) {
 				view.eye[i] = mounted.eye[i];
@@ -96,9 +116,11 @@ struct ScriptCamera {
 			}
 			view.roll = mounted.roll;
 		} else if (pointing) {
+			const auto& shot = beforePosition && pendingEye ? mounted : fixed;
+			view.roll = shot.roll;
 			for (int i = 0; i < 3; ++i) {
-				if (positioned) view.eye[i] = fixed.eye[i];
-				view.target[i] = fixed.target[i];
+				if (positioned) view.eye[i] = shot.eye[i];
+				view.target[i] = shot.target[i];
 			}
 		}
 		move.sample(view.eye);

@@ -29,9 +29,10 @@ static int s_missionDoor = -1;
 static bool s_armed = true;
 static bool s_reverting;
 static uint8_t s_failed[128];
-static uint8_t s_groupWarp[128], s_noWarp[128];
+static int s_target = -1;
 static bool s_disabled;
-enum : unsigned { WarpGroup = 256, NoWarp = 512, Enabled = 16384 };
+enum : unsigned { DisableFoot = 128, WarpGroup = 256, FoodDate = 512,
+                  DisableExit = 2048, Burglary = 4096, Enabled = 16384 };
 
 static void setBit(uint8_t* bits, int index, bool enable) {
 	const uint8_t bit = 1u << (index & 7);
@@ -82,7 +83,7 @@ static bool scriptAllows(int i, const Entry& e) {
 		if (s_scriptOff[i >> 3] & (1u << (i & 7))) return false;
 		if (s_scriptOn[i >> 3] & (1u << (i & 7))) return true;
 	}
-	if (!e.sourceArea && (e.flags & 4096)) return scm_host::rules().burglary;
+	if (!e.sourceArea && (e.runtimeFlags & Burglary)) return scm_host::rules().burglary;
 	return missions::entryAllowed(e.name, e.entrance[0], e.entrance[1]);
 }
 
@@ -94,7 +95,7 @@ static int closest(float x, float y, float z, bool inside) {
 		const Entry& e = s_entries[i];
 		if (e.sourceArea != world::area() || (s_failed[i >> 3] & (1u << (i & 7)))) continue;
 		if (!s_unlocked && !scriptAllows(i, e)) continue;
-		if (!inside && ((s_noWarp[i >> 3] & (1u << (i & 7))) || !inRange(e, x, y, z))) continue;
+		if (!inside && ((e.runtimeFlags & (DisableFoot | DisableExit)) || !inRange(e, x, y, z))) continue;
 		const float dx = x - e.entrance[0], dy = y - e.entrance[1], dz = z - e.entrance[2];
 		const float d = dx * dx + dy * dy + dz * dz;
 		if (d < dist) { dist = d; best = i; }
@@ -120,7 +121,7 @@ static void start(int i) {
 	s_prevOutside = s_outside;
 	s_reverting = false;
 	if (i == s_count) {
-		s_from = -1;
+		s_from = s_target = -1;
 		s_dstArea = s_backArea;
 		memcpy(s_dst, s_backDest, sizeof s_dst);
 		memcpy(s_rearmPos, s_dst, sizeof s_rearmPos);
@@ -136,8 +137,9 @@ static void start(int i) {
 	s_from = i;
 	int link = e.link < s_count ? e.link : i;
 	if (e.sourceArea != 0 && s_outside >= 0 &&
-	    !strncmp(e.name, s_entries[s_outside].name, sizeof e.name))
+	    s_entries[s_outside].link == i)
 		link = s_outside;
+	s_target = link;
 	const Entry& target = s_entries[link];
 	s_dstArea = target.area;
 	s_dst[0] = target.exit[0];
@@ -155,6 +157,15 @@ static void start(int i) {
 		s_backArea = s_srcArea;
 	}
 	if (e.sourceArea == 0 && s_dstArea != 0) s_outside = i;
+	// CEntryExit::TransitionStarted skips the door task on food dates.
+	if (e.runtimeFlags & FoodDate) {
+		s_hasDoor = false;
+		s_phase = FADE_OUT;
+		s_wait = 0;
+		s_lastVbl = frame_clock::vblanks();
+		s_armed = false;
+		return;
+	}
 	s_hasDoor = world::animateDoorNear(e.entrance[0], e.entrance[1], e.entrance[2], 0.0f);
 	float tx, ty;
 	if (s_hasDoor && world::doorTarget(tx, ty)) {
@@ -170,23 +181,16 @@ static void start(int i) {
 }
 
 void clearGroupWarps() {
-	memset(s_groupWarp, 0, sizeof s_groupWarp);
+	for (int i = 0; i < s_count; ++i) s_entries[i].runtimeFlags &= ~WarpGroup;
 	s_groupPending = false;
 }
 
 bool groupWarpEnabled(int index) {
-	return index >= 0 && index < s_count && index < 1024 &&
-	       (s_groupWarp[index >> 3] & (1u << (index & 7)));
+	return index >= 0 && index < s_count && (s_entries[index].runtimeFlags & WarpGroup);
 }
 
 void setGroupWarp(float x, float y, float radius, bool enable) {
-	if (!(radius >= 0)) return;
-	for (int i = 0; i < s_count && i < 1024; ++i) {
-		const auto& e = s_entries[i];
-		const float dx = e.entrance[0] - x, dy = e.entrance[1] - y;
-		if (!(dx * dx + dy * dy <= radius * radius)) continue;
-		setBit(s_groupWarp, i, enable);
-	}
+	setFlag(nearest(x, y, radius), WarpGroup, enable);
 }
 
 bool takeGroupWarp(int& sourceArea) {
@@ -201,7 +205,7 @@ void disableAll(bool disabled) { s_disabled = disabled; }
 // CEntryExitManager::FindNearestEntryExit uses XY. Script lookups must
 // also find locked doors and doors outside the current streaming area.
 int nearest(float x, float y, float radius) {
-	if (!(radius >= 0)) return -1;
+	if (!isfinite(x) || !isfinite(y) || !isfinite(radius) || radius < 0) return -1;
 	int best = -1;
 	float limit = radius * radius;
 	for (int i = 0; i < s_count; ++i) {
@@ -237,8 +241,24 @@ float limitExitCamera(float distance) {
 	return fminf(distance,fmaxf(.8f,sqrtf(dx*dx+dy*dy)-.65f));
 }
 void setPlayerEntry(int index) {
+	if (index >= 0 && index == s_outside) return;
 	s_outside = index >= 0 && index < s_count ? index : -1;
 	s_virtual = false;
+	// A scripted arrival at the exit marker must not immediately send CJ back.
+	if (s_outside >= 0) {
+		const auto* target = destination(s_outside);
+		memcpy(s_rearmPos, target->exit, sizeof s_rearmPos);
+		s_armed = false;
+		// Single-ended IPL doors need a return marker even without start().
+		if (target == &s_entries[s_outside] && target->area != target->sourceArea) {
+			s_virtual = true;
+			memcpy(s_backPos, target->exit, sizeof s_backPos);
+			memcpy(s_backDest, target->entrance, sizeof target->entrance);
+			s_backDest[3] = target->entranceAngle;
+			s_virtualArea = target->area;
+			s_backArea = target->sourceArea;
+		}
+	} else s_armed = true;
 }
 
 int skyColour() {
@@ -246,11 +266,18 @@ int skyColour() {
 	return e && e->area && e->area == world::area() ? e->sky : 0;
 }
 
-bool entranceOnLevel(int index,int area,float& x,float& y) {
-	if (index<0 || index>=s_count || s_entries[index].sourceArea!=area) return false;
-	x=s_entries[index].entrance[0];
-	y=s_entries[index].entrance[1];
-	return true;
+// A blip can be created outside before the target interior is streamed.
+// The caller supplies the original coordinates for use inside the right branch.
+bool blipPosition(int index, int area, float& x, float& y) {
+	if (index < 0 || index >= s_count) return false;
+	const auto& e = s_entries[index];
+	if (area == e.sourceArea) {
+		x = e.entrance[0];
+		y = e.entrance[1];
+		return true;
+	}
+	if (area != destinationArea(index)) return false;
+	return !area || s_outside < 0 || s_outside == index;
 }
 
 void describe(int index, char name[8], float pos[4]) {
@@ -267,12 +294,8 @@ void describe(int index, char name[8], float pos[4]) {
 
 void resetScriptFlags() {
 	s_disabled = false;
-	memset(s_noWarp, 0, sizeof s_noWarp);
-	clearGroupWarps();
-	for (int i = 0; i < s_count; ++i) {
-		setBit(s_groupWarp, i, s_entries[i].flags & WarpGroup);
-		setBit(s_noWarp, i, s_entries[i].flags & NoWarp);
-	}
+	s_groupPending = false;
+	for (int i = 0; i < s_count; ++i) s_entries[i].runtimeFlags = s_entries[i].flags;
 }
 
 bool init() {
@@ -347,8 +370,9 @@ bool insideMissionEntrance() {
 
 void setFlag(int index, int mask, bool enable) {
 	if (index < 0 || index >= s_count) return;
-	if (mask & WarpGroup) setBit(s_groupWarp, index, enable);
-	if (mask & NoWarp) setBit(s_noWarp, index, enable);
+	auto& flags = s_entries[index].runtimeFlags;
+	if (enable) flags |= uint16_t(mask);
+	else flags &= ~uint16_t(mask);
 	if (!(mask & Enabled)) return;
 	if (enable) {
 		setBit(s_failed, index, false);
@@ -455,8 +479,9 @@ bool update() {
 			if (floorReady) player::placeOnGround();
 			// Commit only after a successful preload. Bring indoor followers back
 			// even when the script disabled the marker during the visit.
-			s_groupPending = !s_reverting && (groupWarpEnabled(s_from) ||
-			                 (s_srcArea && (!s_dstArea || groupWarpEnabled(s_prevOutside))));
+			const bool date = s_from >= 0 && (s_entries[s_from].runtimeFlags & FoodDate);
+			s_groupPending = !s_reverting && ((s_srcArea && !s_dstArea) ||
+			                 (!date && (groupWarpEnabled(s_from) || groupWarpEnabled(s_target))));
 			player::positionEntryCamera(player::camYaw());
 			s_phase = FADE_IN;
 			s_wait = FADE_FRAMES;
@@ -465,7 +490,7 @@ bool update() {
 			if (s_from >= 0 && s_srcArea == 0 && s_from != s_missionDoor) s_failed[s_from >> 3] |= 1u << (s_from & 7);
 			s_outside = s_prevOutside;
 			memcpy(s_rearmPos, s_src, sizeof s_rearmPos);
-			s_virtual = false;
+			s_virtual = s_from < 0;
 			s_reverting = true;
 			world::setArea(s_srcArea);
 			col::resetScene();

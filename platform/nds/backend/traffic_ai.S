@@ -34,13 +34,27 @@ begin trafficTarget
     cmp r1,#0xe0000000
     ldreq ip,=0x41100000        @ 7 -> 9
     cmp r0,ip
-    ldrlo r3,=0x3ccccccd        @ .025
+    bhs 1f
+    ldr ip,=0x3ccccccd          @ crawl at min(cruise, .025)
+    cmp r3,ip
+    movhi r3,ip
+1:
     cmp r2,r3
     movlo r0,r2
     movhs r0,r3
     bx lr
 end trafficTarget
 .ltorg
+
+@ Signed throttle/brake step, including transitions through zero.
+@ r0 = speed, r1 = signed target delta, r2 = maximum step magnitude.
+begin trafficSignedAdvance
+    bic ip,r1,#0x80000000
+    cmp ip,r2
+    andhi r1,r1,#0x80000000
+    orrhi r1,r1,r2
+    b __aeabi_fadd
+end trafficSignedAdvance
 
 @ Advance kinematic cars with asymmetric deceleration / acceleration limits.
 begin trafficAdvance
