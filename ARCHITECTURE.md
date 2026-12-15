@@ -794,6 +794,24 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   healthy meal with sponsorship if funds are short.
   `GTASADS_DININGTEST` with a post-Ryder QUICKTEST SD profile logs the
   three restaurant visits and purchase results to `gtasads_dining.txt`.
+- **Ammu-Nation after Ryder**. The existing map points cover eleven exterior
+  doors. Match AMMUN1–5 against areas 1, 4, 6, 7 and 6, respectively. The
+  stock map has no exterior for AMMUN4. Read and hash-check the setup window
+  [0x20D, 0x58C) of AMMU (stream 60 in script.img). Decode the clerk model,
+  counter, clerk position and branch translations without touching MAIN's
+  global variables. Missing or incompatible script data closes the counter.
+  Restaurants and Ammu-Nation share vendor loading, marker and panel cleanup.
+  Y opens an interactive panel. Up/down selects a row, left/right switches
+  pages, A buys and B closes. Both pages use the branch's shopping.dat
+  stock, GXT labels and current SCM prices. The 0790 purchase path updates
+  inventory, money and spending. Full inventory or armour, rejected grants
+  and insufficient funds leave cash unchanged. All 16 items are available
+  after Ryder until later story unlocks are integrated. A side view frames
+  CJ and the clerk while the menu is open. Limit chase distance at the exit
+  until CJ walks away from the recessed doorway. The DS menu omits the
+  original tray and camera sequences and shooting challenges.
+  DEBUG QUICKTEST with GTASADS_AMMUTEST and a post-Ryder save visits the
+  Market store and writes the transaction to fat:/gtasads_ammu.txt.
 - Named map points share the 16 slots and bind to a visible, live script
   object in the same area. One actor reserves the object and becomes its
   user on arrival within 1.5 units. Disabling the point releases its user.

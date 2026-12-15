@@ -28,7 +28,14 @@ struct StoryHost : scm::Host {
 		marked=false;
 	}
 	bool isButtonPressed(int,int id) override { return button==id; }
-	void readSticks(int,int32_t&,int32_t& y,int32_t&,int32_t&) override { y=stick; }
+	int amount=0,horizontal=0;
+	bool reject=false;
+	void readSticks(int,int32_t& x,int32_t& y,int32_t&,int32_t&) override { x=horizontal; y=stick; }
+	int getCharWeaponAmmo(int,int) override { return amount; }
+	bool grantShopItem(int,int count) override { if (reject) return false; amount+=count; return true; }
+	int charArmour(int) override { return int(player::g.armour); }
+	int playerMaxArmour() override { return 100; }
+	void addArmour(int,int n) override { player::g.armour+=n; }
 	int getPlayerHealth() override { return int(player::g.health); }
 	void setPlayerHealth(int hp) override { player::g.health=hp; }
 	void eatShopMeal(int hp,bool calories) override {
@@ -56,6 +63,11 @@ struct StoryHost : scm::Host {
 	bool modelReady=true;
 	bool prepareVendor(int) override { return modelReady; }
 	int createVendor(int, int model, float x, float y, float z) override {
+		if (model==179) {
+			assert(!foodModel && x>285 && x<315 && y>-170 && y<-39 && z>998 && z<1001);
+			foodModel=model;
+			return 102;
+		}
 		if (model==155 || model==167 || model==205) {
 			assert(!foodModel && x>370 && x<380 && y>-120 && y<0 && z>1000 && z<1001);
 			foodModel=model;
@@ -198,7 +210,7 @@ bool preloadAreaStep(float, float, float) { return true; }
 namespace cutscene { void triggerChain(const char*, const char*) {} }
 namespace chud { void clearBanner() {} void showBanner(BannerKind, const char*, const char*, int, int, uint32_t) {} }
 namespace aestream { bool play(uint32_t, float, bool, bool, uint32_t) { return true; } }
-namespace sfx { void select_() {} }
+namespace sfx { void select_() {} void error() {} }
 
 static void completePrologue() {
 	player::g.health = 100;
@@ -542,6 +554,93 @@ static void testDining() {
 	puts("Restaurant vendors, menus, spending, nutrition, overeating and cleanup passed");
 }
 
+static void testAmmu() {
+	auto& vm=scm_host::vm();
+	auto& host=scm_host::story;
+	auto& g=player::g;
+	vm.setHost(&host);
+	assert(missions::loadSlot(0));
+	using Shop=scm::Vm::AmmuShop;
+	auto tick=[&](int button=0,int y=0,int x=0) {
+		host.button=button; host.stick=y; host.horizontal=x;
+		vm.update(33,128);
+		missions::update();
+	};
+	const auto& r=vm.ammu();
+	assert(!missions::entryAllowed("ammun6",0,0));
+	static const int areas[]={1,4,6,7,6};
+	static const int counters[]={-38,-80,-109,-141,-165};
+	char name[]="ammun1";
+	for (int i=0;i<5;++i) {
+		name[5]='1'+i;
+		assert(missions::entryAllowed(name,0,0));
+		entryexits::outside=name;
+		world::setArea(areas[i]);
+		player::teleport(286,-41,1000,0);
+		missions::update();
+		assert(r.branch==i+1 && r.actor==102 && r.model==179 && host.marked);
+		assert(int(r.counter[1])==counters[i] && r.clerk[1]<r.counter[1]);
+		player::teleport(r.counter[0],r.counter[1],r.counter[2],0);
+		missions::update(true);
+		assert(r.panel && !host.marked && !r.page && vm.ammuPrice(0)==200);
+		tick();
+		for (int j=0;j<8;++j) assert(vm.ammuItem(j));
+		tick(0,0,128);
+		assert(r.page==1 && vm.activePanel()->selected==0);
+		for (int j=0;j<8;++j) assert(vm.ammuItem(j));
+		tick();
+		if (i==0) {
+			const auto* item=vm.ammuItem(0);
+			g.money=vm.ammuPrice(0);
+			tick(16); tick();
+			assert(r.feedback==Shop::Bought && host.amount==item->extra && !g.money);
+			host.amount=0;
+		}
+		tick(0,0,-128); tick();
+		assert(!r.page);
+		if (i<4) {
+			if (i==1) {
+				assert(missions::loadSlot(0));
+				assert(!r.actor && !r.branch && !host.foodModel);
+			} else if (i==2) {
+				player::teleport(286,-41,1000,0);
+				tick();
+				assert(host.marked);
+			} else { tick(17); tick(); }
+			assert(!r.panel && !vm.activePanel());
+			world::setArea(0);
+			missions::update();
+			assert(!r.actor && !host.foodModel && !r.branch);
+		}
+	}
+	g.money=199;
+	tick(16);
+	assert(r.feedback==Shop::Poor && g.money==199);
+	tick(); g.money=800;
+	host.reject=true; tick(16); tick();
+	assert(r.feedback==Shop::Unavailable && g.money==800);
+	host.reject=false;
+	tick(16); tick(16);
+	assert(r.feedback==Shop::Bought && g.money==600 && host.amount==30);
+	tick(); tick(16); tick();
+	assert(g.money==400 && host.amount==60);
+	host.amount=99999;
+	tick(16); tick();
+	assert(r.feedback==Shop::Full && g.money==400);
+	for (int j=0;j<5;++j) { tick(0,128); tick(); }
+	g.armour=0;
+	tick(16); tick();
+	assert(g.armour==100 && g.money==200);
+	tick(16); tick();
+	assert(r.feedback==Shop::Full && g.money==200);
+	assert(vm.startMission(12)>=0 && !r.branch && !vm.activePanel() && !host.foodModel);
+	entryexits::outside="";
+	world::setArea(0);
+	assert(missions::loadSlot(0));
+	vm.setHost(nullptr);
+	puts("Ammu-Nation branches, pages, purchases, refusal, armour and cleanup passed");
+}
+
 static void checkRestored() {
 	auto& vm = scm_host::vm();
 	assert(vm.stats().activeThreads == 0 && !vm.thread(0)->active);
@@ -591,6 +690,7 @@ int main(int argc, char** argv) {
 	testRyder();
 	testGyms();
 	testDining();
+	testAmmu();
 	assert(vm.openFile("game:/data/script/main.scm") && !vm.globalSpace());
 	save::Progress p{};
 	p.missionsPassed = 2; p.money = 4567; p.hasState = true;

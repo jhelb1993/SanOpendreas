@@ -73,27 +73,66 @@ static void panelLabel(int x,int y,int width,int align,u16 colour,const char* ke
 	hudfont::print(hudfont::STYLE_GOTHIC,anchor,y,glyphs,scale,.62f,colour,hudfont::Align(align));
 }
 
+static void shopLabel(int x,int y,int width,const char* text,u16 colour,bool right=false) {
+	const auto* glyphs=(const GxtChar*)text;
+	const float w=hudfont::rwidth(hudfont::STYLE_GOTHIC,glyphs,.52f);
+	hudfont::print(hudfont::STYLE_GOTHIC,x,y,glyphs,w>width ? .52f*width/w : .52f,
+	               .69f,colour,right ? hudfont::RIGHT : hudfont::LEFT);
+}
+
+static void drawAmmuMenu(const scm::Vm& vm,const scm::ScriptMenu& p) {
+	const auto& shop=vm.ammu();
+	const auto& g=player::g;
+	const u16 gold=subfb::rgb(255,201,92), white=subfb::rgb(239,239,226);
+	const u16 muted=subfb::rgb(185,196,206), red=subfb::rgb(253,126,105);
+	char buf[48];
+	subfb::rect(5,3,246,186,subfb::rgb(22,26,31));
+	subfb::rect(5,3,246,22,subfb::rgb(124,34,35));
+	shopLabel(12,7,140,"Ammu-Nation",white);
+	snprintf(buf,sizeof buf,"$%ld",long(g.money));
+	shopLabel(244,7,85,buf,gold,true);
+	shopLabel(12,26,120,shop.page ? "<  Stock  2/2  >" : "<  Stock  1/2  >",muted);
+	shopLabel(179,26,45,"Qty",muted,true);
+	shopLabel(244,26,60,"Price",muted,true);
+	for (int i=0;i<8;++i) {
+		const auto* item=vm.ammuItem(i);
+		if (!item) continue;
+		const int y=42+i*14, price=vm.ammuPrice(i);
+		if (p.selected==i) {
+			subfb::rect(6,y-1,244,14,subfb::rgb(71,55,40));
+			subfb::rect(6,y-1,3,14,gold);
+		}
+		panelLabel(12,y,126,0,p.selected==i ? gold : white,p.columns[0].cells[i].key);
+		snprintf(buf,sizeof buf,"%d",item->extra);
+		shopLabel(179,y,38,buf,white,true);
+		snprintf(buf,sizeof buf,"$%d",price);
+		shopLabel(244,y,62,buf,g.money<price ? red : white,true);
+	}
+	using Shop=scm::Vm::AmmuShop;
+	const auto* item=vm.ammuItem(p.selected);
+	if (item && item->kind==scm::ShopItem::Armour)
+		snprintf(buf,sizeof buf,"Armor  %d/%d",int(g.armour),int(g.maxArmour));
+	else snprintf(buf,sizeof buf,"Owned  %d",item ? player::weaponAmmo(item->inventory) : 0);
+	const char* messages[]={buf,"Purchased","Not enough money","Already full","Unavailable"};
+	shopLabel(12,156,230,messages[shop.feedback],shop.feedback>=Shop::Poor ? red : white);
+	shopLabel(12,173,230,"Left/Right  Page    A  Buy    B  Back",gold);
+}
+
 static void drawFoodMenu(const scm::Vm& vm,const scm::ScriptMenu& p) {
 	const auto& visit=vm.dining();
 	const auto& g=player::g;
 	const u16 gold=subfb::rgb(247,192,79), white=subfb::rgb(235,243,255);
 	const u16 muted=subfb::rgb(161,188,208), red=subfb::rgb(252,123,112);
-	auto label=[](int x,int y,int width,const char* text,u16 colour,bool right=false) {
-		const auto* glyphs=(const GxtChar*)text;
-		const float w=hudfont::rwidth(hudfont::STYLE_GOTHIC,glyphs,.52f);
-		hudfont::print(hudfont::STYLE_GOTHIC,x,y,glyphs,w>width ? .52f*width/w : .52f,
-		               .69f,colour,right ? hudfont::RIGHT : hudfont::LEFT);
-	};
 	char buf[48];
 	subfb::rect(6,6,244,180,subfb::rgb(17,29,40));
 	subfb::rect(6,6,244,24,subfb::rgb(29,49,68));
-	label(14,11,145,missions::title(),gold);
+	shopLabel(14,11,145,missions::title(),gold);
 	snprintf(buf,sizeof buf,"$%ld",(long)g.money);
-	label(242,11,76,buf,white,true);
-	label(14,33,104,"Meal",muted);
-	label(154,33,36,"HP",muted,true);
-	label(199,33,37,"Fat",muted,true);
-	label(242,33,38,"Price",muted,true);
+	shopLabel(242,11,76,buf,white,true);
+	shopLabel(14,33,104,"Meal",muted);
+	shopLabel(154,33,36,"HP",muted,true);
+	shopLabel(199,33,37,"Fat",muted,true);
+	shopLabel(242,33,38,"Price",muted,true);
 	static const char* const fallback[]={"Small","Medium","Large","Healthy"};
 	for (int i=0;i<4;++i) {
 		const auto* item=vm.meal(visit.branch,i);
@@ -106,21 +145,21 @@ static void drawFoodMenu(const scm::Vm& vm,const scm::ScriptMenu& p) {
 		}
 		const char* name=(const char*)TheText.get(item->label);
 		if (!name || !*name || !strcmp(name,"MISSING")) name=fallback[i];
-		label(14,y,104,name,p.selected==i ? gold : white);
+		shopLabel(14,y,104,name,p.selected==i ? gold : white);
 		snprintf(buf,sizeof buf,"+%d",item->extra);
-		label(154,y,34,buf,white,true);
-		label(199,y,37,item->kind==scm::ShopItem::Meal ? "0" : buf,muted,true);
+		shopLabel(154,y,34,buf,white,true);
+		shopLabel(199,y,37,item->kind==scm::ShopItem::Meal ? "0" : buf,muted,true);
 		snprintf(buf,sizeof buf,"$%d",price);
-		label(242,y,38,buf,g.money<price ? red : white,true);
+		shopLabel(242,y,38,buf,g.money<price ? red : white,true);
 	}
 	subfb::rect(13,130,230,1,subfb::rgb(56,80,100));
 	snprintf(buf,sizeof buf,"HP %d/%d   Fat %d%%",int(g.health),int(g.maxHealth),int(g.fat/10));
-	label(14,134,228,buf,white);
+	shopLabel(14,134,228,buf,white);
 	if (g.fitness.hoursHungry) snprintf(buf,sizeof buf,"Last meal %uh ago",unsigned(g.fitness.hoursHungry));
 	else strcpy(buf,"Full");
-	label(14,150,228,visit.broke ? "Not enough money" : visit.meals==10 ? "Too full to eat more" : buf,
+	shopLabel(14,150,228,visit.broke ? "Not enough money" : visit.meals==10 ? "Too full to eat more" : buf,
 	      visit.broke || visit.meals==10 || g.fitness.hoursHungry>48 ? red : muted);
-	label(14,169,228,"D-pad  Select     A  Eat     B  Back",gold);
+	shopLabel(14,169,228,"D-pad  Select     A  Eat     B  Back",gold);
 }
 
 static void drawPanel(const scm::ScriptMenu& p) {
@@ -249,7 +288,8 @@ static void drawGameHud() {
 	}
 	if (!cutscene::active()) for (int slot=0; slot<2; ++slot) {
 		if (const auto* p=vm.panel(slot)) {
-			if (vm.dining().panel==p->handle) drawFoodMenu(vm,*p);
+			if (vm.ammu().panel==p->handle) drawAmmuMenu(vm,*p);
+			else if (vm.dining().panel==p->handle) drawFoodMenu(vm,*p);
 			else drawPanel(*p);
 			restore=true;
 		}
@@ -1056,6 +1096,44 @@ static void swimSaveTest(int f) {
 	if (f == 230) {
 		input::debugHold(0);
 		if (out) { fclose(out); out = nullptr; }
+	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_AMMUTEST)
+// Post-Ryder save. Enter Market through its exterior trigger and use the DS menu.
+static void ammuTest(int f) {
+	if (f==1) cutscene::stop();
+	if (f<110 || f>800) return;
+	static int inside;
+	const auto& vm=scm_host::vm();
+	const auto& r=vm.ammu();
+	if (f==110) {
+		player::teleport(1368.35f,-1279.06f,12.55f,0);
+		player::g.money=500;
+	}
+	if (world::area() && !entryexits::busy()) {
+		++inside;
+		if (inside==35 && r.model) player::teleport(r.counter[0],r.counter[1],r.counter[2],3.14159f);
+		if (inside==105 || inside==145) input::debugHold(KEY_Y);
+		if (inside==165) input::debugHold(KEY_RIGHT);
+		if (inside==180) input::debugHold(KEY_LEFT);
+		if (inside==195) input::debugHold(KEY_A);
+		if (inside==225) input::debugHold(KEY_B);
+		if (inside==108 || inside==148 || inside==168 || inside==183 || inside==198 || inside==228)
+			input::debugHold(0);
+		if (inside==245) player::teleport(286.149f,-41.5444f,1000.57f,0);
+	}
+	if (f%10==0) {
+		if (FILE* out=fopen("fat:/gtasads_ammu.txt",f==110 ? "w" : "a")) {
+			float x=0,y=0,z=0;
+			if (r.actor) scm_host::host().getCharPos(r.actor,x,y,z);
+			fprintf(out,"%d room=%d age=%d model=%d actor=%d menu=%d page=%d cash=%ld count=%d heap=%d pos=%.2f,%.2f,%.2f cam=%.2f,%.2f clerk=%.2f,%.2f,%.2f\n",
+			        f,world::area(),inside,r.model,r.actor,r.panel,r.page,long(player::g.money),
+			        player::weaponAmmo(player::WEAPON_PISTOL),mem::check(),player::g.x,player::g.y,player::g.z,
+			        player::camYaw(),player::camDist(),x,y,z);
+			fclose(out);
+		}
 	}
 }
 #endif
@@ -4020,6 +4098,9 @@ void draw() {
 #endif
 #ifdef GTASADS_CUTTEST
 			cutTest(s_gameFrames);
+#endif
+#ifdef GTASADS_AMMUTEST
+			ammuTest(s_gameFrames);
 #endif
 #ifdef GTASADS_DININGTEST
 			diningTest(s_gameFrames);

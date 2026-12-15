@@ -1599,7 +1599,7 @@ static void updateCamera(bool snap = false) {
 	const bool inCar = s_carTask != CT_NONE && s_carTask != CT_GOTO;
 	const int zoom=scm_host::rules().presentation.zoom;
 	const float zoomScale=zoom==0 ? .55f : zoom==1 ? .78f : zoom==3 ? 1.35f : 1.f;
-	const float want = inCar ? s_camCarDist : dbg::opts.camDist*zoomScale;
+	const float want = inCar ? s_camCarDist : entryexits::limitExitCamera(dbg::opts.camDist*zoomScale);
 	float d = want;
 	if (physics()) {
 		float sp, cp, sy, cy;

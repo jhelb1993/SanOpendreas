@@ -2592,9 +2592,9 @@ int Vm::priceOf(const ShopItem& item) const {
 	return item.price;
 }
 
-void Vm::buyItem(const ShopItem& item, bool sponsored) {
+bool Vm::buyItem(const ShopItem& item, bool sponsored) {
 	const int price=sponsored ? 0 : priceOf(item);
-	if (!m_host || m_host->getMoney()<price) return;
+	if (!m_host || m_host->getMoney()<price) return false;
 	auto addStat=[&](int stat, int delta) {
 		if (delta) m_host->setFloatStat(stat,fmaxf(0,m_host->getFloatStat(stat)+delta));
 	};
@@ -2607,7 +2607,7 @@ void Vm::buyItem(const ShopItem& item, bool sponsored) {
 		break;
 	case ShopItem::Wear: case ShopItem::Hair: case ShopItem::Tattoo: {
 		const unsigned part=item.extra;
-		if (part>=18) return;
+		if (part>=18) return false;
 		initClothes();
 		m_clothes.parts[part]={item.id,item.kind==ShopItem::Tattoo ? 0u : item.model};
 		m_host->buildClothes(m_clothes);
@@ -2621,24 +2621,25 @@ void Vm::buyItem(const ShopItem& item, bool sponsored) {
 		break;
 	}
 	case ShopItem::Upgrade:
-		if (fitUpgrade(m_host->getPlayerCarHandle(),int(item.id))<0) return;
+		if (fitUpgrade(m_host->getPlayerCarHandle(),int(item.id))<0) return false;
 		budget=16;
 		break;
 	case ShopItem::Inventory:
-		if (!m_host->grantShopItem(item.inventory,item.extra)) return;
+		if (!m_host->grantShopItem(item.inventory,item.extra)) return false;
 		budget=13;
 		break;
 	case ShopItem::Armour:
 		m_host->addArmour(1,100);
 		budget=13;
 		break;
-	default: return;
+	default: return false;
 	}
 	m_host->addMoney(-price);
 	addStat(budget,price);
 	static_assert(sizeof shopItems / sizeof *shopItems <= sizeof m_bought * 8);
 	const unsigned i=&item-shopItems;
 	m_bought[i>>3]|=1u<<(i&7);
+	return true;
 }
 
 void Vm::clearShopping() {
@@ -2662,10 +2663,16 @@ void Vm::updatePanels() {
 	const int pressed = keys & ~m_menuKeys;
 	m_menuKeys=keys;
 	p->accepted=-1;
+	if (m_ammu.panel==p->handle && (pressed & 3)) {
+		ammuPage(*p,1-m_ammu.page);
+		return;
+	}
+	const int previous=p->selected;
 	if (pressed & 4) p->move(p->grid ? -8 : -1);
 	else if (pressed & 8) p->move(p->grid ? 8 : 1);
 	else if (p->grid && (pressed & 1)) p->move(-1);
 	else if (p->grid && (pressed & 2)) p->move(1);
+	if (m_ammu.panel==p->handle && previous!=p->selected) m_ammu.feedback=AmmuShop::Browse;
 	if ((pressed & 16) && p->enabled(p->selected)) p->accepted=p->selected;
 }
 
@@ -11497,8 +11504,7 @@ void Vm::visitRestaurant(Restaurant branch) {
 	if (borrowed) unloadStreamedScript(script);
 }
 
-void Vm::closeFoodMenu() {
-	auto& r=m_restaurant;
+void Vm::closeCounter(Counter& r) {
 	if (r.panel) {
 		deletePanel(findPanel(r.panel));
 		r.panel=0;
@@ -11508,7 +11514,7 @@ void Vm::closeFoodMenu() {
 
 void Vm::leaveRestaurant() {
 	if (!m_restaurant.branch) return;
-	closeFoodMenu();
+	closeCounter(m_restaurant);
 	const auto previous=m_restaurant;
 	m_restaurant={};
 	if (!m_host) return;
@@ -11540,21 +11546,120 @@ bool Vm::ryderMeal() {
 	return true;
 }
 
-void Vm::orderFood(bool near, bool interact) {
-	auto& r=m_restaurant;
-	if (!r.branch || !m_host || !r.model || r.full) return;
-	if (!shopAvailable()) { leaveRestaurant(); return; }
+// AMUNAT (AMMU, stream 60) writes into MAIN's shared globals. Read just the
+// verified setup window and apply its branch offsets privately, as in gymReward.
+void Vm::visitAmmu(int branch) {
+	if (branch==m_ammu.branch) return;
+	leaveAmmu();
+	if (branch<1 || branch>5 || !shopAvailable() || !m_imgFile) return;
+	auto& r=m_ammu;
+	r.branch=branch;
+	int i=0;
+	while (i<m_imgCount && !eqNoCase(m_imgDir[i].name,"ammu.scm")) ++i;
+	if (i==m_imgCount) return;
+	const auto& e=m_imgDir[i];
+	constexpr unsigned start=0x20d, end=0x58c;
+	uint8_t setup[end-start];
+	if (e.size<end || fseek(m_imgFile,e.offset+start,SEEK_SET) ||
+	    fread(setup,1,sizeof setup,m_imgFile)!=sizeof setup) return;
+	uint32_t hash=2166136261u;
+	for (auto byte:setup) hash=(hash^byte)*16777619u;
+	if (hash!=0x2ed3ca94u) return;
+	char name[]="ammun1";
+	name[5]+=branch-1;
+	for (const auto& shop:shops)
+		if (eqNoCase(shop.name,name) && shop.count==16) r.stock=&shop;
+	if (!r.stock) return;
+	// SET_VAR_FLOAT encodes its constant six bytes after the opcode.
+	auto value=[&](unsigned ip) {
+		float v;
+		memcpy(&v,setup+ip-start+6,sizeof v);
+		return v;
+	};
+	static constexpr unsigned offsets[]={0x325,0x38d,0x3f5,0x45d,0x4be};
+	for (int axis=0;axis<3;++axis) {
+		const float delta=value(offsets[branch-1]+10*axis);
+		r.counter[axis]=value(0x520+18*axis)+delta;
+		r.clerk[axis]=value(0x556+18*axis)+delta;
+	}
+	r.model=setup[6] | (setup[7]<<8);
+}
+
+void Vm::leaveAmmu() {
+	if (!m_ammu.branch) return;
+	closeCounter(m_ammu);
+	const int actor=m_ammu.actor, marker=m_ammu.marker;
+	m_ammu={};
+	if (m_host && marker) m_host->removeSphere(marker);
+	if (m_host && actor) m_host->deleteChar(actor);
+}
+
+const ShopItem* Vm::ammuItem(int row) const {
+	const auto& r=m_ammu;
+	if (!r.stock || unsigned(row)>=8) return nullptr;
+	const auto& item=shopItems[shopStock[r.stock->start+8*r.page+row]];
+	return item.kind==ShopItem::Inventory || item.kind==ShopItem::Armour ? &item : nullptr;
+}
+
+int Vm::ammuPrice(int row) const {
+	const auto* item=ammuItem(row);
+	return item ? priceOf(*item) : -1;
+}
+
+void Vm::ammuPage(ScriptMenu& panel,int page) {
+	m_ammu.page=page;
+	m_ammu.feedback=AmmuShop::Browse;
+	for (int row=0;row<8;++row) {
+		auto& cell=panel.columns[0].cells[row];
+		cell={};
+		if (const auto* item=ammuItem(row)) memcpy(cell.key,item->label,8);
+	}
+	panel.selected=panel.accepted=-1;
+	panel.refresh();
+}
+
+void Vm::browseAmmu(bool near,bool interact) {
+	auto& r=m_ammu;
+	if (!r.branch || !r.model) return;
+	if (!shopAvailable()) { leaveAmmu(); return; }
+	if (!atCounter(r,near,r.clerk)) return;
+	if (!r.panel) {
+		if (!interact || activePanel()) return;
+		auto* panel=createPanel();
+		if (!panel) return;
+		m_host->setPlayerHeading(180.f);
+		r.panel=panel->handle;
+		panel->interactive=panel->background=true;
+		panel->count=1;
+		ammuPage(*panel,0);
+		m_menuKeys=16;
+		return;
+	}
+	auto* p=findPanel(r.panel);
+	if (!p || p!=activePanel() || m_host->isButtonPressed(0,17)) { closeCounter(r); return; }
+	const auto* item=ammuItem(p->accepted);
+	p->accepted=-1;
+	if (!item) return;
+	const bool armour=item->kind==ShopItem::Armour;
+	const int held=armour ? m_host->charArmour(1) : m_host->getCharWeaponAmmo(1,item->inventory);
+	if (armour ? held>=m_host->playerMaxArmour() : Inventory::amount(held,item->extra)==held)
+		r.feedback=AmmuShop::Full;
+	else if (m_host->getMoney()<priceOf(*item)) r.feedback=AmmuShop::Poor;
+	else r.feedback=buyItem(*item) ? AmmuShop::Bought : AmmuShop::Unavailable;
+}
+
+bool Vm::atCounter(Counter& r,bool near,const float* clerk) {
 	if (!r.actor) {
-		closeFoodMenu();
-		if (r.retry && int32_t(m_timeMs-r.retry)<0) return;
+		closeCounter(r);
+		if (r.retry && int32_t(m_timeMs-r.retry)<0) return false;
 		r.retry=m_timeMs+250;
-		if (!m_host->prepareVendor(r.model)) return;
-		r.actor=m_host->createVendor(4,r.model,r.counter[0],r.counter[1]+2.f,r.counter[2]);
-		if (!r.actor) return;
-		m_host->setCharHeading(r.actor,180.f);
-		if (!m_host->animationLoaded("food")) {
+		if (!m_host->prepareVendor(r.model)) return false;
+		r.actor=m_host->createVendor(4,r.model,clerk[0],clerk[1],clerk[2]);
+		if (!r.actor) return false;
+		m_host->setCharHeading(r.actor,clerk[1]>r.counter[1] ? 180.f : 0.f);
+		if (&r==&m_restaurant && !m_host->animationLoaded("food")) {
 			m_host->requestAnimation("food");
-			r.requested=true;
+			m_restaurant.requested=true;
 		}
 	}
 	const bool closed=m_host->isCharDead(r.actor);
@@ -11563,10 +11668,19 @@ void Vm::orderFood(bool near, bool interact) {
 		r.marker=0;
 	}
 	if (!near || closed) {
-		closeFoodMenu();
+		closeCounter(r);
 		if (!closed && !r.marker) r.marker=m_host->addSphere(r.counter[0],r.counter[1],r.counter[2],1.5f);
-		return;
+		return false;
 	}
+	return true;
+}
+
+void Vm::orderFood(bool near, bool interact) {
+	auto& r=m_restaurant;
+	if (!r.branch || !m_host || !r.model || r.full) return;
+	if (!shopAvailable()) { leaveRestaurant(); return; }
+	const float clerk[]={r.counter[0],r.counter[1]+2.f,r.counter[2]};
+	if (!atCounter(r,near,clerk)) return;
 	if (!r.panel) {
 		if (!interact || activePanel()) return;
 		auto* p=createPanel();
@@ -11583,7 +11697,7 @@ void Vm::orderFood(bool near, bool interact) {
 		return;
 	}
 	auto* p=findPanel(r.panel);
-	if (!p || p!=activePanel() || m_host->isButtonPressed(0,17)) { closeFoodMenu(); return; }
+	if (!p || p!=activePanel() || m_host->isButtonPressed(0,17)) { closeCounter(r); return; }
 	const int row=p->accepted;
 	p->accepted=-1;
 	if (r.broke && m_host->getMoney()>=mealPrice(r.branch,p->selected)) r.broke=false;
@@ -11603,7 +11717,7 @@ void Vm::orderFood(bool near, bool interact) {
 		r.full=true;
 		m_host->setFloatStat(21,r.initialFat);
 		m_host->setCharHealth(1,r.initialHealth>20 ? r.initialHealth-10 : 10);
-		closeFoodMenu();
+		closeCounter(r);
 	}
 	if (m_host->animationLoaded("food")) {
 		static constexpr const char* clips[]={"EAT_Pizza","EAT_Chicken","EAT_Burger"};

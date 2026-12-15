@@ -26,6 +26,7 @@ int nearest(float x, float y, float radius);
 int destinationArea(int index);
 bool entranceOnLevel(int index,int area,float& x,float& y);
 int playerEntry();
+float limitExitCamera(float distance);
 void setPlayerEntry(int index);
 int skyColour();
 void describe(int index, char name[8], float pos[4]);

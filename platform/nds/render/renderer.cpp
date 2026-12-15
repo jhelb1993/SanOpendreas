@@ -138,11 +138,22 @@ void draw() {
 	const bool carView = !inCutscene && !crane && !camera.active() && player::g.inVehicle;
 	const auto* bumper = carView && camera.bumper ? veh::get(player::vehicleId()) : nullptr;
 	const bool cinema = carView && !bumper && camera.cinema;
-	const bool scripted = !inCutscene && (camera.active() || crane || cinema || bumper);
+	const auto& shop = scm_host::vm().ammu();
+	const bool counter = shop.panel && !camera.active() && !crane && !carView;
+	const bool scripted = !inCutscene && (camera.active() || crane || cinema || bumper || counter);
 	float tanHalfX = video::TAN_HALF_FOV_X;
 	if (scripted) {
 		scm::CameraView view{{px + elx, py + ely, vz + eyeH}, {px, py, vz + lookH}};
 		camera.apply(view);
+		if (counter) {
+			// Frame both sides of the counter without changing the chase camera.
+			view.eye[0] = shop.clerk[0] - 3.1f;
+			view.eye[1] = shop.counter[1] + 1.1f;
+			view.eye[2] = shop.counter[2] + 1.75f;
+			view.target[0] = (shop.clerk[0] + px) * .5f;
+			view.target[1] = (shop.clerk[1] + py) * .5f;
+			view.target[2] = shop.clerk[2] + 1.f;
+		}
 		if (bumper) {
 			const auto* model = vehmdl::get(bumper->model);
 			const float front = model ? model->bmax[1] + .15f : 2.f;

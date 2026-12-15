@@ -225,6 +225,17 @@ int destinationArea(int index) {
 }
 
 int playerEntry() { return s_outside; }
+
+// Market's recessed doorway has a visible shutter with no camera collision.
+// Keep the eye on the street side until CJ walks away from the exit.
+float limitExitCamera(float distance) {
+	if (s_armed || !s_srcArea || s_dstArea || s_reverting || s_prevOutside<0 || s_prevOutside>=s_count ||
+	    (s_phase!=IDLE && s_phase!=PRELOAD && s_phase!=FADE_IN)) return distance;
+	const auto& door=s_entries[s_prevOutside];
+	if (strncmp(door.name,"ammun",5)) return distance;
+	const float dx=player::g.x-door.entrance[0], dy=player::g.y-door.entrance[1];
+	return fminf(distance,fmaxf(.8f,sqrtf(dx*dx+dy*dy)-.65f));
+}
 void setPlayerEntry(int index) {
 	s_outside = index >= 0 && index < s_count ? index : -1;
 	s_virtual = false;
@@ -418,7 +429,7 @@ bool update() {
 			// The exterior population and interior preloads compete for the
 			// same STREAM blocks. Release before changing area, while faded.
 			const char* name=s_outside>=0 ? s_entries[s_outside].name : "";
-			if (barberDoor() || !strncmp(name,"fdpiza",8) || !strncmp(name,"fdchick",8) ||
+			if (barberDoor() || !strncmp(name,"ammun",5) || !strncmp(name,"fdpiza",8) || !strncmp(name,"fdchick",8) ||
 			    !strncmp(name,"fdburg",8)) {
 				scm_host::vm().leaveServices();
 				peds::suspendForShop();
