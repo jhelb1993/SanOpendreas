@@ -160,6 +160,8 @@ static int spawnImpl(int vehIndex, float x, float y, float z, float hdg, int col
 	v.cls = classOf(c.h);
 	v.vehIndex = (int16_t)vehIndex;
 	v.modelId = c.h.modelId;
+	// CVehicle::SetDriver consumes the patrol car bonus once per spawn.
+	v.freebies = !cutsceneModel && isPatrolCar(v.modelId);
 	if (v.cls==CLS_AUTOMOBILE && (c.h.handlingFlags & 0x20000)) v.mods.setHydraulics(true);
 	// Original scenes can stage cars inside an IPL interior (PROLOG1 uses area 14).
 	if (cutsceneModel) v.area = world::area();
@@ -328,7 +330,7 @@ void setControls(int id, const Controls& ctl) {
 void ejectDriver(int id) {
 	Vehicle* v = get(id);
 	if (!v || !v->npcDriver) return;
-	const bool cop = v->policePursuit || (v->modelId >= 596 && v->modelId <= 599);
+	const bool cop = v->policePursuit || isPatrolCar(v->modelId);
 	v->npcDriver = v->policePursuit = false;
 	g_cars[id].pad = {};
 	const Model* m = vehmdl::get(v->model);

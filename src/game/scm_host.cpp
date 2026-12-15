@@ -2680,7 +2680,9 @@ public:
 		if (auto* v = veh::get(s_cars[handle - 1])) {
 			v->heliStable=v->heliFacing=false;
 			v->heliBoost=0;
-			v->freebies=v->improvedHandling=false;
+			v->improvedHandling = false;
+			// Releasing a script handle neither consumes nor restores a patrol car bonus.
+			if (!veh::isPatrolCar(v->modelId)) v->freebies = false;
 			v->targeting={};
 			if (player::aimLock().vehicle==s_cars[handle-1]) player::clearAimLock();
 			v->arrivalRadius=0;

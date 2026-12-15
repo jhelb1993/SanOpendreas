@@ -1290,7 +1290,11 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   07BB applies up to 100% extra thrust or scripted flight speed. 0564 drives
   a scripted helicopter down to terrain, water or a 25 m drop before wrecking.
   0A21 tightens NPC steering. 08F3 enables one bonus on manual driver entry
-  for selected taxis, emergency vehicles and police cars.
+  for selected taxis, emergency vehicles and police cars. Patrol cars (596–599)
+  start with the bonus enabled outside cutscenes. On manual driver entry CJ
+  gets a shotgun with five rounds or five more rounds for the existing
+  shotgun variant. Scripted seat changes do not consume it. Releasing a
+  script handle preserves the vehicle's bonus state.
 - 0830 defines one area-local table for dynamic script balls (2995–3003,
   3100–3106). Rails reflect XY motion with damping and keep ball height fixed.
   Pockets and contacts between balls are pending.

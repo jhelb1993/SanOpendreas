@@ -1882,7 +1882,14 @@ static void startDriving(bool scripted = false) {
 		case 420: case 438: if (g.money<=99999899) g.money+=100; break;
 		case 416: if (g.health<g.maxHealth) g.health=fminf(g.maxHealth,g.health+20); break;
 		case 427: if (g.armour<g.maxArmour) g.armour=g.maxArmour; break;
-		case 596: case 597: case 598: case 599: giveWeapon(WEAPON_SHOTGUN,5); break;
+		default:
+			if (veh::isPatrolCar(v->modelId)) {
+				// Keep an existing shotgun variant and the current equipment selection.
+				const int held = weaponInSlot(defFor(WEAPON_SHOTGUN)->slot);
+				if (held == WEAPON_UNARMED) giveWeapon(WEAPON_SHOTGUN, 5);
+				else setAmmo(held, weaponAmmo(held) + 5);
+			}
+			break;
 		}
 	}
 	if (v && vehdata::read(v->vehIndex, info)) g.vehicleName = TheText.get(info.gxt);
