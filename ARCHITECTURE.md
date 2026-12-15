@@ -628,7 +628,22 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   06E4 uses the scripted approach task and checks area, height and line of
   sight at 1.8 m. It invokes the player arrest flow or stops the suspect
   until tasks are cleared. There is no escort or custody animation.
-  099E controls random patrols. Wanted dispatch remains separate. 09B7
+  099E controls random patrols. Wanted dispatch remains separate.
+  In Story and YOLO modes the DS targets one pursuit vehicle at one star,
+  two at two or three stars and three at four or more. Reinforcements
+  share a vehicle model to fit the four model slots. At the traffic cap
+  a successful dispatch replaces a distant off-screen ambient driver.
+  If all candidates are visible or protected, the first patrol can exceed
+  the density target by one while leaving two vehicle slots free.
+  The foot patrol target is one officer per star up to four. The regional
+  police mesh gets priority when pursuit starts. A ready officer with a
+  valid spawn point can replace a distant off-screen ambient walker.
+  Officers deployed by stopped patrols count toward the same target.
+  When STREAM is fragmented, one officer mesh up to 16 KiB may use a
+  scratch tail reservation until compilation finishes. During a wanted
+  level police model views, skeletons and display lists may displace
+  distant visible map models through `world::releaseRam`.
+  Both targets remain subject to density, visibility and pool limits. 09B7
   prevents ambient police spawns in a named zone, including officers
   leaving pursuit vehicles. The live zone uses one reserved DPED byte,
   cleared on load and zone reset. Existing police and scripted spawns remain.

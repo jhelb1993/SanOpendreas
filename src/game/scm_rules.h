@@ -439,6 +439,15 @@ struct WorldRules {
 	bool policeIgnore = false, everyoneIgnore = false, randomCops = true;
 	bool ignoresPlayer(bool cop) const { return everyoneIgnore || (cop && policeIgnore); }
 	bool pursuit(int stars) const { return stars > 0 && !ignoresPlayer(true); }
+	// CWanted::UpdateWantedLevel, scaled for the DS traffic and pedestrian pools.
+	int pursuitCars(int stars) const {
+		if (!traffic.emergency || !pursuit(stars)) return 0;
+		return stars >= 4 ? 3 : stars >= 2 ? 2 : 1;
+	}
+	int pursuitCops(int stars) const {
+		if (!pursuit(stars) || war.gangsOnly()) return 0;
+		return stars > 4 ? 4 : stars;
+	}
 	float carDensity = 1, pedDensity = 1, wanted = 1;
 	bool interiorPeds = false;
 	bool streaming = true, ambientPlanes = true;

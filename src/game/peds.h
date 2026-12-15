@@ -94,6 +94,7 @@ int findLockTarget(float x, float y, float z, float heading, bool fists,
 // CJ on foot vs the peds: pushes (x, y) out of them. True if touched.
 bool pushPlayer(float& x, float& y, float z, float r);
 // CWanted::WorkOutPolicePresence: a live cop within r m.
+void deployOfficer(float x, float y, float z);
 bool copNear(float x, float y, float r);
 
 // --- debug ---

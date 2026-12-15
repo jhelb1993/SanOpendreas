@@ -1336,7 +1336,7 @@ static void driveTraffic(Car& c, bool physics) {
 			if (fabsf(v.speedFwd) < 0.04f && !peds::copNear(v.pos[0], v.pos[1], 10.0f)) {
 				const float x = v.pos[0] + v.right[0] * 2.f, y = v.pos[1] + v.right[1] * 2.f;
 				const auto* zone = peddata::zoneAt(x, y);
-				if (!zone || !zone->noCops) peds::spawnNear(x, y, v.pos[2], 280);
+				if (!zone || !zone->noCops) peds::deployOfficer(x, y, v.pos[2]);
 			}
 		}
 		if (!physics) {
@@ -1583,7 +1583,12 @@ bool spawnEmergency(int model,float x,float y,float z) {
 }
 
 static void spawnTraffic() {
-	if (world::area() || !peddata::numRoadNodes() || count() >= MAX - 2) return;
+	if (world::area() || !peddata::numRoadNodes()) return;
+	const auto& rules = scm_host::rules();
+	const int wanted = player::g.wantedLevel;
+	const auto* here = peddata::zoneAt(player::g.x, player::g.y);
+	const int quota = here && here->noCops ? 0 : rules.pursuitCars(wanted);
+	int pursuing = 0, shared = -1;
 	const int limit = (int)(5 * scm_host::rules().carDensity + 0.5f);
 	if (!limit) return;
 	int traffic = 0;
@@ -1593,8 +1598,33 @@ static void spawnTraffic() {
 	for (const Car& c : g_cars) {
 		const Vehicle& v = c.v;
 		if (v.status == STATUS_FREE || !v.npcDriver) continue;
-		if (++traffic >= limit) return;
+		++traffic;
 		if (!v.policePursuit) civilian[v.model] = true;
+		else if (v.status != STATUS_WRECKED && v.health >= 250.f && !v.mods.engineBroken) {
+			++pursuing;
+			if (!rules.traffic.blocked(v.modelId) && (v.modelId != 523 || rules.copsOnBikes))
+				shared = v.vehIndex;
+		}
+	}
+	const bool dispatch = pursuing < quota;
+	int replace = -1;
+	if (traffic >= limit || count() >= MAX - 2) {
+		if (!dispatch || count() >= MAX) return;
+		float farthest = 22.f * 22.f;
+		for (int i = 0; i < MAX; ++i) {
+			const Car& c = g_cars[i];
+			const Vehicle& v = c.v;
+			if (v.status != STATUS_PHYSICS || !v.npcDriver || v.policePursuit || v.scriptOwned ||
+			    v.scriptDriver || v.playerOwned || i == player::vehicleId() || c.roadblock ||
+			    c.ambientTrain || v.playback || v.held()) continue;
+			const float dx = v.pos[0] - player::g.x, dy = v.pos[1] - player::g.y;
+			const float d2 = dx * dx + dy * dy;
+			if (d2 <= farthest || peds::visible(v.pos[0], v.pos[1], v.pos[2]+1.f, 3.5f)) continue;
+			farthest = d2;
+			replace = i;
+		}
+		// One extra patrol may use the last traffic slot if every car is visible.
+		if (replace < 0 && (pursuing || count() >= MAX - 2)) return;
 	}
 	s_stats.trafficAttempts++;
 	int cand[64], nc = 0;
@@ -1645,7 +1675,12 @@ static void spawnTraffic() {
 		const bool approaching = dx * sx + dy * sy < 0;
 		const float lead = 20.0f / length;
 		const bool ahead = peds::visible(px + sx * lead, py + sy * lead, pz + 1.0f, 2.5f);
-		const int score = (ahead ? 4 : 0) + (approaching ? 2 : 0) + (!seen ? 1 : 0);
+		if (dispatch) {
+			const auto* zone = peddata::zoneAt(px, py);
+			if (zone && zone->noCops) continue;
+		}
+		const int score = dispatch ? (approaching ? 4 : 0) + (!seen ? 2 : 0) + (d2 < 40.f*40.f)
+		                           : (ahead ? 4 : 0) + (approaching ? 2 : 0) + (!seen ? 1 : 0);
 		if (score <= best) continue;
 		best = score;
 		from = start; to = end;
@@ -1655,25 +1690,17 @@ static void spawnTraffic() {
 	}
 	if (best < 0) return;
 	s_stats.trafficSpots++;
-	bool spawnCop = false;
-	int index = -1;
 	const auto* zone = peddata::zoneAt(x, y);
-	const auto& rules = scm_host::rules();
-	if (rules.traffic.emergency && rules.pursuit(player::g.wantedLevel) && (!zone || !zone->noCops)) {
-		int copCars = 0;
-		for (const Car& ec : g_cars) copCars += ec.v.status != STATUS_FREE && ec.v.policePursuit;
-		if (copCars < 1) {
-			const int w = player::g.wantedLevel;
-			const int copModel = w >= 6 ? 432 : w >= 4 ? 490 : w == 3 ? 427 :
-			                     rules.copsOnBikes && rand()%3==0 ? 523 : 596;
-			index = vehdata::findModel(copModel);
-			if (index < 0) index = vehdata::findModel(596);
-			spawnCop = index >= 0;
-		}
+	int index = shared;
+	if (!dispatch) index = trafficModel(zone);
+	else if (index < 0) {
+		const int model = wanted >= 6 ? 432 : wanted >= 4 ? 490 : wanted == 3 ? 427 :
+		                  rules.copsOnBikes && rand()%3 == 0 ? 523 : 596;
+		if (!rules.traffic.blocked(model)) index = vehdata::findModel(model);
+		if (index < 0) index = vehdata::findModel(596);
 	}
-	if (index < 0) index = trafficModel(zone);
 	if (index < 0) { s_stats.trafficModelMiss++; return; }
-	if (!spawnCop && rules.traffic.forcedModel<0) {
+	if (!dispatch && rules.traffic.forcedModel<0) {
 		int busy = 0, numModels = 0, ready[MAX_MODELS], numReady = 0;
 		for (int i = 0; i < MAX_MODELS; ++i) {
 			const Model* m = vehmdl::get(i);
@@ -1696,7 +1723,7 @@ static void spawnTraffic() {
 	if (model==497 && !rules.policeHelis) return;
 	if (model==523 && !rules.copsOnBikes) return;
 	if (!rules.traffic.emergency && scm::TrafficRules::emergencyModel(model)) return;
-	if (!spawnCop && (!rules.randomCops || (zone && zone->noCops)) && scm::TrafficRules::policeModel(model)) return;
+	if (!dispatch && (!rules.randomCops || (zone && zone->noCops)) && scm::TrafficRules::policeModel(model)) return;
 	const int id = spawn(index, x, y, z, atan2f(-headingX, headingY));
 	if (id < 0) { s_stats.trafficSpawnFail++; return; }
 	Car& c = g_cars[id];
@@ -1704,7 +1731,9 @@ static void spawnTraffic() {
 	c.roadTo = (int16_t)to;
 	c.roadNext = -1;
 	c.v.npcDriver = true;
-	c.v.policePursuit = spawnCop;
+	c.v.policePursuit = dispatch;
+	// Do not discard a civilian if the patrol could not claim a model slot.
+	if (replace >= 0) remove(replace);
 	c.trafficBorn = s_trafficFrame;
 	c.trafficSeen = false;
 	s_stats.spawned++;

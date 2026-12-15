@@ -449,7 +449,18 @@ static void streamModels(bool civilianFirst = false) {
 	}
 	// A pending mesh already retries when STREAM is fragmented. Don't fill
 	// every slot with competing retries while it waits for a contiguous block.
-	if (pending) return;
+	const bool dispatch = needCop && !haveCop && rules.pursuit(player::g.wantedLevel);
+	if (pending && !dispatch) return;
+	if (dispatch && held == pedmodel::MAX) {
+		// Only displace an unused population reference, never a live actor.
+		for (int k = 0; k < pedmodel::MAX; ++k) {
+			if (pedmodel::get(s_held[k])->refs != 1) continue;
+			pedmodel::release(s_held[k]);
+			s_held[k] = -1;
+			--held;
+			break;
+		}
+	}
 	// 2. rotation: the longest-held civilian makes room now and then
 	if (held == pedmodel::MAX && oldestCiv >= 0 && s_frame - s_heldFrame[oldestCiv] > 20 * 60) {
 		pedmodel::release(s_held[oldestCiv]);
@@ -458,7 +469,9 @@ static void streamModels(bool civilianFirst = false) {
 	}
 	if (held >= pedmodel::MAX) return;
 	// Secure an ordinary pedestrian before optional gang and police variants.
-	int want = civilianFirst && !rules.war.gangsOnly() && oldestCiv < 0 && s_pop.nOther > 0.f
+	static const int k_cops[3] = { 280, 281, 282 }; // ChoosePolicePedOccupation
+	int want = dispatch ? peddata::findModel(k_cops[s_pop.worldZone]) :
+	           civilianFirst && !rules.war.gangsOnly() && oldestCiv < 0 && s_pop.nOther > 0.f
 	         ? pickModelToStream() : -1;
 	for (int i = 0; i < 2 && want < 0; i++) {
 		if (gangs[i] < 0 || haveGang[i]) continue;
@@ -467,7 +480,6 @@ static void streamModels(bool civilianFirst = false) {
 		if (n) want = peddata::groupMember(pg, irand(n));
 	}
 	if (want < 0 && needCop && !haveCop) {
-		static const int k_cops[3] = { 280, 281, 282 };   // lapd1 / sfpd1 / lvpd1 (ChoosePolicePedOccupation)
 		want = peddata::findModel(k_cops[s_pop.worldZone]);
 	}
 	if (want < 0 && !rules.war.gangsOnly()) want = pickModelToStream();
@@ -1870,7 +1882,7 @@ static int findNewPedType(Cat& cat) {
 		return -1;
 	}
 	float cops = (rules.randomCops ? s_pop.nCops : 0.f) - (float)s_numCops;
-	if (rules.pursuit(player::g.wantedLevel)) cops += (float)player::g.wantedLevel * 1.5f;
+
 	if (s_pop.zone && s_pop.zone->noCops) cops = 0.f;
 	float dealers = s_pop.nDealers - (float)s_numDealers;
 	float gangs = rules.war.random ? s_pop.nGang - (float)s_numGangTotal : 0.f;
@@ -1911,10 +1923,61 @@ static int findNewPedType(Cat& cat) {
 }
 
 // CPopulation::AddToPopulation (+ PlaceGangMembers: gangs walk in twos and threes)
+static bool needsOfficer() {
+	return s_numCops < scm_host::rules().pursuitCops(player::g.wantedLevel) &&
+	       s_pop.maxPeds > 0 && (!s_pop.zone || !s_pop.zone->noCops);
+}
+
+// CPopulation::AddPed. Only recycle a distant ambient walker once the
+// replacement mesh and a valid spawn point are both available.
+static bool officerSlot() {
+	if (!s_pool.full() && s_live < s_pop.maxPeds) return true;
+	Ped* victim = nullptr;
+	float farthest = 16.f * 16.f;
+	for (int i = 0; i < MAX; ++i) {
+		Ped* p = pedAt(i);
+		if (!p || !alive(*p) || !calm(*p) || isCop(*p) || p->scriptOwned || p->groupSlot ||
+		    p->passengerCar || p->approaching || p->atDoor || p->dragged || p->onScreen ||
+		    i == player::aimLock().ped) continue;
+		const float dx = p->x - player::g.x, dy = p->y - player::g.y;
+		const float d2 = dx * dx + dy * dy;
+		if (d2 <= farthest || visible(p->x, p->y, p->z + 1.f, 1.2f)) continue;
+		victim = p;
+		farthest = d2;
+	}
+	if (!victim) return false;
+	removePed(*victim);
+	return true;
+}
+
+static void countPeds();
+
+void deployOfficer(float x, float y, float z) {
+	if (!dbg::opts.peds || !scm_host::rules().streaming || !needsOfficer()) return;
+	const int mi = residentModel(CAT_COP, 0);
+	if (mi < 0) return;
+	const int index = peddata::nearestNode(x, y, z, 10.f);
+	if (index < 0) return;
+	const auto* node = peddata::node(index);
+	if (!node) return;
+	x = peddata::nodeX(node);
+	y = peddata::nodeY(node);
+	z = peddata::nodeZ(node);
+	const auto* zone = peddata::zoneAt(x, y);
+	if ((zone && zone->noCops) || !officerSlot()) return;
+	if (Ped* p = addPed(mi, x, y, z, 0.f)) {
+		startAttack(*p, TARGET_PLAYER);
+		countPeds();
+	}
+}
+
 static bool addToPopulation(bool start) {
-	if (s_pool.full() || s_live >= s_pop.maxPeds) return false;
-	Cat cat;
-	const int mi = findNewPedType(cat);
+	const bool full = s_pool.full() || s_live >= s_pop.maxPeds;
+	const bool dispatch = !start && needsOfficer();
+	if (full && !dispatch) return false;
+	Cat cat = CAT_COP;
+	int mi = dispatch ? residentModel(cat, 0) : -1;
+	if (mi < 0 && !full) mi = findNewPedType(cat);
 	if (mi < 0) return false;
 	float x, y, z, lane;
 	int from, to;
@@ -1922,6 +1985,7 @@ static bool addToPopulation(bool start) {
 	if (cat == CAT_COP) {
 		const auto* zone = peddata::zoneAt(x, y);
 		if (zone && zone->noCops) return false;
+		if (full && !officerSlot()) return false;
 	}
 	const peddata::PathNode* nt = peddata::node(to);
 	const float heading = headingTo(peddata::nodeX(nt) - x, peddata::nodeY(nt) - y);
@@ -1932,6 +1996,10 @@ static bool addToPopulation(bool start) {
 	p->lane = lane;
 	setTarget(*p);
 	p->task = TASK_WANDER;
+	if (cat == CAT_COP && dispatch) {
+		startAttack(*p, TARGET_PLAYER);
+		countPeds();
+	}
 	if (cat == CAT_GANG) {
 		const int members = 1 + irand(2);
 		for (int k = 0; k < members && !s_pool.full() && s_live + 1 + k < s_pop.maxPeds; k++) {
@@ -2271,10 +2339,11 @@ void update(int dt) {
 #endif
 	const auto& rules=scm_host::rules();
 	static unsigned lastPolicy=0;
-	const unsigned policy=rules.war.random | (rules.war.gangsOnly()<<1);
+	const bool pursuing = rules.pursuit(player::g.wantedLevel);
+	const unsigned policy=rules.war.random | (rules.war.gangsOnly()<<1) | (pursuing<<2);
 	const bool changed=rules.streaming && policy!=lastPolicy;
 	if (changed || s_frame % 60 == 1 || s_pop.density != rules.pedDensity) updatePopCycle();
-	if (rules.streaming && (changed || s_frame % 90 == 7)) {
+	if (rules.streaming && (changed || s_frame % 90 == 7 || (pursuing && !s_numCops && s_frame % 24 == 7))) {
 		streamModels();
 		lastPolicy=policy;
 	}
