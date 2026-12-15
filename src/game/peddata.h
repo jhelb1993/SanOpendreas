@@ -24,6 +24,7 @@ enum : int { GROUP_BALLAS = 42, GROUP_DEALERS = 52, NUM_PERC_GROUPS = 18 };
 // Loading-screen job (one read per table).
 bool initStep();
 bool ready();
+void resetForNewGame();
 void update(float x, float y);
 
 int numModels();

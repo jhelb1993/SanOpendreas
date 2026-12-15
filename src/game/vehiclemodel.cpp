@@ -58,8 +58,6 @@ const Stats& stats() { return s_stats; }
 Model* get(int h) { return (unsigned)h < (unsigned)MAX_MODELS && s_models[h].state != STATE_FREE ? &s_models[h] : nullptr; }
 bool ready(int h) { const Model* m = get(h); return m && m->state == STATE_READY; }
 
-void init() {}
-
 // ----------------------------------------------------------------------------
 // Textures (model TXD -> models/generic/vehicle.txd parent)
 // ----------------------------------------------------------------------------
@@ -374,6 +372,11 @@ static void freeModel(Model& m) {
 	mem::free(m.blob);
 	s_stats.listBytes -= m.listBytes;
 	m = {};
+}
+
+void init() {
+	for (Model& m : s_models)
+		if (!m.refs && m.state != STATE_FREE) freeModel(m);
 }
 
 enum LoadResult { LOAD_OK, LOAD_RETRY, LOAD_FAIL };

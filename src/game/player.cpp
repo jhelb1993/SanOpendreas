@@ -20,6 +20,7 @@
 #include "game/melee.h"
 #include "game/animstore.h"
 #include "game/menu/menu.h"
+#include "game/missions.h"
 #include "game/pad.h"
 #include "game/pedmove.h"
 #include "game/peds.h"
@@ -379,9 +380,8 @@ void selectWeapon(int type) {
 	if (ownsWeapon(type)) equip(defFor(type)->slot);
 }
 
-void giveWeapon(int type, int ammo) {
-	const WepDef* d = defFor(type);
-	if (!d || type == WEAPON_UNARMED) return;
+static void storeWeapon(const WepDef* d, int ammo) {
+	const int type = d->type;
 	ammo=scm::Inventory::amount(0,ammo);
 	Slot& s = s_slots[d->slot];
 	if (s.type == type && !d->melee) {
@@ -397,6 +397,12 @@ void giveWeapon(int type, int ammo) {
 		s.txd = d->txd;
 		s.icon = d->icon;
 	}
+}
+
+void giveWeapon(int type, int ammo) {
+	const WepDef* d = defFor(type);
+	if (!d || type == WEAPON_UNARMED) return;
+	storeWeapon(d, ammo);
 	// CPed::GiveWeapon selects what it just gave.
 	equip(d->slot);
 }
@@ -406,6 +412,14 @@ void clearWeapons() {
 	s_slots[0].type = WEAPON_UNARMED;
 	s_slots[0].melee = true;
 	equip(0);
+}
+
+static constexpr int YOLO_AMMO = 500;
+void initYoloInventory() {
+	// Populate each category without loading every model and sound in turn.
+	for (const auto& w : k_weps)
+		if (w.slot && !s_slots[w.slot].type) storeWeapon(&w, YOLO_AMMO);
+	equip(2);
 }
 
 void giveAllWeapons() {
@@ -639,6 +653,17 @@ void locoDebug(char* buf, int n) {
 
 void cycleWeapon(int dir) {
 	const int step = dir < 0 ? -1 : 1;
+	if (missions::yoloMode()) {
+		// Variants share native inventory slots. Materialize only the selected one.
+		constexpr int count = sizeof k_weps / sizeof k_weps[0];
+		const auto* current = defFor(g.weaponType);
+		const int index = current ? int(current - k_weps) : 0;
+		const auto& next = k_weps[(index + step + count) % count];
+		Slot& slot = s_slots[next.slot];
+		if (slot.type != next.type || !slot.total) storeWeapon(&next, YOLO_AMMO);
+		equip(next.slot);
+		return;
+	}
 	for (int i = 1; i <= NUM_SLOTS; i++) {
 		const int sl = (s_slot + i * step + NUM_SLOTS) % NUM_SLOTS;
 		const Slot& s = s_slots[sl];
@@ -2415,6 +2440,7 @@ static void finishRestart(bool arrested) {
 	col::resetScene();
 	teleport(s_destination.x, s_destination.y, s_destination.z, s_destination.heading);
 	resetUponResurrection();
+	if (missions::yoloMode()) initYoloInventory();
 }
 
 void init() {

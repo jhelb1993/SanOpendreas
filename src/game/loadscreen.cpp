@@ -18,6 +18,7 @@
 #include "game/hud/radar.h"
 #include "game/menu/menu.h"
 #include "game/missions.h"
+#include "game/pedmodel.h"
 #include "game/peds.h"
 #include "game/peddata.h"
 #include "game/player.h"
@@ -28,6 +29,7 @@
 #include "game/timecycle.h"
 #include "game/vehicle.h"
 #include "game/vehicledata.h"
+#include "game/weaponmodel.h"
 #include "game/weather.h"
 #include "game/world.h"
 #include "game/zones.h"
@@ -81,6 +83,21 @@ static bool jobFreeFrontend() {
 	FrontEndMenuManager.m_bTexturesLoaded = false;
 	return true;
 }
+static bool jobResetSession() {
+	cutscene::reset();
+	veh::init();
+	if (world::ready()) {
+		peds::init();
+		pedmodel::discardUnused();
+		weaponmodel::shutdown();
+		animstore::trim(0);
+		world::resetForNewGame();
+		col::resetForNewGame();
+		peddata::resetForNewGame();
+		radar::resetForNewGame();
+	}
+	return true;
+}
 static bool jobSplash() {
 	char name[16], path[64];
 	snprintf(name, sizeof name, "loadsc%d", rand() % NUM_SPLASHES);
@@ -128,7 +145,7 @@ static bool jobEntryExits() {
 	return true;
 }
 static bool jobCj() { return cj::initStep(); }
-static bool jobPlayer() { cutscene::reset(); world::setArea(0); col::resetScene(); player::init(); return true; }
+static bool jobPlayer() { player::init(); return true; }
 static bool jobRadar() {
 	// Both prologue scenes borrow the hidden radar pools until teardown.
 	if (!cutscene::originalReady()) radar::prefetch();
@@ -213,9 +230,10 @@ static bool jobCutscene() {
 	}
 	return true;
 }
-static bool jobVehicles() {
-	veh::init();
-	return vehdata::initStep();
+static bool jobTraffic() {
+	if (cutscene::originalReady() || world::area()) return true;
+	missions::spawnIntroBike();
+	return veh::preloadTrafficStep();
 }
 static bool jobTracks() { veh::loadTracks(); return true; }
 static bool jobPedData() {
@@ -226,6 +244,10 @@ static bool jobPedData() {
 static bool jobCutsceneActors() { return cutscene::preloadActorsStep(); }
 static bool jobCutsceneVehicles() { return cutscene::preloadVehiclesStep(); }
 static bool jobAudio() { return audio::initGameStep(); }   // surfaces, audio zones, in-game sounds
+static bool jobYoloInventory() {
+	if (missions::yoloMode()) player::initYoloInventory();
+	return true;
+}
 static bool jobReport() {
 	char buf[96];
 	mem::summary(buf, sizeof buf);
@@ -234,7 +256,7 @@ static bool jobReport() {
 }
 
 static bool (*const s_jobs[])() = {
-	jobFreeFrontend,
+	jobFreeFrontend, jobResetSession,
 	jobSplash,
 	jobTune,
 	jobOpenModels,
@@ -265,10 +287,11 @@ static bool (*const s_jobs[])() = {
 	jobAudio,     // reserve pinned samples and the stream ring before map caches fill STREAM
 	world::openIndex,
 	col::initIndex, // reserve both contiguous tables before map display lists fragment STREAM
+	jobYoloInventory,
 	// Reserve path pages and actor pools before optional map display lists.
 	// Without peddata, INTRO2 waits forever for RYDER2 at HAS_SPECIAL_CHARACTER_LOADED.
 	jobPedData,
-	jobVehicles, vehdata::indexModelsStep, jobTracks,
+	vehdata::initStep, vehdata::indexModelsStep, jobTracks, jobTraffic,
 	world::initStep,
 	jobCol,
 	peds::initStep, // spawn only after ground collision is ready

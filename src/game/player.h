@@ -204,6 +204,8 @@ void cycleWeapon(int dir = 1);     // switches to next (+1) or previous (-1) own
 void exportWeapons(int16_t types[13], int16_t ammo[13], uint8_t& equippedSlot);
 void importWeapons(const int16_t types[13], const int16_t ammo[13], uint8_t equippedSlot);
 
+void initYoloInventory();
+
 // Debug quick actions (hud/debugui GAME tab).
 void clearWeapons();               // back to fists only
 void giveAllWeapons();             // one weapon per slot, generous ammo

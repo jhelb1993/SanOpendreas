@@ -35,6 +35,8 @@
 // DS-only labels have no entries in the original GXT.
 static const GxtChar* menuText(const char* key) {
 	const bool spanish = FrontEndMenuManager.m_nPrefsLanguage == eLanguage::SPANISH;
+	if (!strcmp(key, "DS_STOR")) return (const GxtChar*)(spanish ? "Modo historia" : "Story Mode");
+	if (!strcmp(key, "DS_YOLO")) return (const GxtChar*)(spanish ? "Modo YOLO" : "YOLO Mode");
 	if (!strcmp(key, "DS_PERF")) return (const GxtChar*)(spanish ? "Rendimiento" : "Performancesettings");
 	if (!strcmp(key, "DS_SND")) return (const GxtChar*)(spanish ? "Sonidos" : "Sounds");
 	if (!strcmp(key, "DS_CUT")) return (const GxtChar*)(spanish ? "Escenas" : "Cutscenes");
@@ -244,7 +246,7 @@ void CMenuManager::process() {
 }
 
 static inline bool itemHidden(bool mainMenu, const tMenuScreen& scr, int i) {
-	return mainMenu && scr.m_aItems[i].m_nTargetMenu == SCREEN_GAME_SAVE;
+	return (mainMenu || missions::yoloMode()) && scr.m_aItems[i].m_nTargetMenu == SCREEN_GAME_SAVE;
 }
 
 uint32_t CMenuManager::getNumberOfMenuOptions() {
@@ -285,9 +287,6 @@ void CMenuManager::switchToNewScreen(eMenuScreen screen) {
 	}
 	if (m_bMainMenuSwitch) {
 		switch (m_nCurrentScreen) {
-		case SCREEN_NEW_GAME_ASK:
-			startNewGame();
-			break;
 		case SCREEN_LOAD_GAME_ASK:
 			m_nCurrentScreen = SCREEN_LOAD_FIRST_SAVE;
 			break;
@@ -490,10 +489,17 @@ void CMenuManager::processMenuOptions(int8_t lr, bool& cancel, bool accept) {
 	case MENU_ACTION_YES:
 	case MENU_ACTION_NO:
 	case MENU_ACTION_MENU: switchToNewScreen(item->m_nTargetMenu); return;
-	// ProcessMissionPackNewGame: no mission packs on DS -> always the
-	// standard-game confirmation screen
-	case MENU_ACTION_NEW_GAME: switchToNewScreen(SCREEN_NEW_GAME_ASK); return;
+	case MENU_ACTION_NEW_GAME: switchToNewScreen(SCREEN_SELECT_GAME); return;
+	case MENU_ACTION_STORY:
+	case MENU_ACTION_YOLO:
+		m_yoloChoice = item->m_nActionType == MENU_ACTION_YOLO;
+		if (!m_bMainMenuSwitch) {
+			switchToNewScreen(SCREEN_NEW_GAME_ASK);
+			return;
+		}
+		[[fallthrough]];
 	case MENU_ACTION_STANDARD_GAME:
+		missions::setPendingYolo(m_yoloChoice);
 		startNewGame();
 		return;
 	case MENU_ACTION_15:

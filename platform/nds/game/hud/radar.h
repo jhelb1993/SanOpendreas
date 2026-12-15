@@ -16,6 +16,7 @@ void presentAffine();
 extern u32 bgFrames, bgCopies, bgTicks, bgDeferred, bgOverruns;
 #endif
 bool init();
+void resetForNewGame();
 void* allocSceneAnimation(uint32_t bytes);
 void releaseSceneAnimations();
 void* borrowSceneTile(unsigned& bytes);

@@ -218,6 +218,17 @@ void update(float x, float y) {
 	if (s_st.pathUs > s_st.pathPeakUs) s_st.pathPeakUs = s_st.pathUs;
 }
 
+void resetForNewGame() {
+	if (!ready()) return;
+	discardPending();
+	for (auto& paths : s_paths)
+		for (PathChunk& c : paths)
+			if (c.used) clearChunk(c);
+	s_centerX = s_centerY = -9999;
+	s_initWait = 0;
+	s_step = 6; // Keep static tables, preload paths around the new spawn.
+}
+
 bool initStep() {
 	if (s_step >= 7) return true;   // a second new game: the tables are still there
 	bool ok = true;

@@ -30,6 +30,13 @@ static constexpr float HOUSE_X = 2495.33f, HOUSE_Y = -1689.183f;
 static uint8_t s_passed, s_objective;
 static bool s_ready, s_warping, s_active, s_failed, s_newGame;
 static int s_pendingLoadSlot = -1;
+static bool s_pendingYolo, s_yolo;
+
+void setPendingYolo(bool enabled) {
+	s_pendingLoadSlot = -1;
+	s_pendingYolo = enabled;
+}
+bool yoloMode() { return s_yolo; }
 static int s_bike = -1;
 static uint32_t s_retryAt, s_warpAt;
 
@@ -113,6 +120,7 @@ static void campaignGlobals() {
 }
 
 static bool saveToSlot(int slot) {
+	if (s_yolo) return false;
 	save::Progress p{};
 	scm_host::host().pickups.save(p.pickups);
 	const auto& events = scm_host::vm().events;
@@ -177,6 +185,10 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 	}
 	leaveGym();
 	if (!scm_host::resetForLoad(progress.numGlobals != 0 || progress.missionsPassed >= 2)) return false;
+	if (s_yolo) {
+		s_yolo = false;
+		player::clearWeapons();
+	}
 	scm_host::host().pickups.restore(progress.pickups);
 	if (vm.events.indexed) {
 		memcpy(vm.events.done,progress.jumps,sizeof progress.jumps);
@@ -235,7 +247,7 @@ bool loadSlot(int slot) {
 	return true;
 }
 
-void setPendingLoadSlot(int slot) { s_pendingLoadSlot = slot; }
+void setPendingLoadSlot(int slot) { s_pendingYolo = false; s_pendingLoadSlot = slot; }
 
 static void celebratePassed(const char* sub, int cash, int respect) {
 	if (cash > 0) player::g.money += cash;
@@ -250,7 +262,7 @@ static void target() {
 		scm_host::host().removeSphere(s_ring);
 		s_ring = 0;
 	}
-	if (!s_ready || s_failed || s_warping || s_passed > 3) {
+	if (s_yolo || !s_ready || s_failed || s_warping || s_passed > 3) {
 		radar::clearBlip(BLIP);
 		return;
 	}
@@ -299,6 +311,14 @@ void init() {
 	s_warping = s_active = s_failed = false;
 	s_newGame = false;
 	s_ready = scripts::hasPrologue();
+	s_yolo = s_pendingYolo;
+	s_pendingYolo = false;
+	if (s_yolo) {
+		// Keep the normal Grove Street spawn. Do not read the story autosave.
+		player::g.money = 350;
+		target();
+		return;
+	}
 	if (!s_ready) {
 		hud::log("missions: stock INTRO/INTRO1 SCM missing");
 		radar::clearBlip(BLIP);
@@ -343,6 +363,7 @@ uint8_t completed() { return s_passed; }
 bool newGame() { return s_newGame; }
 uint8_t objective() { return s_objective; }
 const char* title() {
+	if (s_yolo) return "YOLO MODE";
 	if (!s_ready) return "SCM NOT AVAILABLE";
 	if (scm_host::vm().ammu().branch) return "Ammu-Nation";
 	const auto branch=scm_host::vm().dining().branch;
@@ -493,6 +514,7 @@ static int servicePrice() {
 }
 
 const char* instruction() {
+	if (s_yolo) return "Tap icon to switch";
 	if (!s_ready) return "Check main.scm";
 	const auto& shop=scm_host::vm().ammu();
 	if (shop.branch) {
@@ -570,6 +592,17 @@ bool pointAllowed(float x, float y) {
 	}
 	const float dx = x - HOUSE_X, dy = y - HOUSE_Y;
 	return dx * dx + dy * dy < 20.0f * 20.0f;
+}
+
+void vehicleRemoved(int id) {
+	if (id == s_bike) s_bike = -1;
+}
+
+void spawnIntroBike() {
+	if (!s_ready || s_yolo || s_passed || s_bike >= 0 || !vehdata::ready()) return;
+	const float dx = player::g.x - 2246.508f, dy = player::g.y + 1263.087f;
+	if (dx * dx + dy * dy < 45.0f * 45.0f)
+		s_bike = veh::spawn(vehdata::findModel(BMX_MODEL), 2246.508f, -1263.087f, 23.9f, 4.97f);
 }
 
 static void clearBike() {
@@ -744,7 +777,7 @@ static void updateRyder(bool interact) {
 }
 
 void update(bool interact) {
-	if (!s_ready) return;
+	if (s_yolo || !s_ready) return;
 	if (s_passed>2) {
 		auto& vm=scm_host::vm();
 		const auto& visit=vm.barber();
@@ -852,8 +885,7 @@ void update(bool interact) {
 	const float dx = player::g.x - HOUSE_X, dy = player::g.y - HOUSE_Y;
 	if (s_passed == 0) {
 		if (dx * dx + dy * dy > 10.0f * 10.0f) {
-			if (s_bike < 0 && vehdata::ready() && fabsf(player::g.x - 2246.508f) < 100.0f)
-				s_bike = veh::spawn(vehdata::findModel(BMX_MODEL), 2246.508f, -1263.087f, 23.9f, 4.97f);
+			spawnIntroBike();
 			return;
 		}
 		s_passed = 1;
@@ -869,7 +901,8 @@ void update(bool interact) {
 		return;
 	}
 	if (!s_active) return;
-	if (s_bike < 0 && vehdata::ready() && fabsf(player::g.x - 970.0873f) < 100.0f)
+	const float bikeX = player::g.x - 971.8f, bikeY = player::g.y + 1108.0f;
+	if (s_bike < 0 && vehdata::ready() && bikeX * bikeX + bikeY * bikeY < 45.0f * 45.0f)
 		s_bike = veh::spawn(vehdata::findModel(BMX_MODEL), 971.8f, -1108.0f, 23.9f, 2.44f);
 	const veh::Vehicle* bike = veh::get(s_bike);
 	if (bike && bike->status == veh::STATUS_WRECKED) {

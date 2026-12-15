@@ -2763,6 +2763,26 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   DS pixels at the native 16x20 atlas size. Labels and values share a horizontal fit
   when space runs out, and confirmation prompts wrap above the scrolling list.
   Bottom captions use the software font renderer with a direct copy for native cells.
+- **New Game modes**. Start Game → New Game uses SCREEN_SELECT_GAME. Story
+  Mode keeps the existing story startup and autosave behavior. YOLO Mode
+  starts free roam at the Grove Street spawn, bypassing the prologue, story
+  objectives and save reads. Pause-menu starts still require confirmation.
+  YOLO hides Save and rejects manual and automatic writes. Loading an existing
+  story slot exits YOLO. The mode is session-only.
+  On a restart, the loading screen releases old actor and vehicle models,
+  decoded radar tiles, world sectors, collision records and path pages.
+  The static indices stay resident. World, collision and road preloads run
+  again at the new spawn, even when both sessions use exterior area 0.
+  Direct street starts load the intro BMX when applicable and seed traffic
+  before map display lists fragment STREAM. After a prologue, traffic gets
+  its first attempt on the first exterior update. Under memory pressure
+  civilian cars share an already loaded model.
+  After audio initialization, `player::initYoloInventory` fills the native
+  categories and equips only the initial selection. Cycling or tapping the
+  HUD icon walks the full `k_weps` table, replacing same-slot variants on
+  demand. Newly selected variants and empty slots receive 500 rounds where
+  applicable. Death and arrest restore the loadout. Story mode keeps the
+  usual owned-slot cycle and restart penalties.
 - DS frontend draws large, scrollable options on the top screen; the bottom software framebuffer
   shows the panorama/title/control hints on black at boot and a north-up regional map around CJ
   (4 m/pixel, using the existing streamed radar.dsrt tile pool, no global-map allocation) with a small control strip

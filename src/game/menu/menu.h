@@ -70,6 +70,7 @@ public:
 	void startNewGame();
 
 private:
+	bool m_yoloChoice = false;
 	void drawBackground();
 	void drawDsMenus();
 	void drawLegend();

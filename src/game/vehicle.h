@@ -113,6 +113,7 @@ struct Vehicle {
 
 bool loadTracks();
 void init();
+bool preloadTrafficStep();
 // Spawns vehdata record `vehIndex` at an SA position / heading (radians,
 // 0 = north, CCW like peds). The model streams in over a few frames; the
 // vehicle is placed on the ground (boats: the water, trains: the nearest

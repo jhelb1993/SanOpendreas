@@ -2368,8 +2368,7 @@ void finishFrame() {
 }
 
 int area() { return s_area; }
-void setArea(int area) {
-	if (area == s_area || area < 0 || area > 18) return;
+static void resetArea(int area) {
 	s_door = nullptr;
 	suspend();
 	for (Sector& sc : s_sectors)
@@ -2379,6 +2378,16 @@ void setArea(int area) {
 	s_windowDirty = s_nearDirty = true;
 	s_stats.drawn = s_stats.modelsReady = s_stats.modelsLoading = 0;
 	memset(s_drawn, 0, sizeof s_drawn);
+}
+
+void setArea(int area) {
+	if (area != s_area && area >= 0 && area <= 18) resetArea(area);
+}
+
+void resetForNewGame() {
+	resetArea(0);
+	// Keep the open index and seek cache. Restart the preload timer at the new spawn.
+	s_preloadStep = 1;
 }
 
 void setExitFloor(uint16_t model) { s_exitFloor = model; }
@@ -2537,6 +2546,8 @@ bool openIndex() {
 		s_preloadStep = 2;
 		return true;
 	}
+	if (fs::initLookupCache(s_file, 8 * 1024) != 0)
+		hud::log("world.dwld: seek cache unavailable");
 	hud::log("world: %u models %u inst %ux%u sectors", s_hdr.numModels, (unsigned)s_hdr.numInstances,
 	         s_hdr.gridW, s_hdr.gridH);
 	return true;
@@ -2546,8 +2557,6 @@ bool initStep() {
 	if (s_preloadStep == 2 || !ready()) return true;
 	if (s_preloadStep == 1) {
 		s_preloadStep = 3;
-		if (fs::initLookupCache(s_file, 8 * 1024) != 0)
-			hud::log("world.dwld: seek cache unavailable");
 		s_preloadT0 = timing::vblanks();
 		return false;
 	}

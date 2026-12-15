@@ -15,6 +15,7 @@
 #include "game/cutscene.h"
 #include "game/debugopts.h"
 #include "game/hud/chud.h"
+#include "game/missions.h"
 #include "game/peds.h"
 #include "game/peddata.h"
 #include "game/player.h"
@@ -31,6 +32,7 @@
 #include "game/weaponmodel.h"
 #include "game/world.h"
 #include "hud/hud.h"
+#include "mem/mem.h"
 #include "platform/timing.h"
 #include "render/gxlist.h"
 #include "render/sky.h"
@@ -294,6 +296,7 @@ void remove(int id) {
 				remove(child);
 	}
 	scm_host::vehicleRemoved(id);
+	missions::vehicleRemoved(id);
 	if (c.v.npcDriver) s_stats.removed++;
 	if (player::vehicleId() == id) player::leaveVehicleNow();
 	aeveh::destroy(c.v.audio);
@@ -1674,8 +1677,10 @@ static void spawnTraffic() {
 			++numModels;
 			if (m->state == STATE_READY) ready[numReady++] = m->vehIndex;
 		}
-		// Avoid queuing several cars behind a pending model under RAM pressure.
-		if (numModels >= 2 || (numModels && busy >= MAX_MODELS - 1)) {
+		// A second DMDL needs contiguous staging space. Reuse the first
+		// civilian model when STREAM is already fragmented.
+		if (numModels >= 2 || (numModels && busy >= MAX_MODELS - 1) ||
+		    (numReady && mem::stats(mem::REGION_STREAM).largestFree < 32 * 1024)) {
 			if (!numReady) return;
 			index = ready[rand() % numReady];
 		}
@@ -1809,7 +1814,7 @@ void update() {
 	if (scm_host::rules().streaming) {
 		if (s_trafficFrame%12==0) serviceRoadblocks();
 		spawnRandomTrain();
-		if (s_trafficFrame % 24 == 0) spawnTraffic();
+		if (s_trafficFrame == 1 || s_trafficFrame % 24 == 0) spawnTraffic();
 	}
 	// SCM runs before veh::update, so a respray is visible for one VM tick.
 	for (auto& car : g_cars) car.v.resprayed = false;
@@ -2571,8 +2576,26 @@ void draw(const View& w) {
 	s_stats.drawUs = timing::usSince(t0);
 }
 
+bool preloadTrafficStep() {
+	// Reserve one real road vehicle before optional world display lists fill STREAM.
+	bool seeded = false;
+	for (const Car& c : g_cars)
+		if (c.v.status != STATUS_FREE && c.v.npcDriver) seeded = true;
+	if (!seeded && scm_host::rules().streaming) spawnTraffic();
+	vehmdl::update();
+	for (const Car& c : g_cars) {
+		if (c.v.status == STATUS_FREE) continue;
+		const Model* m = vehmdl::get(c.v.model);
+		if (m && (m->state == STATE_TEXTURES || (m->state == STATE_PENDING && !m->retries)))
+			return false;
+	}
+	return true;
+}
+
 void init() {
 	removeAll();
+	vehmdl::init();
+	s_trafficFrame = 0;
 	s_stats = {};
 	s_trainDelay = 0;
 	skid::clear();

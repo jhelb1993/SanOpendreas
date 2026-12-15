@@ -96,6 +96,7 @@ struct Stats {
 bool openIndex();
 bool initStep();
 bool ready();
+void resetForNewGame();
 // Sector window + model streaming (time-boxed). Once per in-game frame.
 // x/y center the sector window. The separate lead vector (metres) biases model requests.
 void requestScene(float x, float y, float heading);

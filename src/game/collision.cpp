@@ -621,6 +621,17 @@ void resetScene() {
 	s_stats.missing = 1;
 }
 
+void resetForNewGame() {
+	for (int i = 0; i < s_numModels; ++i) {
+		if (s_refs[i].data) mem::free(s_refs[i].data);
+		s_refs[i] = {};
+	}
+	s_stats = {};
+	s_bytes = 0;
+	resetScene();
+	s_preload = Preload::Pending;
+}
+
 bool preloadAreaStep(float x, float y, float z) {
 	if (!s_index) return false;
 	step(x, y, z, PRELOAD_US);

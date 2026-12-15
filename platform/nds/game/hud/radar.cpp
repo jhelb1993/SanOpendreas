@@ -126,7 +126,7 @@ static constexpr int isqrt(u32 v) {
 	return (int)r;
 }
 
-bool init() {
+void resetForNewGame() {
 	s_sea = rgb(111, 137, 170);
 	s_script.reset();
 	memset(s_blips, 0, sizeof s_blips);
@@ -139,6 +139,10 @@ bool init() {
 		if (tile) s_mipPool.destroy(tile);
 		tile = nullptr;
 	}
+}
+
+bool init() {
+	resetForNewGame();
 	memset(s_present, 0, sizeof s_present);
 	if (s_hudTxd.open("game:/models/hud.txd")) {
 		mem::Scratch scratch;
