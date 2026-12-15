@@ -171,7 +171,7 @@ static Action s_action;
 static int s_combo, s_fightStyle;
 static float s_jumpVX, s_jumpVY, s_jumpVZ;
 static int s_reload;             // frames left before the clip refills
-static int s_fireCd;
+static int s_fireCd, s_firePoseTicks;
 static bool s_queued;            // CTaskSimpleFight::m_nNextCommand: the next move of the combo is asked for
 static const char* s_hitClip;    // the be-hit / knock-down / death clip
 static const char* s_getupClip;
@@ -334,7 +334,7 @@ static void equip(int slot) {
 	if (slot < 0 || slot >= NUM_SLOTS) return;
 	s_slot = slot;
 	s_reload = 0;
-	s_fireCd = 0;
+	s_fireCd = s_firePoseTicks = 0;
 	syncWeapon();
 	weaponmodel::setWeapon(s_slots[slot].type);
 	aeweapon::prepare(s_slots[slot].type);   // the gun's sounds stream in before the first shot
@@ -863,6 +863,7 @@ static void advanceFireTimers() {
 		}
 	}
 	if (s_fireCd > 0) s_fireCd--;
+	if (s_firePoseTicks > 0) s_firePoseTicks--;
 }
 
 static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee,
@@ -1382,6 +1383,9 @@ static void updateMove(const input::State& in) {
 			}
 		} else if (trigger && s_fireCd == 0 && fireOne()) {
 			s_fireCd = gap;
+			if ((wep.type >= WEAPON_PISTOL && wep.type <= WEAPON_MINIGUN) ||
+			    wep.type == WEAPON_SPRAYCAN || wep.type == WEAPON_EXTINGUISHER)
+				s_firePoseTicks = 15;
 			const aeped::Pos p = pedPos();
 			aeweapon::fire(wep.type, p.x, p.y, p.z);   // CAEWeaponAudioEntity::WeaponFire
 			const float pitch = s_camPitch - 0.25f, cp = cosf(pitch);
@@ -1462,11 +1466,13 @@ static void updateMove(const input::State& in) {
 		return;
 	}
 
+	// Free fire uses the aim clips without enabling lock-on or changing camera controls.
+	const bool gunPose = g.aiming || (s_firePoseTicks && !melee);
 	if (s_crouching) {
 		pedmove::suspend(s_move);
 		const char* pose = hasMoveInput ? (pd.walkUD < 0 ? "GunCrouchBwd" : "GunCrouchFwd") : "WEAPON_crouch";
 		poseOne(pose, true, hasMoveInput, false);
-	} else if (!g.aiming) {
+	} else if (!gunPose) {
 		pedmove::setRealMoveAnim(s_move, cj::motion(), sprinting, s_spent, DT, k_cjPose);
 	} else {
 		pedmove::suspend(s_move);
@@ -1505,7 +1511,7 @@ static void updateMove(const input::State& in) {
 	}
 
 	cj::advance(1);
-	if (!g.aiming) playFootSteps();
+	if (!gunPose) playFootSteps();
 	else s_footPhase = -1.0f;
 	float mx, my;
 	cj::rootDelta(mx, my);
@@ -1823,6 +1829,8 @@ static void endCarTask(bool onFoot) {
 	s_remote = false;
 	cj::setVehicleBlock(nullptr);
 	g.inVehicle = false;
+	s_firePoseTicks = 0;
+	weaponmodel::setWeapon(g.weaponType);
 	g.vehicleName = nullptr;
 	s_action = ACT_NONE;
 	if (s_restoreRemote) {
@@ -2478,7 +2486,7 @@ void init() {
 	s_combo = 0;
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
 	s_reload = 0;
-	s_fireCd = 0;
+	s_fireCd = s_firePoseTicks = 0;
 	s_timeCanRun = energyMax();
 	s_moveSpeed = 0;
 	g.sprint = 100.0f;

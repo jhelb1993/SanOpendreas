@@ -14,6 +14,7 @@
 #include "audio/aeaudio.h"
 #include "audio/aesoundmanager.h"
 #include "game/collision.h"
+#include "game/missions.h"
 #include "game/peds.h"
 #include "game/player.h"
 #include "game/streaming.h"
@@ -79,7 +80,12 @@ static const Entry k_models[] = {
 
 static int s_curType = player::WEAPON_UNARMED;
 static int s_wantType = player::WEAPON_UNARMED;
+// The largest stock hand model compiles to under 20 KiB. Reuse the
+// allocation across switches so traffic and map streaming cannot split it.
+static constexpr u32 HAND_BYTES = 20 * 1024;
 static u32* s_list;
+static u32 s_capacity;
+static int s_retryTicks;
 static int s_scaleExp;
 static tex::Texture* s_tex[MAX_TEX];
 static char s_texName[MAX_TEX][32];
@@ -141,9 +147,7 @@ static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
 	return g.h->offset[k] + (pe >= 0 ? (s32)g.pos[v][k] * (1 << pe) : (s32)g.pos[v][k] >> -pe);
 }
 
-static void freeCurrent() {
-	mem::free(s_list);
-	s_list = nullptr;
+static void clearModel() {
 	s_scaleExp = 0;
 	for (int i = 0; i < s_numTex; i++) {
 		tex::unload(s_tex[i]);
@@ -153,9 +157,16 @@ static void freeCurrent() {
 	s_curType = player::WEAPON_UNARMED;
 }
 
+static void freeCurrent() {
+	clearModel();
+	mem::free(s_list);
+	s_list = nullptr;
+	s_capacity = 0;
+	s_retryTicks = 0;
+}
+
 static void loadNow(int type) {
-	freeCurrent();
-	s_curType = type;
+	clearModel();
 	const char* base = modelNameFor(type);
 	if (!base || !streaming::g_models.isOpen()) return;
 
@@ -170,11 +181,13 @@ static void loadNow(int type) {
 	void* dffBlob = scratch.alloc(de.size);
 	if (!dffBlob || !streaming::g_models.read(de.offset, dffBlob, de.size)) return;
 	mdl::Model* m = mdl::load(dffBlob);
+	if (!m && world::releaseRam(1024)) m = mdl::load(dffBlob);
 	if (!m) return;
 
 	ds::PackEntry pe;
 	if (streaming::g_models.find(txdName, pe)) {
-		void* txdBlob = scratch.alloc(pe.size);
+		mem::Scratch textures;
+		void* txdBlob = textures.alloc(pe.size);
 		if (txdBlob && streaming::g_models.read(pe.offset, txdBlob, pe.size)) {
 			const ds::TxdHeader* th = (const ds::TxdHeader*)txdBlob;
 			if (th->magic == DS_FOURCC('D', 'T', 'X', 'D')) {
@@ -247,15 +260,19 @@ static void loadNow(int type) {
 		}
 	}
 	const u32 n = dl.finish();
-	if (n) {
-		s_list = (u32*)mem::alloc(n * 4, mem::TAG_MODEL);
-		if (!s_list && world::releaseRam(n * 4 + 4096)) s_list = (u32*)mem::alloc(n * 4, mem::TAG_MODEL);
-		if (s_list) {
-			memcpy(s_list, buf, n * 4);
-			gx::flushList(s_list);
-		}
-	}
 	mdl::free(m);
+	if (!n) return;
+	const u32 bytes = n * sizeof(u32);
+	if (bytes > s_capacity) {
+		mem::free(s_list);
+		s_list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+		if (!s_list && world::releaseRam(bytes)) s_list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+		s_capacity = s_list ? bytes : 0;
+		if (!s_list) return;
+	}
+	memcpy(s_list, buf, bytes);
+	gx::flushList(s_list);
+	s_curType = type;
 }
 
 void init() { shutdown(); }
@@ -275,8 +292,18 @@ void shutdown() {
 }
 
 void setWeapon(int weaponType) {
-	s_wantType = weaponType;
-	if (s_wantType == player::WEAPON_UNARMED) freeCurrent();
+	s_wantType = modelNameFor(weaponType) ? weaponType : player::WEAPON_UNARMED;
+	s_retryTicks = 0;
+	if (s_wantType == player::WEAPON_UNARMED) {
+		// YOLO cycling passes through fists. Keep its preallocated buffer until shutdown.
+		if (missions::yoloMode()) clearModel();
+		else freeCurrent();
+		return;
+	}
+	if (!s_list) {
+		s_list = (u32*)mem::alloc(HAND_BYTES, mem::TAG_MODEL);
+		if (s_list) s_capacity = HAND_BYTES;
+	}
 }
 
 void setLight(uint8_t r, uint8_t g, uint8_t b) {
@@ -284,8 +311,7 @@ void setLight(uint8_t r, uint8_t g, uint8_t b) {
 }
 
 void drawInHand() {
-	if (s_wantType != s_curType) loadNow(s_wantType);
-	if (!s_list) return;
+	if (!s_list || s_curType != s_wantType || s_curType == player::WEAPON_UNARMED) return;
 	if (s_scaleExp) {
 		const s32 sc = 4096 << s_scaleExp;
 		MATRIX_SCALE = sc; MATRIX_SCALE = sc; MATRIX_SCALE = sc;
@@ -503,6 +529,17 @@ int countFires(const scm::FireRegion& r) {
 }
 
 void update() {
+	// Service before world streaming, never evict world lists during a draw.
+	if (!player::g.inVehicle && s_curType != s_wantType) {
+		if (s_retryTicks) --s_retryTicks;
+		else {
+			loadNow(s_wantType);
+			if (s_curType != s_wantType) {
+				clearModel();
+				s_retryTicks = 15;
+			}
+		}
+	}
 	static constexpr float DT = 1.0f / 60.0f;
 	for (Tracer& tr : s_tracers)
 		if (tr.life > 0) tr.life--;

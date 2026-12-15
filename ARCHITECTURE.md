@@ -2652,6 +2652,15 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   tries the smaller FLOOR_hit variant. The resident FIGHTIDLE stance covers missing
   reactions without drawing the sideways DFF bind pose. CJ: `player::meleeHitBy` (ACT_BEHIT / ACT_DOWN / ACT_GETUP / ACT_DEAD, controls locked) with his
   PAIN_A_CARL generic low / high / death voice; `player::isDown()` makes peds kick.
+- **On-foot hand models and poses**. Vehicle exit resyncs the selected
+  inventory item. `weaponmodel::update` builds its display list before
+  world streaming and retries a failed load after 15 updates. Only a
+  completed list is drawn. A reusable 20 KiB STREAM allocation covers
+  stock hand models, with an exact-size fallback. YOLO retains the
+  buffer when cycling through fists and releases it on session reset.
+  Free fire uses the resident standing or moving aim pose for 15 simulation
+  ticks after each shot without engaging R lock-on. Crouch and full-body
+  actions keep their own clips.
 - **Unarmed lock-on**. Hold R on foot to mark a pedestrian in the camera
   cone within 6 m and 1.2 m of CJ's elevation. Occupants and pedestrians
   flagged NoTarget are excluded. Once acquired, the target can move outside
