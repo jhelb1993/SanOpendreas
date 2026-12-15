@@ -1,4 +1,5 @@
 #include "audio/audioengine.h"
+#include "backend/camera_math.h"
 
 #include <nds.h>
 #include <stdio.h>
@@ -220,16 +221,15 @@ static void updateListener() {
 	const float y = player::camYaw(), p = player::camPitch(), d = player::camDist();
 	// libnds' table sine (angle: 32768 per turn): soft-float sinf is ~2k cycles each
 	const int ay = (int)(y * (32768.0f / 6.2831853f)), ap = (int)(p * (32768.0f / 6.2831853f));
-	const float k = 1.0f / 4096.0f;
-	const float sy = sinLerp((s16)ay) * k, cy = cosLerp((s16)ay) * k, sp = sinLerp((s16)ap) * k, cp = cosLerp((s16)ap) * k;
-	const float fwd[3] = { -cp * sy, cp * cy, -sp };
-	const float right[3] = { cy, sy, 0.0f };
-	const float up[3] = { -sp * sy, sp * cy, cp };
+	const CameraAngles angles{sinLerp((s16)ay), cosLerp((s16)ay), sinLerp((s16)ap), cosLerp((s16)ap)};
+	CameraAxes axes;
+	cameraListener(&angles, &axes);
+	const auto& fwd = axes.forward;
 	const float target[3] = { player::g.x, player::g.y, player::viewZ() + player::camLookH() };
 	const float eye[3] = { target[0] - fwd[0] * d, target[1] - fwd[1] * d, target[2] - fwd[2] * d };
 	s_listenerZ = eye[2];
 	// GetPositionRelativeToCamera's offset uses the distance to the ped origin
-	aesound::setListener(eye, right, fwd, up, d);
+	aesound::setListener(eye, axes.right, fwd, axes.up, d);
 }
 
 void service() {
@@ -240,8 +240,12 @@ void service() {
 	const u32 t0 = timing::ticks();
 	const auto& fx=scm_host::rules().presentation;
 	const int fade=s_game && !paused ? scm_host::vm().fade().alpha : 0;
-	aesound::setEffectsVolume(fx.musicVolume(FrontEndMenuManager.m_nSfxVolume,fade));
-	aestream::setMusicVolume(fx.musicVolume(FrontEndMenuManager.m_nMusicVolume,fade));
+	// The faders use log10f. Recompute only when the menu or a fade changes a step.
+	static int lastEffects = -1, lastMusic = -1;
+	const int effects = fx.musicVolume(FrontEndMenuManager.m_nSfxVolume, fade);
+	const int musicLevel = fx.musicVolume(FrontEndMenuManager.m_nMusicVolume, fade);
+	if (effects != lastEffects) aesound::setEffectsVolume(lastEffects = effects);
+	if (musicLevel != lastMusic) aestream::setMusicVolume(lastMusic = musicLevel);
 	aesound::setPaused(paused);
 	if (s_game) {
 		updateListener();

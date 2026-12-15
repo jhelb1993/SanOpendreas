@@ -25,24 +25,54 @@ pedVisibleInsert:
     bx      lr
 .size pedVisibleInsert, .-pedVisibleInsert
 
-.section .text.pedPoseRate,"ax",%progbits
-.global pedPoseRate
-.type pedPoseRate,%function
-pedPoseRate:
-    mov     r1, r0, lsr #20
-    mov     r0, #1
-    cmp     r1, #0x410
-    blo     1f
-    sub     r1, r1, #0x410
-    cmp     r1, #2          @ 10 m
-    addhs   r0, r0, #1
-    cmp     r1, #10         @ 20 m
-    addhs   r0, r0, #1
-    cmp     r1, #15         @ 30 m
-    addhs   r0, r0, #1
-1:
+@ Use monotonic binary32 distance squares. Boundaries are inclusive.
+.section .text.pedPoseRateSquared,"ax",%progbits
+.balign 4
+.global pedPoseRateSquared
+.type pedPoseRateSquared,%function
+pedPoseRateSquared:
+    ldr     r1, =0x42c80000     @ 100
+    ldr     r2, =0x43c80000     @ 400
+    ldr     r3, =0x44610000     @ 900
+    cmp     r0, r1
+    movlo   r0, #1
+    bxlo    lr
+    cmp     r0, r2
+    movlo   r0, #2
+    bxlo    lr
+    cmp     r0, r3
+    movlo   r0, #3
+    movhs   r0, #4
     bx      lr
-.size pedPoseRate, .-pedPoseRate
+.size pedPoseRateSquared, .-pedPoseRateSquared
+.ltorg
+
+@ Upright pedestrian: Rx(-90 degrees) * Ry(heading), then translation.
+@ r0 = MATRIX_MULT4x3 port, r1/r2 = Q12 sine/cosine, r3 = Q12 XYZ.
+.section .text.gxPedMatrix,"ax",%progbits
+.balign 4
+.global gxPedMatrix
+.type gxPedMatrix,%function
+gxPedMatrix:
+    mov     ip, #0
+    str     r2, [r0]
+    str     ip, [r0]
+    rsb     r1, r1, #0
+    str     r1, [r0]
+    str     r1, [r0]
+    str     ip, [r0]
+    rsb     r2, r2, #0
+    str     r2, [r0]
+    str     ip, [r0]
+    mov     r1, #4096
+    str     r1, [r0]
+    str     ip, [r0]
+    ldmia   r3, {r1-r3}
+    str     r1, [r0]
+    str     r2, [r0]
+    str     r3, [r0]
+    bx      lr
+.size gxPedMatrix, .-gxPedMatrix
 
 @ Four slots. Emit Q12 weights in active order and return mask/count.
 @ Round after scaling, matching (int)(weight * 4096.f + .5f).

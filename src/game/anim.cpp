@@ -17,7 +17,10 @@ static_assert(sizeof(Local) == 7 * sizeof(s32));
 static_assert(sizeof(Node) == 4 && offsetof(Node, parent) == 0 && offsetof(Node, boneId) == 2);
 static_assert(sizeof(Sequence) == 4 && offsetof(Sequence, data) == 0);
 extern "C" uint64_t animKeyPair(const uint8_t*, int, int, uint8_t*, int32_t);
+extern "C" int animCopyBindRun(Local*, const s32*, const s32*, const Sequence*, unsigned);
 extern "C" void animMapTrack(const Node*, int, int, Sequence*, const void*);
+extern "C" void pedBlendLocal(const Local* const*, const s32*, int, int, s32*, s64*);
+extern "C" void pedBlendTranslation(const s64*, s32*, s64);
 extern "C" void animPoseWorld(const Node*, int, s32*, const Local*, const Local*, s32);
 extern "C" void animBindWorld(const Node*, int, s32*, const s32*);
 extern "C" void animSkinWorld(const s32*, const s32*, s32*, int);
@@ -400,10 +403,15 @@ void sampleLocal(const Skeleton* m, Player& p, Local* out) {
 				L.t[2] = m->bonePos[n * 3 + 2];
 			}
 		} else {
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+			n += animCopyBindRun(&L, m->bindQ + n * 4, m->bindLocal + n * 12,
+			                     p.nodeSeq + n, m->numBones - n) - 1;
+#else
 			memcpy(L.q, m->bindQ + n * 4, sizeof L.q);
 			L.t[0] = m->bindLocal[n * 12 + 9];
 			L.t[1] = m->bindLocal[n * 12 + 10];
 			L.t[2] = m->bindLocal[n * 12 + 11];
+#endif
 		}
 	}
 }
@@ -474,6 +482,11 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 	for (int b = 0; b < m->numBones; b++) {
 		s32 q[4] = { 0, 0, 0, 0 };
 		s64 t[3] = { 0, 0, 0 };
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+		pedBlendLocal(locals, w4096, n, b, q, t);
+		blendRotation(q, lm);
+		pedBlendTranslation(t, lm + 9, invW);
+#else
 		const s32* ref = nullptr;
 		for (int i = 0; i < n; i++) {
 			const s32 w = w4096[i];
@@ -488,6 +501,7 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 		}
 		blendRotation(q, lm);
 		for (int c = 0; c < 3; c++) lm[9 + c] = (s32)((t[c] * invW) >> 36);
+#endif
 		composeBone(m, b, lm, world);
 	}
 }

@@ -3,6 +3,7 @@
 
 #include <initializer_list>
 #include <stddef.h>
+#include <float.h>
 #include <math.h>
 #include <nds.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include <string.h>
 
 #include "backend/agent_proximity.h"
+#include "backend/traffic_ai.h"
 #include "backend/lighting.h"
 #include "assets/texture.h"
 #include "audio/audioengine.h"
@@ -934,18 +936,22 @@ static void openRoads(float x, float y, float radius, F fn) {
 }
 
 struct RoadCandidate { float d2; int index; };
+static_assert(sizeof(RoadCandidate) == 8 && offsetof(RoadCandidate, index) == 4);
+static_assert(offsetof(peddata::PathNode, x) == 0 && offsetof(peddata::PathNode, y) == 2 &&
+              offsetof(peddata::PathNode, z) == 4);
 
 // CPathFind::FindNodeClosestToCoors. Search resident cells without paging.
 static int nearbyRoads(const float* pos,float radius,RoadCandidate* nearest,int limit) {
 	if (limit<=0) return 0;
 	int count=0;
 	openRoads(pos[0],pos[1],radius,[&](int i, const auto* n) {
-		const float dx=roadX(n)-pos[0], dy=roadY(n)-pos[1], dz=peddata::nodeZ(n)-pos[2];
+		float xyz[3];
+		routePosition(n, xyz);
+		const float dx=xyz[0]-pos[0], dy=xyz[1]-pos[1], dz=xyz[2]-pos[2];
 		const float d2=dx*dx+dy*dy+dz*dz;
 		if (d2>radius*radius || (count==limit && d2>=nearest[count-1].d2)) return true;
 		int at=count<limit ? count++ : count-1;
-		while (at && d2<nearest[at-1].d2) { nearest[at]=nearest[at-1]; --at; }
-		nearest[at]={d2,i};
+		routeInsert(nearest, at, d2, i);
 		return true;
 	});
 	return count;
@@ -1156,8 +1162,7 @@ static int chooseRoad(Car& c, int from, int at) {
 		const int b = peddata::roadLink(n, k);
 		const peddata::PathNode* to = peddata::roadNode(b);
 		if (b==from || !allowedLink(c.v,n,to)) continue;
-		const float dx = roadX(to) - roadX(n), dy = roadY(to) - roadY(n);
-		if (dx * dx + dy * dy < 1.0f || fabsf(to->z - n->z) > sqrtf(dx * dx + dy * dy) * 4.0f) continue;
+		if (!routeLink(n, to, 8 * 8)) continue;
 		const uint32_t draw = c.routeRandom.seeded ? c.routeRandom.next() : uint32_t(rand());
 		if (!(draw % ++choices)) pick = b;
 	}
@@ -1217,9 +1222,7 @@ bool wanderTarget(int id, bool first, float& x, float& y) {
 				const auto* b = peddata::roadNode(j);
 				if (!allowedLink(*v,a,b)) continue;
 				const float bx = roadX(b) - v->pos[0], by = roadY(b) - v->pos[1];
-				const float len2 = (bx-ax)*(bx-ax) + (by-ay)*(by-ay);
-				const float dz = peddata::nodeZ(b) - peddata::nodeZ(a);
-				if (len2 < 1.f || dz*dz > len2*.25f || bx*bx + by*by < 9.f) continue;
+				if (!routeLink(a, b, 8 * 8) || bx*bx + by*by < 9.f) continue;
 				const float along = bx*v->fwd[0] + by*v->fwd[1];
 				const float side = bx*v->right[0] + by*v->right[1];
 				const float score = d2 + side*side + (along < 0.f ? 2500.f : 0.f);
@@ -1277,7 +1280,7 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	v.handbrake = false;
 	v.engineOn = !v.mods.engineBroken;
 	v.asleep = false;
-	c.pad = { clampf(angle * (v.improvedHandling ? 1.6f : 1.2f), -0.7f, 0.7f), 0.35f, 0.0f, 0.0f, 0.0f, false, false };
+	c.pad = { trafficSteer(angle * (v.improvedHandling ? 1.6f : 1.2f), 0.7f), 0.35f, 0.0f, 0.0f, 0.0f, false, false };
 	float gap = 100.0f, obstacleSide = 0.f;
 	const Vehicle* leader=nullptr;
 	const int mode = v.drivingStyle;
@@ -1296,7 +1299,7 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	const float stop = leader ? 6.f : mode == 1 ? 4.f : avoid ? 3.f : 7.f;
 	if (avoid && gap < 12.f && gap > stop) {
 		const float correction = (obstacleSide > 0 ? -1.f : 1.f) * (12.f - gap) * .055f;
-		c.pad.steer = clampf(c.pad.steer + correction, -.8f, .8f);
+		c.pad.steer = trafficSteer(c.pad.steer + correction, .8f);
 	}
 	float cruise = v.mods.engineBroken ? 0.f : v.scriptDriver ? c.goalSpeed : 0.09f;
 	// Match the preceding convoy car near a ten metre gap.
@@ -1304,17 +1307,16 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	if (v.cruiseSet) cruise = fminf(cruise, v.cruiseLimit);
 	const float turnSpeed = v.scriptDriver ? fminf(dist * 0.017f, cruise / (1.f + fabsf(angle))) :
 	                        dist < 14.0f ? 0.09f - 0.055f * fminf(corner, 1.0f) : 0.09f;
-	const float gapSpeed = gap < stop ? 0.0f : gap < stop + 2.f ? 0.025f : cruise;
-	const float targetSpeed = fminf(turnSpeed, gapSpeed);
-	if (!cruise || gap < stop || (physics && v.speedFwd > targetSpeed + 0.01f)) {
+	const float targetSpeed = trafficTarget(gap, stop, turnSpeed, cruise);
+	if (!cruise || trafficBrake(gap, stop, v.speedFwd, physics ? targetSpeed + 0.01f : FLT_MAX)) {
 		c.pad.accel = 0.0f;
 		if ((v.scriptDriver || !cruise) && v.speedFwd <= 0.02f) c.pad.handbrake = true;
 		else c.pad.brake = gap < 4.0f ? 0.8f : 0.2f;
 	}
 	if (physics) return;
-	const float speed = clampf(v.speedFwd + clampf(targetSpeed - v.speedFwd, -0.005f, 0.003f), 0.0f, cruise);
+	const float speed = trafficAdvance(v.speedFwd, targetSpeed - v.speedFwd, cruise);
 	const float limit=v.improvedHandling ? .035f : .025f;
-	const float turn = clampf(avoid ? c.pad.steer : angle, -limit, limit);
+	const float turn = trafficSteer(avoid ? c.pad.steer : angle, limit);
 	const float h = heading(v) - turn;
 	const float sn = sinf(h), cs = cosf(h);
 	v.fwd[0] = -sn; v.fwd[1] = cs;
@@ -1345,7 +1347,7 @@ static void driveTraffic(Car& c, bool physics) {
 		while (angle < -3.14159265f) angle += 6.2831853f;
 		const float pursuitSpd = 0.14f + (float)player::g.wantedLevel * 0.015f;
 		c.pad = {};
-		c.pad.steer = clampf(-angle * 1.4f, -1.0f, 1.0f);
+		c.pad.steer = trafficSteer(-angle * 1.4f, 1.0f);
 		if (dist > 8.5f) {
 			c.pad.accel = 1.0f;
 		} else {
@@ -1358,7 +1360,7 @@ static void driveTraffic(Car& c, bool physics) {
 		}
 		if (!physics) {
 			const float sp = dist > 8.5f && !v.mods.engineBroken ? pursuitSpd : 0.0f;
-			const float h = heading(v) + clampf(angle, -0.04f, 0.04f);
+			const float h = heading(v) + trafficSteer(angle, 0.04f);
 			const float sn = sinf(h), cs = cosf(h);
 			v.fwd[0] = -sn; v.fwd[1] = cs; v.right[0] = cs; v.right[1] = sn;
 			v.pos[0] += v.fwd[0] * sp; v.pos[1] += v.fwd[1] * sp;
@@ -1667,10 +1669,9 @@ static void spawnTraffic() {
 		const peddata::PathNode* a = peddata::roadNode(start);
 		const int end = peddata::roadLink(a, rand() % a->numLinks);
 		const peddata::PathNode* b = peddata::roadNode(end);
-		if (!roadOpen(b) || !(b->flags >> 4)) continue;
+		if (!roadOpen(b) || !(b->flags >> 4) || !routeLink(a, b, 64 * 64)) continue;
 		const float sx = roadX(b) - roadX(a), sy = roadY(b) - roadY(a);
 		const float length = sqrtf(sx * sx + sy * sy);
-		if (length < 8.0f || fabsf(b->z - a->z) > length * 4.0f) continue;
 		const float t = frand(0.2f, 0.8f);
 		const float px = roadX(a) + sx * t + sy * 1.35f / length;
 		const float py = roadY(a) + sy * t - sx * 1.35f / length;
@@ -2079,16 +2080,15 @@ static inline void mult4x3(const s32* m) {
 	gx::gxMultiply43(&MATRIX_MULT4x3, m);
 }
 
-static void bodyMatrix(const float* right, const float* fwd, const float* up, const float* pos, const View& w, s32* o) {
-	const float* rows[3] = { right, fwd, up };
-	for (int r = 0; r < 3; r++) {
-		o[r * 3] = (s32)(rows[r][0] * 4096.0f);
-		o[r * 3 + 1] = (s32)(rows[r][2] * 4096.0f);
-		o[r * 3 + 2] = (s32)(-rows[r][1] * 4096.0f);
-	}
-	o[9] = (s32)((pos[0] - w.originX) * 4096.0f);
-	o[10] = (s32)((pos[2] - w.originZ) * 4096.0f);
-	o[11] = (s32)(-(pos[1] - w.originY) * 4096.0f);
+static_assert(offsetof(Vehicle, fwd) == offsetof(Vehicle, right) + 12 &&
+              offsetof(Vehicle, up) == offsetof(Vehicle, right) + 24);
+static_assert(offsetof(View, originX) == 0 && offsetof(View, originY) == 4 && offsetof(View, originZ) == 8);
+extern "C" void gxVehicleBody(volatile s32*, const float*, const float*, const View*);
+extern "C" void gxVehicleWheel(volatile s32*, uint32_t, uint32_t, int32_t, const s32*);
+
+static uint32_t wheelSinCos(float angle) {
+	const int phase = (int)(angle * 5215.19f) & 0x7FFF;
+	return uint16_t(sinLerp(phase)) | (uint32_t(uint16_t(cosLerp(phase))) << 16);
 }
 
 static void callPart(const Model& m, const Part& p) {
@@ -2101,17 +2101,11 @@ static void callPart(const Model& m, const Part& p) {
 	gx::callList(p.list);
 }
 
-static bool partVisible(const Car& c, const Part& p) {
-	if (p.extra && (c.v.extras & 0x80) && !(c.v.extras & p.extra)) return false;
-	if (p.vis == VIS_FAST && c.v.rotor < 0.6f) return false;
-	if (p.vis == VIS_SLOW && c.v.rotor >= 0.6f) return false;
-	if (p.comp <= COMP_WHEEL) return p.comp != COMP_WHEEL;
-	const uint8_t st = c.v.dmg[p.comp];
-	if (st == DMG_MISSING) return false;
-	if (p.variant == VAR_ANY) return true;
-	const bool dam = st == DMG_DAMAGED && (c.hasDam & (1u << p.comp));
-	return p.variant == (dam ? VAR_DAM : VAR_OK);
-}
+static_assert(sizeof(Part) == 112 && offsetof(Part, comp) == 6 && offsetof(Part, variant) == 7 &&
+              offsetof(Part, vis) == 11 && offsetof(Part, extra) == 12 && MAX_PARTS <= 255);
+static_assert(COMP_WHEEL == 2 && COMP_COUNT <= 32 && DMG_OK == 0 && DMG_DAMAGED == 1 && DMG_MISSING == 2 &&
+              VAR_ANY == 0 && VAR_OK == 1 && VAR_DAM == 2);
+extern "C" unsigned gxVehicleParts(const Part*, unsigned, unsigned, const uint8_t*, uint32_t, uint8_t*);
 
 // rotation about a model axis (0 x, 1 y, 2 z), angle in radians
 static void rotAxis(int axis, float a) {
@@ -2166,10 +2160,8 @@ static void paintColour(const Vehicle& v,uint8_t index,u8& r,u8& g,u8& b) {
 static int drawTrafficLod(const Car& c, const View& w) {
 	const Vehicle& v = c.v;
 	const Model& m = *vehmdl::get(v.model);
-	s32 body[12];
-	bodyMatrix(v.right, v.fwd, v.up, v.pos, w, body);
 	MATRIX_RESTORE = VIEW_SLOT;
-	mult4x3(body);
+	gxVehicleBody(&MATRIX_MULT4x3, v.right, v.pos, &w);
 	GFX_TEX_FORMAT = 0;
 	glPolyFmt(vehiclePoly(v));
 	u8 r, g, b;
@@ -2313,10 +2305,8 @@ static int drawCar(Car& c, const View& w) {
 	}
 	vehmdl::setColours(m,prim,sec,v.lights,third,fourth);
 	if (v.scriptAlpha<255) vehmdl::setOpacity(m,v.scriptAlpha);
-	s32 body[12];
-	bodyMatrix(v.right, v.fwd, v.up, v.pos, w, body);
 	MATRIX_RESTORE = VIEW_SLOT;
-	mult4x3(body);
+	gxVehicleBody(&MATRIX_MULT4x3, v.right, v.pos, &w);
 	if (v.cls == CLS_BIKE && v.lean != 0.0f) {
 		// lean about the ground line: T(0, 0, zg) Ry(lean) T(0, 0, -zg)
 		const float zg = leanPivot(c), s = sinf(v.lean), co = cosf(v.lean);
@@ -2327,9 +2317,11 @@ static int drawCar(Car& c, const View& w) {
 	glStoreMatrix(BODY_SLOT);
 	int tris = v.plate[0] && v.status != STATUS_WRECKED ? drawPlate(c, w) : 0;
 	if (v.mods.fitted[2] && v.status!=STATUS_WRECKED) tris+=drawSpoiler(c,w,prim);
-	for (int i = 0; i < m.numParts; i++) {
-		const Part& p = m.parts[i];
-		if (!partVisible(c, p)) continue;
+	uint8_t visible[MAX_PARTS];
+	const unsigned hidden = v.rotor < 0.6f ? VIS_FAST : VIS_SLOW;
+	const unsigned count = gxVehicleParts(m.parts, m.numParts, v.extras | (hidden << 8), v.dmg, c.hasDam, visible);
+	for (unsigned i = 0; i < count; ++i) {
+		const Part& p = m.parts[visible[i]];
 		MATRIX_RESTORE = BODY_SLOT;
 		if (p.hinge >= 0) {
 			mult4x3(m.hingeM[p.comp]);
@@ -2357,28 +2349,24 @@ static int drawCar(Car& c, const View& w) {
 		const Part& p = m.parts[m.wheelPart];
 		for (int i = 0; i < 4; i++) {
 			const bool front = i == WHEEL_FL || i == WHEEL_FR, left = i == WHEEL_FL || i == WHEEL_RL;
-			const float sc = m.wheelScale[front ? 0 : 1];
+			const int32_t sc = m.wheelScaleQ24[front ? 0 : 1];
 			const float wr = fx::toFloat(c.wheelRot[i]);
 			const float spin = left ? wr : -wr;
 			const float st = (front ? v.steer : 0.0f) + (left ? 3.14159265f : 0.0f);
-			float cx, sx, cz, sz;
-			trig::sincos(spin, sx, cx);
-			trig::sincos(st, sz, cz);
-			// rows: Rx(spin) * Rz(st), then scale; a burst tyre is squashed flat
-			const float R[9] = { cz, sz, 0.0f, -cx * sz, cx * cz, sx, sx * sz, -sx * cz, cx };
 			const float rad = m.wheelRadius[front ? 0 : 1];
 			const float lift=v.cls==CLS_AUTOMOBILE ? v.mods.lift[i]*(1.f/1024) : 0.f;
 			const float lz = fx::toFloat(c.lineStart[i].z), ll = fx::toFloat(c.lineLen[i])+lift;
 			float z = c.cutscene ? m.wheelPos[i][2] : m.wheelPos[i][2] + fx::toFloat(c.k.suspLower)-lift;
 			if (!c.cutscene && c.frac[i] < fx::ONE) z = lz - fx::toFloat(c.frac[i]) * ll + rad;
 			const bool burst = v.burst & (1u << i);
-			s32 M[12];
-			for (int k = 0; k < 9; k++) M[k] = (s32)(R[k] * sc * (burst && (k % 3) == 2 ? 0.75f : 1.0f) * 4096.0f);
-			M[9] = (s32)(m.wheelPos[i][0] * 4096.0f);
-			M[10] = (s32)(m.wheelPos[i][1] * 4096.0f);
-			M[11] = (s32)((z - (burst ? rad * 0.25f : 0.0f)) * 4096.0f);
+			const s32 translation[3] = {
+				(s32)(m.wheelPos[i][0] * 4096.0f),
+				(s32)(m.wheelPos[i][1] * 4096.0f),
+				(s32)((z - (burst ? rad * 0.25f : 0.0f)) * 4096.0f)
+			};
+			const uint32_t spinPair = wheelSinCos(spin), steerPair = wheelSinCos(st);
 			MATRIX_RESTORE = BODY_SLOT;
-			mult4x3(M);
+			gxVehicleWheel(&MATRIX_MULT4x3, spinPair, steerPair, burst ? -sc : sc, translation);
 			callPart(m, p);
 			tris += p.tris;
 		}
@@ -2418,6 +2406,16 @@ static void sprite(Billboard& billboard, const View& w, const float p[3], float 
 	glPopMatrix(1);
 }
 
+// Mirrored lamps share all nine products. Keep the addition order of
+// toWorld so the two sprite positions round exactly as independent calls.
+static void lampPair(const Vehicle& v, const float local[3], float a[3], float b[3]) {
+	for (int k = 0; k < 3; ++k) {
+		const float x = local[0] * v.right[k], y = local[1] * v.fwd[k], z = local[2] * v.up[k];
+		a[k] = v.pos[k] + x + y + z;
+		b[k] = v.pos[k] - x + y + z;
+	}
+}
+
 // CVehicle::DoHeadLightBeam / CShadows::StoreCarLightShadow: the pool of light
 // on the road ahead, a flat glow quad at the front wheels' contact height
 static void headlightPool(const Car& c, const View& w, const tex::Texture* t, int id) {
@@ -2426,9 +2424,8 @@ static void headlightPool(const Car& c, const View& w, const tex::Texture* t, in
 	if (!t || !m || v.up[2] < 0.7f || c.susp[WHEEL_FL] >= fx::ONE) return;
 	const float gz = v.pos[2] + fx::toFloat(c.contactRel[WHEEL_FL].z) + 0.08f;
 	const float reach = v.cls == CLS_BIKE ? 3.0f : 4.0f, half = v.cls == CLS_BIKE ? 1.1f : 1.7f;
-	float ctr[3];
-	const float l[3] = { 0.0f, m->bmax[1] + reach, 0.0f };
-	toWorld(v, l, ctr);
+	const float distance = m->bmax[1] + reach;
+	const float ctr[] = {v.pos[0] + distance * v.fwd[0], v.pos[1] + distance * v.fwd[1]};
 	const float f[2] = { v.fwd[0], v.fwd[1] }, rgt[2] = { v.right[0], v.right[1] };
 	glPushMatrix();
 	glTranslatef(ctr[0] - w.originX, gz - w.originZ, -(ctr[1] - w.originY));
@@ -2442,9 +2439,8 @@ static void headlightPool(const Car& c, const View& w, const tex::Texture* t, in
 	const float fx = f[0] * reach * 0.7f, fy = f[1] * reach * 0.7f;
 	const v16 ax = floattov16((-rx - fx) * 0.25f), az = floattov16((ry + fy) * 0.25f);
 	const v16 bx = floattov16((rx - fx) * 0.25f), bz = floattov16((fy - ry) * 0.25f);
-	const v16 corners[4][3] = {{ax, 0, az}, {bx, 0, bz}, {(v16)-ax, 0, (v16)-az}, {(v16)-bx, 0, (v16)-bz}};
 	glBegin(GL_QUADS);
-	gxSpriteQuad(&GFX_TEX_COORD, corners, tw, th);
+	gx::groundQuad(ax, az, bx, bz, tw, th);
 	glEnd();
 	glPopMatrix(1);
 }
@@ -2472,7 +2468,8 @@ void draw(const View& w) {
 	if (dbg::opts.pedLight) timecycle::pedLight(lr, lg, lb);
 	const u16 light = RGB15(lr >> 3, lg >> 3, lb >> 3);
 	glStoreMatrix(VIEW_SLOT);
-	glLight(0, light, floattov10(ld[0] * 0.98f), floattov10(ld[1] * 0.98f), floattov10(ld[2] * 0.98f));
+	const v10 lx = floattov10(ld[0] * 0.98f), ly = floattov10(ld[1] * 0.98f), lz = floattov10(ld[2] * 0.98f);
+	glLight(0, light, lx, ly, lz);
 	bool wreckLight = false;
 	const bool blackout = scm_host::rules().vehicleBlackout;
 	const bool night = player::g_clockH >= 20 || player::g_clockH < 7;
@@ -2500,8 +2497,7 @@ void draw(const View& w) {
 		if (wreck != wreckLight) {
 			wreckLight = wreck;
 			MATRIX_RESTORE = VIEW_SLOT;
-			glLight(0, wreck ? RGB15(5, 5, 5) : light, floattov10(ld[0] * 0.98f), floattov10(ld[1] * 0.98f),
-			        floattov10(ld[2] * 0.98f));
+			glLight(0, wreck ? RGB15(5, 5, 5) : light, lx, ly, lz);
 		}
 		tris += drawCar(c, w);
 		drawn++;
@@ -2510,10 +2506,8 @@ void draw(const View& w) {
 		if (world::area() || !d.used || !vehmdl::ready(d.model)) continue;
 		const Model& m = *vehmdl::get(d.model);
 		const Part& p = m.parts[d.part];
-		s32 body[12];
-		bodyMatrix(d.r, d.r + 3, d.r + 6, d.pos, w, body);
 		MATRIX_RESTORE = VIEW_SLOT;
-		mult4x3(body);
+		gxVehicleBody(&MATRIX_MULT4x3, d.r, d.pos, &w);
 		if (p.hinge >= 0) mult4x3(m.hingeM[p.comp]);
 		if (!p.identity) mult4x3(p.below);
 		callPart(m, p);
@@ -2560,10 +2554,8 @@ void draw(const View& w) {
 		if (!blackout && near && emergency && v.status != STATUS_WRECKED && (v.horn || v.siren || pursuing(v))) {
 			const bool phase = (now & 8) != 0;
 			const float lL[3] = { -0.45f, 0.1f, m->bmax[2] + 0.12f };
-			const float lR[3] = {  0.45f, 0.1f, m->bmax[2] + 0.12f };
 			float wL[3], wR[3];
-			toWorld(v, lL, wL);
-			toWorld(v, lR, wR);
+			lampPair(v, lL, wL, wR);
 			sprite(billboard, w, wL, 0.55f, phase ? RGB15(31, 3, 3) : RGB15(4, 10, 31), 30, glow, id++);
 			sprite(billboard, w, wR, 0.55f, phase ? RGB15(4, 10, 31) : RGB15(31, 3, 3), 30, glow, id++);
 		}
@@ -2572,13 +2564,13 @@ void draw(const View& w) {
 		if (dbg::opts.vehLights && near && (v.lights || (braking && !blackout && v.engineOn && hasLamps(v)))) {
 			auto lamp = [&](const float* p, bool front, float size, u16 col, int a) {
 				const bool pair = fabsf(p[0]) > 0.15f;
-				for (int s = 0; s < (pair ? 2 : 1); s++) {
-					const float l[3] = { s ? -p[0] : p[0], p[1] + (front ? 0.05f : -0.05f), p[2] };
-					float q3[3];
-					toWorld(v, l, q3);
-					sprite(billboard, w, q3, size, col, a, glow, id++);
-					lights++;
-				}
+				const float local[3] = { p[0], p[1] + (front ? 0.05f : -0.05f), p[2] };
+				float first[3], second[3];
+				if (pair) lampPair(v, local, first, second);
+				else toWorld(v, local, first);
+				sprite(billboard, w, first, size, col, a, glow, id++);
+				if (pair) sprite(billboard, w, second, size, col, a, glow, id++);
+				lights += pair ? 2 : 1;
 			};
 			if (v.lights && m->hasHead) lamp(m->headlight, true, 0.55f, RGB15(31, 31, 26), 24);
 			if (m->hasTail) lamp(m->taillight, false, braking ? 0.45f : 0.3f, RGB15(31, 4, 2), braking ? 28 : 18);

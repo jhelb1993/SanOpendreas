@@ -9,14 +9,14 @@
 \name:
 .endm
 
-// r0 = 1024-entry table, r1 = instance. Never more than 384 insertions
-// between clears. Keep the byte offset in the low 12 bits after wrapping.
+// r0 = 512-entry table, r1 = instance. Never more than 384 insertions
+// between clears. Keep the byte offset in the low 11 bits after wrapping.
 .macro drawn name, insert
 begin \name, itcm.text
     ldr     r2, =2654435761
-    lsr     r3, r1, #5
+    lsr     r3, r1, #2
     mul     ip, r3, r2
-    lsr     ip, ip, #22
+    lsr     ip, ip, #23
     lsl     ip, ip, #2
 1:
     ldr     r2, [r0,ip]
@@ -34,7 +34,7 @@ begin \name, itcm.text
     bxeq    lr
 .endif
     add     ip, ip, #4
-    bic     ip, ip, #4096
+    bic     ip, ip, #2048
     b       1b
 .size \name, .-\name
 .ltorg
@@ -94,20 +94,21 @@ begin \name
 coverage worldHdDrawn, 0
 coverage worldMarkHd, 1
 
-// Lowest signed key in a non-empty Vis array. Keep the earliest tie.
+// Compare only the low 18 admission bits, keeping the first tie.
 begin worldWeakestVisible
-    ldr     r2, [r0,#8]
+    ldr     r2, [r0,#4]
     mov     r3, #0
+    lsl     r2, r2, #14
     push    {r4,lr}
     mov     r4, #1
 1:
     cmp     r4, r1
     bhs     2f
-    ldr     ip, [r0,#20]
-    add     r0, r0, #12
-    cmp     ip, r2
-    movlt   r2, ip
-    movlt   r3, r4
+    ldr     ip, [r0,#12]
+    add     r0, r0, #8
+    cmp     r2, ip, lsl #14
+    movhi   r2, ip, lsl #14
+    movhi   r3, r4
     add     r4, r4, #1
     b       1b
 2:

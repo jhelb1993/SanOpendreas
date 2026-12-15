@@ -1,4 +1,7 @@
 #include "game/pedmove_internal.h"
+#ifdef ARM9
+#include "backend/ped_movement.h"
+#endif
 
 #include "backend/math.h"
 #include "game/trig.h"
@@ -12,11 +15,14 @@ static constexpr float BLEND_MAX = 2.0f;
 static constexpr float TURN_RATE = 10.5f;
 static constexpr float TURN_RATE_AIM = 12.0f;
 
+#ifndef ARM9
 static float wrap(float a) {
 	while (a > 3.14159265f) a -= 6.2831853f;
 	while (a < -3.14159265f) a += 6.2831853f;
 	return a;
 }
+
+#endif
 
 void reset(State& s) {
 	s = {};
@@ -47,11 +53,15 @@ bool control(State& s, const Input& in, float timestep, float& aimHeading) {
 }
 
 void turn(float& heading, float target, float dt, bool aiming) {
+#ifdef ARM9
+	heading = pedTurn(heading, target, (aiming ? TURN_RATE_AIM : TURN_RATE) * dt);
+#else
 	float d = wrap(target - heading);
 	const float maxTurn = (aiming ? TURN_RATE_AIM : TURN_RATE) * dt;
 	if (d > maxTurn) d = maxTurn;
 	if (d < -maxTurn) d = -maxTurn;
 	heading = wrap(heading + d);
+#endif
 }
 
 void suspend(State& s) {

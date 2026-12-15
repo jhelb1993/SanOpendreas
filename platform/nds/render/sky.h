@@ -1,4 +1,5 @@
 #pragma once
+#include "backend/camera_math.h"
 
 // Sky, celestial sprites, fog and weather effects on the top screen.
 // Ports CClouds::RenderSkyPolys + CClouds::Render (moon, R* stars, low
@@ -19,6 +20,7 @@ namespace tex { struct Texture; }
 namespace sky {
 
 struct View {
+	CameraAngles angles;
 	float camX, camY, camZ;   // eye, SA world coords
 	float yaw, pitch;         // renderer chase camera (yaw 0 = north, pitch > 0 looks down)
 };

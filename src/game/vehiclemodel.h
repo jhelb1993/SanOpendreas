@@ -75,7 +75,7 @@ struct Model {
 	// model space (SA axes: x right, y forward, z up), metres
 	float wheelPos[NUM_WHEELS][3];
 	float wheelRadius[2];       // front, rear (IDE wheel scale / 2)
-	float wheelScale[2];        // geometry scale so the wheel mesh matches the IDE size
+	int32_t wheelScaleQ24[2];   // geometry scale so the wheel mesh matches the IDE size
 	float seat[3];              // driver seat (ped_frontseat mirrored to the left)
 	float rearSeat[3];          // ped_backseat in model space
 	bool hasRearSeat;

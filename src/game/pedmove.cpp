@@ -1,5 +1,8 @@
 #include "game/pedmove.h"
 #include "game/pedmove_internal.h"
+#ifdef ARM9
+#include "backend/ped_movement.h"
+#endif
 
 namespace pedmove {
 
@@ -54,38 +57,38 @@ void setRealMoveAnim(State& s, const cj::Motion& mo, bool sprinting, bool tired,
 		break;
 	default: t[W_STOP] = 1.0f; break;
 	}
-	for (int i = 0; i < W_COUNT; i++) approach(s.w[i], t[i], WEIGHT_RATE * dt);
-
-	// The three cycles share one foot phase: the heaviest leads and the
-	// others are kept on its phase (CAnimBlendAssociation::SyncAnimation),
-	// so walk->run->sprint crossfades never cross the legs.
 	const char* cyc[3] = { mo.walk, mo.run, mo.sprint };
-	int lead = 0;
-	for (int i = 1; i < 3; i++)
-		if (s.w[W_WALK + i] > s.w[W_WALK + lead]) lead = i;
-	// Only followers use the lead phase. Steady walking needs neither
-	// the animation slot lookup nor a division by the clip duration.
 	float leadPh = -1.0f;
-	if (s.w[W_WALK + lead] > 0.05f) {
-		for (int i = 0; i < 3; ++i) {
-			if (i == lead || s.w[W_WALK + i] <= 0.01f) continue;
-			leadPh = api.phase(cyc[lead]);
-			break;
-		}
+#ifdef ARM9
+	static_assert(W_COUNT == 7 && W_WALK == 1 && W_SPRINT == 3);
+	const unsigned mask = pedWeights(s.w, t, WEIGHT_RATE * dt);
+	const unsigned cycle = pedCycle(s.w + W_WALK);
+	const int lead = cycle & 3;
+	const unsigned followers = (mask >> W_WALK) & 7u & ~(1u << lead);
+	if ((cycle & 4) && followers) leadPh = api.phase(cyc[lead]);
+#else
+	unsigned mask = 0;
+	for (int i = 0; i < W_COUNT; i++) {
+		approach(s.w[i], t[i], WEIGHT_RATE * dt);
+		if (s.w[i] > .01f) mask |= 1u << i;
 	}
+	const int lead = dominantCycle(s);
+	if (s.w[W_WALK + lead] > .05f && ((mask >> W_WALK) & 7u & ~(1u << lead)))
+		leadPh = api.phase(cyc[lead]);
+#endif
 
 	cj::Clip clips[W_COUNT];
 	int n = 0;
-	auto add = [&](const char* name, float w, bool loop, bool extract, bool sync, bool restart, float phase) {
-		if (w <= 0.01f || n >= W_COUNT) return;
-		clips[n++] = { name, w, loop, extract, sync, restart, phase };
+	auto add = [&](const char* name, int slot, bool loop, bool extract, bool sync, bool restart, float phase) {
+		if (!(mask & (1u << slot))) return;
+		clips[n++] = { name, s.w[slot], loop, extract, sync, restart, phase };
 	};
-	add(mo.idle, s.w[W_IDLE], true, false, false, false, 0.0f);
-	add(mo.tired, s.w[W_TIRED], true, false, false, false, 0.0f);
-	add(mo.start, s.w[W_START], false, true, false, s.restartStart, 0.0f);
+	add(mo.idle, W_IDLE, true, false, false, false, 0.0f);
+	add(mo.tired, W_TIRED, true, false, false, false, 0.0f);
+	add(mo.start, W_START, false, true, false, s.restartStart, 0.0f);
 	for (int i = 0; i < 3; i++)
-		add(cyc[i], s.w[W_WALK + i], true, true, i != lead && leadPh >= 0.0f, false, leadPh);
-	add(s.stopR ? mo.stopR : mo.stop, s.w[W_STOP], false, true, false, s.restartStop, 0.0f);
+		add(cyc[i], W_WALK + i, true, true, i != lead && leadPh >= 0.0f, false, leadPh);
+	add(s.stopR ? mo.stopR : mo.stop, W_STOP, false, true, false, s.restartStop, 0.0f);
 	s.restartStart = s.restartStop = false;
 	api.pose(clips, n);
 }

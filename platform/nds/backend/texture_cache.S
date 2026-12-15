@@ -65,28 +65,48 @@ end textureDirectoryIndex
 // The name hash is usually enough to reject an entry. Check dictionary
 // ownership and state only on a hash match.
 begin worldTextureIndex
-    push    {r4,lr}
+    push    {r4-r6,lr}
     mov     r4, #0
+    // Skip four hashes per iteration. On a candidate, inspect the
+    // dictionary ID and state in order, including hash collisions.
+    bic     r5, r1, #3
 1:
+    cmp     r4, r5
+    bhs     2f
+    ldr     ip, [r0]
+    ldr     r6, [r0,#28]
+    cmp     ip, r3
+    cmpne   r6, r3
+    beq     2f
+    ldr     ip, [r0,#56]
+    ldr     r6, [r0,#84]
+    cmp     ip, r3
+    cmpne   r6, r3
+    beq     2f
+    add     r0, r0, #112
+    add     r4, r4, #4
+    b       1b
+2:
     cmp     r4, r1
-    bhs     3f
+    bhs     4f
     ldr     ip, [r0]
     cmp     ip, r3
-    bne     2f
-    ldrh    ip, [r0, #4]
-    cmp     ip, r2
-    bne     2f
-    ldrb    ip, [r0, #8]
+    ldrheq  ip, [r0,#4]
+    cmpeq   ip, r2
+    bne     3f
+    ldrb    ip, [r0,#8]
     cmp     ip, #0
     movne   r0, r4
-    popne   {r4,pc}
-2:
+    popne   {r4-r6,pc}
+3:
     add     r4, r4, #1
     add     r0, r0, #28
-    b       1b
-3:
+    tst     r4, #3
+    beq     1b
+    b       2b
+4:
     mvn     r0, #0
-    pop     {r4,pc}
+    pop     {r4-r6,pc}
 end worldTextureIndex
 
 // Return a cache hit, or the complement of the first free index.

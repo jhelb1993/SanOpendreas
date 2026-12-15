@@ -48,7 +48,10 @@ static tex::Texture* s_mask;    // lunar (moon phase mask)
 static tex::Texture* s_cloud;   // cloud1
 
 // Camera basis in GL world-rotated space (x east, y up, z south).
-static float s_r[3], s_u[3], s_f[3];
+static CameraAxes s_axes;
+static auto& s_r = s_axes.right;
+static auto& s_u = s_axes.up;
+static auto& s_f = s_axes.forward;
 static int s_polyId;
 
 // ---- helpers ------------------------------------------------------------------
@@ -439,10 +442,7 @@ void draw(const View& v, bool cinematic, float nearClip) {
 	if (dbg::opts.fog) setupFog(c,nearClip);
 
 	// camera basis (R = Rx(pitch) Ry(-yaw); rows of R^T)
-	const float sy = sinf(v.yaw), cy = cosf(v.yaw), sp = sinf(v.pitch), cp = cosf(v.pitch);
-	s_r[0] = cy;        s_r[1] = 0.0f; s_r[2] = -sy;
-	s_u[0] = -sp * sy;  s_u[1] = cp;   s_u[2] = -sp * cy;
-	s_f[0] = -cp * sy;  s_f[1] = -sp;  s_f[2] = -cp * cy;
+	cameraSky(&v.angles, &s_axes);
 
 	if (!dbg::opts.sky) return;
 	glMatrixMode(GL_PROJECTION);
@@ -524,7 +524,7 @@ struct Precip {
 };
 
 static void precipitation(const View& v, const Precip& p, u32 dv) {
-	const float fwdX = -sinf(v.yaw), fwdY = cosf(v.yaw);
+	const float fwdX = s_r[2], fwdY = s_r[0];
 	const s32 camX = (s32)(v.camX * M), camY = (s32)(v.camY * M), camZ = (s32)(v.camZ * M);
 	// box centre: a little ahead of the camera, where the player looks
 	const s32 bx = camX + (s32)(fwdX * (float)p.half * 0.6f), by = camY + (s32)(fwdY * (float)p.half * 0.6f);

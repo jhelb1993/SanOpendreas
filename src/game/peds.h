@@ -62,7 +62,7 @@ void update(int dt60);
 struct View { float originX, originY, originZ; float eyeX, eyeY, eyeZ, yaw, pitch; };
 // Prepared and consumed in the same frame, on either side of world::draw.
 struct Visible {
-	struct Entry { int index; float d; };
+	struct Entry { int index; float distanceSquared; };
 	Entry peds[MAX];
 	int count, drivers[2], driverCount;
 };

@@ -365,6 +365,14 @@ def skin():
                 expected.extend((0, 4, base+i) for i in range(12))
             expected.append((-24, 4, 30-k))
         assert writes == expected, name
+        if name in ("gxSkinPeds", "gxRemapPeds"):
+            writes.clear()
+            put(C+512, "I", 0)
+            for j in range(2):
+                put(C+128+32*j, "IB5B20xH", C+512, len(nodes), *nodes, 14+j)
+            assert call("gxSubmitPedSegments", C+128, 2, A, B, port,
+                        D if name == "gxRemapPeds" else 0, E+512, 0) == 29
+            assert writes == expected*2
     cpu.hook_del(hook)
 
 
@@ -632,10 +640,10 @@ def pedestrian_render():
         return struct.unpack("<I", pack("f", x))[0]
 
     for i in range(500):
-        d = rng.choice([0., 10., 20., 30., rng.uniform(1, 60)])
+        d = rng.choice([0., 100., 400., 900., rng.uniform(1, 3600)])
         value = bits(d) + (i % 3 - 1 if d else 0)
         x = struct.unpack("<f", pack("I", value))[0]
-        assert call("pedPoseRate", value) == 1 + (x >= 10) + (x >= 20) + (x >= 30)
+        assert call("pedPoseRateSquared", value) == 1 + (x >= 100) + (x >= 400) + (x >= 900)
         if i % 12 == 0:
             entries = []
         call("pedVisibleInsert", A, len(entries), i, value)
@@ -1232,6 +1240,15 @@ def gx_lists():
 
 
 def texture_cache():
+    # Skip a free slot and a different dictionary before the first live hit.
+    for hit in range(2, 12):
+        for i in range(hit+2):
+            put(A+28*i, "IHHB", 77 if i < 2 or i >= hit else 42,
+                8 if i == 1 else 7, 0, 3 if i else 0)
+        assert call("worldTextureIndex", A, hit, 7, 77) == 0xffffffff
+        assert call("worldTextureIndex", A, hit+1, 7, 77) == hit
+        assert call("worldTextureIndex", A, hit+2, 7, 77) == hit
+
     names = [b"Glass", b"glass", b"Wall02", b"Road_009", b"Q"*31, b"\xe0Hi", b""]
     for i, name in enumerate(names):
         put(A+40*i, "32sII", name, i, 1024)
@@ -1726,20 +1743,24 @@ def map_geometry():
 
 def visibility_history():
     # Deliberately collide in the last bucket to exercise wrapping.
-    drawn = [0]*1024
-    cpu.mem_write(A, bytes(4096))
-    pointers = [B+4*i for i in range(384)]
-    last = next(p for p in range(B, B+65536, 32)
-                if (((p >> 5)*2654435761 & 0xffffffff) >> 22) == 1023)
-    for p in [last, last+4, last] + pointers:
+    drawn = [0]*512
+    cpu.mem_write(A, bytes(2048) + b"tail")
+    pointers = [B+40*i for i in range(382)]
+    last = [p for p in range(B+16000, B+65536, 4)
+            if (((p >> 2)*2654435761 & 0xffffffff) >> 23) == 511][:2]
+    assert len(last) == 2
+    for p in last + last + pointers:
         assert call("worldWasDrawn", A, p) == (p in drawn)
-        slot = ((p >> 5)*2654435761 & 0xffffffff) >> 22
+        slot = ((p >> 2)*2654435761 & 0xffffffff) >> 23
         while drawn[slot] not in (0, p):
-            slot = (slot+1) % 1024
+            slot = (slot+1) % 512
         drawn[slot] = p
         call("worldMarkDrawn", A, p)
         assert call("worldWasDrawn", A, p)
-    assert cpu.mem_read(A, 4096) == pack("1024I", *drawn)
+    assert cpu.mem_read(A, 2052) == pack("512I", *drawn) + b"tail"
+    assert not call("worldWasDrawn", A, D)
+    for p in pointers:
+        assert call("worldWasDrawn", A, p)
 
     entries = bytearray(8192)
     cpu.mem_write(A, bytes(entries))
@@ -1762,9 +1783,9 @@ def visibility_history():
             assert not call("worldHdDrawn", A, B, model+1, generation)
         assert cpu.mem_read(A, len(entries)) == entries
     for n in (1, 2, 19, 384):
-        keys = [rng.randint(-10, 10) for _ in range(n)]
+        keys = [rng.randint(0, 20) for _ in range(n)]
         for i, key in enumerate(keys):
-            put(C+12*i+8, "i", key)
+            put(C+8*i+4, "I", key | ((i % 12) << 18) | ((7-i % 8) << 29))
         assert call("worldWeakestVisible", C, n) == keys.index(min(keys))
 
 
@@ -1910,6 +1931,14 @@ def sector_visibility():
 
 def world_display_lists():
     local = random.Random(702)
+    for count in (*range(18), 31, 4095):
+        words = [local.getrandbits(32) for _ in range(count)]
+        put(A, f"{count}I", *words)
+        seed = 0x4c584744 ^ local.randrange(65536)
+        value = seed
+        for word in words:
+            value = ((value << 5) & 0xffffffff) ^ (value >> 27) ^ word
+        assert call("worldGxChecksum", A, count, seed) == value
     for size in (1, 2, 255, 256, 257, 1023, 1024, 1025, 4096):
         group = 4 if size <= 256 else 3 if size <= 1024 else 2
         table = [local.getrandbits(32) for _ in range(size)]
@@ -1928,6 +1957,13 @@ def world_display_lists():
             expected = [table[index] for index in indices]+[0xdeadbeef]
             assert cpu.mem_read(B, 4*len(expected)) == pack(f"{len(expected)}I", *expected)
         if size < (1 << (32//group)):
+            for lane in range(group):
+                put(A+size*4, "I", size << (lane*(32//group)))
+                put(B, "I", 0xdeadbeef)
+                assert not call("worldExpandGx", B, A, group, size)
+                assert cpu.mem_read(B, 4) == pack("I", 0xdeadbeef)
+                # The same invalid index in unused padding must be ignored.
+                assert call("worldExpandGx", B, A, lane, size)
             put(A+size*4, "I", size)
             put(B, "I", 0xdeadbeef)
             assert not call("worldExpandGx", B, A, 1, size)
@@ -2040,7 +2076,7 @@ def stream_submission():
 
 
 def render_submission():
-    # Admission keys must only acquire their band and pass after selection.
+    # Flags must travel with the instance without affecting sort order.
     for n in (0, 1, 2, 4, 5, 10, 11, 23, 24, 57, 58, 132, 133, 301, 302, 384):
         for mode in range(4):
             rows = [(i, rng.randrange(65536), rng.randrange(12), rng.randrange(8),
@@ -2049,14 +2085,14 @@ def render_submission():
                 rows = [(i, i, 0, 7, 32) for i in range(n)]
             if mode >= 2:
                 rows.sort(key=lambda r: (r[2], r[4]), reverse=mode == 3)
-            data = b"".join(pack("IHBBI", *row) for row in rows)
+            data = b"".join(pack("2I", i, k | (band << 18) | (flags << 29))
+                            for i, _, band, flags, k in rows)
             cpu.mem_write(B-4, b"left" + data + b"tail")
             call("worldSortVisible", B, n)
-            assert cpu.mem_read(B-4, 4) == b"left" and cpu.mem_read(B+12*n, 4) == b"tail"
-            got = list(struct.iter_unpack("<IHBBI", cpu.mem_read(B, 12*n)))
-            stripped = [(*r[:4], r[4] & 0x3ffff) for r in got]
-            assert sorted(stripped) == sorted(rows)
-            keys = [(r[2], r[4]) for r in stripped]
+            assert cpu.mem_read(B-4, 4) == b"left" and cpu.mem_read(B+8*n, 4) == b"tail"
+            got = list(struct.iter_unpack("<2I", cpu.mem_read(B, 8*n)))
+            assert sorted(got) == sorted(struct.iter_unpack("<2I", data))
+            keys = [rank & 0x1fffffff for _, rank in got]
             assert keys == sorted(keys, reverse=True)
     for flags in range(8):
         for margin in (48, 96, 192):
@@ -2093,6 +2129,10 @@ def render_submission():
         rh = cpu.hook_add(UC_HOOK_MEM_READ, read, begin=E, end=E+47)
         wh = cpu.hook_add(UC_HOOK_MEM_WRITE, write, begin=E, end=E+47)
         call("gxSubmitLists", A+4, A+8192 if len(counts) > 1 else 0, E, fifo)
+        assert writes == expected
+        writes.clear()
+        segmented = len(counts) > 1
+        call("gxSubmitWorld", A if segmented else A+4, segmented, E, fifo)
         cpu.hook_del(rh)
         cpu.hook_del(wh)
         assert writes == expected and (not expected or not any(busy.values()))
@@ -2154,15 +2194,609 @@ def render_visibility():
         shifted = [a+(b >> 20) for a,b in zip(delta,(dots[0],-dots[2],dots[1]))]
         assert cpu.mem_read(D, 12) == pack("3i", *shifted)
         assert call("worldWideFrustum", A, *shifted, r) == inside(shifted,r)
+        lo = call("worldCenterD2", C)
+        assert lo + (cpu.reg_read(arm.UC_ARM_REG_R1) << 32) == sum(v*v for v in center)
         e = i % 14
         writes.clear()
         call("worldSubmitMatrix", E, B, e, A)
         matrix = [b << e for b in basis] + [pos[0]-eye[0], pos[2]-eye[2], eye[1]-pos[1]]
         assert writes == [(E, 4, x & 0xffffffff) for x in matrix]
+        writes.clear()
+        cs, sn = basis[:2]
+        call("worldDoorMatrix", E, B, e, A, cs, sn)
+        for k in range(0, 9, 3):
+            x, y, z = basis[k:k+3]
+            matrix[k] = ((x*cs+z*sn) >> 12) << e
+            matrix[k+2] = ((z*cs-x*sn) >> 12) << e
+        assert writes == [(E, 4, x & 0xffffffff) for x in matrix]
     cpu.hook_del(hook)
 
 
+def driving_kernels():
+    def bits(x):
+        return struct.unpack("<I", pack("f", x))[0]
+
+    def single(x):
+        return struct.unpack("<f", pack("f", x))[0]
+
+    for i in range(256):
+        a, b = [[rng.randint(-32768, 32767) for _ in range(3)] for _ in range(2)]
+        if i < 4:
+            a, b = [0]*3, [8, 0, i+3]
+        put(A, "3h", *a)
+        put(B, "3h", *b)
+        call("routePosition", A, C)
+        assert cpu.mem_read(C, 12) == pack("3f", *(x/8 for x in a))
+        dx, dy, dz = (x-y for x, y in zip(a, b))
+        for limit in (64, 4096):
+            assert call("routeLink", A, B, limit) == (dx*dx+dy*dy >= max(limit, 4*dz*dz))
+        data = sorted((rng.randrange(8), j) for j in range(i % 16))
+        d = rng.randrange(8)
+        for j, row in enumerate(data):
+            put(A+8*j, "fI", *row)
+        call("routeInsert", A, len(data), bits(d), 99)
+        expected = sorted(data + [(d, 99)])
+        assert cpu.mem_read(A, 8*len(expected)) == b"".join(pack("fI", *row) for row in expected)
+        stop = (3, 4, 6, 7)[i % 4]
+        gap = single(rng.choice([stop, stop+2, rng.uniform(0, 15)]))
+        cruise = single(rng.uniform(0, .2))
+        turn = single(rng.uniform(0, .1))
+        speed = single(rng.uniform(-.1, .3))
+        target = min(turn, 0 if gap < stop else single(.025) if gap < stop+2 else cruise)
+        assert call("trafficTarget", *map(bits, (gap, stop, turn, cruise))) == bits(target)
+        assert call("trafficBrake", *map(bits, (gap, stop, speed, target))) == (gap < stop or speed > target)
+        assert call("trafficSteer", bits(speed), bits(turn)) == bits(max(-turn, min(speed, turn)))
+        delta = single(target-speed)
+        step = max(single(-.005), min(single(.003), delta))
+        expected = max(0, min(single(speed+step), cruise))
+        assert call("trafficAdvance", bits(speed), bits(delta), bits(cruise)) == bits(expected)
+
+
+def batch_queries():
+    for count in range(33):
+        for _ in range(6):
+            a, b = [[rng.randint(-600, 600) for _ in range(3)] for _ in range(2)]
+            lo, hi = [list(map(op, a, b)) for op in (min, max)]
+            put(A, "3i", *a)
+            put(B, "3i", *b)
+            call("colSegmentBounds", A, B, C, D)
+            assert cpu.mem_read(C, 12) == pack("3i", *lo)
+            assert cpu.mem_read(D, 12) == pack("3i", *hi)
+            for kind in ("Boxes", "Spheres", "Focus", "Buildings"):
+                first = count
+                for i in range(count):
+                    xyz = [rng.randint(-900, 900) for _ in range(3)]
+                    radius = rng.randrange(200)
+                    if i == count-1:
+                        xyz = [h+radius for h in hi]
+                    low = [n-radius for n in xyz]
+                    high = [n+radius for n in xyz]
+                    obj = rng.randrange(2)
+                    if kind == "Boxes":
+                        put(A+i*16, "6h", *low, *high)
+                    elif kind == "Spheres":
+                        put(A+i*12, "3hH", *xyz, radius)
+                    else:
+                        put(B+i*4, "I", A+i*64)
+                        put(A+i*64+38, "H6i", obj, *low, *high)
+                    if kind == "Buildings" and obj:
+                        continue
+                    if all(x <= h and y >= l for x, y, l, h in zip(low, high, lo, hi)):
+                        first = min(first, i)
+                assert call("colSkip"+kind, B if kind == "Focus" else A, count, C, D) == first, kind
+
+
+def radar_transforms():
+    for count in range(64):
+        put(B, "3i", -10, 50, 250)
+        first = count
+        for i in range(count):
+            x, y = rng.randint(-900, 900), rng.randint(-900, 900)
+            put(A+6*i, "hhBB", x, y, 0, 0)
+            if (x+10)**2 + (y-50)**2 < 250**2:
+                first = min(first, i)
+        assert call("radarSkipPoints", A, count, B) == first
+        x, y, c, s = (rng.randint(-2000, 2000) for _ in range(4))
+        put(A, "4i", x*256+30, y*256-7, c, s)
+        u = call("radarPoint", A, x+220, y-121)
+        dx, dy = 220*256-30, -121*256+7
+        assert u == int((dx*c+dy*s)/2**24) & 0xffffffff
+        assert cpu.reg_read(arm.UC_ARM_REG_R1) == int((dy*c-dx*s)/2**24) & 0xffffffff
+    # Feed the actual ITCM row kernels and check untouched pixels too.
+    for width, tex in ((32, 4194), (64, 8388)):
+        put(A, "144I", *([B]*144))
+        put(B, f"{width**2}H", *range(width**2))
+        half = [int((2500-y*y)**.5) for y in range(51)]
+        put(D, "51B", *half)
+        for cos, sin in [(4096, 0), (-3100, 2677), (0, -4096)]:
+            k, x, y = 42000, 1350000, -1800000
+            du, dv = ((k*cos >> 12)*tex >> 16), (-(k*sin >> 12)*tex >> 16)
+            put(E, "8i3I", x, y, k, cos, sin, tex, du, dv, A, 65535, symbols[f"radarRow{width}"])
+            expected = bytearray([255])*(512*101)
+            cpu.mem_write(C, bytes(expected))
+            call("radarDisc", C+116, D, E, 50)
+            for row in range(101):
+                v = 50-row
+                h = half[abs(v)]
+                wx = x + (k*(-cos*h-sin*v) >> 12)
+                wy = y + (k*(-sin*h+cos*v) >> 12)
+                u0, v0 = ((3000*4096+wx)*tex >> 16), ((3000*4096-wy)*tex >> 16)
+                for j in range(2*h+1):
+                    tx, ty = ((u0+du*j) >> 12) % width, ((v0+dv*j) >> 12) % width
+                    struct.pack_into("<H", expected, row*512+2*(58-h+j), ty*width+tx)
+            assert cpu.mem_read(C, len(expected)) == expected
+
+
+def movement_camera_mix():
+    def bits(x):
+        return struct.unpack("<I", pack("f", x))[0]
+
+    def f(x):
+        return struct.unpack("<f", pack("f", x))[0]
+
+    def approach(x, target, step):
+        return min(f(x+step), target) if x < target else max(f(x-step), target)
+
+    def wrap(x):
+        while x > f(3.14159265):
+            x = f(x-f(6.2831853))
+        while x < -f(3.14159265):
+            x = f(x+f(6.2831853))
+        return x
+
+    def gain(db):
+        return min(448, max(0, int(f(f(db+100)*4+.5))))
+
+    for invalid in (float("inf"), float("nan"), 2**28):
+        assert call("pedTurn", bits(0), bits(invalid), bits(.25)) == 0
+    put(E, "449H", *range(449))
+    for k in range(449):
+        db = f((k-.5)/4-100)
+        for d in (db, f(db-.00001), f(db+.00001)):
+            assert call("audioDbGain", bits(d), E) == gain(d), d
+    for k in range(256):
+        weights = [f(rng.choice([0, 1, .01, .05, rng.random()])) for _ in range(7)]
+        targets = [f(rng.choice([0, 1, rng.random()])) for _ in range(7)]
+        step = f(rng.choice([0, .035, 8/60, .7]))
+        put(A, "7f", *weights)
+        put(B, "7f", *targets)
+        expected = [approach(x, t, step) for x, t in zip(weights, targets)]
+        assert call("pedApproach", bits(weights[0]), bits(targets[0]), bits(step)) == bits(expected[0])
+        lead = max(range(3), key=lambda i: weights[i+1])
+        assert call("pedCycle", A+4) == lead + 4*(weights[lead+1] > f(.05))
+        assert call("pedWeights", A, B, bits(step)) == sum(1 << i for i, x in enumerate(expected) if x > f(.01))
+        assert cpu.mem_read(A, 28) == pack("7f", *expected)
+        heading = f(rng.uniform(-10, 10))
+        target = heading if k % 5 == 0 else f(rng.uniform(-10, 10))
+        delta = wrap(f(target-heading))
+        wanted = wrap(f(heading+max(-step, min(step, delta))))
+        assert call("pedTurn", bits(heading), bits(target), bits(step)) == bits(wanted)
+        q = [rng.choice([0, 4096, -4096, rng.randint(-4096, 4096)]) for _ in range(4)]
+        put(A, "4i", *q)
+        sy, cy, sp, cp = (v/4096 for v in q)
+        call("cameraTrig", A, B)
+        assert cpu.mem_read(B, 16) == pack("4f", sy, cy, sp, cp)
+        axes = [(cy, sy, 0), (-sp*sy, sp*cy, cp), (-cp*sy, cp*cy, -sp)]
+        for name in ("cameraListener", "cameraSky"):
+            call(name, A, B)
+            expected = axes if name == "cameraListener" else [(x, z, -y) for x, y, z in axes]
+            assert struct.unpack("<9f", cpu.mem_read(B, 36)) == sum(expected, ()), name
+        xyz = [f(rng.uniform(-8000, 8000)) for _ in range(3)]
+        call("cameraTranslation", A, *map(bits, xyz))
+        assert cpu.mem_read(A, 12) == pack("3i", *(int(v*4096) for v in xyz))
+
+        pan = f(rng.uniform(-16, 144))
+        assert call("audioPan", bits(pan)) == min(127, max(0, int(pan)))
+        mask, selected = rng.getrandbits(14), rng.getrandbits(32)
+        owners = [rng.choice([-1, rng.randrange(32)]) for _ in range(14)]
+        put(A, "14b", *owners)
+        free, stop = mask, 0
+        for i, owner in enumerate(owners):
+            if owner < 0:
+                continue
+            if mask & (1 << i) and selected & (1 << owner):
+                free &= ~(1 << i)
+            else:
+                stop |= 1 << i
+        assert call("audioChannelMasks", A, 14, mask, selected) == free | (stop << 16)
+        ids = rng.sample(range(32), k % 15)
+        master, paused = f(rng.uniform(-100, 12)), k % 2
+        volumes = []
+        active = physical = 0
+        for i in range(32):
+            db, flags = f(rng.uniform(-100, 12)), rng.getrandbits(16)
+            put(A+84*i+32, "H", flags)
+            put(A+84*i+52, "f", db)
+            channel, live = rng.choice([-1, 0, 13]), rng.randrange(2)
+            put(A+84*i+74, "bB", channel, live)
+            active += live
+            physical += live and channel >= 0
+            volumes.append(0 if paused and not flags & 16 else gain(f(db+master)))
+        assert call("audioVoiceCounts", A, 32) == active + physical*256
+        put(B, f"{len(ids)}B", *ids)
+        expected = [volumes[i] for i in ids]
+        assert call("audioMixGains", A, B, len(ids), C, bits(master), paused, E) == sum(expected)
+        assert cpu.mem_read(C, len(ids)*2) == pack(f"{len(ids)}H", *expected)
+
+
+def world_batches():
+    def high():
+        return cpu.reg_read(arm.UC_ARM_REG_R1)
+
+    # A sector includes hidden details, moving gates, a resident, a distant
+    # instance and both missing-slot sentinels. Count only eligible details.
+    put(A, "56x")
+    put(A+40, "I", 2400)
+    for i, slot in enumerate([510, 511, 510, 511, 509, 511, 510, 511]):
+        put(B+40*i, "3i18x3H4x", (3000 if i == 5 else i)*256, 0, 0, i, 0, 65535)
+        put(C+8*i, "HHBBH", 150, 2, 0, 0, slot*128 + (7 if i < 4 else 0))
+    for missing in (0, 1):
+        put(D, "6I", C, 8, 7, missing, E, 1 | 3 << 16)
+        put(E, "3H", 65535, 0, 0)
+        cursor = B
+        for i in ([6, 7] if missing else [4, 6, 7]):
+            hit = call("worldNextCandidate", A, cursor, B+320, D)
+            assert hit == B+40*i and high() == i*i
+            cursor = hit+40
+        assert not call("worldNextCandidate", A, cursor, B+320, D)
+        assert cpu.mem_read(E, 6) == pack("3H", 1, 2, 2)
+
+    put(D, "6I", C, 8, 0, 0, E, 0xffffffff)
+    assert call("worldNextCandidate", A, B, B+320, D) == B and high() == 0
+    put(D+12, "I", 1)
+    assert call("worldNextCandidate", A, B+160, B+320, D) == B+240 and high() == 36
+    visible = []
+    for i in range(512):
+        flags = i % 32
+        near = rng.choice([0, 511, 512, 639, 640, 1279, 1280, 1407, 1408, 1919, 1920, 2047, 2048])
+        view, apparent = rng.randrange(12000), rng.randrange(1024)
+        tier = 4 if flags & 2 else sum(near < x + (flags & 1)*128 for x in (512, 1280, 1920))
+        key = tier*32768 + (flags & 4)*1024 + (flags & 1)*1024 + (flags & 8)*32
+        key += min(8000, max(view-near, 0))*3 + apparent
+        order = (0 if flags & 16 else 2*(tier+1)) + bool(flags & 8)
+        rank = call("worldVisibilityRank", near, view, apparent, flags)
+        assert rank == key | (order << 18)
+        item = (i, rank | ((i % 8) << 29))
+        count = call("worldAdmitVisible", E, len(visible), *item)
+        if len(visible) < 384:
+            visible.append(item)
+        else:
+            j = min(range(384), key=lambda j: visible[j][1] & 0x3ffff)
+            if key > (visible[j][1] & 0x3ffff):
+                visible[j] = item
+        assert count == len(visible)
+        assert cpu.mem_read(E, 8*count) == b"".join(pack("2I", *v) for v in visible)
+
+        x, y = (rng.randint(-1300, 1300) for _ in range(2))
+        dx, dy = (rng.randint(-420, 420) for _ in range(2)) if i % 5 else (0, 0)
+        d2, length = x*x+y*y, dx*dx+dy*dy
+        put(A, "5i", -33, 70, dx, dy, length)
+        put(B, "2i22xH", (x-33)*256+3, (y+70)*256+255, 4)
+        put(C, "H6xH6xH", 1, 3, 4)
+        assert call("worldFutureD2", A, B, d2) == (x-dx)**2+(y-dy)**2
+        dot = x*dx+y*dy
+        retain = d2 < 840**2 and (d2 < 584**2 or dot >= 0)
+        assert call("worldRetain", A, B, d2, 200) == retain
+        cost = min(384, abs(x*dy-y*dx) >> 10) if length > 192**2 else 0
+        if dot <= 0 or i % 4 == 3:
+            cost = 0xffffffff
+        assert call("worldPredictionCost", A, B, C, i % 4) == cost
+        states = [rng.randrange(5) for _ in range(24)]
+        for j, state in enumerate(states):
+            put(A+72*j+2, "B", state)
+        start = i % 25
+        stop = (states+[2]).index(2, start)
+        assert call("worldNextLoading", A, start, 24) == stop and high() == states[start:stop].count(1)
+
+
+def ped_blends():
+    for i in range(240):
+        weights = [rng.randint(-300, 4096) for _ in range(1+i%6)]
+        if i < 16:
+            weights = [0, i+1, -1]
+        q, t, ref = [0]*4, [0]*3, None
+        for j, w in enumerate(weights):
+            local = [rng.randint(-4096, 4096) for _ in range(4)]
+            trans = [rng.randint(-2000000, 2000000) for _ in range(3)]
+            put(A+j*4, "I", B+512*j)
+            put(B+512*j+28*(i%10), "7i", *local, *trans)
+            if w <= 0:
+                continue
+            ref = ref or local
+            sign = -1 if sum(a*b for a,b in zip(local, ref)) < 0 else 1
+            q = [v+(sign*a*w >> 12) for v,a in zip(q, local)]
+            t = [v+a*w for v,a in zip(t, trans)]
+        put(C, f"{len(weights)}i", *weights)
+        put(D, "40x")
+        call("pedBlendLocal", A, C, len(weights), i%10, D, D+16)
+        assert cpu.mem_read(D, 40) == pack("4i3q", *q, *t)
+        inv = (1 << 36)//max(1, sum(max(w, 0) for w in weights))
+        call("pedBlendTranslation", D+16, E, inv, inv >> 32)
+        assert cpu.mem_read(E, 12) == pack("3i", *(v*inv >> 36 for v in t))
+    for i in range(4):
+        put(A+i*32, "I", B+i*2048)
+    put(C, "4B4H", 3, 0, 1, 0, 77, 0, 355, 66)
+    call("pedPatchWords", A, C, C+4, D, 4)
+    assert cpu.mem_read(D, 16) == pack("4I", B+6144+308, B, B+2048+1420, B+264)
+
+
+def collision_gather():
+    # Sector traversal skips missing collision records, tangent instances
+    # and reaches above 0x6000. Signed shifts must floor negative coordinates.
+    for i in range(128):
+        eye = [rng.randrange(-50000, 50000) for _ in range(3)]
+        window = (512, 768)[i % 2]
+        put(D, "4i", *eye, window)
+        expected = []
+        for j in range(20):
+            reach = rng.choice([window, 2048, 24576, 24577, 65535])
+            delta = [rng.randrange(-reach, reach+1) for _ in range(3)]
+            if j < 4:
+                reach = 24576
+                delta = [reach + j-2, 0, 0]
+            pos = [(e+d)*256+rng.randrange(256) for e,d in zip(eye, delta)]
+            put(A+40*j, "3i18xH", *pos, j)
+            put(B+12*j, "IIHH", j, 0, reach-window, 0)
+            d2 = sum(x*x for x in delta)
+            if j and reach <= 24576 and d2 < reach**2:
+                expected.append((j,d2))
+        start = 0
+        for j,d2 in expected:
+            assert call("colNextInRange", A+40*start, 20-start, B, D) == j-start
+            assert cpu.reg_read(arm.UC_ARM_REG_R1) == d2
+            start = j+1
+        assert call("colNextInRange", A+40*start, 20-start, B, D) == 20-start
+
+    for i in range(384):
+        pos = [rng.randrange(-16000000, 16000000) for _ in range(3)]
+        basis = [rng.randint(-4096,4096) for _ in range(9)]
+        lo = [rng.randint(-32768,0) for _ in range(3)]
+        hi = [rng.randint(0,32767) for _ in range(3)]
+        if i == 0:
+            lo,hi = [-32768]*3,[32767]*3
+        if i == 1:
+            lo,hi = [-50]*3,[50]*3
+        put(A, "3i9h", *pos, *basis)
+        put(B, "6h", *lo, *hi)
+        cpu.mem_write(C, bytes([0x55])*64)
+        call("colBuildNear", C, A, B)
+        rot = [v for x,z,y in zip(*[basis[j::3] for j in range(3)]) for v in (x,-y,z)]
+        centre = [int((a+b)/2) for a,b in zip(lo,hi)]
+        extent = [(b-a)//2+2 for a,b in zip(lo,hi)]
+        def project(v, r):
+            return [sum(a*b for a,b in zip(v,r[k::3])) >> 12 for k in range(3)]
+        mid = [(p >> 5)+v for p,v in zip(pos,project(centre,rot))]
+        radii = [1+v for v in project(extent,list(map(abs,rot)))]
+        bounds = [m+sign*r for sign in (-1,1) for m,r in zip(mid,radii)]
+        assert cpu.mem_read(C,64) == pack("3i9h", *pos,*rot)+bytes([0x55])*10+pack("6i",*bounds)
+        pt = [rng.randint(a,b) for a,b in zip(lo,hi)] if i > 1 else [0]*3
+        distances = [v for a,b,x in zip(lo,hi,pt) for v in (x-a,b-x)]
+        side = distances.index(min(distances))
+        put(D,"3i",*pt)
+        assert call("colBoxExit", B,D,E) == distances[side]
+        assert cpu.mem_read(E,12) == pack("3i", *[(1 if side%2 else -1) if k==side//2 else 0 for k in range(3)])
+
+        wp = [rng.randint(-(1<<36),1<<36) for _ in range(3)]
+        if i < 3:
+            wp = [(1<<32)-1, -(1<<32), -1]
+        def vec():
+            return [rng.randint(-(1<<24),1<<24) for _ in range(3)]
+        vel, radius = vec(), rng.randrange(1<<27)
+        put(A,"3q",*wp)
+        put(B,"3i",*vel)
+        call("vehSweptBounds", A,B,radius,C)
+        reach = radius + sum(map(abs,vel)) + (1<<24)
+        assert cpu.mem_read(C,24) == pack("6i", *[(p+sign*reach)>>17 for sign in (-1,1) for p in wp])
+        for _ in range(3):
+            delta,normal,rel = vec(),vec(),vec()
+            put(B,"9i",*delta,*normal,*rel)
+            call("vehBodyCorrection", A,B,B+12,radius,B+24,D,E)
+            push = [x*15099494 >> 24 for x in delta]
+            wp = [p+x for p,x in zip(wp,push)]
+            point = [r-(n*radius >> 24)-x for r,n,x in zip(rel,normal,push)]
+            assert cpu.mem_read(A,24) == pack("3q",*wp)
+            assert cpu.mem_read(D,12) == pack("3i",*push)
+            assert cpu.mem_read(E,12) == pack("3i",*point)
+
+
+def vehicle_pairs():
+    # The same displacement may be in range on all axes but outside
+    # the joint radius. Exercise sign extension and exact tangency.
+    for k in range(480):
+        reach = (5, 12, 31)[k % 3] << 24
+        limit = reach if k % 2 else min(reach, 12 << 24)
+        delta = [rng.randint(-limit, limit) for _ in range(3)]
+        if k % 5 == 0:
+            delta = [0]*3
+            delta[k % 3] = rng.choice([reach, -reach, limit+1, -limit-1, 1 << 32, -(1 << 32)])
+        if k % 11 == 0:
+            delta = [3 << 24, -(4 << 24), 0]
+            limit = reach = 5 << 24
+        a = [rng.randint(-(1<<36), 1<<36) for _ in range(3)]
+        b = [x-y for x,y in zip(a,delta)]
+        put(A, "3q", *a)
+        put(B, "3q", *b)
+        ok = max(map(abs, delta)) <= limit and sum(v*v for v in delta) <= reach*reach
+        assert call("vehPairBounds", A, B, limit, C, reach) == ok
+        if not ok:
+            continue
+        assert cpu.mem_read(C, 12) == pack("3i", *delta)
+        for _ in range(4):
+            n = [rng.randint(-(1<<24), 1<<24) for _ in range(3)]
+            depth = rng.randrange(2<<24)
+            sa = rng.randrange(depth+1)
+            sb = depth-sa
+            put(D, "3i", *n)
+            call("vehPairSeparate", A, B, C, D, sa, sb)
+            a = [x+(u*sa >> 24) for x,u in zip(a,n)]
+            b = [x-(u*sb >> 24) for x,u in zip(b,n)]
+            assert cpu.mem_read(A, 24) == pack("3q", *a)
+            assert cpu.mem_read(B, 24) == pack("3q", *b)
+            assert cpu.mem_read(C, 12) == pack("3i", *(x-y for x,y in zip(a,b)))
+
+    for axis in range(3):
+        for sign in (-1, 1):
+            for offset in (-1, 0, 1):
+                base = [0,0,0]
+                base[axis] = sign*((2<<24)+offset)
+                put(A, "3i", *base)
+                put(B, "3i", 0,0,0)
+                put(C, "i", 1<<24)
+                assert call("vehSphereTouch", A, 1<<24, B, C, 1) == int(offset > 0)
+                assert call("vehSphereOverlap", A, 1<<24, B, C, 1) == int(offset >= 0)
+
+
+def vehicle_matrices():
+    from unicorn import UC_HOOK_MEM_WRITE
+
+    def f32(x):
+        return struct.unpack("<f", pack("f", x))[0]
+
+    def record(uc, access, addr, size, value, user):
+        assert addr == E and size == 4
+        writes.append(value if value < 2**31 else value-2**32)
+
+    def packed(s, c):
+        return (s & 65535) | ((c & 65535) << 16)
+
+    hook = cpu.hook_add(UC_HOOK_MEM_WRITE, record, begin=E-64, end=E+64)
+    for i in range(512):
+        rows = [f32(rng.uniform(-1, 1)) for _ in range(9)]
+        if i == 0:
+            rows = [1, -0., 0, 1e-30, -1, 0, 0, 0, 1]
+        origin = [f32(rng.uniform(-3000, 3000)) for _ in range(3)]
+        pos = [f32(a+rng.uniform(-200, 200)) for a in origin]
+        put(A, "9f", *rows)
+        put(B, "3f", *pos)
+        put(C, "3f", *origin)
+        rows += [f32(x-y) for x,y in zip(pos,origin)]
+        expected = [int(a*4096) for x,y,z in zip(rows[::3],rows[1::3],rows[2::3]) for a in (x,z,-y)]
+        writes = []
+        call("gxVehicleBody", E, A, B, C)
+        assert writes == expected, (i,writes,expected)
+
+        sx,cx,sz,cz = [rng.randint(-4096,4096) for _ in range(4)]
+        if i < 8:
+            sx,cx,sz,cz = 0,4096,0,(-4096 if i & 2 else 4096)
+        scale = (0.5 if i & 4 else 2.0) if i < 8 else f32(rng.uniform(.5, 2))
+        burst = i % 2
+        sc = int(scale*(1 << 24))
+        translation = [rng.randint(-65536,65536) for _ in range(3)]
+        put(B, "3i", *translation)
+        writes.clear()
+        call("gxVehicleWheel", E, packed(sx,cx), packed(sz,cz), -sc if burst else sc, B)
+        basis = [cz*4096,sz*4096,0,-cx*sz,cx*cz,sx*4096,sx*sz,-sx*cz,cx*4096]
+        fixed, legacy = [], []
+        for j,x in enumerate(basis):
+            flat = burst and j % 3 == 2
+            v = abs(x)*sc*(3 if flat else 4) >> 38
+            fixed.append(-v if x < 0 else v)
+            legacy.append(int(f32(f32((x/2**24)*scale)*(.75 if flat else 1))*4096))
+        assert writes == fixed + translation, (i,writes,fixed,translation)
+        assert all(abs(x-y) <= 1 for x,y in zip(fixed,legacy))
+    cpu.hook_del(hook)
+
+
+def vehicle_parts_and_lights():
+    from unicorn import UC_HOOK_MEM_WRITE
+
+    for trial in range(640):
+        count = trial % 41
+        extras = rng.randrange(256)
+        hidden = 1 + trial % 2
+        damage = [rng.randrange(3) for _ in range(16)]
+        meshes = rng.getrandbits(16)
+        put(B, "16B", *damage)
+        cpu.mem_write(C-1, bytes([255])*42)
+        expected = []
+        for i in range(count):
+            comp = rng.randrange(16)
+            variant, speed = rng.randrange(3), rng.randrange(3)
+            extra = rng.choice((0, 1, 2, 4, 8, 16, 32, 64))
+            put(A+112*i+6, "2B3x2B", comp, variant, speed, extra)
+            if extra and extras & 128 and not extras & extra:
+                continue
+            if speed == hidden or comp == 2:
+                continue
+            if comp > 2:
+                if damage[comp] == 2:
+                    continue
+                damaged = damage[comp] == 1 and meshes & (1 << comp)
+                if variant and variant != (2 if damaged else 1):
+                    continue
+            expected.append(i)
+        n = call("gxVehicleParts", A, count, extras | hidden << 8, B, meshes, C)
+        assert n == len(expected)
+        assert cpu.mem_read(C-1,42) == bytes([255]+expected+[255]*(41-n))
+
+    writes = []
+    def record(uc, access, address, size, value, user):
+        writes.append((address-E, size, value & 0xffffffff))
+
+    def pair(x,z):
+        return (x & 65535) | ((z & 65535) << 16)
+
+    hook = cpu.hook_add(UC_HOOK_MEM_WRITE, record, begin=E, end=E+31)
+    for i in range(512):
+        x,z,u,v = [rng.randint(-32768,32767) for _ in range(4)]
+        if i < 4:
+            x,z,u,v = -32768,0,0,-32768
+        tw,th = rng.randrange(65536), rng.randrange(65536)
+        points = (x,0,z,u,0,v,-x,0,-z,-u,0,-v)
+        put(A, "12H", *(a & 65535 for a in points))
+        writes.clear()
+        call("gxSpriteQuad", E, A, tw, th)
+        expected = writes.copy()
+        writes.clear()
+        call("gxGroundQuad", E, pair(x,z), pair(u,v), pair(tw,th))
+        assert writes == expected
+    cpu.hook_del(hook)
+
+
+def npc_transforms():
+    from unicorn import UC_HOOK_MEM_WRITE
+    writes = []
+
+    def record(uc, access, address, size, value, data):
+        assert address == E and size == 4
+        writes.append(value & 0xffffffff)
+
+    hook = cpu.hook_add(UC_HOOK_MEM_WRITE, record, begin=E-64, end=E+63)
+    for k in range(256):
+        s, c = rng.randint(-4096,4096), rng.randint(-4096,4096)
+        if k < 4:
+            s,c = [(0,4096),(4096,0),(0,-4096),(-4096,0)][k]
+        t = [rng.randint(-500000,500000) for _ in range(3)]
+        put(A, "3i", *t)
+        writes.clear()
+        call("gxPedMatrix", E, s, c, A)
+        yaw = [[c,0,-s],[0,4096,0],[s,0,c]]
+        pitch = [[1,0,0],[0,0,-1],[0,1,0]]
+        expected = [sum(u*v for u,v in zip(row,col)) for row in pitch for col in zip(*yaw)]
+        assert writes == [x & 0xffffffff for x in expected+t]
+    cpu.hook_del(hook)
+
+    for n in (1, 2, 3, 12, 40, 64):
+        for run in range(1,n+1):
+            expected = bytearray()
+            for j in range(n):
+                quat = [rng.randint(-4096,4096) for _ in range(4)]
+                m = [rng.randint(-300000,300000) for _ in range(12)]
+                put(A+16*j, "4i", *quat)
+                put(B+48*j, "12i", *m)
+                put(C+4*j, "I", 0 if j < run else A)
+                if j < run:
+                    expected += pack("7i", *quat, *m[9:])
+            cpu.mem_write(D-4,b"left"+bytes(28*n)+b"tail")
+            assert call("animCopyBindRun", D,A,B,C,n) == run
+            assert cpu.mem_read(D-4,8+28*n) == b"left"+expected+bytes(28*(n-run))+b"tail"
+
+
 if __name__ == "__main__":
+    movement_camera_mix()
+    driving_kernels()
+    batch_queries()
+    radar_transforms()
     pixels()
     fonts()
     textures()
@@ -2206,4 +2840,11 @@ if __name__ == "__main__":
     stream_submission()
     ground_queries()
     sound_channels()
+    world_batches()
+    ped_blends()
+    collision_gather()
+    vehicle_pairs()
+    vehicle_matrices()
+    vehicle_parts_and_lights()
+    npc_transforms()
     print(f"{len(calls)} ARM946E-S routines passed")

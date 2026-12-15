@@ -223,14 +223,13 @@ static int s_doorSign;
 // models; last frame's drawn set gets a smaller bonus to suppress toggling.
 struct Vis {
 	const Inst* inst;
-	uint16_t slot;
-	uint8_t order;
 	enum : uint8_t { Retained = 1, Inside = 2, Scorched = 4 };
-	uint8_t flags;
-	int32_t key;
+	// Bits 0..17 admission, 18..21 sort band, 29..31 flags.
+	uint32_t rank;
 };
-static_assert(sizeof(Vis) == 12 && offsetof(Vis, order) == 6 && offsetof(Vis, key) == 8);
-extern "C" int worldWeakestVisible(const Vis*, int);
+static_assert(sizeof(Vis) == 8 && offsetof(Vis, rank) == 4 && WORLD_VISIBLE_MAX == 384);
+extern "C" int worldAdmitVisible(Vis*, int, const Inst*, uint32_t);
+extern "C" uint32_t worldVisibilityRank(int, int, int, unsigned);
 extern "C" void worldSortVisible(Vis*, unsigned);
 extern "C" int worldPolygonLimit(int budget, unsigned tris, unsigned flags, int margin);
 static Vis* s_vis;
@@ -700,14 +699,8 @@ static void freeBlocks(ListBlock* b) {
 	}
 }
 
-static void sendList(const Slot& s) {
-	if (!s.segmented) {
-		gx::callList(s.list);
-		return;
-	}
-	const auto* first = reinterpret_cast<const ListBlock*>(s.list);
-	if (first) gx::callList(first->words(), first->next);
-}
+extern "C" void gxSubmitWorld(const u32*, unsigned, volatile u32*, u32);
+static_assert(sizeof(ListBlock) == 4 && offsetof(ListBlock, next) == 0);
 
 // Even a partial list belongs to its loading slot and counts against the cap.
 static void releaseList(Slot& s) {
@@ -941,12 +934,13 @@ static bool startLoad(uint16_t model, int32_t priority) {
 	return true;
 }
 
+extern "C" uint32_t worldGxChecksum(const uint32_t*, unsigned, uint32_t seed);
 extern "C" bool worldExpandGx(u32* dst, const u32* dictionary, unsigned words, unsigned unique);
 
 static bool stageGx(Slot& s) {
 	const auto* raw = static_cast<const u32*>(s.blob);
 	const unsigned words = s.read.size / 4;
-	if (words <= sizeof(ds::GxModel)/4 || ds::gxChecksum(raw, words-1, s.model) != raw[words-1]) {
+	if (words <= sizeof(ds::GxModel)/4 || worldGxChecksum(raw, words-1, ds::GX_MAGIC ^ s.model) != raw[words-1]) {
 		rejectGx(s);
 		return false;
 	}
@@ -2145,9 +2139,9 @@ struct Cam {
 };
 
 // scan() consumes last frame's table before draw() clears it. The result
-// lives in Vis::wasDrawn throughout submission, including both LOD passes.
-static constexpr int DRAWN_HASH = 1024;
-static_assert(DRAWN_HASH >= 2 * WORLD_VISIBLE_MAX);
+// lives in Vis::Retained throughout submission, including both LOD passes.
+static constexpr int DRAWN_HASH = 512;
+static_assert(DRAWN_HASH > WORLD_VISIBLE_MAX);
 static const Inst* s_drawn[DRAWN_HASH];
 static constexpr int32_t NEW_MARGIN = 192;   // polys a newcomer needs on top of its estimate
 
@@ -2158,7 +2152,7 @@ static constexpr int HD_DRAWN = 512;
 static HdDrawn s_hdDrawn[HD_DRAWN];
 static uint16_t s_hdGen = 1;
 
-static_assert(DRAWN_HASH == 1024 && HD_DRAWN == 512 && sizeof(HdDrawn) == 16 &&
+static_assert(DRAWN_HASH == 512 && HD_DRAWN == 512 && sizeof(HdDrawn) == 16 &&
               offsetof(HdDrawn, model) == 12 && offsetof(HdDrawn, gen) == 14);
 static_assert(offsetof(Inst, pos) == 0 && offsetof(Inst, m) == 12 &&
               offsetof(Inst, lodSwitch) == 32 && offsetof(Inst, linkedModel) == 34);
@@ -2172,7 +2166,6 @@ bool worldWasDrawn(const Inst* const*, const Inst*);
 void worldMarkDrawn(const Inst**, const Inst*);
 bool worldHdDrawn(const HdDrawn*, const int32_t*, unsigned, unsigned);
 void worldMarkHd(HdDrawn*, const int32_t*, unsigned, unsigned);
-uint32_t worldInstanceTest(const Cam*, const Inst*, const ModelLite*, unsigned);
 void worldSphereCenter(const Cam*, const Inst*, const int32_t*, int32_t*);
 int worldWideFrustum(const Cam*, int, int, int, int);
 void worldSubmitMatrix(volatile s32*, const Inst*, int, const int32_t*);
@@ -2271,6 +2264,27 @@ void frustumTest(FILE* out) {
 #endif
 
 struct HiddenCounts { uint16_t wires, clutter, poles; };
+struct ScanFilter {
+	const ModelLite* models;
+	unsigned count, hidden, missingOnly;
+	HiddenCounts* counters;
+	uint32_t gates;
+};
+struct Motion {
+	int x, y, dx, dy, length2;
+};
+static_assert(sizeof(ScanFilter) == 24 && sizeof(HiddenCounts) == 6 && sizeof(Motion) == 20);
+static_assert(offsetof(Inst, model) == 30 && EVICTED == 510 && DETAIL_WIRES == 1 &&
+              DETAIL_CLUTTER == 2 && DETAIL_POLES == 4);
+extern "C" {
+uint64_t worldNextCandidate(const Cam*, const Inst*, const Inst*, const ScanFilter*);
+int worldFutureD2(const Motion*, const Inst*, int);
+int worldRetain(const Motion*, const Inst*, int, int);
+int worldPredictionCost(const Motion*, const Inst*, const Want*, int);
+uint64_t worldNextLoading(const Slot*, unsigned, unsigned);
+int64_t worldCenterD2(const int32_t*);
+void worldDoorMatrix(volatile s32*, const Inst*, int, const int32_t*, int, int);
+}
 
 // Only immutable sector geometry goes here. Model readiness, tighter
 // spheres, linked LODs, requests and LRU updates are replayed every scan.
@@ -2324,27 +2338,24 @@ static inline bool skipLinked(const Inst& in, int32_t d2, int32_t sw) {
 template<bool direct = false, int stride = 1, class Visit>
 static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam& c, uint8_t hidden, Visit visit, int first = 0) {
 	HiddenCounts counts{};
+	const uint32_t gates = s_movingGates ? s_scriptModels[24] | (uint32_t(s_scriptModels[25]) << 16) : UINT32_MAX;
+	const ScanFilter filter{s_models, s_hdr.numModels, hidden, stride > 1, &counts, gates};
 	for (int sector = first; sector < WORLD_SECTOR_SLOTS; sector += stride) {
 		const Sector* next = worldNextVisibleSector(&c, s_sectors + sector, s_sectors + WORLD_SECTOR_SLOTS,
 		                                            stride * sizeof(Sector));
 		if (!next) break;
 		sector = int(next - s_sectors);
 		const Sector& sc = *next;
-		for (int i = 0; i < sc.count; i++) {
-			const Inst& in = sc.inst[i];
-			if (replacedGate(in)) continue;
-			if constexpr (stride > 1)
-				if (s_models[in.model].slotIndex() != NONE) continue;
-			const ModelLite& ml = s_models[in.model];
-			const uint8_t skip = ml.detail & hidden;
-			if (skip) {
-				counts.wires += (skip & DETAIL_WIRES) != 0;
-				counts.clutter += (skip & DETAIL_CLUTTER) != 0;
-				counts.poles += (skip & DETAIL_POLES) != 0;
-				continue;
-			}
-			const uint32_t result = worldInstanceTest(&c, &in, &ml, s_hdr.numModels);
-			if (result == UINT32_MAX) continue;
+		if (!sc.count) continue;
+		const Inst* end = sc.inst + sc.count;
+		for (const Inst* cursor = sc.inst; cursor < end;) {
+			const uint64_t hit = worldNextCandidate(&c, cursor, end, &filter);
+			const auto* candidate = reinterpret_cast<const Inst*>(uintptr_t(hit));
+			if (!candidate) break;
+			cursor = candidate + 1;
+			const Inst& in = *candidate;
+			if ((s_models[in.model].detail & SPRAY_DOOR) && replacedGate(in)) continue;
+			const uint32_t result = hit >> 32;
 			const int32_t d2 = result & ~OUTSIDE;
 			if constexpr (direct) {
 				if (skipLinked(in, d2, (in.lodSwitch & 0x7FFF) * 16)) continue;
@@ -2421,6 +2432,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 #ifdef GTASADS_PREDICTTEST
 	probeCount = 0;
 #endif
+	const Motion motion{c.eye[0], c.eye[1], leadDx, leadDy, leadDx * leadDx + leadDy * leadDy};
 	uint16_t candidates = 0, culled = 0;
 	auto visit = [&](const Inst& in, int32_t d2, bool inView, const Prop* prop=nullptr) __attribute__((always_inline)) {
 		const int32_t rad = s_models[in.model].radius * 16;
@@ -2448,19 +2460,12 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 			worldSphereCenter(&c, &in, s.bounds.center, center);
 			visRad = s.bounds.radius;
 			inView = worldWideFrustum(&c, center[0], center[1], center[2], visRad);
-			if (inView) {
-				visD2 = 0;
-				for (int k = 0; k < 3; ++k) visD2 += (int64_t)center[k] * center[k];
-			}
+			if (inView) visD2 = worldCenterD2(center);
 		}
 		if (!inView) {
 			if (si == NONE) return;
 			// Keep the normal turn-around margin except behind a moving car.
-			if (d2 < (40 * 16 + rad) * (40 * 16 + rad)) {
-				if (!(leadDx | leadDy) || d2 < (24 * 16 + rad) * (24 * 16 + rad) ||
-				    ((in.pos[0] >> 8) - c.eye[0]) * leadDx + ((in.pos[1] >> 8) - c.eye[1]) * leadDy >= 0)
-					s_slots[si].lastUse = s_frame;
-			}
+			if (worldRetain(&motion, &in, d2, rad)) s_slots[si].lastUse = s_frame;
 			culled++;
 			return;
 		}
@@ -2480,9 +2485,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 			int32_t want = near;
 			// Advance approaching models without jumping the foreground queue.
 			if ((leadDx | leadDy) && near > 32 * 16) {
-				const int x = (in.pos[0] >> 8) - c.eye[0];
-				const int y = (in.pos[1] >> 8) - c.eye[1];
-				const int future = d2 + leadDx * leadDx + leadDy * leadDy - 2 * (x * leadDx + y * leadDy);
+				const int future = worldFutureD2(&motion, &in, d2);
 				if (future < d2) want = std::max<int32_t>(32 * 16, (int)sqrt32(future) - rad);
 			}
 			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels)
@@ -2522,29 +2525,15 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		// Shop pavements can be part of a block with no road flag.
 		const bool exitFloor = in.model == s_exitFloor && near == 0;
 		const bool ground = exitFloor || (s_models[base].detail & (TERMINAL | FRONT)) || ((s_models[base].detail & SURFACE) && d2 < reach * reach);
-		const uint8_t tier = ground ? 4 : near < (was ? 40 : 32) * 16 ? 3 :
-		                     near < (was ? 88 : 80) * 16 ? 2 :
-		                     near < (was ? 128 : 120) * 16 ? 1 : 0;
 		const int32_t apparent = visRad >= near + 64 ? 1023 : div32(visRad << 10, near + 64);
-		const int32_t distance = near < c.view ? c.view - near : 0;
-		const int32_t distClamped = distance < 8000 ? distance : 8000;
-		const int32_t key = (int32_t)tier * 32768 + (exitFloor ? 4096 : 0) + (was ? 1024 : 0) +
-		                    ((in.lodSwitch & 0x8000) ? 0 : 256) +
-		                    distClamped * 3 + apparent;
-		// Admission keeps the original key. The final sort uses its free high
-		// bits for draw-last, distance band and HD before LOD within each band.
+		const unsigned rankFlags = (was ? 1 : 0) | (ground ? 2 : 0) | (exitFloor ? 4 : 0) |
+		                           (in.lodSwitch & 0x8000 ? 0 : 8) | (prop && prop->drawLast ? 16 : 0);
+		// Admission ignores the sort band and flags.
 		static_assert(4*32768 + 4096 + 1024 + 256 + 8000*3 + 1023 < (1<<18));
-		const int band = prop && prop->drawLast ? 0 : tier + 1;
-		const uint8_t order = band * 2 + !(in.lodSwitch & 0x8000);
+		const uint32_t rank = worldVisibilityRank(near, c.view, apparent, rankFlags);
 		const uint8_t flags = (was ? Vis::Retained : 0) | (near == 0 ? Vis::Inside : 0) |
 		                      (prop && prop->scorched ? Vis::Scorched : 0);
-		const Vis item = { &in, si, order, flags, key };
-		if (s_numVis < WORLD_VISIBLE_MAX) {
-			s_vis[s_numVis++] = item;
-		} else {
-			const int smallest = worldWeakestVisible(s_vis, s_numVis);
-			if (key > s_vis[smallest].key) s_vis[smallest] = item;
-		}
+		s_numVis = worldAdmitVisible(s_vis, s_numVis, &in, rank | (uint32_t(flags) << 29));
 	};
 
 	HiddenCounts counts;
@@ -2687,17 +2676,12 @@ static void predictModel(int dx, int dy, u32 start, u32 budget) {
 	future.eye[1] += dy + dy / 2;
 	int best = INT_MAX;
 	uint16_t model = NONE;
+	const Motion motion{future.eye[0], future.eye[1], dx, dy, dx * dx + dy * dy};
 	scanGeometry<true, 4>(future, s_lastDetailFilter, [&](const Inst& in, int32_t d2, bool inside) {
 		if (!inside) return;
-		const int32_t x = (in.pos[0] >> 8) - future.eye[0];
-		const int32_t y = (in.pos[1] >> 8) - future.eye[1];
-		if (x * dx + y * dy <= 0) return;
-		for (int i = 0; i < s_numWant; ++i)
-			if (s_want[i].model == in.model) return;
-		// At speed, favour candidates along the projected travel corridor.
-		int near = (int)sqrt32(d2) - s_models[in.model].radius * 16;
-		if (dx * dx + dy * dy > (12 * 16) * (12 * 16))
-			near += std::min<int>(24 * 16, iabs(x * dy - y * dx) >> 10);
+		const int penalty = worldPredictionCost(&motion, &in, s_want, s_numWant);
+		if (penalty < 0) return;
+		const int near = (int)sqrt32(d2) - s_models[in.model].radius * 16 + penalty;
 		if (near < best) { model = in.model; best = near; }
 	}, slice++ & 3);
 	if (model == NONE || timing::usSince(start) + 500 >= budget) return;
@@ -2806,7 +2790,11 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 	}
 	int pendingLoads = 0;
 	for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
-		if (s_slots[i].state == SLOT_LOADING && timing::usSince(t0) < budgetUs) worked |= finishLoad(s_slots[i], t0, budgetUs);
+		const uint64_t next = worldNextLoading(s_slots, i, WORLD_MODEL_SLOTS);
+		pendingLoads += next >> 32;
+		i = int(next);
+		if (i == WORLD_MODEL_SLOTS) break;
+		if (timing::usSince(t0) < budgetUs) worked |= finishLoad(s_slots[i], t0, budgetUs);
 		pendingLoads += s_slots[i].state == SLOT_LOADING || s_slots[i].state == SLOT_READING;
 	}
 	for (int i = 0; i < s_numWant && maxStarts > 0 && pendingLoads < (s_area == 14 ? 1 : MAX_LOADING) && timing::usSince(t0) < budgetUs; i++) {
@@ -3328,23 +3316,25 @@ void draw(const DrawView& v) {
 		const Inst& in = *vi.inst;
 		const bool lod = (in.lodSwitch & 0x8000) != 0;
 		if (lod && in.linkedModel != NONE && hdDrawnFor(in)) continue;
-		Slot& s = s_slots[vi.slot];
+		// Only READY instances are admitted. Streaming cannot evict them during draw.
+		Slot& s = s_slots[s_models[in.model].slot];
+		const unsigned flags = vi.rank >> 29;
 		int margin = NEW_MARGIN;
-		if (lod && in.linkedModel < s_hdr.numModels && !(vi.flags & (Vis::Retained | Vis::Inside))) {
+		if (lod && in.linkedModel < s_hdr.numModels && !(flags & (Vis::Retained | Vis::Inside))) {
 			if (!legacyLod && s.tris <= 96) margin = 48;
 			else {
 				const uint16_t hd = s_models[in.linkedModel].slotIndex();
 				if (hd != NONE && s_slots[hd].state == SLOT_READY) margin = 96;
 			}
 		}
-		const int limit = worldPolygonLimit(budget, s.tris, vi.flags, margin);
+		const int limit = worldPolygonLimit(budget, s.tris, flags, margin);
 		if (uncounted && polys + uncounted > limit) {
 			glGetInt(GL_GET_POLYGON_RAM_COUNT, &polys);
 			uncounted = 0;
 		}
 		if (polys > limit) {
 			dropped++;
-			if (vi.flags & Vis::Retained) s_stats.budgetPops++;
+			if (flags & Vis::Retained) s_stats.budgetPops++;
 			continue;
 		}
 		s.lastUse = s_frame;
@@ -3353,22 +3343,14 @@ void draw(const DrawView& v) {
 		if (&in == s_door && s_doorAngle != 0.0f) {
 			const int32_t cs = cosLerp((int)(s_doorAngle * (32768.0f / 360.0f)));
 			const int32_t sn = sinLerp((int)(s_doorAngle * (32768.0f / 360.0f)));
-			for (int k = 0; k < 3; k++) {
-				const int32_t x = in.m[k * 3], z = in.m[k * 3 + 2];
-				MATRIX_MULT4x3 = ((x * cs + z * sn) >> 12) * (1 << e);
-				MATRIX_MULT4x3 = (s32)in.m[k * 3 + 1] * (1 << e);
-				MATRIX_MULT4x3 = ((z * cs - x * sn) >> 12) * (1 << e);
-			}
-			MATRIX_MULT4x3 = in.pos[0] - ox;
-			MATRIX_MULT4x3 = in.pos[2] - oz;
-			MATRIX_MULT4x3 = oy - in.pos[1];
+			worldDoorMatrix(&MATRIX_MULT4x3, &in, e, origin, cs, sn);
 		} else {
 			worldSubmitMatrix(&MATRIX_MULT4x3, &in, e, origin);
 		}
 		// Change only light 0 colour, never mutate a shared display list.
-		if (vi.flags & Vis::Scorched) GFX_LIGHT_COLOR=RGB15(6,5,4);
-		sendList(s);
-		if (vi.flags & Vis::Scorched) GFX_LIGHT_COLOR=v.worldLight;
+		if (flags & Vis::Scorched) GFX_LIGHT_COLOR=RGB15(6,5,4);
+		gxSubmitWorld(s.list, s.segmented, &DMA_SRC(0), DMA_FIFO);
+		if (flags & Vis::Scorched) GFX_LIGHT_COLOR=v.worldLight;
 		markDrawn(vi.inst);
 		if (!lod && in.linkedModel != NONE) markHdDrawn(in);
 		drawn++;

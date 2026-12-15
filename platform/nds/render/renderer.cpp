@@ -121,9 +121,16 @@ void draw() {
 	// keeps the view matrix inside the s20.12 range.
 	const float dist = player::camDist(), lookH = player::camLookH();
 	const float vz = player::viewZ();
-	float sy, cy, sp, cp;
-	trig::sincos(yaw, sy, cy);
-	trig::sincos(pitch, sp, cp);
+	CameraAngles angles;
+	CameraTrig trigValues;
+	auto updateAngles = [&]() {
+		const int y = int(yaw * 5215.19f) & 0x7fff;
+		const int p = int(pitch * 5215.19f) & 0x7fff;
+		angles = {sinLerp(y), cosLerp(y), sinLerp(p), cosLerp(p)};
+		cameraTrig(&angles, &trigValues);
+	};
+	updateAngles();
+	const auto& [sy, cy, sp, cp] = trigValues;
 	const float horiz = cp * dist;
 	float elx = sy * horiz;
 	float ely = -cy * horiz;
@@ -251,14 +258,13 @@ void draw() {
 	}
 	// sky first (constant far depth), it also latches the frame's fog/clear
 	if (inCutscene || scripted || fx.drunk || fx.bumpMs || fx.shakeMs || fx.haze) {
-		trig::sincos(yaw,sy,cy);
-		trig::sincos(pitch,sp,cp);
+		updateAngles();
 	}
 	auto& sight=scm_host::host().sight;
 	sight={{px+elx,py+ely,vz+eyeH},sy,cy,sp,cp,tanHalfX,rules.nearClip,video::FAR_PLANE};
 	if (inCutscene || sniperZoom) sight.tanX=tanf(fovY*(3.14159265f/360.f))*(4.f/3.f);
 	if (rollDeg) trig::sincos(rollDeg*(3.14159265f/180.f),sight.sr,sight.cr);
-	const sky::View view{ px + elx, py + ely, vz + eyeH, yaw, pitch };
+	const sky::View view{ angles, sight.eye[0], sight.eye[1], sight.eye[2], yaw, pitch };
 #ifdef GTASADS_PREDICTTEST
 	const u32 skyStart = timing::ticks();
 #endif
@@ -309,12 +315,10 @@ void draw() {
 	if (rollDeg != 0.0f) glRotatef(rollDeg, 0.0f, 0.0f, 1.0f);
 	glRotatef(pitch * 57.2958f, 1.0f, 0.0f, 0.0f);
 	glRotatef(-yaw * 57.2958f, 0.0f, 1.0f, 0.0f);
-	glTranslatef(-elx, -eyeH, ely);
+	int translation[3];
+	cameraTranslation(translation, -elx, -eyeH, ely);
+	glTranslatef32(translation[0], translation[1], translation[2]);
 
-	// world patch: anchor on the cell grid nearest the player, scale 8 -> one
-	// emitted unit is one ground cell (8 SA units). Anchor delta stays small.
-	const int ax = (int)floorf(px * 0.125f), ay = (int)floorf(py * 0.125f);
-	const float adx = ax * 8.0f - px, adz = -(ay * 8.0f - py);
 #ifdef GTASADS_PREDICTTEST
 	const u32 playerStart = timing::ticks();
 #endif
@@ -355,6 +359,10 @@ void draw() {
 		entryexits::drawMarker(px, py, vz);
 
 		if (dbg::opts.ground || !world::ready()) {
+			// world patch: anchor on the cell grid nearest the player, scale 8 -> one
+			// emitted unit is one ground cell (8 SA units). Anchor delta stays small.
+			const int ax = (int)floorf(px * 0.125f), ay = (int)floorf(py * 0.125f);
+			const float adx = ax * 8.0f - px, adz = -(ay * 8.0f - py);
 			glPushMatrix();
 			glTranslatef(adx, 0.0f, adz);
 			glScalef(8.0f, 8.0f, 8.0f);

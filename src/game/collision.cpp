@@ -113,9 +113,14 @@ bool buildingInBox(const float* lo,const float* hi) {
 		a[i]=cu(lo[i]<-16384 ? -16384 : lo[i]);
 		b[i]=cu(hi[i]>16384 ? 16384 : hi[i]);
 	}
+#ifdef ARM9
+	static_assert(sizeof(Near) == 64 && offsetof(Near, object) == 38 && offsetof(Near, lo) == 40);
+	return colSkipBuildings(s_near, s_numNear, a, b) < s_numNear;
+#else
 	for (int i=0;i<s_numNear;++i)
 		if (!s_near[i].object && aabbHit(s_near[i],a,b)) return true;
 	return false;
+#endif
 }
 
 // Point h on the plane of CCW triangle (v0, v1, v2) with normal n: inside
@@ -158,10 +163,14 @@ static inline int64_t planeNumerator(const int32_t* point, const int16_t* a, con
 
 static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const int32_t E[3], LocalHit& best) {
 	int32_t lo[3], hi[3];
+#ifdef ARM9
+	colSegmentBounds(O, E, lo, hi);
+#else
 	for (int k = 0; k < 3; k++) {
 		lo[k] = O[k] < E[k] ? O[k] : E[k];
 		hi[k] = O[k] < E[k] ? E[k] : O[k];
 	}
+#endif
 	if (!overlaps(c->bmin, c->bmax, lo, hi)) return;
 	const View v = view(c);
 	const int32_t D[3] = { E[0] - O[0], E[1] - O[1], E[2] - O[2] };
@@ -190,8 +199,15 @@ static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const in
 		best = { t, { f.n[0], f.n[1], f.n[2] }, f.surface, f.light };
 	}, &s_faceTests);
 	for (int bi = 0; bi < c->numBoxes; bi++) {
+#ifdef ARM9
+		static_assert(sizeof(Box) == 16);
+		bi += colSkipBoxes(v.box + bi, c->numBoxes - bi, lo, hi);
+		if (bi == c->numBoxes) break;
+		const Box& b = v.box[bi];
+#else
 		const Box& b = v.box[bi];
 		if (!overlaps(b.min, b.max, lo, hi)) continue;
+#endif
 		int32_t tin = INT32_MIN, tout = 1 << 16;
 		int axis = -1;
 		bool miss = false;
@@ -213,10 +229,17 @@ static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const in
 		best = h;
 	}
 	for (int si = 0; si < c->numSpheres; si++) {
+#ifdef ARM9
+		static_assert(sizeof(Sphere) == 12);
+		si += colSkipSpheres(v.sph + si, c->numSpheres - si, lo, hi);
+		if (si == c->numSpheres) break;
+		const Sphere& s = v.sph[si];
+#else
 		const Sphere& s = v.sph[si];
 		if (lo[0] > s.c[0] + s.r || hi[0] < s.c[0] - s.r || lo[1] > s.c[1] + s.r || hi[1] < s.c[1] - s.r ||
 		    lo[2] > s.c[2] + s.r || hi[2] < s.c[2] - s.r)
 			continue;
+#endif
 		const float ox = (float)(O[0] - s.c[0]), oy = (float)(O[1] - s.c[1]), oz = (float)(O[2] - s.c[2]);
 		const float dx = (float)D[0], dy = (float)D[1], dz = (float)D[2], r = (float)s.r;
 		const float qa = dx * dx + dy * dy + dz * dz, qb = 2.0f * (dx * ox + dy * oy + dz * oz);
@@ -291,10 +314,14 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 	LocalHit best = { 1 << 16, { 0, 0, 0 }, 0, 0 };
 	const Near* bestN = nullptr;
 	int32_t lo[3], hi[3];
+#ifdef ARM9
+	colSegmentBounds(wa, wb, lo, hi);
+#else
 	for (int k = 0; k < 3; k++) {
 		lo[k] = wa[k] < wb[k] ? wa[k] : wb[k];
 		hi[k] = wa[k] < wb[k] ? wb[k] : wa[k];
 	}
+#endif
 	auto test = [&](const Near& n) {
 		if (n.object && n.object==ignoredObject) return;
 		if (!(n.object ? objects : buildings)) return;
@@ -310,9 +337,18 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 		if (best.t != before) bestN = &n;
 	};
 	if (s_numSub < 0) forNearBox(lo, hi, test);
+	else if (s_numSub == 1) {
+		if (aabbHit(*s_sub[0], lo, hi)) test(*s_sub[0]);
+	}
 	else for (int k = 0; k < s_numSub; ++k) {
+#ifdef ARM9
+		k += colSkipFocus(s_sub + k, s_numSub - k, lo, hi);
+		if (k == s_numSub) break;
+		test(*s_sub[k]);
+#else
 		const Near& n = *s_sub[k];
 		if (aabbHit(n, lo, hi)) test(n);
+#endif
 	}
 	s_queryUs += perf::usSince(t0);
 	if (!bestN) return false;
@@ -468,8 +504,15 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			pushFrom(best, rc);
 		}, &s_faceTests);
 		for (int bi = 0; bi < c->numBoxes; bi++) {
+#ifdef ARM9
+			static_assert(sizeof(Box) == 16);
+			bi += colSkipBoxes(v.box + bi, c->numBoxes - bi, lo, hi);
+			if (bi == c->numBoxes) break;
+			const Box& b = v.box[bi];
+#else
 			const Box& b = v.box[bi];
 			if (!overlaps(b.min, b.max, lo, hi)) continue;
+#endif
 			int32_t q[3];
 #ifdef ARM9
 			const bool in = colClampBox(b.min, b.max, C, q);
@@ -485,6 +528,10 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 				continue;
 			}
 			// centre inside: out through the nearest side face
+#ifdef ARM9
+			int32_t d[3];
+			const int32_t pen = colBoxExit(&b, C, d);
+#else
 			int axis = 0, sign = 1;
 			int32_t pen = INT32_MAX;
 			for (int k = 0; k < 3; k++) {
@@ -493,13 +540,21 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			}
 			int32_t d[3] = { 0, 0, 0 };
 			d[axis] = sign;
+#endif
 			push(d, 1, pen + rc);
 		}
 		for (int si = 0; si < c->numSpheres; si++) {
+#ifdef ARM9
+			static_assert(sizeof(Sphere) == 12);
+			si += colSkipSpheres(v.sph + si, c->numSpheres - si, lo, hi);
+			if (si == c->numSpheres) break;
+			const Sphere& s = v.sph[si];
+#else
 			const Sphere& s = v.sph[si];
 			if (lo[0] > s.c[0] + s.r || hi[0] < s.c[0] - s.r || lo[1] > s.c[1] + s.r || hi[1] < s.c[1] - s.r ||
 			    lo[2] > s.c[2] + s.r || hi[2] < s.c[2] - s.r)
 				continue;
+#endif
 			const int32_t q[3] = { s.c[0], s.c[1], s.c[2] };
 			pushFrom(q, rc + s.r);
 		}
@@ -635,6 +690,14 @@ static void gather(float x, float y, float z) {
 	// The car already leads the window by up to ten metres. Keep a
 	// tighter ring of speculative records on DS when travelling.
 	const int streamRange = s_drivingWindow ? 32 : STREAM_M;
+#ifdef ARM9
+	static_assert(sizeof(world::Instance) == 40 && offsetof(world::Instance, model) == 30 &&
+	              offsetof(world::Instance, pos) == 0 && offsetof(world::Instance, m) == 12);
+	static_assert(sizeof(ModelIndex) == 12 && offsetof(ModelIndex, offset) == 0 && offsetof(ModelIndex, radius) == 8);
+	static_assert(offsetof(Model, bmin) == 0 && offsetof(Model, bmax) == 6 &&
+	              offsetof(Box, min) == 0 && offsetof(Box, max) == 6);
+	const int32_t focusQ4[] = {p[0], p[1], p[2], streamRange * 16};
+#endif
 	const int ns = world::sectors(s_sv, WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity);
 	for (int si = 0; si < ns; si++) {
 		const world::SectorView& sv = s_sv[si];
@@ -644,6 +707,15 @@ static void gather(float x, float y, float z) {
 		const int32_t limit = sv.reach + (streamRange + 32) * 16 + 1;
 		if (limit < 0x7000 && distanceSquared(dx, dy, dz) >= limit * limit) continue;
 		for (int i = 0; i < sv.count; i++) {
+#ifdef ARM9
+			const uint64_t match = colNextInRange(sv.inst + i, sv.count - i, s_index, focusQ4);
+			i += int(match);
+			if (i == sv.count) break;
+			const int32_t d2 = match >> 32;
+			const world::Instance& in = sv.inst[i];
+			const ModelIndex& ix = s_index[in.model];
+			if (!world::detailVisible(in.model) || (!sv.object && !world::collisionEnabled(in))) continue;
+#else
 			const world::Instance& in = sv.inst[i];
 			const ModelIndex& ix = s_index[in.model];
 			if (!ix.offset || !world::detailVisible(in.model)) continue;
@@ -652,6 +724,7 @@ static void gather(float x, float y, float z) {
 			if (iabs(ex) > reach || iabs(ey) > reach || iabs(ez) > reach || reach > 0x6000) continue;
 			const int32_t d2 = distanceSquared(ex, ey, ez);
 			if (d2 >= reach * reach || (!sv.object && !world::collisionEnabled(in))) continue;
+#endif
 			Ref& rf = s_refs[in.model];
 			const int32_t nearReach = GATHER_M * 16 + ix.radius;
 			const bool close = d2 < nearReach * nearReach;
@@ -666,16 +739,19 @@ static void gather(float x, float y, float z) {
 				continue;
 			}
 			Near& n = s_near[s_numNear++];
+			n.model = in.model;
+			n.object = sv.object;
+			n.c = rf.data;
+			n.dist = d;
+#ifdef ARM9
+			colBuildNear(&n, &in, rf.data);
+#else
 			memcpy(n.pos, in.pos, sizeof n.pos);
 			for (int k = 0; k < 3; k++) {     // GL rows (x, z, -y) -> SA rows
 				n.r[k * 3] = in.m[k * 3];
 				n.r[k * 3 + 1] = (int16_t)-in.m[k * 3 + 2];
 				n.r[k * 3 + 2] = in.m[k * 3 + 1];
 			}
-			n.model = in.model;
-			n.object = sv.object;
-			n.c = rf.data;
-			n.dist = d;
 			// world AABB of the model-space bbox: centre + |R|^T * half extents
 			const Model* c = rf.data;
 			int32_t cl[3], el[3], cw[3];
@@ -689,6 +765,7 @@ static void gather(float x, float y, float z) {
 				n.lo[j] = (n.pos[j] >> 5) + cw[j] - e;
 				n.hi[j] = (n.pos[j] >> 5) + cw[j] + e;
 			}
+#endif
 		}
 	}
 	s_stats.missing = missing;

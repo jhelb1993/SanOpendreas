@@ -118,3 +118,41 @@ gxSpriteQuad:
 .endr
     pop     {r4-r6,pc}
 .size gxSpriteQuad, .-gxSpriteQuad
+
+// Flat, centrally symmetric ground quad. A and B contain x | z << 16.
+// Write A, B, -A, -B to the same ports as gxSpriteQuad without a
+// temporary corner array. Sign-extend Z after negating to handle -32768.
+.section .text.gxGroundQuad,"ax",%progbits
+.balign 4
+.global gxGroundQuad
+.type gxGroundQuad,%function
+gxGroundQuad:
+    push    {r4-r6,lr}
+    lsr     r6, r3, #16
+    lsl     r6, r6, #16
+.macro ground_first point,uv,opposite
+    lsl     ip, \point, #16
+    lsr     ip, ip, #16
+    asr     lr, \point, #16
+    str     \uv, [r0]
+    str     ip, [r0,#4]
+    str     lr, [r0,#4]
+    // Subtract the packed word from x to obtain -z in the high half.
+    rsb     \point, \point, ip
+    rsb     \opposite, ip, #0
+    asr     \point, \point, #16
+    lsl     \opposite, \opposite, #16
+    lsr     \opposite, \opposite, #16
+.endm
+    ground_first r1,r6,r4
+    ground_first r2,r3,r5
+    sub     r3, r3, r6
+    mov     r6, #0
+    str     r3, [r0]
+    str     r4, [r0,#4]
+    str     r1, [r0,#4]
+    str     r6, [r0]
+    str     r5, [r0,#4]
+    str     r2, [r0,#4]
+    pop     {r4-r6,pc}
+.size gxGroundQuad, .-gxGroundQuad

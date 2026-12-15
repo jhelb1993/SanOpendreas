@@ -626,6 +626,9 @@ void update() {
 	s_stats.texVram = vram;
 }
 
+static_assert(sizeof(Segment) == 32 && offsetof(Segment, list) == 0 && offsetof(Segment, numBones) == 4 &&
+              offsetof(Segment, node) == 5 && offsetof(Segment, tris) == 30);
+extern "C" void pedPatchWords(const Segment*, const uint8_t*, const uint16_t*, u32**, unsigned);
 void setLight(u8 r, u8 g, u8 b) {
 	const u16 t = RGB15(r >> 3, g >> 3, b >> 3);
 	if (t == s_light) return;
@@ -634,14 +637,14 @@ void setLight(u8 r, u8 g, u8 b) {
 		if (m.state != STATE_READY) continue;
 		static_assert(MAX_PATCH <= 32);
 		u32* words[MAX_PATCH];
-		for (int i = 0; i < m.numPatch; ++i) words[i] = m.segs[m.patchSeg[i]].list + m.patchAt[i];
+		pedPatchWords(m.segs, m.patchSeg, m.patchAt, words, m.numPatch);
 		gx::tintWords(words, m.patchBase, m.numPatch, t);
 	}
 }
 
 static_assert(SLOT_ENTITY == 6 && SLOT_TOP == 30);
-extern "C" void gxSkinPeds(const s32*, const s32*, const uint8_t*, unsigned, volatile s32*);
-extern "C" void gxRemapPeds(const s32*, const s32*, const uint8_t*, unsigned, volatile s32*, const uint8_t*);
+extern "C" int gxSubmitPedSegments(const Segment*, unsigned, const s32*, const s32*, volatile s32*,
+                                   const uint8_t*, volatile u32*, u32);
 
 int draw(const Model& m, const s32* world, int opacity, const uint8_t* remap) {
 	// Patch only the retiring instance. callList waits for FIFO DMA, so a
@@ -653,15 +656,8 @@ int draw(const Model& m, const s32* world, int opacity, const uint8_t* remap) {
 		*word = (*word & ~(POLY_ALPHA(31) | POLY_ID(63))) | POLY_ALPHA(opacity) | POLY_ID(4);
 		DC_FlushRange(word,4);
 	}
-	int tris = 0;
-	for (int s = 0; s < m.numSegs; s++) {
-		const Segment& seg = m.segs[s];
-		// slot = entity * world[node] * invBone (GE: current = M * current)
-		if (remap) gxRemapPeds(world, m.skel->invBone, seg.node, seg.numBones, &MATRIX_MULT4x3, remap);
-		else gxSkinPeds(world, m.skel->invBone, seg.node, seg.numBones, &MATRIX_MULT4x3);
-		gx::callList(seg.list);
-		tris += seg.tris;
-	}
+	const int tris = m.numSegs ? gxSubmitPedSegments(m.segs, m.numSegs, world, m.skel->invBone,
+	                                               &MATRIX_MULT4x3, remap, &DMA_SRC(0), DMA_FIFO) : 0;
 	if (opacity < 31) for (int i=0; i<m.numPatch; ++i) {
 		u32* word = m.segs[m.patchSeg[i]].list + m.polygonAt[i];
 		*word = saved[i];

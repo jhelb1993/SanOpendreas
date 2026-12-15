@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "backend/agent_proximity.h"
+#include "backend/ped_movement.h"
 #include "backend/ped_render.h"
 #include "render/gxlist.h"
 #include <stddef.h>
@@ -145,7 +146,7 @@ static s32 s_driverWorld[2][MAX_BONES * 12];
 struct Cam { float ex, ey, ez, f[3], r[3], u[3]; int16_t axes[9]; bool valid; };
 static_assert(offsetof(Cam, ez) == 8 && offsetof(Cam, r) == offsetof(Cam, f) + 12 &&
               offsetof(Cam, u) == offsetof(Cam, f) + 24);
-static_assert(sizeof(Visible::Entry) == 8 && offsetof(Visible::Entry, d) == 4);
+static_assert(sizeof(Visible::Entry) == 8 && offsetof(Visible::Entry, distanceSquared) == 4);
 static Cam s_cam;
 
 // CPopCycle state
@@ -982,8 +983,7 @@ static void locomote(Ped& p, float want, float blend, bool sprint, int dt) {
 	pedmove::turn(p.heading, want, DT * (float)dt, false);
 	p.move.prevBlend = p.move.moveBlend;
 	const float step = 0.035f * (float)dt;
-	if (p.move.moveBlend < blend) p.move.moveBlend = fminf(blend, p.move.moveBlend + step);
-	else p.move.moveBlend = blend <= 0.0f ? 0.0f : fmaxf(blend, p.move.moveBlend - step);
+	p.move.moveBlend = blend <= 0.f ? 0.f : pedApproach(p.move.moveBlend, blend, step);
 	p.move.moveState = p.move.moveBlend <= 0.0f ? pedmove::PEDMOVE_NONE : p.move.moveBlend > 1.0f ? pedmove::PEDMOVE_RUN : pedmove::PEDMOVE_WALK;
 	pedanim::bind(&p.anim, sk, dt);
 	pedmove::setRealMoveAnim(p.move, p.mo, sprint && blend > 0.0f, false, DT * (float)dt, k_api);
@@ -2540,18 +2540,17 @@ int reservePolys(const View& v, Visible& visible) {
 #endif
 		if (!pedmodel::ready(p->model)) continue;
 		reserve += pedmodel::get(p->model)->tris / 2 + 8;
-		const float d = p->dragged ? 0.f : hw_sqrtf(d2);
-		pedVisibleInsert(visible.peds, visible.count++, i, d);
+		pedVisibleInsert(visible.peds, visible.count++, i, p->dragged ? 0.f : d2);
 	}
 	if (!world::area() && s_driverModel >= 0 && pedmodel::ready(s_driverModel)) {
 		const int cost = pedmodel::get(s_driverModel)->tris / 2 + 8;
 		int& drivers = visible.driverCount;
 		for (int i = 0; i < veh::MAX && drivers < 2; i++) {
 			const veh::Vehicle* car = veh::get(i);
-			if (!car || car->area || car->hidden || !car->npcDriver || !vehmdl::ready(car->model) ||
-			    !onScreen(car->pos[0], car->pos[1], car->pos[2] + 1.0f, 2.0f)) continue;
+			if (!car || car->area || car->hidden || !car->npcDriver || !vehmdl::ready(car->model)) continue;
 			const float dx = car->pos[0] - v.eyeX, dy = car->pos[1] - v.eyeY;
 			if (dx * dx + dy * dy > veh::TRAFFIC_DETAIL_DIST * veh::TRAFFIC_DETAIL_DIST) continue;
+			if (!onScreen(car->pos[0], car->pos[1], car->pos[2] + 1.0f, 2.0f)) continue;
 			reserve += cost;
 			visible.drivers[drivers++] = i;
 		}
@@ -2601,9 +2600,15 @@ void draw(const View& v, const Visible& visible) {
 		const pedmodel::Model& m = *pedmodel::get(p.model);
 		const int est = m.tris / 2 + 8;   // back faces culled: about half reach the polygon RAM
 		if (polys + est > dbg::opts.pedPolys || polys + est > available) continue;
-		// pose (~0.9 ms each, DEBUG): every frame near, every 2nd..4th frame further away
-		const int rate = pedPoseRate(vis[k].d);
-		if (!p.poseValid || (!p.still && ++p.poseAge >= rate)) {
+		// Validate the passenger attachment before sampling an expensive pose.
+		const veh::Vehicle* car = nullptr;
+		float seat[3];
+		if (p.passengerCar) {
+			car = veh::get(p.passengerCar - 1);
+			if (!car || !car->inArea(world::area()) || car->hidden || !vehmdl::ready(car->model)) continue;
+			if (!passengerAnchor(*vehmdl::get(car->model), p.seat, p.atDoor, seat)) continue;
+		}
+		if (!p.poseValid || (!p.still && ++p.poseAge >= pedPoseRateSquared(vis[k].distanceSquared))) {
 			const u32 te = timing::ticks();
 			pedanim::evaluate(p.anim, m.skel, p.world, &p.script);
 			if (p.script.headYaw) p.script.turnHead(m.skel, p.world);
@@ -2617,11 +2622,7 @@ void draw(const View& v, const Visible& visible) {
 			posed++;
 		}
 		MATRIX_RESTORE = pedmodel::SLOT_VIEW;
-		if (p.passengerCar) {
-			const veh::Vehicle* car = veh::get(p.passengerCar - 1);
-			if (!car || !car->inArea(world::area()) || car->hidden || !vehmdl::ready(car->model)) continue;
-			float seat[3];
-			if (!passengerAnchor(*vehmdl::get(car->model), p.seat, p.atDoor, seat)) continue;
+		if (car) {
 			s32 attached[12];
 			veh::attachMatrix(*car, seat, v.originX, v.originY, v.originZ, attached);
 			gx::gxMultiply43(&MATRIX_MULT4x3, attached);
@@ -2632,11 +2633,20 @@ void draw(const View& v, const Visible& visible) {
 			drawn++;
 			continue;
 		}
-		glTranslatef(p.x - v.originX, p.z - v.originZ + m.lift, -(p.y - v.originY));
-		glRotatef(p.heading * 57.2958f, 0.0f, 1.0f, 0.0f);
-		if (p.actorState && p.actorState->tiltY) glRotatef(-p.actorState->tiltY,0,0,1);
-		if (p.actorState && p.actorState->tiltX) glRotatef(p.actorState->tiltX,1,0,0);
-		glRotatef(-90.0f, 1.0f, 0.0f, 0.0f);
+		const float x = p.x - v.originX, y = p.z - v.originZ, z = -(p.y - v.originY);
+		const float degrees = p.heading * 57.2958f;
+		const int angle = (int)(degrees * DEGREES_IN_CIRCLE / 360.0);
+		const int32_t sn = sinLerp(angle), cs = cosLerp(angle);
+		const int32_t translation[] = {floattof32(x), floattof32(y + m.lift), floattof32(z)};
+		if (p.actorState && (p.actorState->tiltY || p.actorState->tiltX)) {
+			glTranslatef32(translation[0], translation[1], translation[2]);
+			gx::gxAxisRotation(&MATRIX_MULT3x3, 1, sn, cs);
+			if (p.actorState->tiltY) glRotatef(-p.actorState->tiltY,0,0,1);
+			if (p.actorState->tiltX) glRotatef(p.actorState->tiltX,1,0,0);
+			gx::gxAxisRotation(&MATRIX_MULT3x3, 0, -4096, 0);
+		} else {
+			gxPedMatrix(&MATRIX_MULT4x3, sn, cs, translation);
+		}
 		MATRIX_STORE = pedmodel::SLOT_ENTITY;
 		pedmodel::draw(m, p.world, p.actorState ? p.actorState->opacity() : 31);
 #ifdef GTASADS_PREDICTTEST
@@ -2655,7 +2665,7 @@ void draw(const View& v, const Visible& visible) {
 		}
 		// Ground contact shadow under NPC
 		MATRIX_RESTORE = pedmodel::SLOT_VIEW;
-		weaponmodel::drawShadow(p.x - v.originX, p.z - v.originZ, -(p.y - v.originY), 0.45f, 0.45f, p.heading);
+		weaponmodel::drawShadow(x, y, z, 0.45f, 0.45f, p.heading);
 		polys += est;
 		drawn++;
 	}

@@ -7,6 +7,14 @@ struct ColLeafStack {
 };
 
 extern "C" {
+uint64_t colNextInRange(const void* first, unsigned count, const void* models, const int32_t* focus);
+void colBuildNear(void* near, const void* instance, const void* model);
+int32_t colBoxExit(const void* box, const int32_t* centre, int32_t* direction);
+void colSegmentBounds(const int32_t*, const int32_t*, int32_t*, int32_t*);
+int colSkipBoxes(const void*, int, const int32_t*, const int32_t*);
+int colSkipSpheres(const void*, int, const int32_t*, const int32_t*);
+int colSkipFocus(const void*, int, const int32_t*, const int32_t*);
+int colSkipBuildings(const void*, int, const int32_t*, const int32_t*);
 uint32_t colNearMask(const void* near, unsigned count, const int32_t* lo, const int32_t* hi);
 uint32_t colNextLeaf(const void* nodes, const int32_t* lo, const int32_t* hi, ColLeafStack* stack);
 void colRayCu(const float* a, const float* b, int32_t* wa, int32_t* wb);

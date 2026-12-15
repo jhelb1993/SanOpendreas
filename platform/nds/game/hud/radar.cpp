@@ -586,6 +586,13 @@ static void drawMap() {
 	const int dU = (int)(((s64)dwx * texPerUnit) >> 16);
 	const int dV = (int)(((s64)-dwy * texPerUnit) >> 16);
 
+#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+	static_assert(subfb::STRIDE == 256 && offsetof(RadarMarch, row) == 40);
+	const RadarMarch march{pxQ, pyQ, kQ, c, s, int(texPerUnit), dU, dV,
+	                       mip ? (const void*)s_mip : (const void*)s_full, s_sea,
+	                       mip ? radarRow32 : radarRow64};
+	radarDisc(fb + (CY - R) * subfb::STRIDE + CX, disc.half, &march, R);
+#else
 	for (int j = CY - R; j <= CY + R; j++) {
 		const int half = disc.half[j < CY ? CY - j : j - CY];
 		const int xs = CX - half;
@@ -599,6 +606,7 @@ static void drawMap() {
 		if (mip) drawRow<5>(dst, 2 * half + 1, U, V, dU, dV);
 		else drawRow<6>(dst, 2 * half + 1, U, V, dU, dV);
 	}
+#endif
 
 #endif
 	// rim: dark outline + inner shadow, like the PC radardisc border
@@ -699,10 +707,9 @@ void drawFullPoints(int left, int top, int size) {
 
 // world -> radar space (TransformRealWorldPointToRadarSpace):
 // u = offset . right = c*ox + s*oy; v = offset . forward = -s*ox + c*oy
-static void worldToRadar(float wx, float wy, float& u, float& v) {
+static void worldToRadar(float wx, float wy, float& u, float& v, float c, float s) {
 	const player::State& p = player::g;
 	const float ox = wx - p.x, oy = wy - p.y;
-	const float c = cosf(p.heading), s = sinf(p.heading);
 	u = (ox * c + oy * s) / s_range;
 	v = (-ox * s + oy * c) / s_range;
 }
@@ -719,16 +726,15 @@ static void drawSprite(const subfb::Sprite& s, float u, float v, float clamp_r) 
 	subfb::blit(s, x, y);
 }
 
-static void drawBlips() {
+static void drawBlips(float c, float s) {
 	const auto& war=scm_host::rules().war;
 	if (war.visible() && !world::area()) {
 		float u,v;
-		worldToRadar(war.local.x,war.local.y,u,v);
+		worldToRadar(war.local.x,war.local.y,u,v,c,s);
 		const int r=(int)(45.f*R/s_range);
 		const float limit=(R-r-1)/(float)R;
 		if (u*u+v*v<=limit*limit) drawGangArea(CX+(int)(u*R),CY-(int)(v*R),r);
 	}
-	const float c = cosf(player::g.heading), s = sinf(player::g.heading);
 	const float k = R / s_range;
 	for (const auto& m : s_script.slots) {
 		float wx,wy;
@@ -747,7 +753,7 @@ static void drawBlips() {
 		const Blip& b = s_blips[i];
 		if (!b.on) continue;
 		float u, v;
-		worldToRadar((float)b.x, (float)b.y, u, v);
+		worldToRadar((float)b.x, (float)b.y, u, v, c, s);
 		const float d = u * u + v * v;
 		if (d > 1.0f) { const float m = sqrtf(d); u /= m; v /= m; }
 		if (b.spr.col) drawSprite(b.spr, u, v, -1);
@@ -759,25 +765,40 @@ static void drawBlips() {
 	}
 }
 
-static void drawPoints() {
+static void drawPoints(float c, float s) {
 	if (world::area() != 0) return;
-	const float c = cosf(player::g.heading), s = sinf(player::g.heading);
 	const float k = R / s_range, reach = s_range * (R - 9) / R;
 	// integer reject first: soft-float math over every map point added up
 	const int reachI = (int)reach, reach2 = reachI * reachI;
 	const int px = (int)player::g.x, py = (int)player::g.y;
 	const bool all = entryexits::unlocked();
+#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+	const int circle[] = {px, py, reachI};
+	const int transform[] = {int(player::g.x * 256), int(player::g.y * 256),
+	                         int(c * k * 65536), int(s * k * 65536)};
+#endif
 	for (int i = 0, n = pointCount(); i < n; i++) {
+#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+		if (i < s_pointCount) {
+			i += radarSkipPoints(s_points + i, s_pointCount - i, circle);
+			if (i == n) break;
+		}
+#endif
 		const auto p = mapPoint(i);
 		if (p.icon >= MAP_TYPE_COUNT - 2) continue;
 		const int ix = p.x - px, iy = p.y - py;
 		if (ix > reachI || ix < -reachI || iy > reachI || iy < -reachI || ix * ix + iy * iy >= reach2) continue;
 		if (!shopVisible(p) && !all && !missions::pointAllowed(p.x, p.y)) continue;
-		const float dx = p.x - player::g.x, dy = p.y - player::g.y;
 		const subfb::Sprite& icon = s_pointSprites[p.icon];
-		if (icon.col)
-			subfb::blit(icon, CX + (int)((dx * c + dy * s) * k) - icon.w / 2,
-			                CY - (int)((-dx * s + dy * c) * k) - icon.h / 2);
+		if (!icon.col) continue;
+#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+		const uint64_t uv = radarPoint(transform, p.x, p.y);
+		const int u = int32_t(uv), v = int32_t(uv >> 32);
+#else
+		const float dx = p.x - player::g.x, dy = p.y - player::g.y;
+		const int u = int((dx*c + dy*s)*k), v = int((-dx*s + dy*c)*k);
+#endif
+		subfb::blit(icon, CX + u - icon.w / 2, CY - v - icon.h / 2);
 	}
 }
 
@@ -794,13 +815,13 @@ void draw(bool showBlips) {
 	mapUs += timing::usSince(start);
 	++mapDraws;
 #endif
-	if (!scm_host::rules().stadium) drawPoints();
+	const float c = cosf(player::g.heading), s = sinf(player::g.heading);
+	if (!scm_host::rules().stadium) drawPoints(c, s);
 	// north indicator on the rim (world-north direction -> radar space)
 	if (s_north.col) {
-		const float c = cosf(player::g.heading), s = sinf(player::g.heading);
 		drawSprite(s_north, s * 0.88f, c * 0.88f, -1);
 	}
-	if (showBlips) drawBlips();
+	if (showBlips) drawBlips(c, s);
 	if (s_arrow.col) subfb::blit(s_arrow, CX - s_arrow.w / 2, CY - s_arrow.h / 2);
 	else subfb::circle(CX, CY, 3, rgb(255, 255, 255));
 }

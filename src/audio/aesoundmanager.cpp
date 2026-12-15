@@ -57,9 +57,14 @@ void init() {
 }
 
 unsigned volumeFromDb(float db) {
+#ifdef ARM9
+	static_assert(DB_MIN == -100 && DB_MAX == 12 && DB_STEPS == 449);
+	return audioDbGain(db, s_dbVol);
+#else
 	if (db <= (float)DB_MIN) return 0;
 	if (db >= (float)DB_MAX) return s_dbVol[DB_STEPS - 1];
 	return s_dbVol[(int)((db - DB_MIN) * 4.0f + 0.5f)];
+#endif
 }
 
 float distanceAttenuation(float dist) {
@@ -252,7 +257,11 @@ static void calculate(Sound& s, int headroom) {
 		if (d > 0.5f) pan += 56.0f * rx / (d > 1.0f ? d : 1.0f);
 	}
 	s.listenerVolume = vol;
+#ifdef ARM9
+	s.hwPan = audioPan(pan);
+#else
 	s.hwPan = (uint8_t)(pan < 0.0f ? 0.0f : pan > 127.0f ? 127.0f : pan);
+#endif
 }
 
 void service() {
@@ -350,6 +359,13 @@ void service() {
 		}
 	}
 	// sounds that did not even qualify (silent, delayed) give theirs up too
+#ifdef ARM9
+	static_assert(aehw::SFX_CHANNELS <= 16);
+	const unsigned channels = audioChannelMasks(s_chanSound, aehw::SFX_CHANNELS, mask, selected);
+	unsigned available = channels & 0xffff;
+	for (unsigned stop = channels >> 16; stop; stop &= stop - 1)
+		freeChannel(s_sounds[s_chanSound[__builtin_ctz(stop)]]);
+#else
 	uint32_t available = mask;
 	for (int c = 0; c < aehw::SFX_CHANNELS; c++) {
 		const int si = s_chanSound[c];
@@ -358,11 +374,16 @@ void service() {
 		if ((mask & (1u << c)) && (selected & (1u << si))) available &= ~(1u << c);
 		else freeChannel(s_sounds[si]);
 	}
+#endif
 
 	// mix limiter: the channel gains are summed and scaled down when they
 	// could clip the mixer together (gun fire, thunder over the rain);
 	// instant attack, ~0.5 dB per frame release
 	const float master = s_effectsDb + MIX_GAIN_DB;
+#ifdef ARM9
+	uint16_t raw[aehw::SFX_CHANNELS];
+	const uint32_t sum = audioMixGains(s_sounds, order, n, raw, master, s_paused, s_dbVol);
+#else
 	unsigned raw[aehw::SFX_CHANNELS];
 	uint32_t sum = 0;
 	for (int k = 0; k < n; k++) {
@@ -371,10 +392,10 @@ void service() {
 		raw[k] = silent ? 0 : volumeFromDb(s.listenerVolume + master);
 		sum += raw[k];
 	}
+#endif
 	const uint32_t want = sum > LIMIT_SUM ? LIMIT_SUM * 4096u / sum : 4096u;
 	s_limitGain = want < s_limitGain ? want : (s_limitGain * 4337u >> 12) < want ? s_limitGain * 4337u >> 12 : want;
 	if (s_limitGain < s_stats.minGain) s_stats.minGain = (uint16_t)s_limitGain;
-	uint8_t physical = 0, active = 0;
 	for (int k = 0; k < n; k++) {
 		Sound& s = s_sounds[order[k]];
 		const aehw::Sample* smp = aebank::sample(s.entry);
@@ -404,12 +425,19 @@ void service() {
 		// pan moves in small steps as the camera turns: only send real changes
 		if (s.hwPan > s.sentPan + 1 || s.hwPan + 1 < s.sentPan) { aehw::setPan(s.channel, s.hwPan); s.sentPan = s.hwPan; }
 	}
+#ifdef ARM9
+	const unsigned counts = audioVoiceCounts(s_sounds, AUDIO_SOUNDS);
+	s_stats.active = uint8_t(counts);
+	s_stats.physical = uint8_t(counts >> 8);
+#else
+	uint8_t physical = 0, active = 0;
 	for (const Sound& s : s_sounds) {
 		active += s.active;
 		physical += s.active && s.channel >= 0;
 	}
 	s_stats.active = active;
 	s_stats.physical = physical;
+#endif
 	s_stats.serviceUs = timing::usSince(t0);
 }
 

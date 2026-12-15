@@ -382,6 +382,11 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   for a player-only interior fill. Night and infrared vision take precedence.
   Timecycle boxes, underwater and tunnel sets and post-FX remain open.
 - **Sky** (`render/sky.*`):
+  - `backend/camera_math.S` expands libnds Q12 yaw and pitch samples for
+    the renderer and builds right, up and forward vectors using exact Q24
+    products. Sky sprites and weather use the final render angles in GL
+    axes, including scripted effects. The listener uses chase angles in SA
+    axes. Player-relative GL translation truncates to signed 20.12.
   - Constant-depth projection trick: z row = -k * z_eye, w = -z_eye, so every vertex has
     z/w = k (4095/4096 for sky polys, 4094/4096 for sprites): behind all world geometry
     (anything nearer than ~160 m), in front of the clear plane, never far-clipped. Geometry is
@@ -420,6 +425,11 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 - Locomotion details: `pedmove.*` (blend = |stick|/60, idle/walk/run/sprint weights,
   phase-synced cycles, run_stop/R). Anim clips: `animstore` streams per clip from DANM v2
   blocks, refcounted, LRU over `budget::ANIM_CACHE_BYTES`; 27 on-foot clips are pinned (~100 KB).
+- ARM9 `backend/ped_movement.S` applies the shortest-arc turn limit and
+  advances the seven clip weights for CJ and NPCs. Equal weights skip
+  soft-float arithmetic. The returned mask retains the 0.01 clip threshold.
+  The first maximum of walk, run and sprint leads synchronization when its
+  weight exceeds 0.05 and another cycle is active. PC uses scalar arithmetic.
 - CJ assembly follows CClothesBuilder: torso clothing dff is the whole torso (+arms/neck),
   textured with player_torso + clothing composite (PlaceTextureOnTopOfTexture); hands share it.
   Outfit presets `cj::setOutfit`, fat/muscle scale bones and pick the motion group.
@@ -2125,6 +2135,15 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   `worldInFrustum`. It returns UINT32_MAX for rejection or
   squared distance with bit 31 set for off-screen candidates. Cached and moving
   scans still evaluate linked model readiness against the live slot table.
+  The sector iterator in `world_visibility.S` calls this test until the next
+  surviving instance, returning its address and tagged distance in r0/r1.
+  The filter excludes moving gates, counts hidden details and optionally
+  skips resident slots for prefetch. Garage door position checks stay in C++.
+  The same file computes the admission key and sort band and maintains the
+  bounded visible array, retaining the earlier candidate on equal scores.
+  `world_prefetch.S` projects Q4 motion for the turn-around margin, future
+  distance and travel corridor. Its slot iterator counts reads on the way
+  to each pending load. The caller counts that load after processing it.
   Each camera axis occupies four halfwords
   so the first two components load as one word. Shifted model centers use 32-bit
   products because their offsets can exceed the signed halfword range.
@@ -2225,8 +2244,12 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   scale, door flag, triangle count, texture names and dimensions, patch offsets, a local
   dictionary of FIFO words, packed indices and a model-seeded checksum. Each packed word
   contains four 8-bit, three 10-bit or two 16-bit indices, depending on dictionary size.
-  `worldExpandGx` in `world_gx.S` checks indices and expands directly into the resident list
-  or uses the existing scratch and segmented DMA path. The loader patches texture and palette
+  In `world_gx.S`, `worldGxChecksum` reads eight words at a time and folds each rotate
+  into the XOR. `worldExpandGx` validates all indices in each full group before loading
+  dictionary words and writing them together. The scalar tail ignores padding. Output goes
+  to the resident list or the existing scratch and segmented DMA path. For texture lookup,
+  `worldTextureIndex` scans four hashes per group and checks dictionary ID and slot state
+  in order on a candidate hit. The loader patches texture and palette
   addresses after upload. Missing entries use DMDL. A bad record disables new cache lookups
   for the session and releases the failed slot for retry. The DEBUG HUD marker reports
   completed and rejected cached lists. Run `python tools/tests/world_gx_check.py nitrofs`
@@ -2364,10 +2387,12 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   recent visibility and projected size. HD models get a small priority over LODs
   within each band; each band draws HD first, then draws LOD only if its matching
   instance was not drawn (e.g. the HD was skipped by the polygon budget).
-  After admission, `worldSortVisible` in `world_render.S` prefixes each 18-bit
-  priority with the distance band and HD/LOD pass. Ground has its own leading
-  band and draw-last script props have the final band. An in-place Shell sort
-  lets one forward traversal handle all passes without a scratch array.
+  `worldVisibilityRank` packs the 18-bit priority and four-bit distance
+  band (including the HD/LOD pass) before admission. The three instance flags
+  occupy bits 29..31. When full, admission compares only bits 0..17.
+  `worldSortVisible` in `world_render.S` ignores the flags and moves both
+  words of each entry together during the in-place Shell sort. Ground has
+  its own leading band and draw-last script props have the final band.
   Equal priorities have no guaranteed order. `worldPolygonLimit` computes
   the inclusive polygon count limit for both the hardware read and admission.
   Previously drawn instances retain an extra 8 m of band
@@ -2386,13 +2411,19 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   still drop a previously drawn instance when the fixed 2048-polygon hardware limit is
   reached. The map draws before peds so a changing ped count does not change its
   polygon allowance. Peds use the remaining polygon RAM. The scan copies
-  previous visibility from a single 1024-entry pointer table in RAM into each
-  12-byte Vis entry. Only then does draw clear and repopulate the table.
-  The 384 visible entries use 4608 bytes on DS. A separate generation-tagged
+  previous visibility from a 512-entry pointer table into each 8-byte Vis
+  entry. Draw then clears and repopulates the table. At most 384 entries
+  are inserted, so linear probing always finds an empty slot on a miss.
+  The 384 visible entries use 3072 bytes on DS. Only ready instances enter
+  the array and no streaming runs between selection and submission, so draw
+  resolves the slot from the model index. A separate generation-tagged
   hash retains the exact HD model and XYZ for LOD coverage.
   `world_lod.S` keeps the pointer lookup and insertion routines in ITCM.
   `worldSubmitMatrix` sends 12 words to MATRIX_MULT4x3 for static instances
-  and fallback road patches. Moving doors retain the rotated basis path.
+  and fallback road patches. `model_transform.S` applies hinge rotation before
+  scaling moving doors and computes wide sphere distances with signed 64-bit
+  accumulation. `gx_submission.S` selects the first world block and submits
+  pedestrian segments in palette/list order, including remapped skeletons.
   `gxSubmitLists` in `gx_pack.S` handles contiguous and segmented lists.
   A segmented stream uses one ARM call for the chain. Each nonempty block
   waits for all four DMA channels to be idle, then for DMA0 to complete
@@ -2491,6 +2522,18 @@ CCollision / CColStore / CWorld::ProcessLineOfSight reduced to an on-foot player
   fraction and triangle tests. `colSphereNear` scans contiguous instances and `colSphereFocus`
   scans the vehicle's pointer list. Both stop at the first overlapping box so the next search
   uses the centre after push-out and preserves contact order.
+  ARM9 `collision_gather.S` filters sector instances in order using the
+  model index and Q4 distance before checking detail visibility and gates.
+  It rejects missing records and distances at or beyond the streaming radius.
+  For resident models it converts GL basis rows to SA coordinates and builds
+  the world AABB from the rotated centre and absolute half extents. Signed
+  box midpoints round toward zero. Inside a box the first nearest face wins
+  ties, testing the negative side before the positive side on each axis.
+  ARM9 `collision_batch.S` forms inclusive segment bounds, skips non-overlapping
+  runs of 16-byte boxes and 12-byte spheres, and filters building-only queries
+  and focused vehicle rays. The skip count stops at the first candidate so
+  narrow-phase contacts still run in model order. A single focused instance
+  uses the existing direct overlap test.
 - **Player** (`player.cpp collide()` after every step): the three ms_colModelPed1 spheres
   (0.35 m at feet + 0.8/1.2/1.6) push CJ out of walls; feet follow the highest floor from
   `STEP_UP` 0.5 above down to `SNAP_DOWN` 0.4 below (steps up eased); deeper = fall
@@ -2756,6 +2799,12 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   step so road paging cannot leave stale pointers. A missing next node disables
   look-ahead. Drivers brake and retain their seats when a current link is
   unavailable, retrying the route as roads stream back in. Only distances from 3 to 12 m need the blend calculation.
+  ARM9 `vehicle_route.S` checks squared link length and grade in eighths
+  of a metre with a 64-bit accumulator. It also expands Q3 node coordinates
+  and inserts distance/index pairs in stable order. `traffic_ai.S` uses
+  the finite binary32 representation to compare magnitudes, clamp steering
+  and limit speed changes. Its gap thresholds assume stops at 3, 4, 6 or
+  7 metres. Keep the thresholds and the CCarCtrl driving modes in sync.
   NPC skid audio requires actual wheel slip, not merely a transient wheel state. A driver car
   despawns after 120 frames offscreen and >48 m away (or beyond 80 m); unseen
   new spawns beyond 22 m are recycled after 180 frames outside the view. Empty, unclaimed cars
@@ -2764,6 +2813,19 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   civilian ped model and samples `CAR_sit` / `CAR_Lsit` once during loading. `peds::draw` draws that skinned
   model at the vehicle's `ped_frontseat` dummy with `veh::attachMatrix` for up to two visible drivers within
   20 m, charged against the ped polygon budget. No pose evaluation or new model streaming occurs per frame.
+  `vehicle_render.S` writes body matrices directly to MATRIX_MULT4x3 for
+  full vehicles, traffic LODs and debris. It converts the published binary32
+  axes to Q12 and subtracts the view origin before truncating translations.
+  Car wheels use packed Q12 sine/cosine pairs and the runtime model's Q24
+  scale (0.5 to 2). A negative scale argument selects the burst tyre's 3/4
+  vertical scale. Products truncate once at GX precision, so a coefficient
+  can differ by one Q12 unit from intermediate binary32 rounding. Wheel
+  translations still use the suspension, hydraulic lift and cutscene paths.
+  `gxVehicleParts` filters up to 40 parts into a temporary byte-index
+  array in model order. It selects optional parts, rotor speed variants
+  and damage meshes before matrix submission. The wheel mesh still follows
+  the separate wheel path. Mirrored lamp pairs reuse all nine transform
+  products and preserve the addition order of the individual transforms.
   Beyond 20 m from the camera, ambient traffic uses 15 untextured quads derived from
   vehicle bounds, wheel positions and paint colour. The asset pack omits `*_vlo`.
   This leaves polygon RAM for the map. Player, scripted and cutscene cars keep their full models.
@@ -3030,7 +3092,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   a 12×12 pointer table with RGB15 texels at offset zero in each tile.
   Unsigned local coordinates detect tile exits in either direction. Missing
   tiles use the sea color. Host builds and `GTASADS_RADAR_CPP` use C++.
-  The affine radar experiment  models a
+  `radar_transform.S` computes the 101 row origins and dispatches the ITCM
+  row routines with Q12 coordinates. It scans packed six-byte MapPoint
+  records before visiting dynamic garages. Visible map icons use a Q8
+  centre and Q16 scaled axes, so an icon can round to the adjacent pixel
+  at a boundary. Blips and the north arrow share one heading calculation.
+  The affine radar experiment models a
   128×128 sub BG2 in the unused 32 KiB after the visible BG3 rows. A single
   matrix changes sampling at tile and color boundaries. The game keeps BG3
   as the sole HUD bitmap and blends icons over the map in RAM.
@@ -3264,6 +3331,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   delay. Pool full -> the quietest one-shot is stolen. Mix: effects fader (menu SFX volume) +
   `MIX_GAIN_DB` 12 + a sum-of-gains limiter (gun fire). Paused (pause menu): non-UNPAUSABLE
   sounds go silent.
+  `backend/audio_mix.S` builds free and stop masks for the 14 hardware channels,
+  clamps pan, accumulates the quarter-dB table gains in playback order and
+  counts active and physical voices. The temporary 11-bit gains occupy 28
+  bytes. The C++ service still applies the limiter and updates hardware.
+  The effects and music faders recalculate dB only when their integer
+  levels change, including scripted fades.
 - **Listener**: `audio::service` builds it from the chase camera (SA axes) every frame;
   GetPositionRelativeToCamera's 0.5 m forward offset.
 - **Entities**: `aepedaudio` (HandleFootstepEvent by surface from `data/surfaud.dat` -> FEET
@@ -3548,6 +3621,11 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   It holds each local row in registers and shifts every signed 64-bit product
   separately by 12 before summing, preserving the C++ result for negative
   fractions. Output must be distinct from both inputs. PC keeps the C++ path.
+- `ped_skinning.S` handles the general ARM9 multi-clip blend. It uses the
+  first positive-weight quaternion as the reference, accumulates signed
+  64-bit translations, and applies the shared reciprocal with a 36-bit
+  shift. Single clips and normalized pairs retain the faster pose path.
+  The same file resolves pedestrian list addresses for light colour patches.
 - Both paths in `anim::blendWorld` use `platform/nds/backend/anim_rotation.S`
   on ARM9. The ITCM routine keeps a quaternion in registers from the two
   Newton steps through the rotation matrix. It checks that all four inputs
@@ -3646,8 +3724,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   ascending slot order under the original time and byte limits.
 - `lighting.S` patches RGB555 actor tints and vehicle DIF_AMB words.
   Each batch returns a bit mask so the caller flushes changed words before
-  list DMA. Smoke, flames, lights and headlight pools share a quad emitter
-  that writes one texture coordinate and two vertex words per corner.
+  list DMA. Smoke, flames and light sprites use `gxSpriteQuad`.
+  Ground shadows and headlight pools use `gxGroundQuad`, which takes two
+  packed XZ corners and generates the opposite two directly in registers.
+  Both emit one texture coordinate and two vertex words per corner.
   The linked tests compare colour channels, changed-word masks and the
   exact sequence of register writes, including halfword-aligned vertices.
 - `gx_pack.S` writes one- and two-parameter commands and paired
@@ -3702,8 +3782,16 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   camera update. `pedCull` projects Q6 deltas onto those axes. The original
   float tests decide visibility within half a metre of the nearest plane,
   for radii outside [0, 8) and when any displacement exceeds 128 m.
-  `ped_render.S` inserts finite nonnegative distances in stable order and
-  selects the pose update interval at 10, 20 and 30 m. `pedAnimWeights`
+  `ped_render.S` sorts squared distances stably and compares them with
+  100, 400 and 900 square metres to schedule poses without a square root.
+  Dragged actors retain zero priority distance. Driver distance rejection
+  precedes the frustum test, and passenger seats are checked before pose
+  evaluation. For upright pedestrians `gxPedMatrix` combines heading,
+  the fixed -90 degree X rotation and translation in a single 4x3 upload.
+  Scripted tilts still run between heading and the X rotation.
+  `animCopyBindRun` in `ped_skinning.S` copies contiguous runs of missing
+  tracks from the bind quaternions and local translations. It stops at the
+  first animated node or the end of the skeleton. `pedAnimWeights`
   scans four slots in order, packs active Q12 weights and returns the
   slot mask and count. Ped pose evaluation allocates one scratch Local
   array per active slot (28 bytes per bone per clip). A full-weight
@@ -3712,12 +3800,23 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   impulses, integration and rest checks in ITCM. The forward transform
   rounds each product, the inverse transform rounds each complete dot
   product, and the position integrator uses signed 64-bit additions.
+- `vehicle_collision.S` builds the swept bounds from the Q24 body radius,
+  absolute motion components and one metre of padding. It keeps 64-bit
+  carries until conversion to collision units. The body response applies
+  90% of each displacement to the world position before testing the next
+  sphere and returns the relative contact point for impulse calculations.
 - `vehicle_contacts.S` checks signed 64-bit position deltas, cached
   wheel planes and Q16 wheel intersections. For each vehicle pair the
   second car's rotated sphere centres occupy up to 120 bytes on the stack.
   The inner loop reuses these centres and recomputes the relative position
-  after each response. Q48 sphere comparisons include tangency for script
-  queries and require overlap for physical response. `collision_math.S`
+  after each response. `vehPairBounds` rejects physical pairs outside
+  the smaller of the axis limit and combined radius before testing the
+  squared distance. The sphere scans reject separated X/Y intervals
+  before computing Q48 distances. Script queries include tangency and
+  physical response requires overlap. Mass ratios and rotated centres of
+  mass are computed once on first contact. `vehPairSeparate` rounds
+  each Q24 displacement separately and updates both world positions
+  and their delta before continuing the scan. `collision_math.S`
   also projects sphere centres onto triangle planes and computes full
   64-bit squared distances for edge selection and push-out.
 - `stream_queue.S` maintains the stable eight-entry request queues for

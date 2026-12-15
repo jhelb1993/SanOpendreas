@@ -389,12 +389,8 @@ void drawShadow(float x, float y, float z, float halfW, float halfL, float headi
 	// Opposite corners are negatives. Fold the 4x matrix scale into Q12.
 	const int ax = (int)((rx + fx) * 1024.f), az = (int)((rz + fz) * 1024.f);
 	const int bx = (int)((rx - fx) * 1024.f), bz = (int)((rz - fz) * 1024.f);
-	const v16 corners[4][3] = {
-		{(v16)-ax, 0, (v16)-az}, {(v16)bx, 0, (v16)bz},
-		{(v16)ax, 0, (v16)az}, {(v16)-bx, 0, (v16)-bz}
-	};
 	glBegin(GL_QUADS);
-	gxSpriteQuad(&GFX_TEX_COORD, corners, tw, th);
+	gx::groundQuad(-ax, -az, bx, bz, tw, th);
 	glEnd();
 	glBindTexture(GL_TEXTURE_2D, 0);
 	glPopMatrix(1);

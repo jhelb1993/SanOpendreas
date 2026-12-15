@@ -70,6 +70,10 @@ static_assert(offsetof(Car, fwd) == offsetof(Car, right) + 12 &&
               offsetof(Car, up) == offsetof(Car, right) + 24 &&
               offsetof(Car, turn) == offsetof(Car, move) + 12);
 extern "C" {
+void vehSweptBounds(const fx::wp*, const V*, q, int32_t*);
+void vehBodyCorrection(fx::wp*, const V*, const V*, q, const V*, V*, V*);
+bool vehPairBounds(const fx::wp*, const fx::wp*, q, V*, q);
+void vehPairSeparate(fx::wp*, fx::wp*, V*, const V*, q, q);
 bool vehPairDelta(const fx::wp*, const fx::wp*, q, V*);
 int vehSphereTouch(const V*, q, const V*, const q*, int);
 int vehSphereOverlap(const V*, q, const V*, const q*, int);
@@ -927,9 +931,9 @@ static void collideWorld(Car& c) {
 		const V D = n;
 		if (!normalise(n)) return;
 		hitAny = true;
-		const V push = D * F(0.9);
-		for (int k = 0; k < 3; k++) c.pos[k] += push[k];
-		const V p = rel - n * c.sphR[s] - push;
+		static_assert(F(0.9) == 15099494);
+		V push, p;
+		vehBodyCorrection(c.pos, &D, &n, c.sphR[s], &rel, &push, &p);
 		const V vp = speedAt(c, p, cw);
 		const q vn = dot(vp, n);
 		if (vn >= 0) return;
@@ -1103,8 +1107,7 @@ void physPair(Car& A, Car& B) {
 	const q reach = A.radius + B.radius;
 	const q limit = rail ? reach : F(12);
 	V dAB;
-	if (!vehPairDelta(A.pos, B.pos, limit, &dAB)) return;
-	if (fx::dot48(dAB, dAB) > (int64_t)reach * reach) return;
+	if (!vehPairBounds(A.pos, B.pos, fx::min(limit, reach), &dAB, reach)) return;
 	// Most traffic pairs are already disjoint. Query CJ's range only
 	// for overlapping bounds, after any earlier pair moved either car.
 	if ((A.v.asleep || !inRange(A.v)) && (B.v.asleep || !inRange(B.v))) return;
@@ -1113,17 +1116,27 @@ void physPair(Car& A, Car& B) {
 		else if (B.v.cls != CLS_TRAIN) collideTrain(B, A, -dAB);
 		return;
 	}
-	// SET_CAR_HEAVY affects contact response without changing handling.cfg.
-	const float ma = A.h.mass * (A.v.heavy ? 2.f : 1.f);
-	const float mb = B.h.mass * (B.v.heavy ? 2.f : 1.f);
-	float rab = ma / mb;
-	rab = rab < 1.0f / 64.0f ? 1.0f / 64.0f : rab > 64.0f ? 64.0f : rab;
-	const q rAB = fx::fromFloat(rab), rBA = fx::fromFloat(1.0f / rab), ta = fx::fromFloat(mb / (ma + mb));
-	const V cwA = rot(A, A.com), cwB = rot(B, B.com);
+	// Bounding spheres can overlap without any body contact. Delay the
+	// soft-float mass ratios and centre transforms until the first response.
+	bool prepared = false;
+	q rAB = 0, rBA = 0, ta = 0;
+	V cwA{}, cwB{};
 	auto resolve = [&](V n, q depth, V pa) {
-		const V pa_ = n * mul(depth, ta), pb_ = n * (depth - mul(depth, ta));
-		for (int q3 = 0; q3 < 3; q3++) { A.pos[q3] += pa_[q3]; B.pos[q3] -= pb_[q3]; }
-		dAB = dAB + pa_ + pb_;
+		if (!prepared) {
+			// SET_CAR_HEAVY affects contact response without changing handling.cfg.
+			const float ma = A.h.mass * (A.v.heavy ? 2.f : 1.f);
+			const float mb = B.h.mass * (B.v.heavy ? 2.f : 1.f);
+			float rab = ma / mb;
+			rab = rab < 1.0f / 64.0f ? 1.0f / 64.0f : rab > 64.0f ? 64.0f : rab;
+			rAB = fx::fromFloat(rab);
+			rBA = fx::fromFloat(1.0f / rab);
+			ta = fx::fromFloat(mb / (ma + mb));
+			cwA = rot(A, A.com);
+			cwB = rot(B, B.com);
+			prepared = true;
+		}
+		const q shareA = mul(depth, ta);
+		vehPairSeparate(A.pos, B.pos, &dAB, &n, shareA, depth - shareA);
 		const V pb = pa + dAB;
 		const V va = speedAt(A, pa, cwA), vb = speedAt(B, pb, cwB);
 		const q vn = dot(va - vb, n);
@@ -1511,13 +1524,9 @@ ITCM_CODE void physStep(Car& c) {
 	if (!v.engineOn) c.gas = 0;
 	// broad phase once for the whole step: the box swept by the body this step
 	{
-		int32_t lo[3], hi[3];
-		const q r = c.radius + fx::abs(c.move.x) + fx::abs(c.move.y) + fx::abs(c.move.z) + F(1.0);
-		for (int k = 0; k < 3; k++) {
-			lo[k] = (int32_t)((c.pos[k] - r) >> 17);
-			hi[k] = (int32_t)((c.pos[k] + r) >> 17);
-		}
-		col::focus(lo, hi, int(&c - g_cars));
+		int32_t bounds[6];
+		vehSweptBounds(c.pos, &c.move, c.radius, bounds);
+		col::focus(bounds, bounds + 3, int(&c - g_cars));
 	}
 	// CPhysical::ApplyGravity
 	c.move.z -= mul(GRAVITY, TS);

@@ -673,7 +673,7 @@ static bool finishLoad(Model& m) {
 	}
 	for (int k = 0; k < 2; k++) {
 		float s = wheelGeomR > 0.05f ? m.wheelRadius[k] / wheelGeomR : 1.0f;
-		m.wheelScale[k] = s < 0.5f ? 0.5f : s > 2.0f ? 2.0f : s;
+		m.wheelScaleQ24[k] = (int32_t)((s < 0.5f ? 0.5f : s > 2.0f ? 2.0f : s) * 16777216.0f);
 	}
 	if (m.bmin[0] > m.bmax[0])
 		for (int k = 0; k < 3; k++) { m.bmin[k] = -1.0f; m.bmax[k] = 1.0f; }

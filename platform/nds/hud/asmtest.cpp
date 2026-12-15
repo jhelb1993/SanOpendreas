@@ -239,7 +239,7 @@ __attribute__((noipa)) static unsigned sortPeds(peds::Visible::Entry* entries, c
 		if (Filter) pedVisibleInsert(entries, i, i, distances[i]);
 		else {
 			int k = i;
-			while (k && entries[k-1].d > distances[i]) {
+			while (k && entries[k-1].distanceSquared > distances[i]) {
 				entries[k] = entries[k-1];
 				--k;
 			}
@@ -248,8 +248,8 @@ __attribute__((noipa)) static unsigned sortPeds(peds::Visible::Entry* entries, c
 	}
 	unsigned rates = 0;
 	for (int i = 0; i < 12; ++i) {
-		const float d = entries[i].d;
-		rates += Filter ? pedPoseRate(d) : d < 10 ? 1 : d < 20 ? 2 : d < 30 ? 3 : 4;
+		const float d = entries[i].distanceSquared;
+		rates += Filter ? pedPoseRateSquared(d) : d < 100 ? 1 : d < 400 ? 2 : d < 900 ? 3 : 4;
 	}
 	return rates;
 }
@@ -344,7 +344,7 @@ static void proximityTest(FILE* out) {
 	cppTime = ticks128([&] { ref = cameraScan<false>(p, axes, 1.2f); });
 	armTime = ticks128([&] { test = cameraScan<true>(p, axes, 1.2f); });
 	fprintf(out, "pedCull ticks128=%lu/%lu mask=%u/%u\n", cppTime, armTime, ref, test);
-	const float distances[] = {32,10,4,9,3,7,30,9,20,3,0,15};
+	const float distances[] = {1024,100,16,81,9,49,900,81,400,9,0,225};
 	peds::Visible::Entry a[12], b[12];
 	cppTime = ticks128([&] { ref = sortPeds<false>(a, distances); });
 	armTime = ticks128([&] { test = sortPeds<true>(b, distances); });
