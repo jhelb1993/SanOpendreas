@@ -35,6 +35,38 @@ void ListBuilder::cmd(u8 id, u32 a, u32 b) {
 	}
 }
 
+void VertexState::emitPrelit(ListBuilder& dl, s32 a, s32 b, s32 c, bool textured, u32 uv,
+                             u32 colour, u32& lastColour) {
+	u32 pair;
+	const u8 vertex = encode(a, b, c, pair);
+	const bool changed = colour != lastColour;
+	const int commands = 1 + int(textured) + 2 * int(changed);
+	// At most four commands, hence at most one new header, even on a split.
+	const u32 words = commands + (vertex == CMD_VTX_16) + (dl.m_slot + commands > 4);
+	if (dl.m_overflow || dl.m_n + words > dl.m_cap) {
+		dl.m_overflow = true;
+		return;
+	}
+	auto push = [&](u8 id, u32 value) {
+		if (dl.m_slot == 4) {
+			dl.m_hdr = dl.m_n++;
+			dl.m_buf[dl.m_hdr] = id;
+			dl.m_slot = 1;
+		} else {
+			dl.m_buf[dl.m_hdr] |= (u32)id << (8 * dl.m_slot++);
+		}
+		dl.m_buf[dl.m_n++] = value;
+	};
+	if (textured) push(CMD_TEXCOORD, uv);
+	if (changed) {
+		push(CMD_DIF_AMB, colour << 16);
+		push(CMD_NORMAL, 0x1FFu << 10);
+		lastColour = colour;
+	}
+	push(vertex, pair);
+	if (vertex == CMD_VTX_16) dl.m_buf[dl.m_n++] = (u16)c;
+}
+
 u32 ListBuilder::finish() {
 	if (m_overflow) return 0;
 	m_buf[0] = m_n - 1;

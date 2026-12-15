@@ -24,6 +24,7 @@ public:
 
 	bool owns(const void* p) const { return p >= m_base && p < m_end; }
 	size_t usable(const void* p) const;
+	size_t reclaimable(const void* p) const;
 	uint8_t tagOf(const void* p) const;
 
 	size_t capacity() const { return m_capacity; }

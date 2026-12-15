@@ -43,6 +43,8 @@ struct Want { uint16_t model; int32_t key; };
 static ModelIndex* s_index;
 static Ref* s_refs;
 static int s_numModels;
+static uint16_t s_resident = UINT16_MAX;
+static bool s_drivingWindow;
 static Near s_near[COL_NEAR_MAX];
 static int s_numNear;
 static Want s_want[MAX_WANTS];
@@ -439,13 +441,12 @@ bool sphereContact(const float c[3], float r, float out[3], uint8_t& surface) {
 // Streaming (CColStore, per model instead of per area)
 // ----------------------------------------------------------------------------
 static void addWant(uint16_t model, int32_t key) {
-	for (int i = 0; i < s_numWant; i++)
-		if (s_want[i].model == model) {
-			if (key < s_want[i].key) s_want[i].key = key;
-			return;
-		}
-	int pos = s_numWant;
-	if (pos == MAX_WANTS) {
+	int pos = 0;
+	while (pos < s_numWant && s_want[pos].model != model) ++pos;
+	if (pos < s_numWant) {
+		// A nearer instance of a shared model must move ahead of prefetches.
+		if (key >= s_want[pos].key) return;
+	} else if (pos == MAX_WANTS) {
 		if (key >= s_want[MAX_WANTS - 1].key) return;
 		pos = MAX_WANTS - 1;
 	} else {
@@ -458,13 +459,22 @@ static void addWant(uint16_t model, int32_t key) {
 	s_want[pos] = { model, key };
 }
 
-static bool evictOne() {
-	int best = -1;
-	for (int i = 0; i < s_numModels; i++)
-		if (s_refs[i].data && s_refs[i].lastUse + 2 * GATHER_FRAMES < s_frame &&
-		    (best < 0 || s_refs[i].lastUse < s_refs[best].lastUse))
-			best = i;
-	if (best < 0) return false;
+static bool evictOne(bool urgent) {
+	// Only linked records can be evicted. Keep the link to the oldest
+	// eligible entry so removal does not require a second traversal.
+	uint16_t* victim = nullptr;
+	// The current near list may span several frames. Never evict its records.
+	uint32_t oldest = urgent ? s_frame - s_gatherFrame : 2 * GATHER_FRAMES;
+	for (uint16_t* link = &s_resident; *link != UINT16_MAX; link = &s_index[*link].nextResident) {
+		const uint32_t age = s_frame - s_refs[*link].lastUse;
+		if (age > oldest) {
+			victim = link;
+			oldest = age;
+		}
+	}
+	if (!victim) return false;
+	const uint16_t best = *victim;
+	*victim = s_index[best].nextResident;
 	s_nearDirty = true;
 	s_bytes -= s_index[best].size;
 	mem::free(s_refs[best].data);
@@ -477,10 +487,13 @@ static bool load(uint16_t model, bool close) {
 	const ModelIndex& ix = s_index[model];
 	if (s_refs[model].data || !ix.offset) return true;
 	while (s_bytes + ix.size > COL_CACHE_BYTES)
-		if (!evictOne()) return false;
+		if (!evictOne(close)) return false;
 	Model* c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 	// Reclaim stale collision data before displacing visible geometry.
-	if (!c && evictOne()) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
+	while (!c && evictOne(close)) {
+		c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
+		if (!close) break;
+	}
 	// collision under CJ matters more than a far map model
 	if (!c && world::releaseRam(ix.size, close)) c = (Model*)mem::alloc(ix.size, mem::TAG_COL);
 	if (!c) {
@@ -492,6 +505,8 @@ static bool load(uint16_t model, bool close) {
 		s_index[model].offset = 0;   // broken record: never ask again
 		return true;
 	}
+	s_index[model].nextResident = s_resident;
+	s_resident = model;
 	s_refs[model] = { c, s_frame };
 	s_nearDirty = true;
 	s_bytes += ix.size;
@@ -505,31 +520,39 @@ static void gather(float x, float y, float z) {
 	s_numNear = 0;
 	s_numWant = 0;
 	uint16_t missing = 0;
+	// The car already leads the window by up to ten metres. Keep a
+	// tighter ring of speculative records on DS when travelling.
+	const int streamRange = s_drivingWindow ? 32 : STREAM_M;
 	const int ns = world::sectors(s_sv, WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity);
 	for (int si = 0; si < ns; si++) {
 		const world::SectorView& sv = s_sv[si];
 		const int32_t dx = sv.c[0] - p[0], dy = sv.c[1] - p[1], dz = sv.c[2] - p[2];
 		if (iabs(dx) > 0x4000 || iabs(dy) > 0x4000 || iabs(dz) > 0x4000) continue;
 		// sector reach is from the render radii: collision can stick out a bit
-		if ((int32_t)math_backend::squareRoot32(dx * dx + dy * dy + dz * dz) - sv.reach > (STREAM_M + 32) * 16) continue;
+		const int32_t limit = sv.reach + (streamRange + 32) * 16 + 1;
+		if (limit < 0x7000 && distanceSquared(dx, dy, dz) >= limit * limit) continue;
 		for (int i = 0; i < sv.count; i++) {
 			const world::Instance& in = sv.inst[i];
 			const ModelIndex& ix = s_index[in.model];
 			if (!ix.offset || !world::detailVisible(in.model)) continue;
 			const int32_t ex = (in.pos[0] >> 8) - p[0], ey = (in.pos[1] >> 8) - p[1], ez = (in.pos[2] >> 8) - p[2];
-			const int32_t reach = STREAM_M * 16 + ix.radius;
+			const int32_t reach = streamRange * 16 + ix.radius;
 			if (iabs(ex) > reach || iabs(ey) > reach || iabs(ez) > reach || reach > 0x6000) continue;
-			const int32_t d = (int32_t)math_backend::squareRoot32(ex * ex + ey * ey + ez * ez) - ix.radius;
-			if (d >= STREAM_M * 16 || (!sv.object && !world::collisionEnabled(in))) continue;
+			const int32_t d2 = distanceSquared(ex, ey, ez);
+			if (d2 >= reach * reach || (!sv.object && !world::collisionEnabled(in))) continue;
 			Ref& rf = s_refs[in.model];
-			const bool close = d < GATHER_M * 16;
+			const int32_t nearReach = GATHER_M * 16 + ix.radius;
+			const bool close = d2 < nearReach * nearReach;
+			if (rf.data) {
+				rf.lastUse = s_frame;
+				if (!close || s_numNear >= COL_NEAR_MAX) continue;
+			}
+			const int32_t d = (int32_t)math_backend::squareRoot32(d2) - ix.radius;
 			if (!rf.data) {
 				addWant(in.model, d);
 				missing += close;
 				continue;
 			}
-			rf.lastUse = s_frame;
-			if (!close || s_numNear >= COL_NEAR_MAX) continue;
 			Near& n = s_near[s_numNear++];
 			memcpy(n.pos, in.pos, sizeof n.pos);
 			for (int k = 0; k < 3; k++) {     // GL rows (x, z, -y) -> SA rows
@@ -564,14 +587,20 @@ static void stream(u32 budgetUs) {
 	const perf::Tick t0 = perf::ticks();
 	for (int i = 0; i < s_numWant; i++) {
 		// anything the player can touch right now loads even past the budget
-		if (perf::usSince(t0) >= budgetUs && s_want[i].key >= GATHER_M * 16) break;
-		if (!load(s_want[i].model, s_want[i].key < GATHER_M * 16)) break;
+		const bool close = s_want[i].key < GATHER_M * 16;
+		if (!close && (perf::usSince(t0) >= budgetUs ||
+		               (s_drivingWindow && s_bytes >= 128 * 1024))) break;
+		if (!load(s_want[i].model, close)) break;
 	}
 	s_stats.wants = (uint16_t)s_numWant;
 }
 
-static void step(float x, float y, float z, u32 budgetUs) {
+static void step(float x, float y, float z, u32 budgetUs, bool drivingWindow = false) {
 	const perf::Tick t0 = perf::ticks();
+	if (s_drivingWindow != drivingWindow) {
+		s_drivingWindow = drivingWindow;
+		s_nearDirty = true;
+	}
 	s_frame++;
 	s_stats.queryUs = (uint16_t)(s_queryUs > 0xFFFF ? 0xFFFF : s_queryUs);
 	s_stats.pushUs = (uint16_t)(s_pushUs > 0xFFFF ? 0xFFFF : s_pushUs);
@@ -611,7 +640,12 @@ static void step(float x, float y, float z, u32 budgetUs) {
 }
 
 void update(float x, float y, float z) {
-	if (s_index) step(x, y, z, UPDATE_US);
+	if (!s_index) return;
+#if defined(ARM9) && !defined(GTASADS_DSI)
+	step(x, y, z, UPDATE_US, player::driving());
+#else
+	step(x, y, z, UPDATE_US);
+#endif
 }
 
 void resetScene() {
@@ -622,8 +656,10 @@ void resetScene() {
 }
 
 void resetForNewGame() {
-	for (int i = 0; i < s_numModels; ++i) {
-		if (s_refs[i].data) mem::free(s_refs[i].data);
+	while (s_resident != UINT16_MAX) {
+		const uint16_t i = s_resident;
+		s_resident = s_index[i].nextResident;
+		mem::free(s_refs[i].data);
 		s_refs[i] = {};
 	}
 	s_stats = {};

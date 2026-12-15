@@ -247,6 +247,16 @@ void* Tlsf::realloc(void* p, size_t n, uint8_t tag) {
 	return q;
 }
 
+// Payload available after free() merges this allocation with adjacent holes.
+size_t Tlsf::reclaimable(const void* p) const {
+	if (!p || !owns(p)) return 0;
+	const Block* b = fromPayload(p);
+	const Block* next = nextPhys(b);
+	const Block* prev = b->prevPhys;
+	return sizeOf(b) + (prev && isFree(prev) ? HDR + sizeOf(prev) : 0) +
+	       (isFree(next) ? HDR + sizeOf(next) : 0);
+}
+
 size_t Tlsf::usable(const void* p) const { return p ? sizeOf(fromPayload(p)) : 0; }
 uint8_t Tlsf::tagOf(const void* p) const { return p ? (uint8_t)(fromPayload(p)->info >> 24) : 0; }
 

@@ -21,7 +21,12 @@ int main() {
 	assert(heap.alloc(4192, 2) == fit);
 	assert(heap.usable(fit) >= 4192 && heap.tagOf(fit) == 2 && heap.check());
 	heap.free(fit);
+	const size_t merged = heap.reclaimable(guard);
+	assert(merged >= 4200 + 64 + 4120);
+	assert(heap.reclaimable(nullptr) == 0);
 	heap.free(guard);
+	assert(heap.largestFree() == merged);
+	assert(heap.reclaimable(rest) == heap.capacity());
 	heap.free(rest);
 	assert(heap.check() && !heap.used());
 
@@ -34,7 +39,10 @@ int main() {
 		if (item.ptr) {
 			const auto* data = static_cast<unsigned char*>(item.ptr);
 			for (size_t j = 0; j < item.size; ++j) assert(data[j] == i);
+			const size_t span = heap.reclaimable(item.ptr);
+			assert(span >= heap.usable(item.ptr));
 			heap.free(item.ptr);
+			assert(heap.largestFree() >= span);
 			item = {};
 		} else {
 			const size_t bytes = 1 + rng() % 12000;

@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "backend/palette.h"
 #include "mem/pool.h"
 
 namespace tex {
@@ -36,9 +37,9 @@ Texture* load(const void* blob, Group g) {
 	int palColors = 0;
 	if (h->numColors) {
 		// palettes are stored without the alpha bit; opaque texels need it set
-		u16 pal16[256];
+		alignas(4) u16 pal16[256];
 		const int n = h->numColors < 256 ? h->numColors : 256;
-		for (int i = 0; i < n; i++) pal16[i] = ((const u16*)pal)[i] | BIT(15);
+		opaquePalette(pal16, (const u16*)pal, n);
 		// Pad to the palette alignment (16 B, 8 B for PAL4). libnds 2.0's
 		// vramBlock_examineSpecial underflows when a free gap is smaller than
 		// its alignment padding and hands out an address on top of a live

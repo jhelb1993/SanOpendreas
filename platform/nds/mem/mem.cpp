@@ -78,6 +78,13 @@ void* realloc(void* p, size_t n, Tag tag) {
 	return q;
 }
 
+size_t reclaimable(const void* p) {
+	MEM_LOCK();
+	const size_t bytes = s_stream.reclaimable(p);
+	MEM_UNLOCK();
+	return bytes;
+}
+
 void free(void* p) {
 	if (!p) return;
 	MEM_LOCK();

@@ -9,7 +9,8 @@ namespace col {
 // the PC reader can build the same view from original COL archives.
 struct ModelIndex {
 	uint32_t offset, size;
-	uint16_t radius, pad;
+	uint16_t radius;
+	uint16_t nextResident; // DWLD padding, used only in RAM while the record is cached
 };
 struct Model {
 	int16_t bmin[3], bmax[3];

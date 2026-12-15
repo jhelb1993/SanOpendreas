@@ -268,9 +268,15 @@ static inline u32 difAmb(u16 c) {
 	return (u32)c | (u32)a << 16;
 }
 
-static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
-	const u32 cap = geo.h->numIndices * 8 + geo.h->numMaterials * 10 + 8;
-	mem::Scratch scratch;
+struct StagedPart {
+	u32* data;
+	u32 bytes;
+};
+
+static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
+                        mem::Scratch& scratch, StagedPart& staged) {
+	// At most four parameters and three packed commands per vertex.
+	const u32 cap = geo.h->numIndices * 5 + geo.h->numMaterials * 8 + 8;
 	// Store the original alpha and word offset after the DMA payload.
 	const u32 metadata=geo.h->numMaterials+1;
 	u32* buf = (u32*)scratch.alloc((cap+metadata)*4);
@@ -349,28 +355,40 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e) {
 	}
 	const u32 n = dl.finish();
 	if (!n) return false;
-	const u32 bytes=(n+metadata)*4;
-	p.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
-	if (!p.list && world::releaseRam(bytes)) p.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
-	if (!p.list) return false;
-	memcpy(p.list, buf, n * 4);
-	buf[cap+metadata-1]=0;
-	memcpy(p.list+n,buf+cap,metadata*4);
-	gx::flushList(p.list);
+	buf[cap + metadata - 1] = 0;
+	memmove(buf + n, buf + cap, metadata * sizeof(u32));
+	staged = { buf, (n + metadata) * 4 };
 	p.tris = (uint16_t)tris;
-	m.listBytes += bytes;
 	return true;
 }
 
 // ----------------------------------------------------------------------------
 // Load (CStreaming::RequestModel + CVehicleModelInfo::SetVehicleComponentFlags)
 // ----------------------------------------------------------------------------
-static void freeModel(Model& m) {
+// Allow one vehicle to borrow a scratch reservation across texture uploads.
+static Model* s_scratchSource;
+
+static void releaseSource(Model& m) {
+	mdl::free((mdl::Model*)m.view);
+	if (s_scratchSource == &m) {
+		mem::releaseScratchTail(m.blob);
+		s_scratchSource = nullptr;
+	} else mem::free(m.blob);
+	m.view = m.blob = nullptr;
+}
+
+static void releasePayload(Model& m) {
 	for (int i = 0; i < m.numParts; i++) mem::free(m.parts[i].list);
 	for (int k = 0; k < m.numTex; k++) releaseTex(m.tex[k]);
-	mdl::free((mdl::Model*)m.view);
-	mem::free(m.blob);
-	s_stats.listBytes -= m.listBytes;
+	releaseSource(m);
+	if (m.state == STATE_READY) s_stats.listBytes -= m.listBytes;
+	m.numParts = m.numAnimM = m.numTex = 0;
+	m.listBytes = 0;
+	m.wheelPart = -1;
+}
+
+static void freeModel(Model& m) {
+	releasePayload(m);
 	m = {};
 }
 
@@ -400,12 +418,21 @@ static LoadResult startLoad(Model& m) {
 	// The parsed view is a separate allocation. Requiring another 16 KiB
 	// contiguous with the blob needlessly evicts nearby map models.
 	if (!m.blob && world::releaseRam(de.size)) m.blob = pack.load(de, mem::TAG_MODEL);
+	if (!m.blob && !s_scratchSource && de.size <= 40 * 1024) {
+		m.blob = mem::reserveScratchTail(de.size);
+		if (m.blob) {
+			s_scratchSource = &m;
+			if (!pack.read(de.offset, m.blob, de.size)) {
+				releaseSource(m);
+				return LOAD_RETRY;
+			}
+		}
+	}
 	mdl::Model* view = m.blob ? mdl::load(m.blob) : nullptr;
 	if (m.blob && !view && world::releaseRam(16384)) view = mdl::load(m.blob);
 	m.view = view;
 	if (!view) {
-		mem::free(m.blob);
-		m.blob = nullptr;
+		releaseSource(m);
 		return LOAD_RETRY;
 	}
 	// model TXD directory (entries only)
@@ -514,9 +541,12 @@ static bool finishLoad(Model& m) {
 	m.numParts = 0;
 	m.wheelPart = -1;
 	float wheelGeomR = 0.0f;
-	for (int a = 0; a < view->numAtomics && m.numParts < MAX_PARTS; a++) {
+	StagedPart staged[MAX_PARTS];
+	uint8_t order[MAX_PARTS];
+	if (view->numAtomics > MAX_PARTS) return false;
+	for (int a = 0; a < view->numAtomics; a++) {
 		const ds::ModelAtomic& at = view->atomics[a];
-		if (at.geometry >= view->numGeoms || at.frame >= nf) continue;
+		if (at.geometry >= view->numGeoms || at.frame >= nf) return false;
 		Part& p = m.parts[m.numParts];
 		p = {};
 		p.hinge = -1;
@@ -597,7 +627,14 @@ static bool finishLoad(Model& m) {
 		p.comp = comp;
 		p.variant = var;
 		const mdl::Geometry& geo = view->geoms[at.geometry];
-		if (!compilePart(m, p, geo, e)) continue;
+		if (!compilePart(m, p, geo, e, scratch, staged[m.numParts])) return false;
+		// Preserve the original draw order, but allocate the largest lists first.
+		int slot = m.numParts;
+		while (slot && staged[order[slot - 1]].bytes < staged[m.numParts].bytes) {
+			order[slot] = order[slot - 1];
+			--slot;
+		}
+		order[slot] = m.numParts;
 		// bounds: geometry box corners through the part's model-space matrix
 		s32 lo[3] = { INT32_MAX, INT32_MAX, INT32_MAX }, hi[3] = { INT32_MIN, INT32_MIN, INT32_MIN };
 		for (int v = 0; v < geo.h->numVerts; v++)
@@ -630,11 +667,20 @@ static bool finishLoad(Model& m) {
 	}
 	if (m.bmin[0] > m.bmax[0])
 		for (int k = 0; k < 3; k++) { m.bmin[k] = -1.0f; m.bmax[k] = 1.0f; }
+	// Return the contiguous DMDL block before allocating the chassis.
+	releaseSource(m);
+	for (int k = 0; k < m.numParts; ++k) {
+		const int i = order[k];
+		Part& part = m.parts[i];
+		const u32 bytes = staged[i].bytes;
+		part.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+		if (!part.list && world::releaseRam(bytes)) part.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+		if (!part.list) return false;
+		memcpy(part.list, staged[i].data, bytes);
+		gx::flushList(part.list);
+		m.listBytes += bytes;
+	}
 	s_stats.listBytes += m.listBytes;
-	mdl::free(view);
-	mem::free(m.blob);
-	m.view = nullptr;
-	m.blob = nullptr;
 	m.curPrim = m.curSec = 0xFFFF;
 	m.curLights = 0xFF;
 	hud::log("veh %.12s: %d parts %luK", m.info.model, m.numParts, (unsigned long)(m.listBytes >> 10));
@@ -675,7 +721,7 @@ void release(int h) {
 		m->refs--;
 		m->lastUse = s_frame;
 		// Scene-only assets have no street users after the last instance.
-		if (!m->refs && m->cutsceneName[0]) freeModel(*m);
+		if (!m->refs && (m->cutsceneName[0] || m->state != STATE_READY)) freeModel(*m);
 	}
 }
 
@@ -697,7 +743,13 @@ void update() {
 			bool staged = false;
 			for (int k = 0; k < m.numTex && !staged; k++) staged = m.tex[k] != NONE && s_tex[m.tex[k]].state == TEX_STAGED;
 			if (staged) continue;
-			m.state = finishLoad(m) ? STATE_READY : STATE_FAILED;
+			if (finishLoad(m)) m.state = STATE_READY;
+			else {
+				// Never expose a partial car or keep its allocations across retries.
+				releasePayload(m);
+				m.state = ++m.retries < 40 ? STATE_PENDING : STATE_FAILED;
+				m.retryAt = s_frame + (m.retries == 1 ? 1 : 15);
+			}
 			break;
 		}
 	}

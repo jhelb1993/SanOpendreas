@@ -6,9 +6,9 @@
 // reduced to what an on-foot player and the chase camera need). The COL of
 // every map model is baked into world.dwld (tools/portable/worldbuild.c: model
 // space, 1/128 m s16 vertices, faces in a bbox tree: BVH, <= 6 per leaf).
-//  - update(): every frame, the collision records of the instances within
-//    STREAM_M of the player are streamed in (LRU over COL_CACHE_BYTES) and the
-//    instances within GATHER_M are copied to a small "near" list,
+//  - update() streams collision records within 48 m of the current focus
+//    (32 m while driving on DS). Instances within GATHER_M are copied to a
+//    small "near" list and protected from cache eviction,
 //  - the queries only walk the near list, in each instance's model space
 //    (integer math, int64 for the cross products),
 //  - single-sided like CCollision::ProcessLineTriangle: a segment only hits a

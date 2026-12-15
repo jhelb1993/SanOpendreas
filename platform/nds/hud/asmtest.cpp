@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "backend/palette.h"
 #include "backend/radar_row.h"
 #include "game/anim.h"
 #include "game/collision.h"
@@ -39,6 +40,29 @@ static u32 ticks128(Fn fn) {
 		if (ticks < best) best = ticks;
 	}
 	return best;
+}
+
+static __attribute__((noinline)) void paletteReference(u16* dst, const u16* src, unsigned count) {
+	for (unsigned i = 0; i < count; ++i) dst[i] = src[i] | 0x8000;
+}
+
+static void paletteTest(FILE* out) {
+	alignas(4) u16 src[258], dst[260], ref[260];
+	for (unsigned i = 0; i < 258; ++i) src[i] = (u16)(i * 31337u);
+	unsigned errors = 0;
+	for (unsigned n = 0; n <= 256; ++n) {
+		for (unsigned offset = 0; offset < 4; ++offset) {
+			memset(dst, 0x55, sizeof dst);
+			memset(ref, 0x55, sizeof ref);
+			const unsigned at = 1 + (offset & 1);
+			paletteReference(ref + at, src + (offset >> 1), n);
+			tex::opaquePalette(dst + at, src + (offset >> 1), n);
+			errors += memcmp(dst, ref, sizeof ref) != 0;
+		}
+	}
+	const u32 scalar = ticks128([&]() { paletteReference(dst, src, 256); });
+	const u32 arm = ticks128([&]() { tex::opaquePalette(dst, src, 256); });
+	fprintf(out, "palette errors=%u/1028 ticks128=%lu/%lu\n", errors, scalar, arm);
 }
 
 // Give both variants the same call boundary and memory accesses. noipa
@@ -181,9 +205,13 @@ namespace world {
 extern bool disablePrediction, legacyLod;
 extern u32 storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
 extern u32 patchFrames, roadSamples, roadGaps, roadMissing;
+bool textureStateValid();
+extern u32 textureUploadTotal, textureUploadPeak;
+extern u32 textureHits, textureReuses, textureEvictions, textureRetries, textureFailures;
 extern u32 lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
 #endif
 void frustumTest(FILE*);
+void atomicPosTest(FILE*);
 void cacheTest(FILE*);
 extern u32 extraUs, extraDone, extraFailed;
 extern u32 slowestCompileUs, slowestModel, compileCount, compileFailures, compileSlices;
@@ -411,6 +439,8 @@ void asmTest(int f) {
 			fclose(flag);
 		}
 #endif
+		// Free the visible set for the test vehicle before measuring the rebuilt street.
+		if (bike) world::suspend();
 		car = veh::spawnInFront(vehdata::findModel(bike ? 522 : 492));
 	}
 #ifdef GTASADS_PREDICTTEST
@@ -463,9 +493,15 @@ void asmTest(int f) {
 		static u32 missing, near, frames, peak, driving, initial, cpuTotal;
 		static u32 render, sky, cj, vehicles, reserve, map, scan, pedestrians, polygons, vertices, models, worst;
 		static u32 loads, reloads, evictions, emptyFrames, sparseFrames;
+		static u32 colMissing, colPending, colUs;
+		static u32 uploadStart, textureReadTotal;
 		const auto& w = world::stats();
 		if (f == 610) {
 			initial = timing::vblanks();
+			uploadStart = w.uploads;
+			world::textureUploadTotal = world::textureUploadPeak = 0;
+			world::textureHits = world::textureReuses = world::textureEvictions = 0;
+			world::textureRetries = world::textureFailures = 0;
 			loads = w.loads;
 			reloads = w.reloads;
 			evictions = w.evictions;
@@ -489,7 +525,11 @@ void asmTest(int f) {
 			models += w.drawn;
 			emptyFrames += w.drawn == 0;
 			sparseFrames += w.drawn < 10;
+			textureReadTotal += w.texReadUs;
 			missing += w.missing;
+			colMissing += col::stats().missing != 0;
+			colPending += col::stats().wants != 0;
+			colUs += col::stats().updateUs;
 			near += w.missingNear;
 			if (w.updateUs > peak) peak = w.updateUs;
 			driving += car >= 0 && player::driving() && player::vehicleId() == car;
@@ -504,6 +544,12 @@ void asmTest(int f) {
 					        cleared, fallen, drivingAt, v.status == veh::STATUS_PLAYER, v.npcDriver,
 					        v.gas, v.pos[0] - startX, v.pos[1] - startY);
 				}
+				fprintf(out, "textureState=%d ", world::textureStateValid());
+				fprintf(out, "textures uploads=%lu hits=%lu reused=%lu evicted=%lu retries=%lu failures=%lu uploadUs=%lu peakUs=%lu readUs=%lu\n",
+				        (u32)(w.uploads - uploadStart), world::textureHits, world::textureReuses,
+				        world::textureEvictions, world::textureRetries, world::textureFailures,
+				        world::textureUploadTotal, world::textureUploadPeak, textureReadTotal);
+				fprintf(out, "colMissing=%lu colPending=%lu colUs=%lu\n", colMissing, colPending, colUs / frames);
 				fprintf(out, "empty=%lu sparse=%lu patches=%lu\n", emptyFrames, sparseFrames, world::patchFrames);
 				fprintf(out, "roads=%lu gaps=%lu missing=%lu\n", world::roadSamples, world::roadGaps, world::roadMissing);
 				fprintf(out, "loads=%lu reloads=%lu evictions=%lu readyModels=%u freeBlock=%lu\n",
@@ -521,6 +567,8 @@ void asmTest(int f) {
 				        "starts=%lu used=%lu ready=%lu bytes=%lu pos=%.1f,%.1f heap=%d\n",
 				        frames, driving, timing::vblanks() - initial, cpuTotal / frames, peak, missing, near,
 				        w.predicted, w.predictedUsed, w.predictedReady, w.predictedBytes, player::g.x, player::g.y, (int)mem::check());
+				world::atomicPosTest(out);
+				paletteTest(out);
 				fclose(out);
 			}
 		}
@@ -631,6 +679,8 @@ void asmTest(int f) {
 				vectorTest(matrix);
 				radarTest(matrix);
 				world::frustumTest(matrix);
+				world::atomicPosTest(matrix);
+				paletteTest(matrix);
 				world::cacheTest(matrix);
 				fclose(matrix);
 			}

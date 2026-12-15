@@ -6,6 +6,21 @@ namespace col::internal {
 
 constexpr int32_t WALL_NZ = 2458;
 
+// Callers bound each delta to 0x6000 or less. The signed low
+// halfwords and their three-square sum therefore fit without truncation.
+inline int32_t distanceSquared(int32_t x, int32_t y, int32_t z) {
+#if defined(ARM9)
+	int32_t sum;
+	asm("smulbb %0, %1, %1\n\t"
+	    "smlabb %0, %2, %2, %0\n\t"
+	    "smlabb %0, %3, %3, %0"
+	    : "=&r"(sum) : "r"(x), "r"(y), "r"(z));
+	return sum;
+#else
+	return x * x + y * y + z * z;
+#endif
+}
+
 struct View {
 	const Sphere* sph;
 	const Box* box;

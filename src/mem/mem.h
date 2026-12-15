@@ -35,6 +35,8 @@ void init();
 void* alloc(size_t n, Tag tag, size_t align = 8);
 void* zalloc(size_t n, Tag tag);
 void* realloc(void* p, size_t n, Tag tag);
+// Contiguous bytes recovered by freeing a live STREAM allocation.
+size_t reclaimable(const void* p);
 void free(void* p);   // any pointer from alloc/zalloc/realloc (nullptr ok)
 
 // PERM arena: loaded once, never freed.

@@ -48,8 +48,6 @@ static constexpr u32 UPDATE_US = 3000;       // streaming CPU per in-game frame
 static constexpr u32 PRELOAD_US = 8000;      // per loading-screen slice
 static constexpr u32 UPLOAD_BYTES = 24 * 1024; // texture bytes per vblank
 static constexpr u32 PRELOAD_MAX_VBLANKS = 600;
-// Constant normal for the lighting trick (see compile()): +y, 10.10.10
-static constexpr u32 NORMAL_UP = 0x1FFu << 10;
 
 struct ModelLite { uint16_t drawDist, radius; uint8_t on, off, loaded, detail; };
 
@@ -157,6 +155,12 @@ static uint8_t s_lastDetailFilter = 0xFF;
 static Want s_want[MAX_WANTS];
 static int s_numWant;
 static uint32_t s_frame;
+// Streaming advances on skipped frames too. The submitted view stays on
+// screen until the next draw, including its model and texture references.
+static uint32_t s_lastDrawFrame;
+static u32 s_renderedUs;
+static bool s_groundFallback, s_steadyView, s_previousDraw;
+static u8 s_blockedRequests;
 static uint32_t s_listBytes, s_texVram;
 static int s_centerX = -9999, s_centerY = -9999, s_windowR;
 static bool s_windowDirty = true;
@@ -358,8 +362,32 @@ bool detailVisible(int model) {
 // Textures (CTxdStore-lite): one entry per (txd, texture name), refcounted by
 // the models that use it, LRU-evicted once unreferenced.
 // ----------------------------------------------------------------------------
+#ifdef GTASADS_PREDICTTEST
+u32 textureHits, textureReuses, textureEvictions, textureRetries, textureFailures;
+u32 textureUploadTotal, textureUploadPeak;
+#endif
+// Skip empty upload windows without reading every texture slot.
+static u32 s_stageBytes;
+static constexpr u32 STAGE_BYTES = 32 * 1024;
+#ifdef GTASADS_PREDICTTEST
+bool textureStateValid() {
+	u32 staged = 0, vram = 0;
+	for (unsigned i = 0; i < WORLD_TEX_ENTRIES; ++i) {
+		const TexEntry& t = s_tex[i];
+		if ((t.state == TEX_STAGED) != !!t.staging) return false;
+		if (t.staging) staged += t.size;
+		if (t.t) vram += t.t->vramBytes;
+	}
+	return staged == s_stageBytes && vram == s_texVram;
+}
+#endif
+
 static void freeTex(TexEntry& t) {
+	if (t.state == TEX_STAGED) s_stageBytes -= t.size;
 	if (t.t) {
+#ifdef GTASADS_PREDICTTEST
+		++textureEvictions;
+#endif
 		s_texVram -= t.t->vramBytes;
 		tex::unload(t.t);
 	}
@@ -438,11 +466,14 @@ static const TxdDir* txdDir(int txd) {
 
 // Finds (or starts reading) texture `name` in the model's TXD or its txdp
 // parents. The DTEX is staged in RAM; vblank() uploads it.
-static uint16_t requestTex(int txd, const char* name) {
-	const uint32_t h = ds::fnv1a(name);
+static uint16_t requestTex(int txd, const char* name, uint32_t h) {
 	for (int t = txd, depth = 0; t >= 0 && t < s_hdr.numTxds && depth < 4; t = s_txds[t].parent, depth++) {
 		for (int i = 0; i < WORLD_TEX_ENTRIES; i++)
 			if (s_tex[i].state != TEX_FREE && s_tex[i].txd == t && s_tex[i].nameHash == h) {
+#ifdef GTASADS_PREDICTTEST
+				++textureHits;
+				textureReuses += !s_tex[i].refs;
+#endif
 				s_tex[i].refs++;
 				return (uint16_t)i;
 			}
@@ -467,38 +498,58 @@ static uint16_t requestTex(int txd, const char* name) {
 }
 
 void vblank() {
-	if (!s_tex) return;
+	if (!s_tex || !s_stageBytes) {
+#ifdef GTASADS_DEBUG
+		s_stats.uploadUs = 0;
+#endif
+		return;
+	}
 #ifdef GTASADS_DEBUG
 	const u32 uploadT0 = timing::ticks();
 #endif
 	u32 spent = 0;
-	for (int i = 0; i < WORLD_TEX_ENTRIES && spent < UPLOAD_BYTES; i++) {
+	for (int i = 0; i < WORLD_TEX_ENTRIES && s_stageBytes && spent < UPLOAD_BYTES; i++) {
 		TexEntry& te = s_tex[i];
 		if (te.state != TEX_STAGED) continue;
 		if (!video::textureUploadWindow()) break;
 		const ds::TexHeader* h = (const ds::TexHeader*)te.staging;
 		const u32 bytes = h->texelBytes + h->numColors * 2u;
-		while (s_texVram + bytes > WORLD_TEX_VRAM) {
+		if (spent && bytes > UPLOAD_BYTES - spent) break;
+		while (bytes <= WORLD_TEX_VRAM && s_texVram + bytes > WORLD_TEX_VRAM) {
 			const int v = lruTex();
 			if (v < 0) break;
 			freeTex(s_tex[v]);
+			if (!video::textureUploadWindow()) break;
 		}
+		if (!video::textureUploadWindow()) break;
 		tex::Texture* t = tex::load(h, tex::GROUP_WORLD);
-		for (int v; !t && (v = lruTex()) >= 0;) {   // VRAM fragmented/full: evict until it fits
+		while (!t && bytes <= WORLD_TEX_VRAM && video::textureUploadWindow()) {
+			const int v = lruTex();
+			if (v < 0) break;
 			freeTex(s_tex[v]);
+			if (!video::textureUploadWindow()) break;
+#ifdef GTASADS_PREDICTTEST
+			++textureRetries;
+#endif
 			t = tex::load(h, tex::GROUP_WORLD);
 		}
-		if (!t && bytes <= WORLD_TEX_VRAM) {
-			const int v = lruSlot();
-			if (v >= 0) freeSlot(s_slots[v]);
-			if (s_frame - te.lastUse < 20) break;
+		if (!t && bytes <= WORLD_TEX_VRAM && s_frame - te.lastUse < 20) {
+			if (video::textureUploadWindow()) {
+				const int v = lruSlot();
+				if (v >= 0) freeSlot(s_slots[v]);
+			}
+			break;
 		}
 		const bool paletted = h->numColors != 0;   // h dies with the staging buffer
 		mem::free(te.staging);
 		te.staging = nullptr;
+		s_stageBytes -= te.size;
 		spent += bytes;
 		s_stats.uploads++;
 		if (!t) {
+#ifdef GTASADS_PREDICTTEST
+			++textureFailures;
+#endif
 			te.state = TEX_FAILED;
 			continue;
 		}
@@ -517,6 +568,10 @@ void vblank() {
 	if (spent) glBindTexture(0, 0);
 #ifdef GTASADS_DEBUG
 	s_stats.uploadUs = timing::usSince(uploadT0);
+#ifdef GTASADS_PREDICTTEST
+	textureUploadTotal += s_stats.uploadUs;
+	textureUploadPeak = std::max(textureUploadPeak, s_stats.uploadUs);
+#endif
 #endif
 }
 
@@ -531,6 +586,9 @@ struct CompileJob {
 	ListBlock* tail{};
 	Slot* owner{};
 	int atom{}, vertex{}, material{};
+	int frameIndex = -1;
+	s32 frame[12]{};
+	bool translate{};
 	uint32_t index{}, tris{}, numIdx{}, numMats{};
 	s32 maxAbs = 1;
 	s32 lo[3] = { INT_MAX, INT_MAX, INT_MAX }, hi[3] = { INT_MIN, INT_MIN, INT_MIN };
@@ -605,12 +663,15 @@ static void freeSlot(Slot& s) {
 	s = {};
 }
 
-// Oldest READY/FAILED slot not drawn this or last frame (breaking ties by farthest from CJ), or -1.
+// Oldest stale slot outside the last submitted view, breaking ties by distance.
 static int lruSlot() {
 	int best = -1;
 	for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
 		const Slot& s = s_slots[i];
-		if ((s.state == SLOT_READY || s.state == SLOT_FAILED) && s.lastUse + 1 < s_frame) {
+		if (s.state == SLOT_READY && s.lastUse == s_lastDrawFrame) continue;
+		if (s.state == SLOT_READY && s_frame - s.lastUse <= 3 && s.priority < 64 * 16 &&
+		    s_steadyView) continue;
+		if ((s.state == SLOT_READY || s.state == SLOT_FAILED) && s_frame - s.lastUse > 1) {
 			if (best < 0 || s.lastUse < s_slots[best].lastUse ||
 			    (s.lastUse == s_slots[best].lastUse && s.priority > s_slots[best].priority))
 				best = i;
@@ -792,7 +853,7 @@ static bool finishRead(Slot& s) {
 			bool dup = false;
 			for (int k = 0; k < s.numTex && !dup; k++) dup = s.tex[k] != NONE && s_tex[s.tex[k]].nameHash == h;
 			if (!dup) {
-				const uint16_t ti = requestTex(s.txd, tn);
+				const uint16_t ti = requestTex(s.txd, tn, h);
 				if (ti == TEX_BUSY) {
 					freeSlot(s);
 					return false;
@@ -806,8 +867,29 @@ static bool finishRead(Slot& s) {
 }
 
 static inline u16 mul15(u16 a, u16 b) {
+	// 31 * (n + 1) >> 5 == n for every 5-bit channel.
+	if (b == 0x7FFF) return a & 0x7FFF;
+	if (a == 0x7FFF) return b & 0x7FFF;
 	auto ch = [&](int sh) { return (u16)(((((a >> sh) & 31) * (((b >> sh) & 31) + 1)) >> 5) << sh); };
 	return ch(0) | ch(5) | ch(10);
+}
+
+// DMDL UV pairs are word-aligned. Fold the 12.4 conversion into the
+// high product: (raw * size * 2^ue) >> 8, with no 32-bit intermediate wrap.
+static inline void scaleUV(const int16_t uv[2], s32 scaleU, s32 scaleV, s32& u, s32& v) {
+#if defined(ARM9)
+	u32 pair;
+	memcpy(&pair, uv, sizeof pair);
+	s32 x, y;
+	asm("smulwb %0, %2, %4\n\t"
+	    "smulwt %1, %3, %4"
+	    : "=&r"(x), "=&r"(y) : "r"(scaleU), "r"(scaleV), "r"(pair));
+	u = x;
+	v = y;
+#else
+	u = ((int64_t)uv[0] * scaleU) >> 16;
+	v = ((int64_t)uv[1] * scaleV) >> 16;
+#endif
 }
 
 static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
@@ -815,7 +897,78 @@ static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
 	return g.h->offset[k] + (pe >= 0 ? (s32)g.pos[v][k] * (1 << pe) : (s32)g.pos[v][k] >> -pe);
 }
 
+static bool translationOnly(const s32 mat[12]) {
+	return mat[0] == 4096 && mat[4] == 4096 && mat[8] == 4096 &&
+	       !(mat[1] | mat[2] | mat[3] | mat[5] | mat[6] | mat[7]);
+}
+
+// One Q12 shift after the full signed dot product, including for negative positions.
+template<class T>
+static inline s32 rotateAxis(s32 x, s32 y, s32 z, const T* column) {
+#if defined(ARM9)
+	u32 lo, hi;
+	asm("smull %0, %1, %2, %3\n\t"
+	    "smlal %0, %1, %4, %5\n\t"
+	    "smlal %0, %1, %6, %7"
+	    : "=&r"(lo), "=&r"(hi)
+	    : "r"(x), "r"((s32)column[0]), "r"(y), "r"((s32)column[3]), "r"(z), "r"((s32)column[6]));
+	return (s32)((lo >> 12) | (hi << 20));
+#else
+	return (s32)(((int64_t)x * column[0] + (int64_t)y * column[3] + (int64_t)z * column[6]) >> 12);
+#endif
+}
+
+// DFF row vectors compose local * parent. The first product with the
+// identity is exact, so copy the local frame and only multiply ancestors.
 static void frameMatrix(const mdl::Model& m, int frame, s32 out[12]) {
+	if (frame < 0 || frame >= m.numFrames) {
+		for (int k = 0; k < 12; ++k) out[k] = k < 9 && k % 4 == 0 ? 4096 : 0;
+		return;
+	}
+	const mdl::Frame& local = m.frames[frame];
+	for (int k = 0; k < 9; ++k) out[k] = local.rot[k];
+	memcpy(out + 9, local.pos, sizeof local.pos);
+	frame = local.parent;
+	for (int depth = 1; frame >= 0 && frame < m.numFrames && depth < m.numFrames; ++depth) {
+		const mdl::Frame& parent = m.frames[frame];
+		for (int r = 0; r < 12; r += 3) {
+			const s32 x = out[r], y = out[r + 1], z = out[r + 2];
+			for (int c = 0; c < 3; ++c)
+				out[r + c] = rotateAxis(x, y, z, parent.rot + c);
+		}
+		for (int c = 0; c < 3; ++c) out[9 + c] += parent.pos[c];
+		frame = parent.parent;
+	}
+}
+
+// The model stays pinned until the job completes or is cancelled. Reuse
+// the transform on a yield, across shared frames and on single-frame meshes.
+static __attribute__((noinline)) const s32* compileFrame(const mdl::Model& model, int index) {
+	if (index != job.frameIndex) {
+		frameMatrix(model, index, job.frame);
+		job.translate = translationOnly(job.frame);
+		job.frameIndex = index;
+	}
+	return job.frame;
+}
+
+// Share the decoded vertex across all three axes and both GX compiler passes.
+static ITCM_CODE __attribute__((noinline)) void atomicPos(const mdl::Geometry& g, int v,
+                                                        const s32 mat[12], bool translate, s32 out[3]) {
+	const s32 x = posAt(g, v, 0), y = posAt(g, v, 1), z = posAt(g, v, 2);
+	if (translate) {
+		out[0] = x + mat[9];
+		out[1] = y + mat[10];
+		out[2] = z + mat[11];
+	} else {
+		out[0] = rotateAxis(x, y, z, mat) + mat[9];
+		out[1] = rotateAxis(x, y, z, mat + 1) + mat[10];
+		out[2] = rotateAxis(x, y, z, mat + 2) + mat[11];
+	}
+}
+
+#ifdef GTASADS_ASMTEST
+static __attribute__((noinline)) void referenceFrameMatrix(const mdl::Model& m, int frame, s32 out[12]) {
 	for (int k = 0; k < 12; k++) out[k] = k < 9 && k % 4 == 0 ? 4096 : 0;
 	for (int depth = 0; frame >= 0 && frame < m.numFrames && depth < m.numFrames; depth++) {
 		const mdl::Frame& f = m.frames[frame];
@@ -836,11 +989,153 @@ static void frameMatrix(const mdl::Model& m, int frame, s32 out[12]) {
 	}
 }
 
-static inline s32 atomicPos(const mdl::Geometry& g, int v, int k, const s32 mat[12]) {
-	int64_t sum = 0;
-	for (int j = 0; j < 3; j++) sum += (int64_t)posAt(g, v, j) * mat[j * 3 + k];
-	return (s32)(sum >> 12) + mat[9 + k];
+static void materialTest(FILE* out) {
+	unsigned colours = 0, coords = 0;
+	for (int a = 0; a < 32; ++a)
+		for (int b = 0; b < 32; ++b) {
+			const u16 c = (a * (b + 1)) >> 5;
+			colours += mul15(a * 1057, b * 1057) != c * 1057;
+		}
+	for (int exp = 0; exp <= 12; ++exp)
+		for (int size = 8; size <= 1024; size *= 2)
+			for (int n : {-32768, -1234, -1, 0, 1, 1234, 32767}) {
+				alignas(4) const int16_t uv[] = {(int16_t)n, (int16_t)(-1 - n)};
+				const int h = 8192 / size;
+				s32 u, v;
+				scaleUV(uv, size << (8 + exp), h << (8 + exp), u, v);
+				coords += u != ((int64_t)uv[0] * (size << exp) >> 8);
+				coords += v != ((int64_t)uv[1] * (h << exp) >> 8);
+			}
+	fprintf(out, "RGB555 errors=%u/1024 UV errors=%u/1456\n", colours, coords);
 }
+
+static void prelitTest(FILE* out) {
+	unsigned errors = 0, cases = 0;
+	// Exercise each header position, all coordinate reuse cases, a
+	// changing colour and exact/short buffers. Leave a canary after cap.
+	for (int prefix = 0; prefix < 4; ++prefix)
+	for (int mask = 0; mask < 32; ++mask)
+	for (u32 cap = 1; cap <= 12; ++cap) {
+		u32 ref[13]{}, test[13]{};
+		test[cap] = 0xDEADBEEF;
+		gx::ListBuilder old(ref, cap), fast(test, cap);
+		for (int i = 0; i < prefix; ++i) {
+			old.cmd(gx::CMD_COLOR, i);
+			fast.cmd(gx::CMD_COLOR, i);
+		}
+		gx::VertexState state{1, 2, 3, true};
+		const s32 x = mask & 1 ? 1 : -7, y = mask & 2 ? 2 : 19, z = mask & 4 ? 3 : -11;
+		const u32 colour = mask & 8 ? 23 : 17;
+		u32 last = 17;
+		if (mask & 16) old.cmd(gx::CMD_TEXCOORD, 0x12345678);
+		if (last != colour) {
+			old.cmd(gx::CMD_DIF_AMB, colour << 16);
+			old.cmd(gx::CMD_NORMAL, 0x1FFu << 10);
+		}
+		const u32 xy = (u16)x | ((u32)(u16)y << 16);
+		if (z == 3) old.cmd(gx::CMD_VTX_XY, xy);
+		else if (y == 2) old.cmd(gx::CMD_VTX_XZ, (u16)x | ((u32)(u16)z << 16));
+		else if (x == 1) old.cmd(gx::CMD_VTX_YZ, (u16)y | ((u32)(u16)z << 16));
+		else old.cmd(gx::CMD_VTX_16, xy, (u16)z);
+		state.emitPrelit(fast, x, y, z, mask & 16, 0x12345678, colour, last);
+		const u32 n = old.finish();
+		errors += fast.finish() != n || test[cap] != 0xDEADBEEF ||
+		          (n && (last != colour || memcmp(ref, test, n * sizeof(u32))));
+		++cases;
+	}
+	fprintf(out, "prelit errors=%u/%u\n", errors, cases);
+}
+
+// Compare the exact same vertices and frame chains independently of streaming.
+static void compilerTiming(FILE* out, const mdl::Model& model) {
+	u32 buffer[128], matrixUs[2]{}, vertexUs[2]{};
+	s32 mat[12];
+	volatile u32 checksum = 0;
+	for (int fast = 0; fast < 2; ++fast) {
+		auto transform = fast ? frameMatrix : referenceFrameMatrix;
+		u32 t = timing::ticks();
+		for (int i = 0; i < 128; ++i) {
+			transform(model, i & 3, mat);
+			checksum += mat[i % 12];
+		}
+		matrixUs[fast] = timing::usSince(t);
+		t = timing::ticks();
+		for (int batch = 0; batch < 16; ++batch) {
+			gx::ListBuilder dl(buffer, 128);
+			gx::VertexState state{};
+			u32 last = ~0u;
+			for (int i = 0; i < 16; ++i) {
+				const u32 colour = i >> 1;
+				if (fast) state.emitPrelit(dl, i, -i, i >> 2, true, i, colour, last);
+				else {
+					dl.cmd(gx::CMD_TEXCOORD, i);
+					if (colour != last) {
+						dl.cmd(gx::CMD_DIF_AMB, colour << 16);
+						dl.cmd(gx::CMD_NORMAL, 0x1FFu << 10);
+						last = colour;
+					}
+					state.emit(dl, i, -i, i >> 2);
+				}
+			}
+			checksum += dl.finish();
+		}
+		vertexUs[fast] = timing::usSince(t);
+	}
+	fprintf(out, "matrixUs=%lu/%lu vertexUs=%lu/%lu sum=%lu\n",
+	        matrixUs[0], matrixUs[1], vertexUs[0], vertexUs[1], checksum);
+}
+
+void atomicPosTest(FILE* out) {
+	materialTest(out);
+	prelitTest(out);
+	ds::GeometryHeader h{};
+	int16_t p[1][3];
+	mdl::Geometry geo{};
+	geo.h = &h;
+	geo.pos = p;
+	uint32_t seed = 47;
+	auto sample = [&]() { seed = seed * 1664525u + 1013904223u; return (int16_t)(seed >> 16); };
+	unsigned errors = 0;
+	for (int i = 0; i < 1024; ++i) {
+		s32 mat[12] = {4096, 0, 0, 0, 4096, 0, 0, 0, 4096};
+		if (i & 1)
+			for (int k = 0; k < 9; ++k) mat[k] = sample();
+		h.posExp = (i / 2) % 17 - 6;
+		for (int k = 0; k < 3; ++k) {
+			p[0][k] = sample();
+			h.offset[k] = sample();
+			mat[9 + k] = sample();
+		}
+		s32 xyz[3];
+		atomicPos(geo, 0, mat, translationOnly(mat), xyz);
+		for (int k = 0; k < 3; ++k) {
+			int64_t sum = 0;
+			for (int j = 0; j < 3; ++j) sum += (int64_t)posAt(geo, 0, j) * mat[j * 3 + k];
+			errors += xyz[k] != (s32)(sum >> 12) + mat[9 + k];
+		}
+	}
+	fprintf(out, "worldXYZ errors=%u/3072\n", errors);
+	mdl::Frame frames[4]{};
+	mdl::Model model{};
+	model.frames = frames;
+	model.numFrames = 4;
+	errors = 0;
+	for (int i = 0; i < 256; ++i) {
+		for (int k = 0; k < 4; ++k) {
+			frames[k].parent = k ? k - 1 : (i & 1 ? -1 : 3);
+			for (auto& value : frames[k].rot) value = sample() >> 3;
+			for (auto& value : frames[k].pos) value = (s32)sample() * 64;
+		}
+		s32 ref[12], result[12];
+		const int frame = i % 5;
+		referenceFrameMatrix(model, frame, ref);
+		frameMatrix(model, frame, result);
+		errors += memcmp(ref, result, sizeof ref) != 0;
+	}
+	fprintf(out, "frameMatrix errors=%u/256\n", errors);
+	compilerTiming(out, model);
+}
+#endif
 
 // For [a,b,c,d] the GE draws (a,b,c) then (c,b,d). Rotate the
 // first face cyclically to expose a reversed edge in the next face.
@@ -891,11 +1186,13 @@ static Build prepareList(Slot& s, u32 start, u32 budget) {
 		const ds::ModelAtomic& atom = m->atomics[a];
 		if (atom.geometry >= m->numGeoms) continue;
 		const mdl::Geometry& geo = m->geoms[atom.geometry];
-		s32 mat[12];
-		frameMatrix(*m, atom.frame, mat);
+		const s32* mat = compileFrame(*m, atom.frame);
+		const bool translate = job.translate;
 		for (int& v = job.vertex; v < geo.h->numVerts;) {
+			s32 xyz[3];
+			atomicPos(geo, v, mat, translate, xyz);
 			for (int k = 0; k < 3; k++) {
-				const s32 value = atomicPos(geo, v, k, mat);
+				const s32 value = xyz[k];
 				if (value < lo[k]) lo[k] = value;
 				if (value > hi[k]) hi[k] = value;
 				const s32 extent = iabs(value);
@@ -1077,8 +1374,8 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 		const ds::ModelAtomic& atom = m->atomics[a];
 		if (atom.geometry >= m->numGeoms) continue;
 		const mdl::Geometry& geo = m->geoms[atom.geometry];
-		s32 frame[12];
-		frameMatrix(*m, atom.frame, frame);
+		const s32* frame = compileFrame(*m, atom.frame);
+		const bool translate = job.translate;
 		for (CachedPos& c : posCache) c.v = -1;
 		const int nv = geo.h->numVerts, ue = geo.h->uvExp;
 		for (int& mi = job.material; mi < geo.h->numMaterials; ++mi) {
@@ -1103,6 +1400,9 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 			bool& triangles = job.triangles;
 			const bool uv = te && geo.uv;
 			const int tw = te ? te->t->w : 0, th = te ? te->t->h : 0;
+			// Converter exponents 0..12 and DS textures up to 1024 fit signed Q16.
+			const int shift = std::clamp(ue, 0, 12) + 8;
+			const s32 scaleU = tw << shift, scaleV = th << shift;
 			u32& lastCol = job.lastCol;
 			const uint32_t end = mat.firstIndex + mat.numIndices;
 			for (uint32_t i = job.index ? job.index : mat.firstIndex; i + 2 < end; i += 3) {
@@ -1113,11 +1413,7 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 				s32 tu[4] = {}, tv[4] = {};
 				for (int k = 0; k < 3; k++) {
 					vi[k] = geo.idx[i + k] < nv ? geo.idx[i + k] : 0;
-					if (uv) {
-						// t16 (12.4 texels) = uv * size * 16 = raw * size << ue >> 8
-						tu[k] = ((s32)geo.uv[vi[k]][0] * (tw << ue)) >> 8;
-						tv[k] = ((s32)geo.uv[vi[k]][1] * (th << ue)) >> 8;
-					}
+					if (uv) scaleUV(geo.uv[vi[k]], scaleU, scaleV, tu[k], tv[k]);
 				}
 				// UVs tile a lot (roads): shift each triangle by whole repeats so
 				// the 12.4 texcoords stay inside +-2048 texels
@@ -1136,8 +1432,7 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 				if (rotation >= 0 && uv) {
 					// Require the same repeat origin on both faces so
 					// shared vertices retain exactly the same UVs.
-					tu[3] = ((s32)geo.uv[vi[3]][0] * (tw << ue)) >> 8;
-					tv[3] = ((s32)geo.uv[vi[3]][1] * (th << ue)) >> 8;
+					scaleUV(geo.uv[vi[3]], scaleU, scaleV, tu[3], tv[3]);
 					const int b = (rotation + 1) % 3, c = (rotation + 2) % 3;
 					const s32 u = std::min(tu[3], std::min(tu[b], tu[c]));
 					const s32 v = std::min(tv[3], std::min(tv[b], tv[c]));
@@ -1149,25 +1444,22 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 				for (int j = 0; j < (pair ? 4 : 3); j++) {
 					const int k = pair && j < 3 ? (rotation + j) % 3 : j;
 					const int v = vi[k];
+					u32 texcoord = 0;
 					if (uv) {
 						s32 u = tu[k] - su, t = tv[k] - sv;
 						u = u > 32767 ? 32767 : u;
 						t = t > 32767 ? 32767 : t;
-						dl.cmd(gx::CMD_TEXCOORD, (u32)(u16)(s16)u | ((u32)(u16)(s16)t << 16));
+						texcoord = (u16)u | ((u32)(u16)t << 16);
 					}
-					const u16 c = mul15(geo.color ? geo.color[v] : 0x7FFF, mat.color);
-					if (c != lastCol) {
-						dl.cmd(gx::CMD_DIF_AMB, (u32)c << 16);
-						dl.cmd(gx::CMD_NORMAL, NORMAL_UP);
-						lastCol = c;
-					}
+					const u16 prelit = geo.color ? geo.color[v] : 0x7FFF;
+					const u16 c = mul15(prelit, mat.color);
 					CachedPos& cp = posCache[(unsigned)v & 127];
 					if (cp.v != v) {
 						cp.v = v;
-						for (int axis = 0; axis < 3; axis++) cp.p[axis] = atomicPos(geo, v, axis, frame);
+						atomicPos(geo, v, frame, translate, cp.p);
 					}
 					const s32 x = cp.p[0] >> e, y = cp.p[1] >> e, z = cp.p[2] >> e;
-					job.previous.emit(dl, x, y, z);
+					job.previous.emitPrelit(dl, x, y, z, uv, texcoord, c, lastCol);
 				}
 				if (pair) { i += 3; ++tris; }
 				++tris;
@@ -1758,7 +2050,7 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 		{   // whole sector out of range / behind the camera (and not close)
 			const int32_t dx = sc.c[0] - c.eye[0], dy = sc.c[1] - c.eye[1], dz = sc.c[2] - c.eye[2];
 			if (iabs(dx) > 0x4000 || iabs(dy) > 0x4000 || iabs(dz) > 0x4000) continue;
-			const int64_t d2 = (int64_t)dx * dx + (int64_t)dy * dy + (int64_t)dz * dz;
+			const int32_t d2 = col::internal::distanceSquared(dx, dy, dz);
 			const int64_t range = c.view + sc.reach, close = 40 * 16 + sc.reach;
 			if (d2 > range * range) continue;
 			if (c.frustum && d2 > close * close && !inFrustum<true>(c, dx, dy, dz, sc.reach)) continue;
@@ -1785,7 +2077,8 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 			const int32_t rad = ml.radius * 16;
 			const int32_t reach = c.view + rad;
 			if (iabs(dx) > reach || iabs(dy) > reach || iabs(dz) > reach || reach > 0x6000) continue;   // d^2 fits s32
-			const int32_t d2 = dx * dx + dy * dy + dz * dz;
+			const int32_t d2 = col::internal::distanceSquared(dx, dy, dz);
+			if (d2 > reach * reach) continue;
 			const int32_t sw = (in.lodSwitch & 0x7FFF) * 16;
 			if constexpr (direct) {
 				if (skipLinked(in, d2, sw)) continue;
@@ -1794,7 +2087,7 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 			if (!(in.lodSwitch & 0x8000) && sw && in.linkedModel < s_hdr.numModels &&
 			    dd < sw + rad) dd = sw + rad;
 			if (dd > 0x6000) dd = 0x6000;
-			if (d2 > reach * reach || d2 > dd * dd) continue;
+			if (d2 > dd * dd) continue;
 			const bool inside = !c.frustum || inFrustum<true>(c, dx, dy, dz, rad);
 			visit(in, d2, inside);
 		}
@@ -1947,8 +2240,13 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 			return;
 		}
 		Slot& s = s_slots[si];
-		if (s.state == SLOT_FAILED && s.readSize && s_frame - s.lastUse >= 120) {
-			if (s.readDone <= mem::stats(mem::REGION_STREAM).largestFree) {
+		if (s.state == SLOT_FAILED && s.readSize) {
+			// Revisit nearby road failures before the car passes them. The
+			// GX list may fit across multiple blocks once memory is released.
+			const bool road = (leadDx || leadDy) && near < 64 * 16 && (s_models[base].detail & SURFACE);
+			if (s_frame - s.lastUse < (road ? 16u : 120u)) return;
+			const auto heap = mem::stats(mem::REGION_STREAM);
+			if (s.readDone <= heap.largestFree || (road && s.readDone <= heap.capacity - heap.used && heap.largestFree >= 1024)) {
 				freeSlot(s);
 				addWant(in.model, near);
 				return;
@@ -2123,7 +2421,10 @@ static void predictModel(int dx, int dy, u32 start, u32 budget) {
 		if (x * dx + y * dy <= 0) return;
 		for (int i = 0; i < s_numWant; ++i)
 			if (s_want[i].model == in.model) return;
-		const int near = (int)sqrt32(d2) - s_models[in.model].radius * 16;
+		// At speed, favour candidates along the projected travel corridor.
+		int near = (int)sqrt32(d2) - s_models[in.model].radius * 16;
+		if (dx * dx + dy * dy > (12 * 16) * (12 * 16))
+			near += std::min<int>(24 * 16, iabs(x * dy - y * dx) >> 10);
 		if (near < best) { model = in.model; best = near; }
 	}, slice++ & 3);
 	if (model == NONE || timing::usSince(start) + 500 >= budget) return;
@@ -2199,11 +2500,8 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 #endif
 		}
 	}
-	u32 staged = 0;
-	for (int i = 0; i < WORLD_TEX_ENTRIES; i++)
-		if (s_tex[i].state == TEX_STAGED) staged += s_tex[i].size;
 	for (int reads = 0; reads < 2 && timing::usSince(t0) < budgetUs; reads++) {
-		if (staged >= 32 * 1024) break;
+		if (s_stageBytes >= STAGE_BYTES) break;
 		int best = -1, priority = 0x7FFFFFFF;
 		for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
 			const Slot& s = s_slots[i];
@@ -2216,6 +2514,7 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		}
 		if (best < 0) break;
 		TexEntry& t = s_tex[best];
+		if (s_stageBytes && t.size > STAGE_BYTES - s_stageBytes) break;
 #ifdef GTASADS_DEBUG
 		const u32 readT0 = timing::ticks();
 #endif
@@ -2232,8 +2531,8 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		    t.size >= sizeof(ds::TexHeader) && ((const ds::TexHeader*)buf)->magic == DS_FOURCC('D', 'T', 'E', 'X')) {
 			t.staging = buf;
 			t.state = TEX_STAGED;
+			s_stageBytes += t.size;
 			t.lastUse = s_frame;
-			staged += t.size;
 		} else {
 			mem::free(buf);
 			t.state = TEX_FAILED;
@@ -2261,7 +2560,11 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 	}
 	// Only use spare time after serving the visible queue. Even when a
 	// foreground allocation is deferred we can read into the scratch tail.
-	if ((dx || dy) && timing::usSince(t0) + 850 < budgetUs)
+	// Repeated frames have no fresh view or request list. Only advance
+	// existing reads then, without starting a speculative model.
+	if ((dx || dy) && (s_lastDrawFrame + 1 == s_frame || ahead.data) &&
+	    !s_groundFallback && !col::stats().missing && s_renderedUs <= 32000 &&
+	    timing::usSince(t0) + 850 < budgetUs)
 		predictModel(dx, dy, t0, budgetUs);
 	s_numWant = 0;
 	if (!worked && (s_frame & 15)) return;   // stats only when something changed
@@ -2284,6 +2587,10 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 
 void update(float x, float y, float leadX, float leadY) {
 	if (!ready()) return;
+	// draw() precedes update(). The previous tick's cost only reflects
+	// a complete frame if a draw was submitted on that tick.
+	if (s_previousDraw) s_renderedUs = timing::frameUs();
+	s_previousDraw = s_lastDrawFrame == s_frame;
 	const u32 t0 = timing::ticks();
 	s_frame++;
 	s_readEvictions = 0;
@@ -2309,10 +2616,7 @@ void update(float x, float y, float leadX, float leadY) {
 #ifdef GTASADS_DEBUG
 	s_stats.sectorUs = timing::usSince(sectorT0);
 #endif
-	// after a suspend (pause menu) the visible set is rebuilt with a bigger
-	// budget for a moment instead of trickling back in over ~10 s; while
-	// driving, start one visible model at most. Spend up to 1.5 ms of
-	// spare 3D time on visible requests when the renderer finishes early.
+	// Driving allows one new model per update to bound heap pressure.
 	const bool fastDrive = player::driving();
 	// Bias the existing queue without moving the collision window away from CJ.
 	const bool scripted = sceneHint.frames > 0;
@@ -2334,7 +2638,26 @@ void update(float x, float y, float leadX, float leadY) {
 		const u32 renderUs = timing::sectionUs(timing::SEC_3D);
 		if (s_numWant && renderUs < 14000) budget += std::min<u32>(UPDATE_US / 2, 14000 - renderUs);
 	}
-	stream(budget, fastDrive ? 1 : 2, leadDx, leadDy);
+	// Never treat a repeated frame as spare rendering time. Recover the
+	// foreground first, then use a steady view to drain the visible queue.
+	if (!s_boost && !s_area && !scripted && !cutscene::active() && s_renderedUs) {
+		const bool steady = !(leadDx | leadDy) && s_steadyView;
+		if (!s_groundFallback && (s_lastDrawFrame + 1 != s_frame || s_renderedUs > 32000)) {
+			budget = std::min<u32>(budget, UPDATE_US / 2);
+		} else if ((s_groundFallback || steady) && (s_numWant || job.owner) && s_renderedUs < 30000) {
+			const u32 spare = 30000 - s_renderedUs;
+			budget += std::min<u32>(spare, s_groundFallback ? 1500 : 750);
+		}
+	}
+	// Give missing near-field collision a chance to allocate first. Keep
+	// draining active jobs and allow periodic starts even on a long miss.
+	int starts = fastDrive ? 1 : 2;
+	if (!s_boost && (leadDx || leadDy) && fastDrive && !scripted && col::stats().missing) {
+		// Count requests, not ticks: fixed frameskip can miss a tick modulus.
+		if (s_numWant && ++s_blockedRequests < 4) starts = 0;
+		else if (s_numWant) s_blockedRequests = 0;
+	} else s_blockedRequests = 0;
+	stream(budget, starts, leadDx, leadDy);
 	if (s_boost) s_boost--;
 	s_stats.updateUs = timing::usSince(t0);
 }
@@ -2572,7 +2895,7 @@ bool initStep() {
 	bool pending = false;
 	for (int i = 0; i < WORLD_MODEL_SLOTS && !pending; i++)
 		pending = s_slots[i].state == SLOT_LOADING || s_slots[i].state == SLOT_READING;
-	for (int i = 0; i < WORLD_TEX_ENTRIES && !pending; i++) pending = s_tex[i].state == TEX_STAGED;
+	pending |= s_stageBytes != 0;
 	if ((idle && !pending) || timing::vblanks() - s_preloadT0 > PRELOAD_MAX_VBLANKS) {
 		hud::log("world preload: %u models, %u tex %uK, lists %uK", s_stats.modelsReady, s_stats.textures,
 		         (unsigned)(s_texVram >> 10), (unsigned)(s_listBytes >> 10));
@@ -2582,21 +2905,35 @@ bool initStep() {
 	return false;
 }
 
+// A fragmented list only helps a contiguous request if one of its blocks
+// can make a large enough hole. Scene tiles do not belong to STREAM.
+static bool fitsAfterRelease(const Slot& s, uint32_t bytes) {
+	if (!s.segmented) return mem::reclaimable(s.list) >= bytes;
+	if (s_area == 14) return false;
+	for (auto* b = reinterpret_cast<ListBlock*>(s.list); b; b = b->next)
+		if (mem::reclaimable(b) >= bytes) return true;
+	return false;
+}
+
 bool releaseRam(uint32_t bytes, bool critical) {
 	critical = critical || cutscene::active();
 	if (!ready()) return false;
 	bool freed = false;
-	while ((critical || s_readEvictions < MAX_READ_EVICTIONS) && mem::stats(mem::REGION_STREAM).largestFree < bytes + 64) {
+	while ((critical || s_readEvictions < MAX_READ_EVICTIONS) && mem::stats(mem::REGION_STREAM).largestFree < bytes) {
 		int slot = lruSlot();   // prefer undrawn slots first
 		if (slot < 0) {
 			// Only essential allocations may displace the visible set.
 			if (!critical) break;
+			bool fits = false;
 			int32_t farthest = INT_MIN;
 			for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
 				const Slot& s = s_slots[i];
 				if (s.state != SLOT_READY) continue;
 				const int priority = s.priority - ((s_models[s.model].detail & (SURFACE | FRONT | TERMINAL)) ? 48 * 16 : 0);
-				if (priority > farthest) {
+				if (fits && priority <= farthest) continue;
+				const bool enough = fitsAfterRelease(s, bytes);
+				if ((enough && !fits) || (enough == fits && priority > farthest)) {
+					fits = enough;
 					farthest = priority;
 					slot = i;
 				}
@@ -2616,6 +2953,9 @@ void suspend() {
 	dropPrediction();
 	leadDx = leadDy = 0;
 	s_exitFloor = NONE;
+	s_renderedUs = 0;
+	s_groundFallback = s_steadyView = s_previousDraw = false;
+	s_blockedRequests = 0;
 	s_boost = 90;
 	memset(s_deferred, 0, sizeof s_deferred);
 	for (int i = 0; i < WORLD_MODEL_SLOTS; i++)
@@ -2730,6 +3070,8 @@ void draw(const DrawView& v) {
 	// A triangle occupies at most one slot. Only synchronise with the
 	// geometry engine if that upper bound could change the budget decision.
 	int uncounted = s_numGround ? drawGround(ox, oy, oz, budget - polys - 64) : 0;
+	s_groundFallback = uncounted != 0;
+	s_steadyView = s_cached >= 0 && s_viewValid;
 	int tierStart = 0;
 	for (int tier = 4; tier >= -1 && tierStart < s_numVis; tier--) {
 		int tierEnd = tierStart;
@@ -2819,6 +3161,7 @@ void draw(const DrawView& v) {
 		}
 	}
 #endif
+	s_lastDrawFrame = s_frame;
 	s_stats.drawn = drawn;
 	s_stats.culledBudget = dropped;
 	s_stats.polysAfter = (uint16_t)polys;

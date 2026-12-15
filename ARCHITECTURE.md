@@ -349,6 +349,9 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   alignment. libnds 2.0 `vramBlock_examineSpecial` underflows on a free gap smaller than the
   alignment padding and returns an address on top of a live palette (streamed map textures then
   overwrite each other's colours). A texture whose palette can't be allocated fails to load.
+  On ARM9, `platform/nds/backend/palette.h` sets bit 15 on eight aligned RGB555
+  colours per iteration with LDMIA, four ORRs against 0x80008000 and STMIA.
+  Halfword-only alignment and tails use scalar code. Padding stays transparent.
 - Budget: 2048 polys / 6144 verts per frame. Grove Street spawn: sky ~100 + CJ ~450, map up to
   `dbg::opts.worldPolys` (1800 total), weather FX after it.
 
@@ -2045,7 +2048,10 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   switch at 100 m (linked HD can draw up to the switch even when its IDE draw distance is
   shorter; LOD remains a fallback until the HD actually draws), sphere vs frustum
   (fixed point, 1/16 m), slot state. ARM9 projects range-checked sector and instance
-  centers with signed halfword DSP instructions. Each camera axis occupies four halfwords
+  centers with signed halfword DSP instructions. The scan shares the collision
+  gatherer's SMULBB/SMLABB squared distance calculation. Sector deltas are
+  bounded by 0x4000 and instance deltas by 0x6000 before the calculation.
+  Each camera axis occupies four halfwords
   so the first two components load as one word. Shifted model centers use 32-bit
   products because their offsets can exceed the signed halfword range.
   When the visible array is full, its least important
@@ -2100,17 +2106,31 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
 - **Model streaming** (`world::update`, ~3 ms budget, 2 starts/frame, including the
   short post-suspend boost): driving allows one start and 1.5 ms by default.
   With pending requests and less than 14 ms spent on 3D, the driving budget
-  grows by the unused portion of that time, up to 3 ms total. `startLoad` allocates
+  grows by the unused portion of that time, up to 3 ms before adjustments.
+  Exterior gameplay uses the last rendered CPU time to budget visible work.
+  Below 30 ms a repeated view without travel lead can borrow up to 750 us,
+  or up to 1500 us if collision triangles covered missing ground. A repeated
+  display frame or a CPU time above 32 ms limits ordinary work to 1.5 ms.
+  The post-suspend boost, interiors and scripted camera hints keep their own
+  budgets. Nearby ready slots get three ticks of protection in a steady view.
+  While driving with missing near collision, one in four updates with queued
+  requests may start a new model. Existing jobs keep progressing.
+  Prediction yields to missing collision, temporary ground, and slow frames.
+  A repeated frame can advance an existing prediction. New predictions use
+  a fresh draw and favour the travel direction beyond 12 m of lead.
+  `startLoad` allocates
   the DMDL buffer in STREAM, then reads at most two 16 KiB chunks per update in nearest-visible
   order (READING -> LOADING); a finished read is parsed in that frame only if the budget allows,
   otherwise it stays pending for the next update. Parsing starts with the highest-priority
   completed read. It then queues textures, found in the model TXD
   or its txdp parents
   (4-entry TXD directory cache). At most eight DMDLs may be reading or waiting for textures; each update
-  reads up to two queued textures in nearest-visible-instance order, with at most 32 KB staged
-  in RAM. Failed allocations defer a load rather than permanently marking a model missing.
-  `world::vblank` uploads
-  <= 24 KB per vblank, only while `video::textureUploadWindow()` (VCOUNT 192..201: libnds maps the
+  reads up to two queued textures in nearest-visible-instance order. Reads, uploads
+  and cancellations maintain a staged byte count so empty VBlanks skip the texture table.
+  RAM staging targets 32 KiB and uploads target 24 KiB per VBlank. Each allows one
+  oversized texture alone to ensure progress. Failed allocations can defer a load.
+  `world::vblank` preserves slot order and rechecks VCOUNT after eviction before
+  retrying. Uploads start only while `video::textureUploadWindow()` (VCOUNT 192..201: libnds maps the
   banks to LCD during the copy, the 3D engine starts the next frame at ~214; the rest waits a
   vblank), evicting unreferenced textures LRU over `WORLD_TEX_VRAM` (or stale model slots when
   all texture entries are referenced), and records
@@ -2118,12 +2138,22 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
 - **compile()**: walks atomics rather than unique geometries (shared meshes may be instanced
   more than once), bakes each atomic's parented DFF frame transform into the display-list
   vertices (a 128-entry per-atomic position cache avoids transforming shared triangle vertices
-  repeatedly). The function is in ITCM; its list buffer remains in SCRATCH/STREAM for DMA.
+  repeatedly). Both the bounds pass and cache misses decode XYZ once per vertex.
+  The active job caches the last frame index, matrix and translation-only flag
+  across yields and passes. The first local transform copies directly from DMDL.
+  Each ancestor transforms the four rows in place using signed 64-bit ARM9 dot
+  products. Each row retains its original XYZ until all three outputs are computed.
+  The ARM9 ITCM helper skips rotation for exact identity rotations. Other transforms
+  use SMULL/SMLAL with one Q12 shift per axis after the signed 64-bit sum.
+  The list buffer remains in SCRATCH/STREAM for DMA.
   Map and vehicle lists start with a full VTX_16. When one coordinate
   repeats, VTX_XY, VTX_XZ or VTX_YZ transmits only the other two. The last
   position survives compiler yields and split DMA transfers within a list.
   Power-of-two texture sizes allow masking to the whole repeat origin even
-  for negative UVs.
+  for negative UVs. ARM9 SMULWB/SMULWT scale both signed coordinates
+  of an aligned UV pair using material scales derived from the texture
+  dimensions and DMDL exponent (0..12). The high product avoids overflow
+  before converting to 12.4 texels.
   Model-wide s16 positions (scale 2^e folded into the instance matrix), per
   material POLY_ATTR (alpha, cull back, fog, light0) + texture registers. Adjacent
   triangles within one material can use a four-vertex strip when their shared
@@ -2132,7 +2162,10 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   use triangle lists. Both paths use TEXCOORD (shifted per triangle by whole repeats so 12.4 texcoords stay in range) and the
   lighting trick: vertex colour (prelit * material colour) as AMBIENT + constant NORMAL with
   diffuse/specular/emission 0 -> GE outputs prelit * light0, light0 = world light per frame (no
-  per-vertex CPU pass for the time of day). Emitted only when the colour changes. ~2.5 KB/model.
+  per-vertex CPU pass for the time of day). Emitted only when the colour changes.
+  White material or vertex colour preserves the other RGB555 input directly. VertexState::emitPrelit checks
+  capacity once for the whole vertex, including a possible additional command
+  header and the second VTX_16 argument. ~2.5 KB/model.
   One active job holds the builder, bounds and material cursors across frames. It checks
   the remaining streaming budget every 64 vertices during bounds calculation and every
   16 face groups during emission. Final storage checks the budget before each
@@ -2154,9 +2187,20 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   can evict at most two LRU slots across all frames. Failed source allocations defer retries for
   up to eight frames unless a large enough block becomes available. The eight
   retry entries match full model IDs and replace the oldest on overflow.
+  Separately, failed model slots normally wait 120 frames before a retry.
+  With active travel prediction, visible road surfaces within 64 m of the
+  camera can retry after 16 frames. A free block of at least 1 KiB and
+  enough total free STREAM space allow a segmented GX list attempt even
+  when the full request exceeds the largest free block.
   Sector instances, nearby model reads, texture staging and optional actor
   requests share a limit of three stale slot evictions per streaming step.
-  Script allocations and active cutscenes retain access to visible slots.
+  Normal LRU eviction also preserves ready slots used by the most recent map
+  draw across skipped renders. Simulation ticks alone cannot age out that view.
+  Critical collision, script and cutscene allocations may still evict visible
+  slots. Once stale slots run out, prefer a list whose release can satisfy the
+  request in one eviction, with the usual distance and surface priority as
+  tie breakers. TLSF counts the payload and free physical neighbours. Chained
+  lists are checked per block outside the airport scene with borrowed tiles.
   Models with negative queue priority can retry immediately and use an idle
   scratch tail for up to 24 KiB of source data. The same ownership rules
   apply as for a prediction hit.
@@ -2274,8 +2318,17 @@ CCollision / CColStore / CWorld::ProcessLineOfSight reduced to an on-foot player
   near list every 8 frames / 2 m moved / cache change: instances within `GATHER_M` 14 m, their
   transform copied (sectors may be freed by world::update) + a world AABB of the record bbox.
   Records within `STREAM_M` 48 m stream in nearest first (1.5 ms/frame, anything within 14 m
-  even past the budget), LRU over `COL_CACHE_BYTES` 192 KB. Under memory
-  pressure, try a stale collision record first. Outside cutscenes, only requests
+  even past the budget), LRU over `COL_CACHE_BYTES` 192 KB. On DS while
+  driving, the collision center already leads the vehicle by up to 10 m.
+  Use a 32 m streaming radius and pause speculative reads once 128 KiB is
+  resident. The 14 m near window keeps the full budget. Explicit scene
+  preloads, on-foot play and DSi retain the 48 m radius.
+  The runtime index links resident records through its existing padding
+  word so eviction scans only cached entries. Urgent allocations may
+  reclaim records outside the most recent gather before displacing map
+  models. Shared requests move up the queue when a nearer instance is
+  found. ARM9 uses SMULBB/SMLABB for bounded squared distances and skips
+  square roots for rejected sectors and cached distant records. Outside cutscenes, only requests
   within 14 m may displace recently drawn models, with roads evicted later. `pending()` = something near still
   missing or the sector window still loading: the player must not start falling then.
 - **Queries** (integer, model space, entry AABB -> model bbox -> BVH -> face bbox): `castSegment`
@@ -2346,7 +2399,14 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   clustering. Thin double-sided door panels use clustering at 1.25 times the configured
   ratio to keep the two surfaces aligned. Streamed like map models: DMDL read + textures staged (model TXD, then
   `models/generic/vehicle.txd` as txd parent, 64-entry shared cache), uploaded in `vehmdl::vblank`, then one GX
-  list per atomic: DIF_AMB per material (diffuse = colour, ambient 5/8), NORMAL per vertex, light0 = sun
+  list per atomic. If STREAM cannot hold a contiguous DMDL, one vehicle
+  can borrow up to 40 KiB from the scratch tail through texture upload.
+  The loader stages all lists in scratch, releases the DMDL and parsed
+  view, then allocates the largest lists first while keeping
+  the original draw order. If any part fails, it releases the partial lists
+  and texture references and retries through the bounded request queue.
+  Only complete models reach READY. Lighting uses DIF_AMB per material
+  (diffuse = colour, ambient 5/8), NORMAL per vertex, light0 = sun
   direction in the ped-light colour (dark for wrecks). Body colour placeholders (60,255,0 / 255,0,175) and the
   four light slots are DIF_AMB words patched in place (`setColours`, only on change). Atomics are classified by
   frame name: chassis, wheel (one geometry drawn at the 4 wheel dummies, scaled to the IDE wheel size, left
@@ -3274,7 +3334,14 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   and displacement after acceleration. The driving counter requires actual control of the car.
   Place an empty `gtasads_bike.txt` in a separate SD profile to ride model
   522 for 500 frames. This bypasses the entry animation and writes at frame
-  1110. Check that the bike actually moved along the route. `empty` counts
+  1110. The bike test releases world models at frame 331 to make room
+  for the bike before the timed window. Check that it actually moved.
+  `textureState=1` indicates that staged bytes and live VRAM match the texture table.
+  The texture report counts cache hits, reuse of unreferenced entries, evictions,
+  retries and failed uploads. It records total and peak upload time per VBlank in µs.
+  `colMissing` counts frames with missing near collision records,
+  `colPending` includes outstanding prefetch requests and `colUs` measures
+  average collision update time in microseconds. `empty` counts
   frames with zero map instances and `sparse` counts frames with fewer than
   ten. `patches` counts frames with temporary road triangles. The roads line
   restricts the LOD counters to classified surfaces. A temporary triangle
@@ -3313,7 +3380,17 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   and 2053 quaternion cases and times 128 calls (best of eight batches).
   It also checks 1024 ARM radar rows against a per-pixel reference, including
   guard pixels, missing tiles and negative steps. It compares 4156 frustum
-  decisions and 8193 quaternion interpolations against C++. The interpolation
+  decisions and 8193 quaternion interpolations against C++. The worldXYZ check
+  compares 3072 transformed coordinates against the scalar reference for translated
+  and rotated frames. The same suite compares 256 frame chains with the scalar
+  matrix implementation and 1536 prelit encodings with individual GX commands,
+  including short buffers. matrixUs and vertexUs report reference/optimized
+  times for 128 transforms and 256 vertices. Palette tests cover counts 0 through
+  256 with both halfword offsets on input and output (1028 comparisons).
+  `ticks128` compares scalar and ARM9 timings for 128 full 256-colour palettes
+  using the best of eight runs. PREDICTTEST also includes these
+  checks in gtasads_prediction.txt after recording the route metrics.
+  Material checks cover 1024 RGB555 channel pairs and 1456 signed UV coordinates. The interpolation
   timings include the fraction calculation at time 3 between keys at 0 and 7.
   The dot and cross tests compare 4132 Q8.24 vector pairs per operation,
   including extreme signed components. Each timing uses the same fixed pair

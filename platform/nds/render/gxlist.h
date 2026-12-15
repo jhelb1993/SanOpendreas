@@ -68,6 +68,7 @@ public:
 	u32 words() const { return m_n; }
 
 private:
+	friend struct VertexState;
 	void open(u8 id, int params);
 	u32* m_buf;
 	u32 m_cap, m_n, m_hdr;
@@ -82,15 +83,28 @@ struct VertexState {
 	bool valid = false;
 
 	void emit(ListBuilder& dl, s32 a, s32 b, s32 c) {
-		const u32 xy = (u16)a | ((u32)(u16)b << 16);
-		if (valid && c == z) dl.cmd(CMD_VTX_XY, xy);
-		else if (valid && b == y) dl.cmd(CMD_VTX_XZ, (u16)a | ((u32)(u16)c << 16));
-		else if (valid && a == x) dl.cmd(CMD_VTX_YZ, (u16)b | ((u32)(u16)c << 16));
-		else dl.cmd(CMD_VTX_16, xy, (u16)c);
+		u32 pair;
+		const u8 cmd = encode(a, b, c, pair);
+		if (cmd == CMD_VTX_16) dl.cmd(cmd, pair, (u16)c);
+		else dl.cmd(cmd, pair);
+	}
+
+	// Map lighting uses a constant +Y normal when the ambient colour changes.
+	void emitPrelit(ListBuilder& dl, s32 a, s32 b, s32 c, bool textured, u32 uv, u32 colour, u32& lastColour);
+
+private:
+	u8 encode(s32 a, s32 b, s32 c, u32& pair) {
+		u8 cmd = CMD_VTX_16;
+		if (valid && c == z) cmd = CMD_VTX_XY;
+		else if (valid && b == y) cmd = CMD_VTX_XZ;
+		else if (valid && a == x) cmd = CMD_VTX_YZ;
+		pair = (u16)(cmd == CMD_VTX_YZ ? b : a) |
+		       ((u32)(u16)(cmd == CMD_VTX_YZ || cmd == CMD_VTX_XZ ? c : b) << 16);
 		x = a;
 		y = b;
 		z = c;
 		valid = true;
+		return cmd;
 	}
 };
 
