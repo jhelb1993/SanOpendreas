@@ -16,7 +16,7 @@ constexpr q TS = fx::F(50.0 / 60.0);          // CTimer::ms_fTimeStep per 60 Hz 
 constexpr q GRAVITY = fx::F(0.008);           // per step^2
 constexpr int NUM_SPH = 10;
 
-struct Gear { q maxVel, up, down; };
+struct Gear { q maxVel, up, down, acceleration; };
 
 // tHandlingData (+ bike / boat / flying) in fixed point, game units.
 struct Hand {
@@ -49,6 +49,7 @@ struct Car {
 	vehdata::Info h;            // logical handling and model properties
 	Hand k;
 	Gear gears[7];
+	q maxChange;  // shared reverse / first gear speed offset
 	// CPhysical, fixed point
 	fx::wp pos[3];              // world, Q24 in s64
 	V right, fwd, up;           // CMatrix rows
@@ -126,6 +127,7 @@ extern Car g_cars[MAX];
 extern u32 g_colTicks;                  // collision query ticks (wheel lines + body spheres)
 void physSetup(Car& c);                 // after the model is ready: lines, spheres, handling, ground
 void physStep(Car& c);                  // one 60 Hz step
+bool inRange(const Vehicle& v);
 void physPair(Car& a, Car& b);          // vehicle vs vehicle
 bool trainApproach(float x, float y, float z, int& track, float& dist, float pos[3]);
 void physPlace(Car& c);                 // drop onto the ground / water / track

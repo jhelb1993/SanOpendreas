@@ -51,6 +51,10 @@ void asmTest(int f);
 #include "render/renderer.h"
 #endif
 
+#ifdef GTASADS_AUDTEST
+namespace aebank { void logCache(FILE* out); }
+#endif
+
 namespace hud {
 
 static void panelLabel(int x,int y,int width,int align,u16 colour,const char* key,
@@ -446,6 +450,14 @@ static void audTest(int f) {
 	if (f == 1340) cap("sand", 2.0f);
 	if (f == 1420) log("sand");
 	if (f == 1421 && out) {
+		aebank::logCache(out);
+		audio::setEnabled(false);
+		aebank::logCache(out);
+		audio::setEnabled(true);
+	}
+	if (f == 1451 && out) {
+		log("resumed");
+		aebank::logCache(out);
 		fclose(out);
 		out = nullptr;
 	}

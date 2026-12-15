@@ -168,6 +168,10 @@ void setEnabled(bool on) {
 		aebank::releaseSamples();
 		s_stats.serviceUs = 0;
 	} else {
+		if (s_gameStep >= 4) {
+			aestream::reserve();
+			aebank::reserveCache();
+		}
 		sfx::queueMenuSounds();
 		if (s_game) queueGameSounds();
 	}
@@ -189,7 +193,10 @@ bool initGameStep() {
 		         (unsigned long)(aebank::stats().bytes >> 10));
 		break;
 	case 4:
-		if (enabled()) aestream::reserve();
+		if (enabled()) {
+			aestream::reserve();
+			aebank::reserveCache();
+		}
 		return aeradio::initStep();
 	default: return true;
 	}

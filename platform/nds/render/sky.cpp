@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include "render/sky.h"
 
 #include <math.h>
@@ -507,10 +508,10 @@ static u32 s_fxVbl;
 
 static inline s32 rndi(s32 range) { return (s32)(rand() % (range > 0 ? range : 1)); }
 
-// world point (1/256 m) relative to the camera -> v16 under R * scale(4)
-static inline void dropVtx(s32 x, s32 y, s32 z, s32 cx, s32 cy, s32 cz) {
-	glVertex3v16((v16)((x - cx) * 4), (v16)((z - cz) * 4), (v16)(-(y - cy) * 4));
-}
+static_assert(sizeof(Drop) == 12 && sizeof(Splash) == 16 && offsetof(Splash, age) == 12);
+extern "C" void weatherDrift(Drop*, int, const s32*);
+extern "C" void weatherStreaks(volatile u32*, const Drop*, int, const s32*);
+extern "C" void weatherSplashes(volatile u32*, Splash*, int, const s32*);
 
 struct Precip {
 	int count;            // drops alive
@@ -533,17 +534,11 @@ static void precipitation(const View& v, const Precip& p, u32 dv) {
 		for (Drop& d : s_drops) d = { bx - H + rndi(W), by - H + rndi(W), gz + rndi(p.height) };
 		s_dropsInit = true;
 	}
-	glPolyFmt(POLY_ALPHA(p.alpha) | POLY_CULL_NONE | POLY_ID(nextId()));
-	glBegin(GL_TRIANGLES);
+	const s32 motion[] = {p.vx * (s32)dv, p.vy * (s32)dv, p.vz * (s32)dv, bx - H, by - H, W};
+	weatherDrift(s_drops, p.count, motion);
+	// Respawn in index order to preserve the random sequence and splash ring.
 	for (int i = 0; i < p.count; i++) {
 		Drop& d = s_drops[i];
-		d.x += p.vx * (s32)dv;
-		d.y += p.vy * (s32)dv;
-		d.z += p.vz * (s32)dv;
-		while (d.x - bx >= H) d.x -= W;
-		while (d.x - bx < -H) d.x += W;
-		while (d.y - by >= H) d.y -= W;
-		while (d.y - by < -H) d.y += W;
 		if (d.z < gz) {
 			if (p.splash && (i & 1)) {
 				s_splash[s_splashNext] = { d.x, d.y, gz, 0 };
@@ -554,28 +549,15 @@ static void precipitation(const View& v, const Precip& p, u32 dv) {
 		} else if (d.z >= gz + p.height) {
 			d.z -= p.height;
 		}
-		glColor(p.head);
-		dropVtx(d.x, d.y, d.z, camX, camY, camZ);
-		glColor(p.tail);
-		const s32 tx = d.x - p.vx * p.trail, ty = d.y - p.vy * p.trail, tz = d.z - p.vz * p.trail;
-		dropVtx(tx, ty, tz, camX, camY, camZ);
-		dropVtx(tx, ty, tz, camX, camY, camZ);
 	}
+	const s32 streak[] = {camX, camY, camZ, p.vx * p.trail, p.vy * p.trail, p.vz * p.trail, p.head, p.tail};
+	glPolyFmt(POLY_ALPHA(p.alpha) | POLY_CULL_NONE | POLY_ID(nextId()));
+	glBegin(GL_TRIANGLES);
+	weatherStreaks(&GFX_VERTEX16, s_drops, p.count, streak);
 	if (p.splash) {
-		// a tiny crown: two short lines opening up for 8 frames
+		const s32 crown[] = {camX, camY, camZ, bx - H, by - H, W, (s32)dv};
 		glColor(p.head);
-		for (Splash& s : s_splash) {
-			if (s.age >= 8) continue;
-			const s32 r = 12 + s.age * 5, h = 20 + s.age * 3;
-			if (s.x - bx >= H || s.x - bx < -H || s.y - by >= H || s.y - by < -H) { s.age = 8; continue; }
-			dropVtx(s.x, s.y, s.z, camX, camY, camZ);
-			dropVtx(s.x - r, s.y, s.z + h, camX, camY, camZ);
-			dropVtx(s.x - r, s.y, s.z + h, camX, camY, camZ);
-			dropVtx(s.x, s.y, s.z, camX, camY, camZ);
-			dropVtx(s.x + r, s.y + r / 2, s.z + h, camX, camY, camZ);
-			dropVtx(s.x + r, s.y + r / 2, s.z + h, camX, camY, camZ);
-			s.age = (u8)(s.age + dv);
-		}
+		weatherSplashes(&GFX_VERTEX16, s_splash, MAX_SPLASH, crown);
 	}
 	glEnd();
 }

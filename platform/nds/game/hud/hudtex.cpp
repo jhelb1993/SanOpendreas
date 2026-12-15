@@ -7,6 +7,11 @@
 
 namespace hudtex {
 
+using Decoder = void(u16*, u8*, const u8*, const u16*, unsigned, unsigned);
+extern "C" {
+	Decoder decodePal4, decodePal16, decodePal256, decodeA3I5, decodeA5I3, decodeDirect;
+}
+
 const ds::TexHeader* find(const void* dtxd, const char* name) {
 	const ds::TxdHeader* th = (const ds::TxdHeader*)dtxd;
 	if (!dtxd || th->magic != DS_FOURCC('D', 'T', 'X', 'D')) return nullptr;
@@ -59,6 +64,16 @@ bool decodeInto(const ds::TexHeader* h, u16* col, u8* alpha) {
 	const int n = h->width * h->height;
 	const u8* tex = (const u8*)h + sizeof(ds::TexHeader);
 	const u16* pal = (const u16*)(tex + ((h->texelBytes + 3) & ~3));
+#ifdef ARM9
+	static constexpr Decoder* decoders[] = {
+		nullptr, decodeA3I5, decodePal4, decodePal16, decodePal256, nullptr, decodeA5I3, decodeDirect
+	};
+	if (n > 0 && !(n & 3) && h->format < 8 && decoders[h->format]) {
+		const unsigned zero = h->flags & ds::TEX_COLOR0_TRANSPARENT ? 0 : 255;
+		decoders[h->format](col, alpha, tex, pal, n, zero);
+		return true;
+	}
+#endif
 	for (int i = 0; i < n; i++) {
 		const Pix p = px(h, tex, pal, i);
 		col[i] = p.c;

@@ -37,6 +37,7 @@ enum : uint16_t {
 };
 enum : uint16_t { SND_COL_METAL_SCRAPE = 0x02, SND_COL_COLCAR01 = 0x14, SND_COL_COLCAR12 = 0x1C, SND_COL_COLCARPED = 0x1D,
                   SND_COL_SOLID_METAL = 0x41, SND_COL_WINDSCREEN = 0x44 };
+static constexpr uint16_t SND_SIREN_WAIL = 10; // GENRL horn bank
 enum : uint16_t { SND_EXP_FIRE_LOOP = 0, SND_EXP_DISTANT_L = 1, SND_EXP_LOWBEE_L = 2, SND_EXP_MAIN_L = 3 };
 enum : int16_t {
 	AE_GENERAL_VEHICLE_SOUND = 77, AE_CAR_BONNET_OPEN = 78, AE_CAR_BONNET_CLOSE = 84, AE_WINDSCREEN_SHATTER = 91,
@@ -46,7 +47,7 @@ enum : int16_t {
 // CAECollisionAudioEntity has no event volume: its base level
 static constexpr float CRASH_VOL = 0.0f;
 
-enum Snd { S_IDLE, S_REV, S_AC, S_CRZ, S_HORN, S_SKID, S_FIRE, S_COUNT };
+enum Snd { S_IDLE, S_REV, S_AC, S_CRZ, S_SIGNAL, S_SKID, S_FIRE, S_COUNT };
 enum State : uint8_t { ST_OFF, ST_ID, ST_CRZ_DUMMY, ST_AC, ST_CRZ, ST_SPIN };
 
 struct Entity {
@@ -259,8 +260,9 @@ void update(int h, const aeveh::Params& p) {
 	if (!bicycle) prepare(e);
 	// Bicycles and no-vehicle (10) have no engine; motorcycles, boats,
 	// aircraft and trains run the dummy engine loops (their rotor / prop / motor banks)
-	if (p.wrecked || !p.engineOn || bicycle || e.s->type >= 10 || e.s->dummyBank < 0) {
-		for (int k : { S_IDLE, S_REV, S_AC, S_CRZ, S_HORN, S_SKID }) stopSnd(e, k);
+	const bool running = !p.wrecked && p.engineOn && !bicycle && e.s->type < 10 && e.s->dummyBank >= 0;
+	if (!running) {
+		for (int k : { S_IDLE, S_REV, S_AC, S_CRZ, S_SKID }) stopSnd(e, k);
 		e.state = ST_OFF;
 	} else {
 		const float base = ae::defaultVolume(AE_GENERAL_VEHICLE_SOUND) + e.s->volOffset - (p.player ? 0.0f : 3.0f);
@@ -270,11 +272,14 @@ void update(int h, const aeveh::Params& p) {
 			stopSnd(e, S_CRZ);
 			dummyEngine(e, p, base);
 		}
-		// PlayHornOrSiren
-		if (p.horn && e.s->horn >= 1)
-			loop(e, S_HORN, BANK_HORN, (uint16_t)e.s->horn, p, ae::defaultVolume(AE_CAR_HORN) + e.s->volOffset, e.s->hornPitch, 2.5f);
-		else stopSnd(e, S_HORN);
 	}
+	// PlayHornOrSiren shares one loop. Parked roadblocks can signal with the engine off.
+	if ((p.siren && !p.wrecked && !bicycle) || (running && p.horn && e.s->horn >= 1)) {
+		const uint16_t id = p.siren ? SND_SIREN_WAIL : (uint16_t)e.s->horn;
+		if (e.snd[S_SIGNAL] && e.snd[S_SIGNAL]->p.id != id) stopSnd(e, S_SIGNAL);
+		loop(e, S_SIGNAL, BANK_HORN, id, p, ae::defaultVolume(AE_CAR_HORN) + e.s->volOffset,
+		     p.siren ? 1.0f : e.s->hornPitch, 2.5f);
+	} else stopSnd(e, S_SIGNAL);
 	// ProcessVehicleSkidding: one loop, type by contact surface
 	if (!bicycle && !p.wrecked && p.skid > 0.0f) {
 		const uint16_t id = p.surface == 9 || p.surface == 10 || (p.surface >= 80 && p.surface <= 83) ? SND_GRASS_SKID_A

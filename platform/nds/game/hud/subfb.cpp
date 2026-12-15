@@ -1,6 +1,7 @@
 #include "game/hud/subfb.h"
 
 #include <string.h>
+#include "backend/hud_pixels.h"
 #ifdef GTASADS_ASMTEST
 #include "platform/timing.h"
 #endif
@@ -96,10 +97,12 @@ void present() {
 }
 
 void clear(u16 c) {
-	u16* p = frame();
-	// 32-bit fill: two identical pixels per word
-	u32 w = (u32)c | ((u32)c << 16);
-	for (int i = 0; i < W * H / 2; i++) ((u32*)p)[i] = w;
+#ifdef ARM9
+	hudFill16(frame(), W, H, c);
+#else
+	u16* dst = frame();
+	for (int i = 0; i < W*H; ++i) dst[i] = c;
+#endif
 }
 
 void pixel(int x, int y, u16 c) {
@@ -113,7 +116,11 @@ void hline(int x, int y, int w, u16 c) {
 	if (x + w > W) w = W - x;
 	if (w <= 0) return;
 	u16* p = frame(x, y, w, 1) + y * STRIDE + x;
-	for (int i = 0; i < w; i++) p[i] = c;
+#ifdef ARM9
+	hudFill16(p, w, 1, c);
+#else
+	for (int i = 0; i < w; ++i) p[i] = c;
+#endif
 }
 
 void rect(int x, int y, int w, int h, u16 c) {
@@ -123,15 +130,11 @@ void rect(int x, int y, int w, int h, u16 c) {
 	if (y + h > H) h = H - y;
 	if (w <= 0 || h <= 0) return;
 	mark(x, y, w, h);
-	const u32 w2 = (u32)c | ((u32)c << 16);
-	for (int j = 0; j < h; j++) {
-		u16* p = s_buf + (y + j) * STRIDE + x;
-		int n = w;
-		if ((uintptr_t)p & 2) { *p++ = c; n--; }      // align to a word
-		u32* q = (u32*)p;
-		for (; n >= 2; n -= 2) *q++ = w2;           // two pixels per store
-		if (n) *(u16*)q = c;
-	}
+#ifdef ARM9
+	hudFill16(s_buf + y * STRIDE + x, w, h, c);
+#else
+	for (int j = 0; j < h; ++j) hline(x, y+j, w, c);
+#endif
 }
 
 static inline u16 blend(u16 dst, u16 src, u8 a) {
@@ -151,11 +154,17 @@ void rectBlend(int x, int y, int w, int h, u16 c, u8 a) {
 	if (x + w > W) w = W - x;
 	if (y + h > H) h = H - y;
 	if (w <= 0 || h <= 0) return;
+	if (!a) return;
+	if (a == 255) { rect(x, y, w, h, c); return; }
 	mark(x, y, w, h);
-	for (int j = 0; j < h; j++) {
-		u16* p = s_buf + (y + j) * STRIDE + x;
-		for (int i = 0; i < w; i++) p[i] = blend(p[i], c, a);
+#ifdef ARM9
+	hudBlend16(s_buf + y * STRIDE + x, w, h, c, a);
+#else
+	for (int j = 0; j < h; ++j) {
+		u16* dst = s_buf + (y+j)*STRIDE + x;
+		for (int i = 0; i < w; ++i) dst[i] = blend(dst[i], c, a);
 	}
+#endif
 }
 
 void circle(int cx, int cy, int r, u16 c) {
@@ -177,21 +186,25 @@ void circle(int cx, int cy, int r, u16 c) {
 
 void blit(const Sprite& s, int x, int y) {
 	mark(x, y, s.w, s.h);
-	for (int j = 0; j < s.h; j++) {
-		const int dy = y + j;
-		if ((unsigned)dy >= (unsigned)H) continue;
-		u16* dst = s_buf + dy * STRIDE;
-		for (int i = 0; i < s.w; i++) {
-			const int dx = x + i;
-			if ((unsigned)dx >= (unsigned)W) continue;
-			const u8 a = s.alpha[j * s.w + i];
-			if (a) dst[dx] = blend(dst[dx], s.col[j * s.w + i], a);
-		}
+	const int left = x < 0 ? -x : 0, right = x + s.w > W ? W - x : s.w;
+	if (left >= right) return;
+	for (int j = 0; j < s.h; ++j) {
+		if ((unsigned)(y + j) >= H) continue;
+		const int offset = j * s.w + left;
+#ifdef ARM9
+		hudBlit16(s_buf + (y + j) * STRIDE + (x + left), s.col + offset, s.alpha + offset, right - left);
+#else
+		u16* dst = s_buf + (y+j)*STRIDE + (x+left);
+		for (int i = 0; i < right-left; ++i)
+			dst[i] = blend(dst[i], s.col[offset+i], s.alpha[offset+i]);
+#endif
 	}
 }
 
 void blitScaled(const Sprite& s, int x, int y, int w, int h) {
 	mark(x, y, w, h);
+	const int left = x < 0 ? -x : 0, right = x + w > W ? W - x : w;
+	if (left >= right || h <= 0) return;
 	// 16.16 src stepping: adds, not per-pixel divides
 	const u32 xStep = ((u32)s.w << 16) / (u32)w;
 	const u32 yStep = ((u32)s.h << 16) / (u32)h;
@@ -203,16 +216,15 @@ void blitScaled(const Sprite& s, int x, int y, int w, int h) {
 		if ((unsigned)dy >= (unsigned)H) continue;
 		const u16* crow = s.col + sy * s.w;
 		const u8* arow = s.alpha + sy * s.w;
-		u16* dst = s_buf + dy * STRIDE;
-		u32 ix = 0;
-		for (int i = 0; i < w; i++) {
-			const int dx = x + i;
-			const int sx = (int)(ix >> 16);
-			ix += xStep;
-			if ((unsigned)dx >= (unsigned)W) continue;
-			const u8 a = arow[sx];
-			if (a) dst[dx] = blend(dst[dx], crow[sx], a);
+#ifdef ARM9
+		hudScale16(s_buf + dy * STRIDE + (x + left), crow, arow, right - left, left * xStep, xStep);
+#else
+		u16* dst = s_buf + dy*STRIDE;
+		for (int i = left; i < right; ++i) {
+			const int sx = (i*xStep) >> 16;
+			dst[x+i] = blend(dst[x+i], crow[sx], arow[sx]);
 		}
+#endif
 	}
 }
 
@@ -247,14 +259,17 @@ void mask(int x, int y, int w, int h, const u8* cov, int pitch, u16 c, u8 ga) {
 	// the cached glyph maps without re-rasterizing per alpha step)
 	const int x0 = x < 0 ? 0 : x, x1 = x + w > W ? W : x + w;
 	const int y0 = y < 0 ? 0 : y, y1 = y + h > H ? H : y + h;
-	for (int j = y0; j < y1; j++) {
-		u16* dst = s_buf + j * STRIDE;
-		const u8* row = cov + (j - y) * pitch;
-		for (int i = x0; i < x1; i++) {
-			const int a = (row[i - x] * ga) >> 8;
-			if (a) dst[i] = blend(dst[i], c, (u8)a);
-		}
+	if (!ga || x1 <= x0 || y1 <= y0) return;
+#ifdef ARM9
+	hudMask16(s_buf + y0 * STRIDE + x0, cov + (y0 - y) * pitch + (x0 - x),
+	          x1 - x0, y1 - y0, pitch, c, ga);
+#else
+	for (int j = y0; j < y1; ++j) {
+		u16* dst = s_buf + j*STRIDE;
+		const u8* row = cov + (j-y)*pitch;
+		for (int i = x0; i < x1; ++i) dst[i] = blend(dst[i], c, (row[i-x]*ga) >> 8);
 	}
+#endif
 }
 
 }

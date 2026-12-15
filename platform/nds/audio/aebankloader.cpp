@@ -1,6 +1,7 @@
 #include "audio/aebankloader.h"
 
 #include <nds.h>
+#include <new>
 #include <stdio.h>
 #include <string.h>
 
@@ -10,6 +11,7 @@
 #include "game/world.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
+#include "mem/tlsf.h"
 #include "platform/timing.h"
 
 namespace aebank {
@@ -109,12 +111,58 @@ static Pak* pakFor(uint16_t bank, uint16_t& index) {
 	return p.f && index < p.numBanks ? &p : nullptr;
 }
 
-// Only reclaim stale map slots within the normal frame budget. During
-// cutscenes releaseRam can also discard visible models, so skip it there.
+// Keep room for transient effects after the map has fragmented STREAM.
+// This heap lives in one tagged allocation, including its control table.
+// Only the ARM9 bank loader accesses it. Live sample buffers never move.
+static mem::Tlsf* s_reserve;
+
+#ifdef GTASADS_AUDTEST
+void logCache(FILE* out) {
+	fprintf(out, "cache capacity=%u used=%u peak=%u valid=%d heap=%d\n",
+	        s_reserve ? unsigned(s_reserve->capacity()) : 0,
+	        s_reserve ? unsigned(s_reserve->used()) : 0,
+	        s_reserve ? unsigned(s_reserve->peak()) : 0,
+	        !s_reserve || s_reserve->check(), mem::check());
+	for (const Entry& e : s_e)
+		if (e.state == E_FAILED || e.state == E_STARVED)
+			fprintf(out, "bank=%u id=%u starved=%d\n", e.bank, e.id, e.state == E_STARVED);
+}
+#endif
+
+void reserveCache() {
+	if (s_reserve || !available()) return;
+	constexpr size_t header = (sizeof(mem::Tlsf) + 7) & ~size_t(7);
+	// Rain and thunder can overlap for ~43 KiB, plus action effects.
+	constexpr size_t transientBytes = 64 * 1024;
+	for (size_t size = transientBytes; size >= 16 * 1024; size /= 2) {
+		auto* block = static_cast<uint8_t*>(mem::alloc(size, mem::TAG_AUDIO));
+		if (!block) continue;
+		s_reserve = new (block) mem::Tlsf;
+		s_reserve->init(block + header, size - header);
+		break;
+	}
+}
+
+static void freeAudio(void* p) {
+	if (!p) return;
+	if (s_reserve && s_reserve->owns(p)) s_reserve->free(p);
+	else mem::free(p);
+}
+
 static bool evictOne();
-static void* allocateAudio(uint32_t bytes, bool sample) {
-	void* p = mem::alloc(bytes, mem::TAG_AUDIO);
-	while (!p && sample && evictOne()) p = mem::alloc(bytes, mem::TAG_AUDIO);
+static void* allocateAudio(uint32_t bytes, bool sample, bool pinned = false) {
+	// Prefer small gaps in STREAM for offset tables. Samples use the
+	// reserve first so large buffers can be reused across weather changes.
+	const bool fits = s_reserve && bytes <= s_reserve->capacity();
+	auto tryAllocate = [&]() -> void* {
+		if (sample && !pinned && fits)
+			if (void* p = s_reserve->alloc(bytes, mem::TAG_AUDIO)) return p;
+		if (void* p = mem::alloc(bytes, mem::TAG_AUDIO)) return p;
+		return (!sample || pinned) && fits ? s_reserve->alloc(bytes, mem::TAG_AUDIO) : nullptr;
+	};
+	void* p = tryAllocate();
+	while (!p && sample && evictOne()) p = tryAllocate();
+	// Only reclaim stale map slots within the normal frame budget.
 	if (!p && !cutscene::active() && world::releaseRam(bytes))
 		p = mem::alloc(bytes, mem::TAG_AUDIO);
 	return p;
@@ -140,7 +188,7 @@ static Table* table(uint16_t bank, bool* starved = nullptr) {
 	}
 	if (t->offs) {
 		s_stats.tableBytes -= t->n * 4u;
-		mem::free(t->offs);
+		freeAudio(t->offs);
 		t->offs = nullptr;
 	}
 	t->offs = (uint32_t*)allocateAudio(bh.numSounds * 4u + 4, false);
@@ -149,7 +197,7 @@ static Table* table(uint16_t bank, bool* starved = nullptr) {
 		return nullptr;
 	}
 	if (fread(t->offs, 4, bh.numSounds, p->f) != bh.numSounds) {
-		mem::free(t->offs);
+		freeAudio(t->offs);
 		t->offs = nullptr;
 		return nullptr;
 	}
@@ -194,7 +242,7 @@ static void freeEntry(Entry& e) {
 	if (e.state == E_QUEUED) s_stats.queued--;
 	if (e.state == E_FAILED || e.state == E_STARVED) s_stats.failed--;
 	if (e.pinned) s_stats.pinned--;
-	mem::free(e.blob);
+	freeAudio(e.blob);
 	e = {};
 }
 
@@ -263,10 +311,10 @@ static void read(Entry& e) {
 		return;
 	const uint32_t bytes = (h.dataBytes + 3) & ~3u;
 	while (s_stats.bytes + bytes > AUDIO_CACHE_BYTES && evictOne()) {}
-	void* blob = allocateAudio(bytes, true);
+	void* blob = allocateAudio(bytes, true, e.pinned);
 	if (!blob) return starved(e);
 	if (fread(blob, 1, bytes, p->f) != bytes) {
-		mem::free(blob);
+		freeAudio(blob);
 		return;
 	}
 	DC_FlushRange(blob, bytes);   // the sound DMA reads main RAM, not the D-cache
@@ -357,6 +405,19 @@ void drop(uint16_t bank, uint16_t id) {
 void releaseSamples() {
 	for (Entry& e : s_e)
 		if (e.state != E_FREE && !e.refs) freeEntry(e);
+	if (s_reserve) {
+		for (Table& t : s_tables) {
+			if (!t.offs || !s_reserve->owns(t.offs)) continue;
+			s_stats.tableBytes -= t.n * 4u;
+			freeAudio(t.offs);
+			t = {};
+		}
+		if (!s_reserve->blocks()) {
+			s_reserve->~Tlsf();
+			mem::free(s_reserve);
+			s_reserve = nullptr;
+		}
+	}
 	s_stats.serviceUs = 0;
 }
 

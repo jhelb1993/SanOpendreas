@@ -1,5 +1,6 @@
 #include "game/hud/hudfont.h"
 #include "game/scm_text.h"
+#include "backend/hud_pixels.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,8 @@
 namespace hudfont {
 
 static u8* s_cov[2];            // coverage maps: [0]=font2, [1]=font1
+static bool s_packed[2];
+static u8 s_coverage[2][8];
 static u8 s_prop[2][210];
 static bool s_ok;
 static constexpr u32 ARENA_BYTES = 72 * 1024;
@@ -47,7 +50,29 @@ static void loadProp(const char* path) {
 	fclose(f);
 }
 
-// One font atlas per call (each is a 64 KB decode), then the metrics: the
+// Single-colour A3I5 needs only the alpha code. Keep the exact original
+// integer rounding in the lookup table. Custom atlases retain the decoder.
+static u8* loadCoverage(int fi, const ds::TexHeader* h) {
+	if (!h || h->magic != DS_FOURCC('D','T','E','X') || h->width != 256 || h->height != 256) return nullptr;
+	if (h->format != 1 || h->numColors != 1 || h->texelBytes != 65536)
+		return hudtex::decodeCoverage(h);
+	auto* dst = (u8*)mem::perm(32768, mem::TAG_HUD);
+	if (!dst) return nullptr;
+	const u8* tex = (const u8*)(h + 1);
+	const u16 c = *(const u16*)(tex + h->texelBytes);
+	const int lum = ((c & 31) + ((c >> 5) & 31) + ((c >> 10) & 31)) / 3;
+	for (int a = 0; a < 8; ++a) s_coverage[fi][a] = (u8)((a * 255 / 7) * lum / 31);
+#ifdef ARM9
+	hudPackFont(dst, tex, h->texelBytes / 8);
+#else
+	for (unsigned i = 0; i < h->texelBytes; i += 2)
+		dst[i/2] = (tex[i] >> 5) | ((tex[i+1] >> 5) << 4);
+#endif
+	s_packed[fi] = true;
+	return dst;
+}
+
+// One font atlas per call, then the metrics. The
 // loading screen spreads them over frames. The atlases and the glyph cache
 // live in PERM: they are never freed.
 static TxdFile s_txd;
@@ -59,7 +84,7 @@ bool initStep() {
 	if (s_initStep <= 1) {
 		mem::Scratch scratch;
 		const int fi = s_initStep;   // [0]=font2, [1]=font1
-		if (!s_cov[fi]) s_cov[fi] = hudtex::decodeCoverage(s_txd.load(fi == 0 ? "font2" : "font1", scratch));
+		if (!s_cov[fi]) s_cov[fi] = loadCoverage(fi, s_txd.load(fi == 0 ? "font2" : "font1", scratch));
 		if (!s_cov[fi]) return false;
 		s_initStep++;
 		return false;
@@ -121,7 +146,8 @@ static void rasterCov(int fi, u8 id, int dstW, int dstH, u8* dst) {
 	const u8* cov = s_cov[fi];
 	const int sx = (id % 16) * 16 + 1;         // ~0.0021 src margin like the original
 	const int sy = (id / 16) * 20;
-	if (dstW == 16 && dstH == 20 && sy + dstH <= 256) {
+	const bool exact = dstW == 16 && dstH == 20 && sy + dstH <= 256;
+	if (exact && !s_packed[fi]) {
 		for (int j = 0; j < dstH; j++)
 			memcpy(dst + j * dstW, cov + (sy + j) * 256 + sx - 1, dstW);
 		return;
@@ -131,6 +157,21 @@ static void rasterCov(int fi, u8 id, int dstW, int dstH, u8* dst) {
 	if (srcH <= 0) { memset(dst, 0, (size_t)(dstW * dstH)); return; }
 	const u32 xStep = ((u32)srcW << 16) / (u32)dstW; // 16.16 src steps, adds not divs
 	const u32 yStep = ((u32)srcH << 16) / (u32)dstH;
+	if (s_packed[fi]) {
+#ifdef ARM9
+		hudSampleFont(dst, cov + sy * 128, s_coverage[fi], dstW, dstH, exact ? sx - 1 : sx,
+		              exact ? 65536 : xStep, exact ? 65536 : yStep);
+#else
+		for (int j = 0; j < dstH; ++j) {
+			const u8* row = cov + (sy + (exact ? j : int((j*yStep) >> 16))) * 128;
+			for (int i = 0; i < dstW; ++i) {
+				const int x = exact ? sx-1+i : sx+int((i*xStep) >> 16);
+				*dst++ = s_coverage[fi][(row[x/2] >> (4*(x&1))) & 7];
+			}
+		}
+#endif
+		return;
+	}
 	u32 jy = 0;
 	for (int j = 0; j < dstH; j++) {
 		const u8* row = cov + (sy + (int)(jy >> 16)) * 256 + sx;
@@ -144,8 +185,7 @@ static void rasterCov(int fi, u8 id, int dstW, int dstH, u8* dst) {
 	}
 }
 
-// stroke coverage = fill dilated by `edge` px ((2e+1)^2 max filter). Runs
-// once per cached glyph shape, so the naive O(w*h*e^2) walk is fine.
+#ifndef ARM9
 static void dilate(const u8* cov, int w, int h, int e, u8* out) {
 	const int sw = w + 2 * e, sh = h + 2 * e;
 	for (int j = 0; j < sh; j++)
@@ -164,6 +204,8 @@ static void dilate(const u8* cov, int w, int h, int e, u8* out) {
 			out[j * sw + i] = m;
 		}
 }
+
+#endif
 
 // draw one glyph: cell 16x20 in the 256x256 coverage map, quad 32*sw x 20*sh.
 // edge>0 stamps the drop-colored dilated stroke first, then the fill on top.
@@ -187,7 +229,11 @@ static void glyph(int fi, u8 id, int x, int y, float sw, float sh,
 	}
 	if (!fill) {
 		rasterCov(fi, id, dstW, dstH, s_covTmp);
+#ifdef ARM9
+		if (edge) hudDilate(s_strTmp, s_covTmp, dstW, dstH, edge);
+#else
 		if (edge) dilate(s_covTmp, dstW, dstH, edge, s_strTmp);
+#endif
 		const int need = dstW * dstH + (edge ? swd * shd : 0);
 		if (s_nent < (int)(sizeof s_ent / sizeof s_ent[0]) &&
 		    s_arenaUsed + (u32)need <= ARENA_BYTES) {

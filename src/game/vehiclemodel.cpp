@@ -1,3 +1,6 @@
+#ifdef ARM9
+#include "backend/collision_math.h"
+#endif
 #include "game/vehiclemodel.h"
 #include "game/scm_traffic.h"
 #include "game/player.h"
@@ -8,6 +11,9 @@
 #include <string.h>
 #include <strings.h>
 
+#include "backend/skin_build.h"
+#include "backend/texture_cache.h"
+#include "backend/lighting.h"
 #include "assets/model.h"
 #include "assets/texture.h"
 #include "game/streaming.h"
@@ -17,7 +23,7 @@
 #include "mem/mem.h"
 #include "platform/timing.h"
 #include "platform/video.h"
-#include "render/gxlist.h"
+#include "render/gxcache.h"
 
 namespace vehmdl {
 
@@ -41,10 +47,11 @@ struct TexEntry {
 	uint32_t txdHash, nameHash;
 	uint16_t refs;
 	uint8_t state, hasPal;
-	tex::Texture* t;
+	// STAGED owns the temporary DTEX. READY owns the uploaded texture.
+	union { void* staging; tex::Texture* t; };
 	u32 param, pal;
-	void* staging;
 };
+static_assert(sizeof(TexEntry) == 24 && offsetof(TexEntry, nameHash) == 4 && offsetof(TexEntry, state) == 10);
 
 struct Dir { FILE* file; const Pack* pack; uint32_t base; int count; ds::TxdEntry* e; };
 
@@ -64,8 +71,8 @@ bool ready(int h) { const Model* m = get(h); return m && m->state == STATE_READY
 // Textures (model TXD -> models/generic/vehicle.txd parent)
 // ----------------------------------------------------------------------------
 static void freeTex(TexEntry& t) {
-	if (t.t) tex::unload(t.t);
-	mem::free(t.staging);
+	if (t.state == TEX_READY) tex::unload(t.t);
+	else if (t.state == TEX_STAGED) mem::free(t.staging);
 	t = {};
 }
 
@@ -107,22 +114,18 @@ static void* readEntry(const Dir& d, const ds::TxdEntry& e) {
 	return buf;
 }
 
-static uint16_t requestTex(const Dir& model, uint32_t modelHash, const char* name) {
-	const uint32_t h = ds::fnv1a(name);
-	for (int i = 0; i < MAX_TEX; i++)
-		if (s_tex[i].state != TEX_FREE && s_tex[i].nameHash == h &&
-		    (s_tex[i].txdHash == modelHash || s_tex[i].txdHash == GENERIC_HASH)) {
-			s_tex[i].refs++;
-			return (uint16_t)i;
-		}
-	int slot = -1;
-	for (int i = 0; i < MAX_TEX && slot < 0; i++)
-		if (s_tex[i].state == TEX_FREE) slot = i;
-	if (slot < 0) return NONE;
+static uint16_t requestTex(const Dir& model, uint32_t modelHash, const char* name, uint32_t h) {
+	const int match = vehicleTextureIndex(s_tex, MAX_TEX, h, modelHash, GENERIC_HASH);
+	if (match >= 0) {
+		s_tex[match].refs++;
+		return (uint16_t)match;
+	}
+	const int slot = ~match;
+	if (slot >= MAX_TEX) return NONE;
 	const Dir* dirs[2] = { &model, &s_generic };
 	for (int d = 0; d < 2; d++) {
-		for (int k = 0; k < dirs[d]->count; k++) {
-			if (strcasecmp(dirs[d]->e[k].name, name)) continue;
+		const int k = textureDirectoryIndex(dirs[d]->e, dirs[d]->count, name);
+		if (k >= 0) {
 			void* buf = readEntry(*dirs[d], dirs[d]->e[k]);
 			if (!buf) return NONE;
 			TexEntry& te = s_tex[slot];
@@ -247,9 +250,34 @@ static Anim animOf(const char* n, Vis& vis) {
 	return ANIM_NONE;
 }
 
-static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
+static inline s32 unpackPosition(const mdl::Geometry& g, int q, int k) {
 	const int pe = g.h->posExp;
-	return g.h->offset[k] + (pe >= 0 ? (s32)g.pos[v][k] * (1 << pe) : (s32)g.pos[v][k] >> -pe);
+	return g.h->offset[k] + (pe >= 0 ? q * (1 << pe) : q >> -pe);
+}
+
+#ifndef ARM9
+static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
+	return unpackPosition(g, g.pos[v][k], k);
+}
+
+#endif
+
+static void geometryBounds(const mdl::Geometry& g, s32* lo, s32* hi) {
+	if (!g.h->numVerts) return;
+#ifdef ARM9
+	modelBounds16(g.pos, g.h->numVerts, lo, hi);
+	for (int k = 0; k < 3; ++k) {
+		lo[k] = unpackPosition(g, lo[k], k);
+		hi[k] = unpackPosition(g, hi[k], k);
+	}
+#else
+	for (int v = 0; v < g.h->numVerts; ++v)
+		for (int k = 0; k < 3; ++k) {
+			const s32 q = posAt(g, v, k);
+			if (!v || q < lo[k]) lo[k] = q;
+			if (!v || q > hi[k]) hi[k] = q;
+		}
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -259,10 +287,7 @@ static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
 // ----------------------------------------------------------------------------
 static const TexEntry* texFor(const Model& m, const char* name) {
 	if (!name[0]) return nullptr;
-	const uint32_t h = ds::fnv1a(name);
-	for (int k = 0; k < m.numTex; k++)
-		if (m.tex[k] != NONE && s_tex[m.tex[k]].state == TEX_READY && s_tex[m.tex[k]].nameHash == h) return &s_tex[m.tex[k]];
-	return nullptr;
+	return static_cast<const TexEntry*>(vehicleMaterial(s_tex, m.tex, m.numTex, textureHash(name), TEX_READY));
 }
 
 static inline u32 difAmb(u16 c) {
@@ -285,6 +310,7 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
 	if (!buf) return false;
 	gx::ListBuilder dl(buf, cap);
 	gx::VertexState previous;
+	gx::VertexCache<32> cache(previous, geo.pos, geo.h, e);
 	dl.cmd(gx::CMD_SPE_EMI, 0);
 	const int nv = geo.h->numVerts, ue = geo.h->uvExp;
 	uint32_t tris = 0;
@@ -318,39 +344,18 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
 		dl.cmd(gx::CMD_BEGIN_VTXS, GL_TRIANGLES);
 		const bool uv = te && geo.uv;
 		const int tw = te ? te->t->w : 0, th = te ? te->t->h : 0;
+		const int shift = (ue < 0 ? 0 : ue > 12 ? 12 : ue) + 8;
+		const s32 scales[] = {tw << shift, th << shift, -tw * 16, -th * 16};
 		const uint32_t end = mat.firstIndex + mat.numIndices;
 		for (uint32_t i = mat.firstIndex; i + 2 < end; i += 3) {
 			int vi[3];
-			s32 tu[3] = {}, tv[3] = {};
-			for (int k = 0; k < 3; k++) {
-				vi[k] = geo.idx[i + k] < nv ? geo.idx[i + k] : 0;
-				if (uv) {
-					tu[k] = ((s32)geo.uv[vi[k]][0] * (tw << ue)) >> 8;
-					tv[k] = ((s32)geo.uv[vi[k]][1] * (th << ue)) >> 8;
-				}
-			}
-			s32 su = 0, sv = 0;   // whole-repeat shift so 12.4 texcoords stay in range
-			if (uv) {
-				const s32 pu = tw * 16, pv = th * 16;
-				s32 mu = tu[0], mv = tv[0];
-				for (int k = 1; k < 3; k++) {
-					if (tu[k] < mu) mu = tu[k];
-					if (tv[k] < mv) mv = tv[k];
-				}
-				su = mu & -pu;  // power-of-two DS texture sizes, floor even for negative UVs
-				sv = mv & -pv;
-			}
-			for (int k = 0; k < 3; k++) {
+			for (int k = 0; k < 3; ++k) vi[k] = geo.idx[i+k] < nv ? geo.idx[i+k] : 0;
+			u32 texcoords[3];
+			if (uv) gx::vehicleTriangleUV(geo.uv, vi, scales, texcoords);
+			for (int k = 0; k < 3; ++k) {
 				const int v = vi[k];
-				if (uv) {
-					s32 u = tu[k] - su, t = tv[k] - sv;
-					u = u > 32767 ? 32767 : u;
-					t = t > 32767 ? 32767 : t;
-					dl.cmd(gx::CMD_TEXCOORD, (u32)(u16)(s16)u | ((u32)(u16)(s16)t << 16));
-				}
-				dl.cmd(gx::CMD_NORMAL, geo.normal ? geo.normal[v] : 0x1FFu << 20);
-				const s32 x = posAt(geo, v, 0) >> e, y = posAt(geo, v, 1) >> e, z = posAt(geo, v, 2) >> e;
-				previous.emit(dl, x, y, z);
+				cache.emit(dl, v, uv, uv ? texcoords[k] : 0,
+				           geo.normal ? geo.normal[v] : 0x1FFu << 20, nullptr);
 			}
 			tris++;
 		}
@@ -456,17 +461,16 @@ static LoadResult startLoad(Model& m) {
 		if (e && pack.read(pe.offset + sizeof th, e, sizeof(ds::TxdEntry) * th.count))
 			dir = { nullptr, &pack, pe.offset, th.count, e };
 	}
-	const uint32_t txdHash = ds::fnv1a(txd);
+	const uint32_t txdHash = textureHash(txd);
 	m.numTex = 0;
 	for (int g = 0; g < view->numGeoms; g++) {
 		const mdl::Geometry& geo = view->geoms[g];
 		for (int mi = 0; mi < geo.h->numMaterials; mi++) {
 			const char* tn = geo.mats[mi].texture;
 			if (!tn[0] || m.numTex >= (int)(sizeof m.tex / sizeof m.tex[0])) continue;
-			const uint32_t h = ds::fnv1a(tn);
-			bool dup = false;
-			for (int k = 0; k < m.numTex && !dup; k++) dup = m.tex[k] != NONE && s_tex[m.tex[k]].nameHash == h;
-			if (!dup) m.tex[m.numTex++] = requestTex(dir, txdHash, tn);
+			const uint32_t h = textureHash(tn);
+			if (!vehicleMaterial(s_tex, m.tex, m.numTex, h, 0))
+				m.tex[m.numTex++] = requestTex(dir, txdHash, tn, h);
 		}
 	}
 	return LOAD_OK;
@@ -535,12 +539,15 @@ static bool finishLoad(Model& m) {
 
 	// vertex scale for the whole model (buses / trucks exceed +-8 m)
 	s32 maxAbs = 1;
-	for (int g = 0; g < view->numGeoms; g++)
-		for (int v = 0; v < view->geoms[g].h->numVerts; v++)
-			for (int k = 0; k < 3; k++) {
-				const s32 a = posAt(view->geoms[g], v, k);
-				if ((a < 0 ? -a : a) > maxAbs) maxAbs = a < 0 ? -a : a;
-			}
+	for (int g = 0; g < view->numGeoms; g++) {
+		if (!view->geoms[g].h->numVerts) continue;
+		s32 lo[3], hi[3];
+		geometryBounds(view->geoms[g], lo, hi);
+		for (int k = 0; k < 3; k++) {
+			if (-lo[k] > maxAbs) maxAbs = -lo[k];
+			if (hi[k] > maxAbs) maxAbs = hi[k];
+		}
+	}
 	int e = 0;
 	while ((maxAbs >> e) > 32767) e++;
 	m.scaleExp = (int8_t)e;
@@ -645,12 +652,7 @@ static bool finishLoad(Model& m) {
 		order[slot] = m.numParts;
 		// bounds: geometry box corners through the part's model-space matrix
 		s32 lo[3] = { INT32_MAX, INT32_MAX, INT32_MAX }, hi[3] = { INT32_MIN, INT32_MIN, INT32_MIN };
-		for (int v = 0; v < geo.h->numVerts; v++)
-			for (int k = 0; k < 3; k++) {
-				const s32 q = posAt(geo, v, k);
-				if (q < lo[k]) lo[k] = q;
-				if (q > hi[k]) hi[k] = q;
-			}
+		geometryBounds(geo, lo, hi);
 		if (comp == COMP_WHEEL) {
 			m.wheelPart = m.numParts;
 			wheelGeomR = (float)(hi[2] - lo[2]) * (0.5f / 4096.0f);
@@ -770,7 +772,7 @@ void update() {
 	for (const TexEntry& te : s_tex) {
 		t += te.state == TEX_READY;
 		f += te.state == TEX_FAILED;
-		if (te.t) vram += te.t->vramBytes;
+		if (te.state == TEX_READY) vram += te.t->vramBytes;
 	}
 	s_stats.models = n;
 	s_stats.ready = r;
@@ -802,20 +804,16 @@ void setColours(Model& m, u16 prim, u16 sec, bool lightsOn, u16 third, u16 fourt
 	m.curPrim = prim;
 	m.curSec = sec;
 	m.curLights = lights;
+	static_assert(MAX_PATCH <= 32 && PATCH_PRIMARY == 1 && PATCH_SECONDARY == 2 &&
+	              PATCH_THIRD == 3 && PATCH_FOURTH == 4 && PATCH_LIGHT_FRONT > 4 && PATCH_LIGHT_REAR > 4);
+	const u16 colours[] = { prim, sec, third, fourth, (u16)(lightsOn ? 0x7FFF : 0x4210) };
 	for (int i = 0; i < m.numParts; i++) {
 		Part& p = m.parts[i];
-		for (int k = 0; k < p.numPatch; k++) {
-			u16 c;
-			switch (p.patchKind[k]) {
-			case PATCH_PRIMARY: c = prim; break;
-			case PATCH_SECONDARY: c = sec; break;
-			case PATCH_THIRD: c = third; break;
-			case PATCH_FOURTH: c = fourth; break;
-			default: c = lightsOn ? 0x7FFF : 0x4210; break;
-			}
-			u32* w = p.list + p.patchAt[k];
-			*w = difAmb(c);
-			DC_FlushRange(w, 4);
+		if (!p.numPatch) continue;
+		unsigned dirty = gxPaintWords(p.list, p.patchAt, p.patchKind, p.numPatch, colours);
+		while (dirty) {
+			DC_FlushRange(p.list + p.patchAt[__builtin_ctz(dirty)], sizeof(u32));
+			dirty &= dirty - 1;
 		}
 	}
 }

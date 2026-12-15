@@ -1,22 +1,30 @@
 #if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
 #include <nds.h>
+#include <math.h>
 #include <initializer_list>
 #include "platform/fs.h"
 #include "render/renderer.h"
 #include <stdio.h>
 #include <string.h>
 
+#include "backend/agent_proximity.h"
+#include "backend/ped_render.h"
+#include "platform/video.h"
+#include "game/scm_traffic.h"
 #include "backend/palette.h"
+#include "backend/vehicle_motion.h"
 #include "backend/radar_row.h"
 #include "game/anim.h"
 #include "game/cj.h"
 #include "game/collision.h"
+#include "game/collision_internal.h"
 #include "game/fx.h"
 #include "game/hud/subfb.h"
 #include "game/hud/radar.h"
 #include "game/world.h"
 #include "game/cutscene.h"
 #include "game/peds.h"
+#include "game/pedroute.h"
 #include "game/player.h"
 #include "game/vehicle.h"
 #include "game/vehicledata.h"
@@ -43,6 +51,348 @@ static u32 ticks128(Fn fn) {
 	return best;
 }
 
+// Time matching spring, grip and pre-slip work for a single contact.
+// Keep both kernels in ITCM and pass the contact count at runtime.
+struct WheelSample {
+	fx::V down, normal, forward, right, velocity;
+	veh::AxleGrip axle;
+	fx::q stress, force, bias, surface, drive, brake;
+	unsigned burst, contacts;
+};
+struct WheelResult {
+	fx::V impulse;
+	fx::q limit, grip, speed, forward, right;
+	unsigned locked;
+};
+
+template<bool arm>
+static ITCM_CODE __attribute__((noipa)) void wheelKernel(const WheelSample& s, WheelResult& out) {
+	using namespace fx;
+	constexpr q step = F(50.0/60.0);
+	if constexpr (arm) {
+		out.limit = veh::vehSpringImpulse(&s.down, &s.normal, s.stress, s.force, s.bias, &out.impulse);
+		out.grip = veh::vehTyreGrip(&s.axle, s.surface, s.stress, s.burst);
+		veh::WheelDemand d{s.drive, s.brake, out.grip, s.contacts, 0, 0, 0};
+		out.locked = veh::vehWheelDemand(&s.forward, &s.right, &s.velocity, &d);
+		out.speed = d.speed;
+		out.forward = d.forward;
+		out.right = d.right;
+	} else {
+		out.limit = mul(mul(mul(mul(s.stress, step), s.force), s.bias), F(.016));
+		out.impulse = (dot(s.down, s.normal) > 0 ? -s.normal : s.normal) * out.limit;
+		q grip = mul(s.surface, s.axle.traction);
+		grip = mul(grip, fx::min(mul(s.axle.springLoad, s.stress), 2*ONE));
+		if (s.burst) grip = mul(grip, F(.4));
+		out.grip = mul(mul(grip, s.axle.bias), step);
+		out.speed = dot(s.forward, s.velocity);
+		const q side = dot(s.right, s.velocity);
+		const int on = s.contacts ? s.contacts : 1;
+		out.right = side ? -(side / on) : 0;
+		out.forward = s.drive;
+		out.locked = 0;
+		if (s.drive) out.right = clamp(out.right, -out.grip, out.grip);
+		else if (out.speed) {
+			out.forward = -(out.speed / on);
+			if (s.brake > out.grip) out.locked = fx::abs(out.speed) > F(.005);
+			else out.forward = clamp(out.forward, -s.brake, s.brake);
+		}
+	}
+}
+
+static void wheelTest(FILE* out) {
+	using fx::F;
+	using fx::ONE;
+	WheelSample s{{0,0,-ONE}, {0,0,ONE}, {0,ONE,0}, {ONE,0,0}, {F(-.03),F(.18),0},
+	              {F(.03),F(2.2),F(.9)}, F(.45),F(1.2),F(.54),F(.8), 0,F(.008),0,4};
+	WheelResult ref{}, test{};
+	unsigned errors = 0;
+	for (int i = 0; i < 120; ++i) {
+		s.contacts = i % 5;
+		s.burst = (i/5) & 1;
+		s.drive = i % 3 == 0 ? F(.04) : 0;
+		s.velocity.y = (i-60)*F(.004);
+		s.normal.z = (i & 1) ? ONE : -ONE;
+		wheelKernel<false>(s, ref);
+		wheelKernel<true>(s, test);
+		errors += memcmp(&ref, &test, sizeof ref) != 0;
+	}
+	s.burst = 0;
+	s.normal.z = ONE;
+	for (unsigned n : {3u, 4u}) {
+		s.contacts = n;
+		const auto cpp = ticks128([&] { wheelKernel<false>(s, ref); });
+		const auto arm = ticks128([&] { wheelKernel<true>(s, test); });
+		fprintf(out, "wheel%u ticks128=%lu/%lu errors=%u/120\n", n, cpp, arm, errors);
+	}
+}
+
+template<bool Filter>
+__attribute__((noipa)) static unsigned proximityScan(const float (*p)[3], int count, bool traffic) {
+	unsigned hits = 0;
+	const float forward[] = {0,1}, right[] = {1,0};
+	uint32_t xy[12];
+	if (Filter && !traffic)
+		for (int i = 0; i < count; ++i) xy[i] = agentXY(p[i][0], p[i][1]);
+	for (int i = 0; i < count - 1; ++i) {
+		float gap = 100, side = 0;
+		if (Filter && !traffic) {
+			unsigned mask = agentNearMask(xy+i+1, count-i-1, xy[i], 6);
+			while (mask) {
+				int j = i + 1 + __builtin_ctz(mask);
+				mask &= mask - 1;
+				const float dx = p[j][0]-p[i][0], dy = p[j][1]-p[i][1];
+				if (fabsf(dx) < .7f && dx*dx+dy*dy < .7f*.7f) ++hits;
+			}
+			continue;
+		}
+		for (int j = i + 1; j < count; ++j) {
+			if (traffic) {
+				bool opposing;
+				if ((!Filter || trafficLaneCandidate(p[i],forward,right,p[j])) &&
+				    scm::inLane(p[i],forward,right,p[j],forward,gap,side,opposing)) ++hits;
+			} else {
+				const float dx = p[j][0]-p[i][0], dy = p[j][1]-p[i][1];
+				if (fabsf(dx) < .7f && dx*dx+dy*dy < .7f*.7f) ++hits;
+			}
+		}
+	}
+	return hits;
+}
+
+template<bool Filter>
+__attribute__((noipa)) static unsigned contactScan(const veh::Vehicle& v, const float (*points)[3]) {
+	const float box[] = {-1,-2,-1,1,2,1};
+	unsigned hits = 0;
+	for (int i = 0; i < 12; ++i) {
+		if (Filter && !pedVehicleCandidate(v.pos, box, points[i], .35f)) continue;
+		float l[3];
+		veh::toLocal(v, points[i], l);
+		if (fabsf(l[0]) < 1.35f && fabsf(l[1]) < 2.35f && l[2] >= -1.3f && l[2] <= 1.2f)
+			hits |= 1u << i;
+	}
+	return hits;
+}
+
+template<bool Filter>
+__attribute__((noipa)) static bool queueSearch(const uint16_t* queue, int n, unsigned id) {
+	if (Filter) return pedroute::pedRouteSeen(queue, n, id);
+	for (int i = 0; i < n; ++i)
+		if (queue[i] == id) return true;
+	return false;
+}
+
+template<bool Filter>
+__attribute__((noipa)) static unsigned perceptionScan(const float (*p)[3], const float (*vel)[2],
+                                                     int mode, int sn, int cs) {
+	unsigned mask = 0;
+	for (int i = 1; i < 12; ++i) {
+		if (mode == 2) {
+			if (Filter && !pedThreatCandidate(p[0], vel[i], p[i])) continue;
+			const float mx = vel[i][0], my = vel[i][1];
+			const float speed = hw_sqrtf(mx*mx + my*my);
+			if (speed < .12f) continue;
+			const float ux = mx/speed, uy = my/speed;
+			const float dx = p[i][0]-p[0][0], dy = p[i][1]-p[0][1];
+			const float along = dx*ux + dy*uy;
+			if (along < 0 || along > 4 + speed*50 || fabsf(dx*uy - dy*ux) > 1.8f) continue;
+		} else {
+			if (Filter) {
+				const uint64_t result = agentRangeXY(p[0], p[i], 10.f);
+				if (int32_t(result) < 0) continue;
+				if (int32_t(result) > 0) {
+					const int side = mode ? agentFacing(result >> 32, sn, cs) : 1;
+					if (side < 0) continue;
+					if (side > 0) { mask |= 1u << i; continue; }
+				}
+			}
+			const float dx = p[i][0]-p[0][0], dy = p[i][1]-p[0][1];
+			const float d2 = dx*dx + dy*dy;
+			if (mode ? d2 > 100 || -sn*(1.f/4096)*dx + cs*(1.f/4096)*dy <= 0 : d2 >= 100) continue;
+		}
+		mask |= 1u << i;
+	}
+	return mask;
+}
+
+template<bool Filter>
+__attribute__((noipa)) static unsigned cameraScan(const float (*points)[3], const float* axes, float r) {
+	int16_t packed[9];
+	if (Filter) pedCameraAxes(axes, packed);
+	unsigned mask = 0;
+	for (int i = 1; i < 12; ++i) {
+		const int result = Filter ? pedCull(points[0], packed, r, points[i]) : 0;
+		if (result < 0) continue;
+		if (!result) {
+			const float x = points[i][0]-points[0][0], y = points[i][1]-points[0][1], z = points[i][2]-points[0][2];
+			const float depth = x*axes[0] + y*axes[1] + z*axes[2];
+			if (depth < -r || fabsf(x*axes[3]+y*axes[4]) > depth*video::TAN_HALF_FOV_X+r*1.27f ||
+			    fabsf(x*axes[6]+y*axes[7]+z*axes[8]) > depth*video::TAN_HALF_FOV_Y+r*1.16f) continue;
+		}
+		mask |= 1u << i;
+	}
+	return mask;
+}
+
+template<bool Filter>
+__attribute__((noipa)) static unsigned sortPeds(peds::Visible::Entry* entries, const float* distances) {
+	for (int i = 0; i < 12; ++i) {
+		if (Filter) pedVisibleInsert(entries, i, i, distances[i]);
+		else {
+			int k = i;
+			while (k && entries[k-1].d > distances[i]) {
+				entries[k] = entries[k-1];
+				--k;
+			}
+			entries[k] = {i, distances[i]};
+		}
+	}
+	unsigned rates = 0;
+	for (int i = 0; i < 12; ++i) {
+		const float d = entries[i].d;
+		rates += Filter ? pedPoseRate(d) : d < 10 ? 1 : d < 20 ? 2 : d < 30 ? 3 : 4;
+	}
+	return rates;
+}
+
+__attribute__((noipa)) static void referenceRay(const float* a, const float* b, int32_t* wa, int32_t* wb) {
+	for (int i = 0; i < 3; ++i) {
+		wa[i] = int32_t(a[i] * 128.f);
+		wb[i] = int32_t(b[i] * 128.f);
+	}
+}
+
+__attribute__((noipa)) static unsigned referenceNear(const col::Near* pool, const int32_t* lo, const int32_t* hi) {
+	unsigned mask = 0;
+	for (int i = 0; i < 32; ++i)
+		if (colOverlap32(pool[i].lo, pool[i].hi, lo, hi)) mask |= 1u << i;
+	return mask;
+}
+
+template<bool Fast>
+__attribute__((noipa)) static unsigned leafScan(const col::Node* nodes, const int32_t* lo, const int32_t* hi) {
+	unsigned hash = 0;
+	ColLeafStack stack;
+	stack.count = 1;
+	stack.pending[0] = 0;
+	while (stack.count) {
+		if (Fast) {
+			const unsigned leaf = colNextLeaf(nodes, lo, hi, &stack);
+			if (!leaf) break;
+			hash = hash * 33 + (leaf & 65535);
+		} else {
+			const auto& node = nodes[stack.pending[--stack.count]];
+			if (!colOverlap16(node.min, node.max, lo, hi)) continue;
+			if (node.b & 0x8000) hash = hash * 33 + node.a;
+			else if (stack.count <= 46) {
+				stack.pending[stack.count++] = node.b;
+				stack.pending[stack.count++] = node.a;
+			}
+		}
+	}
+	return hash;
+}
+
+static void groundTest(FILE* out) {
+	const float a[] = {2495.123f, -1664.47f, 15.5f}, b[] = {a[0], a[1], -6.2f};
+	int32_t ref[6], fast[6];
+	auto cpp = ticks128([&] { referenceRay(a,b,ref,ref+3); });
+	auto arm = ticks128([&] { colRayCu(a,b,fast,fast+3); });
+	fprintf(out, "rayCu ticks128=%lu/%lu match=%d\n", cpp, arm, memcmp(ref,fast,sizeof ref) == 0);
+	mem::Scratch scratch;
+	auto* pool = (col::Near*)scratch.alloc(32*sizeof(col::Near));
+	auto* nodes = (col::Node*)scratch.alloc(31*sizeof(col::Node));
+	if (!pool || !nodes) return;
+	const int32_t lo[] = {0,0,-800}, hi[] = {0,0,240};
+	for (int i = 0; i < 32; ++i) {
+		for (int j = 0; j < 3; ++j) {
+			pool[i].lo[j] = i%7 == 0 ? -100 : (j == i%3 ? 300 : -20);
+			pool[i].hi[j] = 400;
+		}
+		if (i == 31) break;
+		auto& node = nodes[i];
+		for (int j = 0; j < 3; ++j) {
+			node.min[j] = i%5 == 4 ? 300 : -100;
+			node.max[j] = 400;
+		}
+		node.a = i < 15 ? 2*i+1 : i;
+		node.b = i < 15 ? 2*i+2 : 0x8001;
+	}
+	volatile unsigned x = 0, y = 0;
+	cpp = ticks128([&] { x = referenceNear(pool,lo,hi); });
+	arm = ticks128([&] { y = colNearMask(pool,32,lo,hi); });
+	fprintf(out, "near32 ticks128=%lu/%lu match=%d\n", cpp, arm, x == y);
+	cpp = ticks128([&] { x = leafScan<false>(nodes,lo,hi); });
+	arm = ticks128([&] { y = leafScan<true>(nodes,lo,hi); });
+	fprintf(out, "leaf31 ticks128=%lu/%lu match=%d\n", cpp, arm, x == y);
+}
+
+static void proximityTest(FILE* out) {
+	const float p[12][3] = {{0,0,0},{.4f,.2f,0},{10,-5,0},{1,7,0},{-8,12,0},{-4,5,0},
+	                        {3,14,0},{10,0,0},{5,10,0},{3,14.5f,0},{13,9,0},{-9,0,0}};
+	veh::Vehicle v{};
+	v.right[0] = v.fwd[1] = v.up[2] = 1;
+	volatile unsigned ref = 0, test = 0;
+	auto cppTime = ticks128([&] { ref = contactScan<false>(v, p); });
+	auto armTime = ticks128([&] { test = contactScan<true>(v, p); });
+	fprintf(out, "pedCar ticks128=%lu/%lu mask=%u/%u\n", cppTime, armTime, ref, test);
+	alignas(4) uint16_t queue[64];
+	for (int i = 0; i < 64; ++i) queue[i] = i;
+	cppTime = ticks128([&] { ref = queueSearch<false>(queue, 64, 63); });
+	armTime = ticks128([&] { test = queueSearch<true>(queue, 64, 63); });
+	fprintf(out, "routeSeen ticks128=%lu/%lu found=%u/%u\n", cppTime, armTime, ref, test);
+	const float axes[] = {-.6f,.8f,0,.8f,.6f,0,0,0,1};
+	cppTime = ticks128([&] { ref = cameraScan<false>(p, axes, 1.2f); });
+	armTime = ticks128([&] { test = cameraScan<true>(p, axes, 1.2f); });
+	fprintf(out, "pedCull ticks128=%lu/%lu mask=%u/%u\n", cppTime, armTime, ref, test);
+	const float distances[] = {32,10,4,9,3,7,30,9,20,3,0,15};
+	peds::Visible::Entry a[12], b[12];
+	cppTime = ticks128([&] { ref = sortPeds<false>(a, distances); });
+	armTime = ticks128([&] { test = sortPeds<true>(b, distances); });
+	fprintf(out, "pedSort ticks128=%lu/%lu errors=%d\n", cppTime, armTime,
+	        int(ref != test || memcmp(a,b,sizeof a) != 0));
+	const float vel[12][2] = {{0,0},{0,0},{.1f,0},{0,.2f},{.2f,.1f},{0,-.2f},
+	                          {0,.12f},{.15f,0},{.1f,.2f},{0,0},{-.1f,0},{-.3f,0}};
+	for (int mode = 0; mode < 3; ++mode) {
+		cppTime = ticks128([&] { ref = perceptionScan<false>(p, vel, mode, 2458, 3277); });
+		armTime = ticks128([&] { test = perceptionScan<true>(p, vel, mode, 2458, 3277); });
+		fprintf(out, "%s ticks128=%lu/%lu mask=%u/%u\n", mode == 0 ? "radius" :
+		        mode == 1 ? "facing" : "dive", cppTime, armTime, ref, test);
+	}
+	for (bool traffic : {false,true}) {
+		volatile unsigned a = 0, b = 0;
+		const auto cpp = ticks128([&] { a = proximityScan<false>(p,12,traffic); });
+		const auto arm = ticks128([&] { b = proximityScan<true>(p,12,traffic); });
+		fprintf(out, "%s ticks128=%lu/%lu hits=%u/%u\n", traffic ? "lane" : "pedPairs", cpp, arm, a, b);
+	}
+}
+
+// Compare whole suspension segments and the second vehicle's sphere set
+// with the same fixed-point operations issued one point at a time.
+static void vehicleMotionTest(FILE* out) {
+	using fx::F;
+	using fx::V;
+	const V axes[] = {{F(.8),F(.6),0}, {-F(.6),F(.8),0}, {0,0,fx::ONE}};
+	const fx::wp pos[] = {2495LL*fx::ONE-7, -1664LL*fx::ONE+3, 12LL*fx::ONE-1};
+	const V start = {F(-.82),F(1.3),F(.35)}, end = {start.x,start.y,F(-.64)};
+	veh::WheelRay ref, test;
+	const u32 split = ticks128([&] {
+		veh::vehRotate(axes, &start, &ref.a);
+		veh::vehRotate(axes, &end, &ref.b);
+		veh::vehPositionCu(pos, &ref.a, ref.wa);
+		veh::vehPositionCu(pos, &ref.b, ref.wb);
+	});
+	const u32 combined = ticks128([&] { veh::vehWheelRay(axes, pos, &start, end.z, &test); });
+	V local[8], single[8], batch[8];
+	for (int i = 0; i < 8; ++i)
+		local[i] = {i & 1 ? F(.46) : F(-.46), (i/2-2)*F(.8), F(.24)};
+	const u32 one = ticks128([&] {
+		for (int i = 0; i < 8; ++i) veh::vehRotate(axes, &local[i], &single[i]);
+	});
+	const u32 many = ticks128([&] { veh::vehRotateMany(axes, local, batch, 8); });
+	fprintf(out, "motion ticks128 wheel=%lu/%lu spheres8=%lu/%lu match=%d\n",
+	        split, combined, one, many, !memcmp(&ref, &test, sizeof ref) && !memcmp(single, batch, sizeof single));
+}
+
 static __attribute__((noinline)) void paletteReference(u16* dst, const u16* src, unsigned count) {
 	for (unsigned i = 0; i < count; ++i) dst[i] = src[i] | 0x8000;
 }
@@ -66,36 +416,23 @@ static void paletteTest(FILE* out) {
 	fprintf(out, "palette errors=%u/1028 ticks128=%lu/%lu\n", errors, scalar, arm);
 }
 
+extern "C" fx::q testVectorDot(const fx::V*, const fx::V*);
+extern "C" void testVectorCross(const fx::V*, const fx::V*, fx::V*);
+
 // Give both variants the same call boundary and memory accesses. noipa
 // prevents GCC from folding repeated calls or specializing the inputs.
 template<bool arm>
 __attribute__((noipa)) static fx::q vectorDot(const fx::V& a, const fx::V& b) {
 	if constexpr (!arm) return fx::dot(a, b);
-	uint32_t lo, hi;
-	asm("smull %0, %1, %2, %3\n\t"
-	    "smlal %0, %1, %4, %5\n\t"
-	    "smlal %0, %1, %6, %7"
-	    : "=&r"(lo), "=&r"(hi)
-	    : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(a.z), "r"(b.z));
-	return (fx::q)((lo >> 24) | (hi << 8));
-}
-
-static inline fx::q determinant(fx::q a, fx::q b, fx::q c, fx::q d) {
-	uint32_t lo, hi, subLo, subHi;
-	asm("smull %0, %1, %4, %5\n\t"
-	    "smull %2, %3, %6, %7\n\t"
-	    "subs %0, %0, %2\n\t"
-	    "sbc %1, %1, %3"
-	    : "=&r"(lo), "=&r"(hi), "=&r"(subLo), "=&r"(subHi)
-	    : "r"(a), "r"(b), "r"(c), "r"(d) : "cc");
-	return (fx::q)((lo >> 24) | (hi << 8));
+	return testVectorDot(&a, &b);
 }
 
 template<bool arm>
 __attribute__((noipa)) static fx::V vectorCross(const fx::V& a, const fx::V& b) {
 	if constexpr (!arm) return fx::cross(a, b);
-	return {determinant(a.y, b.z, a.z, b.y), determinant(a.z, b.x, a.x, b.z),
-	        determinant(a.x, b.y, a.y, b.x)};
+	fx::V result;
+	testVectorCross(&a, &b, &result);
+	return result;
 }
 
 static void vectorTest(FILE* out) {
@@ -125,7 +462,7 @@ static void vectorTest(FILE* out) {
 	const u32 da = ticks128([&] { v.x = vectorDot<true>(a, b); });
 	const u32 cc = ticks128([&] { v = vectorCross<false>(a, b); });
 	const u32 ca = ticks128([&] { v = vectorCross<true>(a, b); });
-	asm volatile("" : : "m"(v));
+	crossErrors += v.x != fx::cross(a, b).x;
 	fprintf(out, "dot errors=%lu/%lu cpp=%lu arm=%lu ticks/128\n", dotErrors, cases, dc, da);
 	fprintf(out, "cross errors=%lu/%lu cpp=%lu arm=%lu ticks/128\n", crossErrors, cases, cc, ca);
 }
@@ -202,11 +539,11 @@ static void rotationTest(FILE* out) {
 namespace renderer { extern u32 skyUs, playerUs, reserveUs; }
 #endif
 namespace world {
+bool textureStateValid();
 #ifdef GTASADS_PREDICTTEST
 extern bool disablePrediction, legacyLod;
 extern u32 storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
 extern u32 patchFrames, roadSamples, roadGaps, roadMissing;
-bool textureStateValid();
 extern u32 textureUploadTotal, textureUploadPeak;
 extern u32 textureHits, textureReuses, textureEvictions, textureRetries, textureFailures;
 extern u32 lodSamples, lodMissing, lodGaps, lodDraws, lodOverflow;
@@ -413,6 +750,9 @@ void asmTest(int f) {
 	static bool bike;
 #ifdef GTASADS_PREDICTTEST
 	static bool occupied;
+#else
+	static int entered;
+	static float driveX, driveY;
 #endif
 	static u32 hits, misses;
 	if (f == 1) {
@@ -447,6 +787,10 @@ void asmTest(int f) {
 		}
 		// Free the visible set for the test vehicle before measuring the rebuilt street.
 		if (bike || occupied) world::suspend();
+#else
+		// The model data is loaded asynchronously after spawnInFront returns.
+		world::suspend();
+		entered = 0;
 #endif
 		car = veh::spawnInFront(vehdata::findModel(bike ? 522 : 492));
 	}
@@ -479,12 +823,24 @@ void asmTest(int f) {
 				    fabsf(p.x - v.pos[0]) < 4 && fabsf(p.y - v.pos[1]) < 4) fallen = f;
 		}
 	}
-#endif
 	if (f == 420) {
 		if (bike) player::enterVehicleNow(car);
 		else input::debugHold(KEY_Y);
 	}
 	if (f == 423) input::debugHold(0);
+#else
+	if (f >= 420 && f < 610 && !entered) {
+		const auto* v = veh::get(car);
+		if (v && v->modelId == 492 && !veh::waitingForCollision(car)) {
+			player::enterVehicleNow(car);
+			if (player::driving() && player::vehicleId() == car) entered = f;
+		}
+	}
+	if (f == 610 && entered) {
+		driveX = player::g.x;
+		driveY = player::g.y;
+	}
+#endif
 	if (f == 610) input::debugHold(KEY_UP);
 #ifdef GTASADS_PREDICTTEST
 	if (f == 1) {
@@ -643,7 +999,7 @@ void asmTest(int f) {
 		drawn += peds::stats().drawn;
 		poses += peds::stats().posed;
 		poseUs += peds::stats().poseUs;
-		if (car >= 0 && player::vehicleId() == car) ++driving;
+		if (car >= 0 && player::driving() && player::vehicleId() == car) ++driving;
 		if (f != end) return;
 		u32 elapsed = timerTicks2usec(lastTick - start);
 		const auto& vs = veh::stats();
@@ -656,6 +1012,15 @@ void asmTest(int f) {
 		        elapsed / 60, cpu / 60, drawn, poses, poseUs, steps, vs.totalAwake - before.totalAwake,
 		        (vs.totalStepUs - before.totalStepUs) / count, (vs.totalQueryUs - before.totalQueryUs) / count,
 		        (vs.totalPairUs - before.totalPairUs) / count, driving, (int)mem::check());
+#ifndef GTASADS_PREDICTTEST
+		if (end == 690) {
+			const float dx = player::g.x - driveX, dy = player::g.y - driveY;
+			const auto* v = veh::get(car);
+			fprintf(out, "vehicle slot=%d model=%d entered=%d movedCm=%d\n",
+			        car, v ? v->modelId : -1, entered, entered && driving == 60 ? (int)(100 * sqrtf(dx*dx + dy*dy)) : -1);
+		}
+#endif
+		fprintf(out, "textureState=%d\n", (int)world::textureStateValid());
 		fprintf(out, "predict started=%lu used=%lu ready=%lu\n",
 		        ws.predicted, ws.predictedUsed, ws.predictedReady);
 		fprintf(out, "pedestrians inView=%lu ready=%lu drawn=%lu\n", inView, readyInView, drawn);
@@ -688,6 +1053,10 @@ void asmTest(int f) {
 				rotationTest(matrix);
 				lerpTest(matrix);
 				vectorTest(matrix);
+				vehicleMotionTest(matrix);
+				proximityTest(matrix);
+				groundTest(matrix);
+				wheelTest(matrix);
 				radarTest(matrix);
 				world::frustumTest(matrix);
 				world::atomicPosTest(matrix);

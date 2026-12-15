@@ -37,6 +37,7 @@ void requestBank(uint16_t bank, bool pinned);  // every sound of a bank
 bool bankReady(uint16_t bank);                 // every sound resident (or failed)
 bool loadNow(uint16_t bank, uint16_t id, bool pinned);   // synchronous read
 void drop(uint16_t bank, uint16_t id);         // free at once if nothing plays it
+void reserveCache();          // after pinned samples, before map streaming
 void releaseSamples();        // after stopping all mixer channels
 void service(uint32_t budgetUs);               // queued reads, at least one per call
 bool idle();                                   // nothing queued

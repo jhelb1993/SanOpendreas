@@ -2,12 +2,15 @@
 #include "game/vehicle.h"
 
 #include <initializer_list>
+#include <stddef.h>
 #include <math.h>
 #include <nds.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "backend/agent_proximity.h"
+#include "backend/lighting.h"
 #include "assets/texture.h"
 #include "audio/audioengine.h"
 #include "audio/aevehicleaudio.h"
@@ -903,9 +906,9 @@ bool bulletHit(const float a[3], const float b[3], float damage, int type) {
 }
 
 // ---- simulation ---------------------------------------------------------------------
-static bool inRange(const Vehicle& v) {
-	const float dx = v.pos[0] - player::g.x, dy = v.pos[1] - player::g.y;
-	return dx * dx + dy * dy < ACTIVE_RANGE * ACTIVE_RANGE;
+bool inRange(const Vehicle& v) {
+	const float playerXY[] = {player::g.x, player::g.y};
+	return agentWithin(v.pos, playerXY, ACTIVE_RANGE);
 }
 
 static float roadX(const peddata::PathNode* n) { return n->x * 0.125f; }
@@ -914,15 +917,19 @@ static bool roadOpen(const peddata::PathNode* n) {
 	return n && !(n->flags & (peddata::ROAD_SWITCHED_OFF | peddata::ROAD_BLOCK | peddata::ROAD_WATER));
 }
 
+template<bool Spawn = false, typename F>
+static void openRoads(float x, float y, float radius, F fn) {
+	using peddata::PathFilter;
+	peddata::visitOpenNodes<!Spawn>(x, y, radius, Spawn ? PathFilter::RoadSpawn : PathFilter::Road, fn);
+}
+
 struct RoadCandidate { float d2; int index; };
 
 // CPathFind::FindNodeClosestToCoors. Search resident cells without paging.
 static int nearbyRoads(const float* pos,float radius,RoadCandidate* nearest,int limit) {
 	if (limit<=0) return 0;
 	int count=0;
-	peddata::forRoadNodesNear(pos[0],pos[1],radius,[&](int i) {
-		const auto* n=peddata::roadNode(i);
-		if (!roadOpen(n) || !n->numLinks) return true;
+	openRoads(pos[0],pos[1],radius,[&](int i, const auto* n) {
 		const float dx=roadX(n)-pos[0], dy=roadY(n)-pos[1], dz=peddata::nodeZ(n)-pos[2];
 		const float d2=dx*dx+dy*dy+dz*dz;
 		if (d2>radius*radius || (count==limit && d2>=nearest[count-1].d2)) return true;
@@ -961,9 +968,7 @@ bool straightRoad(float x,float y,float z,float lo,float hi,float* out) {
 	hi=fminf(hi,160.f);
 	float best=hi*hi+1.f;
 	bool found=false;
-	peddata::forRoadNodesNear(x,y,hi,[&](int i) {
-		const auto* a=peddata::roadNode(i);
-		if (!roadOpen(a)) return true;
+	openRoads(x,y,hi,[&](int, const auto* a) {
 		const float ax=roadX(a)-x,ay=roadY(a)-y,az=peddata::nodeZ(a)-z;
 		const float d=ax*ax+ay*ay+az*az;
 		if (d<lo*lo || d>hi*hi || d>=best) return true;
@@ -1161,9 +1166,8 @@ bool approachRoad(int id, float destX, float destY, float& x, float& y) {
 	// falls back to direct steering instead of repeatedly visiting a node.
 	float best = d2;
 	bool found = false;
-	peddata::forRoadNodesNear(v->pos[0],v->pos[1],36.f,[&](int i) {
-		const auto* a = peddata::roadNode(i);
-		if (!roadOpen(a) || fabsf(peddata::nodeZ(a)-v->pos[2]) > 6.f) return true;
+	openRoads(v->pos[0],v->pos[1],36.f,[&](int, const auto* a) {
+		if (fabsf(peddata::nodeZ(a)-v->pos[2]) > 6.f) return true;
 		const float ax=roadX(a)-v->pos[0], ay=roadY(a)-v->pos[1];
 		if (ax*ax+ay*ay > 18.f*18.f) return true;
 		for (int k=0; k<a->numLinks; ++k) {
@@ -1193,9 +1197,8 @@ bool wanderTarget(int id, bool first, float& x, float& y) {
 		// A nearby node can be a dead end or have no loaded neighbours.
 		// Score complete segments and prefer targets ahead of the bonnet.
 		float best = 1e10f;
-		peddata::forRoadNodesNear(v->pos[0], v->pos[1], 72.f, [&](int i) {
-			const auto* a = peddata::roadNode(i);
-			if (!roadOpen(a) || fabsf(peddata::nodeZ(a) - v->pos[2]) > 10.f) return true;
+		openRoads(v->pos[0], v->pos[1], 72.f, [&](int i, const auto* a) {
+			if (fabsf(peddata::nodeZ(a) - v->pos[2]) > 10.f) return true;
 			const float ax = roadX(a) - v->pos[0], ay = roadY(a) - v->pos[1];
 			const float d2 = ax*ax + ay*ay;
 			if (d2 > 72.f * 72.f || d2 >= best) return true;
@@ -1250,7 +1253,8 @@ int blockingCar(int id) {
 		if (!other || i==id || !g_cars[i].placed || other->hidden || other->noCollision ||
 		    !other->inArea(world::area())) continue;
 		bool opposing;
-		if (scm::inLane(v->pos,v->fwd,v->right,other->pos,other->fwd,gap,side,opposing)) best=i;
+		if (trafficLaneCandidate(v->pos,v->fwd,v->right,other->pos) &&
+		    scm::inLane(v->pos,v->fwd,v->right,other->pos,other->fwd,gap,side,opposing)) best=i;
 	}
 	return best;
 }
@@ -1270,7 +1274,8 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	for (const Car& other : g_cars) {
 		if (&other == &c || other.v.status == STATUS_FREE || !other.v.inArea(0) || !other.placed) continue;
 		bool opposing;
-		if (scm::inLane(v.pos,v.fwd,v.right,other.v.pos,other.v.fwd,gap,obstacleSide,opposing))
+		if (trafficLaneCandidate(v.pos,v.fwd,v.right,other.v.pos) &&
+		    scm::inLane(v.pos,v.fwd,v.right,other.v.pos,other.v.fwd,gap,obstacleSide,opposing))
 			leader = v.convoy && other.v.convoy && !opposing ? &other.v : nullptr;
 	}
 	const float dist = sqrtf(tx * tx + ty * ty);
@@ -1314,10 +1319,13 @@ static void steerTo(Car& c, bool physics, float tx, float ty, float corner) {
 	pull(c);
 }
 
+static bool pursuing(const Vehicle& v) {
+	return v.policePursuit && scm_host::rules().pursuit(player::g.wantedLevel);
+}
+
 static void driveTraffic(Car& c, bool physics) {
 	Vehicle& v = c.v;
-	if (v.policePursuit) v.horn = false;
-	if (v.policePursuit && scm_host::rules().pursuit(player::g.wantedLevel)) {
+	if (pursuing(v)) {
 		// Police pursuit AI: chase CJ aggressively with siren/lights, deploy foot cop when close
 		const float tx = player::g.x - v.pos[0], ty = player::g.y - v.pos[1];
 		const float dist = sqrtf(tx * tx + ty * ty);
@@ -1325,7 +1333,6 @@ static void driveTraffic(Car& c, bool physics) {
 		float angle = wantH - heading(v);
 		while (angle > 3.14159265f) angle -= 6.2831853f;
 		while (angle < -3.14159265f) angle += 6.2831853f;
-		v.horn = true;
 		const float pursuitSpd = 0.14f + (float)player::g.wantedLevel * 0.015f;
 		c.pad = {};
 		c.pad.steer = clampf(-angle * 1.4f, -1.0f, 1.0f);
@@ -1449,7 +1456,7 @@ void step() {
 			if (!A.v.inArea(0) || !B.v.inArea(0)) continue;
 			if (A.v.noCollision || B.v.noCollision || A.v.playback || B.v.playback || A.v.linked || B.v.linked || A.v.held() || B.v.held()) continue;
 			if (A.v.cls == CLS_TRAIN && B.v.cls == CLS_TRAIN) continue;
-			if ((A.v.asleep || !inRange(A.v)) && (B.v.asleep || !inRange(B.v))) continue;
+			if (A.v.asleep && B.v.asleep) continue;
 			const auto beforeA = A.impactJ, beforeB = B.impactJ;
 			physPair(A, B);
 			if (A.impactJ > beforeA) hitBy[a] = b + 1;
@@ -1628,9 +1635,7 @@ static void spawnTraffic() {
 	}
 	s_stats.trafficAttempts++;
 	int cand[64], nc = 0;
-	peddata::forRoadNodesNear(player::g.x, player::g.y, 72.0f, [&](int i) {
-		const peddata::PathNode* a = peddata::roadNode(i);
-		if (!roadOpen(a) || !a->numLinks || !(a->flags >> 4)) return true;
+	openRoads<true>(player::g.x, player::g.y, 72.0f, [&](int i, const auto*) {
 		if (nc < 64) cand[nc] = i;
 		else {
 			const int j = rand() % (nc + 1);
@@ -1666,10 +1671,10 @@ static void spawnTraffic() {
 		const bool seen = peds::visible(px, py, pz + 1.0f, 2.5f);
 		if (seen && d2 < 48.0f * 48.0f) continue;
 		bool clear = true;
+		const float spawnXY[] = {px, py};
 		for (const Car& c : g_cars) {
 			if (c.v.status == STATUS_FREE) continue;
-			const float cx = px - c.v.pos[0], cy = py - c.v.pos[1];
-			if (cx * cx + cy * cy < 9.0f * 9.0f) { clear = false; break; }
+			if (agentWithin(c.v.pos, spawnXY, 9.f)) { clear = false; break; }
 		}
 		if (!clear) continue;
 		const bool approaching = dx * sx + dy * sy < 0;
@@ -1968,7 +1973,9 @@ void update() {
 		p.player = v.status == STATUS_PLAYER;
 		p.wrecked = v.status == STATUS_WRECKED;
 		const bool alarm = c.alarmTicks > 0 && (c.alarmTicks % 60) >= 30;
-		p.horn = (v.horn || alarm || (v.siren && !p.wrecked && vb % 60 < 30)) && v.cls != CLS_HELI && v.cls != CLS_PLANE;
+		const bool canSignal = v.cls != CLS_HELI && v.cls != CLS_PLANE;
+		p.horn = canSignal && (v.horn || alarm);
+		p.siren = canSignal && (v.siren || pursuing(v));
 		p.onFire = (v.status != STATUS_WRECKED && v.health < 250.0f) || (v.status == STATUS_WRECKED && c.wreckBurn > 0.0f);
 		p.skid = v.skid;
 		p.surface = c.surf[WHEEL_RL];
@@ -2002,15 +2009,20 @@ bool underCar(float x,float y,float z) {
 	return false;
 }
 
+static_assert(offsetof(Vehicle, right) == offsetof(Vehicle, pos) + 12 &&
+              offsetof(Vehicle, fwd) == offsetof(Vehicle, pos) + 24 &&
+              offsetof(Model, bmax) == offsetof(Model, bmin) + 12);
+
 bool touchesPed(int id, float x, float y, float z, float radius) {
 	const Vehicle* v = get(id);
 	if (!v || v->noCollision || !v->inArea(world::area()) || !g_cars[id].placed) return false;
 	const Model* m = vehmdl::get(v->model);
 	if (!m) return false;
 	const float w[] = {x, y, z};
+	const float r = radius + .01f;
+	if (!pedVehicleCandidate(v->pos, m->bmin, w, r)) return false;
 	float l[3];
 	toLocal(*v, w, l);
-	const float r = radius + .01f;
 	return l[2] >= m->bmin[2] - .3f && l[2] <= m->bmax[2] + .2f &&
 	       l[0] >= m->bmin[0] - r && l[0] <= m->bmax[0] + r &&
 	       l[1] >= m->bmin[1] - r && l[1] <= m->bmax[1] + r;
@@ -2026,6 +2038,7 @@ bool pushPed(float& x, float& y, float z, float r, int skip, PedHit* hit) {
 		const Model* m = vehmdl::get(v.model);
 		if (!m) continue;
 		const float w[3] = { x, y, z };
+		if (!pedVehicleCandidate(v.pos, m->bmin, w, r)) continue;
 		float l[3];
 		toLocal(v, w, l);
 		if (l[2] < m->bmin[2] - 0.3f || l[2] > m->bmax[2] + 0.2f) continue;
@@ -2053,7 +2066,7 @@ void pedHitSound(int id, float x, float y, float z) {
 
 // ---- drawing ------------------------------------------------------------------------
 static inline void mult4x3(const s32* m) {
-	for (int k = 0; k < 12; k++) MATRIX_MULT4x3 = m[k];
+	gx::gxMultiply43(&MATRIX_MULT4x3, m);
 }
 
 static void bodyMatrix(const float* right, const float* fwd, const float* up, const float* pos, const View& w, s32* o) {
@@ -2095,11 +2108,7 @@ static void rotAxis(int axis, float a) {
 	if (a == 0.0f) return;
 	const s16 ang = (s16)((int)(a * 5215.19f) & 0x7FFF);
 	const s32 s = sinLerp(ang), co = cosLerp(ang);
-	s32 m[9] = { 4096, 0, 0, 0, 4096, 0, 0, 0, 4096 };
-	const int i = (axis + 1) % 3, j = (axis + 2) % 3;
-	m[i * 3 + i] = co; m[i * 3 + j] = s;
-	m[j * 3 + i] = -s; m[j * 3 + j] = co;
-	for (int k = 0; k < 9; k++) MATRIX_MULT3x3 = m[k];
+	gx::gxAxisRotation(&MATRIX_MULT3x3, axis, s, co);
 }
 
 static void animRot(const Car& c, uint8_t anim) {
@@ -2394,11 +2403,7 @@ static void sprite(Billboard& billboard, const View& w, const float p[3], float 
 	glColor(col);
 	const t16 tw = inttot16(t->w), th = inttot16(t->h);
 	glBegin(GL_QUADS);
-	for (int i = 0; i < 4; i++) {
-		glTexCoord2t16(k[i][0] > 0 ? tw : 0, k[i][1] > 0 ? 0 : th);
-		const v16* corner = billboard.corner[i];
-		glVertex3v16(corner[0], corner[1], corner[2]);
-	}
+	gxSpriteQuad(&GFX_TEX_COORD, billboard.corner, tw, th);
 	glEnd();
 	glPopMatrix(1);
 }
@@ -2422,14 +2427,14 @@ static void headlightPool(const Car& c, const View& w, const tex::Texture* t, in
 	glBindTexture(GL_TEXTURE_2D, t->id);
 	glColor(RGB15(31, 30, 24));
 	const t16 tw = inttot16(t->w), th = inttot16(t->h);
-	static const s8 k[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+	// Opposite corners are exact negatives. v16 conversion truncates toward zero.
+	const float rx = rgt[0] * half, ry = rgt[1] * half;
+	const float fx = f[0] * reach * 0.7f, fy = f[1] * reach * 0.7f;
+	const v16 ax = floattov16((-rx - fx) * 0.25f), az = floattov16((ry + fy) * 0.25f);
+	const v16 bx = floattov16((rx - fx) * 0.25f), bz = floattov16((fy - ry) * 0.25f);
+	const v16 corners[4][3] = {{ax, 0, az}, {bx, 0, bz}, {(v16)-ax, 0, (v16)-az}, {(v16)-bx, 0, (v16)-bz}};
 	glBegin(GL_QUADS);
-	for (int i = 0; i < 4; i++) {
-		const float x = rgt[0] * half * k[i][0] + f[0] * reach * 0.7f * k[i][1];
-		const float y = rgt[1] * half * k[i][0] + f[1] * reach * 0.7f * k[i][1];
-		glTexCoord2t16(k[i][0] > 0 ? tw : 0, k[i][1] > 0 ? 0 : th);
-		glVertex3v16(floattov16(x * 0.25f), 0, floattov16(-y * 0.25f));
-	}
+	gxSpriteQuad(&GFX_TEX_COORD, corners, tw, th);
 	glEnd();
 	glPopMatrix(1);
 }
@@ -2542,7 +2547,7 @@ void draw(const View& w) {
 		// Flashing emergency roof lightbar (police / SWAT / FBI / ambulance / firetruck)
 		const bool emergency = v.siren || v.policePursuit || v.modelId == 596 || v.modelId == 597 || v.modelId == 598 ||
 		                       v.modelId == 599 || v.modelId == 427 || v.modelId == 490 || v.modelId == 416 || v.modelId == 407;
-		if (!blackout && near && emergency && v.status != STATUS_WRECKED && (v.horn || v.siren || (v.policePursuit && scm_host::rules().pursuit(player::g.wantedLevel)))) {
+		if (!blackout && near && emergency && v.status != STATUS_WRECKED && (v.horn || v.siren || pursuing(v))) {
 			const bool phase = (now & 8) != 0;
 			const float lL[3] = { -0.45f, 0.1f, m->bmax[2] + 0.12f };
 			const float lR[3] = {  0.45f, 0.1f, m->bmax[2] + 0.12f };

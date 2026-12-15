@@ -183,7 +183,7 @@ void sayPain(Pain ctx, const Pos& p) {
 }
 
 // gPainSpeechLookup rows CTX_PAIN_PED_DEATH_HIGH / DEATH_LOW / GENRIC / PANIC,
-// columns MALE (PAIN_A_MALE, 101 sounds) and FEMALE (PAIN_A_FEMALE, 131)
+// columns follow bank order: PAIN_A_FEMALE (131 sounds), PAIN_A_MALE (101).
 static const PainCtx k_pedPain[4][2] = {
 	{ { 25, 35, 2000, 0.0f }, { 7, 18, 2000, 0.0f } },
 	{ { 36, 45, 2000, 0.0f }, { 19, 35, 2000, 0.0f } },
@@ -193,7 +193,7 @@ static const PainCtx k_pedPain[4][2] = {
 
 void sayPedPain(bool female, PedPain ctx, const Pos& p) {
 	if (!audio::enabled()) return;
-	const PainCtx& c = k_pedPain[ctx][female ? 1 : 0];
+	const PainCtx& c = k_pedPain[ctx][female ? 0 : 1];
 	const uint16_t bank = female ? ae::BANK_PAIN_A_FEMALE : ae::BANK_PAIN_A_MALE;
 	if (aesound::playing(ae::AE_UNDEFINED, aesound::OWNER_SPEECH) >= 2) return;
 	const uint16_t id = (uint16_t)ae::randInt(c.first, c.last);

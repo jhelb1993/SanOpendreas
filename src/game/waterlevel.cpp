@@ -1,12 +1,21 @@
 #include "game/waterlevel.h"
 
 #include <math.h>
+#include <stddef.h>
 
 #include "game/vehicledata.h"
 #include "mem/mem.h"
 #include "platform/log.h"
 
 namespace water {
+
+#ifdef ARM9
+static_assert(sizeof(Bounds) == 8 && sizeof(vehdata::WaterPolygon) == 28);
+static_assert(offsetof(vehdata::WaterPolygon, y) == 8 && offsetof(vehdata::WaterPolygon, flags) == 25);
+extern "C" int waterFindPoint(const Bounds*, int, int32_t, int32_t);
+extern "C" int waterQuadHeight(const int16_t*, int, int);
+extern "C" bool waterTriangle(const vehdata::WaterPolygon*, int32_t, int32_t);
+#endif
 
 static constexpr int32_t MAP_CU = 3000 * 128;
 static vehdata::WaterPolygon* s_poly;
@@ -34,9 +43,9 @@ bool available() {
 	for (int i = 0; i < s_count; i++) {
 		const vehdata::WaterPolygon& p = s_poly[i];
 		Bounds& b = s_box[i];
-		b = { INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN };
-		for (int k = 0; k < p.numVerts; k++) {
-			const int32_t x = p.x[k] * 128, y = p.y[k] * 128;
+		b = { INT16_MAX, INT16_MAX, INT16_MIN, INT16_MIN };
+		for (int k = 0; k < p.numVerts && k < 4; k++) {
+			const int16_t x = p.x[k], y = p.y[k];
 			if (x < b.x0) b.x0 = x;
 			if (x > b.x1) b.x1 = x;
 			if (y < b.y0) b.y0 = y;
@@ -56,18 +65,29 @@ const Bounds* bounds() { return s_box; }
 
 // z (cu) inside polygon i, or false
 static bool inside(int i, int32_t x, int32_t y, int32_t& z) {
-	const Bounds& b = s_box[i];
+	const CuBounds b = expand(s_box[i]);
 	if (x < b.x0 || x > b.x1 || y < b.y0 || y > b.y1) return false;
 	const vehdata::WaterPolygon& p = s_poly[i];
 	if (p.numVerts == 4) {
+		if (p.z[0] == p.z[1] && p.z[0] == p.z[2] && p.z[0] == p.z[3]) {
+			z = p.z[0] * 128 / 100;
+			return true;
+		}
 		// grid quad: 0 (x0, y0), 1 (x1, y0), 2 (x0, y1), 3 (x1, y1): bilinear
 		const int32_t w = b.x1 - b.x0, h = b.y1 - b.y0;
 		const int32_t u = w ? (int32_t)(((int64_t)(x - b.x0) << 12) / w) : 0, v = h ? (int32_t)(((int64_t)(y - b.y0) << 12) / h) : 0;
+#ifdef ARM9
+		z = waterQuadHeight(p.z, u, v) * 128 / 100;
+#else
 		const int32_t za = p.z[0] + (((p.z[1] - p.z[0]) * u) >> 12), zb = p.z[2] + (((p.z[3] - p.z[2]) * u) >> 12);
-		z = (int32_t)((((int64_t)za << 12) + (int64_t)(zb - za) * v) >> 12) * 128 / 100;
+		z = (int32_t)((((int64_t)za * 4096) + (int64_t)(zb - za) * v) >> 12) * 128 / 100;
+#endif
 		return true;
 	}
 	// triangle: same side of every edge, flat at the mean height
+#ifdef ARM9
+	if (!waterTriangle(&p, x, y)) return false;
+#else
 	int sign = 0;
 	for (int e = 0; e < 3; e++) {
 		const int n = e == 2 ? 0 : e + 1;
@@ -76,6 +96,7 @@ static bool inside(int i, int32_t x, int32_t y, int32_t& z) {
 		if (s && sign && s != sign) return false;
 		if (s) sign = s;
 	}
+#endif
 	z = (p.z[0] + p.z[1] + p.z[2]) / 3 * 128 / 100;
 	return true;
 }
@@ -84,8 +105,13 @@ bool levelCu(int32_t x, int32_t y, int32_t& z) {
 	if (!available()) return false;
 	if (x < -MAP_CU || x > MAP_CU || y < -MAP_CU || y > MAP_CU) { z = 0; return true; }
 	if (s_last < s_count && inside(s_last, x, y, z)) return true;
-	for (int i = 0; i < s_count; i++)
+	for (int i = 0; i < s_count; i++) {
+#ifdef ARM9
+		i += waterFindPoint(s_box + i, s_count - i, x, y);
+		if (i == s_count) break;
+#endif
 		if (inside(i, x, y, z)) { s_last = i; return true; }
+	}
 	return false;
 }
 
@@ -103,10 +129,10 @@ bool nearest(float x, float y, float& wx, float& wy, float& wz) {
 		if (!(s_poly[i].flags & 1)) continue;
 		const Bounds& b = s_box[i];
 		// nearest point of the box, then its middle if the box is small
-		const float cx = (float)(b.x0 + b.x1) * (0.5f / 128.0f), cy = (float)(b.y0 + b.y1) * (0.5f / 128.0f);
-		const float px = fminf(fmaxf(x, (float)b.x0 / 128.0f + 6.0f), (float)b.x1 / 128.0f - 6.0f);
-		const float py = fminf(fmaxf(y, (float)b.y0 / 128.0f + 6.0f), (float)b.y1 / 128.0f - 6.0f);
-		const float qx = b.x1 - b.x0 > 12 * 128 ? px : cx, qy = b.y1 - b.y0 > 12 * 128 ? py : cy;
+		const float cx = (float)(b.x0 + b.x1) * (0.5f), cy = (float)(b.y0 + b.y1) * (0.5f);
+		const float px = fminf(fmaxf(x, (float)b.x0 + 6.0f), (float)b.x1 - 6.0f);
+		const float py = fminf(fmaxf(y, (float)b.y0 + 6.0f), (float)b.y1 - 6.0f);
+		const float qx = b.x1 - b.x0 > 12 ? px : cx, qy = b.y1 - b.y0 > 12 ? py : cy;
 		const float d = (qx - x) * (qx - x) + (qy - y) * (qy - y);
 		if (d < best) {
 			best = d;

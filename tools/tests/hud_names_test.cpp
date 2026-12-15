@@ -4,6 +4,10 @@
 #include "game/hud/radar.cpp"
 #include <cassert>
 namespace player { State g{}; }
+// Exercise the exterior radar without script markers or interior transitions.
+namespace world { int area() { return 0; } }
+namespace entryexits { bool entranceOnLevel(int, int, float&, float&) { return false; } }
+namespace scm_host { const scm::WorldRules& rules() { static const scm::WorldRules value{}; return value; } }
 #include <initializer_list>
 
 using namespace chud;

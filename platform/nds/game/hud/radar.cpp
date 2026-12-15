@@ -377,7 +377,7 @@ void prefetch() {
 }
 
 // Tile data for a grid cell, or nullptr when it isn't resident (yet).
-static const u16* tile(int tx, int ty, bool mip) {
+[[maybe_unused]] static const u16* tile(int tx, int ty, bool mip) {
 	if ((unsigned)tx >= (unsigned)TILES || (unsigned)ty >= (unsigned)TILES) return nullptr;
 	const int key = ty * TILES + tx;
 	if (mip) return s_mip[key] ? s_mip[key]->px : nullptr;
@@ -621,7 +621,6 @@ static void drawGangArea(int x,int y,int radius) {
 void drawPauseMap(float centerX, float centerY) {
 	constexpr int step = 4 << 12;
 	const s64 texPerUnit = ((s64)64 << 16) / 500;
-	const int texelShift = 18;
 	const int dU = (int)(((s64)step * texPerUnit) >> 16);
 	const int pxQ = (int)(centerX * 4096.0f);
 	const int pyQ = (int)(centerY * 4096.0f);
@@ -630,17 +629,8 @@ void drawPauseMap(float centerX, float centerY) {
 	const int U0 = (int)((((s64)left + (3000 << 12)) * texPerUnit) >> 16);
 	u16* fb = subfb::frame();
 	for (int y = 0; y < subfb::H; y++, north -= step) {
-		int U = U0;
 		const int V = (int)((((s64)(3000 << 12) - north) * texPerUnit) >> 16);
-		const int ty = V >> texelShift, row = ((V >> 12) & 63) << 6;
-		const u16* t = nullptr;
-		int lastTx = -1;
-		u16* dst = fb + y * subfb::STRIDE;
-		for (int x = 0; x < subfb::W; x++, U += dU) {
-			const int tx = U >> texelShift;
-			if (tx != lastTx) { t = tile(tx, ty, false); lastTx = tx; }
-			dst[x] = t ? t[row | ((U >> 12) & 63)] : s_sea;
-		}
+		drawRow<6>(fb + y * subfb::STRIDE, subfb::W, U0, V, dU, 0);
 	}
 	if (!s_script.hideFrontend) {
 		const auto& war=scm_host::rules().war;

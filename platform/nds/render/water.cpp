@@ -7,6 +7,8 @@
 
 namespace water {
 
+extern "C" int waterFindVisible(const Bounds*, int, const CuBounds*, const vehdata::WaterPolygon*);
+
 static constexpr int WATER_POLY_ID = 22;
 
 void draw(float ox, float oy, float oz, float ex, float ey) {
@@ -21,10 +23,12 @@ void draw(float ox, float oy, float oz, float ex, float ey) {
 	int count;
 	const vehdata::WaterPolygon* poly = polygons(count);
 	const Bounds* box = bounds();
+	const CuBounds query{cx - view, cy - view, cx + view, cy + view};
 	for (int i = 0; i < count; i++) {
+		i += waterFindVisible(box + i, count - i, &query, poly + i);
+		if (i == count) break;
 		const vehdata::WaterPolygon& p = poly[i];
-		const Bounds& b = box[i];
-		if (!(p.flags & 1) || b.x1 < cx - view || b.x0 > cx + view || b.y1 < cy - view || b.y0 > cy + view) continue;
+		const CuBounds b = expand(box[i]);
 		if (!begun) {
 			begun = true;
 			glPushMatrix();

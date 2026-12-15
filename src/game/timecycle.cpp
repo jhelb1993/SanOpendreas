@@ -103,12 +103,23 @@ bool loadStep() {
 
 // ---- CalcColoursForPoint ----------------------------------------------------
 
+#ifdef ARM9
+static_assert(NUM_BYTES == 48 && alignof(Colours) >= 2);
+extern "C" void timeBlendColours(u8*, const u8*, const u8*, int);
+#endif
+
 // CColourSet::Interpolate with weights b/256 (a gets 256-b).
 static void blend(Colours& out, const Colours& a, const Colours& b, int t) {
 	const u8* pa = (const u8*)&a;
 	const u8* pb = (const u8*)&b;
 	u8* po = (u8*)&out;
-	for (int i = 0; i < NUM_BYTES; i++) po[i] = (u8)(pa[i] + (((int)pb[i] - (int)pa[i]) * t >> 8));
+#ifdef ARM9
+	if (unsigned(t) <= 256) timeBlendColours(po, pa, pb, t);
+	else
+#endif
+	{
+		for (int i = 0; i < NUM_BYTES; i++) po[i] = (u8)(pa[i] + (((int)pb[i] - (int)pa[i]) * t >> 8));
+	}
 	out.farClip = (s16)(a.farClip + ((b.farClip - a.farClip) * t >> 8));
 	out.fogStart = (s16)(a.fogStart + ((b.fogStart - a.fogStart) * t >> 8));
 }

@@ -34,8 +34,12 @@ static constexpr uint32_t GATHER_FRAMES = 8; // near list rebuild period
 struct Ref { Model* data; uint32_t lastUse; };
 
 static inline bool aabbHit(const Near& n, const int32_t lo[3], const int32_t hi[3]) {
+#ifdef ARM9
+	return colOverlap32(n.lo, n.hi, lo, hi);
+#else
 	return lo[0] <= n.hi[0] && hi[0] >= n.lo[0] && lo[1] <= n.hi[1] && hi[1] >= n.lo[1] && lo[2] <= n.hi[2] &&
 	       hi[2] >= n.lo[2];
+#endif
 }
 
 struct Want { uint16_t model; int32_t key; };
@@ -117,6 +121,9 @@ bool buildingInBox(const float* lo,const float* hi) {
 // Point h on the plane of CCW triangle (v0, v1, v2) with normal n: inside
 // every edge, with ~1 cu of slack so shared edges never leak.
 static PERF_HOT_CODE bool inside(const int16_t* const v[3], const int16_t n[3], const int32_t h[3]) {
+#ifdef ARM9
+	return colInside(v, n, h);
+#else
 	for (int e = 0; e < 3; e++) {
 		const int16_t* p = v[e];
 		const int16_t* q = v[e == 2 ? 0 : e + 1];
@@ -131,6 +138,7 @@ static PERF_HOT_CODE bool inside(const int16_t* const v[3], const int16_t n[3], 
 		if (cx * n[0] + cy * n[1] + cz * n[2] < -(int64_t)len * 4096) return false;
 	}
 	return true;
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -138,6 +146,15 @@ static PERF_HOT_CODE bool inside(const int16_t* const v[3], const int16_t n[3], 
 // ProcessLineBox / ProcessLineSphere), model space. best = 16.16 fraction.
 // ----------------------------------------------------------------------------
 struct LocalHit { int32_t t; int16_t n[3]; uint8_t surface, light; };
+
+static inline int64_t planeNumerator(const int32_t* point, const int16_t* a, const int16_t* normal) {
+#ifdef ARM9
+	return colPlane(point, a, normal);
+#else
+	return (int64_t)(point[0] - a[0]) * normal[0] + (int64_t)(point[1] - a[1]) * normal[1] +
+	       (int64_t)(point[2] - a[2]) * normal[2];
+#endif
+}
 
 static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const int32_t E[3], LocalHit& best) {
 	int32_t lo[3], hi[3];
@@ -150,14 +167,25 @@ static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const in
 	const int32_t D[3] = { E[0] - O[0], E[1] - O[1], E[2] - O[2] };
 	forFaces(c, v, lo, hi, [&](const Face& f, const int16_t* const tri[3]) {
 		const int16_t* a = tri[0];
-		const int64_t s0 = (int64_t)(O[0] - a[0]) * f.n[0] + (int64_t)(O[1] - a[1]) * f.n[1] + (int64_t)(O[2] - a[2]) * f.n[2];
+#ifdef ARM9
+		int64_t planes[2];
+		if (!colRayPlane(O, E, a, f.n, planes)) return;
+		const int64_t s0 = planes[0], s1 = planes[1];
+#else
+		const int64_t s0 = planeNumerator(O, a, f.n);
 		if (s0 <= 0) return;
-		const int64_t s1 = (int64_t)(E[0] - a[0]) * f.n[0] + (int64_t)(E[1] - a[1]) * f.n[1] + (int64_t)(E[2] - a[2]) * f.n[2];
+		const int64_t s1 = planeNumerator(E, a, f.n);
 		if (s1 > 0) return;
+#endif
 		const int32_t t = frac16(s0, s0 - s1);
 		if (t >= best.t) return;
+#ifdef ARM9
+		int32_t h[3];
+		colLerp32(O, E, t, h);
+#else
 		const int32_t h[3] = { O[0] + (int32_t)(((int64_t)D[0] * t) >> 16), O[1] + (int32_t)(((int64_t)D[1] * t) >> 16),
 		                       O[2] + (int32_t)(((int64_t)D[2] * t) >> 16) };
+#endif
 		if (!inside(tri, f.n, h)) return;
 		best = { t, { f.n[0], f.n[1], f.n[2] }, f.surface, f.light };
 	}, &s_faceTests);
@@ -211,23 +239,51 @@ static PERF_HOT_CODE void castLocal(const Model* c, const int32_t O[3], const in
 static PERF_HOT_BSS const Near* s_sub[COL_NEAR_MAX];
 static int s_numSub = -1;
 
+// The query box must remain fixed during the walk. Sphere push-out
+// changes its centre on each contact and keeps the per-instance test.
+template<class F>
+static inline void forNearBox(const int32_t* lo, const int32_t* hi, F&& fn) {
+#ifdef ARM9
+	for (int base = 0; base < s_numNear; base += 32) {
+		const int left = s_numNear - base;
+		unsigned mask = colNearMask(s_near + base, left < 32 ? left : 32, lo, hi);
+		while (mask) {
+			fn(s_near[base + __builtin_ctz(mask)]);
+			mask &= mask - 1;
+		}
+	}
+#else
+	for (int i = 0; i < s_numNear; ++i)
+		if (aabbHit(s_near[i], lo, hi)) fn(s_near[i]);
+#endif
+}
+
 void focus(const int32_t lo[3], const int32_t hi[3], int vehicle) {
 	s_numSub = 0;
-	for (int i = 0; i < s_numNear; i++) {
-		const auto& n = s_near[i];
-		if (!aabbHit(n, lo, hi)) continue;
-		if (n.object && vehicle >= 0 && scm_host::objectIgnoresVehicle(n.object, vehicle)) continue;
+	forNearBox(lo, hi, [&](const Near& n) {
+		if (n.object && vehicle >= 0 && scm_host::objectIgnoresVehicle(n.object, vehicle)) return;
 		s_sub[s_numSub++] = &n;
-	}
+	});
 }
 void unfocus() { s_numSub = -1; }
 
 template <class F>
-static inline void forNear(F&& fn) {
-	if (s_numSub < 0)
-		for (int i = 0; i < s_numNear; i++) fn(s_near[i]);
-	else
-		for (int k = 0; k < s_numSub; k++) fn(*s_sub[k]);
+static inline void forSphere(const int32_t* w, int32_t rc, F&& fn) {
+	const bool focused = s_numSub >= 0;
+	const int count = focused ? s_numSub : s_numNear;
+	for (int i = 0; i < count; ++i) {
+#ifdef ARM9
+		// Each contact can move w. Only skip misses up to the next candidate.
+		i += focused ? colSphereFocus(s_sub + i, count - i, w, rc)
+		             : colSphereNear(s_near + i, count - i, w, rc);
+		if (i == count) break;
+#else
+		const int32_t lo[3] = { w[0] - rc, w[1] - rc, w[2] - rc };
+		const int32_t hi[3] = { w[0] + rc, w[1] + rc, w[2] + rc };
+		if (!aabbHit(focused ? *s_sub[i] : s_near[i], lo, hi)) continue;
+#endif
+		fn(focused ? *s_sub[i] : s_near[i]);
+	}
 }
 
 bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject) {
@@ -239,20 +295,33 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 		lo[k] = wa[k] < wb[k] ? wa[k] : wb[k];
 		hi[k] = wa[k] < wb[k] ? wb[k] : wa[k];
 	}
-	forNear([&](const Near& n) {
+	auto test = [&](const Near& n) {
 		if (n.object && n.object==ignoredObject) return;
-		if (!(n.object ? objects : buildings) || !aabbHit(n, lo, hi)) return;
+		if (!(n.object ? objects : buildings)) return;
 		int32_t O[3], E[3];
+#ifdef ARM9
+		colLocalPair(&n, wa, O, wb, E);
+#else
 		toLocal(n, wa, O);
 		toLocal(n, wb, E);
+#endif
 		const int32_t before = best.t;
 		castLocal(n.c, O, E, best);
 		if (best.t != before) bestN = &n;
-	});
+	};
+	if (s_numSub < 0) forNearBox(lo, hi, test);
+	else for (int k = 0; k < s_numSub; ++k) {
+		const Near& n = *s_sub[k];
+		if (aabbHit(n, lo, hi)) test(n);
+	}
 	s_queryUs += perf::usSince(t0);
 	if (!bestN) return false;
 	hit.t = best.t;
+#ifdef ARM9
+	colLerp32(wa, wb, best.t, hit.p);
+#else
 	for (int k = 0; k < 3; k++) hit.p[k] = wa[k] + (int32_t)(((int64_t)(wb[k] - wa[k]) * best.t) >> 16);
+#endif
 	const int32_t nl[3] = { best.n[0], best.n[1], best.n[2] };
 	toWorldDir(*bestN, nl, hit.n);
 	hit.surface = best.surface;
@@ -263,7 +332,12 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 }
 
 bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject) {
+#ifdef ARM9
+	int32_t wa[3], wb[3];
+	colRayCu(a, b, wa, wb);
+#else
 	const int32_t wa[3] = { cu(a[0]), cu(a[1]), cu(a[2]) }, wb[3] = { cu(b[0]), cu(b[1]), cu(b[2]) };
+#endif
 	HitCu h;
 	if (!castSegmentCu(wa, wb, h, buildings, objects, ignoredObject)) return false;
 	const float t = (float)h.t * (1.0f / 65536.0f);
@@ -290,17 +364,32 @@ bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit, int ignored
 // Sphere push-out (CCollision::ProcessSphereTriangle / SphereBox / SphereSphere
 // response, horizontal only: the feet are handled by groundAt)
 // ----------------------------------------------------------------------------
+#ifdef ARM9
+extern "C" int64_t colDeltaSquared(const int32_t*, const int32_t*, int32_t*);
+extern "C" void colPlanePoint(const int32_t*, const int16_t*, int32_t, int32_t*);
+#endif
+
 static void closestOnSegment(const int16_t* p, const int16_t* q, const int32_t c[3], int32_t out[3]) {
+#ifdef ARM9
+	int64_t terms[2];
+	colProject(p, q, c, terms);
+	const int64_t num = terms[0], den = terms[1];
+#else
 	const int32_t e[3] = { q[0] - p[0], q[1] - p[1], q[2] - p[2] };
 	const int64_t num = (int64_t)(c[0] - p[0]) * e[0] + (int64_t)(c[1] - p[1]) * e[1] + (int64_t)(c[2] - p[2]) * e[2];
 	const int64_t den = (int64_t)e[0] * e[0] + (int64_t)e[1] * e[1] + (int64_t)e[2] * e[2];
+#endif
 	if (num <= 0 || den <= 0) {
 		for (int k = 0; k < 3; k++) out[k] = p[k];
 	} else if (num >= den) {
 		for (int k = 0; k < 3; k++) out[k] = q[k];
 	} else {
 		const int32_t t = frac16(num, den);
+#ifdef ARM9
+		colLerp16(p, q, t, out);
+#else
 		for (int k = 0; k < 3; k++) out[k] = p[k] + (int32_t)(((int64_t)e[k] * t) >> 16);
+#endif
 	}
 }
 
@@ -308,12 +397,8 @@ static void closestOnSegment(const int16_t* p, const int16_t* q, const int32_t c
 // groundAt's); otherwise every face, pushed along the contact normal (cars).
 static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0) {
 	bool touched = false;
-	forNear([&](const Near& n) {
+	forSphere(w, rc, [&](const Near& n) {
 		if (n.object && n.object==ignoredObject) return;
-		{
-			const int32_t wl[3] = { w[0] - rc, w[1] - rc, w[2] - rc }, wh[3] = { w[0] + rc, w[1] + rc, w[2] + rc };
-			if (!aabbHit(n, wl, wh)) return;
-		}
 		const Model* c = n.c;
 		int32_t C[3];
 		toLocal(n, w, C);
@@ -337,20 +422,31 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			touched = true;
 		};
 		auto pushFrom = [&](const int32_t q[3], int32_t reach) {
+#ifdef ARM9
+			int32_t d[3];
+			const int64_t d2 = colDeltaSquared(C, q, d);
+#else
 			const int32_t d[3] = { C[0] - q[0], C[1] - q[1], C[2] - q[2] };
 			const int64_t d2 = (int64_t)d[0] * d[0] + (int64_t)d[1] * d[1] + (int64_t)d[2] * d[2];
+#endif
 			if (d2 >= (int64_t)reach * reach || d2 == 0) return;
 			const int32_t len = (int32_t)math_backend::squareRoot64(d2);
 			push(d, len, reach - len);
 		};
 		forFaces(c, v, lo, hi, [&](const Face& f, const int16_t* const tri[3]) {
-			const int32_t nz = worldNz(n, f.n);
-			if (walls && (nz > WALL_NZ || nz < -WALL_NZ)) return;
+			if (walls) {
+				const int32_t nz = worldNz(n, f.n);
+				if (nz > WALL_NZ || nz < -WALL_NZ) return;
+			}
 			const int16_t* a = tri[0];
-			const int32_t s = (int32_t)(((int64_t)(C[0] - a[0]) * f.n[0] + (int64_t)(C[1] - a[1]) * f.n[1] +
-			                             (int64_t)(C[2] - a[2]) * f.n[2]) >> 12);
+			const int32_t s = (int32_t)(planeNumerator(C, a, f.n) >> 12);
 			if (s < 0 || s >= rc) return;
+#ifdef ARM9
+			int32_t q[3];
+			colPlanePoint(C, f.n, s, q);
+#else
 			const int32_t q[3] = { C[0] - ((f.n[0] * s) >> 12), C[1] - ((f.n[1] * s) >> 12), C[2] - ((f.n[2] * s) >> 12) };
+#endif
 			if (surface) *surface = f.surface;
 			if (inside(tri, f.n, q)) {
 				const int32_t nd[3] = { f.n[0], f.n[1], f.n[2] };
@@ -361,8 +457,12 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			int64_t bd = INT64_MAX;
 			for (int k = 0; k < 3; k++) {
 				closestOnSegment(tri[k], tri[k == 2 ? 0 : k + 1], C, e);
+#ifdef ARM9
+				const int64_t d2 = colDeltaSquared(C, e, nullptr);
+#else
 				const int64_t d2 = (int64_t)(C[0] - e[0]) * (C[0] - e[0]) + (int64_t)(C[1] - e[1]) * (C[1] - e[1]) +
 				                   (int64_t)(C[2] - e[2]) * (C[2] - e[2]);
+#endif
 				if (d2 < bd) { bd = d2; memcpy(best, e, sizeof best); }
 			}
 			pushFrom(best, rc);
@@ -371,11 +471,15 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			const Box& b = v.box[bi];
 			if (!overlaps(b.min, b.max, lo, hi)) continue;
 			int32_t q[3];
+#ifdef ARM9
+			const bool in = colClampBox(b.min, b.max, C, q);
+#else
 			bool in = true;
 			for (int k = 0; k < 3; k++) {
 				q[k] = C[k] < b.min[k] ? b.min[k] : C[k] > b.max[k] ? b.max[k] : C[k];
 				in &= q[k] == C[k];
 			}
+#endif
 			if (!in) {
 				pushFrom(q, rc);
 				continue;
@@ -440,7 +544,14 @@ bool sphereContact(const float c[3], float r, float out[3], uint8_t& surface) {
 // ----------------------------------------------------------------------------
 // Streaming (CColStore, per model instead of per area)
 // ----------------------------------------------------------------------------
+#ifdef ARM9
+static_assert(MAX_WANTS == 8 && sizeof(Want) == 8 && offsetof(Want, key) == 4);
+extern "C" int streamWant(void*, int, unsigned, int32_t);
+#endif
 static void addWant(uint16_t model, int32_t key) {
+#ifdef ARM9
+	s_numWant = streamWant(s_want, s_numWant, model, key);
+#else
 	int pos = 0;
 	while (pos < s_numWant && s_want[pos].model != model) ++pos;
 	if (pos < s_numWant) {
@@ -457,6 +568,7 @@ static void addWant(uint16_t model, int32_t key) {
 		pos--;
 	}
 	s_want[pos] = { model, key };
+#endif
 }
 
 static bool evictOne(bool urgent) {

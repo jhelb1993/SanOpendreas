@@ -5,11 +5,13 @@
 // the original lose their m; ApplyTurnForce divides by m_fTurnMass, which
 // becomes `kTurn` = m / turnMass on a per-mass impulse). Floats only at the
 // edges: spawn, publish() for the rest of the game, damage bookkeeping.
+#include <stddef.h>
 #include <initializer_list>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "backend/vehicle_motion.h"
 #include "game/collision.h"
 #include "game/scm_host.h"
 #include "game/skidmarks.h"
@@ -37,7 +39,8 @@ static constexpr q FRICTION = F(0.25);                  // body vs map sliding f
 static constexpr q WS_TRAC_FRAC_LIMIT = F(0.3);
 static constexpr q WS_ALREADY_SPINNING_LOSS = F(0.2);
 static constexpr q DAMPING_LIMIT_OF_SPRING_FORCE = F(0.999);
-static constexpr q TRANSMISSION_SMOOTHER_FRAC = F(0.85);
+static_assert(F(.85) == 14260634 && F(.10) == 1677722 && F(.20) == 3355443 &&
+              F(.6) == 10066330 && F(.8) == 13421773);
 static constexpr q BIKE_HALF_TRACK = F(0.22);           // the two line pairs of a bike
 static constexpr q HELI_ROTOR_FULL = F(0.22);           // CHeli rotor speed at take-off
 static constexpr int32_t CEILING_M = 800;               // CVehicle::HeightAboveCeiling (planes / helis)
@@ -60,16 +63,50 @@ void fullRotor(int id) {
 	v->asleep = false;
 }
 
-static inline void cuOf(const Car& c, V rel, int32_t out[3]) {
-	for (int k = 0; k < 3; k++) out[k] = (int32_t)((c.pos[k] + rel[k]) >> 17);
+static_assert(TS == 13981013 && F(.016) == 268435 && F(.4) == 6710886 && F(.005) == 83886);
+static_assert(fx::SH == 24 && sizeof(V) == 12);
+static_assert(offsetof(Car, fwd) == offsetof(Car, right) + 12 &&
+              offsetof(Car, up) == offsetof(Car, right) + 24 &&
+              offsetof(Car, turn) == offsetof(Car, move) + 12);
+extern "C" {
+bool vehPairDelta(const fx::wp*, const fx::wp*, q, V*);
+int vehSphereTouch(const V*, q, const V*, const q*, int);
+int vehSphereOverlap(const V*, q, const V*, const q*, int);
+bool vehWheelPlane(const int32_t*, const int32_t*, const int32_t*, const int16_t*, int64_t*);
+void vehWheelContact(const V*, const V*, int32_t, V*);
+void vehUnrotate(const V*, const V*, V*);
+void vehSpeedAt(const V*, const V*, V*);
+void vehApplyForce(V*, const V*, const V*, q);
+void vehApplyTurn(V*, const V*, const V*, q);
+void vehApplyTurnRaw(V*, const V*, const V*);
+void vehTurnAxes(V*, const V*);
+void vehMovePosition(fx::wp*, const V*, const V*, q);
+int vehBelowLimits(const V*, q, q);
+}
+
+static inline void cuOf(const Car& c, const V& rel, int32_t out[3]) {
+	vehPositionCu(c.pos, &rel, out);
 }
 static inline q fromCu(int32_t v) { return v << 17; }
 
 // ---- CPhysical ------------------------------------------------------------------
-static inline V rot(const Car& c, V l) { return c.right * l.x + c.fwd * l.y + c.up * l.z; }
-static inline V unrot(const Car& c, V w) { return { dot(w, c.right), dot(w, c.fwd), dot(w, c.up) }; }
-// CPhysical::GetSpeed (p relative to the entity position, cw = the world COM offset)
-static inline V speedAt(const Car& c, V p, V cw) { return cross(c.turn, p - cw) + c.move; }
+static inline V rot(const Car& c, const V& l) {
+	V result;
+	vehRotate(&c.right, &l, &result);
+	return result;
+}
+static inline V unrot(const Car& c, const V& w) {
+	V result;
+	vehUnrotate(&c.right, &w, &result);
+	return result;
+}
+// CPhysical::GetSpeed at a contact relative to the centre of mass.
+static inline V speedAt(const Car& c, V p, V cw) {
+	const V arm = p - cw;
+	V result;
+	vehSpeedAt(&c.move, &arm, &result);
+	return result;
+}
 
 // CPhysical::GetMass(pos, dir) / m_fMass = 1 / (|p x dir|^2 m / turnMass + 1)
 static ITCM_CODE q massRel(const Car& c, V p, V dir) {
@@ -83,10 +120,19 @@ static ITCM_CODE q massRel(const Car& c, V p, V dir) {
 
 static inline void applyMove(Car& c, V u) { c.move += u; }
 // ApplyTurnForce of a per-mass force u at p
-static inline void applyTurn(Car& c, V u, V p, V cw) { c.turn += cross(p - cw, u) * c.k.kTurn; }
-// ApplyTurnForce(a * m_fTurnMass, p): FlyingControl's torques come per turn mass
-static inline void applyTurnRaw(Car& c, V a, V p, V cw) { c.turn += cross(p - cw, a); }
-static inline void applyForce(Car& c, V u, V p, V cw) { applyMove(c, u); applyTurn(c, u, p, cw); }
+static inline void applyTurn(Car& c, const V& u, V p, V cw) {
+	const V arm = p - cw;
+	vehApplyTurn(&c.turn, &arm, &u, c.k.kTurn);
+}
+// FlyingControl's torques come per turn mass.
+static inline void applyTurnRaw(Car& c, const V& a, V p, V cw) {
+	const V arm = p - cw;
+	vehApplyTurnRaw(&c.turn, &arm, &a);
+}
+static inline void applyForce(Car& c, const V& u, V p, V cw) {
+	const V arm = p - cw;
+	vehApplyForce(&c.move, &arm, &u, c.k.kTurn);
+}
 
 static void reorthogonalise(Car& c) {
 	normalise(c.fwd);
@@ -130,49 +176,41 @@ static void initGears(Car& c) {
 	c.gears[0].up = -F(0.01);
 	c.gears[0].down = c.k.maxRev;
 	c.gears[1].down = -F(0.01);
+
+	// The multiplier is constant for each gear. Keep both Q24 rounding
+	// steps here so the hot path only needs gas and the inertia filter.
+	c.maxChange = maxV / (3 * n);
+	const int factor = c.k.hflags & 1 ? 5 : c.k.hflags & 2 ? 4 : 3;
+	for (int i = 0; i <= n; ++i) {
+		q mult = ONE;
+		if (n > 1 && i == 0) mult = F(4.5);
+		else if (n > 1) {
+			const q gn = ONE - (i - 1) * ONE / (n - 1);
+			mult += mul(gn, gn) * factor;
+		}
+		c.gears[i].acceleration = mul(mul(mult, c.k.engineAccel), F(.4));
+	}
 }
 
 // cTransmission::CalculateDriveAcceleration (no cheats / nitro)
+static_assert(sizeof(Gear) == 16 && offsetof(Gear, up) == 4 && offsetof(Gear, down) == 8);
+static_assert(offsetof(Car, inertia2) == offsetof(Car, inertia1) + sizeof(q));
 static q driveAccel(Car& c, q gas, q vel) {
 	const Hand& k = c.k;
-	const int n = k.numGears;
-	if (vel < k.maxRev) return 0;
-	for (int guard = 0; vel <= k.maxVel && guard < 16; guard++) {
-		const Gear& g = c.gears[c.gear];
-		bool accelerate = false;
-		if (vel > g.up) {
-			if (c.gear == 0 && gas <= 0) accelerate = true;
-			else if (c.gear < n) { c.gear++; continue; }
-			else accelerate = true;
-		} else {
-			if (vel >= g.down || c.gear == 0 || (c.gear == 1 && gas >= 0)) accelerate = true;
-			else { c.gear--; continue; }
-		}
-		if (!accelerate) break;
-		q mult;
-		if (n == 1) mult = ONE;
-		else if (c.gear >= 1) {
-			q gn = ONE - (c.gear - 1) * ONE / (n - 1);
-			gn = mul(gn, gn);
-			mult = gn * (k.hflags & 1 ? 5 : k.hflags & 2 ? 4 : 3) + ONE;
-		} else mult = F(4.5);
-		q a = mul(mul(mul(mult, k.engineAccel), F(0.4)), mul(gas, TS));
-		if (c.driveOnGround) {
-			const q maxChange = k.maxVel / (3 * n);
-			q cur, span;
-			if (c.gear == 0) { cur = maxChange - vel; span = maxChange - c.gears[0].down; }
-			else if (c.gear == 1) { cur = maxChange + vel; span = maxChange + c.gears[1].up; }
-			else { cur = vel - g.down; span = g.up - g.down; }
-			const q ratio = span ? div(cur, span) : 0;
-			const q inertia = ratio - c.inertia1;
-			const q acc = fx::clamp(ONE - mul(inertia, k.engineInertia), F(0.1), ONE);
-			c.inertia1 = ratio;
-			c.inertia2 = mul(acc, ONE - TRANSMISSION_SMOOTHER_FRAC) + mul(TRANSMISSION_SMOOTHER_FRAC, c.inertia2);
-			a = mul(a, c.inertia2);
-		}
-		return a;
+	if (vel < k.maxRev || vel > k.maxVel) return 0;
+	const unsigned selected = vehSelectGear(c.gears, c.gear, gas, vel, k.numGears);
+	c.gear = (uint8_t)selected;
+	if (selected & 256) return 0;
+	const Gear& g = c.gears[c.gear];
+	q ratio = 0;
+	if (c.driveOnGround) {
+		q cur, span;
+		if (c.gear == 0) { cur = c.maxChange - vel; span = c.maxChange - g.down; }
+		else if (c.gear == 1) { cur = c.maxChange + vel; span = c.maxChange + g.up; }
+		else { cur = vel - g.down; span = g.up - g.down; }
+		if (span) ratio = div(cur, span);
 	}
-	return 0;
+	return vehDriveAcceleration(g.acceleration, gas, ratio, c.driveOnGround ? &c.inertia1 : nullptr, k.engineInertia);
 }
 
 // ---- train tracks (CTrain::ReadAndInterpretTrackFile, loaded by jobTracks) ----
@@ -580,11 +618,18 @@ void physPlace(Car& c) {
 
 void pull(Car& c) {
 	const Vehicle& v = c.v;
-	for (int k = 0; k < 3; k++) c.pos[k] = wpOf(v.pos[k]);
-	c.right = fx::fromFloat3(v.right);
-	c.fwd = fx::fromFloat3(v.fwd);
-	c.up = fx::fromFloat3(v.up);
-	c.move = fx::fromFloat3(v.moveSpeed);
+	static_assert(offsetof(Vehicle, right) == offsetof(Vehicle, pos) + 12 &&
+	              offsetof(Vehicle, fwd) == offsetof(Vehicle, pos) + 24 &&
+	              offsetof(Vehicle, up) == offsetof(Vehicle, pos) + 36 &&
+	              offsetof(Vehicle, moveSpeed) == offsetof(Vehicle, pos) + 48 &&
+	              offsetof(Car, move) == offsetof(Car, right) + 36);
+	if (!vehImportMotion(v.pos, c.pos, &c.right)) {
+		for (int k = 0; k < 3; k++) c.pos[k] = wpOf(v.pos[k]);
+		c.right = fx::fromFloat3(v.right);
+		c.fwd = fx::fromFloat3(v.fwd);
+		c.up = fx::fromFloat3(v.up);
+		c.move = fx::fromFloat3(v.moveSpeed);
+	}
 	reorthogonalise(c);
 }
 
@@ -612,14 +657,31 @@ void publish(Car& c) {
 }
 
 // ---- CAutomobile::ProcessControlInputs ------------------------------------------------
+static inline bool playerCar(const Vehicle& v) {
+	return v.status == STATUS_PLAYER && v.cls == CLS_AUTOMOBILE &&
+	       (v.type == vehdata::VEH_CAR || v.type == vehdata::VEH_MTRUCK);
+}
+
 static void controlInputs(Car& c) {
 	Vehicle& v = c.v;
 	const Controls& p = c.pad;
 	v.handbrake = p.handbrake;
 	const q padSteer = fx::fromFloat(p.steer), padAccel = fx::fromFloat(p.accel), padBrake = fx::fromFloat(p.brake);
-	c.rawSteer += mul((-padSteer - c.rawSteer) / 5, TS);
-	c.rawSteer = fx::clamp(c.rawSteer, -ONE, ONE);
 	const q fwd = dot(c.move, c.fwd);
+	if (playerCar(v)) {
+		// Low-speed D-pad ramp and model lock boost, returned in r0:r1.
+		const uint64_t result = vehCarSteer(c.rawSteer, -padSteer, fwd, c.k.steerLock);
+		c.rawSteer = (q)result;
+		c.steer = (q)(result >> 32);
+	} else {
+		c.rawSteer += mul((-padSteer - c.rawSteer) / 5, TS);
+		c.rawSteer = fx::clamp(c.rawSteer, -ONE, ONE);
+		q lock = c.k.steerLock;
+		// CBike: the lock shrinks with speed (tBikeHandlingData::m_fSpeedSteer)
+		if (v.cls == CLS_BIKE && fwd > 0)
+			lock = mul(lock, fx::clamp(ONE - mul(fwd, c.k.speedSteer), F(0.25), ONE));
+		c.steer = mul(lock, mul(c.rawSteer, fx::abs(c.rawSteer)));
+	}
 	const q in = padAccel - padBrake;
 	if (fx::abs(fwd) < F(0.01)) {
 		if (padAccel > F(0.6) && padBrake > F(0.6)) { c.gas = padAccel; c.brake = padBrake; }
@@ -640,11 +702,6 @@ static void controlInputs(Car& c) {
 		c.brake = ONE;
 		v.handbrake = true;
 	}
-	const q s = mul(c.rawSteer, fx::abs(c.rawSteer));
-	q lock = c.k.steerLock;
-	// CBike: the lock shrinks with speed (tBikeHandlingData::m_fSpeedSteer)
-	if (v.cls == CLS_BIKE && fwd > 0) lock = mul(lock, fx::clamp(ONE - mul(fwd, c.k.speedSteer), F(0.25), ONE));
-	c.steer = mul(lock, s);
 	v.horn = p.horn;
 	v.pitchIn = p.pitch;
 	v.yawIn = p.yaw;
@@ -666,12 +723,8 @@ void controlsIdle(Car& c) {
 static void processWheel(Car& c, int i, V wf, V wr, V cs, V cp, V cw, q thrust, q brake, q adhesion) {
 	const Vehicle& v = c.v;
 	bool alreadySkidding = false;
-	q right = 0, fwd = 0;
-	const q sFwd = dot(wf, cs), sRight = dot(wr, cs);
 	const bool braking = brake != 0;
 	const bool driving = !braking && thrust != 0;
-	const int on = c.numContact ? c.numContact : 1;
-	adhesion = mul(adhesion, TS);
 	uint8_t& state = c.wheelState[i];
 	const bool player = v.status == STATUS_PLAYER;
 	if (state != WHEEL_NORMAL) {
@@ -679,20 +732,11 @@ static void processWheel(Car& c, int i, V wf, V wr, V cs, V cp, V cw, q thrust, 
 		adhesion = mul(adhesion, c.k.tractionLoss);
 		if (state == WHEEL_SPINNING && player) adhesion = mul(adhesion, ONE - mul(fx::abs(c.gas), WS_ALREADY_SPINNING_LOSS));
 	}
-	state = WHEEL_NORMAL;
-	if (sRight) right = -(sRight / on);
-	if (driving) {
-		fwd = thrust;
-		right = fx::clamp(right, -adhesion, adhesion);
-	} else if (sFwd) {
-		fwd = -(sFwd / on);
-		if (!braking && fx::abs(c.gas) < F(0.01)) brake = c.k.idleBrake;
-		if (brake > adhesion) {
-			if (fx::abs(sFwd) > F(0.005)) state = WHEEL_FIXED;
-		} else {
-			fwd = fx::clamp(fwd, -brake, brake);
-		}
-	}
+	if (!braking && !driving && fx::abs(c.gas) < F(0.01)) brake = c.k.idleBrake;
+	WheelDemand demand{driving ? thrust : 0, brake, adhesion, c.numContact, 0, 0, 0};
+	state = vehWheelDemand(&wf, &wr, &cs, &demand) ? WHEEL_FIXED : WHEEL_NORMAL;
+	const q sFwd = demand.speed;
+	q fwd = demand.forward, right = demand.right;
 	const int64_t slipSq = (int64_t)right * right + (int64_t)fwd * fwd;
 	c.slip[i] = 0;
 	if (slipSq > (int64_t)adhesion * adhesion) {
@@ -740,6 +784,14 @@ static ITCM_CODE void wheelPair(Car& c, int l, int r, q steer, const V* cs, cons
 	const q ss = steer ? fx::sin(steer) : 0, sc = steer ? fx::cos(steer) : ONE;
 	const q brakeBias = front ? 2 * c.k.brakeBias : 2 * ONE - 2 * c.k.brakeBias;
 	const q tracBias = front ? 2 * c.k.tractionBias : 2 * ONE - 2 * c.k.tractionBias;
+	// Front grip follows steering input. Fade the assist from 72 to 117 km/h
+	// and keep the surface, suspension and burst-tyre multipliers.
+	if (front && steer && playerCar(v)) {
+		const q assist = mul(F(.8), fx::clamp(F(.65) - fx::abs(c.speedFwd), 0, F(.25)));
+		traction += mul(traction, mul(fx::abs(c.rawSteer), assist));
+	}
+	const AxleGrip grip{traction, mul(bias, c.k.suspForce) * 4, tracBias};
+	const q axleBrake = mul(brake, brakeBias);
 	for (int w : { l, r }) {
 		if (c.wheelCounts[w] <= 0) continue;
 		const V n = c.contactN[w];
@@ -747,15 +799,9 @@ static ITCM_CODE void wheelPair(Car& c, int l, int r, q steer, const V* cs, cons
 		normalise(wf);
 		V wr = cross(wf, n);
 		normalise(wr);
-		if (steer) {
-			const V t = wf * sc - wr * ss;
-			wr = wf * ss + wr * sc;
-			wf = t;
-		}
-		q adhesion = mul(tyreAdhesion(c.surf[w]), traction);
-		adhesion = mul(adhesion, fx::min(mul(mul(bias, c.k.suspForce) * 4, ONE - c.susp[w]), 2 * ONE));
-		if (v.burst & (1u << w)) adhesion = mul(adhesion, F(0.4));   // CAutomobile: burst tyre grip
-		processWheel(c, w, wf, wr, cs[w], cp[w], cw, drive ? accel : 0, mul(brake, brakeBias), mul(adhesion, tracBias));
+		if (steer) vehSteerAxes(&wf, &wr, ss, sc);
+		const q adhesion = vehTyreGrip(&grip, tyreAdhesion(c.surf[w]), ONE - c.susp[w], v.burst & (1u << w));
+		processWheel(c, w, wf, wr, cs[w], cp[w], cw, drive ? accel : 0, axleBrake, adhesion);
 		if (drive && c.gas < 0 && c.wheelState[w] == WHEEL_SPINNING) c.wheelState[w] = WHEEL_NORMAL;
 	}
 }
@@ -768,15 +814,16 @@ static ITCM_CODE void castWheels(Car& c) {
 	}
 	const bool flatVel = fx::abs(c.move.z) < F(0.05) && c.up.z > F(0.8);
 	for (int i = 0; i < 4; i++) {
-		V ls = c.lineStart[i], le = c.lineEnd[i];
+		const V& ls = c.lineStart[i];
+		q endZ = c.lineEnd[i].z;
 		// CAutomobile::HydraulicControl. Extend the wheel ray while keeping
 		// spring travel constant. The extra length increases spring preload.
-		if (c.v.cls==CLS_AUTOMOBILE) le.z-=q(c.v.mods.lift[i]) << (fx::SH-10);
-		if (c.v.burst & (1u << i)) le.z += mul(c.wheelR[i == vehmdl::WHEEL_FL || i == vehmdl::WHEEL_FR ? 0 : 1], F(0.4));
-		const V a = rot(c, ls), b = rot(c, le);
-		int32_t wa[3], wb[3];
-		cuOf(c, a, wa);
-		cuOf(c, b, wb);
+		if (c.v.cls==CLS_AUTOMOBILE) endZ -= q(c.v.mods.lift[i]) << (fx::SH-10);
+		if (c.v.burst & (1u << i)) endZ += mul(c.wheelR[i == vehmdl::WHEEL_FL || i == vehmdl::WHEEL_FR ? 0 : 1], F(0.4));
+		WheelRay ray;
+		vehWheelRay(&c.right, c.pos, &ls, endZ, &ray);
+		const auto& wa = ray.wa;
+		const auto& wb = ray.wb;
 		col::HitCu h;
 		bool gotHit = false;
 		// Per-wheel ground plane cache: on alternating steps (30 Hz full BVH refresh per wheel),
@@ -784,11 +831,9 @@ static ITCM_CODE void castWheels(Car& c) {
 		if (flatVel && c.wheelPlaneValid[i] && ((c.sphTick + i) & 1) && c.wheelPlaneN[i][2] > 3700) {
 			const int32_t* P = c.wheelPlaneP[i];
 			const int16_t* N = c.wheelPlaneN[i];
-			const int32_t dx = wa[0] > P[0] ? wa[0] - P[0] : P[0] - wa[0];
-			const int32_t dy = wa[1] > P[1] ? wa[1] - P[1] : P[1] - wa[1];
-			if (dx + dy < 192) {
-				const int64_t num = (int64_t)(P[0] - wa[0]) * N[0] + (int64_t)(P[1] - wa[1]) * N[1] + (int64_t)(P[2] - wa[2]) * N[2];
-				const int64_t den = (int64_t)(wb[0] - wa[0]) * N[0] + (int64_t)(wb[1] - wa[1]) * N[1] + (int64_t)(wb[2] - wa[2]) * N[2];
+			int64_t terms[2];
+			if (vehWheelPlane(wa, wb, P, N, terms)) {
+				const int64_t num = terms[0], den = terms[1];
 				if (den < -16 && num <= 0 && num > den) {
 					// The accepted fraction is in [0,1). Avoid a software 64/64
 					// divide for ordinary suspension lines and keep the wide case exact.
@@ -817,11 +862,11 @@ static ITCM_CODE void castWheels(Car& c) {
 		if (gotHit) {
 			const q t = h.t << 8;
 			c.frac[i] = t;
-			c.contactRel[i] = a + (b - a) * t;
+			vehWheelContact(&ray.a, &ray.b, h.t, &c.contactRel[i]);
 			c.contactN[i] = { h.n[0] << 12, h.n[1] << 12, h.n[2] << 12 };
 			c.surf[i] = h.surface;
 			// CAutomobile::ProcessControl: line fraction -> spring compression
-			const q len = le.z < ls.z ? ls.z - le.z : c.lineLen[i];
+			const q len = endZ < ls.z ? ls.z - endZ : c.lineLen[i];
 			const q wr = ONE - div(c.springLen, len);
 			c.susp[i] = div(t - wr, ONE - wr);
 		} else {
@@ -840,19 +885,17 @@ static ITCM_CODE void processSuspension(Car& c, V cw, V* cp) {
 		cp[i] = c.contactRel[i];
 		// ApplySpringCollisionAlt
 		const q bias = i == vehmdl::WHEEL_FL || i == vehmdl::WHEEL_FR ? c.k.suspBias : ONE - c.k.suspBias;
-		const q stress = ONE - c.susp[i];
-		V n = c.contactN[i];
-		if (dot(dir[i], n) > 0) n = -n;
-		limit[i] = mul(mul(mul(mul(stress, TS), c.k.suspForce), bias), F(0.016));
-		applyForce(c, n * limit[i], cp[i], cw);
+		V impulse;
+		limit[i] = vehSpringImpulse(&dir[i], &c.contactN[i], ONE - c.susp[i], c.k.suspForce, bias, &impulse);
+		applyForce(c, impulse, cp[i], cw);
 	}
+	const q dts = fx::clamp(mul(TS, c.k.suspDamp), -F(0.25), F(0.25));
 	for (int i = 0; i < 4; i++) {
 		if (c.susp[i] >= ONE) continue;
 		const V cs = speedAt(c, cp[i], cw);
 		if (c.contactN[i].z > F(0.35)) dir[i] = -c.contactN[i];
 		// ApplySpringDampening
 		const q a = dot(cs, dir[i]);
-		const q dts = fx::clamp(mul(TS, c.k.suspDamp), -F(0.25), F(0.25));
 		const q ds = -mul(dts, a);
 		q fd = mul(massRel(c, cp[i] - cw, dir[i]), ds);
 		const q lim = mul(fx::abs(limit[i]), DAMPING_LIMIT_OF_SPRING_FORCE);
@@ -866,9 +909,8 @@ static void collideWorld(Car& c) {
 	const int nSph = c.numSph;
 	if (!nSph) return;
 	V cw = rot(c, c.com);
-	const int64_t mv2 = fx::dot48(c.move, c.move), tw2 = fx::dot48(c.turn, c.turn);
 	const bool slow = c.numContact >= 3 && c.up.z > F(0.7) &&
-	                  mv2 < (int64_t)F(0.015) * F(0.015) && tw2 < (int64_t)F(0.008) * F(0.008);
+	                  vehBelowLimits(&c.move, F(0.015), F(0.008));
 	const int rr0 = (c.sphTick * 2) % nSph;
 	const int rr1 = (rr0 + 1) % nSph;
 	c.sphTick++;
@@ -1040,21 +1082,16 @@ bool carsTouching(int first,int second) {
 	if (!a.placed || !b.placed || a.v.noCollision || b.v.noCollision ||
 	    (a.v.area!=b.v.area && a.v.area!=13 && b.v.area!=13)) return false;
 	V delta;
-	for (int i=0;i<3;++i) {
-		const auto d=a.pos[i]-b.pos[i];
-		if (d>F(32) || d<-F(32)) return false;
-		delta[i]=q(d);
-	}
+	if (!vehPairDelta(a.pos, b.pos, F(32), &delta)) return false;
 	RailContact hit;
 	if (a.v.cls == CLS_TRAIN) return railContact(b, a, -delta, F(.04), hit);
 	if (b.v.cls == CLS_TRAIN) return railContact(a, b, delta, F(.04), hit);
-	for (int i=0;i<a.numSph;++i) {
-		const V base=delta+rot(a,a.sph[i]);
-		for (int k=0;k<b.numSph;++k) {
-			const V d=base-rot(b,b.sph[k]);
-			const q r=a.sphR[i]+b.sphR[k]+F(.04);
-			if (fx::dot48(d,d)<=int64_t(r)*r) return true;
-		}
+	if (!a.numSph || !b.numSph) return false;
+	V centres[NUM_SPH];
+	vehRotateMany(&b.right, b.sph, centres, b.numSph);
+	for (int i = 0; i < a.numSph; ++i) {
+		const V base = delta + rot(a, a.sph[i]);
+		if (vehSphereTouch(&base, a.sphR[i] + F(.04), centres, b.sphR, b.numSph) < b.numSph) return true;
 	}
 	return false;
 }
@@ -1065,12 +1102,11 @@ void physPair(Car& A, Car& B) {
 	const q reach = A.radius + B.radius;
 	const q limit = rail ? reach : F(12);
 	V dAB;
-	for (int k = 0; k < 3; k++) {
-		const fx::wp d = A.pos[k] - B.pos[k];
-		if (d > limit || d < -limit) return;
-		dAB[k] = (q)d;
-	}
+	if (!vehPairDelta(A.pos, B.pos, limit, &dAB)) return;
 	if (fx::dot48(dAB, dAB) > (int64_t)reach * reach) return;
+	// Most traffic pairs are already disjoint. Query CJ's range only
+	// for overlapping bounds, after any earlier pair moved either car.
+	if ((A.v.asleep || !inRange(A.v)) && (B.v.asleep || !inRange(B.v))) return;
 	if (rail) {
 		if (A.v.cls != CLS_TRAIN) collideTrain(A, B, dAB);
 		else if (B.v.cls != CLS_TRAIN) collideTrain(B, A, -dAB);
@@ -1121,13 +1157,18 @@ void physPair(Car& A, Car& B) {
 			return;
 		}
 	}
+	if (!A.numSph || !B.numSph) return;
+	// resolve changes dAB but leaves both orientation matrices intact.
+	V centres[NUM_SPH];
+	vehRotateMany(&B.right, B.sph, centres, B.numSph);
 	for (int i = 0; i < A.numSph; i++) {
 		const V wa = rot(A, A.sph[i]);
 		for (int k = 0; k < B.numSph; k++) {
-			const V wb = rot(B, B.sph[k]);
-			V n = dAB + wa - wb;
+			const V base = dAB + wa;
+			k += vehSphereOverlap(&base, A.sphR[i], centres + k, B.sphR + k, B.numSph - k);
+			if (k == B.numSph) break;
+			V n = base - centres[k];
 			const q rr = A.sphR[i] + B.sphR[k];
-			if (fx::dot48(n, n) >= (int64_t)rr * rr) continue;
 			const q d = normalise(n);
 			if (!d) continue;
 			const q depth = rr - d;
@@ -1433,16 +1474,11 @@ static __attribute__((noinline)) void trainStep(Car& c) {
 
 static inline void integrateMotion(Car& c, V cw) {
 	// ApplyMoveSpeed + ApplyTurnSpeed
-	for (int k = 0; k < 3; k++) c.pos[k] += mul(c.move[k], TS);
-	{
-		const V w = c.turn * TS;
-		c.right += cross(w, c.right);
-		c.fwd += cross(w, c.fwd);
-		c.up += cross(w, c.up);
-		const V nc = cross(w, -cw);
-		for (int k = 0; k < 3; k++) c.pos[k] += nc[k];
-		reorthogonalise(c);
-	}
+	const V w = c.turn * TS;
+	const V correction = cross(w, -cw);
+	vehMovePosition(c.pos, &c.move, &correction, TS);
+	vehTurnAxes(&c.right, &w);
+	reorthogonalise(c);
 }
 
 // Keep train, aircraft and boat helpers out of the common ITCM path.
@@ -1614,10 +1650,9 @@ ITCM_CODE void physStep(Car& c) {
 		}
 	}
 	// fake physics: a resting vehicle without a driver stops being simulated
-	const int64_t vs = fx::dot48(c.move, c.move), ws = fx::dot48(c.turn, c.turn);
-	const int64_t vsLim = (int64_t)F(0.005) * F(0.005), wsLim = (int64_t)F(0.0015) * F(0.0015);
 	const bool resting = v.cls == CLS_BOAT ? v.inWater : c.numContact >= 3;
-	if (v.status != STATUS_PLAYER && !v.npcDriver && !v.scriptDriver && vs < vsLim && ws < wsLim && resting && c.impactJ <= 0 && c.rotorSpeed <= 0) {
+	if (v.status != STATUS_PLAYER && !v.npcDriver && !v.scriptDriver && resting &&
+	    c.impactJ <= 0 && c.rotorSpeed <= 0 && vehBelowLimits(&c.move, F(0.005), F(0.0015))) {
 		if (++c.fakePhysics > 10 && v.cls != CLS_BOAT) {
 			v.asleep = true;
 			c.move = c.turn = V{ 0, 0, 0 };
@@ -1627,7 +1662,7 @@ ITCM_CODE void physStep(Car& c) {
 	}
 	publish(c);
 	// upside down: CVehicle damage drain, then the fire
-	if (v.up[2] < 0.3f && vs < (int64_t)F(0.02) * F(0.02) && v.status != STATUS_WRECKED && v.cls != CLS_BIKE &&
+	if (v.up[2] < 0.3f && fx::dot48(c.move, c.move) < (int64_t)F(0.02) * F(0.02) && v.status != STATUS_WRECKED && v.cls != CLS_BIKE &&
 	    (v.status == STATUS_PLAYER || !(v.rules.flags & scm::EntityRules::NoRolloverDamage)) &&
 	    scm_host::rules().allowsCar(v.rules, scm::EntityRules::Collision))
 		v.health -= 4.0f * (50.0f / 60.0f);

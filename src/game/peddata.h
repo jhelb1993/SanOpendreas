@@ -85,6 +85,58 @@ template <typename F> void forNodesNear(float x, float y, float r, F fn) {
 		}
 }
 
+// Only inspect resident data from callbacks. Paging would invalidate
+// the current block of up to 32 contiguous nodes.
+#ifdef ARM9
+enum class PathFilter { Ped, PedSpawn, Road, RoadSpawn };
+struct PathScan {
+	PathScan(float x, float y, float radius, PathFilter filter);
+	unsigned nextBlock();
+	const PathNode* nodes = nullptr;
+	int first = 0;
+private:
+	PathFilter filter;
+	int x0, x1, y1, cx, cy, remaining = 0;
+};
+
+extern "C" unsigned pedNearMask(const PathNode*, unsigned, const int32_t*);
+
+// Only enable the box for callers that already enforce a radial limit.
+template <bool BoundXY = false, typename F>
+void visitOpenNodes(float x, float y, float r, PathFilter filter, F fn) {
+	PathScan scan(x, y, r, filter);
+	int32_t box[4];
+	if constexpr (BoundXY) {
+		// Pad each side by one eighth of a metre for float-to-int truncation.
+		box[0] = (int32_t)((x - r) * 8) - 1;
+		box[1] = (int32_t)((y - r) * 8) - 1;
+		box[2] = (int32_t)((x + r) * 8) + 1 - box[0];
+		box[3] = (int32_t)((y + r) * 8) + 1 - box[1];
+	}
+	while (unsigned mask = scan.nextBlock()) {
+		if constexpr (BoundXY) mask = pedNearMask(scan.nodes, mask, box);
+		while (mask) {
+			const int i = __builtin_ctz(mask);
+			if (!fn(scan.first + i, scan.nodes + i)) return;
+			mask &= mask - 1;
+		}
+	}
+}
+#endif
+
+template <bool Spawn, typename F>
+void forOpenNodes(float x, float y, float r, F fn) {
+#ifdef ARM9
+	visitOpenNodes(x, y, r, Spawn ? PathFilter::PedSpawn : PathFilter::Ped, fn);
+#else
+	forNodesNear(x, y, r, [&](int i) {
+		const auto* n = node(i);
+		if (!n || (n->flags & PATHNODE_SWITCHED_OFF) || (Spawn && !n->numLinks)) return true;
+		return fn(i, n);
+	});
+#endif
+}
+
 template <typename F> void forRoadNodesNear(float x, float y, float r, F fn) {
 	int cx0, cy0, cx1, cy1;
 	if (!cellRange(x, y, r, cx0, cy0, cx1, cy1)) return;

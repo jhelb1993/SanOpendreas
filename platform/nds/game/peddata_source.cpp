@@ -418,6 +418,51 @@ bool cellRange(float x, float y, float r, int& cx0, int& cy0, int& cx1, int& cy1
 	return true;
 }
 
+static_assert(sizeof(PathNode) == 16 && alignof(PathNode) >= 4 && offsetof(PathNode, numLinks) == 12 &&
+              offsetof(PathNode, flags) == 14 && PATHNODE_SWITCHED_OFF == 2);
+static_assert((ROAD_SWITCHED_OFF | ROAD_BLOCK | ROAD_WATER) == 7);
+extern "C" unsigned pedOpenMask(const PathNode*, unsigned);
+extern "C" unsigned pedSpawnMask(const PathNode*, unsigned);
+extern "C" unsigned trafficOpenMask(const PathNode*, unsigned);
+extern "C" unsigned trafficSpawnMask(const PathNode*, unsigned);
+
+PathScan::PathScan(float x, float y, float radius, PathFilter mode) : filter(mode) {
+	if (!cellRange(x, y, radius, x0, cy, x1, y1)) {
+		cy = 1;
+		y1 = 0;
+		return;
+	}
+	cx = x0;
+}
+
+unsigned PathScan::nextBlock() {
+	const bool road = filter == PathFilter::Road || filter == PathFilter::RoadSpawn;
+	for (;;) {
+		if (remaining > 0) {
+			first += 32;
+			nodes += 32;
+		} else {
+			if (cy > y1) return 0;
+			const PathChunk* c = chunk(road, cx, cy);
+			if (++cx > x1) { cx = x0; ++cy; }
+			if (!c || !c->cell.count) continue;
+			nodes = c->nodes;
+			first = c->cell.first;
+			remaining = c->cell.count;
+		}
+		const unsigned n = remaining < 32 ? remaining : 32;
+		remaining -= n;
+		unsigned mask = 0;
+		switch (filter) {
+		case PathFilter::Ped:       mask = pedOpenMask(nodes, n); break;
+		case PathFilter::PedSpawn:  mask = pedSpawnMask(nodes, n); break;
+		case PathFilter::Road:      mask = trafficOpenMask(nodes, n); break;
+		case PathFilter::RoadSpawn: mask = trafficSpawnMask(nodes, n); break;
+		}
+		if (mask) return mask;
+	}
+}
+
 const PathCell* cell(int cx, int cy) {
 	const PathChunk* c = chunk(0, cx, cy);
 	return c ? &c->cell : nullptr;

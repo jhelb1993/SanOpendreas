@@ -8,6 +8,9 @@
 #include <string.h>
 #include <strings.h>
 
+#include "backend/skin_build.h"
+#include "backend/texture_cache.h"
+#include "backend/lighting.h"
 #include "assets/texture.h"
 #include "game/anim.h"
 #include "game/animstore.h"
@@ -29,10 +32,11 @@ enum : uint8_t { TEX_FREE, TEX_STAGED, TEX_READY, TEX_FAILED };
 struct TexEntry {
 	uint32_t nameHash;
 	uint8_t state, hasPal;
-	tex::Texture* t;
+	// STAGED owns the temporary DTEX. READY owns the uploaded texture.
+	union { void* staging; tex::Texture* t; };
 	u32 param, pal;
-	void* staging;
 };
+static_assert(sizeof(TexEntry) == 20 && offsetof(TexEntry, nameHash) == 0 && offsetof(TexEntry, state) == 4);
 
 static Model s_models[MAX];
 static TexEntry s_tex[TEX_SLOTS];
@@ -113,19 +117,16 @@ static inline u16 tint(u16 c, u16 t) {
 static void freeTex(uint8_t i) {
 	if (i == NONE || i >= TEX_SLOTS) return;
 	TexEntry& t = s_tex[i];
-	if (t.t) tex::unload(t.t);
-	mem::free(t.staging);
+	if (t.state == TEX_READY) tex::unload(t.t);
+	else if (t.state == TEX_STAGED) mem::free(t.staging);
 	t = {};
 }
 
-static uint8_t stageTex(const Pack& pack, const ds::TxdEntry* dir, int count, uint32_t base, const char* name) {
-	int slot = -1;
-	for (int i = 0; i < TEX_SLOTS && slot < 0; i++)
-		if (s_tex[i].state == TEX_FREE) slot = i;
+static uint8_t stageTex(const Pack& pack, const ds::TxdEntry* dir, int count, uint32_t base, const char* name, uint32_t hash) {
+	const int slot = textureStateIndex(&s_tex[0].state, TEX_SLOTS, sizeof(TexEntry), TEX_FREE);
 	if (slot < 0 || !count) return NONE;
-	int k = 0;
-	for (int j = 0; j < count; j++)
-		if (!strcasecmp(dir[j].name, name)) { k = j; break; }   // else the first (one-texture TXDs)
+	int k = textureDirectoryIndex(dir, count, name);
+	if (k < 0) k = 0; // Preserve the single-texture dictionary fallback.
 	void* buf = mem::alloc(dir[k].size, mem::TAG_TEXTURE);
 	if (!buf) return NONE;
 	if (!pack.read(base + dir[k].offset, buf, dir[k].size) ||
@@ -135,7 +136,7 @@ static uint8_t stageTex(const Pack& pack, const ds::TxdEntry* dir, int count, ui
 	}
 	TexEntry& te = s_tex[slot];
 	te = {};
-	te.nameHash = ds::fnv1a(name);
+	te.nameHash = hash;
 	te.state = TEX_STAGED;
 	te.staging = buf;
 	return (uint8_t)slot;
@@ -278,20 +279,16 @@ static void loadMaterials(Model& m) {
 		for (int mi = 0; mi < geo.h->numMaterials; mi++) {
 			const char* tn = geo.mats[mi].texture;
 			if (!tn[0] || m.numTex >= MAX_TEX) continue;
-			const uint32_t h = ds::fnv1a(tn);
-			bool dup = false;
-			for (int k = 0; k < m.numTex && !dup; k++) dup = m.tex[k] != NONE && s_tex[m.tex[k]].nameHash == h;
-			if (!dup) m.tex[m.numTex++] = stageTex(pack, dir, th.count, pe.offset, tn);
+			const uint32_t h = textureHash(tn);
+			if (!pedMaterial(s_tex, m.tex, m.numTex, h, 0))
+				m.tex[m.numTex++] = stageTex(pack, dir, th.count, pe.offset, tn, h);
 		}
 	}
 }
 
 static const TexEntry* texFor(const Model& m, const char* name) {
 	if (!name[0]) return nullptr;
-	const uint32_t h = ds::fnv1a(name);
-	for (int k = 0; k < m.numTex; k++)
-		if (m.tex[k] != NONE && s_tex[m.tex[k]].state == TEX_READY && s_tex[m.tex[k]].nameHash == h) return &s_tex[m.tex[k]];
-	return nullptr;
+	return static_cast<const TexEntry*>(pedMaterial(s_tex, m.tex, m.numTex, textureHash(name), TEX_READY));
 }
 
 // The skeleton the anim sampler and draw() need, copied out of the DMDL so
@@ -319,11 +316,6 @@ static mdl::Model* compactSkeleton(Model& owner, const mdl::Model* v) {
 	m->frames = nullptr;
 	m->geoms = nullptr;
 	return m;
-}
-
-static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
-	const int pe = g.h->posExp;
-	return g.h->offset[k] + (pe >= 0 ? (s32)g.pos[v][k] * (1 << pe) : (s32)g.pos[v][k] >> -pe);
 }
 
 // invBone * world for IDLE_stance (bind pose when the clip is missing)
@@ -359,12 +351,7 @@ static bool measureLift(Model& m) {
 	s32 minZ = 0;
 	for (int g = 0; g < v->numGeoms; g++) {
 		const mdl::Geometry& geo = v->geoms[g];
-		const int nv = geo.h->numVerts;
-		for (int i = 0; i < nv; i++) {
-			const s32* S = skin + (geo.bone && geo.bone[i] < v->numBones ? geo.bone[i] : 0) * 12;
-			const s32 z = mulf32(posAt(geo, i, 0), S[2]) + mulf32(posAt(geo, i, 1), S[5]) + mulf32(posAt(geo, i, 2), S[8]) + S[11];
-			if (z < minZ) minZ = z;
-		}
+		minZ = skinLowestZ(geo.pos, geo.h, geo.bone, skin, minZ, v->numBones);
 	}
 	m.lift = -(float)minZ / 4096.0f;
 	return true;
@@ -420,12 +407,12 @@ static bool compile(Model& m) {
 			const ds::GeometryMaterial& mat = geo.mats[mi];
 			const int nt = (int)(mat.numIndices / 3);
 			// counting sort of the material's triangles by their first vertex's bone
-			int counts[anim::MAX_NODES + 1] = {};
-			for (int t = 0; t < nt; t++) counts[boneOf(geo.idx[mat.firstIndex + t * 3]) + 1]++;
-			for (int b = 1; b <= anim::MAX_NODES; b++) counts[b] += counts[b - 1];
-			for (int t = 0; t < nt; t++) order[counts[boneOf(geo.idx[mat.firstIndex + t * 3])]++] = (uint16_t)t;
+			static_assert(anim::MAX_NODES == 64);
+			if (nt > UINT16_MAX) return false;
+			if (nt) skinSortTriangles(geo.idx + mat.firstIndex, geo.bone, nv, nt, order);
 			const TexEntry* te = texFor(m, mat.texture);
 			const int tw = te ? te->t->w : 0, th = te ? te->t->h : 0;
+			gx::SkinVertices vertices;
 			bool matOpen = false;
 			for (int oi = 0; oi < nt && ok; oi++) {
 				const uint32_t i0 = mat.firstIndex + order[oi] * 3;
@@ -471,18 +458,11 @@ static bool compile(Model& m) {
 					if (slot != lastSlot) {
 						dl->cmd(gx::CMD_MTX_RESTORE, (u32)slot);
 						lastSlot = slot;
+						vertices.reset();
 					}
-					const s32 x = posAt(geo, vi, 0), y = posAt(geo, vi, 1), z = posAt(geo, vi, 2);
-					const u32 xy = (u32)(u16)x | ((u32)(u16)y << 16);
-					if (te && geo.uv) {
-						// t16 = uv * size * 16 = raw * size * 2^ue / 256 (ue < 0 when the UVs stay in 0..1)
-						const int sh = 8 - ue;
-						s32 u = sh >= 0 ? ((s32)geo.uv[vi][0] * tw) >> sh : ((s32)geo.uv[vi][0] * tw) << -sh;
-						s32 t = sh >= 0 ? ((s32)geo.uv[vi][1] * th) >> sh : ((s32)geo.uv[vi][1] * th) << -sh;
-						u = u > 32767 ? 32767 : u < -32768 ? -32768 : u;
-						t = t > 32767 ? 32767 : t < -32768 ? -32768 : t;
-						dl->texturedVertex((u32)(u16)u | ((u32)(u16)t << 16), xy, (u16)z);
-					} else dl->cmd(gx::CMD_VTX_16, xy, (u16)z);
+					const uint64_t pos = skinPosition(geo.pos[vi], geo.h);
+					const u32 uv = te && geo.uv ? skinTexcoord(geo.uv[vi], tw, th, 8 - ue) : 0;
+					vertices.emit(*dl, pos, te && geo.uv, uv);
 				}
 				seg->tris++;
 				m.tris++;
@@ -638,7 +618,7 @@ void update() {
 	}
 	for (const TexEntry& te : s_tex) {
 		t += te.state == TEX_READY;
-		if (te.t) vram += te.t->vramBytes;
+		if (te.state == TEX_READY) vram += te.t->vramBytes;
 	}
 	s_stats.models = n;
 	s_stats.ready = r;
@@ -652,17 +632,16 @@ void setLight(u8 r, u8 g, u8 b) {
 	s_light = t;
 	for (Model& m : s_models) {
 		if (m.state != STATE_READY) continue;
-		for (int i = 0; i < m.numPatch; i++) {
-			u32* w = m.segs[m.patchSeg[i]].list + m.patchAt[i];
-			*w = tint(m.patchBase[i], t);
-			DC_FlushRange(w, 4);
-		}
+		static_assert(MAX_PATCH <= 32);
+		u32* words[MAX_PATCH];
+		for (int i = 0; i < m.numPatch; ++i) words[i] = m.segs[m.patchSeg[i]].list + m.patchAt[i];
+		gx::tintWords(words, m.patchBase, m.numPatch, t);
 	}
 }
 
-static inline void mult4x3(const s32* m) {
-	for (int k = 0; k < 12; k++) MATRIX_MULT4x3 = m[k];
-}
+static_assert(SLOT_ENTITY == 6 && SLOT_TOP == 30);
+extern "C" void gxSkinPeds(const s32*, const s32*, const uint8_t*, unsigned, volatile s32*);
+extern "C" void gxRemapPeds(const s32*, const s32*, const uint8_t*, unsigned, volatile s32*, const uint8_t*);
 
 int draw(const Model& m, const s32* world, int opacity, const uint8_t* remap) {
 	// Patch only the retiring instance. callList waits for FIFO DMA, so a
@@ -678,12 +657,8 @@ int draw(const Model& m, const s32* world, int opacity, const uint8_t* remap) {
 	for (int s = 0; s < m.numSegs; s++) {
 		const Segment& seg = m.segs[s];
 		// slot = entity * world[node] * invBone (GE: current = M * current)
-		for (int k = 0; k < seg.numBones; k++) {
-			MATRIX_RESTORE = SLOT_ENTITY;
-			mult4x3(world + (remap ? remap[seg.node[k]] : seg.node[k]) * 12);
-			mult4x3(m.skel->invBone + seg.node[k] * 12);
-			MATRIX_STORE = SLOT_TOP - k;
-		}
+		if (remap) gxRemapPeds(world, m.skel->invBone, seg.node, seg.numBones, &MATRIX_MULT4x3, remap);
+		else gxSkinPeds(world, m.skel->invBone, seg.node, seg.numBones, &MATRIX_MULT4x3);
 		gx::callList(seg.list);
 		tris += seg.tris;
 	}

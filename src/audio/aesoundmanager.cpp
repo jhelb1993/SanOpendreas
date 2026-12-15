@@ -1,6 +1,10 @@
 #include "audio/aesoundmanager.h"
 
 #include <math.h>
+#ifdef ARM9
+#include <stddef.h>
+#include "backend/audio_stream.h"
+#endif
 #include "backend/math.h"
 #include <string.h>
 
@@ -293,7 +297,17 @@ void service() {
 
 	// priorities: uncancellable sounds keep their channel, then the loudest
 	// (integer scores in 1/16 dB: soft-float compares add up on the ARM9)
-	int cand[AUDIO_SOUNDS], score[AUDIO_SOUNDS];
+	uint8_t cand[AUDIO_SOUNDS];
+	int32_t score[AUDIO_SOUNDS];
+	static_assert(AUDIO_SOUNDS <= 32);
+#ifdef ARM9
+	static_assert(sizeof(Sound) == 84 && offsetof(Sound, p) == 0 &&
+	              offsetof(Params, flags) == 32 && offsetof(Params, frameDelay) == 36 &&
+	              offsetof(Sound, listenerVolume) == 52 && offsetof(Sound, channel) == 74 &&
+	              offsetof(Sound, active) == 75 && offsetof(Sound, loop) == 76 && offsetof(Sound, started) == 77);
+	static_assert(SOUND_IS_CANCELLABLE == 2 && SOUND_UNPAUSABLE == 16);
+	const int nc = audioCandidates(s_sounds, AUDIO_SOUNDS, cand, score);
+#else
 	int nc = 0;
 	for (int i = 0; i < AUDIO_SOUNDS; i++) {
 		const Sound& s = s_sounds[i];
@@ -306,10 +320,15 @@ void service() {
 		cand[nc] = i;
 		score[nc++] = sc;
 	}
+#endif
 	// partial selection sort: the best candidates first, one per usable channel
 	const uint32_t mask = aehw::sfxMask();
 	const int usable = __builtin_popcount(mask);
 	const int n = nc < usable ? nc : usable;
+#ifdef ARM9
+	const uint32_t selected = audioSelect(cand, score, nc, n);
+#else
+	uint32_t selected = 0;
 	for (int k = 0; k < n; k++) {
 		int best = k;
 		for (int j = k + 1; j < nc; j++)
@@ -319,8 +338,10 @@ void service() {
 		score[k] = score[best];
 		cand[best] = ti;
 		score[best] = ts;
+		selected |= 1u << cand[k];
 	}
-	const int* order = cand;
+#endif
+	const auto* order = cand;
 	for (int j = n; j < nc; j++) {
 		Sound& s = s_sounds[cand[j]];
 		if (s.channel >= 0) {
@@ -329,13 +350,13 @@ void service() {
 		}
 	}
 	// sounds that did not even qualify (silent, delayed) give theirs up too
+	uint32_t available = mask;
 	for (int c = 0; c < aehw::SFX_CHANNELS; c++) {
 		const int si = s_chanSound[c];
 		if (si < 0) continue;
-		bool kept = false;   // a channel taken away (debug capture) frees its sound too
-		if (mask & (1u << c))
-			for (int k = 0; k < n && !kept; k++) kept = order[k] == si;
-		if (!kept) freeChannel(s_sounds[si]);
+		// Capture can reserve a channel even while its sound stays selected.
+		if ((mask & (1u << c)) && (selected & (1u << si))) available &= ~(1u << c);
+		else freeChannel(s_sounds[si]);
 	}
 
 	// mix limiter: the channel gains are summed and scaled down when they
@@ -360,10 +381,9 @@ void service() {
 		const unsigned vol = raw[k] * s_limitGain >> 12;
 		unsigned hz = (unsigned)((float)smp->rate * s.listenerSpeed);
 		if (s.channel < 0) {
-			int ch = -1;
-			for (int c = 0; c < aehw::SFX_CHANNELS; c++)
-				if (s_chanSound[c] < 0 && (mask & (1u << c))) { ch = c; break; }
-			if (ch < 0) break;
+			if (!available) break;
+			const int ch = __builtin_ctz(available);
+			available &= available - 1;
 			s.channel = (int8_t)ch;
 			s_chanSound[ch] = (int8_t)order[k];
 			aebank::addRef(s.entry);

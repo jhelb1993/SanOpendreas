@@ -631,6 +631,10 @@ void CMenuManager::drawFrontEnd() {
 	sprite::endFrame();
 }
 
+static constexpr int ART_HEIGHT = 128;
+extern "C" void menuRgbRow(u16*, const u16*, unsigned, unsigned);
+extern "C" void menuMapRow(u16*, const u8*, unsigned, unsigned, const u16*, unsigned);
+
 void CMenuManager::loadBottomArt() {
 	if (!m_bMainMenuSwitch || m_bottomArt) return;
 	TxdFile txd;
@@ -638,21 +642,20 @@ void CMenuManager::loadBottomArt() {
 	mem::Scratch scratch;
 	const ds::TexHeader* h = txd.load("back8", scratch);
 	if (!h || !h->width || !h->height) return;
-	const int n = h->width * h->height;
-	u16* src = (u16*)mem::alloc(n * sizeof(u16), mem::TAG_HUD);
-	if (!src) return;
-	m_bottomArt = (u16*)mem::alloc(subfb::W * subfb::H * sizeof(u16), mem::TAG_HUD);
-	if (m_bottomArt && hudtex::decodeInto(h, src, nullptr)) {
-		const int height = 128;
-		memset(m_bottomArt, 0, subfb::W * subfb::H * sizeof(u16));
-		for (int y = 0; y < height; y++)
-			for (int x = 0; x < subfb::W; x++)
-				m_bottomArt[y * subfb::W + x] = src[(y * h->height / height) * h->width + x * h->width / subfb::W];
-	} else {
+	m_bottomArt = (u16*)mem::alloc(subfb::W * ART_HEIGHT * sizeof(u16), mem::TAG_HUD);
+	if (!m_bottomArt) return;
+	const bool direct = h->width == subfb::W && h->height == ART_HEIGHT;
+	u16* src = direct ? m_bottomArt : (u16*)mem::alloc(h->width * sizeof(u16) * h->height, mem::TAG_HUD);
+	if (!src || !hudtex::decodeInto(h, src, nullptr)) {
 		mem::free(m_bottomArt);
 		m_bottomArt = nullptr;
+	} else if (!direct) {
+		static_assert(subfb::W == 256);
+		for (int y = 0; y < ART_HEIGHT; y++)
+			menuRgbRow(m_bottomArt + y * subfb::W, src + (y * h->height / ART_HEIGHT) * h->width,
+			           subfb::W, h->width << 8);
 	}
-	mem::free(src);
+	if (!direct) mem::free(src);
 }
 
 static u32 s_bottomSig;
@@ -685,7 +688,10 @@ void CMenuManager::drawBottom() {
 	s_bottomSig = sig;
 	subfb::clear(subfb::rgb(0, 0, 0));
 	if (m_bMainMenuSwitch) {
-		if (m_bottomArt) memcpy(subfb::frame(), m_bottomArt, subfb::W * subfb::H * sizeof(u16));
+		if (m_bottomArt) {
+			memcpy(subfb::frame(), m_bottomArt, subfb::W * ART_HEIGHT * sizeof(u16));
+			memset(subfb::frame() + subfb::W * ART_HEIGHT, 0, subfb::W * (subfb::H - ART_HEIGHT) * sizeof(u16));
+		}
 	} else if (m_nCurrentScreen == SCREEN_MAP && m_mapFull && s_globalMap && !s_globalFile) {
 		drawGlobalMap();
 	} else {
@@ -731,12 +737,13 @@ void CMenuManager::drawGlobalMap() {
 	const u16* palette = (const u16*)(s_globalMap + paletteOff);
 	constexpr int size = 168, left = (subfb::W - size) / 2;
 	u16* dst = subfb::frame();
+	// Rounding the Q16 step up adds less than 1/size pixel across the row,
+	// so every integer source index matches floor(x * width / size).
+	static_assert(size * size < 65536);
+	const unsigned step = ((unsigned(h->width) << 16) + size - 1) / size;
 	for (int y = 0; y < size; y++) {
 		const u8* src = texels + (y * h->height / size) * h->width;
-		for (int x = 0; x < size; x++) {
-			const u8 c = src[x * h->width / size];
-			dst[y * subfb::STRIDE + left + x] = c < h->numColors ? palette[c] | BIT(15) : subfb::rgb(0, 0, 0);
-		}
+		menuMapRow(dst + y * subfb::STRIDE + left, src, size, step, palette, h->numColors);
 	}
 	radar::drawFullPoints(left, 0, size);
 	const int px = left + std::clamp((int)((player::g.x + 3000.0f) * size / 6000.0f), 0, size - 1);

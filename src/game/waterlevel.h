@@ -10,7 +10,11 @@
 // original's out-of-map level.
 namespace water {
 
-struct Bounds { int32_t x0, y0, x1, y1; }; // 1/128 metre
+struct Bounds { int16_t x0, y0, x1, y1; }; // whole metres, as in WaterPolygon
+struct CuBounds { int32_t x0, y0, x1, y1; };
+inline CuBounds expand(const Bounds& b) {
+	return {b.x0 * 128, b.y0 * 128, b.x1 * 128, b.y1 * 128};
+}
 const vehdata::WaterPolygon* polygons(int& count);
 const Bounds* bounds();
 

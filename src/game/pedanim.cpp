@@ -1,6 +1,10 @@
 #include "game/pedanim.h"
 
 #include <string.h>
+#ifdef ARM9
+#include <stddef.h>
+#include "backend/ped_render.h"
+#endif
 
 #include "engine/hash.h"
 #include "game/animstore.h"
@@ -143,19 +147,35 @@ void advance(Set& s, const anim::Skeleton* skel, int dt60) {
 void evaluate(Set& s, const anim::Skeleton* skel, s32* world, scriptanim::Track* track) {
 	mem::Scratch scratch;
 	const bool scripted = track && track->active();
-	anim::Local* locals = scripted && track->fullWeight() ? nullptr :
-	    (anim::Local*)scratch.alloc(sizeof(anim::Local) * SLOTS * skel->numBones);
 	anim::Local* ptrs[SLOTS + 1];
 	s32 w[SLOTS + 1];
 	int n = 0;
-	for (int i = 0; locals && i < SLOTS; i++) {
-		Slot& sl = s.slots[i];
-		if (!sl.alive || sl.weight <= 0.0f) continue;
-		anim::Local* l = locals + n * skel->numBones;
-		anim::sampleLocal(skel, sl.anim, l);
-		ptrs[n] = l;
-		w[n] = (s32)(sl.weight * 4096.0f + 0.5f);
-		n++;
+	if (!scripted || !track->fullWeight()) {
+		unsigned mask = ~0u, count = 0;
+#ifdef ARM9
+		static_assert(SLOTS == 4 && offsetof(Slot, alive) == offsetof(Slot, weight) + 4);
+		const uint64_t active = pedAnimWeights(&s.slots[0].weight, sizeof(Slot), w);
+		mask = unsigned(active);
+		count = active >> 32;
+#endif
+		if (mask == ~0u) {
+			// Portable path and unusually large weights outside the Q12 fast path.
+			mask = 0;
+			for (int i = 0; i < SLOTS; ++i) {
+				const Slot& sl = s.slots[i];
+				if (!sl.alive || sl.weight <= 0.0f) continue;
+				mask |= 1u << i;
+				w[count++] = (s32)(sl.weight * 4096.0f + 0.5f);
+			}
+		}
+		auto* locals = count ? (anim::Local*)scratch.alloc(sizeof(anim::Local) * count * skel->numBones) : nullptr;
+		while (locals && mask) {
+			Slot& sl = s.slots[__builtin_ctz(mask)];
+			mask &= mask - 1;
+			ptrs[n] = locals + n * skel->numBones;
+			anim::sampleLocal(skel, sl.anim, ptrs[n]);
+			++n;
+		}
 	}
 	if (scripted) track->blend(skel, ptrs, w, n, world);
 	else anim::blendWorld(skel, ptrs, w, n, world);

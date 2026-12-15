@@ -157,6 +157,7 @@ void takeDamage(float damage, int attacker = -1, int cause = -1);
 // CJ's pain voice; death (KO_*) when it empties the health.
 void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int cause, int style);
 bool isDown();   // knocked down / getting up / dead: peds kick instead of punching
+bool arrestPoint(float out[3]); // ambient arrest only, at the fallen player or driver door
 void bust();     // CTaskSimpleArrestPed: arrested by police -> BUSTED banner + police respawn
 bool isBusted();
 bool isClimbing();

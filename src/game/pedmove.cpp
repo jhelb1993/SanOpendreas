@@ -63,7 +63,16 @@ void setRealMoveAnim(State& s, const cj::Motion& mo, bool sprinting, bool tired,
 	int lead = 0;
 	for (int i = 1; i < 3; i++)
 		if (s.w[W_WALK + i] > s.w[W_WALK + lead]) lead = i;
-	const float leadPh = s.w[W_WALK + lead] > 0.05f ? api.phase(cyc[lead]) : -1.0f;
+	// Only followers use the lead phase. Steady walking needs neither
+	// the animation slot lookup nor a division by the clip duration.
+	float leadPh = -1.0f;
+	if (s.w[W_WALK + lead] > 0.05f) {
+		for (int i = 0; i < 3; ++i) {
+			if (i == lead || s.w[W_WALK + i] <= 0.01f) continue;
+			leadPh = api.phase(cyc[lead]);
+			break;
+		}
+	}
 
 	cj::Clip clips[W_COUNT];
 	int n = 0;

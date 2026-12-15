@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "assets/ds_formats.h"
+#include "backend/audio_stream.h"
 #include "audio/audioengine.h"
 #include "audio/aeaudio.h"
 #include "audio/aehardware.h"
@@ -158,7 +159,8 @@ static void restart(Decoder& d) {
 // Decodes n samples into out (IMA-ADPCM, the mixer's variant); past the end
 // it loops or writes silence. Runs a buffer's worth at a time with the
 // state in registers: ~16k samples/s is the whole cost of a stream.
-static void decode(Decoder& d, int16_t* out, uint32_t n) {
+static void decode(Decoder& d, int16_t* out, uint32_t n, bool radio) {
+	const auto decodeChunk = radio ? audioDecodeRadio : audioDecodeIma;
 	while (n) {
 		if (d.done >= d.numSamples) {
 			if (!s_loop) break;
@@ -173,36 +175,18 @@ static void decode(Decoder& d, int16_t* out, uint32_t n) {
 		if (m > n) m = n;
 		if (m > d.numSamples - d.done) m = d.numSamples - d.done;
 		const uint8_t* src = s_buf + s_bufPos;
-		int32_t pred = d.pred;
-		int idx = d.idx;
-		bool hi = s_hi;
-		for (uint32_t i = 0; i < m; i++) {
-			int code;
-			if (hi) code = *src++ >> 4;
-			else code = *src & 15;
-			hi = !hi;
-			const int step = k_step[idx];
-			int diff = step >> 3;
-			if (code & 4) diff += step;
-			if (code & 2) diff += step >> 1;
-			if (code & 1) diff += step >> 2;
-			pred += code & 8 ? -diff : diff;
-			if (pred > 32767) pred = 32767;
-			else if (pred < -32767) pred = -32767;
-			idx += k_index[code & 7];
-			if (idx < 0) idx = 0;
-			else if (idx > 88) idx = 88;
-			out[i] = (int16_t)pred;
-		}
-		d.pred = pred;
-		d.idx = idx;
-		s_hi = hi;
-		s_bufPos = (uint16_t)(src - s_buf);
+		int32_t state[] = {d.pred, d.idx};
+		decodeChunk(out, src, m, s_hi, state, k_step, k_index);
+		d.pred = state[0];
+		d.idx = state[1];
+		const unsigned consumed = m + s_hi;
+		s_bufPos += consumed / 2;
+		s_hi = consumed & 1;
 		d.done += m;
-		out += m;
+		if (out) out += m;
 		n -= m;
 	}
-	if (n) memset(out, 0, n * 2);
+	if (out && n) memset(out, 0, n * 2);
 }
 
 static uint32_t playedSamples() {
@@ -214,14 +198,7 @@ static void writeAhead(uint32_t upto) {
 		const uint32_t at = (s_written - s_ringOrigin) % RING_SAMPLES;
 		uint32_t n = upto - s_written;
 		if (n > RING_SAMPLES - at) n = RING_SAMPLES - at;
-		decode(s_dec, s_ring + at, n);
-		if (s_radio)
-			for (uint32_t i = 0; i < n; i++) {
-				const int v = s_ring[at + i];
-				const int mag = v < 0 ? -v : v;
-				const int boosted = mag <= 18000 ? mag + mag / 2 : 27000 + (mag - 18000) / 4;
-				s_ring[at + i] = (int16_t)(v < 0 ? -boosted : boosted);
-			}
+		decode(s_dec, s_ring + at, n, s_radio);
 		DC_FlushRange(s_ring + at, n * 2);   // the mixer DMA reads RAM
 		s_written += n;
 		s_stats.decoded += n;
@@ -300,11 +277,9 @@ bool play(uint32_t trackId, float volumeDb, bool loop, bool resume, uint32_t sta
 			s_dec.pred = (int16_t)(state[0] | state[1] << 8);
 			s_dec.idx = state[2] > 88 ? 88 : state[2];
 			seekTo(s_dec);
-			int16_t discard[256];
-			while (s_dec.done < sample) {
-				const uint32_t n = sample - s_dec.done < 256 ? sample - s_dec.done : 256;
-				decode(s_dec, discard, n);
-			}
+			// Advance the IMA state without writing discarded PCM. A short
+			// read must not leave the old retry loop stuck on the same sample.
+			decode(s_dec, nullptr, sample - s_dec.done, false);
 		}
 	}
 	s_loop = loop;

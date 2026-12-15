@@ -1,5 +1,6 @@
 #include "game/anim.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #include "backend/animation.h"
@@ -10,6 +11,19 @@
 // per bone per clip every frame. Quaternion keys come in as s16 4.12.
 // Row-vector convention everywhere: p' = p * M, M = M_a * M_b means "a then b".
 namespace anim {
+
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+static_assert(sizeof(Local) == 7 * sizeof(s32));
+static_assert(sizeof(Node) == 4 && offsetof(Node, parent) == 0 && offsetof(Node, boneId) == 2);
+static_assert(sizeof(Sequence) == 4 && offsetof(Sequence, data) == 0);
+extern "C" uint64_t animKeyPair(const uint8_t*, int, int, uint8_t*, int32_t);
+extern "C" void animMapTrack(const Node*, int, int, Sequence*, const void*);
+extern "C" void animPoseWorld(const Node*, int, s32*, const Local*, const Local*, s32);
+extern "C" void animBindWorld(const Node*, int, s32*, const s32*);
+extern "C" void animSkinWorld(const s32*, const s32*, s32*, int);
+extern "C" void animOverlay(s32*, const s32*, int);
+extern "C" void animTransKeys(s32*, const int16_t*, const int16_t*, s32, int);
+#endif
 
 // Quaternion/time/optional translation are the canonical fixed-point key
 // view. Platform codecs provide the track metadata and the key array.
@@ -176,30 +190,38 @@ void lerpKeysArm(const int16_t* ka, const int16_t* kb, int32_t t, s32* q) {
 }
 #endif
 
-// Advances the node's cursor to the key at/before t, then lerps the rotation
-// (shortest path). Left un-normalized: blendWorld normalizes once per bone.
-static void seqRot(Sequence s, uint8_t& cursor, int32_t t, s32* q) {
+// Return the same key pair for rotation and translation sampling.
+struct Keys { const int16_t* a; const int16_t* b; };
+static Keys seqRot(Sequence s, uint8_t& cursor, int32_t t, s32* q) {
 	const int stride = anim_backend::keyStride(s);
 	const uint8_t* k = anim_backend::keys(s);
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	const uint64_t pair = animKeyPair(k, anim_backend::frames(s), stride, &cursor, t);
+	const auto* ka = reinterpret_cast<const int16_t*>((uintptr_t)pair);
+	const auto* kb = reinterpret_cast<const int16_t*>((uintptr_t)(pair >> 32));
+	lerpKeysArm(ka, kb, t, q);
+#else
 	const int frames = usableFrames(s);
 	int i = cursor < frames ? cursor : 0;
 	while (i + 1 < frames && keyTime(k, i + 1, stride) <= t) i++;
 	cursor = (uint8_t)i;
 	const int16_t* ka = (const int16_t*)(k + i * stride);
 	const int16_t* kb = (const int16_t*)(k + (i + 1 < frames ? i + 1 : i) * stride);
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
-	lerpKeysArm(ka, kb, t, q);
-#else
 	lerpKeysCpp(ka, kb, t, q);
 #endif
+	return {ka, kb};
 }
 
 // trans keys are s16 units of 1/1024 -> s32 20.12 is *4
 static void lerpTrans(Sequence s, const int16_t* ka, const int16_t* kb, int32_t t, s32* out) {
 	const s32 f = keyFrac(t, ka[4], kb[4]);
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	animTransKeys(out, ka + 5, kb + 5, f, 2 + anim_backend::translationShift(s));
+#else
 	for (int c = 0; c < 3; c++)
 		out[c] = ((s32)ka[5 + c] << (2 + anim_backend::translationShift(s))) +
 		         ((((s32)(kb[5 + c] - ka[5 + c]) << (2 + anim_backend::translationShift(s))) * f) >> 12);
+#endif
 }
 
 static void seqTrans(Sequence s, uint8_t cursor, int32_t t, s32* out) {
@@ -295,9 +317,14 @@ bool play(Player& p, const Skeleton* m, Clip clip) {
 			const int16_t last = keyTime(anim_backend::keys(s), anim_backend::frames(s) - 1,
 			                             anim_backend::keyStride(s));
 			if (last > p.duration) p.duration = (uint16_t)last;
-			if (anim_backend::boneTag(s) >= 0)
+			if (anim_backend::boneTag(s) >= 0) {
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+				animMapTrack(m->nodes, m->numBones, anim_backend::boneTag(s), p.nodeSeq, s.data);
+#else
 				for (int n = 0; n < m->numBones; n++)
 					if (m->nodes[n].boneId == anim_backend::boneTag(s)) p.nodeSeq[n] = s;
+#endif
+			}
 		}
 		s = anim_backend::next(s);
 	}
@@ -353,9 +380,11 @@ void sampleLocal(const Skeleton* m, Player& p, Local* out) {
 		Local& L = out[n];
 		const Sequence sq = p.nodeSeq[n];
 		if (sq) {
-			seqRot(sq, p.cursor[n], p.time, L.q);
+			const Keys keys = seqRot(sq, p.cursor[n], p.time, L.q);
 			if (anim_backend::hasTranslation(sq)) {
-				seqTrans(sq, p.cursor[n], p.time, L.t);
+				// Keep the original byte-cursor behaviour for unusually long tracks.
+				if (anim_backend::frames(sq) > 256) seqTrans(sq, p.cursor[n], p.time, L.t);
+				else lerpTrans(sq, keys.a, keys.b, p.time, L.t);
 				// Locomotion lives on the root bone (boneId 0): walk/run/sprint
 				// translate it by the whole stride. Same rule as
 				// FrameUpdateCallBackSkinnedWithVelocityExtraction: the XY
@@ -387,28 +416,31 @@ void overlayRotations(const Skeleton* m, Player& p, Local** poses, int count, in
 		for (int j = 0; j < count; ++j) {
 			s32* dst = poses[j][i].q;
 			if (weight == 4096) { memcpy(dst, q, sizeof q); continue; }
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+			animOverlay(dst, q, weight);
+#else
 			s32 dot = 0;
 			for (int c = 0; c < 4; ++c) dot += dst[c] * q[c];
 			for (int c = 0; c < 4; ++c) {
 				const s32 target = dot < 0 ? -q[c] : q[c];
 				dst[c] += ((target - dst[c]) * weight) >> 12;
 			}
+#endif
 		}
 	}
 }
 
-static void compose(const Skeleton* m, const s32* local, s32* world) {
-	// node list is topologically sorted (parents precede children)
-	for (int n = 0; n < m->numBones; n++) {
-		s32* wm = world + n * 12;
-		const int16_t par = m->nodes[n].parent;
-		if (par >= 0) matMul(local + n * 12, world + par * 12, wm);
-		else memcpy(wm, local + n * 12, 48);
-	}
+// Parents precede children. Compose each bone as soon as its local matrix
+// is available so the scratch space stays at one matrix for any pose size.
+static inline void composeBone(const Skeleton* m, int n, const s32* local, s32* world) {
+	s32* wm = world + n * 12;
+	const int16_t par = m->nodes[n].parent;
+	if (par >= 0) matMul(local, world + par * 12, wm);
+	else memcpy(wm, local, 48);
 }
 
 void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096, int n, s32* world) {
-	static s32 mats[MAX_NODES * 12];
+	s32 lm[12];
 	if (n <= 0 || !m->nodes) {
 		evalBind(m, world);
 		return;
@@ -420,18 +452,24 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 		evalBind(m, world);
 		return;
 	}
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	if (n == 1 || (n == 2 && wsum == 4096 && w4096[0] > 0 && w4096[1] > 0)) {
+		animPoseWorld(m->nodes, m->numBones, world, locals[0], n == 2 ? locals[1] : nullptr, w4096[0]);
+		return;
+	}
+#else
 	if (n == 1) {   // one association: no weights, no sign tests
 		for (int b = 0; b < m->numBones; b++) {
 			const Local& L = locals[0][b];
-			s32* lm = mats + b * 12;
 			blendRotation(L.q, lm);
 			lm[9] = L.t[0];
 			lm[10] = L.t[1];
 			lm[11] = L.t[2];
+			composeBone(m, b, lm, world);
 		}
-		compose(m, mats, world);
 		return;
 	}
+#endif
 	const s64 invW = ((s64)1 << 36) / wsum;     // 2^36 / wsum, applied as >> 36 after * w
 	for (int b = 0; b < m->numBones; b++) {
 		s32 q[4] = { 0, 0, 0, 0 };
@@ -448,21 +486,31 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 			for (int c = 0; c < 4; c++) q[c] += (sgn * L.q[c] * w) >> 12;
 			for (int c = 0; c < 3; c++) t[c] += (s64)L.t[c] * w;
 		}
-		s32* lm = mats + b * 12;
 		blendRotation(q, lm);
 		for (int c = 0; c < 3; c++) lm[9 + c] = (s32)((t[c] * invW) >> 36);
+		composeBone(m, b, lm, world);
 	}
-	compose(m, mats, world);
 }
 
-void evalBind(const Skeleton* m, s32* world) { compose(m, m->bindLocal, world); }
+void evalBind(const Skeleton* m, s32* world) {
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	animBindWorld(m->nodes, m->numBones, world, m->bindLocal);
+#else
+	for (int b = 0; b < m->numBones; b++)
+		composeBone(m, b, m->bindLocal + b * 12, world);
+#endif
+}
 
 void skinForPart(const Skeleton* m, const s32* world, s32* skin) {
 	if (!m->nodes) return;
 	// v' = v * invBone * LTM (row vectors); verts end up in hierarchy space
 	// (the entity matrix places it in the world).
+#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+	animSkinWorld(m->invBone, world, skin, m->numBones);
+#else
 	for (int b = 0; b < m->numBones; b++)
 		matMul(m->invBone + b * 12, world + b * 12, skin + b * 12);
+#endif
 }
 
 }

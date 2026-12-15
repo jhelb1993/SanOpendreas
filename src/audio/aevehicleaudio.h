@@ -9,7 +9,7 @@
 //  - player engine (ProcessPlayerVehicleEngine, states ID / AC / CRZ): the
 //    player bank's acceleration sweep (0) replayed per audio gear with
 //    FrqPerGearFactor, cruise (1), deceleration (2) + the dummy idle,
-//  - horn (SND_BANK_GENRL_HORN, gVehicleAudioSettings horn type / pitch),
+//  - horn (SND_BANK_GENRL_HORN, gVehicleAudioSettings horn type / pitch) or emergency siren,
 //    tyre skid (VEHICLE_GEN tarskidtwin / grass / gravel by surface),
 //  - AddAudioEvent: doors open / close by door type, engine start, crash
 //    (GENRL_COLLISIONS colcarNN by impulse), ped hit, windscreen, explosion
@@ -27,7 +27,7 @@ struct Params {
 	float revs;                   // in-gear revs ratio 0..1 (RealRevsRatio)
 	float gas;                    // m_GasPedal -1..1
 	uint8_t gear, numGears;
-	bool engineOn, player, wrecked, horn, onFire;
+	bool engineOn, player, wrecked, horn, siren, onFire;
 	float skid;                   // sum of the wheels' skid values
 	uint8_t surface;              // contact surface (skid sound type)
 };

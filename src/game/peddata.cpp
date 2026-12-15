@@ -1,4 +1,5 @@
 #include "game/peddata.h"
+#include <stddef.h>
 
 namespace peddata {
 
@@ -12,12 +13,21 @@ int pedGroupOf(int group, int worldZone) {
 	return -1;
 }
 
+#ifdef ARM9
+static_assert(sizeof(PathNode) == 16 && offsetof(PathNode, x) == 0 && offsetof(PathNode, y) == 2);
+static_assert(sizeof(Zone) == 24 && offsetof(Zone, y2) == 6);
+extern "C" const Zone* pedZoneAt(const Zone*, int, int32_t, int32_t);
+#endif
+
 const Zone* zoneAt(float x, float y) {
-	const Zone* best = nullptr;
-	int32_t bestArea = 0x7FFFFFFF;
 	const int32_t ix = (int32_t)(x * 16.0f), iy = (int32_t)(y * 16.0f);
 	int count;
 	const Zone* table = zoneTable(count);
+#ifdef ARM9
+	return pedZoneAt(table, count, ix, iy);
+#else
+	const Zone* best = nullptr;
+	int32_t bestArea = 0x7FFFFFFF;
 	for (int i = 0; i < count; i++) {
 		const Zone& z = table[i];
 		if (ix < z.x1 * 16 || ix > z.x2 * 16 || iy < z.y1 * 16 || iy > z.y2 * 16) continue;
@@ -25,19 +35,23 @@ const Zone* zoneAt(float x, float y) {
 		if (area < bestArea) { bestArea = area; best = &z; }
 	}
 	return best;
+#endif
 }
 
 int nearestNode(float x, float y, float z, float range, bool ignoreHeight) {
 	int best = -1;
 	float bestDistance = range * range;
-	forNodesNear(x, y, range, [&](int i) {
-		const PathNode* n = node(i);
-		if (!n || (n->flags & PATHNODE_SWITCHED_OFF)) return true;
+	auto score = [&](int i, const PathNode* n) {
 		const float dx = nodeX(n) - x, dy = nodeY(n) - y, dz = ignoreHeight ? 0.f : (nodeZ(n) - z) * 3.0f;
 		const float distance = dx * dx + dy * dy + dz * dz;
 		if (distance < bestDistance) { bestDistance = distance; best = i; }
 		return true;
-	});
+	};
+#ifdef ARM9
+	visitOpenNodes<true>(x, y, range, PathFilter::Ped, score);
+#else
+	forOpenNodes<false>(x, y, range, score);
+#endif
 	return best;
 }
 

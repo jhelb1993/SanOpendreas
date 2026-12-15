@@ -23,7 +23,7 @@ namespace mem::budget {
 
 constexpr size_t SYS_BYTES = 192 * 1024;
 constexpr size_t SCRATCH_BYTES = 128 * 1024;
-constexpr size_t PERM_BYTES = 256 * 1024;
+constexpr size_t PERM_BYTES = 192 * 1024;   // two packed 32 KiB HUD atlases
 
 // Category soft budgets inside STREAM (checked by the debug HUD/logs).
 constexpr size_t ANIM_CACHE_BYTES = 256 * 1024;   // streamed anim clips (LRU over refcount 0); CJ pins ~100K, peds share the rest

@@ -1,4 +1,5 @@
 #include "game/ped_reaction.h"
+#include "game/arrest.h"
 #include "game/scm_pickups.h"
 #include <cassert>
 #include <cstdio>
@@ -13,6 +14,28 @@ int main() {
 	static_assert(fightChance(30, 45, true, false) < street);
 	static_assert(fightChance(0, 100, true, false) == 5);
 	static_assert(fightChance(100, 0, false, true) == 95);
+
+	// One officer must stay in reach for the whole arrest. A stopped
+	// driver's timer cannot carry over to a knockdown after leaving.
+	arrest::Hold officer{}, other{};
+	assert(officer.inReach(false, 1.4f, 0.f, 0.f));
+	assert(!officer.inReach(false, 1.6f, 0.f, 0.f));
+	assert(!officer.inReach(false, 0.f, 0.f, -1.5f));
+	assert(!officer.inReach(true, 0.f, 1.1f, 0.f));
+	for (int i = 0; i < 29; ++i) assert(!officer.advance(true, 4));
+	assert(!other.advance(true, 4));
+	assert(officer.advance(true, 4));
+	for (int i = 0; i < 29; ++i) assert(!officer.advance(true, 4));
+	assert(!officer.advance(false, 1));
+	for (int i = 0; i < 10; ++i) assert(!officer.advance(false, 4));
+	officer = {}; // contact broken
+	for (int i = 0; i < 11; ++i) assert(!officer.advance(false, 4));
+	assert(officer.advance(false, 1));
+	const float idle[] = {.001f, .001f, 0.f};
+	const float sliding[] = {0.f, -.02f, 0.f};
+	const float falling[] = {0.f, 0.f, .01f};
+	assert(arrest::stopped(idle));
+	assert(!arrest::stopped(sliding) && !arrest::stopped(falling));
 
 	Pool pool{};
 	constexpr uint32_t start = UINT32_MAX - 30;
@@ -34,5 +57,5 @@ int main() {
 	for (int n = 0; n < 24; ++n) assert(pool.create(Pool::Item, 0, 0, 0, 0));
 	assert(!pool.streetDrop(1212, 1, 0, 0, 0, 0, start));
 	for (int n = 0; n < 8; ++n) assert(pool.create(Pool::Item, 0, 0, 0, 0));
-	puts("Ped reaction and street pickup checks passed");
+	puts("Ped reaction, arrest and street pickup checks passed");
 }

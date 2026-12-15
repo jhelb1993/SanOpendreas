@@ -34,7 +34,7 @@ endif
 rwildcard = $(foreach d,$(wildcard $(1:=/*)),$(call rwildcard,$d,$2) $(filter $(subst *,%,$2),$d))
 SOURCES := $(call rwildcard,src,*.cpp) $(call rwildcard,platform/nds,*.cpp)
 OBJECTS := $(patsubst %.cpp,$(OUT)/%.o,$(SOURCES))
-OBJECTS += $(OUT)/platform/nds/backend/anim_matmul.o $(OUT)/platform/nds/backend/anim_rotation.o $(OUT)/platform/nds/backend/anim_lerp.o $(OUT)/platform/nds/backend/radar_row.o
+OBJECTS += $(patsubst %.S,$(OUT)/%.o,$(wildcard platform/nds/backend/*.S))
 NITRO_FILES := $(if $(filter rom,$(STORAGE)),$(call rwildcard,nitrofs,*))
 ELF := $(OUT)/gtasads.elf
 ROM := $(if $(ROM_OUT),$(ROM_OUT),build/$(if $(filter rom,$(STORAGE)),fat-,)gtasads.$(if $(filter dsi,$(MODE)),dsi,nds))
@@ -121,6 +121,13 @@ force:
 $(OUT)/.optsig: force
 	@mkdir -p $(OUT)
 	@printf '%s\n' '$(FLAGS)' | cmp -s - $@ || printf '%s\n' '$(FLAGS)' > $@
+# Keep the large opcode dispatcher compact on the 4 MiB DS. Private flags
+# must not propagate to the shared .optsig or affect other ARM9 objects.
+SCM_OBJECTS := $(OUT)/src/game/scm_vm.o $(OUT)/src/game/scm_host.o
+$(SCM_OBJECTS): Makefile.blocksds
+ifeq ($(MODE):$(lastword $(filter -O%,$(OPT))),ds:-O2)
+$(SCM_OBJECTS): private FLAGS := $(filter-out -marm -O%,$(FLAGS)) -mthumb -Os
+endif
 $(OUT)/src/%.o: src/%.cpp $(OUT)/.optsig
 	@mkdir -p $(dir $@)
 	$(CXX) $(FLAGS) -std=gnu++17 -fno-rtti -fno-exceptions -Wall -Wextra -MMD -MP -c $< -o $@

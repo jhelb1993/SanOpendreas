@@ -2,11 +2,14 @@
 #include "game/scm_rules.h"
 #include "game/cj.h"
 
+#include <algorithm>
 #include <math.h>
 #include <nds.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "backend/skin_build.h"
+#include "backend/lighting.h"
 #include "assets/texture.h"
 #include "assets/model.h"
 #include "game/anim.h"
@@ -96,6 +99,9 @@ static const ds::TexHeader* findOrFirst(const void* txd, const char* name) {
 static constexpr int MAX_PART_BONES = 16;
 static constexpr int SLOT_TOP = 30;
 static constexpr int SLOT_BASE = SLOT_TOP - MAX_PART_BONES;
+static_assert(SLOT_BASE == 14 && SLOT_TOP == 30);
+extern "C" void gxSkinParts(const s32*, const s32 (*)[12], const uint8_t*, unsigned, volatile s32*);
+extern "C" void animScaleBones(s32*, const s32*, unsigned);
 // Material COLOR words patched in place by setLight (ped lighting tint).
 static constexpr int MAX_PART_COLORS = 8;
 
@@ -169,6 +175,9 @@ static void* loadTemp(mem::Scratch& scratch, const char* name) {
 // then PlaceTextureOnTopOfTexture the clothing (alpha != 0 wins). Uploaded as
 // one direct-color texture shared by the torso and hands parts. Everything
 // but the VRAM upload lives in scratch.
+extern "C" void outfitRow(u16*, const u16*, const u8*, unsigned);
+extern "C" void outfitScaledRow(u16*, const u16*, const u8*, unsigned, unsigned);
+
 static tex::Texture* buildTorsoTexture() {
 	mem::Scratch scratch;
 	const Outfit& o = k_outfits[s_outfit];
@@ -187,31 +196,20 @@ static tex::Texture* buildTorsoTexture() {
 	u16* px = (u16*)(hd + 1);
 	if (base) hudtex::decodeInto(base, px, nullptr);
 	else memset(px, 0, w * h * 2);
-	for (int y = 0; y < h; y++)
-		for (int x = 0; x < w; x++) {
-			u16& c = px[y * w + x];
-			if (top) {
-				const int i = (y * th / h) * tw + x * tw / w;
-				if (topA[i]) c = topCol[i];
-			}
-			c |= BIT(15);
-		}
+	// decodeInto already sets bit 15 for every base pixel.
+	if (top) for (int y = 0; y < h; y++) {
+		const int row = (y * th / h) * tw;
+		if (tw == w) outfitRow(px + y * w, topCol + row, topA + row, w);
+		else outfitScaledRow(px + y * w, topCol + row, topA + row, w, tw);
+	}
 	return tex::load(blob, tex::GROUP_GAME);
 }
-
-static int findSlotForNode(Part& p, int node) {
-	for (int k = 0; k < p.numBones; k++)
-		if (p.node[k] == node) return k;
-	if (p.numBones >= MAX_PART_BONES) return -1;
-	p.node[p.numBones] = (uint8_t)node;
-	return p.numBones++;
-}
-
-static inline u32 vtxXY(s32 x, s32 y) { return (u32)(u16)(s16)x | ((u32)(u16)(s16)y << 16); }
 
 // Compiles one part: used-bone table, inverse binds, and the display list.
 // Returns the lowest bind-pose z (for the feet lift) through minZ.
 static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
+	uint8_t slots[256];
+	memset(slots, SLOT_BASE, sizeof slots);
 	p.numBones = 0;
 	p.verts = 0;
 	p.numColors = 0;
@@ -220,16 +218,18 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 		const mdl::Geometry& geo = m->geoms[g];
 		words += geo.h->numMaterials * 8 + geo.h->numIndices * 6;
 		p.verts += geo.h->numVerts;
-		if (geo.bone)
-			for (int v = 0; v < geo.h->numVerts; v++)
-				if (findSlotForNode(p, geo.bone[v]) < 0) {
-					hud::log("\x1b[31mcj %s: >%d bones\x1b[39m", p.def->dff, MAX_PART_BONES);
-					return false;
-				}
+		if (geo.bone) {
+			const int used = skinCollectSlots(p.node, slots, geo.bone, geo.h->numVerts, p.numBones, m->numBones);
+			if (used < 0) {
+				hud::log("cj %s: invalid bone palette", p.def->dff);
+				return false;
+			}
+			p.numBones = (uint8_t)used;
+		}
 	}
 	p.invBone = (s32(*)[12])mem::alloc(sizeof(s32) * 12 * (p.numBones ? p.numBones : 1), mem::TAG_MODEL);
 	if (!p.invBone) return false;
-	for (int k = 0; k < p.numBones; k++) memcpy(p.invBone[k], m->invBone + p.node[k] * 12, 48);
+	skinCopyBinds(p.invBone, m->invBone, p.node, p.numBones);
 
 	mem::Scratch scratch;
 	u32* buf = (u32*)scratch.alloc(words * 4);
@@ -239,12 +239,8 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 	int lastSlot = -1;
 	for (int g = 0; g < m->numGeoms; g++) {
 		const mdl::Geometry& geo = m->geoms[g];
-		const int pe = geo.h->posExp, ue = geo.h->uvExp;
-		const int nv = geo.h->numVerts;
-		for (int v = 0; v < nv; v++) {
-			const s32 z = geo.h->offset[2] + (pe >= 0 ? (s32)geo.pos[v][2] << pe : (s32)geo.pos[v][2] >> -pe);
-			if (z < minZ) minZ = z;
-		}
+		const int ue = geo.h->uvExp, nv = geo.h->numVerts;
+		minZ = skinBindLowestZ(geo.pos, geo.h, minZ);
 		for (int mi = 0; mi < geo.h->numMaterials; mi++) {
 			const ds::GeometryMaterial& mat = geo.mats[mi];
 			// back faces culled: ped meshes are closed and CCW-front like RW
@@ -255,27 +251,22 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 				p.colorAt[p.numColors] = (uint16_t)(dl.words() - 1);
 				p.colorBase[p.numColors++] = mat.color;
 			}
+			gx::SkinVertices vertices;
 			auto emit = [&](int v) {
-				int slot = SLOT_BASE;
-				if (geo.bone) {
-					for (int k = 0; k < p.numBones; k++)
-						if (p.node[k] == geo.bone[v]) { slot = SLOT_TOP - k; break; }
-				}
+				const int slot = geo.bone ? slots[geo.bone[v]] : SLOT_BASE;
 				if (slot != lastSlot) {
 					dl.cmd(gx::CMD_MTX_RESTORE, (u32)slot);
 					lastSlot = slot;
+					vertices.reset();
 				}
+				const uint64_t pos = skinPosition(geo.pos[v], geo.h);
+				u32 uv = 0;
 				if (geo.uv) {
-					// t16 (12.4 texels) = uv * size * 16 = raw * size << ue >> 8
 					const s32 u = ((s32)geo.uv[v][0] * (tw << ue)) >> 8;
 					const s32 t = ((s32)geo.uv[v][1] * (th << ue)) >> 8;
-					dl.cmd(gx::CMD_TEXCOORD, (u32)(u16)(s16)u | ((u32)(u16)(s16)t << 16));
+					uv = (u16)u | ((u32)(u16)t << 16);
 				}
-				const s32 x = geo.h->offset[0] + (pe >= 0 ? (s32)geo.pos[v][0] << pe : (s32)geo.pos[v][0] >> -pe);
-				const s32 y = geo.h->offset[1] + (pe >= 0 ? (s32)geo.pos[v][1] << pe : (s32)geo.pos[v][1] >> -pe);
-				const s32 z = geo.h->offset[2] + (pe >= 0 ? (s32)geo.pos[v][2] << pe : (s32)geo.pos[v][2] >> -pe);
-				// f32 and v16 share the 12-bit fraction; CJ fits in +-8 units
-				dl.cmd(gx::CMD_VTX_16, vtxXY(x, y), (u32)(u16)(s16)z);
+				vertices.emit(dl, pos, geo.uv != nullptr, uv);
 			};
 			// A vertex index includes UV and bone. Preserve source order for
 			// translucent materials, where blending depends on submission order.
@@ -283,7 +274,10 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 			                    p.tex->format == GL_RGB16 || p.tex->format == GL_RGB256;
 			if (opaque && mat.alpha >= 248 && mat.numIndices >= 6 && mat.numIndices < UINT16_MAX) {
 				mem::Scratch work;
-				auto begin = [&](bool strip) { dl.cmd(gx::CMD_BEGIN_VTXS, strip ? GL_TRIANGLE_STRIP : GL_TRIANGLES); };
+				auto begin = [&](bool strip) {
+					vertices.reset();
+					dl.cmd(gx::CMD_BEGIN_VTXS, strip ? GL_TRIANGLE_STRIP : GL_TRIANGLES);
+				};
 				if (gx::emitStrips(geo.idx + mat.firstIndex, mat.numIndices, nv,
 				                   work.alloc(gx::stripBytes(nv, mat.numIndices)), begin, emit)) continue;
 			}
@@ -308,6 +302,7 @@ bool playScriptAnimation(const scm::Animation& request) {
 // CPlayerPed::SetModelIndex. Keep CJ's animation associations and bind
 // the streamed mesh by HAnim bone ID, never by the order in its DFF.
 static int s_modelId, s_modelHandle=-1;
+extern "C" void skinRemapNodes(const anim::Node*, unsigned, const anim::Node*, unsigned, uint8_t*);
 static uint8_t s_modelBones[anim::MAX_NODES];
 static bool s_modelBound;
 
@@ -332,15 +327,8 @@ void syncPlayerModel(int model) {
 		s_modelHandle=-2; // Do not keep retrying a broken mesh every frame.
 		return;
 	}
-	for (int i=0;i<skin->numBones;++i) {
-		const auto& node=skin->nodes[i];
-		const int parent=node.parent;
-		s_modelBones[i]=parent>=0 && parent<i ? s_modelBones[parent] : 0;
-		if (node.boneId<0) continue;
-		for (int j=0;j<s_skel->numBones && j<anim::MAX_NODES;++j) {
-			if (node.boneId==s_skel->nodes[j].boneId) { s_modelBones[i]=j; break; }
-		}
-	}
+	skinRemapNodes(skin->nodes, skin->numBones, s_skel->nodes,
+	               std::min<int>(s_skel->numBones, anim::MAX_NODES), s_modelBones);
 	s_modelBound=true;
 }
 
@@ -937,12 +925,7 @@ static void drawPose(const m4x3* entity, float x, float y, float z, float headin
 	else anim::blendWorld(skel, ptrs, w, n, s_world);
 	if (s_script.headYaw && !cutscene::active()) s_script.turnHead(skel, s_world);
 	shoulderBoneRotation(s_world);
-	for (int b = 0; b < skel->numBones && b < anim::MAX_NODES; b++) {
-		const s32 s = s_scale[b];
-		if (s == (1 << 12)) continue;
-		s32* m = s_world + b * 12;
-		for (int k = 0; k < 9; k++) m[k] = mulf32(m[k], s);
-	}
+	animScaleBones(s_world, s_scale, std::min<int>(skel->numBones, anim::MAX_NODES));
 
 	// entity matrix: SA model space -> GL via rotX(-90), heading on the up
 	// axis (SA heading is CCW-from-north; forward = (-sin h, cos h) so the
@@ -971,12 +954,7 @@ static void drawPose(const m4x3* entity, float x, float y, float z, float headin
 		const Part& p = s_parts[i];
 		if (!p.list) continue;
 		// slot = entity * world[node] * invBone (GX: current = M * current)
-		for (int k = 0; k < p.numBones; k++) {
-			glRestoreMatrix(SLOT_BASE);
-			glMultMatrix4x3((const m4x3*)(s_world + p.node[k] * 12));
-			glMultMatrix4x3((const m4x3*)p.invBone[k]);
-			glStoreMatrix(SLOT_TOP - k);
-		}
+		gxSkinParts(s_world, p.invBone, p.node, p.numBones, &MATRIX_MULT4x3);
 		const auto* skin = i == 1 && player::g.highFade && s_highFade ? s_highFade : p.tex;
 		glBindTexture(GL_TEXTURE_2D, skin ? skin->id : 0);
 		gx::callList(p.list);
@@ -1002,11 +980,10 @@ void setLight(u8 r, u8 g, u8 b) {
 	s_light = t;
 	for (Part& p : s_parts) {
 		if (!p.list) continue;
-		for (int i = 0; i < p.numColors; i++) {
-			u32* w = p.list + p.colorAt[i];
-			*w = tint(p.colorBase[i], t);
-			DC_FlushRange(w, 4);
-		}
+		static_assert(MAX_PART_COLORS <= 32);
+		u32* words[MAX_PART_COLORS];
+		for (int i = 0; i < p.numColors; ++i) words[i] = p.list + p.colorAt[i];
+		gx::tintWords(words, p.colorBase, p.numColors, t);
 	}
 }
 

@@ -1,6 +1,7 @@
 #include "game/scm_host.h"
 #include "game/sfx.h"
 #include "game/player.h"
+#include "game/arrest.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1734,6 +1735,26 @@ static bool carPoints(const veh::Vehicle& v, float seat[3], float door[3]) {
 		door[1] = seat[1];
 		door[2] = seat[2];
 	}
+	return true;
+}
+
+bool arrestPoint(float out[3]) {
+	if (!g.wantedLevel || g.health <= 0 || s_teleportWait || scm_host::rules().playerFrozen ||
+	    !scm_host::controlOn()) return false;
+	if (s_carTask == CT_NONE) {
+		// Slow movement, hit reactions and getting up all leave CJ free to act.
+		if (s_action != ACT_DOWN || !s_downSteps || s_recoveryOp) return false;
+		out[0] = g.x;
+		out[1] = g.y;
+		out[2] = g.z;
+		return true;
+	}
+	if (!driving() || s_remote || s_wantExit) return false;
+	const auto* v = veh::get(s_car);
+	float seat[3], door[3];
+	if (!v || !arrest::stopped(v->moveSpeed) || !carPoints(*v, seat, door)) return false;
+	veh::toWorld(*v, door, out);
+	out[2] -= cj::lift(); // Match placeAt and the officer's foot height.
 	return true;
 }
 

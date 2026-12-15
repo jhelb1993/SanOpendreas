@@ -13,6 +13,8 @@
 #include "assets/texture.h"
 #include "audio/aeaudio.h"
 #include "audio/aesoundmanager.h"
+#include "backend/lighting.h"
+#include "game/trig.h"
 #include "game/collision.h"
 #include "game/missions.h"
 #include "game/peds.h"
@@ -372,7 +374,8 @@ void drawNpcGun() {
 void drawShadow(float x, float y, float z, float halfW, float halfL, float headingRad) {
 	const tex::Texture* t = sky::glowTexture();
 	if (!t) return;
-	const float sn = sinf(headingRad), cs = cosf(headingRad);
+	float sn, cs;
+	trig::sincos(headingRad, sn, cs);
 	// Right = (cs, 0, -sn), Fwd = (-sn, 0, -cs) in GL coords
 	const float rx = cs * halfW, rz = -sn * halfW;
 	const float fx = -sn * halfL, fz = -cs * halfL;
@@ -383,14 +386,15 @@ void drawShadow(float x, float y, float z, float halfW, float halfL, float headi
 	glBindTexture(GL_TEXTURE_2D, t->id);
 	glColor(RGB15(0, 0, 0));
 	const t16 tw = inttot16(t->w), th = inttot16(t->h);
-	static const s8 k[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+	// Opposite corners are negatives. Fold the 4x matrix scale into Q12.
+	const int ax = (int)((rx + fx) * 1024.f), az = (int)((rz + fz) * 1024.f);
+	const int bx = (int)((rx - fx) * 1024.f), bz = (int)((rz - fz) * 1024.f);
+	const v16 corners[4][3] = {
+		{(v16)-ax, 0, (v16)-az}, {(v16)bx, 0, (v16)bz},
+		{(v16)ax, 0, (v16)az}, {(v16)-bx, 0, (v16)-bz}
+	};
 	glBegin(GL_QUADS);
-	for (int i = 0; i < 4; i++) {
-		const float vx = (rx * k[i][0] + fx * k[i][1]) * 0.25f;
-		const float vz = (rz * k[i][0] + fz * k[i][1]) * 0.25f;
-		glTexCoord2t16(k[i][0] > 0 ? tw : 0, k[i][1] > 0 ? 0 : th);
-		glVertex3v16(floattov16(vx), 0, floattov16(vz));
-	}
+	gxSpriteQuad(&GFX_TEX_COORD, corners, tw, th);
 	glEnd();
 	glBindTexture(GL_TEXTURE_2D, 0);
 	glPopMatrix(1);

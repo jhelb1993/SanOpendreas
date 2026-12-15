@@ -91,8 +91,10 @@ q exp(q x) {
 q normalise(V& a) {
 	const q l = len(a);
 	if (l <= 16) return 0;
+	if (l == ONE) return l;
 	// per component: 1 / l overflows q for the short force vectors (|v| < 1/128)
-	for (int k = 0; k < 3; k++) a[k] = math_backend::divide64((int64_t)a[k] << SH, l);
+	for (int k = 0; k < 3; k++)
+		if (a[k]) a[k] = math_backend::divide64((int64_t)a[k] * ONE, l);
 	return l;
 }
 
