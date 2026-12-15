@@ -71,12 +71,9 @@ struct tMenuScreen {
 };
 
 enum eFrontend : int8_t {
-	FRONTEND1_START = 0, FRONTEND2_START = 13, FRONTEND3_START = 21, FRONTEND4_START = 23,
-	FRONTEND_SPRITE_COUNT = 25,
-	FRONTEND_SPRITE_ARROW = FRONTEND1_START, FRONTEND_SPRITE_PLAYBACK, FRONTEND_SPRITE_KROSE,
-	FRONTEND_SPRITE_KDST, FRONTEND_SPRITE_BOUNCE, FRONTEND_SPRITE_SFUR, FRONTEND_SPRITE_RLS,
-	FRONTEND_SPRITE_RADIOX, FRONTEND_SPRITE_CSR, FRONTEND_SPRITE_KJAH, FRONTEND_SPRITE_MASTER_SOUNDS,
-	FRONTEND_SPRITE_WCTR, FRONTEND_SPRITE_TPLAYER,
+	FRONTEND1_START = 0, FRONTEND2_START = 1, FRONTEND3_START = 9, FRONTEND4_START = 11,
+	FRONTEND_SPRITE_COUNT = 13,
+	FRONTEND_SPRITE_ARROW = FRONTEND1_START,
 	FRONTEND_SPRITE_BACK2 = FRONTEND2_START, FRONTEND_SPRITE_BACK3, FRONTEND_SPRITE_BACK4,
 	FRONTEND_SPRITE_BACK5, FRONTEND_SPRITE_BACK6, FRONTEND_SPRITE_BACK7, FRONTEND_SPRITE_BACK8,
 	FRONTEND_SPRITE_MAP,
@@ -86,10 +83,7 @@ enum eFrontend : int8_t {
 
 // From gta-reversed Frontend/MenuManager_Internal.cpp
 static const struct { const char *name, *alpha; } FrontEndFilenames[FRONTEND_SPRITE_COUNT] = {
-	{ "arrow", "arrowA" }, { "radio_playback", "" }, { "radio_krose", "" }, { "radio_KDST", "" },
-	{ "radio_bounce", "" }, { "radio_SFUR", "" }, { "radio_RLS", "" }, { "radio_RADIOX", "" },
-	{ "radio_csr", "" }, { "radio_kjah", "" }, { "radio_mastersounds", "" }, { "radio_wctr", "" },
-	{ "radio_TPLAYER", "" },
+	{ "arrow", "arrowA" },
 	{ "back2", "" }, { "back3", "" }, { "back4", "" }, { "back5", "" }, { "back6", "" },
 	{ "back7", "" }, { "back8", "" }, { "map", "" },
 	{ "back8_top", "" }, { "back8_right", "" },

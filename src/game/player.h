@@ -101,7 +101,7 @@ extern unsigned g_clockH, g_clockM, g_clockDay, g_clockMonth;
 extern int g_weekday;
 void advanceDay();
 unsigned clockSeconds();    // CClock::ms_nGameClockSeconds, 0..59
-uint32_t gameMinutesPassed(); // monotonic game-time counter for radio auto-retune
+uint32_t gameMinutesPassed(); // monotonic game-time counter for pickups and gameplay timers
 float minutesToday();       // CClock::GetMinutesToday (fractional, 0..1440)
 void setClock(unsigned h, unsigned m);
 void setClock(unsigned h, unsigned m, unsigned seconds);

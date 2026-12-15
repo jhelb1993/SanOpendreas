@@ -10,7 +10,6 @@
 #include "audio/aebankloader.h"
 #include "audio/aehardware.h"
 #include "audio/aepedaudio.h"
-#include "audio/aeradio.h"
 #include "audio/aesoundmanager.h"
 #include "audio/aestream.h"
 #include "audio/aevehicleaudio.h"
@@ -127,7 +126,6 @@ void playBeat() {
 	beat.playing = true;
 	beat.last = timing::vblanks();
 	if (enabled() && s_game) {
-		aeradio::reset();
 		aeambience::reset();
 		aestream::setFreqFactor(1.f);
 		beat.audible = aestream::play(beat.track, 0.f, false, false);
@@ -161,7 +159,6 @@ void setEnabled(bool on) {
 		beat.audible = false;
 		aeweather::reset();
 		aeambience::reset();
-		aeradio::reset();
 		aesound::cancelAll();
 		aeveh::resetSounds();
 		aestream::releaseRing();
@@ -197,7 +194,7 @@ bool initGameStep() {
 			aestream::reserve();
 			aebank::reserveCache();
 		}
-		return aeradio::initStep();
+		return true;
 	default: return true;
 	}
 	++s_gameStep;
@@ -211,7 +208,6 @@ void setGameActive(bool on) {
 		stopBeat();
 		aeweather::reset();
 		aeambience::reset();
-		aeradio::reset();
 		aesound::cancelOwner(aesound::OWNER_PED);
 		aesound::cancelOwner(aesound::OWNER_WEAPON);
 		aesound::cancelOwner(aesound::OWNER_SPEECH);
@@ -245,7 +241,7 @@ void service() {
 	const auto& fx=scm_host::rules().presentation;
 	const int fade=s_game && !paused ? scm_host::vm().fade().alpha : 0;
 	aesound::setEffectsVolume(fx.musicVolume(FrontEndMenuManager.m_nSfxVolume,fade));
-	aestream::setMusicVolume(fx.musicVolume(FrontEndMenuManager.m_nRadioVolume,fade));
+	aestream::setMusicVolume(fx.musicVolume(FrontEndMenuManager.m_nMusicVolume,fade));
 	aesound::setPaused(paused);
 	if (s_game) {
 		updateListener();
@@ -253,7 +249,7 @@ void service() {
 			audiozones::update(false, player::g.x, player::g.y, s_listenerZ);
 			aeweather::service();
 		}
-		if (!music && !aeradio::service(paused, paused && FrontEndMenuManager.radioPreviewActive())) aeambience::service(paused);
+		if (!music) aeambience::service(paused);
 	}
 	aebank::service(s_game ? 1500 : 4000);
 	aesound::service();

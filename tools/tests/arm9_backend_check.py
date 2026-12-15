@@ -233,25 +233,6 @@ def sound():
             put(C, "ii", *initial)
             call("audioDecodeIma", 0, B, n, hi, C, D, E)
             assert cpu.mem_read(C, 8) == pack("ii", pred, idx)
-            put(C, "ii", *initial)
-            call("audioDecodeRadio", A, B, n, hi, C, D, E)
-            assert cpu.mem_read(A, 2*n) == pack(f"{n}h", *map(radio_gain, samples))
-            assert cpu.mem_read(C, 8) == pack("ii", pred, idx)
-    # Force a unit predictor step to exercise every possible radio sample.
-    put(D, "h", 1)
-    put(E, "8b", *([0]*8))
-    for start in range(-32767, 32768, 4096):
-        count = min(4096, 32768-start)
-        cpu.mem_write(B, bytes([0x40])+bytes([0x44])*2047)
-        put(C, "ii", start, 0)
-        call("audioDecodeRadio", A, B, count, 0, C, D, E)
-        assert cpu.mem_read(A, 2*count) == pack(f"{count}h", *map(radio_gain, range(start,start+count)))
-
-
-def radio_gain(v):
-    m = abs(v)
-    gain = m + m//2 if m <= 18000 else 27000 + (m-18000)//4
-    return -gain if v < 0 else gain
 
 
 def sound_channels():
@@ -1927,6 +1908,32 @@ def sector_visibility():
                     start = j + stride
 
 
+def world_display_lists():
+    local = random.Random(702)
+    for size in (1, 2, 255, 256, 257, 1023, 1024, 1025, 4096):
+        group = 4 if size <= 256 else 3 if size <= 1024 else 2
+        table = [local.getrandbits(32) for _ in range(size)]
+        put(A, f"{size}I", *table)
+        for count in (0, 1, 2, 3, 4, 5, 11, 4096):
+            indices = [local.randrange(size) for _ in range(count)]
+            if count:
+                indices[-1] = size-1
+            codes = [0]*((count+group-1)//group)
+            for k, index in enumerate(indices):
+                codes[k//group] |= index << ((k%group)*(32//group))
+            if codes:
+                put(A+size*4, f"{len(codes)}I", *codes)
+            put(B+count*4, "I", 0xdeadbeef)
+            assert call("worldExpandGx", B, A, count, size)
+            expected = [table[index] for index in indices]+[0xdeadbeef]
+            assert cpu.mem_read(B, 4*len(expected)) == pack(f"{len(expected)}I", *expected)
+        if size < (1 << (32//group)):
+            put(A+size*4, "I", size)
+            put(B, "I", 0xdeadbeef)
+            assert not call("worldExpandGx", B, A, 1, size)
+            assert cpu.mem_read(B, 4) == pack("I", 0xdeadbeef)
+
+
 def stream_submission():
     from unicorn import UC_HOOK_MEM_WRITE
 
@@ -2195,6 +2202,7 @@ if __name__ == "__main__":
     agent_perception()
     pedestrian_render()
     sector_visibility()
+    world_display_lists()
     stream_submission()
     ground_queries()
     sound_channels()

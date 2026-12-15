@@ -248,6 +248,30 @@ struct WorldTxd {
 	int16_t parent;          // txdp parent index, -1 = none
 	uint16_t pad;
 };
+// DGXL v2. Optional world display lists, indexed by DWLD model ID.
+// GxModel, textures, relocations, word dictionary, packed indices, checksum.
+// The decoded GX list includes its leading FIFO word count.
+constexpr uint32_t GX_MAGIC = DS_FOURCC('D','G','X','L');
+constexpr uint16_t GX_VERSION = 2;
+constexpr unsigned GX_MAX_BYTES = 16384;
+inline uint32_t gxChecksum(const uint32_t* words, unsigned count, uint32_t model) {
+	uint32_t value = GX_MAGIC ^ model;
+	for (unsigned i = 0; i < count; ++i) value = ((value << 5) | (value >> 27)) ^ words[i];
+	return value;
+}
+inline unsigned gxGroup(unsigned unique) { return unique <= 256 ? 4 : unique <= 1024 ? 3 : 2; }
+struct GxHeader { uint32_t magic; uint16_t version, models; uint32_t bytes; };
+struct GxEntry { uint32_t offset, nameHash; uint16_t bytes, txd; };
+struct GxModel {
+	int32_t center[3], radius;
+	uint16_t triangles, patches, words, unique;
+	uint8_t scale, hinge, textures, reserved;
+};
+struct GxTexture { char name[32]; uint16_t width, height; };
+struct GxPatch { uint16_t word; uint8_t texture, palette; };
+static_assert(sizeof(GxHeader)==12 && sizeof(GxEntry)==12 && sizeof(GxModel)==28 &&
+              sizeof(GxTexture)==36 && sizeof(GxPatch)==4);
+
 struct WorldSector {
 	uint32_t first;          // instance index
 	uint16_t count, pad;

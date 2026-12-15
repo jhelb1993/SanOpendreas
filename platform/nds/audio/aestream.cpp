@@ -14,7 +14,6 @@
 #include "audio/aesoundmanager.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
-#include "platform/fs.h"
 #include "platform/timing.h"
 
 namespace aestream {
@@ -27,16 +26,12 @@ static const char* const k_packs[] = {
 	"game:/audio/streams/ambience.dsst", "game:/audio/streams/aa.dsst",
 	"game:/audio/streams/cutscene.dsst", "game:/audio/streams/beats.dsst"
 };
-static const char* const k_radioPacks[] = { "ch", "co", "cr", "ds", "hc", "mh", "mr", "nj", "re", "rg", "tk" };
-static const uint16_t k_radioFirst[] = { 231, 365, 513, 827, 981, 1111, 1259, 1399, 1542, 1706, 1829, 1922 };
-static constexpr int BASE_PACKS = sizeof k_packs / sizeof k_packs[0];
-static constexpr int NUM_PACKS = BASE_PACKS + sizeof k_radioPacks / sizeof k_radioPacks[0];
+static constexpr int NUM_PACKS = sizeof k_packs / sizeof k_packs[0];
 
 struct Pack {
 	FILE* f;
 	ds::StreamTrack* tracks;
 	uint16_t n;
-	bool seekable;
 	bool tried;
 };
 static Pack s_packs[NUM_PACKS];
@@ -73,7 +68,7 @@ static uint64_t s_playedTicks;       // CPU ticks since then
 static uint32_t s_lastTick;
 static bool s_loop, s_on, s_frozen;
 static uint32_t s_ringOrigin;
-static bool s_cutscene, s_radio;
+static bool s_cutscene;
 static float s_volDb, s_freq = 1.0f, s_musicDb;
 static uint16_t s_hwVol;
 static Stats s_stats = { 0, 0, 0, ~0u };
@@ -85,20 +80,11 @@ static Pack* openPack(int i) {
 	Pack& p = s_packs[i];
 	if (p.tried) return p.f ? &p : nullptr;
 	p.tried = true;
-	char path[112];
-	const char* name = i < BASE_PACKS ? k_packs[i] : nullptr;
-	if (!name) {
-		const char* root = fs::radioRoot();
-		if (!root) return nullptr;
-		snprintf(path, sizeof path, "%s/%s.dsst", root, k_radioPacks[i - BASE_PACKS]);
-		name = path;
-	}
-	p.f = fopen(name, "rb");
+	p.f = fopen(k_packs[i], "rb");
 	ds::StreamPackHeader h;
 	if (p.f && fread(&h, sizeof h, 1, p.f) == 1 && h.magic == DS_FOURCC('D', 'S', 'S', 'T') &&
-	    h.numTracks <= 256 && h.version == (i < BASE_PACKS ? 1 : 2)) {
-		p.seekable = h.version == 2;
-		const unsigned stride = p.seekable ? sizeof(ds::StreamTrackSeek) : sizeof(ds::StreamTrack);
+	    h.numTracks <= 256 && h.version == 1) {
+		const unsigned stride = sizeof(ds::StreamTrack);
 		p.tracks = (ds::StreamTrack*)mem::alloc(h.numTracks * stride, mem::TAG_AUDIO);
 		if (p.tracks && fread(p.tracks, stride, h.numTracks, p.f) == h.numTracks) p.n = h.numTracks;
 	}
@@ -113,15 +99,10 @@ static Pack* openPack(int i) {
 
 static const ds::StreamTrack* findTrack(const Pack& p, uint32_t id) {
 	for (unsigned k = 0; k < p.n; k++) {
-		const ds::StreamTrack* t = p.seekable
-			? (const ds::StreamTrack*)((const ds::StreamTrackSeek*)p.tracks + k) : p.tracks + k;
+		const ds::StreamTrack* t = p.tracks + k;
 		if (t->trackId == id) return t;
 	}
 	return nullptr;
-}
-
-bool radioPack(int station) {
-	return (unsigned)station < sizeof k_radioPacks / sizeof k_radioPacks[0] && openPack(BASE_PACKS + station);
 }
 
 static uint32_t durationMs(Pack& p, uint32_t trackId) {
@@ -132,12 +113,8 @@ static uint32_t durationMs(Pack& p, uint32_t trackId) {
 	return (uint32_t)((uint64_t)h.numSamples * 1000 / h.sampleRate);
 }
 
-uint32_t radioDurationMs(int station, uint32_t trackId) {
-	return radioPack(station) ? durationMs(s_packs[BASE_PACKS + station], trackId) : 0;
-}
-
 uint32_t beatDurationMs(uint32_t trackId) {
-	Pack* pack = openPack(BASE_PACKS - 1);
+	Pack* pack = openPack(NUM_PACKS - 1);
 	return pack ? durationMs(*pack, trackId) : 0;
 }
 
@@ -159,8 +136,7 @@ static void restart(Decoder& d) {
 // Decodes n samples into out (IMA-ADPCM, the mixer's variant); past the end
 // it loops or writes silence. Runs a buffer's worth at a time with the
 // state in registers: ~16k samples/s is the whole cost of a stream.
-static void decode(Decoder& d, int16_t* out, uint32_t n, bool radio) {
-	const auto decodeChunk = radio ? audioDecodeRadio : audioDecodeIma;
+static void decode(Decoder& d, int16_t* out, uint32_t n) {
 	while (n) {
 		if (d.done >= d.numSamples) {
 			if (!s_loop) break;
@@ -176,7 +152,7 @@ static void decode(Decoder& d, int16_t* out, uint32_t n, bool radio) {
 		if (m > d.numSamples - d.done) m = d.numSamples - d.done;
 		const uint8_t* src = s_buf + s_bufPos;
 		int32_t state[] = {d.pred, d.idx};
-		decodeChunk(out, src, m, s_hi, state, k_step, k_index);
+		audioDecodeIma(out, src, m, s_hi, state, k_step, k_index);
 		d.pred = state[0];
 		d.idx = state[1];
 		const unsigned consumed = m + s_hi;
@@ -198,7 +174,7 @@ static void writeAhead(uint32_t upto) {
 		const uint32_t at = (s_written - s_ringOrigin) % RING_SAMPLES;
 		uint32_t n = upto - s_written;
 		if (n > RING_SAMPLES - at) n = RING_SAMPLES - at;
-		decode(s_dec, s_ring + at, n, s_radio);
+		decode(s_dec, s_ring + at, n);
 		DC_FlushRange(s_ring + at, n * 2);   // the mixer DMA reads RAM
 		s_written += n;
 		s_stats.decoded += n;
@@ -221,24 +197,14 @@ static unsigned hwHz() {
 	return hz < 1000 ? 1000 : hz > 65000 ? 65000 : hz;
 }
 
-bool play(uint32_t trackId, float volumeDb, bool loop, bool resume, uint32_t startMs) {
+bool play(uint32_t trackId, float volumeDb, bool loop, bool resume) {
 	if (!audio::enabled()) return false;
-	if (s_on && s_trackId == trackId && !startMs) return true;
+	if (s_on && s_trackId == trackId) return true;
 	stop();
 	if (!resume) s_haveSaved = false;
 	Pack* pack = nullptr;
 	const ds::StreamTrack* t = nullptr;
-	const bool radio = trackId >= k_radioFirst[0] && trackId < k_radioFirst[11] && trackId != 706 && trackId != 708;
-	int first = 0, last = BASE_PACKS;
-	if (radio) {
-		for (int i = 0; i < 11; i++)
-			if (trackId >= k_radioFirst[i] && trackId < k_radioFirst[i + 1]) {
-				first = BASE_PACKS + i;
-				last = first + 1;
-				break;
-			}
-	}
-	for (int i = first; i < last && !t; i++) {
+	for (int i = 0; i < NUM_PACKS && !t; i++) {
 		Pack* p = openPack(i);
 		if (p && (t = findTrack(*p, trackId))) pack = p;
 	}
@@ -265,26 +231,8 @@ bool play(uint32_t trackId, float volumeDb, bool loop, bool resume, uint32_t sta
 		s_dec.idx0 = adpcmHdr[2] > 88 ? 88 : adpcmHdr[2];
 		restart(s_dec);
 	}
-	if (startMs && pack->seekable) {
-		const auto* st = (const ds::StreamTrackSeek*)t;
-		uint32_t sample = (uint32_t)((uint64_t)startMs * h.sampleRate / 1000);
-		if (sample >= h.numSamples) sample = h.numSamples ? h.numSamples - 1 : 0;
-		const uint32_t ck = sample / 8192;
-		uint8_t state[4];
-		if (ck < st->seekCount && fseek(pack->f, st->seekOffset + ck * 4, SEEK_SET) == 0 &&
-		    fread(state, sizeof state, 1, pack->f) == 1) {
-			s_dec.done = ck * 8192;
-			s_dec.pred = (int16_t)(state[0] | state[1] << 8);
-			s_dec.idx = state[2] > 88 ? 88 : state[2];
-			seekTo(s_dec);
-			// Advance the IMA state without writing discarded PCM. A short
-			// read must not leave the old retry loop stuck on the same sample.
-			decode(s_dec, nullptr, sample - s_dec.done, false);
-		}
-	}
 	s_loop = loop;
 	s_cutscene = trackId == 706 || trackId == 708;
-	s_radio = radio;
 	s_rate = h.sampleRate;
 	s_volDb = volumeDb;
 	s_trackId = trackId;

@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include "audio/aepedaudio.h"
-#include "audio/aeradio.h"
 #include "audio/aeweaponaudio.h"
 #include "backend/math.h"
 #include "engine/clock.h"
@@ -1149,7 +1148,7 @@ static void updateMove(const input::State& in) {
 	const auto& controls = scm_host::rules().controls;
 
 	g.aiming = pd.target && !inAction && !g.inVehicle;
-	if (pd.nextWeaponJustDown && !dbg::opts.alwaysRadio) {
+	if (pd.nextWeaponJustDown) {
 		auto& groups = scm_host::vm().groups();
 		if (pd.target && groups.entries[0].size()) {
 			if (groups.toggleWait()) sfx::select_();
@@ -2549,9 +2548,8 @@ void update(bool control) {
 	const bool frozen = (scm_host::rules().playerRemoved || scm_host::rules().playerFrozen || scm_host::host().mountFor(1)) && s_carTask == CT_NONE;
 	if (frozen) control = false;
 	const auto& in = control ? input::get() : neutral;
-	pad::update(in, s_carTask == CT_DRIVE || dbg::opts.alwaysRadio);
+	pad::update(in, s_carTask == CT_DRIVE);
 	if (!control) pad::consumeEdges();
-	if ((s_carTask == CT_DRIVE || dbg::opts.alwaysRadio) && pad::raw().nextWeaponJustDown) aeradio::nextStation();
 	g.vehicleRequest = scm_host::rules().controls.enterExit && pad::get().enterExitJustDown;
 	// inVehicle stays false until a car exists to enter. Y is the edge the
 	// vehicle port will consume; pressing it on foot changes nothing else.

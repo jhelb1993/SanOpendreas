@@ -87,6 +87,7 @@ struct Stats {
 #ifdef GTASADS_DEBUG
 	uint32_t sectorUs, modelReadUs, modelSeekUs, modelDataUs, modelParseUs, texReadUs, texSeekUs, texDataUs;
 	uint32_t compileUs, startUs, uploadUs;
+	uint32_t bakedLists, bakedRejected;
 	uint16_t compileFailModel, compileFailReason;
 	uint32_t compileFailBytes;
 #endif

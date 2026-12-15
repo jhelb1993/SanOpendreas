@@ -1,9 +1,8 @@
 .syntax unified
 .arm
 
-// r3 retains the compressed byte for both samples. Apply any radio gain
-// only to the output, keeping the unmodified IMA predictor in r7.
-.macro sample radio
+// r3 retains the compressed byte for both samples.
+.macro sample
     add     ip, r5, r8, lsl #1
     ldrh    r10, [ip]
     and     ip, r9, #7
@@ -26,30 +25,15 @@
     movmi   r8, #0
     cmp     r8, #88
     movgt   r8, #88
-.if \radio
-    cmp     r7, #0
-    rsblt   r10, r7, #0
-    movge   r10, r7
-    ldr     r11, =18000
-    subs    ip, r10, r11
-    addle   r10, r10, r10, lsr #1
-    addgt   r10, r11, r11, lsr #1
-    addgt   r10, r10, ip, lsr #2
-    cmp     r7, #0
-    rsblt   r10, r10, #0
-    strh    r10, [r0], #2
-.else
     cmp     r0, #0
     strhne  r7, [r0], #2
-.endif
 .endm
 
-.macro decoder name, radio
-.section .text.\name,"ax",%progbits
+.section .text.audioDecodeIma,"ax",%progbits
 .balign 4
-.global \name
-.type \name,%function
-\name:
+.global audioDecodeIma
+.type audioDecodeIma,%function
+audioDecodeIma:
     cmp     r2, #0
     bxeq    lr
     push    {r4-r11,lr}
@@ -65,23 +49,19 @@
 1:
     ldrb    r3, [r1], #1
     and     r9, r3, #15
-    sample  \radio
+    sample
     subs    r2, r2, #1
     beq     3f
 2:
     mov     r9, r3, lsr #4
-    sample  \radio
+    sample
     subs    r2, r2, #1
     bne     1b
 3:
     stmia   r4, {r7,r8}
     pop     {r4-r11,pc}
-.size \name, .-\name
+.size audioDecodeIma, .-audioDecodeIma
 .ltorg
-.endm
-
-decoder audioDecodeIma, 0
-decoder audioDecodeRadio, 1
 
 // CAESoundManager: gather eligible slots (max 32) in original order.
 // Convert the finite dB value to signed sixteenths, truncating toward zero.

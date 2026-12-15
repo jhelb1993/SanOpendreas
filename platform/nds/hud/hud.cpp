@@ -30,7 +30,6 @@ void asmTest(int f);
 #include "audio/audiozones.h"
 #include "audio/aehardware.h"
 #include "audio/audioengine.h"
-#include "audio/aeradio.h"
 #include "game/cj.h"
 #include "game/scriptanim.h"
 #include "game/collision.h"
@@ -685,31 +684,6 @@ static void dbguiTest(int f) {
 		fprintf(out, "== view %d hud %luus\n", k, (unsigned long)timing::sectionUs(timing::SEC_HUD));
 		dbgui::debugDump(out);
 	}
-}
-#endif
-
-#if defined(GTASADS_DEBUG) && defined(GTASADS_RADIOTEST)
-static void radioTest(int f) {
-	static FILE* out;
-	if (f == 600) {
-		player::respawn();
-		dbg::opts.alwaysRadio = true;
-		out = fopen("fat:/gtasads_radiotest.txt", "w");
-	}
-	if (f == 700 || f == 800) input::debugHold(KEY_L | (f == 800 ? KEY_UP : 0));
-	if (f == 703) input::debugHold(0);
-	if (f == 803) input::debugHold(KEY_UP);
-	if (f == 830) input::debugHold(0);
-	if (f == 850) dbg::opts.alwaysRadio = false;
-	if (f == 710) aehw::captureStart(32768, 16384);
-	if (f == 870 && !aehw::captureBusy()) aehw::captureSave("fat:/gtasads_radio.wav");
-	if (out && f >= 620 && f <= 900 && f % 20 == 0) {
-		char ab[320];
-		audio::statsLine(ab, sizeof ab);
-		fprintf(out, "%d car=%d station=%d fps=%lu %s\n", f, player::vehicleId(), aeradio::station(),
-		        (unsigned long)timing::fps(), ab);
-	}
-	if (f == 901 && out) { fclose(out); out = nullptr; }
 }
 #endif
 
@@ -4084,9 +4058,6 @@ void draw() {
 #ifdef GTASADS_VEHTEST
 			vehTest(s_gameFrames);
 #endif
-#ifdef GTASADS_RADIOTEST
-			radioTest(s_gameFrames);
-#endif
 #ifdef GTASADS_VEHSPAWNTEST
 			vehSpawnTest(s_gameFrames);
 #endif
@@ -4297,6 +4268,7 @@ void draw() {
 				        (unsigned long)ws.budgetPops,
 				        (unsigned long)ws.uploads, ws.polysBefore, ws.polysAfter,
 				        (unsigned long)ws.updateUs, (unsigned long)ws.drawUs, (unsigned long)ws.scanUs);
+				fprintf(f, "gx: baked=%lu rejected=%lu\n", (unsigned long)ws.bakedLists, (unsigned long)ws.bakedRejected);
 				const col::Stats& cs = col::stats();
 				fprintf(f, "col: models=%u bytes=%luK near=%u wants=%u miss=%u loads=%lu upd=%uus query=%uus push=%uus "
 				        "ftests=%lu dbgfaces=%u pos=%.2f,%.2f,%.2f viewz=%.2f camdist=%.2f\n",

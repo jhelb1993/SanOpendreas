@@ -41,6 +41,9 @@ ROM := $(if $(ROM_OUT),$(ROM_OUT),build/$(if $(filter rom,$(STORAGE)),fat-,)gtas
 SOURCE ?= game
 ASSET_OUT ?= nitrofs
 HOST_EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
+HOST_CXX ?= c++
+GX_BAKER := build/world_gx$(HOST_EXE)
+GX_BUDGET := $(shell awk '$$1 == "budget_mb" { print $$3; exit }' resources.toml)
 WASM_IMAGE ?= emscripten/emsdk@sha256:644883f58ca15c38c8be59b3a727ba0eff347729bc31d50a3348a6c9ed92bc07
 WASM_SOURCES := $(wildcard tools/portable/*.c tools/portable/*.h tools/portable/vendor/*) tools/portable/Makefile
 ASSET_DEPS := web/resources.json resources.toml tools/portable/Makefile $(WASM_SOURCES)
@@ -58,10 +61,20 @@ web/assets.mjs web/assets.wasm &: $(WASM_SOURCES)
 	$(call build_wasm,$(if $(wildcard web/assets.wasm),,-B))
 web/resources.json: resources.toml tools/portable/asset_manifest.c
 	@$(MAKE) -f tools/portable/Makefile web/resources.json
+$(GX_BAKER): tools/world_gx.cpp platform/nds/assets/ds_formats.h
+	@mkdir -p build
+	$(HOST_CXX) -std=c++17 -O2 -Wall -Wextra -I. $< -o $@
+.PHONY: world-gx
+world-gx: $(GX_BAKER)
+	$(GX_BAKER) "$(ASSET_OUT)" $(GX_BUDGET)
 ifeq ($(ASSETS),0)
 nitrofs/.stamp:
 	@mkdir -p nitrofs && touch $@
 else
+nitrofs/data/world.dgx: nitrofs/.stamp $(GX_BAKER) $(wildcard nitrofs/data/world.dwld nitrofs/models/gta3.dspk nitrofs/models/gta_int.dspk)
+	$(GX_BAKER) nitrofs $(GX_BUDGET)
+NITRO_FILES += nitrofs/data/world.dgx
+stage-sd: nitrofs/data/world.dgx
 nitrofs/.stamp: $(ASSET_DEPS)
 	@$(MAKE) -f tools/portable/Makefile build/asset_build$(HOST_EXE)
 	build/asset_build$(HOST_EXE) --source "$(SOURCE)" --output nitrofs
@@ -81,9 +94,10 @@ build-sd-dsi:
 	@$(MAKE) -f Makefile.blocksds --no-print-directory MODE=dsi STORAGE=sd single
 build-quick:
 	@$(MAKE) -f Makefile.blocksds --no-print-directory QUICKTEST=1 build
-assets:
+assets: $(GX_BAKER)
 	@$(MAKE) -f tools/portable/Makefile web/resources.json build/asset_build$(HOST_EXE)
 	build/asset_build$(HOST_EXE) --source "$(SOURCE)" --output "$(ASSET_OUT)"
+	$(GX_BAKER) "$(ASSET_OUT)" $(GX_BUDGET)
 sync:
 	@if [ "$(SOURCE)" = "game" ]; then echo 'Use make sync SOURCE="/path/to/GTA San Andreas"' >&2; exit 1; fi
 	@$(MAKE) -f tools/portable/Makefile web/resources.json build/asset_build$(HOST_EXE)
@@ -100,7 +114,6 @@ package-sd:
 stage-sd: nitrofs/.stamp
 	@mkdir -p build/gtasads
 	@cp -au nitrofs/. build/gtasads/
-	@if test -d build/radio/gtasads/audio/streams; then cp -au build/radio/gtasads/. build/gtasads/; fi
 sdcard: build-sd-ds build-sd-dsi stage-sd
 sd: sdcard
 dldi: build-sd-ds build-sd-dsi

@@ -10,7 +10,6 @@
 #include "assets/texture.h"
 #include "assets/txdfile.h"
 #include "audio/audioengine.h"
-#include "audio/aeradio.h"
 #include "game/text/font.h"
 #include "game/text/gxt.h"
 #include "game/hud/hudfont.h"
@@ -35,6 +34,7 @@
 // DS-only labels have no entries in the original GXT.
 static const GxtChar* menuText(const char* key) {
 	const bool spanish = FrontEndMenuManager.m_nPrefsLanguage == eLanguage::SPANISH;
+	if (!strcmp(key, "DS_MUS")) return (const GxtChar*)(spanish ? "Volumen de musica" : "Music Volume");
 	if (!strcmp(key, "DS_STOR")) return (const GxtChar*)(spanish ? "Modo historia" : "Story Mode");
 	if (!strcmp(key, "DS_YOLO")) return (const GxtChar*)(spanish ? "Modo YOLO" : "YOLO Mode");
 	if (!strcmp(key, "DS_PERF")) return (const GxtChar*)(spanish ? "Rendimiento" : "Performancesettings");
@@ -70,7 +70,7 @@ static constexpr auto sliderSelect = { MENU_ACTION_BRIGHTNESS, MENU_ACTION_RADIO
 	MENU_ACTION_TOUCH_SENS };
 static constexpr auto specialScreens = { SCREEN_AUDIO_SETTINGS, SCREEN_DISPLAY_SETTINGS, SCREEN_CONTROLLER_SETUP };
 static constexpr auto specialMenuActions = { MENU_ACTION_BACK, MENU_ACTION_MENU, MENU_ACTION_BRIGHTNESS,
-	MENU_ACTION_RADIO_VOL, MENU_ACTION_SFX_VOL, MENU_ACTION_RADIO_STATION, MENU_ACTION_TOUCH_SENS };
+	MENU_ACTION_RADIO_VOL, MENU_ACTION_SFX_VOL, MENU_ACTION_TOUCH_SENS };
 
 template<class C, class T>
 static bool contains(const C& v, const T& x) {
@@ -309,19 +309,6 @@ void CMenuManager::switchToNewScreen(eMenuScreen screen) {
 	}
 }
 
-void CMenuManager::scrollRadioStations(int8_t n) {
-	m_nRadioStation += n;
-	if (m_nRadioStation <= 0) m_nRadioStation = 12;
-	if (m_nRadioStation > 12) m_nRadioStation = 1;
-	aeradio::selectStation(m_nRadioStation);
-}
-
-bool CMenuManager::radioPreviewActive() const {
-	if (!m_bMenuActive || m_bMainMenuSwitch || m_nCurrentScreen != SCREEN_AUDIO_SETTINGS) return false;
-	const auto action = aScreens[m_nCurrentScreen].m_aItems[m_nCurrentScreenItem].m_nActionType;
-	return action == MENU_ACTION_RADIO_VOL || action == MENU_ACTION_RADIO_STATION;
-}
-
 void CMenuManager::setLanguage(eLanguage l) {
 	m_nPrefsLanguage = l;
 	TheText.load(l == eLanguage::SPANISH ? "game:/text/spanish.gxt" : "game:/text/american.gxt");
@@ -453,7 +440,7 @@ void CMenuManager::processUserInput(bool down, bool up, bool enter, bool back, i
 		checkSliderMovement(lr);
 		if (act == MENU_ACTION_SFX_VOL) sfx::noiseTest();
 	}
-	if (back && m_RadioAvailable) {
+	if (back) {
 		sfx::back();
 		switchToNewScreen(SCREEN_GO_BACK);
 	}
@@ -467,7 +454,7 @@ void CMenuManager::checkSliderMovement(int8_t lr) {
 		video::setScreenBrightness(m_PrefsBrightness);
 		break;
 	case MENU_ACTION_RADIO_VOL:
-		m_nRadioVolume = std::clamp<int8_t>(4 * lr + m_nRadioVolume, 0, 64);
+		m_nMusicVolume = std::clamp<int8_t>(4 * lr + m_nMusicVolume, 0, 64);
 		break;
 	case MENU_ACTION_SFX_VOL:
 		m_nSfxVolume = std::clamp<int8_t>(4 * lr + m_nSfxVolume, 0, 64);
@@ -568,9 +555,6 @@ void CMenuManager::processMenuOptions(int8_t lr, bool& cancel, bool accept) {
 	case MENU_ACTION_SUBTITLES: m_bShowSubtitles ^= true; return;
 	case MENU_ACTION_WIDESCREEN: m_bWidescreenOn ^= true; return;
 	case MENU_ACTION_FRAME_LIMITER: m_bPrefsFrameLimiter ^= true; return;
-	case MENU_ACTION_RADIO_EQ: m_bRadioEq ^= true; return;
-	case MENU_ACTION_RADIO_RETUNE: m_bRadioAutoSelect ^= true; return;
-	case MENU_ACTION_RADIO_STATION: scrollRadioStations(lr); return;
 	case MENU_ACTION_SHOW_LEGEND:
 		m_bMapLegend ^= true;
 		chud::invalidate();
@@ -604,8 +588,6 @@ void CMenuManager::processMenuOptions(int8_t lr, bool& cancel, bool accept) {
 	case MENU_ACTION_CONTROLS_JOY_INVERT_Y2: m_bInvertPadY2 ^= true; return;
 	case MENU_ACTION_CONTROLS_JOY_SWAP_AXIS1: m_bSwapPadAxis1 ^= true; return;
 	case MENU_ACTION_CONTROLS_JOY_SWAP_AXIS2: m_bSwapPadAxis2 ^= true; return;
-	case MENU_ACTION_USER_TRACKS_PLAY_MODE: m_RadioMode = (m_RadioMode + lr + 3) % 3; return;
-	case MENU_ACTION_USER_TRACKS_AUTO_SCAN: m_bTracksAutoScan ^= true; return;
 	case MENU_ACTION_STORE_PHOTOS: m_bSavePhotos ^= true; return;
 	case MENU_ACTION_LANG_ENGLISH: setLanguage(eLanguage::AMERICAN); return;
 	case MENU_ACTION_LANG_SPANISH: setLanguage(eLanguage::SPANISH); return;
@@ -909,8 +891,6 @@ void CMenuManager::drawDsMenus() {
 		case MENU_ACTION_FLAMES: value = onOff(particles::flames); break;
 		case MENU_ACTION_SUBTITLES: value = onOff(m_bShowSubtitles); break;
 		case MENU_ACTION_WIDESCREEN: value = onOff(m_bWidescreenOn); break;
-		case MENU_ACTION_RADIO_EQ: value = onOff(m_bRadioEq); break;
-		case MENU_ACTION_RADIO_RETUNE: value = onOff(m_bRadioAutoSelect); break;
 		case MENU_ACTION_SHOW_LEGEND: value = onOff(m_bMapLegend); break;
 		case MENU_ACTION_CAMERA_FOLLOW: value = onOff(m_cameraFollowDpad); break;
 		case MENU_ACTION_HUD_MODE: value = onOff(m_bHudOn); break;
@@ -924,7 +904,6 @@ void CMenuManager::drawDsMenus() {
 		case MENU_ACTION_CONTROLS_MOUSE_INVERT_Y: value = onOff(m_bInvertMouseY); break;
 		case MENU_ACTION_MOUSE_STEERING: value = onOff(m_bEnableMouseSteering); break;
 		case MENU_ACTION_MOUSE_FLY: value = onOff(m_bEnableMouseFlying); break;
-		case MENU_ACTION_USER_TRACKS_AUTO_SCAN: value = onOff(m_bTracksAutoScan); break;
 		case MENU_ACTION_STORE_PHOTOS: value = onOff(m_bSavePhotos); break;
 		case MENU_ACTION_RADAR_MODE: value = TheText.get(m_nRadarMode == eRadarMode::RADAR_MODE_MAPS_AND_BLIPS ? "FED_RDM"
 			: m_nRadarMode == eRadarMode::RADAR_MODE_BLIPS_ONLY ? "FED_RDB" : "FEM_OFF"); break;
@@ -932,7 +911,7 @@ void CMenuManager::drawDsMenus() {
 			snprintf(number, sizeof number, "< %d >", (int)m_nSfxVolume * 100 / 64);
 			value = (const GxtChar*)number; break;
 		case MENU_ACTION_RADIO_VOL:
-			snprintf(number, sizeof number, "< %d >", (int)m_nRadioVolume * 100 / 64);
+			snprintf(number, sizeof number, "< %d >", (int)m_nMusicVolume * 100 / 64);
 			value = (const GxtChar*)number; break;
 		case MENU_ACTION_BRIGHTNESS:
 			snprintf(number, sizeof number, "< %ld >", (long)m_PrefsBrightness);
@@ -950,17 +929,10 @@ void CMenuManager::drawDsMenus() {
 			m_nPrefsFxQuality == 1 ? "FED_FXM" : m_nPrefsFxQuality == 2 ? "FED_FXH" : "FED_FXV"); break;
 		case MENU_ACTION_RESOLUTION: value = (const GxtChar*)"256x192"; break;
 		case MENU_ACTION_CONTROL_TYPE: value = TheText.get(m_ControlMethod == eController::JOYPAD ? "FET_CCN" : "FET_SCN"); break;
-		case MENU_ACTION_RADIO_STATION: value = getRadioStationName(); break;
 		case MENU_ACTION_ANTIALIASING:
 			snprintf(number, sizeof number, "%d", (int)m_nDisplayAntialiasing - 1);
 			value = m_nDisplayAntialiasing <= 1 ? TheText.get("FEM_OFF") : (const GxtChar*)number;
 			break;
-		case MENU_ACTION_USER_TRACKS_PLAY_MODE: {
-			char key[16];
-			snprintf(key, sizeof key, "FEA_PR%d", m_RadioMode + 1);
-			value = TheText.get(key);
-			break;
-		}
 		default: break;
 		}
 		static char s_slotBuf[40];
@@ -1127,8 +1099,6 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		case MENU_ACTION_FLAMES: rightText = onOff(particles::flames); break;
 		case MENU_ACTION_SUBTITLES: rightText = onOff(m_bShowSubtitles); break;
 		case MENU_ACTION_WIDESCREEN: rightText = onOff(m_bWidescreenOn); break;
-		case MENU_ACTION_RADIO_EQ: rightText = onOff(m_bRadioEq); break;
-		case MENU_ACTION_RADIO_RETUNE: rightText = onOff(m_bRadioAutoSelect); break;
 		case MENU_ACTION_SHOW_LEGEND: rightText = onOff(m_bMapLegend); break;
 		case MENU_ACTION_HUD_MODE: rightText = onOff(m_bHudOn); break;
 		case MENU_ACTION_CONTROLS_JOY_INVERT_X: rightText = onOff(m_bInvertPadX1); break;
@@ -1137,7 +1107,6 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		case MENU_ACTION_CONTROLS_JOY_INVERT_Y2: rightText = onOff(m_bInvertPadY2); break;
 		case MENU_ACTION_CONTROLS_JOY_SWAP_AXIS1: rightText = onOff(m_bSwapPadAxis1); break;
 		case MENU_ACTION_CONTROLS_JOY_SWAP_AXIS2: rightText = onOff(m_bSwapPadAxis2); break;
-		case MENU_ACTION_USER_TRACKS_AUTO_SCAN: rightText = onOff(m_bTracksAutoScan); break;
 		case MENU_ACTION_STORE_PHOTOS: rightText = onOff(m_bSavePhotos); break;
 		case MENU_ACTION_MIP_MAPPING: rightText = onOff(m_bPrefsMipMapping); break;
 		case MENU_ACTION_CONTROLS_MOUSE_INVERT_Y: rightText = onOff(m_bInvertMouseY); break;
@@ -1165,13 +1134,6 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		case MENU_ACTION_CONTROL_TYPE:
 			rightText = TheText.get(m_ControlMethod == eController::JOYPAD ? "FET_CCN" : "FET_SCN");
 			break;
-		case MENU_ACTION_USER_TRACKS_PLAY_MODE: {
-			char key[16];
-			snprintf(key, sizeof key, "FEA_PR%d", m_RadioMode + 1);
-			rightText = TheText.get(key);
-			break;
-		}
-		case MENU_ACTION_RADIO_STATION: rightText = getRadioStationName(); break;
 		default: break;
 		}
 
@@ -1215,7 +1177,7 @@ void CMenuManager::drawStandardMenus(bool drawTitle) {
 		};
 		switch (item.m_nActionType) {
 		case MENU_ACTION_BRIGHTNESS: slider(m_PrefsBrightness / 384.0f, 0); break;
-		case MENU_ACTION_RADIO_VOL: slider(m_nRadioVolume / 64.0f, 30); break;
+		case MENU_ACTION_RADIO_VOL: slider(m_nMusicVolume / 64.0f, 30); break;
 		case MENU_ACTION_SFX_VOL: slider(m_nSfxVolume / 64.0f, 0); break;
 		case MENU_ACTION_DRAW_DIST: slider((m_fDrawDistance - 0.925f) / 0.875f, 0); break;
 		case MENU_ACTION_MOUSE_SENS: slider(m_fMouseSens / 0.005f, 0); break;
@@ -1236,19 +1198,4 @@ int32_t CMenuManager::displaySlider(float x, float y, float h1, float h2, float 
 		sprite::rect({ bx, y + bh, bx + spacing, y }, c);
 	}
 	return lastX;
-}
-
-const GxtChar* CMenuManager::getRadioStationName() const {
-	static const char* keys[] = { "AA", "FEA_RSS" };
-	static const struct { const char* key; } names[] = {
-		{ "FEA_RSS" }
-	};
-	static const char* station[] = {
-		"Playback FM", "K-Rose", "K-DST", "Bounce FM", "SF-UR", "Radio Los Santos", "Radio X",
-		"CSR 103.9", "K-Jah West", "Master Sounds 98.3", "WCTR", "RADIO OFF"
-	};
-	(void)keys; (void)names;
-	if (m_nRadioStation >= 1 && m_nRadioStation <= 12)
-		return (const GxtChar*)station[m_nRadioStation - 1];
-	return TheText.get("FEM_OFF");
 }

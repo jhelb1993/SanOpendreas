@@ -18,23 +18,20 @@ public:
 	bool m_bMapLoaded = true;     // original sets it at initialise; enables text + highlight
 	bool m_bMainMenuSwitch = true; // title menu vs pause menu
 	bool m_bTexturesLoaded = false;
-	bool m_RadioAvailable = true;
 	int8_t m_nCurrentScreen = SCREEN_INITIAL;
 	int8_t m_nPrevScreen = SCREEN_NONE;
 	int8_t m_nCurrentScreenItem = 0;
 	uint8_t m_nNumberOfMenuOptions = 0;
 	int8_t m_SelectedSlot = 0;
-	int8_t m_nRadioStation = 1;
-	int8_t m_nRadioVolume = 40, m_nSfxVolume = 40;
-	int8_t m_RadioMode = 0;
+	int8_t m_nMusicVolume = 40, m_nSfxVolume = 40;
 	int32_t m_PrefsBrightness = 0;
 	float m_fDrawDistance = 1.2f;
 	bool m_bPrefsFrameLimiter = true, m_bShowSubtitles = true, m_bWidescreenOn = false;
 	FrameSkip::Mode m_frameSkip = FrameSkip::Off;
 	bool m_cameraFollowDpad = true;
 	float m_touchSensitivity = 1.0f;
-	bool m_bRadioEq = true, m_bRadioAutoSelect = true, m_bMapLegend = false, m_bHudOn = true;
-	bool m_bPrefsMipMapping = true, m_bTracksAutoScan = false, m_bSavePhotos = false;
+	bool m_bMapLegend = false, m_bHudOn = true;
+	bool m_bPrefsMipMapping = true, m_bSavePhotos = false;
 	bool m_bInvertPadX1 = false, m_bInvertPadY1 = false, m_bInvertPadX2 = false, m_bInvertPadY2 = false;
 	bool m_bSwapPadAxis1 = false, m_bSwapPadAxis2 = false;
 	bool m_bInvertMouseY = false, m_bEnableMouseSteering = false, m_bEnableMouseFlying = false;
@@ -65,8 +62,6 @@ public:
 	void processUserInput(bool down, bool up, bool enter, bool back, int8_t lr);
 	void processMenuOptions(int8_t lr, bool& cancel, bool accept);
 	void checkSliderMovement(int8_t lr);
-	void scrollRadioStations(int8_t n);
-	bool radioPreviewActive() const;
 	void startNewGame();
 
 private:
@@ -86,7 +81,6 @@ private:
 	bool m_mapFull = false, m_mapTouch = false;
 	int16_t m_touchX = 0, m_touchY = 0;
 	int32_t displaySlider(float x, float y, float h1, float h2, float len, float value, int32_t spacing);
-	const GxtChar* getRadioStationName() const;
 	void setLanguage(eLanguage l);
 };
 

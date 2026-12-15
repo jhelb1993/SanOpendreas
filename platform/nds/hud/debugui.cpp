@@ -647,16 +647,6 @@ static void cheatsVehicles() {
 		if (button(r, c, "tyres") && v) { veh::burstTyre(cur, -1); scm_host::vm().recordVehicleCheat(); }
 		if (button(r, c, "remove all")) { veh::removeAll(); s_lastCar = -1; scm_host::vm().recordVehicleCheat(); }
 	}
-	if ((r = item()) >= 0) {
-		line(r, "Always radio");
-		toggle(r, 20, dbg::opts.alwaysRadio);
-	}
-	if ((r = item()) >= 0) {
-		line(r, "Radio station %2d", FrontEndMenuManager.m_nRadioStation);
-		c = 23;
-		if (button(r, c, "<")) FrontEndMenuManager.scrollRadioStations(-1);
-		if (button(r, c, ">")) FrontEndMenuManager.scrollRadioStations(1);
-	}
 }
 
 static void cheatsPeds() {

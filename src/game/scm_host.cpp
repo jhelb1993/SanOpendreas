@@ -11,7 +11,6 @@
 #include "audio/audioengine.h"
 #include "audio/aestream.h"
 #include "audio/audiozones.h"
-#include "audio/aeradio.h"
 #include "game/animstore.h"
 #include "game/zones.h"
 #include "game/cj.h"
@@ -4002,11 +4001,10 @@ public:
 		entryexits::setScriptEnabled(name, enable);
 	}
 	void setIntStat(int statId, int value) override {
-		if (statId==326) aeradio::setFavourite(value);
-		else if (statId >= 0 && statId < MAX_INT_STATS) s_intStats[statId] = value;
+		if (statId==326 && unsigned(value)>=11) value=0;
+		if (statId >= 0 && statId < MAX_INT_STATS) s_intStats[statId] = value;
 	}
 	int getIntStat(int statId) override {
-		if (statId==326) return aeradio::favourite();
 		return statId >= 0 && statId < MAX_INT_STATS ? s_intStats[statId] : 0;
 	}
 	void setFloatStat(int statId, float value) override {
@@ -4202,12 +4200,12 @@ public:
 	bool doesBlipExist(int h) override { return radar::script().get(h) != nullptr; }
 	void removeBlip(int h) override { radar::script().remove(h); }
 	int radioChannel() override {
-		int station=aeradio::station();
+		int station=12;
 		if (player::driving()) {
 			const auto* v=veh::get(player::vehicleId());
 			if (v && v->radioStation) station=v->radioStation;
 		}
-		return station>=1 && station<aeradio::OFF ? station-1 : 12;
+		return station>=1 && station<12 ? station-1 : 12;
 	}
 	void switchAudioZone(const char* name,bool on) override {
 		audiozones::switchZone(name,on);
@@ -4219,7 +4217,9 @@ public:
 		return aesound::levelAt(ax,ay,az,x,y,z);
 	}
 	void setRadioChannel(int channel) override {
-		if (player::driving()) aeradio::selectScriptChannel(channel);
+		// Keep SCM station readback per vehicle without starting an audio stream.
+		if (!player::driving() || unsigned(channel)>12) return;
+		if (auto* v=veh::get(player::vehicleId())) v->radioStation=channel<11 ? channel+1 : 12;
 	}
 	void loadSceneInDirection(float x, float y, float, float heading) override {
 		world::requestScene(x, y, heading);
@@ -4301,7 +4301,6 @@ static void clearRuntime() {
 	s_generatorCheck = timing::vblanks();
 	for (auto& g:s_carGens) g={};
 	audiozones::reset();
-	aeradio::setFavourite(-1);
 	memset(s_intStats, 0, sizeof s_intStats);
 	memset(s_floatStats, 0, sizeof s_floatStats);
 	s_text[0] = '\0';

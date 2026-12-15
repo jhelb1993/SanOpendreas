@@ -181,7 +181,7 @@ not the shared world contract; world loading/rendering still need separation.
 | `game/loadscreen.*` | CLoadingScreen + resumable init jobs |
 | `game/zones.*` | info.zon -> zone GXT names |
 | `game/sfx.*`, `game/intro.*` | frontend audio entity (menu beeps, whoosh, loading tune) on `src/audio`; DVID movie player |
-| `audio/` | audio engine (section 8b): hardware channels, bank/sound cache, sound manager, stream channel, ped / weapon / weather / vehicle entities, ambience tracks, SD radio, audio zones |
+| `audio/` | audio engine (section 8b): hardware channels, bank/sound cache, sound manager, stream channel, ped / weapon / weather / vehicle entities, ambience tracks, audio zones |
 | `game/menu/` | CMenuManager port (PC screens table minus Quit in title/pause) |
 | `game/text/` | CText (GXT), CFont |
 | `platform/nds/game/hud/` | CHud/CRadar ports on a CPU framebuffer (`subfb`), `hudtex`, `hudfont` |
@@ -1213,7 +1213,7 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   Followers walk in pairs behind CJ or a resident NPC leader. Animations, explicit
   walks, waits and reactions take priority. On foot with a group, hold R
   and tap L to toggle wait/follow. 0x0A20 and 0x0A31 lock this order.
-  0x07CB controls whether a member listens. Always Radio reserves L.
+  0x07CB controls whether a member listens.
 - Group members within 18 m can board a stopped car or monster truck driven
   by CJ or a seated script leader. 0x0940 gates vehicle following separately
   from walking. Street cars borrow a free script handle without changing
@@ -1767,7 +1767,7 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   0A44 lets them print or clear help. 0494 reads the raw D-pad as the left
   stick and maps touch around (128, 96) to the right stick, with down positive.
   STORE_CLOCK and RESTORE_CLOCK preserve the calendar, weekday and seconds
-  without rewinding the elapsed game minutes used for radio playback.
+  without rewinding the elapsed game minutes used for pickup timers.
 - `sd:/gtasads_missions.dat` (autosave slot 0) and `sd:/gtasads_slot1.dat`..`gtasads_slot8.dat`
   (pause-menu slots 1..8) store a CRC32-checksummed version-7 snapshot (mission progress, haircut,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
@@ -2107,7 +2107,7 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   It reuses the normal time, detail, frustum and LOD filters. Visible requests
   run first. With over 850 us left in the streaming budget, the predictor can
   look up one model or read up to 4 KiB from an existing prediction. A single
-  DMDL of at most 24 KiB can occupy the scratch tail. It takes no world slot,
+  DMDL or cached GX record of at most 24 KiB can occupy the scratch tail. It takes no world slot,
   texture VRAM or list space until the regular queue requests the model.
   On a hit the slot takes ownership and resumes reading from the cached byte
   count. Predictions expire on stop,
@@ -2152,8 +2152,8 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   Prediction yields to missing collision, temporary ground, and slow frames.
   A repeated frame can advance an existing prediction. New predictions use
   a fresh draw and favour the travel direction beyond 12 m of lead.
-  `startLoad` allocates
-  the DMDL buffer in STREAM, then reads at most two 16 KiB chunks per update in nearest-visible
+  `startLoad` allocates the source in STREAM or the scratch tail for a cached list or a priority road,
+  then reads at most two 16 KiB chunks per update in nearest-visible
   order (READING -> LOADING); a finished read is parsed in that frame only if the budget allows,
   otherwise it stays pending for the next update. Parsing starts with the highest-priority
   completed read. It then queues textures, found in the model TXD
@@ -2168,7 +2168,27 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   banks to LCD during the copy, the 3D engine starts the next frame at ~214; the rest waits a
   vblank), evicting unreferenced textures LRU over `WORLD_TEX_VRAM` (or stale model slots when
   all texture entries are referenced), and records
-  TEXIMAGE_PARAM (+repeat) / PLTT_BASE. Once all textures are in, `compile()` builds one GX list.
+  TEXIMAGE_PARAM (+repeat) / PLTT_BASE. Once all textures are in, `compile()` builds one GX list
+  or `prepareGx()` expands a precomputed one.
+- **Offline display lists**. Native Make builds run the C++17 post-pass in `tools/world_gx.cpp`
+  after the normal converters. `make -j4 world-gx` regenerates just `data/world.dgx` in
+  `ASSET_OUT` (default `nitrofs`). Regenerate it whenever the DWLD or model packs change.
+  The standalone asset CLI and browser can still supply a complete game without this file.
+  `ASSETS=0` uses the existing files. The post-pass keeps 2 MiB below the asset cap and
+  considers frequently placed exterior models first. Skinned meshes, unresolved textures,
+  more than 12 textures, and records or expanded lists over 16 KiB use the DMDL path.
+  The host computes frame transforms, bounds, triangle strips, UV repeat origins, lighting
+  colours and GX commands. Time-of-day lighting and texture placement remain dynamic.
+  DGXL v2 has a 12-byte disk index entry per DWLD model. Each record stores bounds,
+  scale, door flag, triangle count, texture names and dimensions, patch offsets, a local
+  dictionary of FIFO words, packed indices and a model-seeded checksum. Each packed word
+  contains four 8-bit, three 10-bit or two 16-bit indices, depending on dictionary size.
+  `worldExpandGx` in `world_gx.S` checks indices and expands directly into the resident list
+  or uses the existing scratch and segmented DMA path. The loader patches texture and palette
+  addresses after upload. Missing entries use DMDL. A bad record disables new cache lookups
+  for the session and releases the failed slot for retry. The DEBUG HUD marker reports
+  completed and rejected cached lists. Run `python tools/tests/world_gx_check.py nitrofs`
+  to decode each cached list and compare its triangles with the source DMDLs.
 - World model slots use 72 bytes each. File offsets, size, read progress
   and texture dictionary ID share storage with the bounds computed after
   parsing or the retry threshold after failure. The DS table uses 13,824
@@ -3090,7 +3110,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   decoded from fronten2.txd only at boot and released on game start; pause forces
   the bottom screen to GAME mode (SELECT is disabled until the menu closes).
 - DS settings only expose D-pad camera follow and touch-look sensitivity in Controls
-  (joypad buttons are fixed), radio/SFX volume plus station selection in Audio,
+  (joypad buttons are fixed), music and SFX volume in Audio,
   software screen brightness, minimap legend and subtitles in Display, and
   a session-wide Sounds switch in Performancesettings. Obsolete PC
   settings screens keep empty enum slots to preserve frontend screen IDs. Brightness
@@ -3216,7 +3236,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   for installations predating the marker files.
 - **Mission beats** (0952–0955, 0991) map 14 script IDs to ten tracks in
   `beats.dsst` (175–184). PRELOAD reads directory and duration, PLAY primes the
-  shared stream and suspends radio and ambience until completion. Status goes
+  shared stream and suspends ambience until completion. Status goes
   directly through stopped (0), loaded (2) and playing (3). Empty tracks stop
   on PLAY. A script or menu pause stops the mixer and rotates the PCM ring on
   resume, preserving the decoder. Muting during a beat keeps time silently
@@ -3224,60 +3244,23 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - **Stream** (`aestream`, CAEStreamingChannel): one mono track from `audio/streams/*.dsst`,
   software IMA-ADPCM into a 16 KB PCM16 ring (the mixer's ADPCM can't loop a ring); play position
   from the CPU timer and the channel timer. The predicted rate applies the same 1000..65000 Hz clamp as `aehw::setFreq`
-  (a paused 11 kHz radio asked for 689 Hz, drifted and crackled after the pause menu). ~16k samples/s for ambience; the SD radio uses 11.025k.
-  Resumes the last ambience track. DSST v2 (radio only) has 20-byte entries pointing to decoder
-  checkpoints every 8192 samples, allowing direct entry mid-song with <8192 samples of decode.
-  Its 16 KB PCM ring is reserved during audio loading and retained across track
-  changes, so entering a car cannot fail to allocate it after the world fills
-  and fragments the DS heap.
+  to prevent drift on pause. The loader reserves the shared 16 KB PCM ring
+  for ambience, cutscenes and mission music. The last ambience track resumes
+  from its saved decoder state.
 - **Ambience** (`aeambience`, CAEAmbienceTrackManager): sandstorm -> track 167, else the active
   audio zone's track (`audiozones`, `data/maps/audiozon.ipl`, all interiors so far); fades
-  -0.4 dB/frame out, starts at -34 dB, +1 dB/frame in. Yields the stream channel to
-  vehicle radio; no water tracks.
-- **Radio** (`aeradio`, CAERadioTrackManager subset): L tap while driving cycles 11 original
-  stations + OFF; hold L to sound the horn (after the tap window), so a station
-  change never triggers it. On foot L still cycles weapons. The radio stream
-  starts at -2 dB before the menu music fader instead of -8 dB. Radio-only
-  PCM gets a 1.5x gain below 18,000 with a soft knee above it, keeping decoded
-  samples below full scale even at maximum menu volume; ambience and cutscenes
-  retain their original levels. Music IDs/order come from
-  `third_party/gta-reversed/source/game_sa/Audio/Config/RadioStreamsPC.h`. A common
-  unpaused real-time counter advances even outside a car, so retuning joins the current
-  song rather than restarting it. The 60-second / five-game-hour auto-retune window uses
-  `player::gameMinutesPassed` (CClock, one game minute per second); the song timeline uses
-  real vblanks, not accelerated CClock time. The station remains on each vehicle, and
-  missing SD packs fall back to ambience. This is currently a music-only schedule:
-  the original randomized DJ banter, adverts, idents and mission-dependent WCTR
-  selection are not sequenced, although all original station tracks are converted.
-  `audio::initGameStep` loads one station directory per loading-screen slice.
-  While paused, selecting Radio Volume or Radio Station in Sound Options
-  previews that station at the current music-fader level, even on foot; it
-  stops on leaving either option, and normal gameplay radio resumes from
-  the shared station timeline rather than retaining the preview's playhead.
-  DEBUG 3D screenshots that overwrite VRAM D are opt-in, preventing those
-  captures from corrupting pause-menu textures during normal debugging.
-  Debug CHTS > VEH page 2 has an Always Radio toggle and station selector; when
-  enabled on foot, L tap cycles radio instead of weapons, without spawning a car.
-- **SD radio assets**: `radio_streams` in `resources.toml` converts the full CH/CO/CR/DS/
-  HC/MH/MR/NJ/RE/RG/TK packs to `build/radio/gtasads/audio/streams/` with DSST v2
-  checkpoints. Its `audio/radio_config/TrakLkup.dat` must belong to the same
-  source streams: the stock `audio/CONFIG/TrakLkup.dat` may have different
-  offsets. Explicit `make radio-sync` and `make radio-assets` are separate from the
-  normal ROM build (the 448 MB NitroFS budget stays unchanged); `make stage-sd` copies
-  them into `build/gtasads/` when present. At runtime `fs::radioRoot()` opens the
-  packs from `sd:/gtasads/` or `fat:/gtasads/`, even with an embedded game ROM.
-  User Tracks are excluded from both the menu cycle and the radio pack list.
+  -0.4 dB/frame out, starts at -34 dB, +1 dB/frame in.
+- **Vehicle audio**. The DS runtime skips station playback, previews, station
+  selection and SD radio pack discovery. Holding L still sounds the horn.
+  SCM station commands retain per-vehicle state for readback only. Stat 326
+  uses the integer stat table. No listening time is accumulated.
+  The optional offline radio converters remain available separately.
+  `stage-sd` no longer copies their output.
 - Loading job `jobAudio` (`audio::initGameStep`: surfaud, audio zones, preload). `EventVol.dat`
   (`[audio_config]` copy section) gives GetDefaultVolume per event.
 - Cost: ~0.4 ms/frame idle (4 ambient loops), ~0.6 rain, ~0.9 under M4 fire; soft-float bound.
 - Debug: PERF rows 21-22, MEM rows 17-18, `aud:` line in hudok / coltest; `GTASADS_AUDTEST`
   (AGENTS.md) records the mixer with the capture units to WAVs (`tools/audwav.mjs`).
-  `GTASADS_RADIOTEST` enables Always Radio, retunes twice and records the track,
-  streaming cost and mixer output. In a DEBUG DS SD run with the full 259 MB
-  radio packs, stream service was usually ~0.5-0.7 ms, with occasional ~4.8 ms
-  SD read spikes, no underruns; 2-second capture peak -15.9 dBFS, RMS -30 dBFS,
-  clipping 0. DEBUG on-foot scene FPS was ~17-20 with radio and ~19-20 off,
-  not a controlled release-build performance comparison.
 
 ## 9. Memory (`src/mem/`)
 
@@ -3500,7 +3483,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - Changing a binary layout: edit the writer AND `ds_formats.h`, bump that format's version.
 - Known gaps: 2dfx, night vertex colours, second UV set, material effects, COL face groups and
   shadow meshes, IFP beats; GXT/FXP/SCM copied raw; no tex4x4; DSPK ignores hash collisions;
-  `las.ifp` (ANPK) unsupported. Disabled by default: speech paks; radio requires a separate SD build.
+  `las.ifp` (ANPK) unsupported. Disabled by default: speech paks; the DS runtime omits radio stations.
 - The source install is modded: `data/timecyc.dat` is a modded timecycle (both it and
   `_timecyc.dat` differ from stock); runtime uses `timecyc.dat` like the game.
 
@@ -3754,8 +3737,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   matrices. Each bone restores the entity, sends 24 words to the same
   MATRIX_MULT4x3 port and stores the result in slot 30 minus the bone slot.
 - `audio_stream.S` reads each IMA byte once per chunk, handling a leading
-  high nibble and a trailing low nibble. `audioDecodeRadio` applies gain
-  before the PCM store while preserving the unscaled decoder state.
+  high nibble and a trailing low nibble.
   `audioDecodeIma` accepts a null destination to advance from a seek point
   without a 512-byte discard buffer. The streamer maintains the half-byte
   cursor and flushes the finished ring range for DMA.

@@ -108,6 +108,7 @@ struct Slot {
 	int8_t scaleExp;          // list vertices are v16 * 2^scaleExp
 	uint8_t hingeDoor : 1;
 	uint8_t segmented : 1;
+	uint8_t baked : 1;
 	uint16_t tris;
 	u32* list;
 	uint32_t listBytes;
@@ -755,19 +756,67 @@ static void* streamAlloc(size_t bytes, mem::Tag tag) {
 struct DeferredRead { uint32_t frame, bytes; uint16_t model; };
 static DeferredRead s_deferred[MAX_WANTS];
 
+// Optional DGXL companion. Keep the index on disk, just like WorldModel.
+// Invalid records disable new lookups without closing a file still used by
+// other in-flight reads. A subsequent request uses the original DMDL.
+static FILE* gxFile;
+static u32 gxBytes;
+
+static void openGx() {
+	gxFile = fopen("game:/data/world.dgx", "rb");
+	if (!gxFile) return;
+	ds::GxHeader h;
+	if (fread(&h, sizeof h, 1, gxFile) != 1 || h.magic != ds::GX_MAGIC ||
+	    h.version != ds::GX_VERSION || h.models != s_hdr.numModels ||
+	    h.bytes < sizeof h + h.models * sizeof(ds::GxEntry) ||
+	    fseek(gxFile, 0, SEEK_END) || ftell(gxFile) != long(h.bytes)) {
+		fclose(gxFile);
+		gxFile = nullptr;
+		return;
+	}
+	gxBytes = h.bytes;
+	fs::initLookupCache(gxFile, 4096);
+}
+
+static bool readGx(u32 offset, void* dst, u32 bytes) {
+	return !fseek(gxFile, offset, SEEK_SET) && fread(dst, 1, bytes, gxFile) == bytes;
+}
+
+static void rejectGx(Slot& s) {
+#ifdef GTASADS_DEBUG
+	++s_stats.bakedRejected;
+#endif
+	gxBytes = 0;
+	freeSlot(s);
+}
+
 struct ModelSource {
 	u32 offset, size;
 	uint16_t txd;
-	bool interior;
+	bool interior, baked;
 	Pack& pack() const { return interior ? streaming::g_interiors : streaming::g_models; }
 };
 
-static bool findSource(uint16_t model, ModelSource& source) {
+static bool findSource(uint16_t model, ModelSource& source, bool allowGx = true) {
 	ds::WorldModel wm;
 	if (!readAt(s_hdr.modelsOffset + model * sizeof wm, &wm, sizeof wm)) return false;
 	char name[32];
-	snprintf(name, sizeof name, "%.24s.dff", wm.name);
 	source.interior = (wm.flags & 0x80000000u) != 0;
+	source.baked = false;
+	if (allowGx && gxBytes && !source.interior) {
+		ds::GxEntry e;
+		memcpy(name, wm.name, 24);
+		name[24] = 0;
+		if (readGx(sizeof(ds::GxHeader) + model * sizeof e, &e, sizeof e) &&
+		    e.bytes && e.bytes <= ds::GX_MAX_BYTES && !(e.bytes & 3) && !(e.offset & 3) &&
+		    e.offset >= sizeof(ds::GxHeader) + s_hdr.numModels * sizeof e &&
+		    e.offset <= gxBytes && e.bytes <= gxBytes - e.offset &&
+		    e.txd == wm.txd && e.nameHash == ds::fnv1a(name)) {
+			source = {e.offset, e.bytes, e.txd, false, true};
+			return true;
+		}
+	}
+	snprintf(name, sizeof name, "%.24s.dff", wm.name);
 	ds::PackEntry pe;
 	if (!source.pack().find(name, pe)) {
 		hud::log("\x1b[33mworld: %s missing\x1b[39m", name);
@@ -859,9 +908,14 @@ static bool startLoad(uint16_t model, int32_t priority) {
 	} else {
 		if (!findSource(model, source)) return true;
 		// Keep a short-lived road source out of the fragmented model heap.
-		if (priority < 0 && !scratchSource && !ahead.data && !job.buf && source.size <= 24 * 1024) {
+		if ((priority < 0 || source.baked) && !scratchSource && !ahead.data && !job.buf && source.size <= 24 * 1024) {
 			s.blob = mem::reserveScratchTail(source.size);
 			if (s.blob) scratchSource = &s;
+		}
+		// A raw mesh may fit a smaller hole than its expanded list.
+		if (!s.blob && source.baked) {
+			s.blob = mem::alloc(source.size, mem::TAG_MODEL);
+			if (!s.blob && !findSource(model, source, false)) return true;
 		}
 		if (!s.blob) s.blob = priority < 64 * 16 ? streamAlloc(source.size, mem::TAG_MODEL)
 		                                       : mem::alloc(source.size, mem::TAG_MODEL);
@@ -872,6 +926,7 @@ static bool startLoad(uint16_t model, int32_t priority) {
 		return false;
 	}
 	if (retry.model == model) retry.bytes = 0;
+	s.baked = source.baked;
 	s.read = {source.offset, source.size, 0, source.txd, source.interior};
 	if (hit) {
 		s.read.done = ahead.bytes;
@@ -886,7 +941,82 @@ static bool startLoad(uint16_t model, int32_t priority) {
 	return true;
 }
 
+extern "C" bool worldExpandGx(u32* dst, const u32* dictionary, unsigned words, unsigned unique);
+
+static bool stageGx(Slot& s) {
+	const auto* raw = static_cast<const u32*>(s.blob);
+	const unsigned words = s.read.size / 4;
+	if (words <= sizeof(ds::GxModel)/4 || ds::gxChecksum(raw, words-1, s.model) != raw[words-1]) {
+		rejectGx(s);
+		return false;
+	}
+	const auto* m = static_cast<const ds::GxModel*>(s.blob);
+	const auto* textures = reinterpret_cast<const ds::GxTexture*>(m+1);
+	const unsigned group = ds::gxGroup(m->unique);
+	const unsigned indices = (m->words + group - 1) / group;
+	if (m->textures > MAX_MODEL_TEX || !m->triangles || m->scale > 16 ||
+	    !m->unique || m->unique > m->words || m->words > ds::GX_MAX_BYTES/4 ||
+	    (m->unique+indices+1)*4 + sizeof(*m) + m->textures*sizeof(*textures) +
+	    m->patches*sizeof(ds::GxPatch) != s.read.size) {
+		rejectGx(s);
+		return false;
+	}
+	for (unsigned i = 0; i < m->textures; ++i) {
+		const auto& t = textures[i];
+		if (t.name[31] || !t.name[0]) { rejectGx(s); return false; }
+		const uint16_t id = requestTex(s.read.txd, t.name, textureHash(t.name));
+		if (id == TEX_BUSY) { freeSlot(s); return false; }
+		s.tex[s.numTex++] = id;
+	}
+	s.state = SLOT_LOADING;
+	return true;
+}
+
+// Expand into the final allocation when possible. A fragmented heap can
+// use the existing scratch builder and segmented DMA commit path instead.
+static bool prepareGx(Slot& s) {
+	const auto* m = static_cast<const ds::GxModel*>(s.blob);
+	const auto* textures = reinterpret_cast<const ds::GxTexture*>(m+1);
+	const auto* patches = reinterpret_cast<const ds::GxPatch*>(textures + m->textures);
+	const auto* dictionary = reinterpret_cast<const u32*>(patches + m->patches);
+	const u32 bytes = m->words * 4;
+	if (s_listBytes + bytes <= WORLD_LIST_BYTES) {
+		job.buf = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+		job.heap = job.buf != nullptr;
+	}
+	if (!job.buf) job.buf = (u32*)mem::reserveScratchTail(bytes);
+	if (!job.buf) return false;
+	auto* list = job.buf;
+	if (!worldExpandGx(list, dictionary, m->words, m->unique) || list[0] != unsigned(m->words-1)) return false;
+	for (unsigned i = 0; i < m->patches; ++i) {
+		const auto& p = patches[i];
+		if (!p.word || p.word > list[0] || p.texture >= s.numTex || p.palette > 1) return false;
+		const uint16_t id = s.tex[p.texture];
+		if (id == NONE || s_tex[id].state != TEX_READY) continue;
+		const auto& t = s_tex[id];
+		if (t.t->w != textures[p.texture].width || t.t->h != textures[p.texture].height) return false;
+		list[p.word] = p.palette ? t.pal : t.param;
+	}
+	memcpy(s.bounds.center, m->center, sizeof m->center);
+	s.bounds.radius = m->radius;
+	s.hingeDoor = m->hinge;
+	s.scaleExp = m->scale;
+	job.tris = m->triangles;
+	job.words = list[0]+1;
+	releaseSource(s);
+	if (job.heap) {
+		s.list = list;
+		s.listBytes = bytes;
+		s_listBytes += bytes;
+		gx::flushList(list);
+		job.buf = nullptr;
+		job.copied = job.words;
+	}
+	return true;
+}
+
 static bool finishRead(Slot& s) {
+	if (s.baked) return stageGx(s);
 	s.view = mdl::load(s.blob);
 	if (!s.view) {
 		freeSlot(s);
@@ -1636,6 +1766,11 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 #ifdef GTASADS_DEBUG
 	const u32 compileT0 = timing::ticks();
 #endif
+	if (s.baked && !job.words && !prepareGx(s)) {
+		if (!job.buf) freeSlot(s); // transient allocation pressure
+		else rejectGx(s);
+		return false;
+	}
 	const Build result = job.words ? storeList(s, start, budget) : compile(s, start, budget);
 #ifdef GTASADS_DEBUG
 	const u32 elapsed = timing::usSince(compileT0);
@@ -1661,6 +1796,9 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 		s.state = SLOT_FAILED;
 		return false;
 	}
+#ifdef GTASADS_DEBUG
+	if (s.baked) ++s_stats.bakedLists;
+#endif
 	s.state = SLOT_READY;
 	return true;
 }
@@ -2534,7 +2672,10 @@ static void predictModel(int dx, int dy, u32 start, u32 budget) {
 	if (ahead.data) {
 		if (ahead.bytes == ahead.source.size) return;
 		const u32 bytes = std::min<u32>(4096, ahead.source.size - ahead.bytes);
-		if (!ahead.source.pack().read(ahead.source.offset + ahead.bytes, ahead.data + ahead.bytes, bytes)) {
+		const auto& src = ahead.source;
+		const bool ok = src.baked ? readGx(src.offset + ahead.bytes, ahead.data + ahead.bytes, bytes)
+		                          : src.pack().read(src.offset + ahead.bytes, ahead.data + ahead.bytes, bytes);
+		if (!ok) {
 			dropPrediction();
 			return;
 		}
@@ -2603,13 +2744,18 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 #ifdef GTASADS_DEBUG
 		const u32 readT0 = timing::ticks();
 #endif
-		const bool readOk = pack.read(s.read.offset + s.read.done, (uint8_t*)s.blob + s.read.done, bytes);
+		const u32 offset = s.read.offset + s.read.done;
+		auto* dst = (uint8_t*)s.blob + s.read.done;
+		const bool readOk = s.baked ? readGx(offset, dst, bytes) : pack.read(offset, dst, bytes);
 #ifdef GTASADS_DEBUG
 		s_stats.modelReadUs += timing::usSince(readT0);
-		s_stats.modelSeekUs += pack.lastSeekUs();
-		s_stats.modelDataUs += pack.lastDataUs();
+		if (!s.baked) {
+			s_stats.modelSeekUs += pack.lastSeekUs();
+			s_stats.modelDataUs += pack.lastDataUs();
+		}
 #endif
 		if (!readOk) {
+			if (s.baked) { rejectGx(s); continue; }
 			releaseSource(s);
 			s.failure = {s.read.done, s.read.size != 0};
 			s.state = SLOT_FAILED;
@@ -2979,6 +3125,7 @@ bool openIndex() {
 		s_preloadStep = 2;
 		return true;
 	}
+	openGx();
 	if (fs::initLookupCache(s_file, 8 * 1024) != 0)
 		hud::log("world.dwld: seek cache unavailable");
 	hud::log("world: %u models %u inst %ux%u sectors", s_hdr.numModels, (unsigned)s_hdr.numInstances,

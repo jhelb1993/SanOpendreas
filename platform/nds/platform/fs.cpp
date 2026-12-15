@@ -199,19 +199,6 @@ bool mountStorage() {
 	return mounted;
 }
 
-const char* radioRoot() {
-	if (!mountStorage()) return nullptr;
-	static char root[80];
-	char path[112];
-	for (const char* vol : { "sd", "fat" }) {
-		snprintf(root, sizeof root, "%s:/gtasads/audio/streams", vol);
-		snprintf(path, sizeof path, "%s/ch.dsst", root);
-		FILE* f = fopen(path, "rb");
-		if (f) { fclose(f); return root; }
-	}
-	return nullptr;
-}
-
 long readText(const char* path, char* buf, size_t cap) {
 	char full[256];
 	snprintf(full, sizeof full, "game:/%s", path);
