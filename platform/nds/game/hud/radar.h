@@ -16,6 +16,10 @@ void presentAffine();
 extern u32 bgFrames, bgCopies, bgTicks, bgDeferred, bgOverruns;
 #endif
 bool init();
+void* allocSceneAnimation(uint32_t bytes);
+void releaseSceneAnimations();
+void* borrowSceneTile(unsigned& bytes);
+bool releaseSceneTile(void* storage);
 void prefetch();      // load every tile around the player now (loading screen)
 void update();        // every frame: range easing + tile streaming within a byte budget
 u32 signature();      // hash of what draw() would show (quantised): repaint only on change

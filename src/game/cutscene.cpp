@@ -14,6 +14,7 @@
 #include "game/cj.h"
 #include "game/collision.h"
 #include "game/hud/chud.h"
+#include "game/hud/radar.h"
 #include "game/peds.h"
 #include "game/pedmodel.h"
 #include "game/player.h"
@@ -48,6 +49,8 @@ static char s_nextName[20];
 static char s_chainAfter[20];
 static int s_nextArea;
 static int s_animBlock;
+// Hold csplay through cast and world streaming until CJ owns a reference.
+static animstore::Clip* s_pendingPlayer;
 static float s_offset[3], s_root[3], s_return[4];
 static uint32_t s_animTick, s_playerVisibleFrom;
 static constexpr int MAX_CAM_KEYS = 128;
@@ -68,6 +71,7 @@ struct Actor {
 	char model[24];
 	char animation[24];
 	bool cutsceneModel;
+	bool playing = false;
 	int handle = -1;
 	animstore::Clip* clip = nullptr;
 	anim::Player player{};
@@ -182,13 +186,21 @@ static void releaseCars() {
 	s_numAttach = 0;
 }
 
+static void releasePendingPlayer() {
+	animstore::release(s_pendingPlayer);
+	s_pendingPlayer = nullptr;
+}
+
 static void releaseActors() {
+	releasePendingPlayer();
 	for (Actor& a : s_actors) {
 		animstore::release(a.clip);
 		pedmodel::release(a.handle);
 		a.clip = nullptr;
 		a.handle = -1;
+		a.playing = false;
 	}
+	radar::releaseSceneAnimations();
 }
 
 void reset() {
@@ -310,7 +322,7 @@ void update(uint32_t keysDown) {
 		if (dt) {
 			cj::advance(dt);
 			for (Actor& a : s_actors)
-				if (a.clip) anim::advance(a.player, dt);
+				if (a.playing) anim::advance(a.player, dt);
 			for (int i = 0; i < s_numCars; i++) positionCar(s_cars[i], elapsed);
 			syncAnchor(elapsed);
 			s_animTick = elapsed;
@@ -600,8 +612,8 @@ bool preloadOriginal(const char* name) {
 	const bool valid = anim::clipRootStart(animstore::entry(clip), root);
 	if (valid) {
 		for (int i = 0; i < 3; i++) s_root[i] = root[i] / 4096.0f;
-	}
-	animstore::release(clip);
+		s_pendingPlayer = clip;
+	} else animstore::release(clip);
 	s_ready = valid;
 	if (valid && s_chainAfter[0] && strcasecmp(name, s_chainAfter) != 0) {
 		snprintf(s_nextName, sizeof s_nextName, "%s", s_chainAfter);
@@ -636,13 +648,22 @@ bool preloadActorsStep() {
 	for (int i = 0; i < s_numActors; i++) {
 		Actor& a = s_actors[i];
 		const pedmodel::Model* m = pedmodel::get(a.handle);
-		a.clip = m && pedmodel::ready(a.handle) ? animstore::acquire(s_animBlock, a.animation) : nullptr;
-		if (a.clip && anim::play(a.player, m->skel, animstore::entry(a.clip))) {
+		anim::Clip track{};
+		if (m && pedmodel::ready(a.handle)) {
+			if (!strcmp(s_curName, "prolog3"))
+				track = animstore::readSceneClip(s_animBlock, a.animation, radar::allocSceneAnimation);
+			if (!track) {
+				a.clip = animstore::acquire(s_animBlock, a.animation);
+				track = animstore::entry(a.clip);
+			}
+		}
+		a.playing = track && anim::play(a.player, m->skel, track);
+		if (a.playing) {
 			a.player.loop = 0;
 			hud::log("cutscene actor %s: ready", a.model);
 		} else {
 			hud::log("cutscene actor %s: missing h=%d state=%d clip=%d",
-			         a.model, a.handle, m ? m->state : -1, a.clip != nullptr);
+			         a.model, a.handle, m ? m->state : -1, (bool)track);
 			animstore::release(a.clip);
 			pedmodel::release(a.handle);
 			a.clip = nullptr;
@@ -716,8 +737,9 @@ bool startOriginal() {
 	s_animTick = 0;
 	cj::setCutsceneBlock(s_animBlock);
 	cj::startCutsceneClip("csplay");
+	releasePendingPlayer();
 	for (Actor& a : s_actors)
-		if (a.clip) anim::setTime(a.player, 0);
+		if (a.playing) anim::setTime(a.player, 0);
 	for (int i = 0; i < s_numCars; i++) positionCar(s_cars[i], 0);
 	syncAnchor(0);
 	peds::suspendForCutscene();
@@ -741,7 +763,7 @@ void drawActors(float x, float y, float z) {
 	for (int ai = 0; ai < s_numActors; ai++) {
 		Actor& a = s_actors[ai];
 		const pedmodel::Model* m = pedmodel::get(a.handle);
-		if (!a.clip || !m || !pedmodel::ready(a.handle)) continue;
+		if (!a.playing || !m || !pedmodel::ready(a.handle)) continue;
 		s32 root[3];
 		if (dirLength > 0.001f && anim::rootTranslation(a.player, m->skel, a.player.time, root)) {
 			const float dx = s_offset[0] + root[0] / 4096.0f - eye[0];
@@ -795,7 +817,7 @@ void debugAssets(int& actors,int& cast,int& cars,int& vehicles) {
 	cast=s_numActors;
 	vehicles=s_numCars;
 	for (int i=0; i<cast; ++i)
-		if (s_actors[i].clip && pedmodel::ready(s_actors[i].handle)) ++actors;
+		if (s_actors[i].playing && pedmodel::ready(s_actors[i].handle)) ++actors;
 	for (int i=0; i<vehicles; ++i) {
 		const auto* v=veh::get(s_cars[i].id);
 		if (s_cars[i].clip && v && vehmdl::ready(v->model)) ++cars;
@@ -808,7 +830,7 @@ void debugSeek(uint32_t frame) {
 	s_animTick = frame;
 	cj::setCutsceneTime((int32_t)frame);
 	for (Actor& a : s_actors)
-		if (a.clip) anim::setTime(a.player, (int32_t)frame);
+		if (a.playing) anim::setTime(a.player, (int32_t)frame);
 	for (int i = 0; i < s_numCars; i++) positionCar(s_cars[i], frame);
 	syncAnchor(frame);
 }

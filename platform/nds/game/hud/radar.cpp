@@ -90,8 +90,17 @@ static const int TILES = 12;
 static const int FULL_PX = 64 * 64, MIP_PX = 32 * 32;
 static const u32 IO_BUDGET = 12 * 1024;   // bytes per frame (one full tile + mips)
 
-struct FullTile { u16 px[FULL_PX]; u32 lastUse; u8 key; };
-struct MipTile { u16 px[MIP_PX]; u32 lastUse; u8 key; };
+template <int Pixels>
+struct RadarTile {
+	union {
+		u16 px[Pixels];
+		alignas(4) unsigned char storage[Pixels * sizeof(u16)];
+	};
+	u32 lastUse;
+	u8 key;
+};
+using FullTile = RadarTile<FULL_PX>;
+using MipTile = RadarTile<MIP_PX>;
 static mem::Pool<FullTile> s_fullPool;
 static mem::Pool<MipTile> s_mipPool;
 static FullTile* s_full[TILES * TILES];
@@ -121,8 +130,15 @@ bool init() {
 	s_sea = rgb(111, 137, 170);
 	s_script.reset();
 	memset(s_blips, 0, sizeof s_blips);
-	memset(s_full, 0, sizeof s_full);
-	memset(s_mip, 0, sizeof s_mip);
+	// A second new game may still have decoded tiles from the last session.
+	for (auto& tile : s_full) {
+		if (tile) s_fullPool.destroy(tile);
+		tile = nullptr;
+	}
+	for (auto& tile : s_mip) {
+		if (tile) s_mipPool.destroy(tile);
+		tile = nullptr;
+	}
 	memset(s_present, 0, sizeof s_present);
 	if (s_hudTxd.open("game:/models/hud.txd")) {
 		mem::Scratch scratch;
@@ -248,12 +264,61 @@ int legendRadarTypes(u8* out, int capacity) {
 	return count;
 }
 
+// PROLOG3 follows area teardown. The two empty pools can then hold
+// contiguous animation data until the last actor releases its pose.
+static uint32_t s_fullUsed, s_mipUsed;
+void* allocSceneAnimation(uint32_t bytes) {
+	if (bytes < 16384) return nullptr; // leave the pools for long skeletal tracks
+	auto reserve = [&](auto& pool, uint32_t& used) -> void* {
+		auto* base = static_cast<unsigned char*>(pool.emptyStorage());
+		const uint32_t size = pool.capacity() * sizeof(*pool.at(0));
+		if (!base || bytes > size - used) return nullptr;
+		void* result = base + used;
+		used += (bytes + 3) & ~3u;
+		return result;
+	};
+	if (void* data = reserve(s_fullPool, s_fullUsed)) return data;
+	return reserve(s_mipPool, s_mipUsed);
+}
+
+void releaseSceneAnimations() { s_fullUsed = s_mipUsed = 0; }
+
+// The radar is hidden throughout PROLOG1. Reserve only unused tiles and
+// keep them out of the LRU until world::suspend releases the display lists.
+static constexpr u8 SceneTile = 255;
+void* borrowSceneTile(unsigned& bytes) {
+	if (s_fullUsed || s_mipUsed) return nullptr;
+	auto borrow = [&](auto& pool) -> void* {
+		auto* t = pool.create();
+		if (!t) return nullptr;
+		t->key = SceneTile;
+		bytes = sizeof t->storage;
+		return t->storage;
+	};
+	if (void* p = borrow(s_fullPool)) return p;
+	return borrow(s_mipPool);
+}
+
+bool releaseSceneTile(void* storage) {
+	auto release = [&](auto& pool) {
+		for (int i = 0; i < pool.capacity(); ++i) {
+			auto* t = pool.at(i);
+			if (t && t->key == SceneTile && t->storage == storage) {
+				pool.destroy(t);
+				return true;
+			}
+		}
+		return false;
+	};
+	return release(s_fullPool) || release(s_mipPool);
+}
+
 // Least recently used tile that this frame does not need.
 template <class T>
 static T* victim(mem::Pool<T>& pool) {
 	T* best = nullptr;
 	pool.forEach([&](T& t) {
-		if (t.lastUse != s_frame && (!best || t.lastUse < best->lastUse)) best = &t;
+		if (t.key != SceneTile && t.lastUse != s_frame && (!best || t.lastUse < best->lastUse)) best = &t;
 	});
 	return best;
 }
@@ -284,6 +349,7 @@ static bool loadTile(int key, mem::Pool<T>& pool, T** map, u32 base, u32& budget
 // Ensures the tiles under the disc (plus a prefetch margin) are resident,
 // nearest first, within the frame's I/O budget.
 static void stream(float px, float py, float rx, float ry, bool wantFull, bool wantMip, u32& budget) {
+	if (s_fullUsed || s_mipUsed) return;
 	const int x0 = (int)((px - rx + 3000.0f) / 500.0f), x1 = (int)((px + rx + 3000.0f) / 500.0f);
 	const int y0 = (int)((3000.0f - py - ry) / 500.0f), y1 = (int)((3000.0f - py + ry) / 500.0f);
 	const int ptx = (int)((px + 3000.0f) / 500.0f), pty = (int)((3000.0f - py) / 500.0f);

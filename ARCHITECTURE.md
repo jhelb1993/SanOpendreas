@@ -1957,7 +1957,12 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 - This is a reusable scene controller, **not** the full `CCutsceneMgr` or
   an SCM VM. On a new game, `jobCutscene` places CJ in the airport interior
   (area 14) and preloads the original `PROLOG1` camera, `csplay` animation,
-  cast and taxi. Natural completion returns CJ to the saved spawn, then a
+  cast and taxi. The airport streams one model at a time, prioritizing
+  `airport_front` and `airport_int2`. Lists exceeding scratch compile in
+  8 KiB chunks. While the radar is hidden, these lists can borrow unused
+  radar tiles before allocating from STREAM. Radar prefetch is deferred
+  and area teardown returns the tiles on both skip and normal completion.
+  Natural completion returns CJ to the saved spawn, then a
   separate short black loading job changes to exterior area 0, preloads
   cast and vehicles before world and collision caches, then starts
   `PROLOG3` (~80 s). A skip in either
@@ -1976,7 +1981,12 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   follows the active shot target. `PROLOG1` loads the cutscene-specific `csstew`,
   `csbogman` and two `cssuitcase` instances from `models/cutscene.dspk`; `PROLOG3` plays
   Tenpenny, Hernandez and Pulaski using the smaller converted cutscene meshes
-  (stock ped fallback for missing files). CJ's animation advances while the taxi
+  (stock ped fallback for missing files). The loader retains the validated
+  `csplay` clip until CJ takes his playback reference. During `PROLOG3`, long
+  actor tracks use the empty radar tile pools as contiguous buffers, bypassing
+  the animation cache. Normal cached loading remains available if a pool is
+  busy. Actor teardown returns both buffers before radar streaming resumes.
+  CJ's animation advances while the taxi
   hides him in the first two shots. His mesh is submitted from the overhead cut
   at camera key 6 to leave room for the street. The scene also uses the original `cs9mm`,
   `cshandcuff`, `csmoneystck` and `csgizmo` prop meshes. Rigid props are converted to
@@ -1989,7 +1999,7 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   animation sub-tracks are not applied. `GTASADS_CUTTEST` sets 06:30 and records
   `prolog3_street` and `prolog3_arrival` in `gtasads_cuttest.txt` to check that
   both shots draw map geometry before polygon RAM fills. Large interior/facade
-  shells (`airport_int2`, `airport_front`) fall back to STREAM during GX list compilation
+  shells (`airport_int2`, `airport_front`) use segmented GX list compilation
   when exceeding the 128 KB scratch cap and remain eligible to draw when the camera sits
   inside their bounding sphere.
 - `tools/portable/ifp.c` converts CUTS.IMG ANPK into streamed DANM. For tracks
@@ -2558,7 +2568,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   map line of sight), HIT_* reactions, KO_* knock-downs + getup / getup_front, death (KO_shot_* / KO_skid_* / KO_spin_*),
   EV_dive / EV_step out of a car's way, DUCK_cower, handsup. Events: CJ's gunshots (civilians flee / cower, hostile gangs
   kill-or-flee as a group, a cop nearby gives a star), aimed at (hands up / flee; hostile gangs kill-or-flee),
-  acquaintances (Ballas + Vagos hate CJ, Grove respect him, gangs fight each other within 10 m, cops chase while
+  acquaintances (only hostile rivals fight on sight within 10 m, cops chase while
   wanted), damage response by ped type + temper/fear, gang mates join, witnesses of a death flee. AI LOD: peds off
   screen and away from CJ think every 2nd / 4th frame.
 - SCM 0634, 0637, 0667, 0672, 06C2, 0713, 074D, 07A3 and 07A5 store
@@ -2583,6 +2593,13 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   SMG equipped. Right selects the right side, otherwise the left is used.
   DEBUG QUICKTEST with `GTASADS_SCMCOMBATTEST` logs task progress,
   ammo use, timeout, cancellation and heap health to `scmcombat.txt`.
+- **Los Santos gang relationships**. The native opening mirrors MAIN's 0746
+  block at 0xdb5d. Grove likes CJ. Ballas, Vagos and Aztecas dislike him.
+  Only the Ballas/Grove and Vagos/Aztecas pairs start at Hate among these
+  gangs. Dislike does not initiate a sight attack, but damage still alerts
+  nearby allies. Scripted attitudes take precedence. SWEET_4 (Drive-By)
+  sets Ballas to Hate toward CJ at 0x90a01. Mission cleanup and save loading
+  restore that change from Sweet progress (global 0x710 >= 5).
 - **Acquaintance scanner / group decisions** (CPedIntelligence seeing range, GangMbr.ped + RANDOM.grp from
   `data/Decision`): every 2..4 s (`scanT`) a group leader checks CJ within the seeing range (gangs 40 m x0.65 = 26 m,
   others 10 m, cops 30 m), in front and in line of sight (collision cast when near). The group answers the hate event
@@ -2629,7 +2646,11 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   floor), strike at the move's hit frame, a press during a move queues the next one at its chain frame, damage
   6/9/15/25 (peds x attackStrength). Victims (peds and CJ, CTaskSimpleBeHit): HitA_n of the attacker's move from the
   front, HIT_L/back/R otherwise, the 3rd move knocks down (KO_skid_* + getup / getup_front), FLOOR_hit(_f) when kicked
-  down, KO_* death. CJ: `player::meleeHitBy` (ACT_BEHIT / ACT_DOWN / ACT_GETUP / ACT_DEAD, controls locked) with his
+  down, KO_* death. NPC hit reactions discard horizontal root travel while preserving
+  vertical movement. The animation slot keeps this rule through fade-out, so its remaining
+  motion cannot carry over into locomotion. If a reaction clip cannot load, a fall first
+  tries the smaller FLOOR_hit variant. The resident FIGHTIDLE stance covers missing
+  reactions without drawing the sideways DFF bind pose. CJ: `player::meleeHitBy` (ACT_BEHIT / ACT_DOWN / ACT_GETUP / ACT_DEAD, controls locked) with his
   PAIN_A_CARL generic low / high / death voice; `player::isDown()` makes peds kick.
 - **Unarmed lock-on**. Hold R on foot to mark a pedestrian in the camera
   cone within 6 m and 1.2 m of CJ's elevation. Occupants and pedestrians

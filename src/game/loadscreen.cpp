@@ -129,7 +129,11 @@ static bool jobEntryExits() {
 }
 static bool jobCj() { return cj::initStep(); }
 static bool jobPlayer() { cutscene::reset(); world::setArea(0); col::resetScene(); player::init(); return true; }
-static bool jobRadar() { radar::prefetch(); return true; }
+static bool jobRadar() {
+	// Both prologue scenes borrow the hidden radar pools until teardown.
+	if (!cutscene::originalReady()) radar::prefetch();
+	return true;
+}
 static bool jobTimeCycle() { return timecycle::loadStep(); }   // one weather (8 lines) per slice
 static bool jobSky() {
 	sky::loadStep();

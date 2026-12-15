@@ -32,6 +32,8 @@ void removeScriptBlock(const char* name);
 void clearScriptBlocks();
 bool hasClip(int block, const char* name);
 
+// Uncached scene data. The caller owns the allocated storage for playback.
+anim::Clip readSceneClip(int block, const char* name, void* (*allocate)(uint32_t));
 struct Clip;
 // Loads (if needed) and references a clip. nullptr when missing/out of RAM.
 Clip* acquire(int block, const char* name);

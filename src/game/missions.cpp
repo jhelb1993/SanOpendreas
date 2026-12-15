@@ -148,14 +148,16 @@ static bool saveToSlot(int slot) {
 		memcpy(p.entryOn, s_on, sizeof s_on);
 		memcpy(p.entryOff, s_off, sizeof s_off);
 	}
-	// Snapshot non-zero SCM globals (prioritize $ONMISSION 0x0664, then scan all globals)
+	// Reserve space for ONMISSION and Sweet progress before the capped sparse scan.
 	const scm::Vm& vm = scm_host::vm();
 	if (vm.globalSpace() && vm.globalSpaceSize() >= 4) {
 		const uint32_t maxOff = vm.globalSpaceSize() > 65532u ? 65532u : vm.globalSpaceSize();
 		if (!restartRyder && 0x0664u + 4 <= maxOff && vm.globalInt(0x0664) != 0)
 			p.globals[p.numGlobals++] = { 0x0664, vm.globalInt(0x0664) };
+		if (vm.globalInt(0x710) != 0)
+			p.globals[p.numGlobals++] = { 0x710, vm.globalInt(0x710) };
 		for (uint32_t off = 8; off + 4 <= maxOff && p.numGlobals < save::MAX_SAVED_GLOBALS; off += 4) {
-			if (off == 0x0664u || (restartRyder && (off == 0x210 || off == 0x224))) continue;
+			if (off == 0x0664u || off == 0x710u || (restartRyder && (off == 0x210 || off == 0x224))) continue;
 			const int32_t v = vm.globalInt(off);
 			if (v != 0) p.globals[p.numGlobals++] = { (uint16_t)off, v };
 		}
@@ -187,6 +189,7 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		// Older v4 saves included the two words of main.scm's file header.
 		if (word.offset >= 8) vm.setGlobalInt(word.offset, word.value);
 	}
+	vm.restoreStoryRelationships();
 	s_passed = progress.missionsPassed;
 	s_thread = -1;
 	s_car = s_ryder = 0;

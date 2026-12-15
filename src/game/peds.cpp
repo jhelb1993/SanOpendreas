@@ -895,9 +895,27 @@ static void locomote(Ped& p, float want, float blend, bool sprint, int dt) {
 static void oneShot(Ped& p, const char* clip, bool loop, bool extract, int dt) {
 	const mdl::Model* sk = skel(p);
 	const bool restart = p.t == 0;
+	// HitA_* contains metres of staged XY travel. Strip it from the pose
+	// without moving the collision body. Keep the authored vertical motion.
+	const bool hit = p.task == TASK_HIT;
+	const bool fall = p.task == TASK_FALL || p.task == TASK_DEAD;
 	const cj::Clip c = { clip, 1.0f, loop, extract, false, restart, 0.0f };
 	pedmove::suspend(p.move);
-	pedanim::pose(p.anim, sk, &c, 1, dt);
+	pedanim::pose(p.anim, sk, &c, 1, dt, hit);
+	if (sk && (hit || fall || p.task == TASK_GETUP) && !pedanim::playing(p.anim, clip)) {
+		// An empty blend draws the sideways DFF bind pose. Try a compact
+		// floor clip first, then the resident stance. Keep clipDone's timeout.
+		const bool front = p.getup && !strcmp(p.getup, "getup_front");
+		const char* floor = front ? "FLOOR_hit_f" : "FLOOR_hit";
+		if (fall && strcmp(clip, floor)) {
+			const cj::Clip down = { floor, 1.f, false, false, false, restart, 0.f };
+			pedanim::pose(p.anim, sk, &down, 1, 0);
+		}
+		if (!fall || !pedanim::playing(p.anim, floor)) {
+			const cj::Clip stance = { "FIGHTIDLE", 1.f, true, false, false, false, 0.f };
+			pedanim::pose(p.anim, sk, &stance, 1, 0);
+		}
+	}
 	pedanim::advance(p.anim, sk, dt);
 	if (extract) applyRoot(p);
 }

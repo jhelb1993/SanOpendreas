@@ -1053,6 +1053,7 @@ public:
 	StuntStats stunts{};
 	Groups& groups() { return m_groups; }
 	const Relationships& relationships() const { return m_relationships; }
+	void restoreStoryRelationships();
 	Restarts& restarts() { return m_restarts; }
 	void recordVehicleCheat() { m_vehicleCheat=true; }
 	void setRandomTrains(bool enabled) { m_rules.randomTrains = enabled; }

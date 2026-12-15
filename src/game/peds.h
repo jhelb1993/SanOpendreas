@@ -16,7 +16,7 @@
 //   CTaskComplexEvasiveDive      jump out of the way of a car (EV_dive / EV_step)
 //   CTaskSimpleDuck / HandsUp    DUCK_cower / handsup
 // Relationships follow ped.dat (gangs hate other gangs) + the new-game script
-// (Grove respects CJ, Ballas / Vagos hate him), cops go for CJ while he is wanted.
+// (Grove likes CJ, Ballas / Vagos initially dislike him), cops go for CJ while he is wanted.
 // Dead peds drop their money (walk over the body) and stay ~30 s.
 // Pool of budget::MAX_PEDS; animation per ped (game/pedanim), meshes shared
 // per model (game/pedmodel); poses are evaluated only for drawn peds, less

@@ -29,11 +29,17 @@ struct Relationships {
 		if ((unsigned)from >= 32 || (unsigned)to >= 32) return Attitudes::Neutral;
 		const int value = types[from].get(to);
 		if (value != Attitudes::Inherit) return value;
-		// ped.dat plus the native prologue's initial Grove/Ballas/Vagos attitudes.
+		// MAIN 0xdb5d..0xdbdc (0746) overrides ped.dat before INTRO.
+		// Dislike alone does not trigger CEventAcquaintancePedHate.
+		constexpr int Ballas = 7, Grove = 8, Vagos = 9, Aztecas = 14;
+		const auto local = [](int type) { return (type >= Ballas && type <= Vagos) || type == Aztecas; };
 		if (from >= 7 && from <= 16) {
-			if (to >= 7 && to <= 16) return from == to ? Attitudes::Respect : Attitudes::Hate;
-			if (!to && (from == 7 || from == 9)) return Attitudes::Hate;
-			if (!to && from == 8) return Attitudes::Respect;
+			if (!to && local(from)) return from == Grove ? Attitudes::Like : Attitudes::Dislike;
+			if (to >= 7 && to <= 16) {
+				if (from == to) return Attitudes::Respect;
+				if (local(from) && local(to) && (from <= Grove) != (to <= Grove)) return Attitudes::Dislike;
+				return Attitudes::Hate;
+			}
 		}
 		if ((from == 4 || from == 5) && (to == 4 || to == 5)) return Attitudes::Respect;
 		if (from == 6 && (to == 17 || to == 20)) return Attitudes::Hate;

@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <nds.h>
+#include <new>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -19,6 +20,7 @@
 #include "game/timecycle.h"
 #include "game/debugopts.h"
 #include "game/player.h"
+#include "game/hud/radar.h"
 #include "game/streaming.h"
 #include "hud/hud.h"
 #include "mem/mem.h"
@@ -51,13 +53,15 @@ static constexpr u32 NORMAL_UP = 0x1FFu << 10;
 
 struct ModelLite { uint16_t drawDist, radius; uint8_t on, off, loaded, detail; };
 
-enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8, SPRAY_DOOR = 16 };
+enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8, SPRAY_DOOR = 16, TERMINAL = 32, FRONT = 64 };
 
 static bool starts(const char* name, const char* prefix) {
 	return strncmp(name, prefix, strlen(prefix)) == 0;
 }
 
 static uint8_t detailKind(const char* name) {
+	if (!strcmp(name, "airport_int2")) return TERMINAL;
+	if (!strcmp(name, "airport_front")) return FRONT;
 	// Stock type-5 IPL entrances. Shared door models are matched by position at runtime.
 	static const char* const doors[] = {
 		"vgsespdr01", "vgwspry1", "spraydoor_law2", "lawnspraydoor1", "laespraydoor1",
@@ -530,7 +534,7 @@ struct CompileJob {
 	uint32_t index{}, tris{}, numIdx{}, numMats{};
 	s32 maxAbs = 1;
 	s32 lo[3] = { INT_MAX, INT_MAX, INT_MAX }, hi[3] = { INT_MIN, INT_MIN, INT_MIN };
-	bool triangles{}, heap{};
+	bool triangles{}, heap{}, chunked{};
 	u32 lastCol{}, *buf{};
 	gx::ListBuilder dl{nullptr, 0};
 	gx::VertexState previous;
@@ -565,7 +569,7 @@ struct ListBlock {
 static void freeBlocks(ListBlock* b) {
 	while (b) {
 		ListBlock* next = b->next;
-		mem::free(b);
+		if (s_area != 14 || !radar::releaseSceneTile(b)) mem::free(b);
 		b = next;
 	}
 }
@@ -875,6 +879,9 @@ static Build failCompile(Slot& s, int reason, u32 bytes) {
 	return Build::Failed;
 }
 
+// Large airport shells exceed scratch and cannot coexist with a second
+// full-size staging list in the DS heap. Build one FIFO block at a time.
+static constexpr u32 CHUNK_WORDS = 2047;
 static Build prepareList(Slot& s, u32 start, u32 budget) {
 	const mdl::Model* m = s.view;
 	auto& lo = job.lo;
@@ -917,7 +924,12 @@ static Build prepareList(Slot& s, u32 start, u32 budget) {
 	int e = 0;
 	while ((maxAbs >> e) > 32767) e++;
 	s.scaleExp = (int8_t)e;
-	const u32 cap = job.numIdx * 6 + job.numMats * 8 + 8;
+	u32 cap = job.numIdx * 6 + job.numMats * 8 + 8;
+	if (s_area == 14 && cap > SCRATCH_BYTES / sizeof(u32)) {
+		job.chunked = true;
+		s.segmented = true;
+		cap = CHUNK_WORDS;
+	}
 	job.buf = (u32*)mem::reserveScratchTail(cap * 4);
 	if (!job.buf && ahead.data) {
 		dropPrediction();
@@ -937,11 +949,14 @@ static Build prepareList(Slot& s, u32 start, u32 budget) {
 // Copy one DMA block at a time. Each segment replaces the builder's
 // length word with its own, while contiguous lists keep the original.
 static bool appendBlock(Slot& s) {
-	u32 count = std::min<u32>(job.words - job.copied, 1022);
+	u32 count = std::min<u32>(job.words - job.copied, job.chunked ? CHUNK_WORDS - 1 : 1022);
+	unsigned capacity = 0;
+	void* tile = job.chunked && cutscene::originalReady() ? radar::borrowSceneTile(capacity) : nullptr;
+	if (tile) count = std::min<u32>(count, (capacity - sizeof(ListBlock)) / sizeof(u32) - 1);
 	for (;;) {
 		const u32 size = sizeof(ListBlock) + (count + 1) * sizeof(u32);
 		if (s_listBytes + size <= WORLD_LIST_BYTES) {
-			auto* block = (ListBlock*)mem::alloc(size, mem::TAG_MODEL);
+			auto* block = tile ? new (tile) ListBlock{} : (ListBlock*)mem::alloc(size, mem::TAG_MODEL);
 			if (block) {
 				block->next = nullptr;
 				if (job.tail) job.tail->next = block;
@@ -956,9 +971,24 @@ static bool appendBlock(Slot& s) {
 				return true;
 			}
 		}
-		if (count <= 254) return false;
+		if (count <= 254) {
+			if (tile) radar::releaseSceneTile(tile);
+			return false;
+		}
 		count = (count - 2) / 2;
 	}
+}
+
+// Finish between faces. NOP padding preserves the current GX state and
+// the next block can continue the same primitive and vertex history.
+static bool flushChunk(Slot& s) {
+	job.words = job.dl.finish();
+	job.copied = 1;
+	if (!job.words) return false;
+	while (job.copied < job.words) if (!appendBlock(s)) return false;
+	job.words = job.copied = 0;
+	job.dl = gx::ListBuilder(job.buf, CHUNK_WORDS);
+	return true;
 }
 
 #ifdef GTASADS_PREDICTTEST
@@ -1060,6 +1090,8 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 					if (s.tex[k] != NONE && s_tex[s.tex[k]].state == TEX_READY && s_tex[s.tex[k]].nameHash == h)
 						te = &s_tex[s.tex[k]];
 			}
+			if (job.chunked && dl.words() + 8 > CHUNK_WORDS && !flushChunk(s))
+				return failCompile(s, 3, s.listBytes + (CHUNK_WORDS + 1) * sizeof(u32));
 			if (!job.index) {
 				job.lastCol = 0xFFFFFFFF;
 				job.triangles = false;
@@ -1074,6 +1106,9 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 			u32& lastCol = job.lastCol;
 			const uint32_t end = mat.firstIndex + mat.numIndices;
 			for (uint32_t i = job.index ? job.index : mat.firstIndex; i + 2 < end; i += 3) {
+				// Four vertices, BEGIN and packed command headers fit in 32 words.
+				if (job.chunked && dl.words() + 32 > CHUNK_WORDS && !flushChunk(s))
+					return failCompile(s, 3, s.listBytes + (CHUNK_WORDS + 1) * sizeof(u32));
 				int vi[4];
 				s32 tu[4] = {}, tv[4] = {};
 				for (int k = 0; k < 3; k++) {
@@ -1148,6 +1183,11 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 		}
 		job.material = 0;
 	}
+	if (job.chunked) {
+		if (!flushChunk(s)) return failCompile(s, 3, s.listBytes + (CHUNK_WORDS + 1) * sizeof(u32));
+		s.tris = (uint16_t)std::min<uint32_t>(tris, 65535);
+		return Build::Done;
+	}
 	return storeList(s, start, budget);
 }
 
@@ -1183,6 +1223,7 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 	cancelCompile();
 	releaseSource(s);
 	if (result == Build::Failed) {
+		releaseList(s);
 		for (int k = 0; k < s.numTex; k++) releaseTex(s.tex[k]);
 		s.numTex = 0;
 		s.lastUse = s_frame;
@@ -1900,6 +1941,8 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 			if ((in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels)
 				want = lodPriority(in, d2, sw, want);
 			if ((s_models[base].detail & SURFACE) && want < 80 * 16) want -= 48 * 16;
+			if (s_models[in.model].detail & FRONT) want = -4096;
+			if (s_models[in.model].detail & TERMINAL) want = -2048;
 			addWant(in.model, want);
 			return;
 		}
@@ -1926,7 +1969,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		const int reach = (s_models[base].radius + 32) * 16;
 		// Shop pavements can be part of a block with no road flag.
 		const bool exitFloor = in.model == s_exitFloor && near == 0;
-		const bool ground = exitFloor || ((s_models[base].detail & SURFACE) && d2 < reach * reach);
+		const bool ground = exitFloor || (s_models[base].detail & (TERMINAL | FRONT)) || ((s_models[base].detail & SURFACE) && d2 < reach * reach);
 		const uint8_t tier = ground ? 4 : near < (was ? 40 : 32) * 16 ? 3 :
 		                     near < (was ? 88 : 80) * 16 ? 2 :
 		                     near < (was ? 128 : 120) * 16 ? 1 : 0;
@@ -2202,7 +2245,7 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		if (s_slots[i].state == SLOT_LOADING && timing::usSince(t0) < budgetUs) worked |= finishLoad(s_slots[i], t0, budgetUs);
 		pendingLoads += s_slots[i].state == SLOT_LOADING || s_slots[i].state == SLOT_READING;
 	}
-	for (int i = 0; i < s_numWant && maxStarts > 0 && pendingLoads < MAX_LOADING && timing::usSince(t0) < budgetUs; i++) {
+	for (int i = 0; i < s_numWant && maxStarts > 0 && pendingLoads < (s_area == 14 ? 1 : MAX_LOADING) && timing::usSince(t0) < budgetUs; i++) {
 		if (s_slotOf[s_want[i].model] != NONE) continue;
 #ifdef GTASADS_DEBUG
 		const u32 startT0 = timing::ticks();
@@ -2543,7 +2586,7 @@ bool releaseRam(uint32_t bytes, bool critical) {
 			for (int i = 0; i < WORLD_MODEL_SLOTS; i++) {
 				const Slot& s = s_slots[i];
 				if (s.state != SLOT_READY) continue;
-				const int priority = s.priority - ((s_models[s.model].detail & SURFACE) ? 48 * 16 : 0);
+				const int priority = s.priority - ((s_models[s.model].detail & (SURFACE | FRONT | TERMINAL)) ? 48 * 16 : 0);
 				if (priority > farthest) {
 					farthest = priority;
 					slot = i;

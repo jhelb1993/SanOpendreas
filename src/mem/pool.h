@@ -85,6 +85,8 @@ public:
 			if (!(m_flags[i] & 0x80)) f(m_objects[i]);
 	}
 
+	// Caller must prevent create() while using the idle pool as scratch.
+	void* emptyStorage() const { return m_count == 0 ? m_objects : nullptr; }
 	int capacity() const { return m_capacity; }
 	int count() const { return m_count; }
 	int peak() const { return m_peak; }

@@ -2777,6 +2777,13 @@ void Vm::updateDescents(uint32_t ms) {
 	}
 }
 
+void Vm::restoreStoryRelationships() {
+	// SWEET_4 success at 0x90a01 sets Ballas -> PLAYER1 to Hate and
+	// advances the Sweet strand from 4 to 5. Save files store the strand.
+	m_relationships = {};
+	if (globalInt(0x710) >= 5) m_relationships.change(7, 0, Attitudes::Hate, false);
+}
+
 void Vm::stopAllThreads(bool keepStyle) {
 	leaveServices();
 	finishFrenzy(Frenzy::Failed);
@@ -2826,7 +2833,8 @@ void Vm::stopAllThreads(bool keepStyle) {
 	m_language = m_host ? m_host->language() : 0;
 	m_allowOtherHelp = m_clockStored = false;
 	m_groups = {};
-	m_relationships = {};
+	if (keepStyle) restoreStoryRelationships();
+	else m_relationships = {};
 	m_text.count = m_text.windowCount = 0;
 	m_text.enabled = false;
 	m_text.style = {};
@@ -4306,7 +4314,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		clearShopping();
 		m_camera = {};
 		m_groups = {};
-		m_relationships = {};
+		restoreStoryRelationships();
 		resetSequences();
 		for (auto& r : m_responses) r = {};
 		for (auto& d : m_decisions) d = {};

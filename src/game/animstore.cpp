@@ -106,6 +106,12 @@ static const DirRef* lookup(int block, uint32_t h) {
 
 bool hasClip(int block, const char* name) { return name && lookup(block, sa_hash::fnv1a(name)); }
 
+anim::Clip readSceneClip(int block, const char* name, void* (*allocate)(uint32_t)) {
+	const DirRef* d = lookup(block, sa_hash::fnv1a(name));
+	void* data = d ? allocate(d->size) : nullptr;
+	return { data && readAt(s_blocks[block], d->offset, data, d->size) ? data : nullptr };
+}
+
 static void evict(Clip& c) {
 	s_bytes -= c.size;
 	mem::free(c.data);

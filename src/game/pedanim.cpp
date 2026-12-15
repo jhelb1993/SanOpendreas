@@ -52,7 +52,7 @@ static bool play(Slot& sl, const anim::Skeleton* skel, const char* name) {
 	return false;
 }
 
-void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int dt60) {
+void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int dt60, bool inPlace) {
 	uint8_t keep[SLOTS] = {};
 	for (int i = 0; i < n; i++) {
 		const cj::Clip& c = clips[i];
@@ -74,7 +74,8 @@ void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int 
 		Slot& sl = s.slots[k];
 		sl.weight = c.weight;
 		sl.anim.loop = c.loop ? 1 : 0;
-		sl.anim.extractRoot = c.extract ? 1 : 0;
+		sl.anim.extractRoot = c.extract || inPlace;
+		sl.movesPed = c.extract && !inPlace;
 		if (c.restart || c.sync) {
 			int32_t t = (int32_t)(c.phase * (float)sl.anim.duration + 0.5f);
 			if (t < 0) t = 0;
@@ -119,7 +120,7 @@ void advance(Set& s, const anim::Skeleton* skel, int dt60) {
 		if (!sl.alive) continue;
 		s32 before[3], after[3], end[3];
 		const int32_t t0 = sl.anim.time;
-		const bool take = sl.anim.extractRoot && sl.weight > 0.0f && anim::rootTranslation(sl.anim, skel, t0, before);
+		const bool take = sl.movesPed && sl.weight > 0.0f && anim::rootTranslation(sl.anim, skel, t0, before);
 		const bool wrapped = anim::advance(sl.anim, dt60);
 		if (!take || !anim::rootTranslation(sl.anim, skel, sl.anim.time, after)) continue;
 		s32 ddx = after[0] - before[0], ddy = after[1] - before[1];
