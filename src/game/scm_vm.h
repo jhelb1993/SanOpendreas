@@ -1060,9 +1060,11 @@ struct CarCheck {
 struct StuntStats {
 	enum Kind : uint8_t { TwoWheels, Wheelie, Stoppie, None };
 	struct Attempt { int32_t ms; float distance; } last[3]{};
-	Kind active=None;
+	Kind active=None, shown=None;
+	uint16_t showMs=0;
 	int vehicle=-1;
-	void sample(int id,bool bike,unsigned contacts,float pitch,float roll,float speed,uint32_t ms);
+	float x=0, y=0;
+	void sample(int id,bool bike,unsigned contacts,float pitch,float roll,float speed,uint32_t ms,float px,float py);
 };
 
 class Vm {

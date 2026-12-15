@@ -476,9 +476,9 @@ static void convertHandling(Car& c) {
 	k.mflags = h.modelFlags;
 	if (h.extKind == vehdata::EXT_BIKE) {
 		k.maxLean = fx::fromFloat(asinf(fminf(h.ext[4], 0.99f)));
-		k.desLean = fx::fromFloat(h.ext[6]);
+		k.wheelieSin = fx::fromFloat(fminf(.72f,fmaxf(.30f,h.ext[10])));
 		k.speedSteer = fx::fromFloat(h.ext[7]);
-		k.slipSteer = fx::fromFloat(h.ext[8]);
+		k.stoppieSin = fx::fromFloat(fminf(-.30f,fmaxf(-.68f,h.ext[11])));
 	} else if (h.extKind == vehdata::EXT_BOAT) {
 		k.thrustY = fx::fromFloat(h.ext[0]);
 		k.thrustZ = fx::fromFloat(h.ext[1]);
@@ -540,6 +540,10 @@ void physSetup(Car& c) {
 		c.skidMark[i] = -1;
 	}
 	c.springLen = c.k.suspUpper - c.k.suspLower;
+	// CAutomobile::CalculateHeightAboveRoad at static spring load.
+	const float extension = c.h.suspForce > .25f ? 1.f - .25f / c.h.suspForce : 0.f;
+	c.rideHeight = extension * fx::toFloat(c.springLen) +
+		fx::toFloat(c.wheelR[0] - c.lineStart[vehmdl::WHEEL_FL].z);
 	// body spheres: two rows along the length + the cabin
 	const float W = m->bmax[0] - m->bmin[0], L = m->bmax[1] - m->bmin[1], H = m->bmax[2] - m->bmin[2];
 	float r = fminf(W * 0.42f, H * 0.45f);
@@ -580,6 +584,17 @@ void physSetup(Car& c) {
 	v.exactPlacement=false;
 }
 
+static void restWheels(Car& c) {
+	const q height = fx::fromFloat(c.rideHeight);
+	for (int i = 0; i < 4; ++i) {
+		const q travel = height + c.lineStart[i].z;
+		const q radius = c.lineLen[i] - c.springLen;
+		if (c.lineLen[i] > 0) c.frac[i] = fx::clamp(div(travel, c.lineLen[i]), 0, ONE);
+		if (c.springLen > 0) c.susp[i] = fx::clamp(div(travel - radius, c.springLen), 0, ONE);
+		c.wheelPlaneValid[i] = 0;
+	}
+}
+
 void physPlace(Car& c) {
 	Vehicle& v = c.v;
 	if (v.cls == CLS_TRAIN) {
@@ -611,15 +626,22 @@ void physPlace(Car& c) {
 			return;
 		}
 	}
-	// CalculateHeightAboveRoad: drop the car onto the ground under it
-	const float spring = fx::toFloat(c.springLen);
-	const float hab = (1.0f - 1.0f / (c.h.suspForce * 4.0f)) * spring + fx::toFloat(c.wheelR[0]) - fx::toFloat(c.lineStart[0].z);
+	// Traffic starts at the road node, often beyond resident collision.
+	// Don't drop it onto another deck while the intended road streams in.
+	if (v.npcDriver && c.roadFrom >= 0 && c.roadTo >= 0 && !c.placed) {
+		c.pos[2] = wpOf(v.pos[2] + TrafficRoute::surfaceOffset + c.rideHeight);
+		c.roadPose = true;
+		restWheels(c);
+		return;
+	}
 	// from just above the requested point first: a probe from 3 m up put
 	// spawns on top of bus shelters, fences and awnings next to the street
 	col::Hit hit;
 	if (col::groundAt(v.pos[0], v.pos[1], v.pos[2] + 1.0f, v.pos[2] - 20.0f, hit) ||
-	    col::groundAt(v.pos[0], v.pos[1], v.pos[2] + 3.0f, v.pos[2] - 20.0f, hit))
-		c.pos[2] = wpOf(hit.z + (v.cls == CLS_BOAT ? -fx::toFloat(c.bmin.z) : hab));
+	    col::groundAt(v.pos[0], v.pos[1], v.pos[2] + 3.0f, v.pos[2] - 20.0f, hit)) {
+		c.pos[2] = wpOf(hit.z + (v.cls == CLS_BOAT ? -fx::toFloat(c.bmin.z) : c.rideHeight));
+		if (v.cls == CLS_AUTOMOBILE || v.cls == CLS_BIKE) restWheels(c);
+	}
 }
 
 void pull(Car& c) {
@@ -701,6 +723,12 @@ static void controlInputs(Car& c) {
 	} else {
 		c.gas = in;
 		c.brake = 0;
+	}
+	// A stoppie feathers the front brake and holds at rest. It must not
+	// engage reverse while the player keeps holding B and Up.
+	if (v.cls==CLS_BIKE && v.status==STATUS_PLAYER && p.pitch<0 && padBrake>0) {
+		c.gas=0;
+		c.brake=fwd>F(.03) ? F(.22) : ONE;
 	}
 	// APPLY_BRAKES_TO_PLAYERS_CAR bypasses the pedal's reverse-gear logic.
 	if (v.status == STATUS_PLAYER && scm_host::rules().controls.brakeCar) {
@@ -1207,6 +1235,24 @@ static void bikeStabilise(Car& c) {
 	const q spd = fx::clamp(div(c.speedFwd, F(0.35)), 0, ONE);
 	const q target = fx::clamp(mul(mul(-c.rawSteer, c.k.maxLean), spd), -c.k.maxLean, c.k.maxLean);
 	c.lean += mul(target - c.lean, F(0.12));
+
+	// CBike::ProcessControl. Apply pitch torque relative to the road at
+	// the supporting axle. Never fake a wheel contact or rotate the mesh.
+	if (c.v.status!=STATUS_PLAYER || c.v.handbrake || c.v.inWater || !c.pad.pitch) return;
+	const bool back=c.pad.pitch>0;
+	if (back ? c.gas<=0 : c.brake<=0) return;
+	const int left=back ? vehmdl::WHEEL_RL : vehmdl::WHEEL_FL;
+	const int right=back ? vehmdl::WHEEL_RR : vehmdl::WHEEL_FR;
+	const int wheel=c.susp[left]<c.susp[right] ? left : right;
+	if (c.susp[wheel]>=ONE || c.contactN[wheel].z<F(.6)) return;
+	const q pitch=dot(c.fwd,c.contactN[wheel]);
+	const q limit=back ? c.k.wheelieSin : c.k.stoppieSin;
+	const q lift=fx::clamp(mul(c.speedFwd-F(.03),F(16)),0,ONE);
+	if (!lift) return;
+	const q error=mul(limit,lift)-pitch;
+	const q desired=fx::clamp(mul(error,F(.18)),-F(.048),F(.048));
+	const q torque=fx::clamp(mul(desired-dot(c.turn,c.right),F(.82)),-F(.04),F(.04));
+	c.turn+=c.right*torque;
 }
 
 // ---- CVehicle::FlyingControl --------------------------------------------------------------

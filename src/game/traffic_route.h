@@ -7,6 +7,8 @@ namespace veh {
 
 // Path cells are paged. Keep coordinates rather than pointers into the graph.
 struct TrafficRoute {
+	// One path quantisation step below the pavement on typical city roads.
+	static constexpr float surfaceOffset = .125f;
 	int16_t ax, ay, bx, by, nx, ny;
 	bool valid, hasNext, bend;
 	float length, laneX, laneY, targetX, targetY, corner, offsetX, offsetY;
@@ -24,6 +26,14 @@ struct TrafficRoute {
 		targetY = by * 0.125f + laneY;
 		valid = true;
 		return true;
+	}
+
+	// Project onto the centreline so lane offsets don't change elevation.
+	float height(const peddata::PathNode& a, const peddata::PathNode& b, float x, float y) const {
+		if (!valid || a.z == b.z) return a.z * .125f;
+		const float along = (x - ax * .125f) * (bx - ax) + (y - ay * .125f) * (by - ay);
+		const float t = along * .125f / (length * length);
+		return (a.z + (b.z - a.z) * (t < 0.f ? 0.f : t > 1.f ? 1.f : t)) * .125f;
 	}
 
 	float lookAhead(const peddata::PathNode* next, float distance2, float& tx, float& ty) {

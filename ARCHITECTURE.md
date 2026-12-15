@@ -1142,8 +1142,13 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   vehicle. 07F1 and 07F2 require a single grounded axle on a bike, matching
   pitch above 0.12 in magnitude and speed above 1 m/s. Cars use same-side
   contacts and roll. 04FC keeps the latest attempt for each category in
-  script milliseconds and metres integrated from forward speed. This reads
-  existing suspension physics and does not introduce new rider controls.
+  script milliseconds and horizontal metres. Samples use consecutive
+  world positions, with a speed estimate for the first frame on a vehicle.
+  Teleports reset the attempt. Reverse bike motion, playback, frozen vehicles,
+  water and disabled collision cannot score. A bike stunt lasting 200 ms
+  displays time and distance on the lower screen until 1.5 seconds after
+  landing. SCM conditions end immediately. Subtitles, active missions and
+  side jobs take precedence over the readout.
 - SCM 03E7 uses the HudObject IDs from the Sanny Builder SA enums.
   The lower HUD alternates the selected item every 250 ms for two seconds.
   A negative ID cancels the flash. 0A2C applies SCM fade opacity to subtitles
@@ -2985,6 +2990,16 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   Controls: cars/bikes/boats d-pad L/R
   steer, UP/A gas, DOWN/B brake/reverse, R handbrake, L horn; helis/planes A throttle, B descend/brake, d-pad up/down
   pitch (up = nose down), left/right roll, L/R yaw. Camera: Process_FollowCar-ish, aircraft further back + pitch.
+- **Bike balance**. On bicycles and motorcycles, hold A + Down for a wheelie
+  or B + Up for a stoppie while moving forward. Single-button controls
+  are unchanged. The stoppie chord feathers the brake and prevents reverse.
+  CBike balance applies a bounded Q24 angular correction about the right axis
+  when the supporting tyre touches the road. The target is relative to its
+  contact normal and uses WheelieAng and StoppieAng from handling.cfg.
+  Lift fades below 4.625 m/s and stops below 1.5 m/s. Releasing the chord
+  leaves suspension and gravity to settle the bike. DEBUG QUICKTEST with
+  `GTASADS_BIKESTUNTTEST` writes four NRG-500 and BMX attempts to
+  `fat:/bike-stunts.txt` through frame 449.
 - **Audio** (`aeveh`, settings table `audio/aevehiclesettings.inc` from gVehicleAudioSettings): cars get the player
   engine (ID / AC / CRZ sweeps), every other type (bikes, boats, aircraft by rotor speed, trains) the dummy engine
   loops of its banks. Bicycles (audio type 2) skip engine, horn and motor vehicle skid sounds.
@@ -3031,7 +3046,12 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   Removing a traffic car clears its NPC driver flag so freed slots cannot
   permanently block future spawns. `veh::step` steers each
   NPC driver along connected links in the normal fixed-point physics inside the 10 m collision range;
-  outside it moves along the route kinematically. Drivers look ahead to the next link and slow before
+  outside it moves along the route kinematically. Traffic starts with the model's
+  static ride height and preloaded wheel travel. Distant cars project XY onto
+  the current link to interpolate road Z, adding one 1/8 m path step for the
+  typical pavement offset. A short ground probe checks for a loaded road
+  near that height before switching to suspension physics, avoiding a drop
+  to a lower deck. Drivers look ahead to the next link and slow before
   bends and vehicles ahead. The lateral braking threshold narrows from 3.2 m to
   2.3 m for oncoming vehicles so opposite lanes 2.7 m apart can pass. Each car stores lane targets and look-ahead geometry in
   `game/traffic_route.h` (48 bytes). The cache compares XY coordinates on every
@@ -3145,7 +3165,15 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   when collision is loaded. One shared timer runs a 5.2 s exchange with
   alternating gestures and a goodbye, or a 3.2 s argument whose probability
   rises with temper. A lone walker can pause to look around for 2.5 s.
-  These are silent PED animations. Walkers keep their path targets and
+  These are silent PED animations. IDLE_chat, endchat_01, endchat_02
+  and the argument gesture animate only upper-body bones. On each side
+  of a conversation, pedanim keeps the walker's own idle clip underneath
+  these rotations, including during blend-out. A lone road-crossing
+  animation has its own root and remains a full-body clip. Scripted
+  animations with no root track also keep the underlying pose.
+  DEBUG QUICKTEST with `GTASADS_CHATTEST` compares the root, pelvis,
+  leg and hand matrices for both idle sets in `fat:/chat-test.txt`.
+  Walkers keep their path targets and
   continue to scan for threats. Task changes and pool removal release both
   participants immediately. The next scan waits four seconds. Interior,
   scripted and grouped actors are excluded. No SCM opcode is required.

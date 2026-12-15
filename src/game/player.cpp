@@ -2011,10 +2011,17 @@ static void driveStep(veh::Vehicle& v, u32 held) {
 		c.brake = (held & (input::DOWN | input::SECONDARY)) ? 1.0f : 0.0f;
 		c.handbrake = held & input::AIM;
 		c.horn = pad::hornHeld();
+		// CBike::ProcessControlInputs. Keep single D-pad pedals and let
+		// an explicit face button free the opposite direction for balance.
+		if (v.cls==veh::CLS_BIKE && !c.handbrake) {
+			const u32 chord=held & (input::PRIMARY|input::SECONDARY|input::UP|input::DOWN);
+			if (chord==(input::PRIMARY|input::DOWN)) { c.pitch=1; c.brake=0; }
+			if (chord==(input::SECONDARY|input::UP)) { c.pitch=-1; c.accel=0; }
+		}
 	}
 	if (!v.access.canPlayerExit()) s_wantExit = false;
 	else if (scm_host::rules().controls.enterExit && pd.enterExitJustDown) s_wantExit = true;
-	if (s_wantExit) { c.accel = 0.0f; c.brake = v.speedFwd > 0.0f && !flying ? 1.0f : 0.0f; c.steer = 0.0f; }
+	if (s_wantExit) { c.pitch = 0; c.accel = 0.0f; c.brake = v.speedFwd > 0.0f && !flying ? 1.0f : 0.0f; c.steer = 0.0f; }
 	veh::setControls(s_car, c);
 	const float s = v.rawSteer;
 	const float ws = fabsf(s) > 1.0f ? 1.0f : fabsf(s);

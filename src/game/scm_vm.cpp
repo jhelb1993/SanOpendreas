@@ -3042,24 +3042,40 @@ bool PlaneOrder::velocity(const float* pos,const float* forward,float ground,flo
 	return true;
 }
 
-void StuntStats::sample(int id,bool bike,unsigned contacts,float pitch,float roll,float speed,uint32_t ms) {
+void StuntStats::sample(int id,bool bike,unsigned contacts,float pitch,float roll,float speed,uint32_t ms,float px,float py) {
 	using namespace vehmdl;
 	constexpr unsigned left=(1u<<WHEEL_FL)|(1u<<WHEEL_RL), right=(1u<<WHEEL_FR)|(1u<<WHEEL_RR);
 	constexpr unsigned front=(1u<<WHEEL_FL)|(1u<<WHEEL_FR), rear=(1u<<WHEEL_RL)|(1u<<WHEEL_RR);
 	Kind kind=None;
 	// Reject level bumps, airborne frames and motion below 1 m/s.
-	if (id>=0 && fabsf(speed)>.02f) {
+	if (id>=0 && (bike ? speed : fabsf(speed))>.02f) {
 		if (bike) {
 			if ((contacts&rear) && !(contacts&front) && pitch>.12f) kind=Wheelie;
 			if ((contacts&front) && !(contacts&rear) && pitch<-.12f) kind=Stoppie;
 		} else if ((contacts==left && roll>.12f) || (contacts==right && roll<-.12f)) kind=TwoWheels;
 	}
-	if (kind!=None) {
+	// Keep the readout briefly after landing. SCM conditions always reflect
+	// current contact, independently of the HUD timer.
+	if (vehicle!=id || ms>=showMs) { shown=None; showMs=0; }
+	else showMs-=ms;
+	if (kind!=None && ms) {
 		auto& a=last[kind];
-		if (active!=kind || id!=vehicle) a={};
+		const float dx=px-x, dy=py-y;
+		const float expected=fabsf(speed)*.05f*ms;
+		const float maxStep=.5f+expected*3;
+		const float d2=dx*dx+dy*dy;
+		const bool warp=id==vehicle && d2>maxStep*maxStep;
+		if (active!=kind || id!=vehicle || warp) {
+			a={};
+			shown=None;
+			showMs=0;
+		}
 		a.ms=ms>(uint32_t)(INT32_MAX-a.ms) ? INT32_MAX : a.ms+(int32_t)ms;
-		a.distance+=fabsf(speed)*.05f*ms; // moveSpeed is metres per 1/50 second
+		// A pitched bike's forward velocity underestimates road distance.
+		if (!warp) a.distance+=id==vehicle ? sqrtf(d2) : expected;
+		if (bike && a.ms>=200) { shown=kind; showMs=1500; }
 	}
+	x=px; y=py;
 	vehicle=id;
 	active=kind;
 }

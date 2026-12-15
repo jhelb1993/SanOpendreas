@@ -39,6 +39,7 @@ void asmTest(int f);
 #include "game/peddata.h"
 #include "game/animstore.h"
 #include "game/pedmodel.h"
+#include "game/pedanim.h"
 #include "game/peds.h"
 #include "game/weaponmodel.h"
 #include "game/world.h"
@@ -683,6 +684,58 @@ static void dbguiTest(int f) {
 	if (t == 19) {
 		fprintf(out, "== view %d hud %luus\n", k, (unsigned long)timing::sectionUs(timing::SEC_HUD));
 		dbgui::debugDump(out);
+	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_BIKESTUNTTEST)
+static void bikeStuntTest(int f) {
+	static int id=-1;
+	static FILE* out;
+	static int bmx=-1,moto=-1;
+	static unsigned passed;
+	if (f==1) {
+		cutscene::stop();
+		veh::removeAll();
+		bmx=vehmdl::request(vehdata::findModel(481));
+		moto=vehmdl::request(vehdata::findModel(522));
+	}
+	if (f==449) { vehmdl::release(bmx); vehmdl::release(moto); }
+	if (f<50 || f>=450) return;
+	const int t=(f-50)%100, run=(f-50)/100;
+	const int model=run<2 ? 522 : 481;
+	const bool back=!(run&1);
+	if (!t) {
+		if (!run) out=fopen("fat:/bike-stunts.txt","w");
+		player::leaveVehicleNow();
+		veh::removeAll();
+		scm_host::vm().stunts={};
+		player::respawn();
+		id=veh::spawn(vehdata::findModel(model),player::g.x,player::g.y+6,player::g.z+1,1.5708f,0);
+		if (id>=0) veh::setDriver(id,true);
+	}
+	if (t>=20 && t<45 && id>=0 && player::vehicleId()!=id) player::enterVehicleNow(id);
+	if (t==45 && id>=0 && player::vehicleId()==id) {
+		veh::setForwardSpeed(id,back ? 7 : 12);
+		input::debugHold(back ? KEY_A|KEY_DOWN : KEY_B|KEY_UP);
+	}
+	if (t==70) input::debugHold(0);
+	if (!out) return;
+	const auto* v=veh::get(id);
+	const auto& stats=scm_host::vm().stunts;
+	if (v && t>=44 && t%2==0)
+		fprintf(out,"%d %d in=%d speed=%.2f pitch=%.3f pad=%.1f susp=%.2f/%.2f kind=%d\n",
+		        run,t,player::vehicleId()==id,v->speedFwd*50,v->fwd[2],v->pitchIn,v->susp[0],v->susp[1],stats.active);
+	if (t==99) {
+		const auto& a=stats.last[back ? scm::StuntStats::Wheelie : scm::StuntStats::Stoppie];
+		fprintf(out,"bikeRun=%d model=%d ms=%ld dist=%.2f heap=%d\n",run,model,(long)a.ms,a.distance,mem::check());
+		if (a.ms>=200 && a.distance>0 && stats.active==scm::StuntStats::None &&
+		    v && player::vehicleId()==id && v->up[2]>.8f && mem::check()) ++passed;
+		if (run==3) {
+			fprintf(out,"bikePassed=%u\n",passed);
+			fclose(out);
+			out=nullptr;
+		}
 	}
 }
 #endif
@@ -3065,6 +3118,59 @@ static void scmDriveModeTest(int f) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_CHATTEST)
+// Compare the root, pelvis and both legs with the same idle frame before,
+// during and after the gesture. Also require real upper-body motion.
+static bool chatPoseTest(const anim::Skeleton* sk,const char* idle,const char* name) {
+	mem::Scratch scratch;
+	auto* sets=(pedanim::Set*)scratch.alloc(2*sizeof(pedanim::Set));
+	const int words=12*sk->numBones;
+	auto* a=(s32*)scratch.alloc(2*words*sizeof(s32));
+	if (!sets || !a) return false;
+	auto* b=a+words;
+	new (&sets[0]) pedanim::Set{};
+	new (&sets[1]) pedanim::Set{};
+	const cj::Clip base={idle,1.f,true,false,false,false,0.f};
+	bool ok=true, moved=false;
+	for (int frame=0;frame<20 && ok;++frame) {
+		pedanim::pose(sets[0],sk,&base,1,2);
+		if (frame>=2 && frame<15) ok=pedanim::gesture(sets[1],sk,idle,name,true,2);
+		else pedanim::pose(sets[1],sk,&base,1,2);
+		for (int i=0;i<2;++i) {
+			pedanim::advance(sets[i],sk,2);
+			pedanim::evaluate(sets[i],sk,i ? b : a);
+		}
+		for (int i=0;i<sk->numBones;++i) {
+			const int id=sk->nodes[i].boneId;
+			const bool same=!memcmp(a+i*12,b+i*12,12*sizeof(s32));
+			if (id==0 || id==1 || (id>=41 && id<=54) || frame==19) ok &= same;
+			if (id==24 || id==34) moved |= !same;
+		}
+	}
+	for (int i=0;i<2;++i) pedanim::reset(sets[i]);
+	return ok && moved;
+}
+static void chatTest(int f) {
+	static int passed;
+	if (f==1) cutscene::stop();
+	if (f<35 || f>=43) return;
+	static const char* const names[]={"IDLE_chat","endchat_01","endchat_02","fucku"};
+	const char* name=names[(f-35)%4];
+	const char* idle=f<39 ? "IDLE_stance" : "woman_idlestance";
+	bool ok=false;
+	for (int i=0;i<pedmodel::MAX;++i) if (pedmodel::ready(i)) {
+		ok=chatPoseTest(pedmodel::get(i)->skel,idle,name);
+		break;
+	}
+	if (ok) ++passed;
+	if (auto* out=fopen("fat:/chat-test.txt",f==35 ? "w" : "a")) {
+		fprintf(out,"%s %s ok=%d\n",idle,name,ok);
+		if (f==42) fprintf(out,"chatPassed=%d heap=%d\n",passed,mem::check());
+		fclose(out);
+	}
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSCENETEST)
 static void scmSceneTest(int f) {
 	if (f==155) player::teleport(2090,2405,10.82f,0,true);
@@ -4351,6 +4457,9 @@ void draw() {
 #ifdef GTASADS_VEHSPAWNTEST
 			vehSpawnTest(s_gameFrames);
 #endif
+#ifdef GTASADS_BIKESTUNTTEST
+			bikeStuntTest(s_gameFrames);
+#endif
 #ifdef GTASADS_SKIDTEST
 			skidTest(s_gameFrames);
 #endif
@@ -4506,6 +4615,9 @@ void draw() {
 #endif
 #ifdef GTASADS_SCMDRIVEMODETEST
 			scmDriveModeTest(s_gameFrames);
+#endif
+#ifdef GTASADS_CHATTEST
+			chatTest(s_gameFrames);
 #endif
 #ifdef GTASADS_SCMSCENETEST
 			scmSceneTest(s_gameFrames);

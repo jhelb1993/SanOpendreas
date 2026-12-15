@@ -53,5 +53,22 @@ int main() {
 		check(a, b, &n);
 		check(b, a, &n);
 	}
+	// Ascending diagonal, parallel lane offsets, clamped endpoints and
+	// a paged-in bridge at identical XY with different elevations.
+	a.x = -80; a.y = 80; a.z = -8;
+	b.x = -56; b.y = 112; b.z = 24;
+	assert(route.segment(a, b));
+	assert(route.height(a, b, -10.f, 10.f) == -1.f);
+	assert(route.height(a, b, -8.5f, 12.f) == 1.f);
+	assert(route.height(a, b, -4.5f, 9.f) == 1.f);
+	assert(route.height(a, b, -4.f, 18.f) == 3.f);
+	assert(route.height(a, b, -13.f, 6.f) == -1.f);
+	a.z = 112; b.z = 80;
+	assert(route.segment(a, b));
+	assert(route.height(a, b, -8.5f, 12.f) == 12.f);
+	b.z = a.z;
+	assert(route.height(a, b, -8.5f, 12.f) == 14.f);
+	assert(!route.segment(a, a));
+	assert(route.height(a, a, -10.f, 10.f) == 14.f);
 	printf("%u traffic steering targets matched\n", checks);
 }

@@ -51,7 +51,10 @@ static bool playLayer(State*& state, const anim::Skeleton* skel, const scm::Anim
 	s.clip = clip;
 	s.hash = sa_hash::fnv1a(request.name);
 	s.task = request.task;
-	s.partial = s.task == 0x0729 || s.task == 0x0677 || s.task == 0x0A1D;
+	// Generic PLAY_ANIM can request the same rootless gestures as TASK_CHAT.
+	const int root = s.player.rootNode;
+	s.partial = s.task == 0x0729 || s.task == 0x0677 || s.task == 0x0A1D ||
+	            (root >= 0 && !s.player.nodeSeq[root]);
 	s.player.loop = request.loop;
 	s.lockX = request.lockX;
 	s.lockY = request.lockY;

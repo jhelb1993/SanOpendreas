@@ -1559,6 +1559,11 @@ static void driveTraffic(Car& c, bool physics) {
 		return;
 	}
 	if (!c.route.segment(*a, *b)) { nextRoad(c); return; }
+	if (!physics && !v.noCollision) {
+		const float target = c.route.height(*a, *b, v.pos[0], v.pos[1]) + TrafficRoute::surfaceOffset + c.rideHeight;
+		v.pos[2] += clampf(target - v.pos[2], -.1f, .1f);
+		c.roadPose = true;
+	}
 	const float shift=v.lane.scale()-1.f;
 	float tx=c.route.targetX+shift*c.route.laneX-v.pos[0];
 	float ty=c.route.targetY+shift*c.route.laneY-v.pos[1];
@@ -1632,7 +1637,19 @@ void step() {
 			c.pad.handbrake = true;
 			if (v.speedFwd > 0.02f) c.pad.brake = 1.0f;
 		} else if (v.npcDriver) {
-			const bool physics = v.noCollision || (inRange(v) && col::available());
+			bool physics = v.noCollision || (inRange(v) && col::available());
+			// Transfer to suspension only on a nearby, loaded road deck.
+			if (physics && c.roadPose && !v.noCollision) {
+				const float z = v.pos[2] - c.rideHeight;
+				col::Hit floor;
+				physics = col::groundAt(v.pos[0], v.pos[1], z + 1.f, z - 1.5f, floor) && floor.nz > .55f;
+				if (physics) {
+					v.pos[2] = floor.z + c.rideHeight;
+					v.moveSpeed[2] = 0.f;
+					pull(c);
+					c.roadPose = false;
+				}
+			}
 #ifdef GTASADS_ASMTEST
 			const u32 start = timing::ticks();
 #endif
@@ -1782,7 +1799,7 @@ bool spawnEmergency(int model,float x,float y,float z) {
 			if (!roadOpen(b)) continue;
 			const float dx=roadX(b)-px,dy=roadY(b)-py;
 			if (dx*dx+dy*dy<1.f) continue;
-			const int id=spawn(index,px,py,pz+.75f,atan2f(-dx,dy));
+			const int id=spawn(index,px,py,pz,atan2f(-dx,dy));
 			if (id<0) return false;
 			auto& c=g_cars[id];
 			c.roadFrom=nodes[i].index;

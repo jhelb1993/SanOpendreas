@@ -31,7 +31,7 @@ struct Hand {
 	char drive;                               // 'F' / 'R' / '4'
 	uint32_t hflags, mflags;
 	// tBikeHandlingData
-	q maxLean, desLean, speedSteer, slipSteer;
+	q maxLean, wheelieSin, speedSteer, stoppieSin;
 	// tBoatHandlingData
 	q thrustY, thrustZ, thrustAppZ, aqForce, aqLimit, aqOffset;
 	q boatMoveRes[3], boatTurnRes[3];         // ^TS
@@ -107,7 +107,8 @@ struct Car {
 	TrafficRoute route;
 	uint32_t trafficBorn;
 	uint16_t trafficOffscreen;
-	bool trafficSeen;
+	bool trafficSeen, roadPose;
+	float rideHeight;
 	// state
 	bool placed;
 	bool cutscene;

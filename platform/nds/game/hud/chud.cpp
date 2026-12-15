@@ -781,6 +781,16 @@ void draw(bool showRadar, bool showZones) {
 	    in.touchY < s_missionBox.y + s_missionBox.h) {
 		if (cab) taxi::tap(); else vigilante::tap();
 	}
+	// Draw only after handling taps. A stunt readout is never an odd-job button.
+	const auto& stunt=scm_host::vm().stunts;
+	char result[36];
+	if (!scmLine && !side && !missions::active() && stunt.shown!=scm::StuntStats::None) {
+		const auto& a=stunt.last[stunt.shown];
+		const int dm=int(a.distance*10);
+		snprintf(result,sizeof result,"%ld.%ld s  %d.%d m",long(a.ms/1000),long(a.ms/100%10),dm/10,dm%10);
+		sideTitle=stunt.shown==scm::StuntStats::Wheelie ? "WHEELIE" : "STOPPIE";
+		side=result;
+	}
 	const char* instrStr = scmLine ? scmLine : side ? side : missions::instruction();
 	sig = mix(missions::completed() * 8 + missions::objective(), (u32)(uintptr_t)instrStr);
 	if (side) {

@@ -5550,12 +5550,13 @@ void update() {
 	const int driven=player::driving() && !world::area() ? player::vehicleId() : -1;
 	const auto* vehicle=driven>=0 ? veh::get(driven) : nullptr;
 	if (vehicle && (vehicle->cls==veh::CLS_BIKE || vehicle->cls==veh::CLS_AUTOMOBILE) &&
-	    vehicle->health>0 && vehicle->up[2]>.25f) {
+	    vehicle->health>0 && vehicle->up[2]>.25f && !vehicle->inWater && !vehicle->noCollision &&
+	    !vehicle->linked && !vehicle->playback && !vehicle->frozen) {
 		unsigned contacts=0;
 		for (int i=0;i<4;++i) if (vehicle->susp[i]<1.f) contacts|=1u<<i;
 		s_vm.stunts.sample(driven,vehicle->cls==veh::CLS_BIKE,contacts,vehicle->fwd[2],
-		                   vehicle->right[2],vehicle->speedFwd,dtMs);
-	} else s_vm.stunts.active=scm::StuntStats::None;
+		                   vehicle->right[2],vehicle->speedFwd,dtMs,vehicle->pos[0],vehicle->pos[1]);
+	} else s_vm.stunts.sample(-1,false,0,0,0,0,dtMs,0,0);
 	s_vm.update(dtMs, 128);
 	contacts::recent = {};
 	cj::syncPlayerModel(s_vm.rules().playerModel);

@@ -67,9 +67,9 @@ void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int 
 			for (int j = 0; j < SLOTS && k < 0; j++)
 				if (!s.slots[j].alive) k = j;
 			if (k < 0) {
-				k = 0;
-				for (int j = 1; j < SLOTS; j++)
-					if (s.slots[j].weight < s.slots[k].weight) k = j;
+				for (int j = 0; j < SLOTS; j++)
+					if (!keep[j] && (k < 0 || s.slots[j].weight < s.slots[k].weight)) k = j;
+				if (k < 0) continue;
 			}
 			if (!play(s.slots[k], skel, c.name)) continue;
 			s.slots[k].hash = h;
@@ -77,6 +77,7 @@ void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int 
 		}
 		Slot& sl = s.slots[k];
 		sl.weight = c.weight;
+		sl.gesture = false;
 		sl.anim.loop = c.loop ? 1 : 0;
 		sl.anim.extractRoot = c.extract || inPlace;
 		sl.movesPed = c.extract && !inPlace;
@@ -94,6 +95,18 @@ void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int 
 		sl.weight -= BLEND_OUT_PER_TICK * (float)dt60;
 		if (sl.weight <= 0.0f) kill(sl);
 	}
+}
+
+bool gesture(Set& s, const anim::Skeleton* skel, const char* idle, const char* name, bool loop, int dt60) {
+	const cj::Clip clips[] = {
+		{idle, 1.f, true, false, false, false, 0.f},
+		{name, 1.f, loop, false, false, false, 0.f}
+	};
+	pose(s, skel, clips, 2, dt60);
+	const int slot = findSlot(s, sa_hash::fnv1a(name));
+	if (slot < 0) return false;
+	s.slots[slot].gesture = true;
+	return playing(s, idle);
 }
 
 float phase(const Set& s, const char* name) {
@@ -169,12 +182,28 @@ void evaluate(Set& s, const anim::Skeleton* skel, s32* world, scriptanim::Track*
 			}
 		}
 		auto* locals = count ? (anim::Local*)scratch.alloc(sizeof(anim::Local) * count * skel->numBones) : nullptr;
+		// IDLE_chat, endchat and the argument gesture have no root or legs.
+		// Do not blend the DFF bind transform into the actor as they fade.
+		unsigned gestures = 0;
+		int index = 0;
 		while (locals && mask) {
-			Slot& sl = s.slots[__builtin_ctz(mask)];
+			const unsigned slot = __builtin_ctz(mask);
+			Slot& sl = s.slots[slot];
 			mask &= mask - 1;
+			const s32 weight = w[index++];
+			if (sl.gesture) {
+				gestures |= 1u << slot;
+				continue;
+			}
+			w[n] = weight;
 			ptrs[n] = locals + n * skel->numBones;
 			anim::sampleLocal(skel, sl.anim, ptrs[n]);
 			++n;
+		}
+		while (gestures && n) {
+			Slot& sl = s.slots[__builtin_ctz(gestures)];
+			gestures &= gestures - 1;
+			anim::overlayRotations(skel, sl.anim, ptrs, n, int(sl.weight * 4096.f + .5f));
 		}
 	}
 	if (scripted) track->blend(skel, ptrs, w, n, world);

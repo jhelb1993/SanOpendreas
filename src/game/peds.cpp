@@ -1275,7 +1275,16 @@ static void encounterStep(Ped& p, int dt) {
 			loop = true;
 		}
 	}
-	if (clip) {
+	if (clip && other) {
+		const auto* sk = skel(p);
+		if (pedanim::gesture(p.anim, sk, p.mo.idle, clip, loop, dt)) {
+			pedmove::suspend(p.move);
+			pedanim::advance(p.anim, sk, dt);
+			return;
+		}
+		s_encounter.stop();
+	} else if (clip) {
+		// Road-crossing clips include the complete standing pose.
 		oneShot(p, clip, loop, false, dt);
 		if (pedanim::playing(p.anim, clip)) return;
 		s_encounter.stop(); // clip unavailable under STREAM pressure

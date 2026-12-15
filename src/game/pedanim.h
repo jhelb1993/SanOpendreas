@@ -25,7 +25,7 @@ struct Slot {
 	uint32_t hash;
 	float weight;
 	uint8_t alive;
-	bool movesPed;
+	bool movesPed, gesture;
 };
 
 struct Set {
@@ -37,6 +37,8 @@ void reset(Set& s);       // releases every clip
 // cj::pose semantics. `dt60` scales the blend-out of the clips not listed.
 // In-place reactions discard XY motion even while the slot fades out.
 void pose(Set& s, const anim::Skeleton* skel, const cj::Clip* clips, int n, int dt60 = 1, bool inPlace = false);
+// A rootless conversational gesture only supplies rotations over a standing pose.
+bool gesture(Set& s, const anim::Skeleton* skel, const char* idle, const char* name, bool loop, int dt60);
 float phase(const Set& s, const char* name);   // -1 when not playing
 bool ended(const Set& s, const char* name);
 bool playing(const Set& s, const char* name);
