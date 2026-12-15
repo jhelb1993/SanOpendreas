@@ -9,6 +9,7 @@
 #include "backend/palette.h"
 #include "backend/radar_row.h"
 #include "game/anim.h"
+#include "game/cj.h"
 #include "game/collision.h"
 #include "game/fx.h"
 #include "game/hud/subfb.h"
@@ -410,6 +411,9 @@ static void writeDriveProfile() {
 void asmTest(int f) {
 	static int car = -1;
 	static bool bike;
+#ifdef GTASADS_PREDICTTEST
+	static bool occupied;
+#endif
 	static u32 hits, misses;
 	if (f == 1) {
 		cutscene::stop();
@@ -437,29 +441,35 @@ void asmTest(int f) {
 		if (FILE* flag = fopen("fat:/gtasads_bike.txt", "r")) {
 			bike = true;
 			fclose(flag);
+		} else if (FILE* flag = fopen("fat:/gtasads_carjack.txt", "r")) {
+			occupied = true;
+			fclose(flag);
 		}
-#endif
 		// Free the visible set for the test vehicle before measuring the rebuilt street.
-		if (bike) world::suspend();
+		if (bike || occupied) world::suspend();
+#endif
 		car = veh::spawnInFront(vehdata::findModel(bike ? 522 : 492));
 	}
 #ifdef GTASADS_PREDICTTEST
-	static bool occupied;
-	static int cleared, fallen, drivingAt;
+	static int candidate = -1, cleared, fallen, drivingAt, pulling;
 	static float startX, startY;
-	if (f == 420 && !bike && veh::get(car)) {
-		if (FILE* flag = fopen("fat:/gtasads_carjack.txt", "r")) {
-			fclose(flag);
-			occupied = true;
-			veh::Vehicle* v = veh::get(car);
-			v->npcDriver = true;
-			startX = v->pos[0];
-			startY = v->pos[1];
-			veh::setControls(car, { 0.4f, 1.0f, 0, 0, 0, false, false });
-		}
+	if (f == 420 && occupied && veh::get(car)) {
+		peds::draggedDraws = 0;
+		veh::Vehicle* v = veh::get(car);
+		v->npcDriver = true;
+		startX = v->pos[0];
+		startY = v->pos[1];
+		// Start within Y range even when spawnInFront chose a distant clear spot.
+		player::g.x = startX - v->right[0] * 2.f;
+		player::g.y = startY - v->right[1] * 2.f;
+		player::g.z = v->pos[2];
+		player::placeOnGround();
+		candidate = veh::findEnterable(player::g.x, player::g.y, player::g.z, 5.f);
+		veh::setControls(car, { 0.4f, 1.0f, 0, 0, 0, false, false });
 	}
 	if (occupied && f > 420 && f <= 890 && veh::get(car)) {
 		const auto& v = *veh::get(car);
+		if (cj::clipPhase("CAR_pullout_LHS") >= 0 || cj::clipPhase("CAR_pulloutL_LHS") >= 0) ++pulling;
 		if (!cleared && !v.npcDriver) cleared = f;
 		if (!drivingAt && player::driving() && player::vehicleId() == car) drivingAt = f;
 		if (cleared && !fallen && !drivingAt) {
@@ -540,6 +550,7 @@ void asmTest(int f) {
 			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
 				if (occupied && veh::get(car)) {
 					const auto& v = *veh::get(car);
+					fprintf(out, "inReach=%d pullFrames=%d driverDraws=%u\n", candidate == car, pulling, peds::draggedDraws);
 					fprintf(out, "cleared=%d fallen=%d drivingAt=%d player=%d npc=%d gas=%.2f dx=%.2f dy=%.2f\n",
 					        cleared, fallen, drivingAt, v.status == veh::STATUS_PLAYER, v.npcDriver,
 					        v.gas, v.pos[0] - startX, v.pos[1] - startY);

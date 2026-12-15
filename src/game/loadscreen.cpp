@@ -255,6 +255,11 @@ static bool jobReport() {
 	return true;
 }
 
+// Direct starts need the loading tune's STREAM blocks for street models.
+// A prologue still prepares the seated driver before the cast takes over.
+static bool jobProloguePeds() { return !cutscene::originalReady() || peds::initStep(); }
+static bool jobStreetPeds() { return cutscene::originalReady() || peds::initStep(); }
+
 static bool (*const s_jobs[])() = {
 	jobFreeFrontend, jobResetSession,
 	jobSplash,
@@ -294,10 +299,10 @@ static bool (*const s_jobs[])() = {
 	vehdata::initStep, vehdata::indexModelsStep, jobTracks, jobTraffic,
 	world::initStep,
 	jobCol,
-	peds::initStep, // spawn only after ground collision is ready
+	jobProloguePeds,
 };
 static bool (*const s_castJobs[])() = {
-	jobCutsceneActors, jobCutsceneVehicles, jobReport,
+	jobStreetPeds, jobCutsceneActors, jobCutsceneVehicles, jobReport,
 };
 static constexpr int NUM_CAST_JOBS = sizeof(s_castJobs) / sizeof(s_castJobs[0]);
 static constexpr int NUM_JOBS = sizeof(s_jobs) / sizeof(s_jobs[0]);
@@ -398,10 +403,9 @@ bool update() {
 	}
 	if (s_phase != Phase::FADE_OUT || now - s_fadeT0 < FADE_VBLANKS) return false;
 	if (prologue) return true;
-	if (!cutscene::originalReady()) return jobReport();
 
 	// The loading tune holds two large STREAM blocks until fade-out.
-	// Give them back before requesting the airport cast and taxi. Keep
+	// Give them back before requesting street models or the airport cast. Keep
 	// rendering black and servicing uploads while those jobs run.
 	end();
 	s_phase = Phase::CAST;

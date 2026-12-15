@@ -20,10 +20,11 @@ void shutdown();
 void sceneTransitionDone();
 void update();     // once per in-game frame (VM + pickup collection + blip sync)
 void drawOverlay();
-void drawWorldEffects(float originX, float originY, float originZ); // pickups + red mission spheres
+void drawWorldEffects(float originX, float originY, float originZ, float yaw); // pickups + red mission spheres
 bool ready();
 bool controlOn();
 void toggleRecruit();
+bool pullDriver(int vehicle, bool low);
 void warpGroup(int fromArea);
 // Damage hooks use live pool indices. A negative victim ped denotes CJ.
 void carDamaged(int vehicle, int sourceCar = -1, bool byPlayer = false, int cause = scm::UnknownDamage);

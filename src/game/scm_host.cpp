@@ -1184,6 +1184,14 @@ public:
 		else detach(p);
 	}
 
+	void releasePassengers(const ScriptPed& driver) {
+		for (auto& other : s_peds) {
+			if (&other == &driver || !other.used || other.car != driver.car || other.groupRide ||
+			    other.stage != Stage::Seated || (other.rules.flags & scm::EntityRules::StayWhenJacked)) continue;
+			taskLeaveCar(100 + int(&other - s_peds), driver.car);
+		}
+	}
+
 	void updatePassenger(ScriptPed& p, int actor, int dt, int ms) {
 		if (p.waitingCar) {
 			const int car = p.waitingCar;
@@ -1210,11 +1218,7 @@ public:
 			// passenger seat is available, never share the driver's slot.
 			const int car = p.car;
 			if (p.stage == Stage::Seated) {
-				for (auto& other : s_peds) {
-					if (&other == &p || !other.used || other.car != car || other.groupRide ||
-					    other.stage != Stage::Seated || (other.rules.flags & scm::EntityRules::StayWhenJacked)) continue;
-					taskLeaveCar(100 + (int)(&other - s_peds), car);
-				}
+				releasePassengers(p);
 			}
 			if (p.stage == Stage::Seated && (p.rules.flags & scm::EntityRules::StayWhenJacked))
 				warpPassenger(actor, car, -1);
@@ -4635,6 +4639,10 @@ static void updatePickups(uint32_t vb) {
 		for (int i = 0; i < Pool::Capacity; ++i) {
 			const auto& p = pool.points[i];
 			if (!p.live()) continue;
+			if (i >= Pool::Stock && pool.extra[i-Pool::Stock].expired(vb)) {
+				s_host.removePickup(i+1);
+				continue;
+			}
 			if (p.kind == Pool::Cash) {
 				const auto& e = pool.extra[i-Pool::Stock];
 				if (!e.type && now-e.minute >= 30) { s_host.removePickup(i+1); continue; }
@@ -4655,6 +4663,8 @@ static void updatePickups(uint32_t vb) {
 		auto& p = pool.points[i];
 		if (!p.live()) continue;
 		auto* e = i >= Pool::Stock ? &pool.extra[i-Pool::Stock] : nullptr;
+		if (e && e->deathDrop == Pool::Temporary &&
+		    (cj.inVehicle || !e->available(vb) || !p.near(cj.x,cj.y,cj.z,1.f))) continue;
 		if (p.kind == Pool::Income) pool.accrue(i, now);
 		if (p.kind == Pool::Snapshot) {
 			if (!photo || !inViewfinder(p)) continue;
@@ -5022,7 +5032,45 @@ static void drawSearchlights(float ox,float oy,float oz) {
 	}
 }
 
-void drawWorldEffects(float ox, float oy, float oz) {
+// Small, camera-facing pickup icons. Reuse the pickup's item ID and avoid
+// streaming a separate model/texture for every weapon lying on the street.
+static void drawDrop(float x, float y, float z, float yaw, int model, int id) {
+	glPushMatrix();
+	glTranslatef(x, y, z);
+	glRotatef(yaw * 57.29578f, 0.f, 1.f, 0.f);
+	glDisable(GL_TEXTURE_2D);
+	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(id & 63));
+	glBegin(GL_QUADS);
+	auto rect = [](int l, int b, int r, int t, u16 colour) {
+		glColor(colour);
+		glVertex3v16(l*128, b*128, 0);
+		glVertex3v16(r*128, b*128, 0);
+		glVertex3v16(r*128, t*128, 0);
+		glVertex3v16(l*128, t*128, 0);
+	};
+	if (model == 1212) {
+		rect(-8,-4,8,-2,RGB15(3,12,5));
+		rect(-8,-2,-2,4,RGB15(7,28,10));
+		rect(-2,-2,2,4,RGB15(31,31,22));
+		rect(2,-2,8,4,RGB15(7,28,10));
+	} else {
+		const int slot = scm::Inventory::slot(scm::Inventory::fromModel(model));
+		if (slot >= 2 && slot <= 7) {
+			const int end = slot == 2 ? 6 : 11;
+			rect(-7,1,end,4,RGB15(31,25,7));
+			rect(-7,-5,-3,1,RGB15(20,15,7));
+			if (slot != 2) rect(0,-3,3,1,RGB15(31,25,7));
+		} else {
+			rect(-2,-7,2,-3,RGB15(20,15,7));
+			rect(-3,-3,3,7,RGB15(31,25,7));
+		}
+	}
+	glEnd();
+	glEnable(GL_TEXTURE_2D);
+	glPopMatrix(1);
+}
+
+void drawWorldEffects(float ox, float oy, float oz, float yaw) {
 	auto rope=[&](float wx,float wy,float top,float length,bool hook) {
 		const float x=wx-ox, z=oy-wy;
 		if (length<=0 || x*x+z*z > 60*60) return;
@@ -5093,6 +5141,10 @@ void drawWorldEffects(float ox, float oy, float oz) {
 		const auto* e = i >= Pool::Stock ? &s_host.pickups.extra[i-Pool::Stock] : nullptr;
 		if (pk.kind == Pool::Income && !e->amount) continue;
 		const int model = e ? e->model : 0;
+		if (e && e->deathDrop) {
+			drawDrop(dx, dy, dz, yaw, model, id++);
+			continue;
+		}
 		const u16 col = pk.kind == Pool::Locked || model == 1240 ? RGB15(31,6,6) :
 		                pk.kind == Pool::Oyster || model == 1242 ? RGB15(8,22,31) :
 		                pk.kind == Pool::Horseshoe ? RGB15(31,25,4) :
@@ -5105,6 +5157,24 @@ void drawWorldEffects(float ox, float oy, float oz) {
 bool ready() { return s_vm.ready(); }
 scm::Vm& vm() { return s_vm; }
 const scm::WorldRules& rules() { return s_vm.rules(); }
+
+// CTaskComplexCarSlowBeDraggedOut. Keep the original script actor and
+// release its seat before CJ starts CAR_getin. StayWhenJacked is handled
+// by updatePassenger when CJ takes control.
+bool pullDriver(int vehicle, bool low) {
+	const auto* v = veh::get(vehicle);
+	if (!v) return false;
+	for (auto& p : s_peds) {
+		if (!p.used || !p.car || s_cars[p.car - 1] != vehicle || p.seat != peds::DRIVER_SEAT ||
+		    p.stage != Stage::Seated || (p.rules.flags & (scm::EntityRules::StayWhenJacked | scm::EntityRules::NoDrag)))
+			continue;
+		s_host.releasePassengers(p);
+		s_host.detach(p);
+		peds::pullFromSeat(p.worldPed, *v, low);
+		return true;
+	}
+	return false;
+}
 
 bool driverProtected(int vehicle) {
 	for (const auto& p : s_peds)

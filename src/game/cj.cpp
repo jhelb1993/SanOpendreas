@@ -400,7 +400,7 @@ static bool loadPart(int i) {
 }
 
 // The on-foot control set, pinned in RAM at load: locomotion, jump, unarmed
-// aim/fight and the armed aim shuffle (~105 KB of ped.ifp's ~900 KB). Every
+// aim/fight, armed aim shuffle and NPC fall (~109 KB of ped.ifp's ~900 KB). Every
 // other clip streams from the cart the first time it plays. Do not trim
 // JUMP_* or FIGHTIDLE: player.cpp switches to those immediately, and a miss
 // there froze CJ in the locomotion pose while jumping or aiming.
@@ -409,6 +409,7 @@ static const char* const k_resident[] = {
 	"walk_start", "idle_tired", "run_stop", "run_stopr",
 	"jump_launch", "jump_launch_r", "jump_glide", "jump_land", "fall_land",
 	"fightidle", "fighta_1", "fighta_2", "fighta_3",
+	"KO_skid_front", // shared NPC death fallback, including its final grounded pose
 	"fightsh_fwd", "fightsh_bwd", "fightsh_left", "fightsh_right",
 	"idle_armed", "gun_stand",
 	"gunmove_fwd", "gunmove_bwd", "gunmove_l", "gunmove_r",

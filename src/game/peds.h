@@ -154,8 +154,12 @@ bool scriptAim(int idx, float x, float y, float z, bool fire, int target=-1,
                bool* hit=nullptr,int delay=0,bool crouch=false);
 void setScriptPedAttackPlayer(int idx);
 void clearScriptPedTasks(int idx, int ticks = 300);
-// Ejects a fleeing/hostile NPC driver beside a carjacked vehicle.
-void carjackEject(float x, float y, float z, float heading, bool low, bool isCop);
+#ifdef GTASADS_PREDICTTEST
+extern unsigned draggedDraws;
+#endif
+// Ambient traffic needs a new pedestrian. Scripted drivers keep their actor.
+void carjackEject(const veh::Vehicle& car, bool low, bool isCop);
+void pullFromSeat(int idx, const veh::Vehicle& car, bool low);
 void removeAll();
 void suspendForCutscene();
 void suspendForShop();

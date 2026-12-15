@@ -351,7 +351,7 @@ void draw() {
 		// peds after the vehicles (their own polygon budget, nearest first)
 		if (visible.count || visible.driverCount) peds::draw(pedView, visible);
 		weaponmodel::drawEffects(px, py, vz, yaw, pitch);
-		scm_host::drawWorldEffects(px, py, vz);
+		scm_host::drawWorldEffects(px, py, vz, yaw);
 		entryexits::drawMarker(px, py, vz);
 
 		if (dbg::opts.ground || !world::ready()) {

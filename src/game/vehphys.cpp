@@ -980,6 +980,59 @@ void applyScriptForce(int id,const float* force,const float* offset) {
 	v->asleep=false;
 }
 
+// CTrain stays on the rails. Its sparse body spheres leave gaps along
+// coaches, so test the other vehicle against the full track-aligned hull.
+struct RailContact { V normal, point; q depth; };
+
+static bool railContact(const Car& car, const Car& train, V delta, q margin, RailContact& hit) {
+	hit.depth = 0;
+	for (int i = 0; i < car.numSph; ++i) {
+		const V offset = rot(car, car.sph[i]);
+		const V p = unrot(train, delta + offset);
+		const q radius = car.sphR[i] + margin;
+		V n;
+		for (int k = 0; k < 3; ++k)
+			n[k] = p[k] - fx::clamp(p[k], train.bmin[k], train.bmax[k]);
+		if (fx::dot48(n, n) >= int64_t(radius) * radius) continue;
+		q distance = normalise(n);
+		if (!distance) {
+			// A fast step put the centre inside. Escape through the nearest face.
+			q nearest = F(64);
+			for (int k = 0; k < 3; ++k) {
+				const q lo = p[k] - train.bmin[k], hi = train.bmax[k] - p[k];
+				if (fx::min(lo, hi) >= nearest) continue;
+				nearest = fx::min(lo, hi);
+				n = {};
+				n[k] = lo < hi ? -ONE : ONE;
+			}
+			distance = -nearest;
+		}
+		if (radius - distance <= hit.depth) continue;
+		hit.depth = radius - distance;
+		hit.normal = rot(train, n);
+		hit.point = offset - hit.normal * car.sphR[i];
+	}
+	return hit.depth > 0;
+}
+
+static void collideTrain(Car& car, const Car& train, V delta) {
+	RailContact hit;
+	if (!railContact(car, train, delta, 0, hit)) return;
+	const V correction = hit.normal * hit.depth;
+	for (int k = 0; k < 3; ++k) car.pos[k] += correction[k];
+	const V cw = rot(car, car.com);
+	const q vn = dot(speedAt(car, hit.point, cw) - train.move, hit.normal);
+	if (vn < 0) {
+		const q dv = mul(mul(-F(1.1), vn), massRel(car, hit.point - cw, hit.normal));
+		applyForce(car, hit.normal * dv, hit.point, cw);
+		if (dv > car.impactJ) { car.impactJ = dv; car.impactRel = hit.point; }
+	}
+	car.v.asleep = false;
+	car.fakePhysics = 0;
+	car.speedFwd = dot(car.move, car.fwd);
+	publish(car);
+}
+
 bool carsTouching(int first,int second) {
 	if (first==second || !get(first) || !get(second)) return false;
 	const auto& a=g_cars[first];
@@ -992,6 +1045,9 @@ bool carsTouching(int first,int second) {
 		if (d>F(32) || d<-F(32)) return false;
 		delta[i]=q(d);
 	}
+	RailContact hit;
+	if (a.v.cls == CLS_TRAIN) return railContact(b, a, -delta, F(.04), hit);
+	if (b.v.cls == CLS_TRAIN) return railContact(a, b, delta, F(.04), hit);
 	for (int i=0;i<a.numSph;++i) {
 		const V base=delta+rot(a,a.sph[i]);
 		for (int k=0;k<b.numSph;++k) {
@@ -1005,14 +1061,21 @@ bool carsTouching(int first,int second) {
 
 // CPhysical::ApplyCollision, shared by sphere pairs and bicycle contacts.
 void physPair(Car& A, Car& B) {
+	const bool rail = A.v.cls == CLS_TRAIN || B.v.cls == CLS_TRAIN;
+	const q reach = A.radius + B.radius;
+	const q limit = rail ? reach : F(12);
 	V dAB;
 	for (int k = 0; k < 3; k++) {
 		const fx::wp d = A.pos[k] - B.pos[k];
-		if (d > ((fx::wp)12 << fx::SH) || d < -((fx::wp)12 << fx::SH)) return;
+		if (d > limit || d < -limit) return;
 		dAB[k] = (q)d;
 	}
-	const q reach = A.radius + B.radius;
 	if (fx::dot48(dAB, dAB) > (int64_t)reach * reach) return;
+	if (rail) {
+		if (A.v.cls != CLS_TRAIN) collideTrain(A, B, dAB);
+		else if (B.v.cls != CLS_TRAIN) collideTrain(B, A, -dAB);
+		return;
+	}
 	// SET_CAR_HEAVY affects contact response without changing handling.cfg.
 	const float ma = A.h.mass * (A.v.heavy ? 2.f : 1.f);
 	const float mb = B.h.mass * (B.v.heavy ? 2.f : 1.f);

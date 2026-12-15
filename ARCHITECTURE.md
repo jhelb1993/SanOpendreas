@@ -2459,6 +2459,11 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
     CVehicle::FlyingControl FLIGHTMODEL_HELI / PLANE ported term by term (thrust + fall-off, side slip, yaw/roll/pitch
     + stabilisers, attack / form lift, hover compensation, ceiling 800 m, turn / speed resistance, speed caps).
   - TRAIN: kinematic on the nearest tracks.dat loop (accel / brake along the track, bogie points give the axes).
+    CPhysical tests the other vehicle's body spheres against the train's oriented
+    bounds along its entire length. The deepest contact separates the road vehicle
+    and transfers relative speed at the contact point. The train keeps its rail pose
+    and speed. SCM contact queries use the same hull. The host test above covers
+    sustained side contact, a moving train hitting a parked car and vertical clearance.
   Vehicles > 10 m from the player are frozen (outside the collision near list), resting undriven ones sleep.
   Host harness used while porting: compile `vehphys.cpp` + `fx.cpp` with stubbed col / vehdata / water (flat
   ground or sea), see git history of this section; it reproduced 0-100 km/h ~4.5 s (Greenwood), heli hover/climb,
@@ -2549,7 +2554,8 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   2.3 m for oncoming vehicles so opposite lanes 2.7 m apart can pass. Each car stores lane targets and look-ahead geometry in
   `game/traffic_route.h` (48 bytes). The cache compares XY coordinates on every
   step so road paging cannot leave stale pointers. A missing next node disables
-  look-ahead. Only distances from 3 to 12 m need the blend calculation.
+  look-ahead. Drivers brake and retain their seats when a current link is
+  unavailable, retrying the route as roads stream back in. Only distances from 3 to 12 m need the blend calculation.
   NPC skid audio requires actual wheel slip, not merely a transient wheel state. A driver car
   despawns after 120 frames offscreen and >48 m away (or beyond 80 m); unseen
   new spawns beyond 22 m are recycled after 180 frames outside the view. Empty, unclaimed cars
@@ -2563,8 +2569,12 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   This leaves polygon RAM for the map. Player, scripted and cutscene cars keep their full models.
   During the approach the targeted traffic car brakes and ignores its last steering and throttle
   commands. After the door opens, the driver leaves the seat and CJ plays the matching pullout
-  animation. The driver becomes a pedestrian using the resident model and a CAR_jacked clip,
-  then gets up and flees or reacts to CJ. A full pool can recycle the farthest ambient ped.
+  animation. The ambient driver reuses a resident model. A seated mission driver keeps
+  the original actor and releases the SCM seat before entry. NoDrag and StayWhenJacked
+  retain their scripted behaviour. CAR_jacked root motion moves the actor from the seat
+  through the door before normal vehicle separation resumes. The renderer reserves
+  polygons for that actor ahead of seated traffic. After getting up, ambient drivers
+  flee or react to CJ. A full pool can recycle the farthest ambient ped.
   If all slots are reserved by scripts or no driver model is ready, the seat still clears.
   Closing the door hands control to CJ. Direct entry clears the seat immediately.
   Traffic lights and full CCarCtrl routing are still absent. The DEBUG hudok markers include a `veh:` line with active/traffic/spawned/removed counts
@@ -2617,10 +2627,16 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   35.5 m, not needed 4 s outside 16 m and off screen, dead after 30 s offscreen). Visible peds are retained
   even at longer distances; the camera-frustum check is shared with vehicle population. `jobPedData` loads tables and
   initial path pages and reserves the actor pool. After collision preload,
-  `peds::initStep` loads the first models and runs GeneratePedsAtStartOfGame.
+  `peds::initStep` requests up to two initial models in sequence, preferring
+  a zone-appropriate civilian when allowed. It allows up to 24 VBlanks for
+  texture uploads and hands memory retries to gameplay streaming. It then
+  runs GeneratePedsAtStartOfGame. Population requests wait for the previous
+  retained mesh to finish or fail before queuing more. Gang followers share
+  the same population cap as individual pedestrians.
 - **Drawing**: before the map is submitted, visible ready pedestrian models and
   up to two visible NPC drivers reserve their estimated GX polygons (capped at
-  320 and the configured ped budget). Ped draw then chooses the nearest models
+  320 and the configured ped budget). Seated drivers leave space for the first
+  visible pedestrian. Ped draw then chooses the nearest models
   that fit; a large model that does not fit no longer blocks smaller peds behind it.
 - **Tasks**: wander (path graph, lane offset, pauses, side-steps peds / CJ), follow (gang formation), flee (panic sprint
   along nearby links selected away from the threat, walls near CJ), attack (melee FightA_1..3 combo + FIGHTIDLE,
@@ -2631,6 +2647,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   acquaintances (only hostile rivals fight on sight within 10 m, cops chase while
   wanted), damage response by ped type + temper/fear, gang mates join, witnesses of a death flee. AI LOD: peds off
   screen and away from CJ think every 2nd / 4th frame.
+  For ordinary melee victims the DS CEventDamage approximation starts at
+  50 + temper - fear percent, adds 20 when struck while fleeing, subtracts
+  30 below 25 health and clamps to 5..95%. A healthy victim committed to
+  fighting the same attacker keeps that decision through a combo and get-up.
+  Scripted reactions, ignore-player flags and decision makers take precedence.
+  These checks only run on damage and do not change sight-based hostility.
 - SCM 0634, 0637, 0667, 0672, 06C2, 0713, 074D, 07A3 and 07A5 store
   a decoded AimOrder in the existing sequence union. Each ScriptPed has one
   live order. Foot orders reuse the goal timer and direct walking. 0713
@@ -2708,9 +2730,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   front, HIT_L/back/R otherwise, the 3rd move knocks down (KO_skid_* + getup / getup_front), FLOOR_hit(_f) when kicked
   down, KO_* death. NPC hit reactions discard horizontal root travel while preserving
   vertical movement. The animation slot keeps this rule through fade-out, so its remaining
-  motion cannot carry over into locomotion. If a reaction clip cannot load, a fall first
+  motion cannot carry over into locomotion. If a nonfatal fall clip cannot load, the NPC first
   tries the smaller FLOOR_hit variant. The resident FIGHTIDLE stance covers missing
-  reactions without drawing the sideways DFF bind pose. CJ: `player::meleeHitBy` (ACT_BEHIT / ACT_DOWN / ACT_GETUP / ACT_DEAD, controls locked) with his
+  nonfatal reactions. Lethal falls use the resident KO_skid_front (~4 KiB) if the
+  requested clip is unavailable. A grounded victim skips to its last frame in that case.
+  `finishDeath` clears any remaining blend and invalidates the cached pose so the
+  next visible draw samples the landing even if the renderer skipped the fall. CJ: `player::meleeHitBy` (ACT_BEHIT / ACT_DOWN / ACT_GETUP / ACT_DEAD, controls locked) with his
   PAIN_A_CARL generic low / high / death voice; `player::isDown()` makes peds kick.
 - **On-foot hand models and poses**. Vehicle exit resyncs the selected
   inventory item. `weaponmodel::update` builds its display list before
@@ -2733,8 +2758,17 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   `peds::bulletHit` before `veh::bulletHit` (headshots x3), `peds::gunShot`, `peds::pushPlayer` in collide();
   `veh::pushPed(.., skip, &hit)` per ped (CPed::KillPedWithCar by speed), `peds::explosion` from BlowUpCar. CJ takes ped
   damage through `player::takeDamage` (armour first); CWanted chaos (`player::registerCrime`, ReportCrimeNow multipliers,
-  stars at 50/180/550/1200/2400/4600, -1/s without a cop within 18 m, cleared on WASTED). Dead peds drop their money
-  (walk over the body). Ped voices PAIN_A_MALE / FEMALE (generic, death, panic), punch / bullet impact sounds, footsteps
+  stars at 50/180/550/1200/2400/4600, -1/s without a cop within 18 m, cleared on WASTED). CPed::CreateDeadPedMoney
+  and CreateDeadPedWeaponPickups use separate Item records in the existing
+  CPickups pool once a body lands. Green cash bundles and gold equipment icons
+  use up to four camera-facing quads each. Walk within 1 m to collect on foot
+  after 45 VBlanks. Street drops survive ped removal and expire after 2700
+  VBlanks. Ambient firearms give 12 rounds. Script actors honour 087E, their
+  inventory count and 0A27 persistent drops. Street drops occupy at most 12
+  slots and leave eight slots for scripts. Unplaced rewards remain collectible
+  at the body. Test the response curve, expiry, slot reuse and limits with
+  `g++ -std=c++17 -Wall -Wextra -Isrc tools/tests/ped_reaction_test.cpp -o /tmp/ped_reaction_test && /tmp/ped_reaction_test`.
+  Ped voices PAIN_A_MALE / FEMALE (generic, death, panic), punch / bullet impact sounds, footsteps
   for peds within 13 m.
 - **Debug**: REND rows 15-22 (on/off, density, ped poly budget `dbg::opts.pedPolys` 500, spawn, kill all, zone/models,
   drawn/posed, nearest ped task), `peds:` line in hudok, `GTASADS_PEDTEST` (AGENTS.md). Screenshots show peds flat:
@@ -2923,10 +2957,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   then the first crowd. Loading path pages before map display lists keeps
   the RYDER2 model request from waiting on a failed pedestrian database. The two resident collision tables need contiguous
   STREAM blocks (~150 and 100 KiB). Reserve them before display lists fragment
-  the heap so skipping PROLOG1 retains exterior collision in Jefferson. When an original scene
-  is queued at boot, fade to black and release the splash and loading tune
-  before the cast and vehicle jobs. The stereo samples otherwise compete with
-  the taxi mesh for contiguous STREAM memory. Uploads continue during this
+  the heap so skipping PROLOG1 retains exterior collision in Jefferson.
+  At fade-out, release the splash and loading tune before the final jobs.
+  Direct gameplay starts (including disabled cutscenes and YOLO) use the
+  freed stereo sample blocks for the first street models. Original scenes
+  prepare the driver pose before fade-out and use the freed space for
+  the cast and taxi instead. Uploads continue during this
   phase. The memory report runs after the last job.
   Before requesting the cast, suspend the ambient population and discard
   unreferenced pedestrian models. Scene-only actor and car models leave
@@ -3329,13 +3365,16 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   This replaces the final ASMTEST timing window and math checks with a 280-frame
   drive. At frame 890 read `gtasads_prediction.txt` from the profile's SD root.
   For occupied entry, place an empty `gtasads_carjack.txt` in the profile instead of the bike
-  marker. The Greenwood starts with a driver and a pending steering and throttle command.
+  marker. Both tests release world models at frame 331. The Greenwood starts with
+  a driver and a pending steering and throttle command. CJ starts beside its door
+  for the Y press at frame 420. Check that `inReach=1` selects this car.
+  Positive `pullFrames` and `driverDraws` confirm that CJ played a pullout clip
+  and the renderer submitted the driver during the matching CAR_jacked clip.
   Check that `cleared` and `fallen` are positive and precede `drivingAt`, with `player=1 npc=0`
   and displacement after acceleration. The driving counter requires actual control of the car.
   Place an empty `gtasads_bike.txt` in a separate SD profile to ride model
   522 for 500 frames. This bypasses the entry animation and writes at frame
-  1110. The bike test releases world models at frame 331 to make room
-  for the bike before the timed window. Check that it actually moved.
+  1110. Check that the bike actually moved.
   `textureState=1` indicates that staged bytes and live VRAM match the texture table.
   The texture report counts cache hits, reuse of unreferenced entries, evictions,
   retries and failed uploads. It records total and peak upload time per VBlank in µs.

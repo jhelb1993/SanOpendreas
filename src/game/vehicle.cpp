@@ -330,10 +330,7 @@ void ejectDriver(int id) {
 	g_cars[id].pad = {};
 	const Model* m = vehmdl::get(v->model);
 	if (m) {
-		const float door[3] = { m->bmin[0] - 0.6f, m->seat[1] - 0.5f, 0.0f };
-		float w[3];
-		toWorld(*v, door, w);
-		peds::carjackEject(w[0], w[1], w[2], heading(*v), m->info.modelFlags & 4, cop);
+		peds::carjackEject(*v, m->info.modelFlags & 4, cop);
 	}
 	player::registerCrime(cop ? player::CRIME_DAMAGED_COP : player::CRIME_DAMAGED_PED);
 }
@@ -1232,10 +1229,15 @@ bool wanderTarget(int id, bool first, float& x, float& y) {
 
 static void nextRoad(Car& c) {
 	const int pick = c.roadNext >= 0 ? c.roadNext : chooseRoad(c, c.roadFrom, c.roadTo);
+	if (pick < 0) {
+		// Paging out the next road does not vacate the driver's seat.
+		c.pad = {};
+		c.pad.handbrake = true;
+		return;
+	}
 	c.roadFrom = c.roadTo;
 	c.roadTo = (int16_t)pick;
 	c.roadNext = -1;
-	if (pick < 0) c.v.npcDriver = false;
 }
 
 int blockingCar(int id) {
@@ -1351,7 +1353,11 @@ static void driveTraffic(Car& c, bool physics) {
 	}
 	const peddata::PathNode* a = peddata::roadNode(c.roadFrom);
 	const peddata::PathNode* b = peddata::roadNode(c.roadTo);
-	if (!roadOpen(a) || !roadOpen(b)) { v.npcDriver = false; return; }
+	if (!roadOpen(a) || !roadOpen(b)) {
+		c.pad = {};
+		c.pad.handbrake = true;
+		return;
+	}
 	if (!c.route.segment(*a, *b)) { nextRoad(c); return; }
 	float tx = c.route.targetX - v.pos[0], ty = c.route.targetY - v.pos[1];
 	const float distance2 = tx * tx + ty * ty;
@@ -1442,7 +1448,7 @@ void step() {
 			if (A.v.status == STATUS_FREE || B.v.status == STATUS_FREE || !A.placed || !B.placed) continue;
 			if (!A.v.inArea(0) || !B.v.inArea(0)) continue;
 			if (A.v.noCollision || B.v.noCollision || A.v.playback || B.v.playback || A.v.linked || B.v.linked || A.v.held() || B.v.held()) continue;
-			if (A.v.cls == CLS_TRAIN || B.v.cls == CLS_TRAIN) continue;
+			if (A.v.cls == CLS_TRAIN && B.v.cls == CLS_TRAIN) continue;
 			if ((A.v.asleep || !inRange(A.v)) && (B.v.asleep || !inRange(B.v))) continue;
 			const auto beforeA = A.impactJ, beforeB = B.impactJ;
 			physPair(A, B);

@@ -1,5 +1,6 @@
 #include "game/peds.h"
 #include "game/scm_host.h"
+#include "game/ped_reaction.h"
 #include "game/scriptanim.h"
 
 #include <initializer_list>
@@ -76,7 +77,7 @@ struct Ped {
 	uint8_t pedType, female, gang;   // gang: eGangID or 0xFF
 	uint8_t weapon;               // eWeaponType in hand (0 = fists)
 	uint8_t sub, combo, fightStyle;           // ATTACK: 0 approach, 1 strike, 2 recover
-	bool struck, chain, onScreen, poseValid, still, moneyGiven, near;
+	bool struck, chain, onScreen, poseValid, still, dropped, near;
 	uint8_t signalTicks;
 	scm::ActorStep step;
 	uint8_t stepTicks;
@@ -109,7 +110,7 @@ struct Ped {
 	uint16_t money;
 	uint8_t poseAge, surface;
 	uint8_t passengerCar, seat;    // vehicle pool index + 1, zero on foot
-	bool approaching, atDoor;
+	bool approaching, atDoor, dragged;
 	int decision;
 	uint8_t responseEvent, responseTicks;
 	scm::Reaction reaction;
@@ -394,7 +395,7 @@ static Cat catOf(int pedIndex) {
 // The population's wanted ped models (CStreaming::StreamZoneModels): the
 // strongest gangs of the zone, a cop while one may spawn, civilians from the
 // zone's groups; one swap every 20 s so the street changes faces.
-static void streamModels() {
+static void streamModels(bool civilianFirst = false) {
 	const peddata::Zone* z = s_pop.zone;
 	const auto& rules = scm_host::rules();
 	const bool needCop = !rules.war.gangsOnly() && (!z || !z->noCops) && ((rules.randomCops && s_pop.nCops >= 0.5f) ||
@@ -412,7 +413,7 @@ static void streamModels() {
 	}
 	// 1. let go of what this zone / time does not want
 	int held = 0, oldestCiv = -1;
-	bool haveGang[2] = { false, false }, haveCop = false;
+	bool haveGang[2] = { false, false }, haveCop = false, pending = false;
 	for (int k = 0; k < pedmodel::MAX; k++) {
 		if (s_held[k] < 0) continue;
 		const pedmodel::Model* m = pedmodel::get(s_held[k]);
@@ -443,8 +444,12 @@ static void streamModels() {
 			s_held[k] = -1;
 			continue;
 		}
+		pending |= m->state != pedmodel::STATE_READY;
 		held++;
 	}
+	// A pending mesh already retries when STREAM is fragmented. Don't fill
+	// every slot with competing retries while it waits for a contiguous block.
+	if (pending) return;
 	// 2. rotation: the longest-held civilian makes room now and then
 	if (held == pedmodel::MAX && oldestCiv >= 0 && s_frame - s_heldFrame[oldestCiv] > 20 * 60) {
 		pedmodel::release(s_held[oldestCiv]);
@@ -452,8 +457,9 @@ static void streamModels() {
 		held--;
 	}
 	if (held >= pedmodel::MAX) return;
-	// 3. one request per call: gangs, the cop, then civilians
-	int want = -1;
+	// Secure an ordinary pedestrian before optional gang and police variants.
+	int want = civilianFirst && !rules.war.gangsOnly() && oldestCiv < 0 && s_pop.nOther > 0.f
+	         ? pickModelToStream() : -1;
 	for (int i = 0; i < 2 && want < 0; i++) {
 		if (gangs[i] < 0 || haveGang[i]) continue;
 		const int pg = peddata::GROUP_BALLAS + gangs[i];
@@ -530,6 +536,7 @@ static float pathZ(const Ped& p) {
 static void setTask(Ped& p, uint8_t task, int32_t dur = 0) {
 	const bool wasAction = p.task >= TASK_HIT;
 	if (task != TASK_GETUP) p.recoveryOp = 0;
+	p.dragged = false;
 	p.task = task;
 	p.bustTicks = 0;
 	p.scriptAim = p.scriptCrouch = false;
@@ -717,7 +724,6 @@ static bool respondToEvent(Ped& p, int event, int source, float x, float y) {
 	return true;
 }
 
-// CPed::InflictDamage + CPedDamageResponseCalculator + the reactions of
 // Persistent SCM drops must survive removal of the original ped. If the
 // temporary pickup pool is full, retain the existing body collection path.
 static void dropInventory(Ped& p) {
@@ -727,6 +733,57 @@ static void dropInventory(Ped& p) {
 	const int n=state->inventory.ammo(p.weapon);
 	state->dropped=scm_host::host().pickups.deathDrop(scm::Inventory::model(p.weapon),n>0 ? n : 1,
 	                                               p.x,p.y,p.z,p.area)!=0;
+}
+
+// Drop once at the landing position. If scripts need the remaining slots,
+// only the unplaced rewards can still be collected from the body.
+static void deadPedPickups(Ped& p) {
+	if (p.task != TASK_DEAD || p.health > 0) return;
+	auto* state = p.actorState;
+	const int type = p.weapon;
+	const bool gear = (!p.scriptOwned || (state && state->combat.dropWeapon && !state->dropped)) &&
+	                  scm::Inventory::supported(type);
+	const int ammo = state ? state->inventory.ammo(type) : type >= player::WEAPON_PISTOL ? 12 : 1;
+	if (!p.dropped) {
+		p.dropped = true;
+		auto& pool = scm_host::host().pickups;
+		const uint32_t vb = timing::vblanks();
+		const float side = gear && p.money ? .48f : 0.f;
+		if (scm_host::ready()) {
+			if (p.money && pool.streetDrop(1212, p.money, p.x-side, p.y, p.z, p.area, vb))
+				p.money = 0;
+			if (gear && pool.streetDrop(scm::Inventory::model(type), ammo > 0 ? ammo : 1,
+			                            p.x+side, p.y, p.z, p.area, vb)) {
+				p.weapon = 0;
+				if (state) state->dropped = true;
+			}
+		}
+		return;
+	}
+	auto& cj = player::g;
+	if ((!p.money && !gear) || p.t < 45 || cj.inVehicle || cj.health <= 0 ||
+	    fabsf(cj.z-p.z) > 2.f || !scm_host::controlOn()) return;
+	const float dx = cj.x-p.x, dy = cj.y-p.y;
+	if (dx*dx + dy*dy > 1.f) return;
+	if (p.money) {
+		cj.money = p.money > 99999999-cj.money ? 99999999 : cj.money+p.money;
+		p.money = 0;
+	}
+	if (gear) {
+		player::giveWeapon(type, ammo > 0 ? ammo : 1);
+		p.weapon = 0;
+		if (state) state->dropped = true;
+	}
+}
+
+static bool fightsBack(const Ped& p, int attacker) {
+	const bool hurt = p.health < 25.f;
+	const bool committed = p.target == attacker && (p.task == TASK_ATTACK ||
+	    ((p.task == TASK_HIT || p.task == TASK_FALL || p.task == TASK_GETUP) && p.after == TASK_ATTACK));
+	if (committed && !hurt) return true;
+	const int temper = p.stat ? p.stat->temper : 50;
+	const int fear = p.stat ? p.stat->fear : 50;
+	return irand(100) < fightChance(temper, fear, hurt, p.task == TASK_FLEE);
 }
 
 // CEventDamage (decision makers reduced to the ped type and its stats).
@@ -816,7 +873,7 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 	} else if (reaction == scm::Reaction::Passive) after = TASK_STAND;
 	else if (attacker != TARGET_NONE && reaction != scm::Reaction::Weak &&
 	         (reaction == scm::Reaction::Tough || p.gang != 0xFF || isCop(p) ||
-	                                (kind == DMG_MELEE && p.stat && p.stat->temper + irand(40) > p.stat->fear + 30))) {
+	                                (kind == DMG_MELEE && fightsBack(p, attacker)))) {
 		after = TASK_ATTACK;
 		p.target = (int8_t)attacker;
 	}
@@ -837,6 +894,10 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 		// (HitA_1..3), else HIT_front / back / L / R
 		p.clip = front ? (move >= 0 ? melee::frontHitClip(move) : "HIT_front") : back ? "HIT_back" : rel > 0.0f ? "HIT_L" : "HIT_R";
 		setTask(p, TASK_HIT);
+	}
+	if (after == TASK_ATTACK) {
+		p.pursuingWanted = false;
+		p.lostT = 0;
 	}
 	p.after = after;
 	p.dur = 480 + irand(360);   // flee time
@@ -892,6 +953,18 @@ static void locomote(Ped& p, float want, float blend, bool sprint, int dt) {
 	applyRoot(p);
 }
 
+// CTaskComplexDie: freeze only a fully sampled landing. The last cached
+// pose may predate the fall if the ped was off screen or skipped by GX.
+static void finishDeath(Ped& p) {
+	const auto* sk = skel(p);
+	if (!pedanim::playing(p.anim, p.clip)) p.clip = "KO_skid_front";
+	const cj::Clip end = { p.clip, 1.f, false, false, true, true, 1.f };
+	pedanim::reset(p.anim);
+	pedanim::pose(p.anim, sk, &end, 1);
+	p.still = true;
+	p.poseValid = false;
+}
+
 static void oneShot(Ped& p, const char* clip, bool loop, bool extract, int dt) {
 	const mdl::Model* sk = skel(p);
 	const bool restart = p.t == 0;
@@ -903,6 +976,15 @@ static void oneShot(Ped& p, const char* clip, bool loop, bool extract, int dt) {
 	pedmove::suspend(p.move);
 	pedanim::pose(p.anim, sk, &c, 1, dt, hit);
 	if (sk && (hit || fall || p.task == TASK_GETUP) && !pedanim::playing(p.anim, clip)) {
+		if (fall && p.health <= 0.f) {
+			// Keep a grounded victim down if the finishing kick clip is absent.
+			const bool down = !strncmp(clip, "FLOOR_", 6);
+			p.clip = "KO_skid_front";
+			const cj::Clip fallback = { p.clip, 1.f, false, false, false, true, down ? 1.f : 0.f };
+			pedanim::pose(p.anim, sk, &fallback, 1, 0);
+			pedanim::advance(p.anim, sk, dt);
+			return;
+		}
 		// An empty blend draws the sideways DFF bind pose. Try a compact
 		// floor clip first, then the resident stance. Keep clipDone's timeout.
 		const bool front = p.getup && !strcmp(p.getup, "getup_front");
@@ -1271,9 +1353,9 @@ static void taskStep(Ped& p, int dt) {
 		}
 		break;
 	case TASK_FALL:
-		oneShot(p, p.clip, false, (p.recoveryOp == 0x0673 || p.recoveryOp == 0x06A5), dt);
+		oneShot(p, p.clip, false, p.dragged || p.recoveryOp == 0x0673 || p.recoveryOp == 0x06A5, dt);
 		if (p.vz == 0.0f && clipDone(p, p.clip)) {
-			if (p.health <= 0.0f) { setTask(p, TASK_DEAD); p.still = true; break; }
+			if (p.health <= 0.0f) { setTask(p, TASK_DEAD); finishDeath(p); break; }
 			if (p.recoveryOp) {
 				// Count only time spent on the ground after the fall clip.
 				if (p.sub && p.dur > 0) p.dur = p.dur > dt ? p.dur - dt : 0;
@@ -1310,7 +1392,7 @@ static void taskStep(Ped& p, int dt) {
 	case TASK_DEAD:
 		if (!p.still) {
 			oneShot(p, p.clip, false, false, dt);
-			p.still = pedanim::ended(p.anim, p.clip) || !pedanim::playing(p.anim, p.clip);
+			if (clipDone(p, p.clip)) finishDeath(p);
 		}
 		break;
 	default: break;
@@ -1521,9 +1603,11 @@ static void physics(Ped& p, int dt) {
 }
 
 static void vehicles(Ped& p) {
+	// Don't push the actor straight out of the cabin before the clip does.
 	if (p.task == TASK_DEAD) return;
+	const bool pulling = p.dragged && pedanim::playing(p.anim, p.clip) && !pedanim::ended(p.anim, p.clip);
 	veh::PedHit hit;
-	veh::pushPed(p.x, p.y, p.z + 1.0f, PED_R, -1, &hit);
+	veh::pushPed(p.x, p.y, p.z + 1.0f, PED_R, pulling ? player::vehicleId() : -1, &hit);
 	if (hit.id < 0 || hit.speed < 0.08f || p.cooldown > 0 || p.task == TASK_FALL) return;
 	// CPed::KillPedWithCar: the speed decides how bad it is
 	const float kmh = hit.speed * 180.0f;
@@ -1850,7 +1934,7 @@ static bool addToPopulation(bool start) {
 	p->task = TASK_WANDER;
 	if (cat == CAT_GANG) {
 		const int members = 1 + irand(2);
-		for (int k = 0; k < members && !s_pool.full() && s_live + 1 + k < MAX; k++) {
+		for (int k = 0; k < members && !s_pool.full() && s_live + 1 + k < s_pop.maxPeds; k++) {
 			const float side = (k & 1) ? 1.1f : -1.1f;
 			const int m2 = residentModel(CAT_GANG, p->gang);
 			Ped* f = addPed(m2 >= 0 ? m2 : mi, x + fcos(heading) * side, y + fsin(heading) * side, z, heading);
@@ -1926,65 +2010,68 @@ void init() {
 // textures go up in the loading screen's vblanks), then
 // CPopulation::GeneratePedsAtStartOfGame.
 bool initStep() {
-	static int s_step, s_wait;
-	if (s_step == 0) {
-		s_step = peddata::ready() ? 1 : 3;
-		s_wait = 0;
-		return s_step == 3 ? (s_step = 0, true) : false;
-	}
-	if (s_step == 1) {
+	static bool started;
+	static u32 start;
+	if (!peddata::ready()) return true;
+	if (!started) {
+		started = true;
+		start = timing::vblanks();
 		updatePopCycle();
-		streamModels();
+	}
+	// A job can run many times before a texture gets its next VBlank.
+	// Build one mesh at a time so its source block can be reused.
+	int ready = 0;
+	bool pending = false, retrying = false;
+	for (int h : s_held) {
+		const auto* m = pedmodel::get(h);
+		if (!m) continue;
+		if (m->state == pedmodel::STATE_READY) ++ready;
+		else if (m->state != pedmodel::STATE_FAILED) {
+			pending = true;
+			retrying |= m->retries != 0;
+		}
+	}
+	if (ready < 2 && !retrying && timing::vblanks() - start < 24) {
+		if (!pending) streamModels(true);
 		pedmodel::update();
-		pedmodel::update();
-		if (++s_wait >= 4 * pedmodel::MAX) s_step = 2;
 		return false;
 	}
-	if (s_step == 2) {
-		pedmodel::update();
-		bool busy = false;
-		for (int h = 0; h < pedmodel::MAX; h++) {
-			const pedmodel::Model* m = pedmodel::get(h);
-			busy |= m && m->state != pedmodel::STATE_READY && m->state != pedmodel::STATE_FAILED;
-		}
-		if (busy && ++s_wait < 600) return false;
+	started = false;
+	countPeds();
+	for (int i = 0; i < 40 && s_live < s_pop.maxPeds; i++) {
+		addToPopulation(true);
 		countPeds();
-		for (int i = 0; i < 40 && s_live < s_pop.maxPeds; i++) {
-			addToPopulation(true);
-			countPeds();
-		}
-		int driver = -1;
-		for (int k = 0; k < pedmodel::MAX; k++) {
-			const pedmodel::Model* m = pedmodel::get(s_held[k]);
-			if (!m || !pedmodel::ready(s_held[k])) continue;
-			if (driver < 0 || catOf(m->pedIndex) == CAT_CIV) driver = m->pedIndex;
-			if (catOf(m->pedIndex) == CAT_CIV) break;
-		}
-		if (driver >= 0) {
-			const int h = pedmodel::request(driver);
-			const pedmodel::Model* m = pedmodel::get(h);
-			if (m && m->skel && m->skel->numBones <= MAX_BONES) {
-				pedanim::Set anim = {};
-				const cj::Clip sit = { "CAR_sit", 1.0f, true, false, false, false, 0.0f };
-				pedanim::pose(anim, m->skel, &sit, 1);
-				if (pedanim::playing(anim, sit.name)) {
-					pedanim::evaluate(anim, m->skel, s_driverWorld[0]);
-					s_driverModel = h;
-				}
-				pedanim::reset(anim);
-				if (s_driverModel >= 0) {
-					const cj::Clip low = { "CAR_Lsit", 1.0f, true, false, false, false, 0.0f };
-					pedanim::pose(anim, m->skel, &low, 1);
-					s_driverLow = pedanim::playing(anim, low.name);
-					if (s_driverLow) pedanim::evaluate(anim, m->skel, s_driverWorld[1]);
-					pedanim::reset(anim);
-				}
-			}
-			if (s_driverModel < 0 && h >= 0) pedmodel::release(h);
-		}
-		hud::log("peds: %d spawned, %u models, zone %d max %d", s_live, pedmodel::stats().ready, s_pop.zoneType, s_pop.maxPeds);
 	}
-	s_step = 0;
+	int driver = -1;
+	for (int k = 0; k < pedmodel::MAX; k++) {
+		const pedmodel::Model* m = pedmodel::get(s_held[k]);
+		if (!m || !pedmodel::ready(s_held[k])) continue;
+		if (driver < 0 || catOf(m->pedIndex) == CAT_CIV) driver = m->pedIndex;
+		if (catOf(m->pedIndex) == CAT_CIV) break;
+	}
+	if (driver >= 0) {
+		const int h = pedmodel::request(driver);
+		const pedmodel::Model* m = pedmodel::get(h);
+		if (m && m->skel && m->skel->numBones <= MAX_BONES) {
+			pedanim::Set anim = {};
+			const cj::Clip sit = { "CAR_sit", 1.0f, true, false, false, false, 0.0f };
+			pedanim::pose(anim, m->skel, &sit, 1);
+			if (pedanim::playing(anim, sit.name)) {
+				pedanim::evaluate(anim, m->skel, s_driverWorld[0]);
+				s_driverModel = h;
+			}
+			pedanim::reset(anim);
+			if (s_driverModel >= 0) {
+				const cj::Clip low = { "CAR_Lsit", 1.0f, true, false, false, false, 0.0f };
+				pedanim::pose(anim, m->skel, &low, 1);
+				s_driverLow = pedanim::playing(anim, low.name);
+				if (s_driverLow) pedanim::evaluate(anim, m->skel, s_driverWorld[1]);
+				pedanim::reset(anim);
+			}
+		}
+		if (s_driverModel < 0 && h >= 0) pedmodel::release(h);
+	}
+	hud::log("peds: %d spawned, %u models, zone %d max %d", s_live, pedmodel::stats().ready, s_pop.zoneType, s_pop.maxPeds);
 	return true;
 }
 
@@ -2172,6 +2259,7 @@ void update(int dt) {
 			if (p->scriptFrozen && alive(*p)) continue;
 			taskStep(*p, dt);
 			physics(*p, dt);
+			deadPedPickups(*p);
 			footsteps(*p);
 		}
 		separate();
@@ -2258,16 +2346,7 @@ void update(int dt) {
 		}
 		physUs += timing::usSince(tb);
 		footsteps(*p);
-		// CPed::CreateDeadPedMoney, reduced: walk over the body to take it
-		if (p->health <= 0.0f && !p->moneyGiven && !g.inVehicle && dx * dx + dy * dy < 1.6f * 1.6f && p->task == TASK_DEAD) {
-			if (p->actorState && !p->actorState->dropped && p->actorState->combat.dropWeapon && p->weapon>=player::WEAPON_PISTOL)
-				player::giveWeapon(p->weapon,1);
-			p->moneyGiven = true;
-			if (p->money) {
-				player::g.money += p->money;
-				hud::log("picked up $%u", (unsigned)p->money);
-			}
-		}
+		deadPedPickups(*p);
 	}
 	separate();
 	s_stats.models = pedmodel::stats().ready;
@@ -2291,11 +2370,15 @@ static inline void storeCam(const View& v) {
 int reservePolys(const View& v, Visible& visible) {
 	storeCam(v);
 	visible.count = visible.driverCount = 0;
+	// The renderer skips draw() when the entire population is off camera.
+	s_stats.drawn = s_stats.drivers = s_stats.passengers = 0;
+	s_stats.posed = s_stats.polys = 0;
+	s_stats.drawUs = s_stats.poseUs = 0;
+#ifdef GTASADS_ASMTEST
+	s_stats.inView = s_stats.readyInView = 0;
+#endif
 	if (!s_pool.capacity()) return 0;
 	int reserve = 0;
-#ifdef GTASADS_ASMTEST
-	s_stats.inView = 0;
-#endif
 	for (int i = 0; i < MAX; i++) {
 		Ped* p = pedAt(i);
 		if (!p) continue;
@@ -2309,7 +2392,7 @@ int reservePolys(const View& v, Visible& visible) {
 #endif
 		if (!pedmodel::ready(p->model)) continue;
 		reserve += pedmodel::get(p->model)->tris / 2 + 8;
-		const float d = hw_sqrtf(d2);
+		const float d = p->dragged ? 0.f : hw_sqrtf(d2);
 		int k = visible.count++;
 		while (k > 0 && visible.peds[k - 1].d > d) {
 			visible.peds[k] = visible.peds[k - 1];
@@ -2334,6 +2417,9 @@ int reservePolys(const View& v, Visible& visible) {
 	return reserve < 320 ? reserve : 320;
 }
 
+#ifdef GTASADS_PREDICTTEST
+unsigned draggedDraws;
+#endif
 void draw(const View& v, const Visible& visible) {
 	if (!s_pool.capacity()) return;
 	const u32 t0 = timing::ticks();
@@ -2347,11 +2433,14 @@ void draw(const View& v, const Visible& visible) {
 	MATRIX_STORE = pedmodel::SLOT_VIEW;
 	int drivers = 0;
 	s_stats.passengers = 0;
+	// Keep room for the nearest pedestrian even when two traffic drivers are visible.
 	if (visible.driverCount) {
+		const Ped* first = n ? pedAt(vis[0].index) : nullptr;
+		const int reserved = first ? pedmodel::get(first->model)->tris / 2 + 8 : 0;
 		const pedmodel::Model& m = *pedmodel::get(s_driverModel);
 		const int est = m.tris / 2 + 8;
 		for (int i = 0; i < visible.driverCount; i++) {
-			if (polys + est > dbg::opts.pedPolys || polys + est > available) break;
+			if (polys + est + reserved > dbg::opts.pedPolys || polys + est + reserved > available) break;
 			const veh::Vehicle* car = veh::get(visible.drivers[i]);
 			const vehmdl::Model* carModel = vehmdl::get(car->model);
 			s32 attached[12];
@@ -2407,6 +2496,9 @@ void draw(const View& v, const Visible& visible) {
 		glRotatef(-90.0f, 1.0f, 0.0f, 0.0f);
 		MATRIX_STORE = pedmodel::SLOT_ENTITY;
 		pedmodel::draw(m, p.world, p.actorState ? p.actorState->opacity() : 31);
+#ifdef GTASADS_PREDICTTEST
+		if (p.dragged && pedanim::playing(p.anim, p.clip) && !pedanim::ended(p.anim, p.clip)) ++draggedDraws;
+#endif
 		// 3D held weapon in armed NPC/cop/gang right hand (BONE_R_HAND = 24)
 		if (p.weapon >= player::WEAPON_PISTOL && alive(p) && m.skel && !(p.actorState && p.actorState->combat.hideWeapon)) {
 			int rh = -1;
@@ -2523,9 +2615,32 @@ bool bulletHit(const float a[3], float b[3], int weaponType) {
 	return true;
 }
 
-void carjackEject(float x, float y, float z, float heading, bool low, bool cop) {
+void pullFromSeat(int idx, const veh::Vehicle& car, bool low) {
+	Ped* p = pedAt(idx);
+	const auto* m = vehmdl::get(car.model);
+	if (!p || !alive(*p) || !m) return;
+	float seat[3];
+	veh::toWorld(car, m->seat, seat);
+	p->x = seat[0]; p->y = seat[1];
+	p->z = seat[2] + (low ? .693f : .35f) - pedmodel::get(p->model)->lift;
+	p->heading = veh::heading(car);
+	p->clip = low ? "CAR_LjackedLHS" : "CAR_jackedLHS";
+	p->getup = "getup";
+	p->poseValid = false;
+	if (p->scriptOwned) p->after = TASK_STAND;
+	setTask(*p, TASK_FALL);
+	p->dragged = true;
+}
+
+void carjackEject(const veh::Vehicle& car, bool low, bool cop) {
+	const float x = car.pos[0], y = car.pos[1];
 	// Reuse the seated model. No path node or new model I/O required.
-	if (!s_pool.capacity() || !pedmodel::ready(s_driverModel)) return;
+	if (!s_pool.capacity()) return;
+	int driver = s_driverModel;
+	if (!pedmodel::ready(driver)) {
+		for (int h : s_held) if (pedmodel::ready(h)) { driver = h; break; }
+		if (!pedmodel::ready(driver)) return;
+	}
 	if (s_pool.full()) {
 		Ped* victim = nullptr;
 		float farthest = 0.0f;
@@ -2541,17 +2656,15 @@ void carjackEject(float x, float y, float z, float heading, bool low, bool cop) 
 	}
 	const int officer = cop ? peddata::findModel(280) : -1;
 	const int model = officer >= 0 && pedmodel::ready(pedmodel::find(officer))
-	                  ? officer : pedmodel::get(s_driverModel)->pedIndex;
-	Ped* p = addPed(model, x, y, z, heading);
+	                  ? officer : pedmodel::get(driver)->pedIndex;
+	Ped* p = addPed(model, x, y, car.pos[2], veh::heading(car));
 	if (!p) return;
 	p->from = p->to = -1;
-	p->clip = low ? "CAR_LjackedLHS" : "CAR_jackedLHS";
-	p->getup = "getup";
 	p->thx = player::g.x;
 	p->thy = player::g.y;
 	p->after = cop || p->gang != 0xFF ? TASK_ATTACK : TASK_FLEE;
 	if (p->after == TASK_ATTACK) p->target = TARGET_PLAYER;
-	setTask(*p, TASK_FALL);
+	pullFromSeat(indexOf(*p), car, low);
 }
 
 int spawnScriptPed(int modelId, float x, float y, float z) {
@@ -2658,6 +2771,7 @@ void setScriptPedHealth(int idx, float hp) {
 	if (Ped* p = pedAt(idx)) {
 		if (p->health>0 && hp<=0) dropInventory(*p);
 		if (p->health<=0 && hp>0 && p->actorState) {
+			p->dropped=false;
 			p->actorState->dropped=false;
 			p->actorState->combat.headMissing=false;
 		}
@@ -2727,12 +2841,7 @@ void scriptDie(int idx, bool immediate) {
 	p->clip = "KO_skid_front";
 	p->poseValid = false;
 	setTask(*p, immediate ? TASK_DEAD : TASK_FALL);
-	if (immediate) {
-		pedanim::reset(p->anim);
-		const cj::Clip end{p->clip, 1.f, false, false, true, true, 1.f};
-		pedanim::pose(p->anim, skel(*p), &end, 1);
-		p->still = true;
-	}
+	if (immediate) finishDeath(*p);
 }
 
 void stopScriptFace(int idx) {

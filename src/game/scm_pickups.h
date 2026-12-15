@@ -21,11 +21,16 @@ struct Pickups {
 			return dx*dx + dy*dy <= radius*radius && dz >= -2.2f && dz <= 2.2f;
 		}
 	};
+	enum Drop : uint8_t { None, Persistent, Temporary };
 	struct Extra {
 		int model, type, amount, rate, limit;
-		uint32_t minute, fraction;
+		uint32_t minute;
+		union { uint32_t fraction, droppedAt; };
 		char key[9];
-		bool notified, inside, deathDrop;
+		bool notified, inside;
+		Drop deathDrop;
+		bool expired(uint32_t vb) const { return deathDrop == Temporary && vb - droppedAt >= 60 * 45; }
+		bool available(uint32_t vb) const { return deathDrop != Temporary || (vb - droppedAt >= 45 && !expired(vb)); }
 	};
 	Point points[Capacity]{};
 	Extra extra[Capacity-Stock]{};
@@ -84,9 +89,26 @@ struct Pickups {
 		if (h) {
 			auto& e=extra[h-1-Stock];
 			e.model=model;
-			e.deathDrop=true;
+			e.deathDrop=Persistent;
 		}
 		return h;
+	}
+	// CPed::CreateDeadPedMoney / CreateDeadPedWeaponPickups. Keep at least
+	// eight temporary handles available to scripts even in a crowded street.
+	bool streetDrop(int model, int amount, float x, float y, float z, int area, uint32_t vb) {
+		if (amount <= 0 || model <= 0) return false;
+		int free = 0, drops = 0;
+		for (int i = Stock; i < Capacity; ++i) {
+			if (points[i].kind == Empty || points[i].removed) ++free;
+			else if (extra[i-Stock].deathDrop == Temporary) ++drops;
+		}
+		if (free <= 8 || drops >= 12) return false;
+		const int h = deathDrop(model, amount, x, y, z, area);
+		if (!h) return false;
+		auto& e = extra[h-1-Stock];
+		e.deathDrop = Temporary;
+		e.droppedAt = vb;
+		return true;
 	}
 	int price(int i) const { return i < Stock ? prices[i-3*PerSet] : extra[i-Stock].amount; }
 	bool buy(int i, int& money) {

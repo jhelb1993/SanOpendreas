@@ -2125,8 +2125,15 @@ static bool carStep(u32 held) {
 		switch (s_carTask) {
 		case CT_OPEN:
 			// CTaskComplexEnterCarAsDriver: clear the seat before getting in.
+			if (v->scriptOwned && scm_host::driverProtected(s_car)) {
+				veh::setDoor(s_car, veh::DOOR_LF, 0.f);
+				endCarTask(true);
+				break;
+			}
 			if (v->npcDriver) {
 				veh::ejectDriver(s_car);
+				startCarTask(CT_PULL);
+			} else if (v->scriptOwned && scm_host::pullDriver(s_car, s_low)) {
 				startCarTask(CT_PULL);
 			} else startCarTask(CT_GETIN);
 			break;

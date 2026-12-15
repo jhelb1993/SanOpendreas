@@ -2,6 +2,7 @@
 // See ARCHITECTURE.md section 6d for the host build.
 #include "game/vehicleint.h"
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 
 using namespace veh;
@@ -59,7 +60,51 @@ static void sideHit(bool reverse, q along) {
 	assert(car.v.pos[0] - bike.v.pos[0] > 1.898f && bike.v.speedFwd < .05f);
 }
 
+static void railTests() {
+	Car train = vehicle(false);
+	train.v.cls = CLS_TRAIN;
+	train.bmax = {F(1.5), F(12), F(2)};
+	train.bmin = -train.bmax;
+	train.radius = F(13);
+	train.move.y = F(.28);
+	for (bool bike : {false, true}) {
+		Car c = vehicle(bike);
+		c.pos[0] = F(2.4);
+		c.pos[1] = F(7);
+		for (int i = 0; i < 60; ++i) {
+			c.move.x = -F(.3);
+			c.pos[0] += fx::mul(c.move.x, TS);
+			physPair(c, train);
+			assert(c.pos[0] >= (bike ? F(1.799) : F(2.499)));
+		}
+		assert(c.impactJ > 0 && train.pos[0] == 0);
+	}
+	Car car = vehicle(false);
+	car.pos[1] = F(14.3);
+	car.v.asleep = true;
+	physPair(train, car);
+	assert(!car.v.asleep && car.move.y > 0 && car.v.pos[1] > 14.49f);
+	assert(train.pos[1] == 0 && train.move.y == F(.28) && train.impactJ == 0);
+	car = vehicle(false);
+	car.pos[2] = F(4);
+	physPair(train, car);
+	assert(car.pos[2] == F(4) && car.move.y == 0);
+
+	// The leading BMX sphere has crossed the side face during a fast step.
+	train.fwd = {-ONE, 0, 0};
+	train.right = {0, ONE, 0};
+	train.move = {-F(.28), 0, 0};
+	Car bike = vehicle(true);
+	bike.pos[0] = F(8);
+	bike.pos[1] = -F(1.8);
+	bike.move.y = F(.65);
+	physPair(train, bike);
+	assert(bike.pos[1] <= -F(2.399) && bike.move.y < 0);
+	assert(train.pos[1] == 0 && train.move.x == -F(.28));
+}
+
 int main() {
+	railTests();
 	sideHit(false, F(.95)); // midway between the side spheres
 	for (int i = -22; i <= 22; ++i) {
 		sideHit(false, i * F(.1));
@@ -121,5 +166,5 @@ int main() {
 	bike.pos[2] = F(2);
 	physPair(bike, car);
 	assert(bike.pos[2] == F(2) && bike.move.y == F(.3) && car.pos[2] == 0);
-	puts("BMX side, bumper, crossing traffic and clearance tests passed");
+	puts("BMX, car and train contact and clearance tests passed");
 }
