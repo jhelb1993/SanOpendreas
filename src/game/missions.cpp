@@ -5,11 +5,13 @@
 #include <string.h>
 
 #include "audio/aestream.h"
+#include "game/animstore.h"
 #include "game/collision.h"
 #include "game/cutscene.h"
 #include "game/entryexits.h"
 #include "game/hud/chud.h"
 #include "game/hud/radar.h"
+#include "game/pedmodel.h"
 #include "game/player.h"
 #include "game/scm_host.h"
 #include "game/sfx.h"
@@ -39,6 +41,7 @@ void setPendingYolo(bool enabled) {
 bool yoloMode() { return s_yolo; }
 static int s_bike = -1;
 static uint32_t s_retryAt, s_warpAt;
+static bool s_beginArrival;
 
 // MAIN's INTRO2 trigger and INITIAL globals. Resume at a mission boundary:
 // running MAIN here would replay the new-game clock and spawn setup.
@@ -540,7 +543,7 @@ const char* instruction() {
 		return gym.waiting ? active[gym.reps-1] : ready[gym.reps];
 	}
 	if (s_failed) return s_passed == 2 ? "Failed - return to Ryder" : "Mission failed - retrying";
-	if (s_warping) return "Loading Jefferson";
+	if (s_warping) return "Loading cemetery";
 	if (s_passed == 0) return "Get to Grove Street";
 	if (s_passed >= 3) {
 		auto& vm=scm_host::vm();
@@ -623,10 +626,11 @@ static void fail() {
 static void beginSmoke() {
 	s_active = s_warping = true;
 	s_objective = 0;
-	s_warpAt = timing::vblanks();
+	// INTRO1A switches to the house interior and discards the exterior.
+	// Start the arrival timeout only after the last scene finishes or skips.
+	s_beginArrival = true;
 	player::setClock(9, 0);
-	player::teleport(970.0873f, -1107.776f, 23.9f, 4.44f);
-	col::resetScene();
+	cutscene::triggerChain("intro1a", "intro1b");
 	hud::log("SCM mission 11 INTRO1: Big Smoke");
 	target();
 }
@@ -866,20 +870,34 @@ void update(bool interact) {
 		return;
 	}
 	if (s_warping) {
-		const bool ready = world::preloadAreaStep(player::g.x, player::g.y, player::g.z) &&
-		                   col::preloadAreaStep(player::g.x, player::g.y, player::g.z);
-		if (!ready && timing::vblanks() - s_warpAt < 600) return;
-		if (!ready) {
-			hud::log("Big Smoke: Jefferson failed to stream");
+		if (s_beginArrival) {
+			s_beginArrival = false;
+			s_warpAt = timing::vblanks();
+			world::setArea(0);
+			pedmodel::discardUnused();
+			animstore::trim(0);
+			player::teleport(970.0873f, -1107.776f, 23.9f, 4.44f);
+			col::resetScene();
+		}
+		const auto& p = player::g;
+		const uint32_t elapsed = timing::vblanks() - s_warpAt;
+		const bool nearby = world::preloadAreaStep(p.x, p.y, p.z, elapsed < 150, true);
+		// Distant collision requests may remain pending under memory pressure.
+		const bool collision = col::preloadAreaStep(p.x, p.y, p.z) || !col::nearPending();
+		col::Hit floor;
+		if (!nearby || !collision || !col::groundAt(p.x, p.y, p.z + 4.f, p.z - 30.f, floor)) {
+			if (elapsed < 600) return;
+			hud::log("Big Smoke: cemetery failed to stream");
 			s_warping = false;
 			fail();
 			return;
 		}
+		world::setExitFloor(floor.model);
 		player::placeOnGround();
+		player::positionEntryCamera(p.heading);
 		s_warping = false;
-		cutscene::triggerChain("intro1a", "intro1b");
 		target();
-		return;
+		// Spawn the BMX below before removing the fade.
 	}
 	if (world::area() != 0) return;
 	const float dx = player::g.x - HOUSE_X, dy = player::g.y - HOUSE_Y;
@@ -942,7 +960,7 @@ bool busy() { return s_warping; }
 bool active() { return s_active; }
 
 void drawFade() {
-	if (!s_warping) return;
+	if (!s_warping || cutscene::active()) return;
 	sprite::beginFrame();
 	sprite::rect({ 0, 0, 640, 480 }, { 0, 0, 0 });
 	sprite::endFrame();

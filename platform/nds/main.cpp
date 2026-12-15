@@ -231,7 +231,7 @@ int main() {
 						colZ = cv->pos[2];
 					}
 				}
-				col::update(colX, colY, colZ);        // collision near list + streaming
+				if (!scene || cutscene::needsCollision()) col::update(colX, colY, colZ);
 				// Player simulation consumes button edges on its first fixed step.
 				const bool interact = (in.down & input::INTERACT) && !(in.held & input::AIM) && scm_host::controlOn();
 				if (!scene && !missions::busy()) {
@@ -240,7 +240,8 @@ int main() {
 					timing::setSection(timing::SEC_PLAYER, timing::usSince(pt));
 				}
 				if (!scene) {
-					missions::update(interact);
+					// A queued scene owns the transition until its loading jobs finish.
+					if (!sceneTransition) missions::update(interact);
 					scm_host::update();
 					weaponmodel::update();
 				}

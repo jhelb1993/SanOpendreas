@@ -39,7 +39,7 @@ static bool s_enabled = true; // Session preference survives new games.
 bool enabled() { return s_enabled; }
 void setEnabled(bool on) { s_enabled = on; }
 
-static bool s_skipped;
+static bool s_skipped, s_intro1;
 static bool s_original, s_ready, s_placed, s_haveReturn, s_next;
 static uint8_t s_stage;
 static int s_cutArea;
@@ -213,6 +213,7 @@ void reset() {
 	s_start = s_total = 0;
 	s_original = s_ready = s_placed = false;
 	s_haveReturn = s_next = false;
+	s_chainAfter[0] = s_nextName[0] = 0;
 	s_stage = s_subCount = 0;
 	s_numActors = 0;
 	s_animBlock = animstore::NO_BLOCK;
@@ -299,6 +300,12 @@ bool takeNextOriginal() {
 	return next;
 }
 bool originalReady() { return s_ready && s_placed; }
+
+// INTRO1 uses authored camera and actor tracks. No physics or camera casts
+// need collision around the moving shot target while gameplay is suspended.
+bool needsCollision() {
+	return !originalReady() || !s_intro1;
+}
 
 static void evalOriginalCam(uint32_t elapsed, float eye[3], float target[3], float* fovY, float* rollDeg);
 
@@ -498,7 +505,7 @@ void getOffset(float* xyz) {
 	if (s_ready) memcpy(xyz, s_offset, sizeof s_offset);
 }
 
-static void addModel(const char* mdlName, const char* animName, bool prologueStreet) {
+static void addModel(const char* mdlName, const char* animName) {
 	if (!strcasecmp(mdlName, "csplay")) return; // CJ driven by cj::startCutsceneClip
 	const int vehId = resolveCutVehicleModelId(mdlName);
 	if (vehId > 0) {
@@ -515,7 +522,7 @@ static void addModel(const char* mdlName, const char* animName, bool prologueStr
 		char stockPed[24];
 		bool stock = resolveStockPedFallback(mdlName, stockPed, sizeof stockPed);
 		// The converted scene meshes cost fewer polygons than the street peds.
-		if (prologueStreet && stock) {
+		if (stock) {
 			ds::PackEntry entry;
 			char file[32];
 			snprintf(file, sizeof file, "%s.dff", mdlName);
@@ -548,6 +555,7 @@ bool preloadOriginal(const char* name) {
 	// A player can enable scenes in the pause menu after skipping the prologue.
 	if (!streaming::g_cutscene.isOpen()) streaming::g_cutscene.open("game:/models/cutscene.dspk");
 	const bool prologueStreet = !strcmp(name, "prolog3");
+	s_intro1 = !strcmp(name, "intro1a") || !strcmp(name, "intro1b");
 	snprintf(s_curName, sizeof s_curName, "%s", name);
 	s_stage = strcmp(name, "prolog1") == 0 ? 0 : 1;
 	s_cutArea = defaultAreaForScene(name);
@@ -568,7 +576,7 @@ bool preloadOriginal(const char* name) {
 			int slotFlag = 0;
 			char mdlName[24] = {}, animName[24] = {};
 			if (sscanf(line, "%d , %23[^,\r\n ] , %23[^,\r\n ]", &slotFlag, mdlName, animName) == 3) {
-				addModel(mdlName, animName, prologueStreet);
+				addModel(mdlName, animName);
 			}
 		} else if (sec == SEC_TEXT && s_subCount < 32) {
 			unsigned from, duration;
@@ -590,7 +598,7 @@ bool preloadOriginal(const char* name) {
 	if (f) fclose(f);
 	if (!offset) return false;
 	for (unsigned i = 0; i < extraCount; ++i)
-		addModel(s_extra[i].model, s_extra[i].animation, prologueStreet);
+		addModel(s_extra[i].model, s_extra[i].animation);
 	snprintf(path, sizeof path, "game:/anim/cuts/%s.dat", name);
 	f = fopen(path, "rb");
 	bool camera = f != nullptr;
@@ -650,7 +658,7 @@ bool preloadActorsStep() {
 		const pedmodel::Model* m = pedmodel::get(a.handle);
 		anim::Clip track{};
 		if (m && pedmodel::ready(a.handle)) {
-			if (!strcmp(s_curName, "prolog3"))
+			if (s_intro1 || !strcmp(s_curName, "prolog3"))
 				track = animstore::readSceneClip(s_animBlock, a.animation, radar::allocSceneAnimation);
 			if (!track) {
 				a.clip = animstore::acquire(s_animBlock, a.animation);

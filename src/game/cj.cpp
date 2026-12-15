@@ -529,8 +529,6 @@ static int extraBlock(int which) {
 static int s_vehBlock = animstore::NO_BLOCK;
 static int s_cutsceneBlock = animstore::NO_BLOCK;
 
-void setCutsceneBlock(int block) { s_cutsceneBlock = block; }
-
 void setVehicleBlock(const char* ifp) {
 	s_vehBlock = animstore::NO_BLOCK;
 	if (!ifp || !ifp[0] || !strcmp(ifp, "null") || !streaming::g_anim.isOpen()) return;
@@ -574,6 +572,14 @@ static void killSlot(Slot& sl) {
 	sl.alive = 0;
 	animstore::release(sl.clip);
 	sl.clip = nullptr;
+}
+
+void setCutsceneBlock(int block) {
+	// Scene playback owns slot zero. A normal pose change leaves it alive
+	// for blending, but no blend ticks run between chained scenes.
+	if (block == animstore::NO_BLOCK && s_cutsceneBlock != animstore::NO_BLOCK)
+		killSlot(s_slots[0]);
+	s_cutsceneBlock = block;
 }
 
 void startCutsceneClip(const char* name) {

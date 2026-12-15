@@ -73,3 +73,47 @@ test('selected cutscene data is packed without duplicate loose output', {
     assert.ok(bytes.includes(Buffer.from('original')));
     assert.equal(outputs.some(entry => entry.path === 'models/cutscene/scene.dat'), false);
 });
+
+test('Big Smoke packs every scene model and binds the flower animation', {
+    skip: !existsSync(join(root, 'nitrofs/models/cutscene.dspk'))
+}, async () => {
+    const pack = await readFile(join(root, 'nitrofs/models/cutscene.dspk'));
+    assert.equal(pack.toString('ascii', 0, 4), 'DSPK');
+    const names = new Set();
+    for (let i = 0; i < pack.readUInt32LE(8); ++i) {
+        const start = pack.readUInt32LE(12) + pack.readUInt32LE(16 + i * 16 + 4);
+        names.add(pack.toString('ascii', start, pack.indexOf(0, start)));
+    }
+    for (const scene of ['intro1a', 'intro1b']) {
+        const path = join(root, 'nitrofs/anim/cuts', scene);
+        const cut = await readFile(path + '.cut', 'ascii');
+        const cast = cut.split(/^model\s*$/m)[1].split(/^end\s*$/m)[0].trim().split(/\r?\n/);
+        const clips = await readFile(path + '.ifp');
+        assert.equal(clips.toString('ascii', 0, 4), 'DANM');
+        const offsets = new Map();
+        for (let i = 0; i < clips.readUInt16LE(6); ++i) {
+            const start = 32 + 32 * i;
+            offsets.set(clips.toString('ascii', start, clips.indexOf(0, start)),
+                clips.readUInt32LE(start + 24));
+        }
+        for (const row of cast) {
+            const [, model, clip] = row.split(',').map(s => s.trim());
+            assert.ok(offsets.has(clip), scene + ' missing clip ' + clip);
+            if (model === 'csplay') continue;
+            for (const ext of ['.dff', '.txd'])
+                assert.ok(names.has(model + ext), scene + ' missing ' + model + ext);
+        }
+        if (scene === 'intro1b') {
+            const flower = offsets.get('csflower');
+            assert.ok(flower);
+            assert.equal(clips.readUInt16LE(flower + 24), 2);
+            // Untagged ANPK tracks must bind to the two flower nodes in order.
+            let seq = flower + 28;
+            for (const tag of [0, 1]) {
+                assert.equal(clips.readInt16LE(seq + 24), tag);
+                const stride = clips[seq + 26] ? 16 : 10;
+                seq = (seq + 32 + stride * clips.readUInt16LE(seq + 28) + 3) & ~3;
+            }
+        }
+    }
+});

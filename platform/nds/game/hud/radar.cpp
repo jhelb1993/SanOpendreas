@@ -130,7 +130,11 @@ void resetForNewGame() {
 	s_sea = rgb(111, 137, 170);
 	s_script.reset();
 	memset(s_blips, 0, sizeof s_blips);
-	// A second new game may still have decoded tiles from the last session.
+	discardTiles();
+}
+
+// Release only map pixels. Script blips must survive the scene transition.
+void discardTiles() {
 	for (auto& tile : s_full) {
 		if (tile) s_fullPool.destroy(tile);
 		tile = nullptr;
@@ -268,7 +272,7 @@ int legendRadarTypes(u8* out, int capacity) {
 	return count;
 }
 
-// PROLOG3 follows area teardown. The two empty pools can then hold
+// After area teardown the two empty pools can hold
 // contiguous animation data until the last actor releases its pose.
 static uint32_t s_fullUsed, s_mipUsed;
 void* allocSceneAnimation(uint32_t bytes) {

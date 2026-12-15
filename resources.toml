@@ -204,14 +204,14 @@ src = ["anim/cuts/*.ifp", "anim/cuts/*.dat", "anim/cuts/*.cut"]
 from_img = "anim/cuts.img"
 names = ["prolog1", "prolog3", "intro1a", "intro1b", "intro2a"]
 out = ""
-anim = { keep_every = 4, rigid_clips = ["csgizmo", "cshandcuff", "csmoneystck"] }
+anim = { keep_every = 4, rigid_clips = ["csgizmo", "cshandcuff", "csmoneystck", "csflower"] }
 
 [cutscene_models]
 kind = "files"
 src = ["models/cutscene/*.dff", "models/cutscene/*.txd"]
 from_img = "models/cutscene.img"
 extract_to = "models/cutscene"
-names = ["csbogman", "csstew", "cssuitcase", "cstaxi92", "cspulaski", "cshernandez", "cstenpenny", "cs9mm", "cscopcarla92", "csgizmo", "cshandcuff", "csmoneystck", "csryder", "cscigrydr3"]
+names = ["csbogman", "csstew", "cssuitcase", "cstaxi92", "cspulaski", "cshernandez", "cstenpenny", "cs9mm", "cscopcarla92", "csgizmo", "cshandcuff", "csmoneystck", "csryder", "cscigrydr3", "csbat", "csframe", "csmomchair", "csflower", "cssmoke", "cskendl", "cssweet"]
 suffixes = [".dff", ".txd"]
 keep_paths = false
 pack = "models/cutscene.dspk"

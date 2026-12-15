@@ -1385,7 +1385,7 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 - New games start from the original `INTRO` police drop at Jefferson (2239,-1262)
   at 06:30 with $350, and spawn its BMX at (2246,-1263). The authored Johnson house
   destination advances the prologue. `INTRO1` (Big Smoke) starts at the Johnson house,
-  skips unavailable cutscenes to the original funeral bicycle segment at (970,-1108),
+  runs the house and funeral scenes before loading the bicycle start at (970,-1108),
   and uses the script's actual bike route via East LS (1644,-1051), Idlewood (1891,-1348),
   back to Grove Street (2494,-1670). Bike destruction/death fails and permits retry;
   after completion, CJ's IPL house and its map icon unlock, as in `INTRO1_18188`.
@@ -1970,15 +1970,27 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   overflow DS geometry registers. Top-screen letterbox bars and short fades
   use `sprite2d`; bottom-screen captions use `hudfont` on the RAM framebuffer.
 - While active, `main.cpp` advances the timeline but suspends player, vehicle,
-  population and mission simulation; world and collision streaming keep
-  running. Ambient game audio is suspended and restored; A/B/START skips after
+  population and mission simulation. World streaming continues.
+  INTRO1A and INTRO1B use authored camera and actor tracks, so collision
+  loading pauses until the scene releases the player. Ambient game audio
+  pauses during playback. A/B/START skips after
   a short guard period without triggering the pause menu. The normal chase
   camera, HUD and controls return automatically when the shots finish or skip.
   Skipping PROLOG1 also resets the world from interior area 14 to exterior area
   0 before streaming resumes at CJ's restored spawn; otherwise the exterior
   remains invisible after the skip.
-  `missions.cpp` starts a short funeral-area camera sequence after the
-  Jefferson preload for `INTRO1`, before allowing the BMX objective.
+  Big Smoke queues INTRO1A and INTRO1B before streaming the cemetery.
+  Before loading each player clip, release the previous population, unused
+  ped models, unreferenced animations and the old collision cache.
+  Scene teardown releases CJ's slot-zero clip immediately. Retaining the outgoing
+  pose for a gameplay blend would pin the 260,464-byte house clip through
+  the funeral preload. The radar discards decoded tiles while keeping blips.
+  A queued transition holds mission updates until the loader finishes.
+  If a scene fails to load, the loader clears the chain and restores the
+  previous area. On completion, skip, disabled scenes or failure, the mission
+  explicitly selects exterior area 0 and starts its own arrival timeout.
+  It keeps the fade until nearby models, collision and a ground hit are ready,
+  then aligns the camera and attempts to spawn the BMX in the same update.
 - This is a reusable scene controller, **not** the full `CCutsceneMgr` or
   an SCM VM. On a new game, `jobCutscene` places CJ in the airport interior
   (area 14) and preloads the original `PROLOG1` camera, `csplay` animation,
@@ -2007,9 +2019,9 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   `csbogman` and two `cssuitcase` instances from `models/cutscene.dspk`; `PROLOG3` plays
   Tenpenny, Hernandez and Pulaski using the smaller converted cutscene meshes
   (stock ped fallback for missing files). The loader retains the validated
-  `csplay` clip until CJ takes his playback reference. During `PROLOG3`, long
-  actor tracks use the empty radar tile pools as contiguous buffers, bypassing
-  the animation cache. Normal cached loading remains available if a pool is
+  `csplay` clip until CJ takes his playback reference. During `PROLOG3`, `INTRO1A`
+  and `INTRO1B`, long actor tracks use the empty radar tile pools as
+  contiguous buffers, bypassing the animation cache. Normal cached loading remains available if a pool is
   busy. Actor teardown returns both buffers before radar streaming resumes.
   CJ's animation advances while the taxi
   hides him in the first two shots. His mesh is submitted from the overhead cut
@@ -2035,7 +2047,13 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   SCM stages lowercase scene names on LOAD and schedules the existing loading
   jobs on START. The VM waits through the transition and playback. Missing
   scene files are logged and skipped so scripts can finish their polling loops.
-  INTRO2A uses area 2 and the scene-specific Ryder model.
+  INTRO1A and INTRO1B include the scene-specific Smoke, Kendl and Sweet meshes
+  and the bat, frame, chair and flower props. The flower clip maps unnamed
+  tracks to the two node indices. Rebuild both `cutscene_models` and
+  `cutscene_files` when upgrading older packs. INTRO2A uses area 2 and the
+  scene-specific Ryder model. Run `node --test tools/tests/cutscene.test.mjs`
+  after conversion to verify the local INTRO1 models, textures, clips and
+  flower bone tags.
   Audio for INTRO1A, INTRO1B and INTRO2A (tracks 703–705), PROLOG1 (706)
   and PROLOG3 (708) becomes mono ADPCM in `cutscene.dsst`. The converter
   checks the OGG header and realigns offsets when the source CUTSCENE pack

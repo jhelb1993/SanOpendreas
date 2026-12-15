@@ -310,13 +310,25 @@ static bool jobNextScene() {
 	char next[20];
 	snprintf(next, sizeof next, "%s", cutscene::nextQueuedName());
 	const int area = cutscene::nextQueuedArea();
+	const int previousArea = world::area();
 	cutscene::queueNext(nullptr, 0);
 	world::setArea(area);
-	col::resetScene();
+	if (!strcmp(next, "intro1a") || !strcmp(next, "intro1b")) {
+		radar::discardTiles();
+		// Free the outgoing area's caches before acquiring the large csplay clip.
+		// Waiting for preloadActorsStep can leave no contiguous space for it.
+		peds::suspendForCutscene();
+		pedmodel::discardUnused();
+		animstore::trim(0);
+		col::resetForNewGame();
+	} else col::resetScene();
 	if (cutscene::preloadOriginal(next)) {
 		world::setArea(cutscene::sceneArea());
 		cutscene::placeOriginal();
 	} else {
+		cutscene::reset();
+		world::setArea(previousArea);
+		col::resetScene();
 		hud::log("cutscene: %s unavailable; returning to gameplay", next);
 	}
 	return true;
@@ -327,7 +339,7 @@ static bool jobNextWorld() {
 	return world::preloadAreaStep(player::g.x, player::g.y, player::g.z) || ++s_transitionWait > 180;
 }
 static bool jobNextCol() {
-	if (!cutscene::originalReady()) return true;
+	if (!cutscene::originalReady() || !cutscene::needsCollision()) return true;
 	return col::preloadAreaStep(player::g.x, player::g.y, player::g.z) || ++s_transitionWait > 300;
 }
 static bool (*const s_prologueJobs[])() = {
