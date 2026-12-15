@@ -2789,6 +2789,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   and display initialization request a full copy on the next presentation.
   CPU never writes VRAM mid-frame (no tearing). Debug console printf is the only exception.
 - `chud.*` (CHud): clock, money, wanted stars, weapon icon/ammo, bars, zone/vehicle names.
+  HUD initialization reserves one 3 KiB RGB15 and alpha buffer for the active
+  32×32 inventory icon. Switching items reuses it even after time spent unarmed.
+  The fist is only drawn when no icon is specified. Failed reads retry after
+  30 frames and the icon area stays blank until the sprite is available.
   Dirty-region drawing: the radar repaints when `radar::signature()` changes (0.5 m position, ~0.35 deg heading,
   range, blips, tile loads, fps once per second; `radar::update()` eases the range and streams tiles every frame),
   and when a changing zone or vehicle name overlaps the radar. Names retain their GXT

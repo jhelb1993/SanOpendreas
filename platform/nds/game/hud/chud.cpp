@@ -64,6 +64,8 @@ static int s_wantedShown;             // stars currently lit
 static int s_wantedFlash;             // frames since level change (flashes new star)
 
 static subfb::Sprite s_fist, s_weapon;
+static constexpr int ICON_PIXELS = 32 * 32; // default.ide texture limit in resources.toml
+static u16* s_iconPixels;
 static const char* s_weaponTxd;       // txd name of the loaded weapon sprite
 static bool s_ok;
 
@@ -205,13 +207,13 @@ static void drawWanted(int y) {
 	}
 }
 
-// weapon icon: "<name>icon" from its dspk txd; fist sprite when unarmed or
-// while the weapon sprite hasn't decoded yet (retry every 30 frames)
+// Keep the shared icon buffer across switches, including time spent unarmed.
 static const subfb::Sprite& updateWeaponSprite() {
 	const player::Weapon& w = player::g.weapon;
 	static int s_retry;
 	if (w.txd != s_weaponTxd) {
-		hudtex::freeSprite(s_weapon);
+		if (s_weapon.col != s_iconPixels) hudtex::freeSprite(s_weapon);
+		s_weapon = {};
 		s_weaponTxd = w.txd;
 		s_retry = 0;
 	}
@@ -221,11 +223,19 @@ static const subfb::Sprite& updateWeaponSprite() {
 		if (streaming::g_models.find(w.txd, e)) {
 			mem::Scratch scratch;
 			void* blob = scratch.alloc(e.size);
-			if (blob && streaming::g_models.read(e.offset, blob, e.size))
-				hudtex::decodeSprite(hudtex::find(blob, w.icon), s_weapon);
+			if (blob && streaming::g_models.read(e.offset, blob, e.size)) {
+				const auto* h = hudtex::find(blob, w.icon);
+				if (h && s_iconPixels && h->width <= 32 && h->height <= 32) {
+					u8* alpha = (u8*)(s_iconPixels + ICON_PIXELS);
+					if (hudtex::decodeInto(h, s_iconPixels, alpha))
+						s_weapon = { (u8)h->width, (u8)h->height, s_iconPixels, alpha };
+				} else {
+					hudtex::decodeSprite(h, s_weapon);
+				}
+			}
 		}
 	}
-	return (w.icon && s_weapon.col) ? s_weapon : s_fist;
+	return w.icon ? s_weapon : s_fist;
 }
 
 static int fistStyle() {
@@ -345,6 +355,8 @@ bool initStep() {
 	c_cream = rgb(226, 192, 99);
 	c_black = rgb(0, 0, 0);
 	radar::init();
+	// Reserve the active sprite before world streaming fragments the heap.
+	s_iconPixels = (u16*)mem::alloc(ICON_PIXELS * 3, mem::TAG_HUD);
 	TxdFile hud;
 	if (hud.open("game:/models/hud.txd")) {
 		mem::Scratch scratch;
