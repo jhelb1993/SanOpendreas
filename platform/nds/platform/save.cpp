@@ -47,20 +47,20 @@ static_assert(sizeof(WireGlobal) == 8);
 struct RecordV4 {
 	uint32_t magic;
 	uint16_t version;
-	uint8_t passed, flags; // flags bit 0 = hasState
+	uint8_t passed, flags; // flags bit 0 = hasState, bits 1..6 = taxi progress in v10
 	int32_t money;
 	float x, y, z, heading;
 	uint8_t area, clockH, clockM, clockDay;
 	uint8_t clockMonth, wantedLevel, equippedSlot, highFade; // reserved in v4
 	uint16_t health, armour;
 	int16_t outsideEntry;
-	uint16_t pad2;
+	uint16_t vigilanteBest;
 	uint8_t entryOn[64];
 	uint8_t entryOff[64];
 	int16_t weaponType[NUM_WEAPON_SLOTS];
 	int16_t weaponAmmo[NUM_WEAPON_SLOTS];
 	uint16_t numGlobals;
-	uint16_t pad1;
+	uint16_t vigilanteStops;
 	WireGlobal globals[MAX_SAVED_GLOBALS];
 	uint32_t crc;
 };
@@ -87,6 +87,7 @@ struct RecordV7 {
 
 static constexpr uint16_t VERSION_V8 = 8;
 static constexpr uint16_t VERSION_V9 = 9; // same size as v8
+static constexpr uint16_t VERSION_V10 = 10; // two reserved words in RecordV4
 struct RecordV8 {
 	RecordV4 base;
 	ds::PickupProgress pickups;
@@ -193,14 +194,21 @@ ReadStatus read(Progress& out, int slot) {
 			out.muscle = f.muscle;
 			out.style = f.style;
 			out.moves = f.moves;
-			if (r.version == VERSION_V9) {
+			if (r.version == VERSION_V10) {
+				if (r.vigilanteBest > 12 || r.vigilanteBest > r.vigilanteStops) return ReadStatus::INVALID;
+				out.taxiFares = r.flags >> 1;
+				if (out.taxiFares > 50) return ReadStatus::INVALID;
+				out.vigilanteBest = r.vigilanteBest;
+				out.vigilanteStops = r.vigilanteStops;
+			}
+			if (r.version >= VERSION_V9) {
 				if (f.learnedStyles > 7) return ReadStatus::INVALID;
 				out.learnedStyles = f.learnedStyles;
 			}
 			out.fitness = {f.stamina, f.healthStat, f.hoursHungry, f.training, f.conditioning, {}};
 			memcpy(out.fitness.ticks, f.ticks, sizeof f.ticks);
 		}
-		const bool versionOK = hasFitness ? (r.version == VERSION_V8 || r.version == VERSION_V9) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
+		const bool versionOK = hasFitness ? (r.version >= VERSION_V8 && r.version <= VERSION_V10) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
 		                                : (r.version == VERSION_V4 || r.version == VERSION_V5);
 		if (r.magic != MAGIC || !versionOK || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
@@ -241,10 +249,12 @@ bool write(const Progress& progress, int slot) {
 	RecordV8 record{};
 	auto& r = record.base;
 	r.magic = MAGIC;
-	r.version = VERSION_V9;
+	r.version = VERSION_V10;
+	r.vigilanteBest = progress.vigilanteBest;
+	r.vigilanteStops = progress.vigilanteStops;
 	r.highFade = progress.highFade;
 	r.passed = progress.missionsPassed;
-	r.flags = progress.hasState ? 1u : 0u;
+	r.flags = (progress.hasState ? 1u : 0u) | (progress.taxiFares << 1);
 	r.money = progress.money;
 	r.x = progress.x; r.y = progress.y; r.z = progress.z; r.heading = progress.heading;
 	r.area = progress.area;

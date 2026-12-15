@@ -11,6 +11,8 @@
 #include "game/hud/subfb.h"
 #include "game/menu/menu.h"
 #include "game/missions.h"
+#include "game/vigilante.h"
+#include "game/taxi.h"
 #include "game/player.h"
 #include "game/scm_host.h"
 #include "game/sfx.h"
@@ -771,8 +773,20 @@ void draw(bool showRadar, bool showZones) {
 		formatMessage(mission.small, subtitle, sizeof subtitle);
 		scmLine = subtitle;
 	}
-	const char* instrStr = scmLine ? scmLine : missions::instruction();
+	const bool cab = taxi::instruction() != nullptr;
+	const char* side = scmLine ? nullptr : cab ? taxi::instruction() : vigilante::instruction();
+	const char* sideTitle = side ? (cab ? taxi::title() : vigilante::title()) : nullptr;
+	if (side && !showChat && !bannerActive() && scm_host::controlOn() && in.tapped &&
+	    in.touchX >= s_missionBox.x && in.touchY >= s_missionBox.y &&
+	    in.touchY < s_missionBox.y + s_missionBox.h) {
+		if (cab) taxi::tap(); else vigilante::tap();
+	}
+	const char* instrStr = scmLine ? scmLine : side ? side : missions::instruction();
 	sig = mix(missions::completed() * 8 + missions::objective(), (u32)(uintptr_t)instrStr);
+	if (side) {
+		for (const char* c = sideTitle; *c; ++c) sig = mix(sig, (u8)*c);
+		for (const char* c = side; *c; ++c) sig = mix(sig, (u8)*c);
+	}
 	// SCM reuses the same buffer for successive subtitles with the same prefix.
 	if (scmLine) for (const char* c = scmLine; *c; ++c) sig = mix(sig, (u8)*c);
 	if (scmLine) sig=mix(sig,opacity);
@@ -788,7 +802,7 @@ void draw(bool showRadar, bool showZones) {
 #ifdef GTASADS_ASMTEST
 		const u32 start = timing::ticks();
 #endif
-		const GxtChar* title = (const GxtChar*)missions::title();
+		const GxtChar* title = (const GxtChar*)(side ? sideTitle : missions::title());
 		const GxtChar* instruction = (const GxtChar*)instrStr;
 		float titleScale = 0.58f, instructionScale = 0.52f;
 		const float titleWidth = hudfont::rwidth(hudfont::STYLE_GOTHIC, title, titleScale);

@@ -14,6 +14,7 @@
 #include "backend/vehicle_motion.h"
 #include "game/collision.h"
 #include "game/scm_host.h"
+#include "game/taxi.h"
 #include "game/skidmarks.h"
 #include "game/vehicledata.h"
 #include "game/vehicleint.h"
@@ -1555,7 +1556,7 @@ ITCM_CODE void physStep(Car& c) {
 		q accel = v.engineOn && driven ? driveAccel(c, c.gas, c.speedFwd) : 0;
 		// AI throttle is normally 0.35. A taxi bonus preserves installed charges.
 		if (accel>0 && c.speedFwd>F(.05) && c.gas>(v.status==STATUS_PLAYER ? F(.95) : F(.25))) {
-			const bool taxi=scm::CarMods::taxi(v.modelId) && scm_host::rules().taxiNitro;
+			const bool taxi=scm::CarMods::taxi(v.modelId) && (scm_host::rules().taxiNitro || taxi::fares() >= 50);
 			if (v.mods.boost(taxi)) accel+=accel/3;
 		}
 		const q traction = (v.npcDriver || v.scriptDriver) && v.status != STATUS_PLAYER

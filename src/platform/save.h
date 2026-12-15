@@ -19,6 +19,8 @@ struct Progress {
 	uint8_t jumps[9];
 	uint8_t pickups[23]; // stock collectibles and property purchases
 	uint8_t missionsPassed;
+	uint8_t taxiFares = 0;
+	uint16_t vigilanteBest = 0, vigilanteStops = 0;
 	int32_t money;
 	bool highFade;
 	bool hasState;

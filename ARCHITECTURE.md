@@ -1295,6 +1295,26 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   gets a shotgun with five rounds or five more rounds for the existing
   shotgun variant. Scripted seat changes do not consume it. Releasing a
   script handle preserves the vehicle's bonus state.
+- **Vigilante** (`src/game/vigilante.cpp`). Tap the mission panel while driving
+  a patrol car outside an active story mission. Tap again to cancel. The job
+  borrows one loaded civilian traffic driver at a time. Radar slot 14 tracks
+  the suspect while slot 15 keeps the story destination. Offscreen cleanup
+  and dispatch replacement skip this car. Removal invalidates the slot before
+  reuse. Hold the target stationary within 9 m for two seconds to detain the
+  driver. Each of 12 levels pays $100 times the level and allows four fewer
+  seconds, starting at 90 s including the traffic search. The last level raises
+  armour capacity to at least 150. Leaving the patrol car, losing the target
+  beyond 110 m, arrest, death or timeout ends the run. YOLO keeps session
+  records only. Story saves retain records and rewards, never an active chase.
+- **Taxi** (`src/game/taxi.cpp`). Tap the mission panel in a Taxi (420) or
+  Cabbie (438) to start or cancel. Poll for an idle civilian 12–55 m away
+  twice a second. Borrow the taxi through `carUsing(1)` and use the SCM
+  passenger tasks for boarding and exit. Radar slot 13 marks the customer
+  in green and a loaded road node 65–180 m away in yellow. Keep coordinates
+  across page changes. Stop within 9 m for pickup and 11 m for drop-off.
+  After exit, pay $50 plus $1 per remaining second of the 90-second ride,
+  then search again. At 50 fares, the free taxi boost works independently
+  of opcode 0572. YOLO clears progress on restart.
 - 0830 defines one area-local table for dynamic script balls (2995–3003,
   3100–3106). Rails reflect XY motion with damping and keep ball height fixed.
   Pockets and contacts between balls are pending.
@@ -2883,7 +2903,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   `ds::FitnessProgress` before the outer CRC for training, hunger, body stats, both
   health and armour limits, style and move mask. v2..7 use defaults with caps raised
   to cover saved HP and armour. GMIS v9 uses one former padding byte for the three learned
-  styles. Loading v8 retains the previously equipped style.
+  styles. Loading v8 retains the previously equipped style. GMIS v10 uses two
+  reserved 16-bit fields in RecordV4 for the highest completed Vigilante level
+  and cumulative stops. Bits 1–6 of the flags byte store taxi fares up to 50.
+  Earlier saves start all three counters at zero.
 - **Gyms**. After Ryder, GYM1/2/3 in areas 5/6/7 offer Boxing, Kung Fu and Kickboxing.
   Check both the exterior door name and the area because other shops share the same areas.
   `missions::updateGym` runs a DS circuit at a single marker in each room. Press Y on each

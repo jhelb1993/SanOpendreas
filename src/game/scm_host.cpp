@@ -5183,6 +5183,20 @@ bool driverProtected(int vehicle) {
 		    p.stage == Stage::Seated && (p.rules.flags & scm::EntityRules::NoDrag)) return true;
 	return false;
 }
+int taxiCustomer() {
+	float best = 55.f * 55.f;
+	int nearest = -1;
+	for (int i = 0; i < peds::MAX; ++i) {
+		peds::Info p{};
+		if (!peds::canRunBrain(i) || !peds::info(i, p) ||
+		    (p.pedType != peddata::PT_CIVMALE && p.pedType != peddata::PT_CIVFEMALE)) continue;
+		const float x = p.x - player::g.x, y = p.y - player::g.y, z = p.z - player::g.z;
+		const float d = x*x + y*y + z*z;
+		if (d >= 12.f*12.f && d < best && z*z < 36.f) { nearest = i; best = d; }
+	}
+	return nearest < 0 ? 0 : s_host.adoptPed(nearest);
+}
+
 scm::Host& host() { return s_host; }
 #ifdef GTASADS_SCMCHATTEST
 int activeSpeechBank() {

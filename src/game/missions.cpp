@@ -1,4 +1,6 @@
 #include "game/missions.h"
+#include "game/vigilante.h"
+#include "game/taxi.h"
 
 #include <initializer_list>
 #include <math.h>
@@ -129,6 +131,8 @@ static bool saveToSlot(int slot) {
 	const auto& events = scm_host::vm().events;
 	if (events.indexed) memcpy(p.jumps,events.done,sizeof p.jumps);
 	p.missionsPassed = s_passed;
+	vigilante::saveProgress(p);
+	p.taxiFares = taxi::fares();
 	p.money = player::g.money;
 	p.highFade = player::g.highFade;
 	p.hasState = true;
@@ -192,6 +196,8 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		s_yolo = false;
 		player::clearWeapons();
 	}
+	vigilante::reset(&progress);
+	taxi::reset(progress.taxiFares);
 	scm_host::host().pickups.restore(progress.pickups);
 	if (vm.events.indexed) {
 		memcpy(vm.events.done,progress.jumps,sizeof progress.jumps);
@@ -303,6 +309,8 @@ static void target() {
 }
 
 void init() {
+	vigilante::reset();
+	taxi::reset();
 	leaveGym();
 	scm_host::vm().leaveRestaurant();
 	s_passed = s_objective = 0;
@@ -598,6 +606,7 @@ bool pointAllowed(float x, float y) {
 }
 
 void vehicleRemoved(int id) {
+	vigilante::removed(id);
 	if (id == s_bike) s_bike = -1;
 }
 
@@ -781,6 +790,10 @@ static void updateRyder(bool interact) {
 }
 
 void update(bool interact) {
+	const bool available = (s_ready || s_yolo) && !s_active && !s_warping && !s_failed &&
+	                       !world::area() && !entryexits::busy();
+	const bool patrol = vigilante::update(available && !taxi::active());
+	if (taxi::update(available && !patrol) || patrol) return;
 	if (s_yolo || !s_ready) return;
 	if (s_passed>2) {
 		auto& vm=scm_host::vm();
@@ -957,7 +970,7 @@ void update(bool interact) {
 }
 
 bool busy() { return s_warping; }
-bool active() { return s_active; }
+bool active() { return s_active || vigilante::active() || taxi::active(); }
 
 void drawFade() {
 	if (!s_warping || cutscene::active()) return;

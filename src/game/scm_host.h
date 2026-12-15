@@ -23,6 +23,7 @@ void drawOverlay();
 void drawWorldEffects(float originX, float originY, float originZ, float yaw); // pickups + red mission spheres
 bool ready();
 bool controlOn();
+int taxiCustomer();
 void toggleRecruit();
 bool pullDriver(int vehicle, bool low);
 void warpGroup(int fromArea);

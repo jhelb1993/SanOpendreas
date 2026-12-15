@@ -19,6 +19,7 @@
 #include "game/debugopts.h"
 #include "game/hud/chud.h"
 #include "game/missions.h"
+#include "game/vigilante.h"
 #include "game/peds.h"
 #include "game/peddata.h"
 #include "game/player.h"
@@ -476,6 +477,13 @@ void scriptDrive(int id, float x, float y, float speed) {
 bool scriptMoving(int id) {
 	const Vehicle* v = get(id);
 	return v && v->scriptDriver && g_cars[id].goalSpeed > 0.f;
+}
+
+bool roadTraffic(int id) {
+	const auto* v = get(id);
+	if (!v || !v->npcDriver || v->hidden || !v->scriptAlpha) return false;
+	const Car& c = g_cars[id];
+	return c.placed && !c.roadblock && c.roadTo >= 0 && vehmdl::ready(v->model);
 }
 
 bool onScreen(int id) {
@@ -1624,7 +1632,7 @@ static void spawnTraffic() {
 			const Car& c = g_cars[i];
 			const Vehicle& v = c.v;
 			if (v.status != STATUS_PHYSICS || !v.npcDriver || v.policePursuit || v.scriptOwned ||
-			    v.scriptDriver || v.playerOwned || i == player::vehicleId() || c.roadblock ||
+			    v.scriptDriver || v.playerOwned || i == player::vehicleId() || c.roadblock || vigilante::target(i) ||
 			    c.ambientTrain || v.playback || v.held()) continue;
 			const float dx = v.pos[0] - player::g.x, dy = v.pos[1] - player::g.y;
 			const float d2 = dx * dx + dy * dy;
@@ -1920,7 +1928,7 @@ void update() {
 		if (v.npcDriver && seen) { c.trafficSeen = true; c.trafficOffscreen = 0; }
 		else if (v.npcDriver && c.trafficOffscreen < 600) c.trafficOffscreen++;
 		if (v.status != STATUS_PLAYER && !v.playerOwned && !v.scriptOwned &&
-		    !seen) {
+		    !seen && !vigilante::target(i)) {
 			const float dx = v.pos[0] - player::g.x, dy = v.pos[1] - player::g.y;
 			if ((v.npcDriver && ((c.trafficSeen && c.trafficOffscreen > 120 &&
 			                      dx * dx + dy * dy > 48.0f * 48.0f) ||

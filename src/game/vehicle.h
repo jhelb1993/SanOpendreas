@@ -183,6 +183,7 @@ void setAITraction(int id, float factor);
 void setRouteSeed(int id, int seed);
 void scriptDrive(int id, float x, float y, float speed);
 bool scriptMoving(int id);
+bool roadTraffic(int id);
 bool onScreen(int id);
 void switchSiren(int id, bool on);
 void setDriver(int id, bool player, bool scripted = false);   // STATUS_PLAYER / STATUS_PHYSICS (+ engine)
