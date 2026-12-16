@@ -1,5 +1,6 @@
 // g++ -std=c++17 -O2 -Wall -Wextra -Isrc tools/tests/ped_route_test.cpp -o /tmp/ped-route-test
 #include "game/pedroute.h"
+#include "game/scm_follow.h"
 
 #include <cassert>
 #include <cstdio>
@@ -18,7 +19,46 @@ int link(const PathNode* n, int k) { return links[n - nodes][k]; }
 static void edge(int a, int b) { links[a][nodes[a].numLinks++] = b; }
 }
 
+static void testFollow() {
+	scm::FootFollow f{};
+	float x=0,y=0,z=10;
+	f.next(-4,0,10,false,x,y,z);
+	f.record(.1f,.1f,10);
+	assert(f.count==1);
+	f.record(0,2,10);
+	x=2; y=2;
+	f.next(-2,0,10,false,x,y,z);
+	assert(x==0 && y==0 && f.count==3);
+	x=2; y=2;
+	f.next(0,0,10,false,x,y,z);
+	assert(x==0 && y==2 && f.count==2);
+	x=2;
+	f.next(0,2,5,false,x,y,z);
+	assert(x==0 && y==2 && f.count==2);
+	x=2;
+	f.next(0,2,5,true,x,y,z);
+	assert(x==2 && f.count==1);
+	for (int i=3;i<=25;++i) f.record(i,2,10);
+	assert(f.count==f.Capacity && f.trail[f.head].x==18*8);
+	f.record(-100,0,10);
+	assert(f.count==1 && f.trail[f.head].x==-800);
+	assert(f.speed(2,1,true)==4 && f.speed(2,3,true)==6 && f.speed(2,5,true)==7);
+	f.pace=6;
+	assert(f.speed(10,0,false)==6 && f.speed(1,0,false)==4);
+	const float lo[]={-1,-2,-1},hi[]={1,2,1};
+	x=-6; y=.5f;
+	scm::carApproach(x,y,lo,hi);
+	assert(x==-1.65f && y==.5f);
+	x=.3f; y=8;
+	scm::carApproach(x,y,lo,hi);
+	assert(x==.3f && y==2.65f);
+	x=.9f; y=.1f;
+	scm::carApproach(x,y,lo,hi);
+	assert(x==1.65f && y==.1f);
+}
+
 int main() {
+	testFollow();
 	using namespace peddata;
 	for (int i = 0; i < 70; ++i) nodes[i].x = i * 8;
 	edge(0, 1); edge(0, 2); edge(1, 4); edge(2, 0); edge(2, 3); edge(3, 4);

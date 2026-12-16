@@ -1,6 +1,7 @@
 #include <strings.h>
 #include "game/peddata.h"
 #include "game/scm_rules.h"
+#include "backend/traffic_ai.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,11 @@
 #include "platform/timing.h"
 
 namespace peddata {
+
+using Box=scm::PathSwitches::Box;
+static_assert(sizeof(Box)==14 && offsetof(Box,hi)==6 && offsetof(Box,cars)==12 && offsetof(Box,mode)==13);
+static_assert(sizeof(PathNode)==16 && offsetof(PathNode,pad)==15 && ROAD_SWITCHED_OFF==1);
+static_assert(scm::PathSwitches::Original==0 && scm::PathSwitches::Open==1 && scm::PathSwitches::Closed==2);
 
 static_assert(sizeof(Model) == sizeof(ds::PedModel) && sizeof(Name) == sizeof(ds::PedName) &&
               sizeof(Stat) == sizeof(ds::PedStat) && sizeof(AnimGroup) == sizeof(ds::PedAnimGroup) &&
@@ -136,10 +142,8 @@ static bool stepChunk() {
 	                            p.linkFirst * sizeof(uint16_t), p.links, p.linkCount * sizeof(uint16_t)))
 		return false;
 	const auto& paths = scm_host::rules().traffic.paths;
-	for (int i = 0; i < p.cell.count; ++i) {
-		p.nodes[i].pad = p.nodes[i].flags;
-		if (paths.count) paths.apply(p.nodes[i], kind != 0);
-	}
+	for (int i=0; i<p.cell.count; ++i) p.nodes[i].pad=p.nodes[i].flags;
+	if (paths.count) trafficApplyPaths(p.nodes,p.cell.count,paths.boxes,paths.count*2+kind);
 	*c = { p.cx, p.cy, p.cell, p.linkFirst, p.linkCount,
 	       p.cell.count * sizeof(PathNode) + p.linkCount * sizeof(uint16_t), p.nodes, p.links, true };
 	s_st.bytes += c->bytes;
@@ -210,7 +214,7 @@ void update(float x, float y) {
 	if (revision != paths.revision) {
 		for (int kind = 0; kind < 2; ++kind)
 			for (auto& c : s_paths[kind]) if (c.used)
-				for (int i = 0; i < c.cell.count; ++i) paths.apply(c.nodes[i], kind != 0);
+				trafficApplyPaths(c.nodes,c.cell.count,paths.boxes,paths.count*2+kind);
 		revision = paths.revision;
 	}
 	service(x, y);

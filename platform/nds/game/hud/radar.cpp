@@ -210,7 +210,7 @@ void drawLegendIcon(int type, int x, int y, int size) {
 static constexpr int SprayIcon = MAP_TYPE_COUNT - 3;
 static bool sprayVisible(const scm::Garages& bays, int index) {
 	const auto& g = bays.entries[index];
-	return g.type == scm::Garage::Respray && g.open(bays.noSprays);
+	return g.type == scm::Garage::Respray && !g.workshop() && g.open(bays.noSprays);
 }
 static bool shopVisible(const ds::MapPoint& p) {
 	return p.icon==SprayIcon || (p.icon==0 && missions::completed()>=3);

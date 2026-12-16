@@ -14,6 +14,7 @@
 
 #include "backend/vehicle_motion.h"
 #include "game/collision.h"
+#include "game/road_props.h"
 #include "game/scm_host.h"
 #include "game/taxi.h"
 #include "game/skidmarks.h"
@@ -72,6 +73,7 @@ static_assert(offsetof(Car, fwd) == offsetof(Car, right) + 12 &&
               offsetof(Car, turn) == offsetof(Car, move) + 12);
 extern "C" {
 void vehSweptBounds(const fx::wp*, const V*, q, int32_t*);
+q vehPlaneLiftScale(q speed,q incidence);
 void vehBodyCorrection(fx::wp*, const V*, const V*, q, const V*, V*, V*);
 bool vehPairBounds(const fx::wp*, const fx::wp*, q, V*, q);
 void vehPairSeparate(fx::wp*, fx::wp*, V*, const V*, q, q);
@@ -86,6 +88,7 @@ void vehApplyForce(V*, const V*, const V*, q);
 void vehApplyTurn(V*, const V*, const V*, q);
 void vehApplyTurnRaw(V*, const V*, const V*);
 void vehTurnAxes(V*, const V*);
+void vehSpinAxes(V*, const V*, q);
 void vehMovePosition(fx::wp*, const V*, const V*, q);
 int vehBelowLimits(const V*, q, q);
 }
@@ -243,28 +246,31 @@ bool loadTracks() {
 	return true;
 }
 
+static_assert(sizeof(vehdata::TrackNode)==8 && offsetof(vehdata::TrackNode,dist)==6);
+extern "C" unsigned vehRailSegment(const vehdata::TrackNode*,unsigned,unsigned);
+extern "C" void vehRailLerp(const vehdata::TrackNode*,const vehdata::TrackNode*,unsigned,int32_t*);
+
+static float wrapRail(float d,float length) {
+	if (d>=0 && d<length) return d;
+	d=fmodf(d,length);
+	return d<0 ? d+length : d;
+}
+
 // point at distance d (m) along track t
 static void trackPoint(int t, float d, float out[3]) {
 	const vehdata::TrackInfo& ti = s_tracks[t];
 	if (ti.length <= 0.0f || !ti.count) { out[0] = out[1] = out[2] = 0.0f; return; }
-	d = fmodf(d, ti.length);
-	if (d < 0.0f) d += ti.length;
-	const vehdata::TrackNode* n = s_nodes + ti.first;
-	int lo = 0, hi = ti.count - 1;
-	const uint32_t dq = (uint32_t)(d * 2.0f);
-	while (lo < hi) {   // last node with dist <= d
-		const int mid = (lo + hi + 1) / 2;
-		if (n[mid].dist <= dq) lo = mid;
-		else hi = mid - 1;
-	}
+	d=wrapRail(d,ti.length);
+	const auto* n=s_nodes+ti.first;
+	const int lo=vehRailSegment(n,ti.count,unsigned(d*2.f));
 	const vehdata::TrackNode& a = n[lo];
 	const vehdata::TrackNode& b = n[lo + 1 < ti.count ? lo + 1 : 0];
 	const float da = (float)a.dist * 0.5f;
 	const float db = lo + 1 < ti.count ? (float)b.dist * 0.5f : ti.length;
 	const float f = db > da ? (d - da) / (db - da) : 0.0f;
-	out[0] = ((float)a.x + (float)(b.x - a.x) * f) * 0.125f;
-	out[1] = ((float)a.y + (float)(b.y - a.y) * f) * 0.125f;
-	out[2] = ((float)a.z + (float)(b.z - a.z) * f) * 0.125f;
+	int32_t point[3];
+	vehRailLerp(&a,&b,unsigned(f*65536.f),point);
+	for (int j=0;j<3;++j) out[j]=point[j]*(1.f/524288.f);
 }
 
 // CTrain::UpdateTrains. Sample a bounded slice of the resident loops per frame.
@@ -294,16 +300,37 @@ bool trainApproach(float x, float y, float z, int& track, float& dist, float pos
 
 static bool nearestTrack(float x, float y, int& track, float& dist, const float* z = nullptr) {
 	if (!loadTracks()) return false;
-	float best = 1e12f;
-	for (int t = 0; t < s_numTracks; t++)
-		for (int i = 0; i < s_tracks[t].count; i++) {
-			const vehdata::TrackNode& n = s_nodes[s_tracks[t].first + i];
-			const float dx = (float)n.x * 0.125f - x, dy = (float)n.y * 0.125f - y;
-			const float dz = z ? (float)n.z * 0.125f - *z : 0.f;
-			const float distance = dx * dx + dy * dy + dz * dz;
-			if (distance < best) { best = distance; track = t; dist = (float)n.dist * 0.5f; }
+	if (!isfinite(x) || !isfinite(y) || (z && !isfinite(*z)) ||
+	    fabsf(x)>8192 || fabsf(y)>8192 || (z && fabsf(*z)>8192)) return false;
+	// Project onto segments instead of snapping to the nearest node.
+	// Long straight sections can exceed 200 m. Cull in packed coordinates.
+	const int px=int(x*8),py=int(y*8);
+	int reach=INT32_MAX;
+	float best=1.e12f;
+	for (int t=0;t<s_numTracks;++t) {
+		const auto& line=s_tracks[t];
+		const auto* nodes=s_nodes+line.first;
+		if (line.length<=0) continue;
+		for (int i=0;i<line.count;++i) {
+			const auto& a=nodes[i];
+			const auto& b=nodes[i+1<line.count ? i+1 : 0];
+			if ((a.x-px>reach && b.x-px>reach) || (px-a.x>reach && px-b.x>reach) ||
+			    (a.y-py>reach && b.y-py>reach) || (py-a.y>reach && py-b.y>reach)) continue;
+			const float dx=x*8-a.x,dy=y*8-a.y,dz=z ? *z*8-a.z : 0;
+			const float u=b.x-a.x,v=b.y-a.y,w=z ? b.z-a.z : 0;
+			const float len=u*u+v*v+w*w;
+			const float f=len>0 ? fminf(1.f,fmaxf(0.f,(dx*u+dy*v+dz*w)/len)) : 0.f;
+			const float ex=dx-u*f,ey=dy-v*f,ez=dz-w*f;
+			const float error=ex*ex+ey*ey+ez*ez;
+			if (error>=best) continue;
+			best=error;
+			reach=int(sqrtf(best))+2;
+			track=t;
+			const float end=i+1<line.count ? b.dist*.5f : line.length;
+			dist=a.dist*.5f+f*(end-a.dist*.5f);
 		}
-	return best < 1e12f;
+	}
+	return best<1.e12f;
 }
 
 bool spawnPoint(int vehIndex, float x, float y, float& ox, float& oy, float& oz) {
@@ -327,10 +354,15 @@ bool spawnPoint(int vehIndex, float x, float y, float& ox, float& oy, float& oz)
 }
 
 // CTrain on rails: position / axes from the track under the bogies
-void missionTrain(int id, bool forward) {
+int carriageModel(int id,int number) {
+	return get(id) ? scm::trainModel(g_cars[id].trainType,number) : -1;
+}
+
+void missionTrain(int id, bool forward, int type) {
 	auto* v = get(id);
 	if (!v || v->cls != CLS_TRAIN) return;
 	g_cars[id].train.reverse = !forward;
+	g_cars[id].trainType=type;
 	v->engineOn = !v->mods.engineBroken;
 	v->handbrake = false;
 	v->asleep = false;
@@ -340,20 +372,49 @@ void setTrainSpeed(int id, float speed, bool cruise) {
 	auto* v = get(id);
 	if (!v || v->cls != CLS_TRAIN || v->status == STATUS_WRECKED) return;
 	auto& c = g_cars[id];
-	c.ambientTrain = false;
-	c.train.cruising = cruise;
-	c.train.target = speed * .02f;
-	if (!cruise) c.trackSpeed = c.train.target;
+	if (c.derailed || !isfinite(speed)) return;
+	c.ambientTrain=false;
+	c.train.cruising=cruise;
+	c.train.target=fminf(1.f,fmaxf(-1.f,speed*.02f));
+	if (!cruise) {
+		if (speed!=0) c.stationWait=0;
+		for (auto& part:g_cars) {
+			if (&part!=&c && (part.v.status==STATUS_FREE || part.locomotive!=id+1)) continue;
+			part.trackSpeed=c.train.target;
+			part.speedFwd=fx::fromFloat(c.train.target);
+			part.move=part.fwd*part.speedFwd;
+			part.v.speedFwd=c.train.target;
+			fx::toFloat3(part.move,part.v.moveSpeed);
+		}
+	}
 	v->engineOn = !v->mods.engineBroken;
 	v->asleep = false;
+}
+
+static float coachOffset(const Car& c) {
+	if (!c.locomotive) return 0;
+	const auto& head=g_cars[c.locomotive-1];
+	// Accumulate coupler spacing from model bounds, with a streaming fallback.
+	float gap=0;
+	const Car* prev=&head;
+	for (int n=1;n<=c.carriageNumber;++n) {
+		const int id=findCarriage(c.locomotive-1,n);
+		const auto* car=id<0 ? nullptr : &g_cars[id];
+		gap+=prev && car && prev->placed && car->placed ?
+			fx::toFloat(car->bmax.y-prev->bmin.y)+.35f : 19.f;
+		prev=car;
+	}
+	return head.train.reverse ? gap : -gap;
 }
 
 static void trainPose(Car& c) {
 	const float half = (fx::toFloat(c.bmax.y) - fx::toFloat(c.bmin.y)) * (c.train.reverse ? -0.35f : 0.35f);
 	float p[3], f[3], b[3];
-	trackPoint(c.track, c.trackDist, p);
+	c.trackDist=wrapRail(c.trackDist,s_tracks[c.track].length);
 	trackPoint(c.track, c.trackDist + half, f);
 	trackPoint(c.track, c.trackDist - half, b);
+	// The centre follows the chord between both bogies, including grades.
+	for (int i=0;i<3;++i) p[i]=(f[i]+b[i])*.5f;
 	float d[3] = { f[0] - b[0], f[1] - b[1], f[2] - b[2] };
 	const float l = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
 	if (l > 1e-3f) for (float& x : d) x /= l;
@@ -371,11 +432,11 @@ static void trainPose(Car& c) {
 bool trainClockwise(int id) {
 	if (id<0) return false;
 	const auto& c=g_cars[id];
-	return c.train.reverse==(c.trackSpeed<0);
+	return c.train.reverse==((c.trackSpeed==0 && c.train.cruising ? c.train.target : c.trackSpeed)<0);
 }
 
 bool trainDerailed(int id) {
-	return id>=0 && g_cars[id].placed && g_cars[id].track<0;
+	return get(id) && g_cars[id].derailed;
 }
 
 void trainStops(int id,bool on) {
@@ -395,8 +456,7 @@ static float nextStation(float from,bool forward,int cities,bool skip,bool& allo
 	const auto& t=s_tracks[0];
 	if (t.length<=0) return -1;
 	float best=t.length+1, result=-1;
-	from=fmodf(from,t.length);
-	if (from<0) from+=t.length;
+	from=wrapRail(from,t.length);
 	for (auto s : stops) {
 		const bool open=cities>=s.cities;
 		if (skip && !open) continue;
@@ -413,12 +473,19 @@ static void moveTrain(int id,int track,float d,bool stop) {
 	for (auto& car : g_cars) {
 		if (&car!=&c && (car.v.status==STATUS_FREE || car.locomotive!=id+1)) continue;
 		car.track=track;
-		car.trackDist=d+(c.train.reverse ? 19.f : -19.f)*car.carriageNumber;
-		if (stop) car.trackSpeed=0;
-		car.move={};
-		car.speedFwd=0;
-		if (car.placed) { trainPose(car); publish(car); }
-		else trackPoint(track,car.trackDist,car.v.pos);
+		car.trackDist=d+coachOffset(car);
+		car.derailed=false;
+		car.curveTicks=0;
+		car.v.asleep=false;
+		car.turn={};
+		car.trackSpeed=stop ? 0.f : c.trackSpeed;
+		if (car.placed) {
+			trainPose(car);
+			car.speedFwd=fx::fromFloat(car.trackSpeed);
+			car.move=car.fwd*car.speedFwd;
+			car.numContact=4;
+			publish(car);
+		} else trackPoint(track,car.trackDist,car.v.pos);
 	}
 }
 
@@ -435,7 +502,8 @@ bool trainStation(int id,int cities,bool skip) {
 	auto& c=g_cars[id];
 	int track=c.track;
 	float from=c.trackDist;
-	if (!c.placed && !nearestTrack(c.v.pos[0],c.v.pos[1],track,from)) return false;
+	if (c.derailed) return false;
+	if (track<0 && !nearestTrack(c.v.pos[0],c.v.pos[1],track,from,&c.v.pos[2])) return false;
 	if (track!=0) return false;
 	bool allowed;
 	const float d=nextStation(from,trainClockwise(id),cities,skip,allowed);
@@ -449,7 +517,9 @@ bool trainStation(int id,int cities,bool skip) {
 static void convertHandling(Car& c) {
 	const vehdata::Info& h = c.h;
 	Hand& k = c.k;
+	const q turnRatio=k.kTurn;
 	k = {};
+	k.kTurn=turnRatio;
 	k.traction = fx::fromFloat(h.tractionMult / 250.0f * 0.25f);
 	k.tractionLoss = fx::fromFloat(h.tractionLoss);
 	k.tractionBias = fx::fromFloat(h.tractionBias);
@@ -467,8 +537,6 @@ static void convertHandling(Car& c) {
 	k.suspBias = fx::fromFloat(h.suspBias);
 	k.antiDive = fx::fromFloat(h.suspAntiDive);
 	k.idleBrake = fx::fromFloat(0.9f / h.mass * (h.mass < 500.0f ? 0.1f : 1.0f));
-	const float kt = h.turnMass > 1.0f ? h.mass / h.turnMass : 1.0f;
-	k.kTurn = fx::fromFloat(kt > 100.0f ? 100.0f : kt);
 	k.airRes = fx::fromFloat(h.dragMult <= 0.01f ? h.dragMult : h.dragMult / 1000.0f / 2.0f);
 	k.numGears = (uint8_t)(h.numGears < 1 ? 1 : h.numGears > 6 ? 6 : h.numGears);
 	k.drive = (char)h.driveType;
@@ -598,17 +666,21 @@ static void restWheels(Car& c) {
 void physPlace(Car& c) {
 	Vehicle& v = c.v;
 	if (v.cls == CLS_TRAIN) {
-		if (c.ambientTrain && c.track >= 0) { trainPose(c); return; }
+		if (c.track>=0) {
+			if (c.locomotive) c.trackDist=g_cars[c.locomotive-1].trackDist+coachOffset(c);
+			trainPose(c);
+			return;
+		}
 		float dist = 0.0f;
 		int track = 0;
-		if (nearestTrack(v.pos[0], v.pos[1], track, dist)) {
+		if (nearestTrack(v.pos[0], v.pos[1], track, dist,&v.pos[2])) {
 			c.track = (int8_t)track;
 			c.trackDist = dist;
 			if (c.locomotive) {
 				const auto& head = g_cars[c.locomotive-1];
 				if (head.placed && head.track >= 0) {
 					c.track = head.track;
-					c.trackDist = head.trackDist + (c.train.reverse ? 19.f : -19.f)*c.carriageNumber;
+					c.trackDist = head.trackDist+coachOffset(c);
 				}
 			}
 			trainPose(c);
@@ -841,8 +913,28 @@ static ITCM_CODE void wheelPair(Car& c, int l, int r, q steer, const V* cs, cons
 }
 
 // ---- suspension lines vs the map, springs ----------------------------------------------
+static __attribute__((noinline)) void hydraulicStep(Car& c) {
+	const auto& v=c.v;
+	const bool fitted=v.mods.hydraulics();
+	const unsigned manual=fitted && playerCar(v) && !v.scriptDisabled ? c.pad.hydraulics : 0;
+	const bool hop=manual==15;
+	const bool edge=hop && !c.hopHeld;
+	c.hopHeld=hop;
+	if (c.hopCooldown) --c.hopCooldown;
+	static constexpr uint8_t lowered[4]={};
+	c.hydraulicState=vehHydraulicStep(c.lift,fitted ? v.mods.lift : lowered,manual,hop ? 85 : 32);
+	if (c.hydraulicState&0xf0) c.fakePhysics=0;
+	// A single upward impulse needs support at both axles. Holding the
+	// chord keeps the suspension extended without retriggering on landing.
+	if (!edge || c.hopCooldown || c.up.z<F(.8) || v.inWater || v.status==STATUS_WRECKED) return;
+	if ((c.susp[0]<ONE || c.susp[2]<ONE) && (c.susp[1]<ONE || c.susp[3]<ONE)) {
+		c.move.z=fx::max(c.move.z,F(.057));
+		c.hopCooldown=30;
+	}
+}
+
 static ITCM_CODE void castWheels(Car& c) {
-	if (c.v.gearUp) {
+	if (c.v.gearTravel>=Vehicle::gearTicks/2) {
 		for (int i=0; i<4; ++i) { c.susp[i]=c.frac[i]=ONE; c.wheelPlaneValid[i]=0; }
 		return;
 	}
@@ -852,7 +944,7 @@ static ITCM_CODE void castWheels(Car& c) {
 		q endZ = c.lineEnd[i].z;
 		// CAutomobile::HydraulicControl. Extend the wheel ray while keeping
 		// spring travel constant. The extra length increases spring preload.
-		if (c.v.cls==CLS_AUTOMOBILE) endZ -= q(c.v.mods.lift[i]) << (fx::SH-10);
+		if (c.v.cls==CLS_AUTOMOBILE) endZ -= q(c.lift[i]) << (fx::SH-10);
 		if (c.v.burst & (1u << i)) endZ += mul(c.wheelR[i == vehmdl::WHEEL_FL || i == vehmdl::WHEEL_FR ? 0 : 1], F(0.4));
 		WheelRay ray;
 		vehWheelRay(&c.right, c.pos, &ls, endZ, &ray);
@@ -883,7 +975,8 @@ static ITCM_CODE void castWheels(Car& c) {
 		if (!gotHit) {
 			if (col::castSegmentCu(wa, wb, h) && h.n[2] > 410) {
 				gotHit = true;
-				c.wheelPlaneValid[i] = 1;
+				if (h.object) scm_host::objectContact(h.object,contacts::car(int(&c-g_cars)),0);
+				c.wheelPlaneValid[i] = !h.object;
 				for (int k = 0; k < 3; k++) {
 					c.wheelPlaneP[i][k] = h.p[k];
 					c.wheelPlaneN[i][k] = (int16_t)h.n[k];
@@ -948,6 +1041,7 @@ static void collideWorld(Car& c) {
 	const int rr0 = (c.sphTick * 2) % nSph;
 	const int rr1 = (rr0 + 1) % nSph;
 	c.sphTick++;
+	roadprops::Impact impact{c.move.x>>12,c.move.y>>12,c.impactMass()};
 	uint16_t tested = 0;
 	bool hitAny = false;
 	auto testSphere = [&](int s, const V& rel) {
@@ -955,11 +1049,22 @@ static void collideWorld(Car& c) {
 		int32_t wc[3], disp[3];
 		cuOf(c, rel, wc);
 		uint8_t surf;
-		if (!col::sphereContactCu(wc, c.sphR[s] >> 17, disp, surf, contacts::car(int(&c-g_cars)))) return;
+		const bool blocked=col::sphereContactCu(wc,c.sphR[s]>>17,disp,surf,contacts::car(int(&c-g_cars)),&impact);
+		if (impact.resistance) {
+			const q loss=impact.resistance>=1000 ? F(0.12) : F(0.06);
+			const q impulse=mul(loss,fx::max(fx::abs(c.move.x),fx::abs(c.move.y)));
+			if (impulse>c.impactJ) { c.impactJ=impulse; c.impactRel=rel; }
+			c.move.x=mul(c.move.x,ONE-loss);
+			c.move.y=mul(c.move.y,ONE-loss);
+			impact={c.move.x>>12,c.move.y>>12,c.impactMass(),0,impact.contacted};
+		}
+		if (!blocked) return;
 		V n = { fromCu(disp[0]), fromCu(disp[1]), fromCu(disp[2]) };
 		const V D = n;
 		if (!normalise(n)) return;
 		hitAny = true;
+		// Roof and side landings can support a car without tyre contact.
+		if (n.z>F(.35)) c.v.bodySupported=true;
 		static_assert(F(0.9) == 15099494);
 		V push, p;
 		vehBodyCorrection(c.pos, &D, &n, c.sphR[s], &rel, &push, &p);
@@ -985,7 +1090,9 @@ static void collideWorld(Car& c) {
 		const bool rr = s == rr0 || s == rr1;
 		if (slow && !rr) continue;
 		const V rel = rot(c, c.sph[s]);
-		if (!rr && dot(rel, c.move) < -F(0.05)) continue;
+		// A rotating roof or bumper may be approaching even when the
+		// centre moves away. Check every sphere on a rollover or drop.
+		if (!rr && c.up.z>F(.7) && c.move.z>-F(.1) && dot(rel,c.move)<-F(.05)) continue;
 		testSphere(s, rel);
 	}
 	if (hitAny) {
@@ -1036,7 +1143,8 @@ void applyScriptForce(int id,const float* force,const float* offset) {
 	auto* v=get(id);
 	if (!v || v->held() || v->linked || v->playback || v->cls==CLS_TRAIN) return;
 	auto& c=g_cars[id];
-	if (!c.placed || !(c.h.mass>0)) return;
+	if (!(c.h.mass>0)) return;
+	for (int i=0;i<3;++i) if (!isfinite(force[i]) || !isfinite(offset[i])) return;
 	V impulse,arm;
 	for (int i=0;i<3;++i) {
 		impulse[i]=fx::fromFloat(fmaxf(-2.f,fminf(2.f,force[i]/c.h.mass)));
@@ -1047,7 +1155,9 @@ void applyScriptForce(int id,const float* force,const float* offset) {
 	for (int i=0;i<3;++i) {
 		const int64_t spin=c.turn[i]+((int64_t(torque[i])*c.k.kTurn)>>fx::SH);
 		c.turn[i]=spin>F(.5) ? F(.5) : spin<-F(.5) ? -F(.5) : q(spin);
-		c.move[i]=fx::clamp(c.move[i]+impulse[i],-F(5),F(5));
+		// Do not slow an already fast axis when the force acts on another.
+		const q limit=fx::max(F(5),fx::abs(c.move[i]));
+		c.move[i]=fx::clamp(c.move[i]+impulse[i],-limit,limit);
 		v->moveSpeed[i]=fx::toFloat(c.move[i]);
 	}
 	c.speedFwd=dot(c.move,c.fwd);
@@ -1095,7 +1205,7 @@ static void collideTrain(Car& car, const Car& train, V delta) {
 	RailContact hit;
 	if (!railContact(car, train, delta, 0, hit)) return;
 	contacts::recent.record(contacts::car(int(&car-g_cars)),contacts::car(int(&train-g_cars)));
-	if (car.v.frozen) return;
+	if (car.v.frozen || car.anchored) return;
 	const V correction = hit.normal * hit.depth;
 	for (int k = 0; k < 3; ++k) car.pos[k] += correction[k];
 	const V cw = rot(car, car.com);
@@ -1135,6 +1245,8 @@ bool carsTouching(int first,int second) {
 
 // CPhysical::ApplyCollision, shared by sphere pairs and bicycle contacts.
 void physPair(Car& A, Car& B) {
+	const bool lockedA=A.v.frozen || A.anchored,lockedB=B.v.frozen || B.anchored;
+	if (lockedA && lockedB) return;
 	const bool rail = A.v.cls == CLS_TRAIN || B.v.cls == CLS_TRAIN;
 	const q reach = A.radius + B.radius;
 	const q limit = rail ? reach : F(12);
@@ -1157,13 +1269,13 @@ void physPair(Car& A, Car& B) {
 		if (!prepared) {
 			contacts::recent.record(contacts::car(int(&A-g_cars)),contacts::car(int(&B-g_cars)));
 			// SET_CAR_HEAVY affects contact response without changing handling.cfg.
-			const float ma = A.h.mass * (A.v.heavy ? 2.f : 1.f);
-			const float mb = B.h.mass * (B.v.heavy ? 2.f : 1.f);
+			const float ma = A.impactMass();
+			const float mb = B.impactMass();
 			float rab = ma / mb;
 			rab = rab < 1.0f / 64.0f ? 1.0f / 64.0f : rab > 64.0f ? 64.0f : rab;
 			rAB = fx::fromFloat(rab);
 			rBA = fx::fromFloat(1.0f / rab);
-			ta = A.v.frozen ? 0 : B.v.frozen ? ONE : fx::fromFloat(mb / (ma + mb));
+			ta = lockedA ? 0 : lockedB ? ONE : fx::fromFloat(mb / (ma + mb));
 			cwA = rot(A, A.com);
 			cwB = rot(B, B.com);
 			prepared = true;
@@ -1184,18 +1296,35 @@ void physPair(Car& A, Car& B) {
 			return scaled > INT32_MAX ? INT32_MAX : q(scaled);
 		};
 		q dvA, dvB;
-		if (A.v.frozen) {
+		if (lockedA) {
 			dvB = mul(bounce, kB);
 			dvA = reaction(dvB, rBA);
-		} else if (B.v.frozen) {
+		} else if (lockedB) {
 			dvA = mul(bounce, kA);
 			dvB = reaction(dvA, rAB);
 		} else {
 			dvA = div(bounce, fx::inv(kA) + div(rAB, kB));
 			dvB = div(bounce, div(rBA, kA) + fx::inv(kB));
 		}
-		if (!A.v.frozen) applyForce(A, n * dvA, pa, cwA);
-		if (!B.v.frozen) applyForce(B, n * -dvB, pb, cwB);
+		if (!lockedA) applyForce(A, n * dvA, pa, cwA);
+		if (!lockedB) applyForce(B, n * -dvB, pb, cwB);
+		// CPhysical::ApplyFriction. Resolve sliding at the same contact
+		// after the normal impulse. Bound by both effective mass and grip.
+		if (A.v.cls==CLS_AUTOMOBILE && B.v.cls==CLS_AUTOMOBILE && fx::abs(vn)>F(.025)) {
+			const V slip=speedAt(A,pa,cwA)-speedAt(B,pb,cwB);
+			V tangent=slip-n*dot(slip,n);
+			const q speed=normalise(tangent);
+			if (speed>F(.01)) {
+				const q invA=lockedA ? 0 : fx::inv(massRel(A,pa-cwA,tangent));
+				const q invB=lockedB ? 0 : fx::inv(massRel(B,pb-cwB,tangent));
+				const int64_t denom=invA+((int64_t(invB)*rAB)>>fx::SH);
+				if (denom>0 && denom<=INT32_MAX) {
+					const q drag=fx::min(mul(dvA,FRICTION),div(speed,q(denom)));
+					if (!lockedA) applyForce(A,tangent*(-drag),pa,cwA);
+					if (!lockedB) applyForce(B,tangent*mul(drag,rAB),pb,cwB);
+				}
+			}
+		}
 		if (dvA > A.impactJ) { A.impactJ = dvA; A.impactRel = pa; }
 		if (dvB > B.impactJ) { B.impactJ = dvB; B.impactRel = pb; }
 		A.v.asleep = B.v.asleep = false;
@@ -1212,7 +1341,7 @@ void physPair(Car& A, Car& B) {
 			// physStep has already published the pre-contact pose. CJ and the
 			// camera read this view immediately after the pair loop.
 			for (Car* c : {&A, &B}) {
-				if (c->v.frozen) continue;
+				if (c->v.frozen || c->anchored) continue;
 				c->speedFwd = dot(c->move, c->fwd);
 				for (int i = 0; i < 3; ++i) c->v.pos[i] = floatOf(c->pos[i]);
 				fx::toFloat3(c->move, c->v.moveSpeed);
@@ -1242,7 +1371,7 @@ void physPair(Car& A, Car& B) {
 }
 
 // ---- CBike: upright + the visual lean ---------------------------------------------------
-static void bikeStabilise(Car& c) {
+static __attribute__((noinline)) void bikeStabilise(Car& c) {
 	if (c.v.status == STATUS_WRECKED || c.up.z < F(0.3)) return;
 	// roll about the forward axis: right.z -> 0 (a + rotation about fwd lowers right.z)
 	const q roll = c.right.z;
@@ -1279,10 +1408,11 @@ static q heightAboveCeiling(const Car& c) {
 	return z > CEILING_M ? fx::fromInt(z - CEILING_M > 120 ? 120 : z - CEILING_M) : -ONE;
 }
 
-static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
+static __attribute__((noinline)) void flyingControl(Car& c, bool heli, bool supported) {
 	const Hand& k = c.k;
 	Vehicle& v = c.v;
 	const bool player = v.status == STATUS_PLAYER || v.temporary.ticks;
+	const bool scriptedThrust=!player && !heli && v.scriptThrottle>=0;
 	const V cw = rot(c, c.com);
 	const V wind = { fx::fromFloat(-weather::g.windDir[0]), fx::fromFloat(-weather::g.windDir[1]), 0 };
 	const V air = c.move + wind * k.windMult;
@@ -1303,7 +1433,7 @@ static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
 		if (accel <= 0 && anyWheel) {
 			if (accel != 0 && dot(c.fwd, c.move) < F(0.02)) thrust = mul(fx::min(accel - mul(fwdSpeed, F(7.76)), 0), k.thrust);
 		} else {
-			thrust = mul(mul(ONE + accel, k.thrust), F(0.5));
+			thrust = scriptedThrust ? mul(accel,k.thrust) : mul(mul(ONE + accel, k.thrust), F(0.5));
 			if (fwdSpeed > 0 && k.thrustFallOff < ONE) {
 				const q fo = k.thrustFallOff;
 				const q falloff = fo < 0 ? mul(mul(fwdSpeed + fo, fwdSpeed + fo), F(3.0)) : mul(mul(fwdSpeed - fo, fwdSpeed - fo), F(0.65));
@@ -1316,7 +1446,9 @@ static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
 		const q tailSide = -dot(speedAt(c, tailOffset, cw), c.right);
 		const q yawT = mul(mul(mul(tailSide, fx::abs(tailSide)), k.yawStab) + mul(mul(fwdSpeed, k.yaw), skidIn), TS);
 		applyTurnRaw(c, c.right * yawT, tailOffset + cw, cw);
-		const q rollT = mul(mul(mul(k.roll, fwdSpeed), lr), TS);
+		// Ease the digital roll input as the bank approaches vertical.
+		const q rollInput=mul(lr,ONE-mul(F(.45),fx::min(ONE,fx::abs(c.right.z))));
+		const q rollT = mul(mul(mul(k.roll, fwdSpeed), rollInput), TS);
 		applyTurnRaw(c, c.right * rollT, c.up + cw, cw);
 		V horiz = cross(c.fwd, V{ 0, 0, ONE });
 		if (c.up.z <= 0) horiz = -horiz;
@@ -1329,8 +1461,17 @@ static __attribute__((noinline)) void flyingControl(Car& c, bool heli) {
 		applyTurnRaw(c, c.up * pitchT, tailOffset + cw, cw);
 		const q airLen = fx::max(F(0.01), fx::len(air));
 		const q attack = -fx::asin(fx::clamp(div(dot(air, c.up), airLen), -ONE, ONE));
-		const q formLift = mul(k.formLift, k.gearDownL);
+		const q travel=fx::fromFloat(v.retraction());
+		const q formLift = mul(k.formLift,k.gearDownL+mul(ONE-k.gearDownL,travel));
 		q lift = mul(mul(mul(attack, k.attackLift) + formLift, TS), mul(fwdSpeed, fwdSpeed));
+		if (!anyWheel && !supported && c.up.z>0) {
+			const q scale=vehPlaneLiftScale(fwdSpeed,attack);
+			if (lift>0) lift=mul(lift,scale);
+			// A stalled upright aircraft pitches down and regains authority
+			// progressively as airspeed returns. Avoid a nose-over on the runway.
+			if (scale<ONE && c.fwd.z>-F(.5))
+				c.turn-=c.right*mul(ONE-scale,F(.00035));
+		}
 		if (lift > g8) {
 			const q hc = heightAboveCeiling(c);
 			if (hc > 0) lift = mul(fx::max(0, ONE - mul(hc, F(0.02))), g8);
@@ -1498,65 +1639,139 @@ static __attribute__((noinline)) void boatControl(Car& c) {
 }
 
 // ---- step -------------------------------------------------------------------------------
+// CTrain::ProcessControl. A sustained lateral overload sends the consist
+// off the rails. Compare v^2 * curvature using a 30 m chord to suppress
+// quantisation noise on straight track.
+static void checkCurve(Car& c) {
+	if (fabsf(c.trackSpeed)<.44f) { c.curveTicks=0; return; }
+	float a[3],b[3],p[3];
+	trackPoint(c.track,c.trackDist-15.f,a);
+	trackPoint(c.track,c.trackDist+15.f,b);
+	trackPoint(c.track,c.trackDist,p);
+	const float bend=(a[0]+b[0]-2*p[0])*fx::toFloat(c.right.x)+
+	                 (a[1]+b[1]-2*p[1])*fx::toFloat(c.right.y);
+	if (fabsf(bend)*c.trackSpeed*c.trackSpeed*2500.f<6.f*225.f) { c.curveTicks=0; return; }
+	if (++c.curveTicks<4) return;
+	const int head=int(&c-g_cars);
+	for (auto& part:g_cars) {
+		if (&part!=&c && (part.v.status==STATUS_FREE || part.locomotive!=head+1)) continue;
+		part.derailed=true;
+		part.stationWait=0;
+		part.train.cruising=false;
+		part.v.engineOn=false;
+		part.v.asleep=false;
+		part.numContact=0;
+		part.speedFwd=fx::fromFloat(c.trackSpeed);
+		part.move=part.fwd*part.speedFwd+part.right*(bend>0 ? -F(.065) : F(.065));
+		part.turn=part.fwd*(bend>0 ? -F(.025) : F(.025));
+		part.trackSpeed=0;
+	}
+}
+
+static void slideTrain(Car& c) {
+	// Each coach preserves its own tangent, then slides and rolls to rest.
+	// Never integrate a blind fall when the ground sector is absent.
+	const V step=c.turn*TS;
+	vehTurnAxes(&c.right,&step);
+	reorthogonalise(c);
+	c.move*=F(.967);
+	c.turn*=F(.96);
+	c.move.z=0;
+	c.numContact=0;
+	const V zero{};
+	vehMovePosition(c.pos,&c.move,&zero,TS);
+	if (inRange(c.v) && col::available()) {
+		col::Hit hit{};
+		const float z=floatOf(c.pos[2]);
+		if (col::groundAt(floatOf(c.pos[0]),floatOf(c.pos[1]),z+1,z-5,hit)) {
+			const q bottom=fx::min(mul(c.bmin.x,c.right.z),mul(c.bmax.x,c.right.z))+
+			               fx::min(mul(c.bmin.z,c.up.z),mul(c.bmax.z,c.up.z));
+			c.pos[2]=wpOf(hit.z-fx::toFloat(bottom));
+			c.numContact=2;
+		}
+	}
+	c.speedFwd=dot(c.move,c.fwd);
+	if (vehBelowLimits(&c.move,F(.003),F(.001))) {
+		c.speedFwd=0;
+		c.move=c.turn={};
+		c.v.asleep=true;
+	}
+}
+
 static __attribute__((noinline)) void trainStep(Car& c) {
-	if (c.track < 0) return;
-	Vehicle& v = c.v;
-	const float maxV = fmaxf(c.h.maxVelocity, 0.3f);
-	if (v.status == STATUS_PLAYER && v.engineOn) {
-		const float in = c.pad.accel - c.pad.brake;
-		c.trackSpeed += in * c.h.engineAccel * 3.0f * (50.0f / 60.0f);
-	}
-	if (c.ambientTrain && v.status == STATUS_PHYSICS && v.engineOn) c.trackSpeed = 0.28f;
-	if (c.train.cruising && v.status == STATUS_PHYSICS && v.engineOn)
-		c.trackSpeed = c.train.step(c.trackSpeed,fmaxf(.0005f,c.h.engineAccel*2.5f));
-	else {
-		const float drag=v.status==STATUS_PLAYER && c.pad.accel>0.f ? .0005f : .003f;
-		c.trackSpeed*=fmaxf(0.f,1.f-drag*scm_host::rules().railResistance);
-	}
-	c.trackSpeed = fminf(fmaxf(c.trackSpeed, -maxV * 0.5f), maxV);
-	const fx::wp old[3] = { c.pos[0], c.pos[1], c.pos[2] };
+	if (c.track<0) return;
+	if (c.derailed) { slideTrain(c); return; }
+	Vehicle& v=c.v;
 	if (c.locomotive) {
-		const auto& head = g_cars[c.locomotive-1];
-		if (head.track < 0 || !head.placed) return;
-		c.track = head.track;
-		c.trackSpeed = head.trackSpeed;
-		c.trackDist = head.trackDist + (c.train.reverse ? 1.f : -1.f)*c.carriageNumber*19.f;
+		const auto& head=g_cars[c.locomotive-1];
+		if (head.track<0 || !head.placed) return;
+		c.track=head.track;
+		c.trackSpeed=head.trackSpeed;
+		c.trackDist=head.trackDist+coachOffset(c);
 	} else {
-		float step=(c.train.reverse ? -c.trackSpeed : c.trackSpeed)*(50.f/60.f);
-		if (c.stationWait) { --c.stationWait; step=c.trackSpeed=0; }
-		else if (c.stationStops && !c.track && step!=0) {
-			bool allowed;
-			const float d=nextStation(c.trackDist,step>0,scm_host::host().getIntStat(181),true,allowed);
-			if (allowed) {
-				const float length=s_tracks[0].length;
-				float gap=fmodf(step>0 ? d-c.trackDist : c.trackDist-d,length);
-				if (gap<0) gap+=length;
-				if (gap<=fabsf(step)) {
-					c.trackDist=d;
-					step=c.trackSpeed=0;
-					c.stationWait=120;
-				} else if (gap<24.f) {
-					step=copysignf(fminf(fabsf(step),.04f+gap*.025f),step);
+		const float accel=fminf(.003f,fmaxf(.0005f,c.h.engineAccel*2.5f));
+		if (c.stationWait) {
+			--c.stationWait;
+			c.trackSpeed=0;
+		} else {
+			if (v.status==STATUS_PLAYER && v.engineOn)
+				c.trackSpeed+=(c.pad.accel-c.pad.brake)*accel;
+			else if (c.ambientTrain && v.engineOn)
+				c.trackSpeed+=fmaxf(-accel,fminf(accel,.28f-c.trackSpeed));
+			else if (c.train.cruising && v.engineOn)
+				c.trackSpeed=c.train.step(c.trackSpeed,accel);
+			else c.trackSpeed*=fmaxf(0.f,1.f-.003f*scm_host::rules().railResistance);
+			const float maxV=fminf(1.f,fmaxf(c.h.maxVelocity,.3f));
+			c.trackSpeed=fminf(maxV,fmaxf(-maxV,c.trackSpeed));
+			const bool forward=c.train.reverse==(c.trackSpeed<0);
+			if (c.stationStops && !c.track && c.trackSpeed!=0) {
+				bool allowed;
+				const int cities=c.ambientTrain ? 2 : scm_host::host().getIntStat(181);
+				const float d=nextStation(c.trackDist,forward,cities,true,allowed);
+				if (allowed) {
+					const float gap=wrapRail(forward ? d-c.trackDist : c.trackDist-d,s_tracks[0].length);
+					c.trackSpeed=scm::TrainControl::approach(c.trackSpeed,gap);
+					if (gap<=fabsf(c.trackSpeed)*(50.f/60.f)+.011f) {
+						c.trackDist=d;
+						c.trackSpeed=0;
+						c.stationWait=120;
+					}
 				}
 			}
+			c.trackDist+=(c.train.reverse ? -c.trackSpeed : c.trackSpeed)*(50.f/60.f);
 		}
-		c.trackDist+=step;
 	}
 	trainPose(c);
-	for (int k = 0; k < 3; k++) c.move[k] = (q)((c.pos[k] - old[k]) * 6 / 5);   // per 1/50 s step
-	c.speedFwd = c.trackSpeed >= 0.0f ? fx::len(c.move) : -fx::len(c.move);
+	c.speedFwd=fx::fromFloat(c.trackSpeed);
+	c.move=c.fwd*c.speedFwd;
 	c.gas = fx::fromFloat(c.pad.accel);
 	c.brake = fx::fromFloat(c.pad.brake);
 	c.numContact = 4;
+	if (!c.locomotive) checkCurve(c);
 	for (int i = 0; i < 4; i++) {
 		c.wheelSpin[i] = div(c.speedFwd, c.wheelR[0] ? c.wheelR[0] : F(0.5));
 		c.wheelRot[i] += mul(c.wheelSpin[i], TS);
 	}
 }
 
+static __attribute__((noinline)) void integrateSpin(Car& c, V cw, V w) {
+	// CPhysical::ApplyTurnSpeed. Rotate about the actual centre of mass.
+	// Bound pathological multi-contact impulses before the Q24 square.
+	for (int i=0;i<3;++i) w[i]=fx::clamp(w[i],-ONE,ONE);
+	const q scale=fx::inv(ONE+(dot(w,w)>>2));
+	vehSpinAxes(&c.right,&w,scale);
+	reorthogonalise(c);
+	const V correction=cw-rot(c,c.com);
+	vehMovePosition(c.pos,&c.move,&correction,TS);
+}
+
 static inline void integrateMotion(Car& c, V cw) {
 	// ApplyMoveSpeed + ApplyTurnSpeed
 	const V w = c.turn * TS;
+	if (fx::abs(w.x)>F(.04) || fx::abs(w.y)>F(.04) || fx::abs(w.z)>F(.04)) {
+		integrateSpin(c,cw,w);
+		return;
+	}
 	const V correction = cross(w, -cw);
 	vehMovePosition(c.pos, &c.move, &correction, TS);
 	vehTurnAxes(&c.right, &w);
@@ -1567,6 +1782,9 @@ static inline void integrateMotion(Car& c, V cw) {
 ITCM_CODE void physStep(Car& c) {
 	Vehicle& v = c.v;
 	c.impactJ = 0;
+	if (v.mods.engineBroken) v.engineOn=false;
+	const bool supported=v.bodySupported;
+	v.bodySupported=false;
 	if (v.cls == CLS_TRAIN) {
 		if (v.status == STATUS_PLAYER || v.npcDriver || v.scriptDriver) controlInputs(c);
 		trainStep(c);
@@ -1576,6 +1794,7 @@ ITCM_CODE void physStep(Car& c) {
 	// Collision-free scripted motion retains momentum but skips gravity and contacts.
 	if (v.noCollision) {
 		c.numContact=c.driveOnGround=0;
+		for (auto& count:c.wheelCounts) count=0;
 		v.inWater=false;
 		integrateMotion(c,rot(c,c.com));
 		c.speedFwd=dot(c.move,c.fwd);
@@ -1606,6 +1825,8 @@ ITCM_CODE void physStep(Car& c) {
 	c.speedFwd = dot(c.move, c.fwd);
 	if (wheels) {
 		const u32 tq = timing::ticks();
+		if (v.cls==CLS_AUTOMOBILE && (v.mods.hydraulics() || c.hydraulicState || c.hopHeld || c.hopCooldown))
+			hydraulicStep(c);
 		castWheels(c);
 		g_colTicks += timing::ticks() - tq;
 		processSuspension(c, cw, cp);
@@ -1647,7 +1868,19 @@ ITCM_CODE void physStep(Car& c) {
 			if ((c.steer < 0 && sr > F(0.05)) || (c.steer > 0 && sr < -F(0.05)) || v.handbrake || sa > ONE) sa = ONE;
 			steerAngle = sa;
 		}
-		const q steer = mul(c.steer, steerAngle);
+		q steer = mul(c.steer, steerAngle);
+		if (v.cls==CLS_AUTOMOBILE && v.burst && c.numContact && fx::abs(c.speedFwd)>F(.02)) {
+			// Only loaded flats drag. Opposite front flats cancel the steering pull.
+			int flats=0, pull=0;
+			for (int i=0;i<4;++i) if ((v.burst & (1<<i)) && c.wheelCounts[i]>0) {
+				++flats;
+				pull+=(i==vehmdl::WHEEL_FL)-(i==vehmdl::WHEEL_FR);
+			}
+			steer+=pull*F(.025);
+			const q drag=mul(c.speedFwd,flats*F(.003));
+			c.move.x-=mul(c.fwd.x,drag);
+			c.move.y-=mul(c.fwd.y,drag);
+		}
 		wheelPair(c, vehmdl::WHEEL_FL, vehmdl::WHEEL_FR, steer, cs, cp, cw, traction, accel, brake, true);
 		wheelPair(c, vehmdl::WHEEL_RL, vehmdl::WHEEL_RR, 0, cs, cp, cw, traction, accel, brake, false);
 		// wheel spin (drawing + audio) and the skidmarks
@@ -1673,7 +1906,12 @@ ITCM_CODE void physStep(Car& c) {
 			if (audible && (v.status == STATUS_PLAYER || fx::abs(c.speedFwd) > F(0.03)))
 				v.skid += fminf(fx::toFloat(c.slip[i]) + 0.3f, 1.5f);
 			// CVehicle::AddSingleWheelParticles -> CSkidmarks::RegisterOne
-			if ((audible || (v.mods.forceSkids && c.susp[i]<ONE)) && fx::abs(c.speedFwd) > F(0.03)) {
+			// A sideways drift can leave a trail even at zero forward speed.
+			// Forced marks do not trigger tyre squeal or paint airborne wheels.
+			const bool drift=skidding && sideSpeed>F(.06) && c.slip[i]>F(.12);
+			const q speed=fx::max(fx::abs(c.speedFwd),sideSpeed);
+			if (c.susp[i]<ONE && ((v.mods.forceSkids && speed>F(.003)) ||
+			    ((drift || audible) && speed>F(.03)))) {
 				const int vid = (int)(&c - g_cars);
 				const float x = floatOf(c.pos[0] + c.contactRel[i].x), y = floatOf(c.pos[1] + c.contactRel[i].y),
 				            z = floatOf(c.pos[2] + c.contactRel[i].z);
@@ -1698,7 +1936,7 @@ ITCM_CODE void physStep(Car& c) {
 		if (c.rotorAngle > F(6.2831853)) c.rotorAngle -= F(6.2831853);
 		v.rotor = fx::toFloat(div(c.rotorSpeed, full));
 		if (c.k.fly && v.status != STATUS_WRECKED && (heli ? c.rotorSpeed >= mul(full, F(0.95)) : v.engineOn))
-			flyingControl(c, heli);
+			flyingControl(c, heli, supported);
 	}
 	// CPhysical::ApplyAirResistance (boats: the water handles it)
 	if (v.cls != CLS_BOAT || !v.inWater) {
@@ -1712,6 +1950,17 @@ ITCM_CODE void physStep(Car& c) {
 	{
 		const u32 tq = timing::ticks();
 		collideWorld(c);
+		if (v.cls==CLS_PLANE && v.bodySupported && v.gearTravel>=Vehicle::gearTicks/2 &&
+		    c.up.z>F(.5) && !v.bellyCooldown) {
+			const q skid=fx::abs(dot(c.move,c.fwd));
+			if (skid>F(.1) || c.impactJ>F(.03)) {
+				// Feed the usual proof, collision damage and event pipeline.
+				if (!c.impactJ) c.impactRel=c.up*c.bmin.z;
+				c.impactJ+=fx::min(F(.09),F(.02)+mul(skid,F(.08)));
+				c.move*=F(.92);
+				v.bellyCooldown=45;
+			}
+		}
 		g_colTicks += timing::ticks() - tq;
 	}
 	col::unfocus();
@@ -1724,7 +1973,7 @@ ITCM_CODE void physStep(Car& c) {
 			c.move *= F(0.95);
 			c.turn *= F(0.95);
 			c.move.z += mul(GRAVITY, F(0.6));
-			if (v.cls != CLS_HELI && v.cls != CLS_PLANE) v.engineOn = false;
+			if (v.cls != CLS_HELI && v.cls != CLS_PLANE && !(v.rules.flags & scm::EntityRules::Watertight)) v.engineOn = false;
 		}
 	}
 	// fake physics: a resting vehicle without a driver stops being simulated

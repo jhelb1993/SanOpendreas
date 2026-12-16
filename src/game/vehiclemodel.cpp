@@ -2,6 +2,8 @@
 #include "backend/collision_math.h"
 #endif
 #include "game/vehiclemodel.h"
+#include "game/tuning.h"
+#include "game/vehicle.h"
 #include "game/scm_traffic.h"
 #include "game/player.h"
 
@@ -300,7 +302,7 @@ struct StagedPart {
 	u32 bytes;
 };
 
-static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
+static bool compilePart(Model* m, Part& p, const mdl::Geometry& geo, int e,
                         mem::Scratch& scratch, StagedPart& staged) {
 	// At most four parameters and three packed commands per vertex.
 	const u32 cap = geo.h->numIndices * 5 + geo.h->numMaterials * 8 + 8;
@@ -317,23 +319,34 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
 	p.numPatch = 0;
 	for (int mi = 0; mi < geo.h->numMaterials; mi++) {
 		const ds::GeometryMaterial& mat = geo.mats[mi];
-		const TexEntry* te = texFor(m, mat.texture);
+		const bool remap=m && geo.uv && !strncasecmp(mat.texture,"remap",5);
+		const TexEntry* te = m && !remap ? texFor(*m, mat.texture) : nullptr;
 		const int alpha = mat.alpha >= 248 ? 31 : (mat.alpha >> 3) | 1;
 		dl.cmd(gx::CMD_POLYGON_ATTR, POLY_ALPHA(alpha) | POLY_CULL_BACK | POLY_FOG | POLY_FORMAT_LIGHT0 |
 		                                 (alpha < 31 ? POLY_ID(3) : 0));
 		buf[cap+mi]=((u32)alpha<<24)|(dl.words()-1);
 		dl.cmd(gx::CMD_TEXIMAGE_PARAM, te ? te->param : 0);
-		if (te && te->hasPal) dl.cmd(gx::CMD_PLTT_BASE, te->pal);
+		if (remap) {
+			// Packed commands may insert a header between consecutive parameters.
+			// Keep both deltas in the unused high bits of the opacity offset.
+			const unsigned texAt=dl.words()-1;
+			dl.cmd(gx::CMD_PLTT_BASE,0);
+			const unsigned attr=buf[cap+mi]&0xffffff;
+			if (attr>=65536) return false;
+			buf[cap+mi]|=(texAt-attr)<<16 | (dl.words()-1-attr)<<20;
+			m->hasRemap=true;
+		} else if (te && te->hasPal) dl.cmd(gx::CMD_PLTT_BASE, te->pal);
 		u16 col = mat.color;
 		uint8_t kind = 0;
 		if (col == COL_PRIMARY) kind = PATCH_PRIMARY;
 		else if (col == COL_SECONDARY) kind = PATCH_SECONDARY;
 		else if (col == COL_THIRD || col == COL_FOURTH) {
 			kind = col == COL_THIRD ? PATCH_THIRD : PATCH_FOURTH;
-			m.extraPaint = true;
+			if (m) m->extraPaint = true;
 		}
 		else if (col == COL_LIGHT_FL || col == COL_LIGHT_FR) kind = PATCH_LIGHT_FRONT;
 		else if (col == COL_LIGHT_RL || col == COL_LIGHT_RR) kind = PATCH_LIGHT_REAR;
+		if (kind && !m) { kind=0; col=0x5294; }
 		if (kind) col = 0x6318;   // grey until setColours
 		dl.cmd(gx::CMD_DIF_AMB, difAmb(col));
 		if (kind && p.numPatch < MAX_PATCH) {
@@ -342,8 +355,8 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
 			p.patchBase[p.numPatch++] = mat.color;
 		}
 		dl.cmd(gx::CMD_BEGIN_VTXS, GL_TRIANGLES);
-		const bool uv = te && geo.uv;
-		const int tw = te ? te->t->w : 0, th = te ? te->t->h : 0;
+		const bool uv = remap || (te && geo.uv);
+		const int tw = remap ? 128 : te ? te->t->w : 0, th = remap ? 128 : te ? te->t->h : 0;
 		const int shift = (ue < 0 ? 0 : ue > 12 ? 12 : ue) + 8;
 		const s32 scales[] = {tw << shift, th << shift, -tw * 16, -th * 16};
 		const uint32_t end = mat.firstIndex + mat.numIndices;
@@ -376,7 +389,18 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
 static Model* s_scratchSource;
 
 static bool priorityVehicle(const Model& m) {
-	return m.dispatch ||
+	// A scripted warp can put CJ in a still-streaming car. Its passengers
+	// need the real seats and doors before they can start their approach.
+	if (m.retries) {
+		for (int i=0;i<veh::MAX;++i) {
+			const auto* v=veh::get(i);
+			if (v && (v->scriptOwned || v->status==veh::STATUS_PLAYER) && get(v->model)==&m)
+				return true;
+		}
+	}
+	// A delayed aircraft can already be moving under SCM control. Give
+	// its retry access to the same eviction policy as dispatched vehicles.
+	return m.dispatch || (m.info.type==vehdata::VEH_PLANE && m.retries) ||
 	       (player::g.wantedLevel && scm::TrafficRules::policeModel(m.info.modelId));
 }
 
@@ -390,6 +414,13 @@ static void releaseSource(Model& m) {
 }
 
 static void releasePayload(Model& m) {
+	for (auto& t:m.remaps) {
+		if (t) releaseTex(t-1);
+		t=0;
+	}
+	m.currentRemap=0;
+	m.hasRemap=false;
+	m.mountsPresent=0;
 	for (int i = 0; i < m.numParts; i++) mem::free(m.parts[i].list);
 	for (int k = 0; k < m.numTex; k++) releaseTex(m.tex[k]);
 	releaseSource(m);
@@ -404,7 +435,167 @@ static void freeModel(Model& m) {
 	m = {};
 }
 
+// One display list per resident upgrade, shared across vehicles and VM requests.
+struct CachedPart {
+	Upgrade mesh;
+	uint8_t part;
+};
+static CachedPart parts[16];
+const Upgrade* upgrade(int part) {
+	if (part) for (const auto& entry:parts) if (entry.part==part) return &entry.mesh;
+	return nullptr;
+}
+
+static bool loadUpgrade(int part,Upgrade& out) {
+	const char* name=scm::partName(part);
+	if (!name) return false;
+	char file[32];
+	snprintf(file,sizeof file,"%s.dff",name);
+	const auto& pack=streaming::g_models;
+	ds::PackEntry entry;
+	if (!pack.find(file,entry)) {
+		// The converted archive lacks the second Uranus spoiler.
+		if (strcmp(name,"spl_c_u_b") || !pack.find("spl_a_u_b.dff",entry)) return false;
+	}
+	mem::Scratch scratch;
+	if (entry.size>16384) return false;
+	void* blob=scratch.alloc(entry.size);
+	if (!blob || !pack.read(entry.offset,blob,entry.size)) return false;
+	auto* model=mdl::load(blob);
+	if (!model) return false;
+	Part p{};
+	StagedPart staged{};
+	if (model->numGeoms==1 && model->geoms[0].h->numVerts && compilePart(nullptr,p,model->geoms[0],0,scratch,staged)) {
+		s32 lo[3],hi[3];
+		geometryBounds(model->geoms[0],lo,hi);
+		auto* list=(u32*)mem::alloc(staged.bytes,mem::TAG_MODEL);
+		if (!list && world::releaseRam(staged.bytes,false,true))
+			list=(u32*)mem::alloc(staged.bytes,mem::TAG_MODEL);
+		if (list) {
+			memcpy(list,staged.data,staged.bytes);
+			gx::flushList(list);
+			out={list,p.tris,uint16_t((hi[2]-lo[2])/2)};
+		}
+	}
+	mdl::free(model);
+	return out.list!=nullptr;
+}
+
+static uint8_t requestRemap(const Model& m,int index) {
+	char file[40];
+	snprintf(file,sizeof file,"%.24s%d.txd",m.info.txd,index+1);
+	const auto& pack=streaming::g_models;
+	ds::PackEntry pe;
+	struct { ds::TxdHeader header; ds::TxdEntry tex; } dir;
+	if (!pack.find(file,pe) || pe.size<sizeof dir || !pack.read(pe.offset,&dir,sizeof dir) ||
+	    dir.header.magic!=DS_FOURCC('D','T','X','D') || dir.header.count!=1 ||
+	    dir.tex.offset>pe.size || dir.tex.size>pe.size-dir.tex.offset || dir.tex.size<sizeof(ds::TexHeader)) return 0;
+	dir.tex.name[31]=0;
+	const Dir d={nullptr,&pack,pe.offset,1,&dir.tex};
+	world::releaseRam(dir.tex.size,false,true);
+	const auto t=requestTex(d,textureHash(file),dir.tex.name,textureHash(dir.tex.name));
+	return t==NONE ? 0 : t+1;
+}
+
+void streamTuning(const uint8_t* requests) {
+	uint8_t wanted[25], paints[MAX_MODELS]{};
+	memcpy(wanted,requests,sizeof wanted);
+	auto mark=[&](unsigned p) {
+		if (p && p<=194) wanted[(p-1)/8]|=1u<<((p-1)%8);
+	};
+	// Keep linked resources while either side is explicitly requested.
+	for (unsigned i=0;i<sizeof wanted;++i)
+		for (unsigned bits=requests[i];bits;bits&=bits-1)
+			mark(scm::pairedPart(8*i+__builtin_ctz(bits)+1));
+	for (int i=0;i<veh::MAX;++i) {
+		const auto* v=veh::get(i);
+		if (!v || v->status==veh::STATUS_WRECKED) continue;
+		if (!ready(v->model)) {
+			// A script can fit upgrades immediately after CREATE_CAR. Stream
+			// the chassis first so its larger allocation is not fragmented.
+			if (auto* m=get(v->model); m && m->retries && (v->playerOwned || v->scriptOwned) &&
+			    (v->paintApplied || v->mods.fitted[2] || v->mods.fitted[12])) m->dispatch=true;
+			continue;
+		}
+		if (v->paintApplied && v->paintIndex<3) paints[v->model]|=1<<v->paintIndex;
+		for (auto p:v->mods.fitted) if (p) { mark(p); mark(scm::pairedPart(p)); }
+	}
+	CachedPart* empty=nullptr;
+	for (auto& e:parts) {
+		if (e.part) {
+			const int n=e.part-1;
+			auto& bits=wanted[n/8];
+			if (bits&(1u<<(n%8))) { bits&=~(1u<<(n%8)); continue; }
+			mem::free(e.mesh.list);
+			e={};
+		}
+		empty=&e;
+	}
+	// Release unused dictionaries before staging one archive entry per update.
+	static uint32_t nextPaint;
+	bool busy=false;
+	for (int i=0;i<MAX_MODELS;++i) {
+		auto& m=s_models[i];
+		for (int j=0;j<3;++j) {
+			auto& t=m.remaps[j];
+			if (!(paints[i]&(1<<j))) {
+				if (t) { applyPaint(m,-1); releaseTex(t-1); t=0; }
+			} else if (m.hasRemap && !busy && int32_t(s_frame-nextPaint)>=0 && (!t || (s_tex[t-1].state==TEX_FAILED && !(s_frame%60)))) {
+				if (t) releaseTex(t-1);
+				t=requestRemap(m,j);
+				nextPaint=s_frame+(t ? 1 : 12);
+				busy=true;
+			}
+		}
+	}
+	// Failed allocations must not retry a disk read every frame or starve
+	// other requested models when the STREAM heap is fragmented.
+	static uint8_t cursor;
+	static uint32_t retry;
+	if (!empty || busy || int32_t(s_frame-retry)<0) return;
+	for (unsigned k=0;k<sizeof wanted;++k) {
+		const unsigned i=(cursor+k)%sizeof wanted;
+		if (!wanted[i]) continue;
+		const unsigned part=i*8+__builtin_ctz(wanted[i])+1;
+		if (loadUpgrade(part,empty->mesh)) empty->part=part;
+		else retry=s_frame+8;
+		cursor=(i+1)%sizeof wanted;
+		return;
+	}
+}
+
+// A single vehicle model can be drawn with different paint in the same frame.
+// FIFO DMA has completed before another instance patches the shared words.
+bool paintReady(int handle,int paint) {
+	const auto* m=get(handle);
+	const int t=m && unsigned(paint)<3 ? m->remaps[paint] : 0;
+	return t && s_tex[t-1].state==TEX_READY;
+}
+
+void applyPaint(Model& m,int paint) {
+	if (!m.hasRemap) return;
+	int t=unsigned(paint)<3 ? m.remaps[paint] : 0;
+	if (t && (s_tex[t-1].state!=TEX_READY || s_tex[t-1].t->w!=128 || s_tex[t-1].t->h!=128)) t=0;
+	if (m.currentRemap==t) return;
+	m.currentRemap=t;
+	for (int i=0;i<m.numParts;++i) {
+		auto* list=m.parts[i].list;
+		for (const u32* p=list+1+list[0];*p;++p) {
+			const unsigned tex=(*p>>16)&15, pal=(*p>>20)&15;
+			if (!tex) continue;
+			auto* attr=list+(*p&0xffff);
+			attr[tex]=t ? s_tex[t-1].param : 0;
+			attr[pal]=t ? s_tex[t-1].pal : 0;
+			DC_FlushRange(attr+tex,4*(pal-tex+1));
+		}
+	}
+}
+
 void init() {
+	for (auto& e:parts) {
+		if (e.part) mem::free(e.mesh.list);
+		e={};
+	}
 	for (Model& m : s_models)
 		if (!m.refs && m.state != STATE_FREE) freeModel(m);
 }
@@ -429,7 +620,7 @@ static LoadResult startLoad(Model& m) {
 	m.blob = pack.load(de, mem::TAG_MODEL);
 	// The parsed view is a separate allocation. Requiring another 16 KiB
 	// contiguous with the blob needlessly evicts nearby map models.
-	if (!m.blob && world::releaseRam(de.size)) m.blob = pack.load(de, mem::TAG_MODEL);
+	if (!m.blob && world::releaseRam(de.size,false,m.retries && priorityVehicle(m))) m.blob = pack.load(de, mem::TAG_MODEL);
 	if (!m.blob && !s_scratchSource && de.size <= 40 * 1024) {
 		m.blob = mem::reserveScratchTail(de.size);
 		if (m.blob) {
@@ -443,7 +634,7 @@ static LoadResult startLoad(Model& m) {
 	if (s_scratchSource == &m && priorityVehicle(m))
 		world::releaseRam(8192, true);
 	mdl::Model* view = m.blob ? mdl::load(m.blob) : nullptr;
-	if (m.blob && !view && world::releaseRam(16384)) view = mdl::load(m.blob);
+	if (m.blob && !view && world::releaseRam(16384,priorityVehicle(m))) view = mdl::load(m.blob);
 	m.view = view;
 	if (!view) {
 		releaseSource(m);
@@ -505,6 +696,14 @@ static bool finishLoad(Model& m) {
 		n[24] = 0;
 		for (char* c = n; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 32;
 		const float* p = W + i * 12 + 9;
+		static const char* const mounts[]={"ug_bonnet","ug_bonnet_left","ug_spoiler","ug_wing_left",
+			"ug_frontbullbar","ug_backbullbar","ug_lights","ug_roof","ug_nitro","ug_bonnet_right",
+			"ug_wing_right","bump_front_dummy","bump_rear_dummy","exhaust"};
+		for (unsigned k=0;k<14;++k) if (!strcmp(n,mounts[k])) {
+			for (int axis=0;axis<3;++axis) m.mounts[k][axis]=int16_t(p[axis]*256);
+			m.mountsPresent|=1u<<k;
+			break;
+		}
 		if (!strcmp(n, "wheel_lf_dummy")) wheelFrame[WHEEL_FL] = i;
 		else if (!strcmp(n, "wheel_lb_dummy")) wheelFrame[WHEEL_RL] = i;
 		else if (!strcmp(n, "wheel_rf_dummy")) wheelFrame[WHEEL_FR] = i;
@@ -595,6 +794,12 @@ static bool finishLoad(Model& m) {
 		for (int f = at.frame, n = 0; !moving && comp != COMP_WHEEL && f >= 0 && f < nf && n < 2; f = view->frames[f].parent) {
 			Vis fv;
 			Anim an = animOf(sf[f].name, fv);
+			// Separate CPlane struts and non-instanced aerobatic wheels.
+			// Retain their model-space transforms without using extra anim slots.
+			if (m.info.type==vehdata::VEH_PLANE && (!strcasecmp(sf[f].name,"gear_l") ||
+			    !strcasecmp(sf[f].name,"gear_r") || !strcasecmp(sf[f].name,"wheel_l") ||
+			    !strcasecmp(sf[f].name,"wheel_r") || !strcasecmp(sf[f].name,"wheel_lm_dummy") ||
+			    !strcasecmp(sf[f].name,"wheel_rm_dummy"))) vis=VIS_GEAR;
 			const int id=m.info.modelId;
 			if ((id==406 || id==443 || id==486 || id==525 || id==530 || id==592) &&
 			    !strcasecmp(sf[f].name,"misc_a")) an=ANIM_MOVABLE;
@@ -643,7 +848,7 @@ static bool finishLoad(Model& m) {
 		p.comp = comp;
 		p.variant = var;
 		const mdl::Geometry& geo = view->geoms[at.geometry];
-		if (!compilePart(m, p, geo, e, scratch, staged[m.numParts])) return false;
+		if (!compilePart(&m, p, geo, e, scratch, staged[m.numParts])) return false;
 		// Preserve the original draw order, but allocate the largest lists first.
 		int slot = m.numParts;
 		while (slot && staged[order[slot - 1]].bytes < staged[m.numParts].bytes) {
@@ -787,7 +992,7 @@ void setOpacity(Model& m,unsigned alpha) {
 	for (int i=0;i<m.numParts;++i) {
 		u32* list=m.parts[i].list;
 		for (const u32* p=list+1+list[0];*p;++p) {
-			auto& attr=list[*p&0xffffff];
+			auto& attr=list[*p&0xffff];
 			const unsigned base=*p>>24;
 			const unsigned level=(base*alpha+254)/255;
 			attr=(attr&~(POLY_ALPHA(31)|POLY_ID(63))) | POLY_ALPHA(level) | (level<31 ? POLY_ID(3) : 0);

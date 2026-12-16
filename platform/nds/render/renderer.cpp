@@ -147,10 +147,13 @@ void draw() {
 	const bool cinema = carView && !bumper && camera.cinema;
 	const auto& shop = scm_host::vm().ammu();
 	const bool counter = shop.panel && !camera.active() && !crane && !carView;
-	const bool scripted = !inCutscene && (camera.active() || crane || cinema || bumper || counter);
+	const bool garage = !inCutscene && !crane && !counter && !cinema && !bumper &&
+	                    !camera.rig.active() && host.garageCamera();
+	const bool scripted = !inCutscene && (camera.active() || crane || cinema || bumper || counter || garage);
 	float tanHalfX = video::TAN_HALF_FOV_X;
 	if (scripted) {
 		scm::CameraView view{{px + elx, py + ely, vz + eyeH}, {px, py, vz + lookH}};
+		if (garage) view = scm_host::host().gameCamera();
 		camera.apply(view);
 		if (counter) {
 			// Frame both sides of the counter without changing the chase camera.
@@ -189,15 +192,9 @@ void draw() {
 			view.eye[1] = r.y-10;
 			view.eye[2] = view.target[2]+7;
 		}
-		if ((cinema || (!bumper && !crane && scm_host::rules().presentation.fixedCollision &&
-		    camera.positioned && !camera.rig.active())) && col::available()) {
-			col::Hit hit;
-			if (col::castSegment(view.target,view.eye,hit)) {
-				const float fraction=fmaxf(.01f,hit.t-.025f);
-				for (int i=0; i<3; ++i)
-					view.eye[i]=view.target[i]+fraction*(view.eye[i]-view.target[i]);
-			}
-		}
+		if (cinema || garage || (!bumper && !crane && scm_host::rules().presentation.fixedCollision &&
+		    (camera.positioned || camera.move.enabled) && !camera.rig.active()))
+			host.clipCamera(view);
 		rollDeg = view.roll;
 		for (int i = 0; i < 3; ++i) {
 			eye[i] = view.eye[i];
@@ -243,13 +240,8 @@ void draw() {
 			yaw+=weight*fx.bumpX;
 			pitch+=weight*fx.bumpY;
 		}
-		if (fx.shakeMs) {
-			float s,c;
-			trig::sincos((fx.duration-fx.shakeMs)*(.023f+fx.pattern*.009f),s,c);
-			const float strength=fx.amplitude*.018f*fx.shakeMs/fx.duration;
-			yaw+=s*strength;
-			pitch+=c*strength;
-		}
+		if (fx.shakeMs)
+			scm::cameraShake(fx.pattern, fx.duration-fx.shakeMs, fx.duration, fx.amplitude, yaw, pitch, rollDeg);
 		if (fx.haze && weather::g.heatHaze>0 && !world::area()) {
 			float s,c;
 			trig::sincos(fx.phase*.01f,s,c);
@@ -262,7 +254,7 @@ void draw() {
 	}
 	auto& sight=scm_host::host().sight;
 	sight={{px+elx,py+ely,vz+eyeH},sy,cy,sp,cp,tanHalfX,rules.nearClip,video::FAR_PLANE};
-	if (inCutscene || sniperZoom) sight.tanX=tanf(fovY*(3.14159265f/360.f))*(4.f/3.f);
+	if (inCutscene || sniperZoom) sight.tanX=tanHalfX=tanf(fovY*(3.14159265f/360.f))*(4.f/3.f);
 	if (rollDeg) trig::sincos(rollDeg*(3.14159265f/180.f),sight.sr,sight.cr);
 	const sky::View view{ angles, sight.eye[0], sight.eye[1], sight.eye[2], yaw, pitch };
 #ifdef GTASADS_PREDICTTEST
@@ -284,7 +276,7 @@ void draw() {
 #ifdef GTASADS_PREDICTTEST
 	skyUs = timing::usSince(skyStart);
 #endif
-	const bool customProj = rules.nearClip != video::NEAR_PLANE || fabsf(fovY - video::FOV_Y) > 0.25f;
+	const bool customProj = rules.nearClip != video::NEAR_PLANE || fovY != video::FOV_Y;
 	if (customProj) {
 		glMatrixMode(GL_PROJECTION);
 		glLoadIdentity();

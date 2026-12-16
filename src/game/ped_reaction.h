@@ -28,6 +28,32 @@ struct PedEvent {
 };
 
 
+// 0688 uses the current activity, not the origin of the actor.
+constexpr bool scannerEnabled(unsigned blocked, bool seated, bool scripted) {
+	return !(blocked & (seated ? 2u : scripted ? 4u : 1u));
+}
+
+constexpr int guardChance(int temper, int fear, bool hurt) {
+	const int chance=18+(temper-fear)/3-(hurt ? 12 : 0);
+	return chance<4 ? 4 : chance>40 ? 40 : chance;
+}
+
+// EV_step travels backwards in the PC clip. Both DS evasions use the
+// selected escape direction, including when streaming cannot supply root keys.
+inline float evadeStep(int elapsed, int dt, bool dive) {
+	const int duration=dive ? 32 : 20;
+	if (elapsed>=duration) return 0.f;
+	const int count=dt>duration-elapsed ? duration-elapsed : dt;
+	return count*(dive ? .0625f : .08f);
+}
+
+// A negative duration holds until an explicit task cancellation.
+template<class T> inline bool groundElapsed(T& ticks, int dt) {
+	if (ticks<0) return false;
+	ticks=ticks>dt ? ticks-dt : 0;
+	return ticks==0;
+}
+
 // Reduced CEventDamage decision for ordinary pedestrians. Keep the response
 // to a combo stable while the same attacker is still the target.
 constexpr int fightChance(int temper, int fear, bool hurt, bool cornered) {

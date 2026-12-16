@@ -39,6 +39,7 @@ const Pad& get();
 // The real buttons even while an override is set.
 const Pad& raw();
 bool hornHeld();
+void consumeHorn(); // suppress the horn until L is released after a chord
 // A scripted stick for the simulation (CJ walking to a car door), nullptr = off.
 void setOverride(const Pad* p);
 // Fixed-step loops: edge flags fire on the first step only.

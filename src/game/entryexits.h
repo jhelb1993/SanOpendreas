@@ -27,6 +27,7 @@ void resetScriptFlags();
 void disableAll(bool disabled);
 int nearest(float x, float y, float radius);
 int destinationArea(int index);
+bool usableOnFoot(int index);
 bool blipPosition(int index, int area, float& x, float& y);
 int playerEntry();
 float limitExitCamera(float distance);

@@ -40,6 +40,7 @@ bool startOriginal();
 bool takeNextOriginal();
 bool originalReady();
 bool needsCollision();
+void streamingLead(float& x, float& y);
 void drawPlayer(float x, float y, float z);
 void drawActors(float x, float y, float z);
 #ifdef GTASADS_DEBUG

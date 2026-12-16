@@ -79,6 +79,8 @@ void vblank();            // ped model texture uploads
 // moves only find standing peds, MOVE_GROUND only peds on the floor. True if a
 // ped took it.
 bool meleeHit(float x, float y, float z, float heading, float range, int weaponType, int move, int style);
+// Limit forward root motion before a punch can cross the victim.
+float meleeAdvance(float x, float y, float z, float fx, float fy, float step);
 // A ped lying on the floor in front (CTaskSimpleFight::FindTargetOnGround).
 bool downedInFront(float x, float y, float z, float heading, float range);
 // CWeapon::DoBulletImpact on peds: the first ped crossed by a -> b takes the
@@ -98,7 +100,7 @@ int findLockTarget(float x, float y, float z, float heading, bool fists,
 bool pushPlayer(float& x, float& y, float z, float r);
 // CWanted::WorkOutPolicePresence: a live cop within r m.
 void deployOfficer(float x, float y, float z);
-bool patientNear(float x,float y,float z,float radius,float* pos);
+bool patientNear(float x,float y,float z,float radius,float* pos,int* slot=nullptr);
 void requestResponder(int vehicleModel);
 bool deployResponder(int vehicleModel,float x,float y,float z,float tx,float ty);
 bool dispatchOfficer(float x,float y,float tx,float ty);
@@ -106,6 +108,8 @@ bool copNear(float x, float y, float r);
 
 // --- debug ---
 int count();
+bool trafficSeatAvailable();
+void fleeTrafficCar(int idx,float x,float y);
 int spawnNear(float x, float y, float z, int modelId = -1);   // a random / given model on the nearest path
 // Script-owned 3D mission NPCs (pinned against random despawn)
 int spawnScriptPed(int modelId, float x, float y, float z);
@@ -119,6 +123,8 @@ void setScriptPassenger(int idx, int vehicle, int seat);
 int spawnReadyScriptPed(int modelId, float x, float y, float z);
 bool getScriptPed(int idx, float& x, float& y, float& z, float& heading, float& health);
 void setScriptPedPos(int idx, float x, float y, float z);
+void escapeWater(int idx);
+bool swimming(int idx);
 void resetScriptMotion(int idx);
 void setScriptPedHeading(int idx, float heading);
 void setScriptPedHealth(int idx, float hp);
@@ -143,11 +149,13 @@ void setGroupArea(int idx, int area, float x, float y, float z);
 void setGroupLeader(int idx, int leader, int slot, bool wait, bool singleFile);
 bool canBoardWithGroup(int idx, const float pos[3]);
 int nearbyRecruit();
+void defendPlayer(int attacker);
 void setScannerMask(int idx, uint8_t blocked);
 void setScriptRules(int idx, scm::EntityRules rules);
 int scriptEvent(int idx);
 void hearFootstep(float radius);
 void setScriptReaction(int idx, int decision, scm::Reaction reaction);
+void retargetScriptPed(int idx,float x,float y,float z,int mode,float radius);
 void setScriptPedGoal(int idx, float x, float y, float z, int mode, bool path, float radius = .4f);
 void freezeScriptPed(int idx, bool frozen);
 void mountScriptPed(int idx, bool attached);

@@ -76,8 +76,15 @@ static bool playLayer(State*& state, const anim::Skeleton* skel, const scm::Anim
 
 bool Track::play(const anim::Skeleton* skel, const scm::Animation& request) {
 	if (request.disableForce && !interruptible()) return false;
-	if (request.task != 0x0A1A) return playLayer(request.task == 0x0967 ? face : state, skel, request);
-	if (!playLayer(upper, skel, request)) return false;
+	// Damage reactions share the masked layer without stealing an explicit secondary task.
+	if (request.task == 0x0946 && upper && upper->task != 0x0946) return false;
+	if (request.task != 0x0A1A && request.task != 0x0946) return playLayer(request.task == 0x0967 ? face : state, skel, request);
+	if (!playLayer(upper, skel, request)) {
+		// Only the opening recoil of the resident fall, masked above the pelvis.
+		// This avoids a second permanent clip on a 4 MB DS.
+		if (request.task!=0x0946 || !playLayer(upper,skel,
+		    {"KO_skid_front","ped",0x0946,180,20,false,true,true,false,false,false})) return false;
+	}
 	// TASK_PLAY_ANIM_SECONDARY only affects the spine (tag 2) and its children.
 	// Mask sequences once at binding, leaving pelvis and leg motion untouched.
 	for (int i = 0; i < skel->numBones; ++i) {
@@ -127,7 +134,7 @@ void Track::advance(int ticks, const anim::Skeleton* skel) {
 }
 
 float Track::command(int op, const char* name, float value) {
-	if (op == 0x062E && value == 0x0A1A) return upper && !upper->finished ? 1 : 7;
+	if (op == 0x062E && value == 0x0A1A) return upper && upper->task == 0x0A1A && !upper->finished ? 1 : 7;
 	if (op == 0x062E && value == 0x0967) return face ? 1 : 7;
 	if (op == 0x062E) return state && (float)state->task == value && !state->finished ? 1 : 7;
 	if (!name) return 0;

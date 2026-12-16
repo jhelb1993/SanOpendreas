@@ -46,6 +46,7 @@ struct Hand {
 
 struct Car {
 	Vehicle v;                  // public view (floats), see publish()
+	float impactMass() const { return v.heavy ? h.mass*2.f : h.mass; }
 	vehdata::Info h;            // logical handling and model properties
 	Hand k;
 	Gear gears[7];
@@ -102,12 +103,21 @@ struct Car {
 	uint8_t stationWait;
 	bool ambientTrain;
 	int8_t track;
+	uint8_t trainType, curveTicks;
+	bool derailed;
 	uint8_t locomotive, carriageNumber; // vehicle index + 1, zero for an independent train
 	scm::TrainControl train;
 	float trackDist, trackSpeed;
 	int16_t roadFrom, roadTo, roadNext;
+	uint8_t blockedTicks, passTarget, pedestrianWait;
+	int8_t passSide;
+	bool committed, junctionWait;
+	uint8_t passScan;
+	QueueWait queue;
 	scm::RouteRandom routeRandom;
 	q aiTraction;
+	uint8_t lift[4], hydraulicState, hopCooldown;
+	bool hopHeld;
 	TrafficRoute route;
 	uint32_t trafficBorn;
 	uint16_t trafficOffscreen;

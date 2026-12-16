@@ -3,6 +3,7 @@
 #include "game/text/key.h"
 #include "../../engine/hash.h"
 #include "game/scm_vm.h"
+#include "game/tuning.h"
 #include "game/ped_types.h"
 
 #include <ctype.h>
@@ -23,6 +24,11 @@ static_assert(sizeof(tagXYZ8)/sizeof(tagXYZ8[0]) == 100);
 #include "game/scm_shops.inc"
 #include "game/scm_car_mods.inc"
 static_assert(sizeof(upgrades)/sizeof(upgrades[0])==194);
+
+const char* partName(int p) { return p>=1 && p<=194 ? upgrades[p-1].name : nullptr; }
+int pairedPart(int p) { return p>=1 && p<=194 ? modPairs[p-1] : 0; }
+int partSlot(int p) { return p>=1 && p<=194 ? upgrades[p-1].slot : -1; }
+int paintCount(int model) { return model>=400 && model<=611 ? paintjobCounts[model-400] : 0; }
 
 int Vm::upgradeId(int model) {
 	if (model>=0) return model>=1000 && model<=1193 ? model : -1;
@@ -55,6 +61,7 @@ int Vm::fitUpgrade(int car, int model) {
 	if (slot==8 && part!=model-999)
 		mods->boostTicks=model==1009 ? 120 : model==1008 ? 300 : 600;
 	part=model-999;
+	m_host->wakeCar(car);
 	return (car-1)*17+slot+1;
 }
 
@@ -1388,7 +1395,8 @@ void Vm::advanceRoutes() {
 			float x,y,z;
 			const bool located=car ? m_host->driverOf(car)==r.actor && m_host->getCarPos(car,x,y,z)
 			                       : m_host->getCharPos(r.actor,x,y,z);
-			if (!located || m_host->walkingToGoal(r.actor) ||
+			// Do not advance a car route under a bridge or on another deck.
+			if (!located || (car && p.z>-100.f && fabsf(z-p.z)>4.f) || m_host->walkingToGoal(r.actor) ||
 			    (x-p.x)*(x-p.x)+(y-p.y)*(y-p.y)>(car ? 16.f : 2.25f)) {
 				stopRoute(r);
 				continue;
@@ -1474,6 +1482,8 @@ void Vm::takePhoto() {
 }
 
 void Vm::resetSequences() {
+	releaseVisitor();
+	m_visitDeadline=0;
 	m_photos=0;
 	userMarkers.clear();
 	m_visibility.resetEffects();
@@ -1521,6 +1531,7 @@ void Vm::clearActorTasks(int actor) {
 	if (const int slot=speechSlot(actor); slot>=0 && m_voices[slot].speechOp==0x05C1)
 		clearVoice(slot);
 	cancelRun(actor);
+	leaveAttractor(actor);
 	clearLook(actor);
 	if (actor==1) endJetpack();
 	else if (m_host) {
@@ -1531,7 +1542,7 @@ void Vm::clearActorTasks(int actor) {
 
 void Vm::cancelRun(int actor) {
 	if (auto* d=directTask(actor)) *d={};
-	for (auto& a : m_spots) if (a.object && a.actor == actor) clearSpot(a);
+	for (auto& a : m_spots) if (a.map() && a.actor == actor) clearSpot(a);
 	cancelSocial(actor);
 	if (auto* r=follower(actor)) stopRoute(*r);
 	if (auto* p = pendingAnim(actor)) {
@@ -1573,7 +1584,7 @@ int Vm::scriptTaskStatus(int actor,int command) {
 		return run && (command!=0x087D || run->stage==GroupStage) ? run->stage : Finished;
 	if (command==0x074C || command==0x08A0) {
 		for (const auto& a : m_spots)
-			if (a.actor==actor && a.used && (command==0x08A0)==bool(a.object))
+			if (a.actor==actor && a.used && (command==0x08A0)==a.map())
 				return a.arrived ? AttractorStage : Performing;
 		return Finished;
 	}
@@ -1595,6 +1606,8 @@ int Vm::scriptTaskStatus(int actor,int command) {
 		return slot>=0 && m_voices[slot].speechOp==0x05C1 ? Performing : Finished;
 	}
 	if (socialPending(actor,command)) return Performing;
+	if (command==0x05C7 || command==0x06B0)
+		for (const auto& a:m_spots) if (a.actor==actor && a.action==command && !a.arrived) return Performing;
 	if (const auto* r=follower(actor); r && r->op==command)
 		return Performing;
 	if (command == 0x06E2 || command == 0x07C9) {
@@ -1611,7 +1624,7 @@ int Vm::scriptTaskStatus(int actor,int command) {
 	if (command == 0x05BC)
 		return m_host->jumping(actor) ? Performing : Finished;
 	if ((command==0x0633 || command==0x05CB || command==0x05DE) && (run ? run->current().op!=command : !d || d->command!=command)) return Finished;
-	if (command == 0x05CB || command == 0x05CA || command == 0x05CD || command == 0x0633 || command == 0x072B)
+	if (command == 0x05CB || command == 0x05CA || command == 0x05CD || command == 0x0633 || command == 0x072A || command == 0x072B)
 		return m_host->passengerBusy(actor) ? Performing : Finished;
 	if (command==0x05DE || command==0x05E2 || command==0x0639 || command==0x06BA || AimOrder::handles(command) || (command>=0x05D9 && command<=0x05DC) || command==0x0751 ||
 	         command==0x06E4 || command==0x0772 || command==0x0850 || command==0x0859 ||
@@ -1661,7 +1674,7 @@ void Vm::stopObjectWalk(ObjectWalk& w) {
 void Vm::updateObjectWalk(ObjectWalk& w, uint32_t ms) {
 	const auto* o = m_host->objects.get(w.object);
 	float x,y,z;
-	if (!o || !o->health || o->removal || m_host->isCharDead(w.actor) ||
+	if (!o || !o->health || o->removal || m_host->isCharDead(w.actor) || m_host->charInAnyCar(w.actor) ||
 	    (o->area != 13 && o->area != m_host->charArea(w.actor)) ||
 	    (w.op == 0x07C9 && o->parent != Parent::None) ||
 	    !m_host->getCharPos(w.actor,x,y,z)) {
@@ -1669,9 +1682,15 @@ void Vm::updateObjectWalk(ObjectWalk& w, uint32_t ms) {
 		return;
 	}
 	const float dx=x-o->pos[0], dy=y-o->pos[1];
-	if (dx*dx+dy*dy <= w.radius*w.radius && fabsf(z-o->pos[2]) <= 2.f) {
+	const float from[]={x,y,z+1.f},to[]={o->pos[0],o->pos[1],o->pos[2]+1.f};
+	if (dx*dx+dy*dy <= w.radius*w.radius && fabsf(z-o->pos[2]) <= 2.f &&
+	    (w.op!=0x06E2 || m_host->clearSight(from,to,Sight::Buildings))) {
 		const auto done = w;
 		stopObjectWalk(w);
+		if (done.op==0x06E2) {
+			m_host->taskStand(done.actor,-1);
+			if (dx || dy) m_host->setCharHeading(done.actor,atan2f(dx,-dy)*57.29578f);
+		}
 		if (done.op == 0x07C9) {
 			Task pick{};
 			pick.op = 0x070A;
@@ -1686,8 +1705,8 @@ void Vm::updateObjectWalk(ObjectWalk& w, uint32_t ms) {
 		if (ms >= uint32_t(w.timeout)) { stopObjectWalk(w); return; }
 		w.timeout -= int(ms);
 	}
-	if (!isfinite(w.x) || fabsf(o->pos[0]-w.x) > .25f || fabsf(o->pos[1]-w.y) > .25f) {
-		w.x=o->pos[0]; w.y=o->pos[1];
+	if (!isfinite(w.x) || fabsf(o->pos[0]-w.x) > .25f || fabsf(o->pos[1]-w.y) > .25f || fabsf(o->pos[2]-w.z) > .25f) {
+		w.x=o->pos[0]; w.y=o->pos[1]; w.z=o->pos[2];
 		m_host->taskWalk(w.actor,w.x,w.y,o->pos[2],4,w.op,w.timeout);
 	}
 	if (!m_host->walkActive(w.actor,w.op)) w = {};
@@ -1745,6 +1764,24 @@ bool Vm::canDuck(int actor) {
 	return !c || !c->noDuck;
 }
 
+// CTaskSimpleSwim. Keep the script state, stroke and movement in sync.
+void Vm::swimPose(PendingAnim& p,int state,float speed) {
+	const bool change=p.swimState!=state;
+	p.swimState=state;
+	if (p.actor==1) return;
+	const char* name=state==4 || state==3 ? "Swim_Under" : state==5 ? "Swim_Glide" :
+	                 state==2 ? "SWIM_crawl" : state==0 ? "Swim_Tread" : "Swim_Breast";
+	if (change || p.elapsed) {
+		Animation clip{"","swim",0x07E1,-1,8,true,true,true,false,false,false};
+		strcpy(clip.name,name);
+		m_host->requestAnimation("swim");
+		if (m_host->deferAnimation(p.actor,clip)) { p.elapsed=1; return; }
+		p.elapsed=0;
+		m_host->playAnimation(p.actor,clip);
+	}
+	m_host->animationCommand(p.actor,0x0393,name,state ? speed : 1.f);
+}
+
 void Vm::advancePendingAnim(uint32_t ms) {
 	for (auto& p : m_pendingAnim) {
 		const auto& s = p.slide;
@@ -1781,12 +1818,21 @@ void Vm::advancePendingAnim(uint32_t ms) {
 			const float dist=sqrtf(dx*dx+dy*dy);
 			const auto* policy=actor==1 ? &m_rules.playerCombat : m_host->actorCombat(actor);
 			const float rate=policy ? policy->swimScale()/256.f : 1.f;
-			const float k=dist>.01f ? fminf(1.f,ms*.002f*rate/dist) : 1.f;
+			const float step=ms*.002f*rate;
+			const float k=dist>.01f ? fminf(1.f,step/dist) : 1.f;
 			float level;
-			x+=dx*k; y+=dy*k;
-			const bool wet=!m_host->charArea(actor) && m_host->swimSurface(x,y,level);
-			if (wet) m_host->moveScripted(actor,x,y,level-1.1f);
-			if (!wet || k>=1.f) { m_host->taskStand(actor,0); p={}; }
+			if (m_host->charArea(actor) || !m_host->swimSurface(x+dx*k,y+dy*k,level)) {
+				m_host->taskStand(actor,0); p={}; continue;
+			}
+			const float surface=level-1.1f;
+			const float target=fminf(surface,s.z);
+			const float dz=target-z;
+			const float next=z+fmaxf(-step,fminf(step,dz));
+			const int state=!rate ? 0 : next<level-1.6f ? (z>=level-1.6f ? 3 : dz>.05f ? 5 : 4) :
+			                dz>.05f && z<surface-.1f ? 5 : rate>1.5f ? 2 : 1;
+			if (state!=p.swimState || p.elapsed) swimPose(p,state,rate);
+			m_host->moveScripted(actor,x+dx*k,y+dy*k,next);
+			if (k>=1.f && fabsf(dz)<=step) { m_host->taskStand(actor,0); p={}; }
 			continue;
 		}
 		const float dx = s.x-x, dy = s.y-y, dz = s.z-z;
@@ -2009,7 +2055,7 @@ void Vm::startTask(int actor, const Task& task) {
 			if (!m_host->climbTarget(actor,tx,ty,tz)) break;
 		} else {
 			tx=a[0].f; ty=a[1].f; tz=a[2].f;
-			if (!isfinite(tx) || !isfinite(ty) || !isfinite(tz) || m_host->charArea(actor) ||
+			if (!isfinite(tx) || !isfinite(ty) || !isfinite(tz) || fabsf(tx)>32768 || fabsf(ty)>32768 || fabsf(tz)>32768 || m_host->charArea(actor) ||
 			    !m_host->charInWater(actor)) break;
 		}
 		for (auto& p : m_pendingAnim) if (!p.slide.clip.task) {
@@ -2028,11 +2074,10 @@ void Vm::startTask(int actor, const Task& task) {
 				m_host->playAnimation(actor,clip);
 			} else {
 				if (tx!=x || ty!=y) m_host->turnChar(actor,atan2f(x-tx,ty-y)/DEG_TO_RAD);
-				if (actor!=1) {
-					m_host->playAnimation(actor,{"Swim_Breast","swim",task.op,-1,8,true,true,true,false,false,false});
-					if (const auto* c=m_host->actorCombat(actor))
-						m_host->animationCommand(actor,0x0393,"Swim_Breast",c->swimScale()/256.f);
-				}
+				const auto* c=actor==1 ? &m_rules.playerCombat : m_host->actorCombat(actor);
+				const float rate=c ? c->swimScale()/256.f : 1.f;
+				p.swimState=6;
+				swimPose(p,!rate ? 0 : rate>1.5f ? 2 : 1,rate);
 			}
 			break;
 		}
@@ -2070,8 +2115,18 @@ void Vm::startTask(int actor, const Task& task) {
 	case 0x05C7: // TASK_USE_ATM
 	case 0x06B0: { // TASK_SIT_DOWN
 		if (!m_host->doesCharExist(actor) || m_host->isCharDead(actor) || m_host->charInAnyCar(actor)) break;
-		if (task.op==0x05C7) m_host->playAnimation(actor,{"ATM","ped",task.op,-1,8,false,true,true,false,false,false});
-		else m_host->playAnimation(actor,{"SEAT_down","ped",task.op,a[0].i,8,false,true,true,false,false,false});
+		const int duration=task.op==0x06B0 ? a[0].i : -1;
+		// An attached sequence already owns its location and heading.
+		for (const auto& point:m_spots) if (point.actor==actor && !point.map() && point.arrived) {
+			playActivity(actor,task.op,duration);
+			return;
+		}
+		float x,y,z;
+		ObjectPose pose{};
+		const int id=m_host->getCharPos(actor,x,y,z) ?
+		    m_host->streetFurniture(0,task.op,x,y,z,2.5f,pose) : 0;
+		if (id) visitFurniture(actor,id,pose,duration,task.op==0x06B0 ? "BENCH" : "ATM");
+		else playActivity(actor,task.op,duration);
 		break;
 	}
 	case 0x05BD: case 0x05C3: case 0x05C5: case 0x05C8: {
@@ -2168,7 +2223,7 @@ void Vm::startTask(int actor, const Task& task) {
 	case 0x05E2: m_host->taskKillChar(actor, a[0].i); break;
 	case 0x06E2: case 0x07C9:
 		for (auto& w : m_objectWalks) if (!w.op) {
-			w = {actor,a[0].i,a[1].i,a[2].f,NAN,NAN,task.op};
+			w = {actor,a[0].i,a[1].i,a[2].f,NAN,NAN,NAN,task.op};
 			updateObjectWalk(w,0);
 			break;
 		}
@@ -2335,7 +2390,10 @@ bool Vm::waiting(const Run& r) {
 	case 0x07CD: case 0x07E1: return pendingAnim(r.actor)!=nullptr;
 	case 0x05BC: return m_host->jumping(r.actor);
 	case 0x05BD: case 0x05C3: case 0x05C5: case 0x05C8:
-	case 0x05C2: case 0x05C7: case 0x06B0: case 0x0823:
+	case 0x05C7: case 0x06B0:
+		for (const auto& p:m_spots) if (p.actor==r.actor && p.action==task.op && !p.arrived) return true;
+		[[fallthrough]];
+	case 0x05C2: case 0x0823:
 	case 0x05C4: case 0x0677: case 0x0A1D:
 	case 0x070A: case 0x09A0:
 	case 0x0804: case 0x0829: case 0x088A: case 0x0605: case 0x0812:
@@ -2344,13 +2402,13 @@ bool Vm::waiting(const Run& r) {
 	case 0x06E3: case 0x0A1A:
 		return m_host->animationCommand(r.actor, 0x062E, nullptr, task.op) == 1;
 	case 0x08A0:
-		for (const auto& p : m_spots) if (p.object && p.actor == r.actor) return !p.arrived;
+		for (const auto& p : m_spots) if (p.map() && p.actor == r.actor) return !p.arrived || p.action;
 		return false;
 	case 0x074C: {
 		const auto* p = spot(a[0].i);
 		return p && p->actor == r.actor && !p->arrived;
 	}
-	case 0x072B:
+	case 0x072A: case 0x072B:
 	case 0x05CA: case 0x05CB: case 0x05CD: case 0x0633: return m_host->passengerBusy(r.actor);
 	case 0x05DE: case 0x05D9: case 0x05DA: case 0x05DB: case 0x05DC: case 0x0751:
 	case 0x06E4: case 0x0772: case 0x0850: case 0x0859: case 0x0A2E:
@@ -2377,20 +2435,24 @@ bool Vm::waiting(const Run& r) {
 
 // CPedAttractorManager. One reservation per spot and one spot per actor.
 Vm::Attractor* Vm::spot(int h) {
-	return h > 0 && h <= 16 && m_spots[h-1].used && !m_spots[h-1].object ? &m_spots[h-1] : nullptr;
+	return h > 0 && h <= 16 && m_spots[h-1].used && !m_spots[h-1].map() ? &m_spots[h-1] : nullptr;
 }
 
 void Vm::clearSpot(Attractor& a) {
 	if (spot(m_restaurant.attractor)==&a) m_restaurant.attractor=0;
 	if (a.seq && !--a.seq->parents && !a.seq->handle) clearSequence(a.seq);
-	if (a.actor && m_host && ((!a.arrived && m_host->walkActive(a.actor,0x074C)) || (a.arrived && !a.seq)))
+	if (a.actor && m_host && a.action) m_host->stopSocialClip(a.actor,a.action);
+	if (a.actor && m_host && ((!a.arrived && m_host->walkActive(a.actor,0x074C)) || (a.arrived && !a.seq && !a.action)))
 		m_host->taskClear(a.actor);
 	a = {};
 }
 
 void Vm::leaveAttractor(int actor) {
+	if (actor<=0) return;
 	for (auto& a : m_spots) if (a.actor == actor) {
-		if (a.object) { a = {}; continue; }
+		if (a.map()) { a = {}; continue; }
+		a.action=0;
+		a.first=0;
 		a.actor = 0;
 		a.arrived = false;
 	}
@@ -2398,38 +2460,141 @@ void Vm::leaveAttractor(int actor) {
 
 bool Vm::atSpot(int actor, const Attractor& a) {
 	float x,y,z;
-	if (!m_host || actor <= 0 || actor != a.actor || a.area != m_host->charArea(actor) ||
+	if (!m_host || actor <= 0 || actor != a.actor || !m_host->doesCharExist(actor) || m_host->charInAnyCar(actor) || a.area != m_host->charArea(actor) ||
 	    m_host->isCharDead(actor) || !m_host->getCharPos(actor,x,y,z)) return false;
 	x -= a.x; y -= a.y;
-	return x*x+y*y <= a.radius*a.radius && fabsf(z-a.z) <= 2;
+	// Allow the last locomotion step to settle after a body clip takes over.
+	const float radius=a.radius+(a.arrived && a.furniture ? .25f : 0.f);
+	if (x*x+y*y>radius*radius || fabsf(z-a.z)>1.5f) return false;
+	const float from[]={x+a.x,y+a.y,z+1.f},to[]={a.x,a.y,a.z+1.f};
+	return (x==0 && y==0) || m_host->clearSight(from,to,Sight::Buildings);
 }
 
 bool Vm::useAttractor(int actor, Attractor& a, bool there) {
 	if (actor <= 0 || (a.actor && a.actor != actor) || !m_host->doesCharExist(actor) ||
-	    m_host->isCharDead(actor) || a.area != m_host->charArea(actor)) return false;
+	    m_host->isCharDead(actor) || m_host->charInAnyCar(actor) || a.area != m_host->charArea(actor)) return false;
 	const unsigned type = m_host->actorType(actor);
 	if (!there && a.types && (type >= 32 || !(a.types & (1u<<type)))) return false;
+	if (a.actor==actor && atSpot(actor,a)) return true;
 	leaveAttractor(actor);
 	a.actor = actor;
 	if (!there && !atSpot(actor,a)) m_host->taskWalk(actor,a.x,a.y,a.z,4,0x074C,-1);
 	return true;
 }
 
-// CPedAttractorManager subset. Bind one named point to a live object.
+void Vm::playActivity(int actor,int op,int duration) {
+	if (op==0x05C7) m_host->playAnimation(actor,{"ATM","ped",op,-1,8,false,true,true,false,false,false});
+	else m_host->playAnimation(actor,{"SEAT_down","ped",op,duration,8,false,true,true,false,false,false});
+}
+
+// The host stops walking within 0.4 m of the goal.
+static float activityOffset(int task) { return task==0x06B0 ? .42f : .65f; }
+
+// Use the front edge of the placement. Seated actors face away from the backrest.
+bool Vm::visitFurniture(int actor,int model,const ObjectPose& pose,int duration,const char* name) {
+	const bool seat=model==1256 || model==1280 || model==1368;
+	const float offset=activityOffset(seat ? 0x06B0 : 0x05C7);
+	const float x=pose.pos[0]-offset*pose.basis[1][0], y=pose.pos[1]-offset*pose.basis[1][1];
+	const int area=m_host->charArea(actor);
+	if (area!=m_host->objectArea()) return false;
+	Attractor* free=nullptr;
+	for (auto& a:m_spots) {
+		if (!a.used && !free) free=&a;
+		if (a.furniture==model && a.area==area && fabsf(x-a.x)<.1f && fabsf(y-a.y)<.1f &&
+		    fabsf(pose.pos[2]-a.z)<1.5f) return false;
+	}
+	if (!free) return false;
+	auto& a=*free;
+	a={};
+	a.used=true;
+	a.furniture=model;
+	a.action=seat ? 0x06B0 : 0x05C7;
+	a.duration=duration;
+	a.area=area;
+	a.x=x; a.y=y;
+	a.z=m_host->getGroundZ(x,y,pose.pos[2]);
+	if (!isfinite(a.z) || fabsf(a.z-pose.pos[2])>1.5f) a.z=pose.pos[2];
+	a.heading=fmodf(pose.heading+(seat ? 540.f : 360.f),360.f);
+	a.radius=.48f;
+	strncpy(a.name,name,sizeof a.name-1);
+	if (useAttractor(actor,a,false)) return true;
+	a={};
+	return false;
+}
+
+void Vm::releaseVisitor() {
+	const int actor=m_visitor;
+	if (!actor) return;
+	m_visitor=0;
+	m_visitDeadline=m_timeMs+8000;
+	for (auto& a:m_spots) if (a.furniture && a.actor==actor) clearSpot(a);
+	if (m_host && m_host->doesCharExist(actor)) m_host->releaseChar(actor);
+}
+
+void Vm::streetVisits() {
+	if (!m_visitor && (int32_t)(m_timeMs-m_visitDeadline)<0) return;
+	if (!m_visitor) m_visitDeadline=m_timeMs+2000;
+	if (m_missionRunning || !m_host->ambientEvents() || !m_host->allowMapBrains() ||
+	    !m_host->playerControlOn() || m_host->objectArea() || m_host->isPlayerDead()) {
+		releaseVisitor();
+		return;
+	}
+	float x,y,z;
+	m_host->getPlayerPos(x,y,z);
+	if (m_visitor) {
+		for (const auto& a:m_spots) if (a.furniture && a.actor==m_visitor) {
+			const float dx=x-a.x,dy=y-a.y,d=dx*dx+dy*dy;
+			if (d>2.25f && d<900 && (int32_t)(m_timeMs-m_visitDeadline)<0) return;
+		}
+		releaseVisitor();
+		return;
+	}
+	ObjectPose pose{};
+	const int model=m_host->streetFurniture(0,0,x,y,z,20,pose);
+	if (!model) return;
+	const float dx=x-pose.pos[0],dy=y-pose.pos[1];
+	if (dx*dx+dy*dy<6.25f) return;
+	const int actor=m_host->nearestIdlePed(pose.pos[0],pose.pos[1],pose.pos[2],6);
+	if (actor<=1) return;
+	const int type=m_host->actorType(actor);
+	if ((type==4 || type==5) && visitFurniture(actor,model,pose,5000,model<2900 ? "BENCH" : "ATM")) {
+		m_visitor=actor;
+		m_visitDeadline=m_timeMs+15000;
+	} else m_host->releaseChar(actor);
+}
+
+// Bind one named point to a live object or a loaded placement.
 // actor == 0 performs a read-only lookup.
 int Vm::mapUser(const MapPoint& p, int actor) {
-	if (!m_host || !(p.radius > 0)) return 0;
+	if (!m_host || !(p.radius>0) || !isfinite(p.radius) || !isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return 0;
 	auto& pool = m_host->objects;
 	const int area = actor ? m_host->charArea(actor) : m_host->objectArea();
 	float best = p.radius*p.radius;
 	int owner = 0;
 	for (int i=0; i<ObjectPool::Capacity; ++i) {
 		const auto& o = pool.slots[i];
-		if (!o.used || !o.visible || !o.health || o.attractorsDisabled ||
+		if (!o.used || !o.visible || !o.health || o.removal || o.attractorsDisabled ||
 		    o.model != p.model || (o.area != area && o.area != 13)) continue;
 		const float x=o.pos[0]-p.x, y=o.pos[1]-p.y, z=o.pos[2]-p.z;
 		const float d=x*x+y*y+z*z;
 		if (d <= best) { best=d; owner=i+1; }
+	}
+	const int task=!strcmp(p.name,"ATM") ? 0x05C7 :
+	               (!strcmp(p.name,"BENCH") || !strcmp(p.name,"SEAT")) ? 0x06B0 : 0;
+	ObjectPose pose{};
+	const int model=task && p.model && area==m_host->objectArea() ?
+	    m_host->streetFurniture(p.model,task,p.x,p.y,p.z,p.radius,pose) : 0;
+	if (model) {
+		const float dx=pose.pos[0]-p.x,dy=pose.pos[1]-p.y,dz=pose.pos[2]-p.z;
+		if (!owner || dx*dx+dy*dy+dz*dz<best) {
+			if (actor) visitFurniture(actor,model,pose,5000,p.name);
+			const float offset=activityOffset(task);
+			for (const auto& a:m_spots) if (a.furniture==model && a.area==area && a.arrived &&
+			    !strcmp(a.name,p.name) && fabsf(a.x-pose.pos[0]+offset*pose.basis[1][0])<.1f &&
+			    fabsf(a.y-pose.pos[1]+offset*pose.basis[1][1])<.1f && fabsf(a.z-pose.pos[2])<1.5f &&
+			    atSpot(a.actor,a)) return a.actor;
+			return 0;
+		}
 	}
 	if (!owner) return 0;
 	for (const auto& a : m_spots) if (a.object == owner)
@@ -2455,22 +2620,36 @@ void Vm::advanceSpots() {
 		if (!actor) continue;
 		if (a.object) {
 			const auto* o=m_host->objects.get(a.object);
-			if (!o || !o->health || !o->visible || o->attractorsDisabled ||
+			if (!o || !o->health || o->removal || !o->visible || o->attractorsDisabled ||
 			    (o->area != a.area && o->area != 13) || !m_host->doesCharExist(actor)) {
 				clearSpot(a);
 				continue;
 			}
-			if (actor!=events.customer) { a.x=o->pos[0]; a.y=o->pos[1]; a.z=o->pos[2]; }
+			if (actor!=events.customer) {
+				const bool moved=fabsf(a.x-o->pos[0])>.25f || fabsf(a.y-o->pos[1])>.25f || fabsf(a.z-o->pos[2])>.25f;
+				if (moved) {
+					a.x=o->pos[0]; a.y=o->pos[1]; a.z=o->pos[2];
+					if (!a.arrived && m_host->walkActive(actor,0x074C)) m_host->taskWalk(actor,a.x,a.y,a.z,4,0x074C,-1);
+				}
+				a.heading=o->heading;
+			}
 		}
 		if (!atSpot(actor,a)) {
 			if (a.arrived || !m_host->doesCharExist(actor) || m_host->isCharDead(actor) ||
-			    !m_host->walkActive(actor,0x074C)) leaveAttractor(actor);
+			    m_host->charInAnyCar(actor) || m_host->charArea(actor)!=a.area || !m_host->walkActive(actor,0x074C)) {
+				if (a.map()) clearSpot(a);
+				else leaveAttractor(actor);
+			}
 			continue;
 		}
-		if (a.arrived) continue;
+		if (a.arrived) {
+			if (a.action && m_host->animationCommand(actor,0x062E,nullptr,a.action)!=1) leaveAttractor(actor);
+			continue;
+		}
 		a.arrived = true;
 		m_host->setCharHeading(actor,a.heading);
-		if (a.seq && a.seq->count) runSequence(actor,{a.seq,0,0,(uint8_t)(a.seq->count-1)},AttractorStage);
+		if (a.action) playActivity(actor,a.action,a.duration);
+		else if (a.seq && a.seq->count) runSequence(actor,{a.seq,a.first,a.first,(uint8_t)(a.seq->count-1)},AttractorStage);
 		else m_host->taskStand(actor,-1);
 	}
 }
@@ -2509,9 +2688,10 @@ int Vm::startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose
 
 bool Vm::usingMapAttractor(int actor) {
 	if (!m_host || actor<=0) return false;
-	for (const auto& a:m_spots) if (a.object && a.actor==actor && a.arrived) {
+	for (const auto& a:m_spots) if (a.map() && a.actor==actor && a.arrived) {
+		if (a.furniture) return atSpot(actor,a);
 		const auto* o=m_host->objects.get(a.object);
-		return o && o->visible && o->health && !o->attractorsDisabled &&
+		return o && o->visible && o->health && !o->removal && !o->attractorsDisabled &&
 		       (o->area==a.area || o->area==13) && atSpot(actor,a);
 	}
 	return false;
@@ -3069,6 +3249,50 @@ bool Vm::haircut(bool fade, bool ryder) {
 	return true;
 }
 
+const Shop* Vm::shopByName(const char* name) {
+	char lower[12];
+	copyLowerName(lower,name);
+	for (const auto& shop:shops) if (!strcmp(lower,shop.name)) return &shop;
+	return nullptr;
+}
+
+const ShopItem* Vm::stockAt(const Shop* shop,unsigned index) {
+	return shop && index<shop->count ? &shopItems[shopStock[shop->start+index]] : nullptr;
+}
+
+int Vm::workshopParts(int branch,int model,const ShopItem** out,int capacity) {
+	if (model<400 || model>611 || modOffsets[model-400]==modOffsets[model-399]) return 0;
+	int required=1;
+	switch (model) {
+	case 534: case 535: case 536: case 567: case 575: case 576: required=2; break;
+	case 558: case 559: case 560: case 561: case 562: case 565: required=3; break;
+	}
+	if (branch!=required) return 0;
+	const auto* shop=shopByName(branch==1 ? "CARMOD1" : branch==2 ? "CARMOD2" : "CARMOD3");
+	int count=0;
+	for (int i=0;shop && i<shop->count && count<capacity;++i) {
+		const auto* item=stockAt(shop,i);
+		const int id=item->id;
+		if (item->kind!=ShopItem::Upgrade || availableUpgrade(model,partSlot(id-999),id)<0) continue;
+		bool duplicate=false;
+		for (int j=0;j<count;++j) if (out[j]->id==item->id) duplicate=true;
+		if (!duplicate) out[count++]=item;
+	}
+	return count;
+}
+
+bool Vm::payWorkshop(const ShopItem* item,int price) {
+	if (!m_host || price<0 || m_host->getMoney()<price) return false;
+	if (item) {
+		if (item->kind!=ShopItem::Upgrade || price!=priceOf(*item)) return false;
+		const unsigned index=item-shopItems;
+		m_bought[index/8]|=1u<<(index%8);
+	}
+	m_host->addMoney(-price);
+	if (price) m_host->setFloatStat(16,m_host->getFloatStat(16)+price);
+	return true;
+}
+
 // CShopping. The ID belongs to the currently loaded shop, not the row number.
 const ShopItem* Vm::shopItem(uint32_t id) const {
 	if (m_shop) for (int i=0; i<m_shop->count; ++i) {
@@ -3148,6 +3372,7 @@ void Vm::clearShopping() {
 
 void Vm::updatePanels() {
 	if (!m_panels[0] || !m_host) { m_menuKeys=0; return; }
+	for (auto* panel:m_panels) if (panel) panel->accepted=-1;
 	auto* p = m_panels[1] && m_panels[1]->interactive ? m_panels[1] : m_panels[0];
 	if (!p->interactive) return;
 	int32_t x=0,y=0,rx=0,ry=0;
@@ -3157,22 +3382,44 @@ void Vm::updatePanels() {
 	                     (m_host->isButtonPressed(0,16) ? 16 : 0);
 	const int pressed = keys & ~m_menuKeys;
 	m_menuKeys=keys;
-	p->accepted=-1;
 	if (m_ammu.panel==p->handle && (pressed & 3)) {
 		ammuPage(*p,1-m_ammu.page);
 		return;
 	}
 	const int previous=p->selected;
-	if (pressed & 4) p->move(p->grid ? -8 : -1);
-	else if (pressed & 8) p->move(p->grid ? 8 : 1);
+	int tx,ty;
+	if (p->handle!=m_ammu.panel && p->handle!=m_restaurant.panel && m_host->panelTap(tx,ty)) {
+		const int hit=p->hit(tx,ty);
+		if (hit>=0) p->selected=p->accepted=hit;
+	} else if (pressed & 4) p->move(p->grid ? -ScriptMenu::Across : -1);
+	else if (pressed & 8) p->move(p->grid ? ScriptMenu::Across : 1);
 	else if (p->grid && (pressed & 1)) p->move(-1);
 	else if (p->grid && (pressed & 2)) p->move(1);
 	if (m_ammu.panel==p->handle && previous!=p->selected) m_ammu.feedback=AmmuShop::Browse;
 	if ((pressed & 16) && p->enabled(p->selected)) p->accepted=p->selected;
 }
 
-// CPlane scripted flight. Bound yaw and climb without rotating a hovering plane.
+// CPlane scripted flight. Approach moving targets and circle slow ones.
+float PlaneOrder::followCourse(const float* pos,const float* forward,const float* motion,float throttle) {
+	const float dx=x-pos[0],dy=y-pos[1],dist=sqrtf(dx*dx+dy*dy);
+	const float targetSpeed=fminf(35.f,sqrtf(motion[0]*motion[0]+motion[1]*motion[1]));
+	const float spacing=18.f+targetSpeed*.6f;
+	// Lead fast targets, but stay astern rather than crossing their path.
+	const float nearWeight=spacing/fmaxf(spacing,dist);
+	const float lead=fminf(1.5f,dist/35.f)-nearWeight*spacing/fmaxf(10.f,targetSpeed);
+	x+=motion[0]*lead; y+=motion[1]*lead;
+	if (dist<spacing && targetSpeed<10.f) {
+		const float side=forward[0]*dy-forward[1]*dx>=0 ? 1.f : -1.f;
+		const float turn=(spacing-dist)/fmaxf(1.f,dist);
+		x+=side*dy*turn-dx*turn;
+		y-=side*dx*turn+dy*turn;
+	}
+	const float catchUp=targetSpeed+(dist-spacing)*.65f;
+	return fminf(throttle,fmaxf(0.f,(catchUp-10.f)/25.f));
+}
+
 bool PlaneOrder::velocity(const float* pos,const float* forward,float ground,float throttle,float dt,float* out) const {
+	if (mode==None || !(dt>0) || !isfinite(x) || !isfinite(y) || !isfinite(z)) return false;
 	float dx=x-pos[0],dy=y-pos[1];
 	float altitude=z;
 	if (mode==Heading) {
@@ -3513,6 +3760,55 @@ bool Host::carPose(int h, ObjectPose& pose) {
 	return true;
 }
 
+#ifdef ARM9
+extern "C" void vehHoistSwing(int32_t*,int,int,int);
+extern "C" int vehHookDistance2(int,int,int);
+#else
+static void vehHoistSwing(int32_t* s,int dt,int spring,int damping) {
+	for (int k=0;k<2;++k) {
+		s[k+2]=int32_t((int64_t(s[k+2]-((int64_t(s[k])*spring)>>12))*damping)>>12);
+		s[k]+=int32_t((int64_t(s[k+2])*dt)>>12);
+	}
+}
+static int vehHookDistance2(int x,int y,int z) { return x*x+y*y+z*z; }
+#endif
+
+int Host::Hoist::distance2(float px,float py,float pz) const {
+	const float dx=px-tipX(),dy=py-tipY(),dz=pz-tipZ();
+	if (!(fabsf(dx)<4 && fabsf(dy)<4 && fabsf(dz)<4)) return INT32_MAX;
+	return vehHookDistance2(int(dx*4096),int(dy*4096),int(dz*4096));
+}
+
+void Host::Hoist::advance(unsigned ms) {
+	const float dt=(ms>100 ? 100 : ms)*.001f;
+	const float dx=x-last[0],dy=y-last[1],dz=z-last[2];
+	if (!ready || length<.05f || fabsf(dx)>8 || fabsf(dy)>8 || fabsf(dz)>8) {
+		for (auto& v:swing) v=0;
+		for (auto& v:velocity) v=0;
+		vertical=length;
+		ready=true;
+	} else if (dt>0) {
+		const float old[]={last[0]+swing[0]/4096.f,last[1]+swing[1]/4096.f,last[2]-vertical};
+		swing[0]-=int(dx*4096);
+		swing[1]-=int(dy*4096);
+		vehHoistSwing(swing,int(dt*4096),int(9.81f*dt*4096/fmaxf(.5f,length)),int((1-.8f*dt)*4096));
+		float a=swing[0]/4096.f,b=swing[1]/4096.f;
+		const float limit=length*.78f;
+		if (a*a+b*b>limit*limit) {
+			const float scale=limit/sqrtf(a*a+b*b);
+			for (int j=0;j<2;++j) swing[j]=int(swing[j]*scale);
+			// Remove outward radial velocity at the swing limit.
+			const float radial=(a*swing[2]+b*swing[3])/(a*a+b*b);
+			if (radial>0) { swing[2]-=int(a*radial); swing[3]-=int(b*radial); }
+			a=swing[0]/4096.f; b=swing[1]/4096.f;
+		}
+		vertical=sqrtf(fmaxf(0,length*length-a*a-b*b));
+		const float next[]={tipX(),tipY(),tipZ()};
+		for (int j=0;j<3;++j) velocity[j]=fmaxf(-35,fminf(35,(next[j]-old[j])/dt));
+	}
+	last[0]=x; last[1]=y; last[2]=z;
+}
+
 Host::Hoist* Host::hoist(Parent kind, int source, bool create) {
 	if (source < 1 || (kind != Parent::Car && kind != Parent::Object)) return nullptr;
 	Hoist* freeSlot = nullptr;
@@ -3537,6 +3833,10 @@ void Host::setLiftable(Parent kind, int h, bool enabled) {
 
 bool Host::hasLoad(const Hoist& r) {
 	const int hook = int(&r - hoists) + 1;
+	if (r.load==Parent::Char) {
+		const auto* m=mountFor(r.handle);
+		return m && m->kind==Parent::Hook && m->handle==hook;
+	}
 	if (r.load == Parent::Car) {
 		const auto& link = links[r.handle-1];
 		return link.kind == Parent::Hook && link.parent == hook;
@@ -3547,10 +3847,16 @@ bool Host::hasLoad(const Hoist& r) {
 
 void Host::drop(Hoist& r) {
 	if (hasLoad(r)) {
-		if (r.load == Parent::Car) unlinkCar(r.handle);
+		if (r.load==Parent::Char) detachChar(r.handle);
+		else if (r.load==Parent::Car) {
+			linked&=~(1u<<(r.handle-1));
+			links[r.handle-1]={};
+			releaseLinked(r.handle,r.velocity,false);
+		}
 		else {
 			auto* o = objects.get(r.handle);
 			o->detach();
+			for (int j=0;j<3;++j) o->velocity[j]=r.velocity[j];
 			o->dynamic = true;
 		}
 	}
@@ -3587,16 +3893,18 @@ void Host::tickHoists(uint32_t ms) {
 			if (!parentPose(Parent::Hook,int(&r-hoists)+1,hookPose)) { drop(r); r = {}; continue; }
 			area = r.kind == Parent::Car ? vehicleArea(r.source) : objects.get(r.source)->area;
 		}
-		if (crane || (r.kind == Parent::Car && getPlayerCarHandle() == r.source)) {
+		if (crane || (r.kind == Parent::Car && getPlayerCarHandle() == r.source && carInfo(r.source).model!=417)) {
 			if ((craneControls & 1) && isButtonPressed(0,16)) r.length = fmaxf(.5f,r.length-step);
 			if ((craneControls & 2) && isButtonPressed(0,17)) r.length = fminf(crane ? 12.f : 32.f,r.length+step);
 			if ((craneControls & 4) && isButtonPressed(0,14)) { drop(r); continue; }
 		}
+		r.advance(ms);
 		if (hasLoad(r)) continue;
 		if (r.cooldown > ms) { r.cooldown -= ms; continue; }
 		r.cooldown = 0;
+		if (r.manual) continue;
 		// Only scan handles explicitly enabled by a mission.
-		float best = 2.5f*2.5f;
+		int best=10240*10240;
 		Parent load = Parent::None;
 		int id = 0;
 		ObjectPose local{};
@@ -3607,12 +3915,11 @@ void Host::tickHoists(uint32_t ms) {
 				if (kind == r.kind && h == r.source) continue;
 				if (pass) {
 					const auto* o = objects.get(h);
-					if (!o || o->frozen || o->area != area || o->parent != Parent::None) continue;
+					if (!o || !o->health || o->frozen || o->area != area || o->parent != Parent::None) continue;
 				} else if (links[h-1].kind != Parent::None || h == getPlayerCarHandle() || vehicleArea(h) != area) continue;
 				ObjectPose p;
 				if (!parentPose(kind,h,p)) continue;
-				const float dx=p.pos[0]-r.x, dy=p.pos[1]-r.y, dz=p.pos[2]-(r.z-r.length);
-				const float d=dx*dx+dy*dy+dz*dz;
+				const int d=r.distance2(p.pos[0],p.pos[1],p.pos[2]);
 				if (d >= best || wouldCycle(kind,h,r.kind,r.source)) continue;
 				best=d;
 				load=kind;
@@ -3621,8 +3928,23 @@ void Host::tickHoists(uint32_t ms) {
 				local.pos[2] = pass ? -.25f : -.7f;
 			}
 		}
+		// Script pedestrians can grab an empty hook. Never pull CJ or
+		// an occupant out of a car, or override an existing attachment.
+		if (load==Parent::None && !crane) {
+			best=4096*4096;
+			for (int actor=100;actor<116;++actor) {
+				float px,py,pz;
+				if (!hookActor(actor) || charArea(actor)!=area || mountFor(actor) ||
+				    !getCharPos(actor,px,py,pz)) continue;
+				const int d=r.distance2(px,py,pz+1.f);
+				if (d>=best || wouldCycle(Parent::Char,actor,r.kind,r.source)) continue;
+				best=d; id=actor; load=Parent::Char;
+			}
+		}
 		const int hook = int(&r-hoists)+1;
-		if ((load == Parent::Car && linkCar(id,Parent::Hook,hook,local,false)) ||
+		const float grip[]={0,0,-1.f};
+		if ((load==Parent::Char && attachChar(id,Parent::Hook,hook,grip,0,0)) ||
+		    (load == Parent::Car && linkCar(id,Parent::Hook,hook,local,false)) ||
 		    (load == Parent::Object && attachObject(id,Parent::Hook,hook,local))) {
 			r.load=load;
 			r.handle=id;
@@ -3642,7 +3964,7 @@ bool Host::parentPose(Parent kind, int h, ObjectPose& pose) {
 			if (!o || !o->health) return false;
 			r.x=o->pos[0]; r.y=o->pos[1]; r.z=o->pos[2];
 		}
-		pose = {{r.x,r.y,r.z-r.length},0,{{1,0,0},{0,1,0},{0,0,1}}};
+		pose = {{r.tipX(),r.tipY(),r.tipZ()},0,{{1,0,0},{0,1,0},{0,0,1}}};
 		return true;
 	}
 	if (kind == Parent::Car) return carPose(h, pose);
@@ -3729,7 +4051,7 @@ bool Host::wouldCycle(Parent child, int id, Parent kind, int handle) {
 // CPed::AttachPedToEntity. The offset follows all three parent axes.
 // The actor keeps an upright yaw relative to the parent.
 bool Host::attachChar(int actor, Parent kind, int handle, const float* offset, int facing, float range) {
-	if ((kind != Parent::Car && kind != Parent::Object) || !doesCharExist(actor) || isCharDead(actor) ||
+	if ((kind != Parent::Car && kind != Parent::Object && kind!=Parent::Hook) || !doesCharExist(actor) || isCharDead(actor) ||
 	    facing < 0 || facing > 3 || !isfinite(range) || wouldCycle(Parent::Char, actor, kind, handle)) return false;
 	for (int i = 0; i < 3; ++i) if (!isfinite(offset[i])) return false;
 	ObjectPose pose;
@@ -3878,6 +4200,8 @@ bool Host::linkCar(int h,Parent kind,int parent,const ObjectPose& local,bool tra
 	    (kind==Parent::Car && parent>CarSlots) || wouldCycle(Parent::Car,h,kind,parent)) return false;
 	ObjectPose base,child;
 	if (!parentPose(kind,parent,base) || !carPose(h,child)) return false;
+	if (kind==Parent::Car && vehicleArea(h)!=vehicleArea(parent)) return false;
+	for (float n:local.pos) if (!isfinite(n) || fabsf(n)>32767) return false;
 	CarLink l{local,kind,parent,0,0,trailer};
 	if (trailer) {
 		for (int i=1; i<=CarSlots; ++i) if (i!=h && towing(i,parent)) return false;
@@ -3898,8 +4222,9 @@ void Host::unlinkCar(int h,float pitch,float heading,float strength,bool spin) {
 	if (h<1 || h>CarSlots || !(linked & (1u<<(h-1)))) return;
 	linked&=~(1u<<(h-1));
 	links[h-1]={};
-	pitch*=DEG_TO_RAD;
-	heading*=DEG_TO_RAD;
+	pitch=remainderf(pitch,360.f)*DEG_TO_RAD;
+	heading=remainderf(heading,360.f)*DEG_TO_RAD;
+	strength=fmaxf(-250.f,fminf(250.f,strength));
 	const float impulse[]={-sinf(heading)*cosf(pitch)*strength,cosf(heading)*cosf(pitch)*strength,
 	                       sinf(pitch)*strength};
 	releaseLinked(h,impulse,spin);
@@ -3933,14 +4258,20 @@ void Host::updateAttachments() {
 			ObjectPose base,pose;
 			if (!parentPose(l.kind,l.parent,base) || !carPose(i+1,pose)) { unlinkCar(i+1); continue; }
 			if (l.trailer) {
-				// The hitch follows the cab. The axle faces the hitch from its last position.
-				const float x=base.pos[0]+l.hitch*base.basis[1][0], y=base.pos[1]+l.hitch*base.basis[1][1];
-				const float dx=x-pose.pos[0], dy=y-pose.pos[1];
+				// CTrailer. Keep the drawbar on the hitch while backing up.
+				// Clamp jackknifing instead of snapping back to the cab heading.
+				const float x=base.pos[0]+l.hitch*base.basis[1][0],y=base.pos[1]+l.hitch*base.basis[1][1];
+				const float dx=x-pose.pos[0],dy=y-pose.pos[1];
 				const float along=dx*base.basis[1][0]+dy*base.basis[1][1];
-				pose.rotate(0,0,along>.01f ? atan2f(-dx,dy)*RAD_TO_DEG : base.heading);
+				const float side=dx*base.basis[0][0]+dy*base.basis[0][1];
+				const float yaw=fabsf(side)<.001f && along<=0 ? 0.f :
+					fminf(75.f,fmaxf(-75.f,atan2f(-side,along)*RAD_TO_DEG));
+				const float lift=carInfo(l.parent).model==525 ? componentOffset(l.parent)*1.2f : 0.f;
+				const float pitch=atan2f(lift,l.drawbar*2)*RAD_TO_DEG;
+				pose.rotate(pitch,0,base.heading+yaw);
 				pose.pos[0]=x-l.drawbar*pose.basis[1][0];
 				pose.pos[1]=y-l.drawbar*pose.basis[1][1];
-				pose.pos[2]=base.pos[2]+l.local.pos[2];
+				pose.pos[2]=base.pos[2]+l.hitch*base.basis[1][2]+l.local.pos[2]+lift*.5f;
 			} else pose.compose(base,l.local);
 			placeLinked(i+1,pose,l.kind==Parent::Car ? l.parent : 0);
 		}
@@ -4493,7 +4824,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 	if (m_host) { advanceObjects(dtMs); advancePendingAnim(dtMs); advanceSocial(dtMs); }
 	advanceRoutes();
 	advanceSequences();
-	if (m_host) { advanceSpots(); advanceEvents(); }
+	if (m_host) { advanceSpots(); advanceEvents(); streetVisits(); }
 	if (m_fade.active()) {
 		auto& f = m_fade;
 		f.elapsed += dtMs < f.duration - f.elapsed ? dtMs : f.duration - f.elapsed;
@@ -5402,10 +5733,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		auto* c=h==1 ? &m_rules.playerCombat : m_host ? m_host->actorCombat(h) : nullptr;
 		if (!c) return 0;
 		c->swimRate=1+int(fminf(speed,4.f)*256+.5f);
-		if (h!=1) {
-			const auto* p=pendingAnim(h);
-			if (p && p->slide.clip.task==0x07E1)
-				m_host->animationCommand(h,0x0393,"Swim_Breast",c->swimScale()/256.f);
+		if (auto* p=pendingAnim(h); p && p->slide.clip.task==0x07E1) {
+			const float rate=c->swimScale()/256.f;
+			swimPose(*p,!rate ? 0 : p->swimState>=3 ? p->swimState : rate>1.5f ? 2 : 1,rate);
 		}
 		return 0;
 	}
@@ -5889,7 +6219,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		case 0x04AD: result = m_host->charInWater(actor); break;
 		case 0x0965: {
 			const auto* p=pendingAnim(actor);
-			result=m_host->charSwimming(actor) || (p && p->slide.clip.task==0x07E1);
+			result=m_host->charSwimming(actor) || (p && p->slide.clip.task==0x07E1 && m_host->charInWater(actor));
 			break;
 		}
 		case 0x09DE: result = m_host->charEnteringCar(actor); break;
@@ -5964,7 +6294,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (op==0x089F) storeGlobalOrLocalInt(valid ? m_host->actorType(h) : -1);
 		else if (op==0x0966) {
 			const auto* p=pendingAnim(h);
-			storeGlobalOrLocalInt(!valid ? 0 : p && p->slide.clip.task==0x07E1 ? 1 : m_host->swimState(h));
+			storeGlobalOrLocalInt(!valid ? 0 : p && p->slide.clip.task==0x07E1 ? p->swimState : m_host->swimState(h));
 		}
 		else {
 			float x,y,z,height=0;
@@ -6049,7 +6379,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		else m_host->setCharPos(h,x,y,z);
 		// SET_CHAR_COORDINATES_DONT_WARP_GANG_NO_OFFSET (09BC) moves only
 		// the actor or occupied vehicle. 0972 also brings active followers.
-		if (op!=0x0972 || (h==1 && m_groups.waiting)) return 0;
+		if (op!=0x0972) return 0;
 		for (const auto& group : m_groups.entries) {
 			if (!group.used || group.leader!=h || !group.size()) continue;
 			const float yaw=m_host->getCharHeading(h)*DEG_TO_RAD;
@@ -6059,7 +6389,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				const int actor=group.members[i];
 				if (actor<=1 || actor==h || !m_host->doesCharExist(actor) ||
 				    m_host->isCharDead(actor) || m_host->charInAnyCar(actor) ||
-				    !world::shareArea(m_host->charArea(actor),m_host->charArea(h)) || !m_host->canWarpFollower(actor)) continue;
+				    !world::shareArea(m_host->charArea(actor),m_host->charArea(h)) || !m_host->canWarpFollower(actor,h==1 && m_groups.waiting)) continue;
 				const float side=(i&1) ? -.8f : .8f, back=.8f*(1+i/2);
 				m_host->setCharPos(actor,x+c*side+s*back,y+s*side-c*back,feet);
 			}
@@ -6232,7 +6562,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,1);
 		if (t.faulted) return 2;
 		const int model=m_host ? m_host->carInfo(m_params[0].i).model : -1;
-		storeGlobalOrLocalInt(model>=400 && model<=611 ? paintjobCounts[model-400] : 0);
+		storeGlobalOrLocalInt(paintCount(model));
 		return 0;
 	}
 	case 0x06D0: // SWITCH_EMERGENCY_SERVICES
@@ -6323,6 +6653,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int h=m_params[0].i;
 		auto* mods=m_host && h>0 && h<=MAX_SCRIPT_CARS ? m_host->carMods(h) : nullptr;
+		if (mods && (op==0x07FF || op==0x07F5 || op==0x0803 || op==0x09FE)) {
+			const auto info=m_host->carInfo(h);
+			if (info.kind!=VehicleInfo::Other || (info.handlingFlags&0x40000)) mods=nullptr;
+		}
 		if (op==0x0803) updateCompareFlag(t,mods && mods->hydraulics());
 		else if (op==0x0A12) {
 			storeGlobalOrLocalInt(mods ? mods->colour3 : -1);
@@ -6330,7 +6664,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		} else if (mods) {
 			switch (op) {
 			case 0x0216: mods->taxiLight=m_params[1].i!=0; break;
-			case 0x07EE: mods->forceSkids=m_params[1].i!=0; break;
+			case 0x07EE:
+				mods->forceSkids=m_params[1].i!=0;
+				break;
 			case 0x07FF:
 				mods->setHydraulics(m_params[1].i!=0);
 				m_host->wakeCar(h);
@@ -6343,11 +6679,13 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				m_host->wakeCar(h);
 				break;
 			case 0x09FE:
+				if (!mods->hydraulics()) break;
 				mods->lower();
 				m_host->wakeCar(h);
 				break;
 			case 0x081D:
 				mods->engineBroken=m_params[1].i!=0;
+				m_host->wakeCar(h);
 				if (mods->engineBroken) m_host->setCarEngineOn(h,false);
 				else if (m_host->isPlayerInCar(h) && !m_host->isCarDead(h)) m_host->setCarEngineOn(h,true);
 				break;
@@ -6371,6 +6709,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (m_host) for (int h=1; h<=MAX_SCRIPT_CARS; ++h)
 			if (auto* mods=m_host->carMods(h)) {
 				const bool restore=op==0x096C && mods->hasSave;
+				if (restore || op==0x096B) m_host->snapshotPaint(h,restore);
 				mods->snapshot(op==0x096C);
 				if (restore) m_host->wakeCar(h);
 			}
@@ -6391,7 +6730,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			return 0;
 		}
 		const int model=upgradeId(m_params[car ? 1 : 0].i);
-		const int slot=model<0 ? -1 : upgrades[model-1000].slot;
+		const int slot=partSlot(model-999);
 		if (op==0x06E6) { storeGlobalOrLocalInt(slot); return 0; }
 		if (op>=0x06E9) {
 			bool loaded=false;
@@ -6401,7 +6740,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				const unsigned mask=1u<<(index%8);
 				if (op==0x06E9) bits|=mask;
 				if (op==0x06EB) bits&=~mask;
-				loaded=(bits & mask)!=0;
+				const int pair=pairedPart(index+1);
+				if (op==0x06EA && (bits & mask) && m_host)
+					loaded=m_host->upgradeReady(index+1) && (!pair || m_host->upgradeReady(pair));
 			}
 			if (op==0x06EA) updateCompareFlag(t,loaded);
 			return 0;
@@ -6409,7 +6750,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (op==0x06E7) storeGlobalOrLocalInt(fitUpgrade(h,model));
 		else if (m_host && slot>=0 && h>0 && h<=MAX_SCRIPT_CARS) {
 			auto* mods=m_host->carMods(h);
-			if (mods && mods->fitted[slot]==model-999) {
+			if (mods && (mods->fitted[slot]==model-999 || pairedPart(mods->fitted[slot])==model-999)) {
 				mods->fitted[slot]=0;
 				if (slot==8) mods->boostTicks=0;
 				if (slot==9) { mods->lower(); m_host->wakeCar(h); }
@@ -6534,7 +6875,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		} else if (isfinite(m_params[1].f)) {
 			const float value=fminf(1,fmaxf(0,m_params[1].f));
 			if (op==0x0742) m_host->planeThrottle(h,value);
-			else m_host->moveComponent(h,value);
+			else {
+				m_host->moveComponent(h,value);
+				m_host->updateAttachments();
+			}
 		}
 		return 0;
 	}
@@ -6643,7 +6987,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x06DD: // SET_TRAIN_CRUISE_SPEED
 		collectParams(t,2);
 		if (t.faulted) return 2;
-		if (m_host) m_host->trainSpeed(m_params[0].i,m_params[1].f,op == 0x06DD);
+		if (m_host && isfinite(m_params[1].f)) m_host->trainSpeed(m_params[0].i,m_params[1].f,op == 0x06DD);
 		return 0;
 	case 0x0995: // UNMARK_ALL_ROAD_NODES_AS_DONT_WANDER
 		wanderMarks={};
@@ -6759,7 +7103,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		} else {
 			if (!isfinite(m_params[1].f) || !isfinite(m_params[2].f)) return 0;
 			fx.pattern=m_params[0].u&3;
-			fx.duration=fx.shakeMs=uint32_t(fmaxf(0,fminf(60000,m_params[1].f)));
+			fx.duration=fx.shakeMs=uint32_t(fmaxf(0,fminf(2147483648.f,m_params[1].f)));
 			fx.amplitude=fmaxf(0,fminf(8,m_params[2].f));
 		}
 		return 0;
@@ -7388,7 +7732,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, random ? 1 : 3);
 		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(m_host ? m_host->createDriver(m_params[0].i, random ? 4 : m_params[1].i,
-		                                                   random ? -1 : m_params[2].i) : 0);
+		                                                   random ? -1 : m_params[2].i, random ? nextRand() : 0, random) : 0);
 		return 0;
 	}
 	case 0x01E9: // GET_NUMBER_OF_PASSENGERS
@@ -7540,7 +7884,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		if (!m_host) return 0;
 		if (op == 0x048B) m_host->setCarRouteSeed(m_params[0].i, m_params[1].i);
-		else if (op == 0x0423) m_host->setCarTraction(m_params[0].i, m_params[1].f);
+		else if (op == 0x0423) {
+			const float factor=m_params[1].f;
+			if (isfinite(factor)) m_host->setCarTraction(m_params[0].i,fminf(8.f,fmaxf(0.f,factor)));
+		}
 		else m_host->setCarForwardSpeed(m_params[0].i, m_params[1].f);
 		return 0;
 	case 0x05F1: // SET_CAR_ESCORT_CAR_LEFT
@@ -7598,11 +7945,15 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (op == 0x04E1) m_host->openCarDoor(m_params[0].i, 1);
 		else for (int d = 0; d < 6; ++d) m_host->setDoorRatio(m_params[0].i, d, 0.f);
 		return 0;
-	case 0x095E: // CONTROL_CAR_DOOR (angle only, no independent latch simulation)
+	case 0x095E: // CONTROL_CAR_DOOR
 	case 0x08A6: // OPEN_CAR_DOOR_A_BIT
 		collectParams(t, op == 0x095E ? 4 : 3);
 		if (t.faulted) return 2;
-		if (m_host) m_host->setDoorRatio(m_params[0].i, m_params[1].i, m_params[op == 0x095E ? 3 : 2].f);
+		if (m_host && op==0x095E) {
+			const int state=m_params[2].i;
+			if (unsigned(state)<=4 && isfinite(m_params[3].f))
+				m_host->controlDoor(m_params[0].i,m_params[1].i,state,m_params[3].f);
+		} else if (m_host) m_host->setDoorRatio(m_params[0].i,m_params[1].i,m_params[2].f);
 		return 0;
 	case 0x08A7: // IS_CAR_DOOR_FULLY_OPEN
 	case 0x09BB: // IS_CAR_DOOR_DAMAGED
@@ -8239,7 +8590,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		else if (op==0x0969) updateCompareFlag(t,(car.modelFlags & 8)!=0);
 		else if (op==0x096E) updateCompareFlag(t,(car.handlingFlags & 0x02000000)!=0);
 		else if (op==0x096F) updateCompareFlag(t,(car.handlingFlags & 0x04000000)!=0);
-		else if (op == 0x020D) updateCompareFlag(t, car.upZ > 0.5f);
+		else if (op == 0x020D) {
+			// A pose is also available immediately after SET_CAR_ROLL.
+			ObjectPose pose{};
+			if (m_host && m_host->carPose(m_params[0].i,pose)) {
+				const auto& up=pose.basis[2];
+				updateCompareFlag(t,up[2]>0 && 3*up[2]*up[2]>up[0]*up[0]+up[1]*up[1]);
+			} else updateCompareFlag(t,car.upZ>.5f);
+		}
 		else if (op == 0x0495) updateCompareFlag(t, car.burning || (m_params[0].i>0 && effects.attached(-m_params[0].i)));
 		else if (op == 0x03F3) {
 			m_params[0].i = car.primary;
@@ -8518,15 +8876,21 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		} else if (op==0x083F) storeGlobalOrLocalFloat(valid ? p.basis[2][2] : 0);
 		else if (op==0x077D) {
 			const auto& f=p.basis[1];
-			storeGlobalOrLocalFloat(valid ? atan2f(f[2],sqrtf(f[0]*f[0]+f[1]*f[1]))*RAD_TO_DEG : 0);
+			const float horizontal=f[0]*f[0]+f[1]*f[1];
+			const float pitch=!valid ? 0 : horizontal<1.e-10f ? (f[2]<0 ? -90.f : 90.f) :
+				atan2f(f[2],sqrtf(horizontal))*RAD_TO_DEG;
+			storeGlobalOrLocalFloat(pitch);
 		} else {
 			auto& r=p.basis[0];
 			auto& u=p.basis[2];
-			const float roll=valid ? atan2f(-r[2],u[2]) : 0;
+			// At vertical pitch the two Z projections vanish. Use world X
+			// as the roll reference so repeated commands remain absolute.
+			const float roll=!valid ? 0 : r[2]*r[2]+u[2]*u[2]<1.e-10f ?
+				atan2f(p.basis[1][2]*r[1],r[0]) : atan2f(-r[2],u[2]);
 			if (op==0x06BE) storeGlobalOrLocalFloat(roll*RAD_TO_DEG);
 			else if (valid && isfinite(m_params[1].f)) {
 				// Rotate about the existing forward axis, preserving pitch and heading.
-				const float delta=m_params[1].f*DEG_TO_RAD-roll;
+				const float delta=remainderf(m_params[1].f,360.f)*DEG_TO_RAD-roll;
 				const float cs=cosf(delta), sn=sinf(delta);
 				for (int j=0;j<3;++j) {
 					const float old=r[j];
@@ -8597,13 +8961,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			case 0x02FA:
 				if ((unsigned)m_params[0].i <= 45) {
 					g.type = (uint8_t)m_params[0].i;
+					g.target = 0;
 					g.door = Garage::Auto;
 				}
 				break;
 			case 0x0360: g.door = Garage::Open; break;
 			case 0x0361: g.door = Garage::Closed; break;
-			case 0x03B0: match |= g.open(garages->noSprays); break;
-			case 0x03B1: match |= !g.open(garages->noSprays); break;
+			case 0x03B0: match |= g.lift == Garage::Travel; break;
+			case 0x03B1: match |= g.lift == 0; break;
 			case 0x093A: g.free = m_params[0].i != 0; break;
 			}
 		}
@@ -9038,7 +9403,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int h=m_params[0].i;
 		int n=0;
-		if (h>0 && m_host && m_host->doesCharExist(h)) {
+		if (h>0 && m_host && m_host->doesCharExist(h) && !m_host->isCharDead(h)) {
 			for (const auto& group : m_groups.entries) {
 				if (!group.used || group.leader!=h) continue;
 				for (int member : group.members)
@@ -9351,6 +9716,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const auto attacker = (op & 1) ? Parent::Car : Parent::Char;
 		// HasCharBeenDamagedByChar also accepts the actor's current vehicle.
 		updateCompareFlag(t, op == 0x051A ? damage.byChar(m_params[0].i,m_params[1].i,m_host)
+		                                  : op == 0x051D ? damage.byCar(m_params[0].i,m_params[1].i,m_host)
 		                                  : damage.matches(victim,m_params[0].i,attacker,m_params[1].i));
 		return 0;
 	}
@@ -9440,6 +9806,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		auto* o = m_host ? m_host->objects.get(m_params[0].i) : nullptr;
 		if (o && o->health) {
+			if (particles::enabled && (o->area==13 || o->area==m_host->objectArea()))
+				effects.fragments(o->pos,m_host->objectArea(),m_params[1].i);
 			o->setHealth(0);
 			o->dirty = true;
 			o->dynamic = false;
@@ -9610,11 +9978,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,4);
 		if (t.faulted) return 2;
 		auto* o = m_host ? m_host->objects.get(m_params[0].i) : nullptr;
-		if (!o || o->parent != Parent::None) return 0;
-		for (int i=0; i<3; ++i) if (!isfinite(m_params[i+1].f)) return 0;
-		for (int i=0; i<3; ++i)
-			o->angular[i] = (op == 0x05A1 ? o->angular[i] : 0) + m_params[i+1].f;
-		if (o->angular[0] || o->angular[1] || o->angular[2]) o->dynamic = true;
+		if (o) o->setMotion(true,op==0x05A1,m_params[1].f,m_params[2].f,m_params[3].f);
 		return 0;
 	}
 	case 0x034D: // ROTATE_OBJECT
@@ -9680,16 +10044,21 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const bool heli = op <= 0x078B;
 		const bool create = (op==0x0788 && m_params[1].i) || (op==0x0797 && isfinite(m_params[1].f));
 		auto* r = m_host ? m_host->hoist(heli ? Parent::Car : Parent::Object,m_params[0].i,create) : nullptr;
+		if (r && create && heli) r->manual=false;
 		if (op==0x078B || op==0x0798) {
 			const bool held = r && m_host->hasLoad(*r);
 			// The two commands swap the character and vehicle outputs.
-			m_params[heli ? 0 : 1].i = -1;
+			m_params[heli ? 0 : 1].i = held && r->load==Parent::Char ? r->handle : -1;
 			m_params[heli ? 1 : 0].i = held && r->load == Parent::Car ? r->handle : -1;
 			m_params[2].i = held && r->load == Parent::Object ? r->handle : -1;
 			storeParams(t,3);
 		} else if (op==0x0796) storeGlobalOrLocalFloat(r ? r->length : 0);
 		else if (r && op==0x0797) {
-			if (create) r->length = fmaxf(0,fminf(64,m_params[1].f));
+			if (create) {
+				r->length=fmaxf(0,fminf(64,m_params[1].f));
+				r->advance(1);
+				m_host->updateAttachments();
+			}
 		} else if (r && !create) {
 			m_host->drop(*r);
 			if (op==0x0788) *r = {};
@@ -9963,11 +10332,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		} else if (o && op == 0x0453) {
 			contacts::recent.forgetObject(m_params[0].i);
 			o->rotate(x, y, z);
-		} else if (o) {
-			o->dynamic = true;
-			for (int i = 0; i < 3; ++i)
-				o->velocity[i] = (op == 0x038C ? o->velocity[i] : 0) + m_params[i+1].f;
-		}
+		} else if (o && !t.faulted) o->setMotion(false,op==0x038C,x,y,z);
 		return 0;
 	}
 	case 0x08FF: // HAS_OBJECT_BEEN_DAMAGED_BY_WEAPON
@@ -10011,7 +10376,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			o->locked=value!=0;
 			o->stopTurning();
 			break;
-		case 0x0392: o->uprooted=o->dynamic=value!=0; break;
+		case 0x0392: o->setDynamic(value!=0); break;
 		case 0x04D9: o->record = value != 0; o->collided = false; break;
 		case 0x07F7: o->breakable = value != 0; break;
 		case 0x0875: o->rules.set(EntityRules::OnlyPlayer, value ? EntityRules::OnlyPlayer : 0); break;
@@ -10034,17 +10399,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	}
 	case 0x07F0: // HAS_OBJECT_OF_TYPE_BEEN_SMASHED
-		collectParams(t, 5);
-		if (t.faulted) return 2;
-		updateCompareFlag(t, m_host && m_params[3].f >= 0.f &&
-			m_host->objects.closest(m_params[4].i, m_params[0].f, m_params[1].f, m_params[2].f,
-			                        m_params[3].f, m_host->objectArea(), true));
-		return 0;
 	case 0x0716: { // IS_CLOSEST_OBJECT_OF_TYPE_SMASHED_OR_DAMAGED
-		collectParams(t, 7);
-		const auto* o = m_host ? m_host->objects.closest(m_params[4].i, m_params[0].f, m_params[1].f,
-			m_params[2].f, m_params[3].f, m_host->objectArea()) : nullptr;
-		updateCompareFlag(t, o && ((!o->health && m_params[5].i) || (o->damaged && m_params[6].i)));
+		const bool any=op==0x07F0;
+		collectParams(t,any ? 5 : 7);
+		if (t.faulted) return 2;
+		const int mask=((any || m_params[5].i) ? Host::Smashed : 0) |
+		               ((!any && m_params[6].i) ? Host::Damaged : 0);
+		updateCompareFlag(t,mask && m_host && (mask & m_host->objectState(m_params[4].i,
+			m_params[0].f,m_params[1].f,m_params[2].f,m_params[3].f,any)));
 		return 0;
 	}
 	case 0x0176: { // GET_OBJECT_HEADING handle -> deg
@@ -10131,6 +10493,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x07C9: { // TASK_COMPLEX_PICKUP_OBJECT
 		collectParams(t,op == 0x06E2 ? 4 : 2);
 		if (t.faulted) return 2;
+		if (op==0x06E2 && !isfinite(m_params[3].f)) return 0;
 		Task task{};
 		task.op = op;
 		task.args[0] = m_params[1];
@@ -11032,17 +11395,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (op==0x075E) readTextLabel(t,name,sizeof name);
 		else m_prices=nullptr;
 		if (t.faulted) return 2;
-		m_shop=nullptr;
 		memset(m_shopName,0,sizeof m_shopName);
-		if (name[0]) {
-			char lower[12];
-			copyLowerName(lower,name);
-			for (const auto& shop : shops) if (!strcmp(lower,shop.name)) {
-				m_shop=&shop;
-				memcpy(m_shopName,name,sizeof name);
-				break;
-			}
-		}
+		m_shop=shopByName(name);
+		if (m_shop) memcpy(m_shopName,name,sizeof name);
 		return 0;
 	}
 	case 0x075F: // GET_NUMBER_OF_ITEMS_IN_SHOP
@@ -11052,7 +11407,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,1);
 		if (t.faulted) return 2;
 		const unsigned i=m_params[0].u;
-		storeGlobalOrLocalInt(m_shop && i<m_shop->count ? int32_t(shopItems[shopStock[m_shop->start+i]].id) : -1);
+		const auto* item=stockAt(m_shop,i);
+		storeGlobalOrLocalInt(item ? int32_t(item->id) : -1);
 		return 0;
 	}
 	case 0x0942: { // HAS_PLAYER_BOUGHT_ITEM
@@ -11081,7 +11437,22 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		} else if (op==0x0761) storeGlobalOrLocalInt(item ? priceOf(*item) : 0);
 		else {
 			const int flag=m_params[1].i;
-			storeGlobalOrLocalInt(!item ? 0 : flag==0 ? item->extra : flag==1 ? int32_t(item->model) : 0);
+			int value=0;
+			// CShopping::GetExtraInfo reads the two ItemPrice union fields.
+			// Unused fields are zero. Meal calories belong to the stat modifiers.
+			if (item && (flag==0 || flag==1)) switch (item->kind) {
+			case ShopItem::Wear: case ShopItem::Hair:
+				value=flag ? item->extra : int32_t(item->model);
+				break;
+			case ShopItem::Tattoo:
+				value=flag ? int32_t(item->model) : item->extra;
+				break;
+			case ShopItem::Inventory: case ShopItem::Armour:
+				if (!flag) value=item->extra;
+				break;
+			default: break;
+			}
+			storeGlobalOrLocalInt(value);
 		}
 		return t.faulted ? 2 : 0;
 	}
@@ -11176,13 +11547,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				if (op==0x09DB) p->columns[i].width=v<0 ? 0 : v>640 ? 640 : v;
 			}
 		} else if (p->valid(i)) {
-			const auto bit=uint64_t(1)<<i;
-			if (op==0x08D9) {
-				if (v) p->disabled &= ~bit;
-				else p->disabled |= bit;
-				p->refresh();
-			} else if (v) p->highlight |= bit;
-			else p->highlight &= ~bit;
+			const auto bit=uint64_t(1)<<(i&63);
+			auto& mask=op==0x08D9 ? (i<64 ? p->disabled : p->disabledHigh)
+			                       : (i<64 ? p->highlight : p->highlightHigh);
+			if (op==0x08D9 ? !v : v!=0) mask|=bit;
+			else mask&=~bit;
+			if (op==0x08D9) p->refresh();
 		}
 		return 0;
 	}
@@ -11274,6 +11644,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		int h = 0;
 		for (int i=0;i<5;++i) if (!isfinite(m_params[i].f)) { storeGlobalOrLocalInt(0); return 0; }
+		auto* s=sequence(m_params[5].i);
+		if (m_params[5].i>0 && (!s || !s->closed)) { storeGlobalOrLocalInt(0); return 0; }
 		for (auto& a : m_spots) {
 			if (a.used) continue;
 			a = {};
@@ -11289,7 +11661,6 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			if (a.heading<0) a.heading+=360.f;
 			// FOODBRAINS passes 360 in parameter five. It is not a distance.
 			a.radius=1.f;
-			auto* s = sequence(m_params[5].i);
 			if (s && s->closed) { a.seq = s; ++s->parents; }
 			h = (int)(&a-m_spots)+1;
 			break;
@@ -11310,12 +11681,29 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, 4);
 		if (t.faulted) return 2;
 		auto* a = spot(m_params[2].i);
+		const int command=m_params[3].i;
+		uint8_t first=0;
+		bool activity=false;
+		if (a && command>0) {
+			if (a->seq) {
+				while (first<a->seq->count && a->seq->tasks[first].op!=command) ++first;
+				if (first==a->seq->count) a=nullptr;
+			} else if (command==0x05C7 || command==0x06B0) activity=true;
+			else a=nullptr;
+		}
 		int actor = 0;
 		const unsigned type = m_params[0].u;
 		if (m_host && a && !a->actor && a->area == m_host->objectArea() &&
 		    (!a->types || (type < 32 && (a->types & (1u << type))))) {
 			actor = m_host->createChar(type, m_params[1].i, a->x, a->y, a->z);
-			if (actor > 0 && !useAttractor(actor,*a,true)) { m_host->deleteChar(actor); actor = 0; }
+			if (actor>0 && useAttractor(actor,*a,true)) {
+				a->first=first;
+				if (activity) { a->action=command; a->duration=-1; }
+				m_host->setCharHeading(actor,a->heading);
+			} else {
+				if (actor>0) m_host->deleteChar(actor);
+				actor=0;
+			}
 		}
 		storeGlobalOrLocalInt(actor);
 		return 0;
@@ -11323,7 +11711,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0642: { // IS_CHAR_AT_SCRIPTED_ATTRACTOR
 		collectParams(t, 2);
 		const auto* a = spot(m_params[1].i);
-		updateCompareFlag(t, !t.faulted && a && atSpot(m_params[0].i,*a));
+		if (t.faulted) return 2;
+		updateCompareFlag(t, a && atSpot(m_params[0].i,*a));
 		return 0;
 	}
 	case 0x07D3: // REGISTER_SCRIPT_BRAIN_FOR_CODE_USE
@@ -11716,7 +12105,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0920: // CAMERA_SET_VECTOR_TRACK
 	case 0x0936: { // CAMERA_SET_VECTOR_MOVE
 		collectParams(t, 8);
-		m_camera.remaining = 0;
+		if (t.faulted) return 2;
+		for (int i=0;i<6;++i) if (!isfinite(m_params[i].f)) return 0;
 		auto& channel = op == 0x0920 ? m_camera.track : m_camera.move;
 		for (int i = 0; i < 3; ++i) {
 			channel.from[i] = m_params[i].f;
@@ -11727,9 +12117,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x0922: { // CAMERA_SET_LERP_FOV
 		collectParams(t, 4);
-		m_camera.remaining = 0;
+		if (t.faulted) return 2;
+		if (!isfinite(m_params[0].f) || !isfinite(m_params[1].f)) return 0;
 		auto& zoom = m_camera.zoom;
-		auto fov = [](float v) { return fminf(110.f, fmaxf(20.f, v)); };
+		auto fov = [](float v) { return fminf(170.f, fmaxf(1.f, v)); };
 		zoom.from[0] = fov(m_params[0].f);
 		zoom.to[0] = fov(m_params[1].f);
 		zoom.start(m_params[2].i, m_params[3].i != 0);
@@ -11766,6 +12157,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			refreshCamera();
 			view = m_host ? m_host->gameCamera() : CameraView{};
 			m_camera.apply(view);
+			if (m_host && m_rules.presentation.fixedCollision && !m_camera.rig.active() &&
+			    (m_camera.positioned || m_camera.move.enabled || m_host->garageCamera()))
+				m_host->clipCamera(view);
 		}
 		if (op == 0x0801) storeGlobalOrLocalFloat(view.fov);
 		else {

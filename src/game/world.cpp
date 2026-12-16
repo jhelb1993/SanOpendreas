@@ -1,4 +1,7 @@
 #include "game/world.h"
+#include "game/road_props.h"
+#include "backend/prop_motion.h"
+#include "backend/math.h"
 #include "game/scm_events.h"
 #include "game/scene_search.h"
 #include "game/scm_ipl.h"
@@ -69,7 +72,7 @@ struct ModelLite {
 };
 static_assert(sizeof(ModelLite) == 8);
 
-enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8, SPRAY_DOOR = 16, TERMINAL = 32, FRONT = 64 };
+enum : uint8_t { DETAIL_WIRES = 1, DETAIL_CLUTTER = 2, DETAIL_POLES = 4, SURFACE = 8, GARAGE_DOOR = 16, TERMINAL = 32, FRONT = 64 };
 
 static bool starts(const char* name, const char* prefix) {
 	return strncmp(name, prefix, strlen(prefix)) == 0;
@@ -78,12 +81,18 @@ static bool starts(const char* name, const char* prefix) {
 static uint8_t detailKind(const char* name) {
 	if (!strcmp(name, "airport_int2")) return TERMINAL;
 	if (!strcmp(name, "airport_front")) return FRONT;
-	// Stock type-5 IPL entrances. Shared door models are matched by position at runtime.
+	// Stock IPL garage shutters. Shared door models are matched by position at runtime.
 	static const char* const doors[] = {
 		"vgsespdr01", "vgwspry1", "spraydoor_law2", "lawnspraydoor1", "laespraydoor1",
-		"cxf_spraydoor1", "ce_spraydoor1", "modshopdoor1_sfs", "sprayshpdr2_sfse", "spdr_sfw"
+		"cxf_spraydoor1", "ce_spraydoor1", "modshopdoor1_sfs", "sprayshpdr2_sfse", "spdr_sfw",
+		"cjgaragedoor", "cmdgrgdoor_lvs", "vgsesvehse1", "vgswsvehse1", "vgwsavehsedor", "vgswsvehse04", "burg_lkupdoor", "bombdoor_las",
+		"ce_safedoor01", "cn2_savgardr1_", "cn2_savgardr2_", "ghostgardoor", "burbdoor",
+		"burbdoor2", "bombdoor02", "pier69gdr", "michdr", "savehousegdoor_sfs",
+		"modshopdoor_sfse", "burgalrydoor_sfs", "sfse_hub_grgdoor02", "hbgdsfs",
+		"garagdoor1_lawn", "lckupgrgdoor_lvs", "vgwbom1", "vgwbom2", "modlas2", "santagard_law2", "mul_las",
+		"modlas", "lascarl", "jud_lan", "count_ammundoor", "fdorsfe", "sav1sfe", "tbnsfs", "sav1sfw"
 	};
-	for (auto door : doors) if (!strcasecmp(name, door)) return SPRAY_DOOR;
+	for (auto door : doors) if (!strcasecmp(name, door)) return GARAGE_DOOR;
 	if ((strstr(name, "road") || strstr(name, "landhub") || strstr(name, "freeway") ||
 	     strstr(name, "highway") || strstr(name, "bridg") || strstr(name, "pavement")) &&
 	    !strstr(name, "alpha") && !strstr(name, "sign")) return SURFACE;
@@ -252,6 +261,10 @@ const Stats& stats() { return s_stats; }
 // The SCM table uses negative name indices. Resolve once while the loading
 // job has the DWLD names in scratch, without retaining names during play.
 static uint16_t s_scriptModels[512];
+static uint16_t s_lightModels[6];
+static constexpr const char* lightNames[]={
+	"mtraffic1","mtraffic2","trafficlight1","cj_traffic_light4","cj_traffic_light5","cj_traffic_light3"
+};
 struct ScriptNames {
 	char names[512][25];
 	uint16_t buckets[1024];
@@ -411,15 +424,28 @@ int scriptModel(int model) {
 
 static void invalidateGeometry();
 static bool s_movingGates;
+static const scm::Garage* shutter(const Instance& in) {
+	if (!(s_models[in.model].detail & GARAGE_DOOR)) return nullptr;
+	const auto& bays=scm_host::garages();
+	// Temple's IPL spans the entire building. Its shutter is closer to
+	// the neighbouring spray shop than to its own building centre.
+	if (abs((in.pos[0]>>9)-8331)<12 && abs((in.pos[1]>>9)+8207)<12)
+		for (int i=0;i<bays.count;++i) if (bays.entries[i].named("BODLAWN")) return &bays.entries[i];
+	return bays.doorAt(in.pos[0] >> 9,in.pos[1] >> 9,in.pos[2] >> 9);
+}
 static bool replacedGate(const Instance& in) {
 	if (s_movingGates && (in.model==s_scriptModels[24] || in.model==s_scriptModels[25])) return true;
-	return (s_models[in.model].detail & SPRAY_DOOR) &&
-	       scm_host::garages().openDoorAt(in.pos[0] >> 9, in.pos[1] >> 9, in.pos[2] >> 9);
+	const auto* g=shutter(in);
+	return g && g->lift >= scm::Garage::Travel*3/4;
 }
 
 void syncObjects() {
 	const bool gates=scm_host::vm().events.pairThread>=0;
-	const bool doorsChanged = scm_host::garages().updateDoors((int)(player::g.x * 8), (int)(player::g.y * 8));
+	static uint64_t clear, doors;
+	const auto& bays=scm_host::garages();
+	const bool doorsChanged = clear!=bays.clear || doors!=bays.doors;
+	clear=bays.clear;
+	doors=bays.doors;
 	if (doorsChanged || gates!=s_movingGates) {
 		s_movingGates=gates;
 		invalidateGeometry();
@@ -1971,9 +1997,216 @@ struct PlacementEdit {
 static PlacementEdit s_edits[16];
 static unsigned s_editCount;
 
+// CObject::ObjectDamage. Bind DWLD indices once, without widening ModelLite.
+struct PropType { uint16_t model, limit; };
+static PropType s_propTypes[72];
+static unsigned s_propCount;
+static roadprops::Fallen s_fallen[16];
+static unsigned s_fallenCount;
+static uint32_t s_fallenMask;
+
+static const roadprops::Fallen* fallen(const Instance& in) {
+	if (!(s_fallenMask & (1u << (in.model & 31))) || in.area) return nullptr;
+	for (unsigned i=0;i<s_fallenCount;++i)
+		if (s_fallen[i].matches(in.model,in.pos)) return &s_fallen[i];
+	return nullptr;
+}
+
+// Loose IPL props borrow one of eight simulated bodies. The placement
+// remains the lookup key for rendering, collision and script queries.
+struct LooseProp {
+	int32_t pos[3], velocity[3]; // foot in Q12, speed in Q8
+	int32_t floor;
+	uint16_t angle;
+	int16_t spin;
+};
+static LooseProp s_looseProps[8];
+static uint8_t s_looseMask;
+
+static void releaseMotion(roadprops::Fallen& f) {
+	if (f.motion) s_looseMask &= ~(1u<<(f.motion-1));
+	f.motion=0;
+}
+
+static void launch(roadprops::Fallen& f,const col::Near& n,const roadprops::Impact& hit) {
+	const unsigned free=~s_looseMask & 255;
+	if (!free) return;
+	const int slot=__builtin_ctz(free);
+	s_looseMask|=1u<<slot;
+	f.motion=slot+1;
+	auto& b=s_looseProps[slot];
+	b={};
+	b.pos[0]=n.pos[0]; b.pos[1]=n.pos[1];
+	b.floor=b.pos[2]=n.lo[2]*32+64;
+	const int speed=std::min(2560,int(math_backend::squareRoot64(
+		int64_t(hit.vx)*hit.vx+int64_t(hit.vy)*hit.vy))*2);
+	b.velocity[0]=(speed*f.x)>>12;
+	b.velocity[1]=(speed*f.y)>>12;
+	b.velocity[2]=384+speed/3;
+	b.spin=240+speed/4;
+}
+
+#ifdef GTASADS_PROPTEST
+bool loosePropMoved() {
+	for (unsigned i=0;i<s_fallenCount;++i) if (s_fallen[i].motion) {
+		const auto& b=s_looseProps[s_fallen[i].motion-1];
+		if (b.angle && b.pos[2]>b.floor+256) return true;
+	}
+	return false;
+}
+#endif
+
+void stepProps(unsigned steps) {
+	if (!s_looseMask || !steps || s_area) return;
+	steps=std::min(steps,6u);
+	const auto now=timing::vblanks();
+	for (unsigned i=0;i<s_fallenCount;++i) {
+		auto& f=s_fallen[i];
+		if (!f.motion) continue;
+		if (now-f.start>=180) { releaseMotion(f); continue; }
+		auto& b=s_looseProps[f.motion-1];
+		if (!b.spin) continue;
+		b.angle+=b.spin*steps;
+		const int32_t from[]={b.pos[0]>>5,b.pos[1]>>5,b.pos[2]>>5};
+		propIntegrate(b.pos,b.velocity,steps);
+		const int32_t to[]={b.pos[0]>>5,b.pos[1]>>5,b.pos[2]>>5};
+		col::HitCu h;
+		if (col::castSegmentCu(from,to,h)) {
+			for (int j=0;j<3;++j) b.pos[j]=h.p[j]*32+(h.n[j]>>6);
+			if (h.n[2]>2662) b.floor=b.pos[2];
+		} else {
+			// The prop can leave the local COL window before it disappears.
+			if (b.pos[2]>b.floor || b.velocity[2]>=0) continue;
+			b.pos[2]=b.floor;
+			h.n[0]=h.n[1]=0; h.n[2]=4096;
+		}
+		propBounce(b.velocity,h.n,h.n[2]>2662 ? 3328 : 3776);
+		b.spin=b.spin*3/4;
+		if (h.n[2]>2662 && abs(b.velocity[0])+abs(b.velocity[1])+abs(b.velocity[2])<64) {
+			b.spin=0;
+			b.angle=(b.angle+4096)&~8191;
+		}
+	}
+}
+
+static void clearDistantProps(int x, int y) {
+	for (unsigned i=0; i<s_fallenCount;) {
+		const auto& f=s_fallen[i];
+		if (abs((f.pos[0]>>12)-x)<128 && abs((f.pos[1]>>12)-y)<128) { ++i; continue; }
+		releaseMotion(s_fallen[i]);
+		s_fallen[i]=s_fallen[--s_fallenCount];
+		col::invalidateObjects();
+	}
+	s_fallenMask=0;
+	for (unsigned i=0;i<s_fallenCount;++i) s_fallenMask |= 1u << (s_fallen[i].model & 31);
+}
+
+bool uproot(const col::Near& n, roadprops::Impact& hit, int dx, int dy, int dz) {
+	if (s_area || s_fallenCount==std::size(s_fallen) || (!dx && !dy)) return false;
+	unsigned i=0;
+	while (i<s_propCount && s_propTypes[i].model<n.model) ++i;
+	if (i==s_propCount || s_propTypes[i].model!=n.model) return false;
+	const int limit=s_propTypes[i].limit;
+	const int depth=math_backend::squareRoot32(dx*dx+dy*dy+dz*dz);
+	if (!hit.breaks(limit,dx,dy,depth)) return false;
+	for (unsigned j=0;j<s_editCount;++j)
+		if (s_edits[j].current==n.model && !memcmp(s_edits[j].pos,n.pos,sizeof n.pos)) return false;
+	for (unsigned j=0;j<s_fallenCount;++j)
+		if (s_fallen[j].matches(n.model,n.pos)) return true;
+	auto& f=s_fallen[s_fallenCount++];
+	memcpy(f.pos,n.pos,sizeof f.pos);
+	f.model=n.model;
+	f.start=timing::vblanks();
+	f.motion=0;
+	const int speed=math_backend::squareRoot64(int64_t(hit.vx)*hit.vx+int64_t(hit.vy)*hit.vy);
+	f.x=math_backend::divide32(hit.vx*4096,speed);
+	f.y=math_backend::divide32(hit.vy*4096,speed);
+	// Lamp meshes often have their origin over the roadway. The upright
+	// support box locates the actual foot, several metres to the side.
+	f.pivot[0]=f.pivot[1]=0;
+	f.pivot[2]=(n.pos[2]>>5)-n.lo[2];
+	const auto* boxes=col::internal::view(n.c).box;
+	int tallest=0;
+	for (unsigned k=0;k<n.c->numBoxes;++k) {
+		const auto& b=boxes[k];
+		const int height=b.max[2]-b.min[2];
+		if (height<=tallest) continue;
+		tallest=height;
+		for (int j=0;j<2;++j)
+			f.pivot[j]=-((n.r[j]*(b.min[0]+b.max[0])+n.r[j+3]*(b.min[1]+b.max[1]))>>13);
+	}
+	if (limit==100) launch(f,n,hit);
+	s_fallenMask |= 1u << (n.model & 31);
+	hit.resistance=std::max(hit.resistance,limit);
+	return true;
+}
+
+static void tiltProp(Instance& in, const roadprops::Fallen& f, unsigned age) {
+	const int t=std::min(age,36u);
+	const auto* body=f.motion ? &s_looseProps[f.motion-1] : nullptr;
+	const int angle=body ? body->angle : 8192*t*(t+12)/(36*48);
+	const int cs=cosLerp(angle), sn=sinLerp(angle);
+	for (int i=0;i<9;i+=3) {
+		int x=in.m[i], y=-in.m[i+2], z=in.m[i+1];
+		f.rotate(x,y,z,cs,sn);
+		in.m[i]=x; in.m[i+1]=z; in.m[i+2]=-y;
+	}
+	if (body) {
+		in.pos[0]=body->pos[0]; in.pos[1]=body->pos[1];
+		in.pos[2]=body->pos[2]+f.pivot[2]*32;
+		return;
+	}
+	int x=f.pivot[0],y=f.pivot[1],z=f.pivot[2];
+	f.rotate(x,y,z,cs,sn);
+	in.pos[0]+=(x-f.pivot[0])*32;
+	in.pos[1]+=(y-f.pivot[1])*32;
+	in.pos[2]+=(z-f.pivot[2])*32;
+}
+
+
+
 // CStreamedScripts object brains. Copy the placement, never retain a sector
 // pointer across streaming updates. Use 1/128 m to square the 70 m range
 // in 32 bits. Prefer the nearest owner within its own activation radius.
+// CPedAttractorManager. Look up only loaded, visible placements. The caller
+// copies the pose because sector pages can be released on the next tick.
+int streetFurniture(int model,int task,float x,float y,float z,float radius,Instance& out) {
+	if (!ready() || !(radius>0)) return 0;
+	static constexpr int ids[]={1256,1280,1368,2942,2943,3067};
+	// These IDE IDs are immutable for the lifetime of the world. Some share
+	// a slot in positiveModel's direct-mapped cache, so resolve them once.
+	static int cached[6];
+	static bool indexed=false;
+	if (!indexed) {
+		for (int i=0;i<6;++i) cached[i]=scriptModel(ids[i]);
+		indexed=true;
+	}
+	int indices[6],models[6],n=0;
+	const int requested=model ? scriptModel(model) : -1;
+	if (model && requested<0) return 0;
+	for (int i=0;i<6;++i) {
+		const int id=ids[i],index=cached[i];
+		if (task && task!=(id<2900 ? 0x06B0 : 0x05C7)) continue;
+		if (index<0 || (model && index!=requested)) continue;
+		const int slot=s_models[index].slotIndex();
+		if (slot==NONE || s_slots[slot].state!=SLOT_READY) continue;
+		indices[n]=index; models[n++]=id;
+	}
+	if (!n) return 0;
+	float best=radius*radius;
+	int found=0;
+	for (const auto& sc:s_sectors) if (sc.used) for (int i=0;i<sc.count;++i) {
+		const auto& in=sc.inst[i];
+		int k=0;
+		while (k<n && in.model!=indices[k]) ++k;
+		if (k==n || !visibleInArea(in.area,s_area) || !collisionEnabled(in)) continue;
+		const float dx=in.pos[0]/4096.f-x,dy=in.pos[1]/4096.f-y,dz=in.pos[2]/4096.f-z;
+		const float d=dx*dx+dy*dy+dz*dz;
+		if (d<=best) { best=d; out=in; found=models[k]; }
+	}
+	return found;
+}
+
 int nearbyMapShop(float x, float y, float z, Instance& out, const scm::WorldEvents& events) {
 	if (!ready()) return 0;
 	const int px=int(x*128), py=int(y*128), pz=int(z*128);
@@ -2004,6 +2237,7 @@ int nearbyMapShop(float x, float y, float z, Instance& out, const scm::WorldEven
 }
 
 static bool placementEnabled(const Instance& in) {
+	if (fallen(in)) return false;
 	for (unsigned i=0;i<s_editCount;++i) {
 		const auto& e=s_edits[i];
 		if (e.disabled && e.current==in.model && e.matches(in)) return false;
@@ -2011,8 +2245,64 @@ static bool placementEnabled(const Instance& in) {
 	return true;
 }
 
+// CTheScripts object queries. Fallen placements survive a sector reload.
+// 0716 must also consider intact placements closer than a damaged script prop.
+int mapObjectState(int model,float x,float y,float z,float best,bool smashedOnly,int state) {
+	if (!ready() || (!state && !s_fallenCount)) return state;
+	const int id=scriptModel(model);
+	if (id<0) return state;
+	auto distance=[&](const int32_t* pos) {
+		const float dx=x-pos[0]/4096.f,dy=y-pos[1]/4096.f,dz=z-pos[2]/4096.f;
+		return dx*dx+dy*dy+dz*dz;
+	};
+	if (!s_area) for (unsigned i=0;i<s_fallenCount;++i) {
+		const auto& f=s_fallen[i];
+		if (f.model!=id) continue;
+		const float d=distance(f.pos);
+		if (d<=best) {
+			state=scm::Host::Smashed | scm::Host::Damaged;
+			best=d;
+		}
+	}
+	if (smashedOnly || !state || best==0) return state;
+	for (const auto& sc:s_sectors) if (sc.used) for (int i=0;i<sc.count;++i) {
+		const auto& in=sc.inst[i];
+		if (in.model==id && !(in.lodSwitch&0x8000) && visibleInArea(in.area,s_area) &&
+		    distance(in.pos)<best && !replacedGate(in) && placementEnabled(in)) return 0;
+	}
+	return state;
+}
+
 bool collisionEnabled(const Instance& in) {
 	return !replacedGate(in) && placementEnabled(in);
+}
+
+// CTrafficLights: local offsets to the signal heads, in eighths of a metre.
+// Use the currently streamed IPLs, including poles whose meshes are pending.
+int roadLights(RoadLight* lights,int capacity,float x,float y,float z) {
+	if (!ready() || s_area || capacity<=0) return 0;
+	static constexpr int8_t arm[]={-57,-88,-24,-26,1,-2};
+	static constexpr int8_t height[]={21,20,24,44,23,35};
+	const int px=int(x*8),py=int(y*8),pz=int(z*8);
+	int n=0;
+	for (const auto& sc:s_sectors) {
+		if (!sc.used || abs(sc.c[0]-px*2)>sc.reach+96*16 || abs(sc.c[1]-py*2)>sc.reach+96*16) continue;
+		for (int i=0;i<sc.count;++i) {
+			const auto& in=sc.inst[i];
+			int j=0;
+			while (j<6 && in.model!=s_lightModels[j]) ++j;
+			if (j==6 || in.area || !placementEnabled(in)) continue;
+			const int lx=(in.pos[0]>>9)+((in.m[0]*arm[j])>>12);
+			const int ly=(in.pos[1]>>9)-((in.m[2]*arm[j])>>12);
+			const int lz=(in.pos[2]>>9)+height[j];
+			if (abs(lz-pz)>16*8 || abs(lx-px)>96*8 || abs(ly-py)>96*8) continue;
+			const auto slot=s_models[in.model].slotIndex();
+			lights[n++]={int16_t(lx),int16_t(ly),int16_t(lz),uint8_t(abs(in.m[2])>abs(in.m[0])),
+			             uint8_t(slot!=NONE && s_slots[slot].state==SLOT_READY)};
+			if (n==capacity) return n;
+		}
+	}
+	return n;
 }
 
 // Both leaves must be resident before replacing either static placement.
@@ -2072,6 +2362,11 @@ bool editBuilding(float x,float y,float z,float radius,int from,int value,bool s
 }
 
 void resetIpls() {
+	if (s_fallenCount) {
+		s_looseMask=0;
+		s_fallenCount=s_fallenMask=0;
+		col::invalidateObjects();
+	}
 	if (s_editCount) {
 		for (auto& sc:s_sectors) if (sc.used) for (int i=0;i<sc.count;++i) {
 			auto& in=sc.inst[i];
@@ -2499,7 +2794,7 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 			if (!candidate) break;
 			cursor = candidate + 1;
 			const Inst& in = *candidate;
-			if ((s_models[in.model].detail & SPRAY_DOOR) && replacedGate(in)) continue;
+			if (const auto* g=shutter(in); g && g->lift==scm::Garage::Travel) continue;
 			const uint32_t result = hit >> 32;
 			const int32_t d2 = result & ~OUTSIDE;
 			if constexpr (direct) {
@@ -3096,6 +3391,7 @@ static void serviceRequest(SceneSearch& q) {
 
 bool update(float x, float y, float leadX, float leadY, bool automatic) {
 	if (!ready()) return false;
+	if (s_fallenCount && !s_area && !(s_frame&15)) clearDistantProps(int(x),int(y));
 	const bool arrival = arriving(x,y);
 	if (arrivalFrames && !arrival) --arrivalFrames;
 	if (!automatic) {
@@ -3351,6 +3647,9 @@ static bool open() {
 		s_file = nullptr;
 		return false;
 	}
+	s_looseMask=0;
+	s_propCount=s_fallenCount=s_fallenMask=0;
+	memset(s_lightModels,0xff,sizeof s_lightModels);
 	s_models = (ModelLite*)mem::alloc(sizeof(ModelLite) * s_hdr.numModels, mem::TAG_WORLD);
 	s_txds = (ds::WorldTxd*)mem::alloc(sizeof(ds::WorldTxd) * (s_hdr.numTxds ? s_hdr.numTxds : 1), mem::TAG_WORLD);
 	s_slots = (Slot*)mem::zalloc(sizeof(Slot) * WORLD_MODEL_SLOTS, mem::TAG_WORLD);
@@ -3375,8 +3674,12 @@ static bool open() {
 				memcpy(name, wm[k].name, sizeof wm[k].name);
 				name[sizeof wm[k].name] = 0;
 				names->bind(name, i + k);
+				const int limit=roadprops::limit(name);
+				if (limit && s_propCount<std::size(s_propTypes))
+					s_propTypes[s_propCount++]={uint16_t(i+k),uint16_t(limit)};
+				for (unsigned j=0;j<6;++j) if (!strcmp(name,lightNames[j])) s_lightModels[j]=i+k;
 				s_models[i + k] = { wm[k].drawDist, wm[k].radius, wm[k].timeOn, wm[k].timeOff,
-				                    detailKind(name), NEVER_LOADED };
+				                    limit ? uint8_t(0) : detailKind(name), NEVER_LOADED };
 			}
 		}
 	}
@@ -3616,6 +3919,9 @@ void draw(const DrawView& v) {
 	for (int i = 0; i < s_numVis; ++i) {
 		const Vis& vi = s_vis[i];
 		const Inst& in = *vi.inst;
+		const auto* prop=s_fallenMask ? fallen(in) : nullptr;
+		const unsigned age=prop ? timing::vblanks()-prop->start : 0;
+		if (age>=180) continue;
 		const bool lod = (in.lodSwitch & 0x8000) != 0;
 		if (lod && in.linkedModel != NONE && hdDrawnFor(in)) continue;
 		// Only READY instances are admitted. Streaming cannot evict them during draw.
@@ -3642,7 +3948,16 @@ void draw(const DrawView& v) {
 		s.lastUse = s_frame;
 		const int e = s.scaleExp;
 		MATRIX_RESTORE = VIEW_SLOT;
-		if (&in == s_door && s_doorAngle != 0.0f) {
+		if (prop) {
+			Inst tilted=in;
+			tiltProp(tilted,*prop,age);
+			worldSubmitMatrix(&MATRIX_MULT4x3, &tilted, e, origin);
+		} else if (const auto* g=shutter(in); g && g->lift) {
+			if (g->lift==scm::Garage::Travel) continue;
+			Inst raised=in;
+			raised.pos[2]+=(g->top-g->bottom)*512*g->lift/scm::Garage::Travel;
+			worldSubmitMatrix(&MATRIX_MULT4x3,&raised,e,origin);
+		} else if (&in == s_door && s_doorAngle != 0.0f) {
 			const int32_t cs = cosLerp((int)(s_doorAngle * (32768.0f / 360.0f)));
 			const int32_t sn = sinLerp((int)(s_doorAngle * (32768.0f / 360.0f)));
 			worldDoorMatrix(&MATRIX_MULT4x3, &in, e, origin, cs, sn);

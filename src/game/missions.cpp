@@ -44,6 +44,23 @@ bool yoloMode() { return s_yolo; }
 static int s_bike = -1;
 static uint32_t s_retryAt, s_warpAt;
 static bool s_beginArrival;
+static bool s_houseVisit;
+static constexpr float HOUSE_DOOR_Y = -1690.75f;
+
+static bool insideJohnsonHouse() {
+	if (!world::area() || entryexits::playerEntry()<0) return false;
+	char name[8]{};
+	float pos[4];
+	entryexits::describe(entryexits::playerEntry(),name,pos);
+	return !strncmp(name,"carls",8);
+}
+
+static bool funeralAtDoor() {
+	if (world::area() || cutscene::enabled()) return false;
+	const float dx=player::g.x-HOUSE_X, dy=player::g.y-HOUSE_DOOR_Y;
+	return dx*dx+dy*dy<9.f && fabsf(player::g.z-13.78f)<3.f &&
+	       !entryexits::usableOnFoot(entryexits::nearest(HOUSE_X,HOUSE_DOOR_Y,.6f));
+}
 
 // MAIN's INTRO2 trigger and INITIAL globals. Resume at a mission boundary:
 // running MAIN here would replay the new-game clock and spawn setup.
@@ -138,6 +155,8 @@ static bool saveToSlot(int slot) {
 	if (s_yolo) return false;
 	save::Progress p{};
 	scm_host::host().pickups.save(p.pickups);
+	memcpy(p.cars,scm_host::garages().stored,sizeof p.cars);
+	memcpy(p.tuning,scm_host::garages().tuning,sizeof p.tuning);
 	const auto& events = scm_host::vm().events;
 	if (events.indexed) memcpy(p.jumps,events.done,sizeof p.jumps);
 	p.missionsPassed = s_passed;
@@ -215,6 +234,8 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 	vigilante::reset(&progress);
 	taxi::reset(progress.taxiFares);
 	scm_host::host().pickups.restore(progress.pickups);
+	memcpy(scm_host::garages().stored,progress.cars,sizeof progress.cars);
+	memcpy(scm_host::garages().tuning,progress.tuning,sizeof progress.tuning);
 	if (vm.events.indexed) {
 		memcpy(vm.events.done,progress.jumps,sizeof progress.jumps);
 		vm.events.done[8] &= 0x3f; // Only the first 70 stock jumps have stable IDs.
@@ -237,6 +258,7 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		}
 		scm_host::host().refreshPopulation(false);
 	}
+	s_houseVisit = s_beginArrival = false;
 	s_passed = progress.missionsPassed;
 	s_thread = -1;
 	s_car = s_ryder = 0;
@@ -339,6 +361,7 @@ void init() {
 	taxi::reset();
 	leaveGym();
 	scm_host::vm().leaveRestaurant();
+	s_houseVisit = s_beginArrival = false;
 	s_passed = s_objective = 0;
 	player::g.missionRespect = 0;
 	player::g.highFade = s_inShop = s_served = false;
@@ -609,7 +632,7 @@ const char* instruction() {
 		};
 		return hints[s_objective];
 	}
-	if (!s_active) return "Visit CJ's house";
+	if (!s_active) return s_houseVisit || funeralAtDoor() ? "Y  Go to funeral" : "Enter CJ's house";
 	static const char* const text[] = {
 		"Get on the BMX (Y)", "Ride to East LS", "Follow the gang home", "Reach Grove Street"
 	};
@@ -619,7 +642,8 @@ const char* instruction() {
 bool entryAllowed(const char* name, float, float) {
 	if (s_ready && s_passed>=3 && (restaurant(name) || ammuDoor(name))) return true;
 	if (s_ready && s_passed>=3 && !strncmp(name,"gym",3) && name[3]>='1' && name[3]<='3' && !name[4]) return true;
-	return s_ready && s_passed >= 2 && !strncmp(name, "carls", 8);
+	const bool visitSmoke=s_passed==1 && !s_active && !s_yolo && !cutscene::enabled();
+	return s_ready && (s_passed>=2 || visitSmoke) && !strncmp(name, "carls", 8);
 }
 
 bool pointAllowed(float x, float y) {
@@ -659,16 +683,26 @@ static void fail() {
 	target();
 }
 
-static void beginSmoke() {
+static void beginSmoke(bool fromHouse) {
+	s_houseVisit=false;
+	if (fromHouse) entryexits::setPlayerEntry(-1);
 	s_active = s_warping = true;
 	s_objective = 0;
 	// INTRO1A switches to the house interior and discards the exterior.
 	// Start the arrival timeout only after the last scene finishes or skips.
 	s_beginArrival = true;
 	player::setClock(9, 0);
-	cutscene::triggerChain("intro1a", "intro1b");
+	// If the player enabled scenes while already inside, do not replay the entrance.
+	if (fromHouse) cutscene::triggerChain("intro1b");
+	else cutscene::triggerChain("intro1a", "intro1b");
 	hud::log("SCM mission 11 INTRO1: Big Smoke");
 	target();
+}
+
+static void spawnSmokeBike() {
+	if (s_bike>=0 || !vehdata::ready()) return;
+	s_bike=veh::spawn(vehdata::findModel(BMX_MODEL),971.8f,-1108.f,23.9f,2.44f);
+	if (auto* bike=veh::get(s_bike)) bike->scriptOwned=true;
 }
 
 static bool closeTo(const Point& p, float radius) {
@@ -933,11 +967,30 @@ void update(bool interact) {
 			return;
 		}
 		world::setExitFloor(floor.model);
+		spawnSmokeBike();
+		if (!veh::placed(s_bike)) {
+			if (elapsed<600) return;
+			s_warping=false;
+			fail();
+			return;
+		}
 		player::placeOnGround();
 		player::positionEntryCamera(p.heading);
 		s_warping = false;
 		target();
-		// Spawn the BMX below before removing the fade.
+	}
+	if (s_passed==1 && !s_active) {
+		const bool inside=insideJohnsonHouse();
+		if (inside!=s_houseVisit) {
+			s_houseVisit=inside;
+			if (inside) radar::clearBlip(BLIP);
+			else target();
+			return; // The entry button cannot also accept the next objective.
+		}
+		if (inside || funeralAtDoor()) {
+			if (interact && player::canStartMission() && player::vehicleId()<0) beginSmoke(inside);
+			return;
+		}
 	}
 	if (world::area() != 0) return;
 	const float dx = player::g.x - HOUSE_X, dy = player::g.y - HOUSE_Y;
@@ -954,14 +1007,13 @@ void update(bool interact) {
 		target();
 		return;
 	}
-	if (!s_active && dx * dx + dy * dy < 2.5f * 2.5f && !player::g.inVehicle) {
-		beginSmoke();
+	if (!s_active && cutscene::enabled() && dx * dx + dy * dy < 2.5f * 2.5f && !player::g.inVehicle) {
+		beginSmoke(false);
 		return;
 	}
 	if (!s_active) return;
 	const float bikeX = player::g.x - 971.8f, bikeY = player::g.y + 1108.0f;
-	if (s_bike < 0 && vehdata::ready() && bikeX * bikeX + bikeY * bikeY < 45.0f * 45.0f)
-		s_bike = veh::spawn(vehdata::findModel(BMX_MODEL), 971.8f, -1108.0f, 23.9f, 2.44f);
+	if (bikeX*bikeX+ bikeY*bikeY < 45.f*45.f) spawnSmokeBike();
 	const veh::Vehicle* bike = veh::get(s_bike);
 	if (bike && bike->status == veh::STATUS_WRECKED) {
 		fail();

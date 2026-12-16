@@ -220,6 +220,21 @@ struct PathSwitches {
 		int16_t lo[3], hi[3];
 		bool cars;
 		Mode mode;
+		// Merge only when the union is another box on the node grid.
+		bool merge(const Box& other) {
+			if (cars!=other.cars || mode!=other.mode) return false;
+			int axis=-1;
+			for (int k=0;k<3;++k) {
+				if (lo[k]==other.lo[k] && hi[k]==other.hi[k]) continue;
+				if (axis>=0 || lo[k]>other.hi[k]+1 || hi[k]+1<other.lo[k]) return false;
+				axis=k;
+			}
+			if (axis>=0) {
+				if (other.lo[axis]<lo[axis]) lo[axis]=other.lo[axis];
+				if (other.hi[axis]>hi[axis]) hi[axis]=other.hi[axis];
+			}
+			return true;
+		}
 		bool covers(const Box& other) const {
 			if (cars != other.cars) return false;
 			for (int k = 0; k < 3; ++k)
@@ -244,6 +259,14 @@ struct PathSwitches {
 			if (low > high || low > 32767 || high < -32768) return;
 			b.lo[k] = low < -32768 ? -32768 : (int16_t)low;
 			b.hi[k] = high > 32767 ? 32767 : (int16_t)high;
+		}
+		// Only combine the most recent command for this graph. Crossing
+		// a different mode could change the priority of overlapping areas.
+		for (int i=count-1; i>=0; --i) {
+			if (boxes[i].cars!=cars) continue;
+			if (boxes[i].mode==mode && boxes[i].covers(b)) return;
+			b.merge(boxes[i]);
+			break;
 		}
 		int keep = 0;
 		bool overlap = false;
@@ -283,12 +306,13 @@ struct WanderMarks {
 	Mark marks[24]{};
 	uint8_t count = 0, cursor = 0;
 	void add(float x, float y, float z) {
+		if (!isfinite(x) || !isfinite(y) || !isfinite(z) || fabsf(x)>4096 || fabsf(y)>4096) return;
 		for (int i=0; i<count; ++i)
 			if (marks[i].x==x && marks[i].y==y && marks[i].z==z) return;
 		if (count < 24) marks[count++] = {x,y,z,-1};
 	}
 	bool blocked(int node) const {
-		for (int i=0; i<count; ++i) if (marks[i].node == node) return true;
+		for (int i=0; i<count; ++i) if (node>=0 && marks[i].node == node) return true;
 		return false;
 	}
 	template<class Lookup> void resolve(float x,float y,Lookup lookup) {
@@ -298,16 +322,37 @@ struct WanderMarks {
 			if (m.node >= 0) continue;
 			const float dx=m.x-x, dy=m.y-y;
 			if (dx*dx+dy*dy > 100.f*100.f) continue;
-			m.node = lookup(m.x,m.y,m.z);
+			const int node=lookup(m.x,m.y,m.z);
+			if (node>=0 && blocked(node)) {
+				m=marks[--count];
+				if (cursor>=count) cursor=0;
+			} else m.node=node;
 			break;
 		}
 	}
 };
 
 // CTrain script speeds are metres per second. The track uses 50 Hz units.
+// CTrain::InitTrains. Each stock type has a fixed order, including
+// the second freight locomotive at the end of type 12.
+constexpr int trainModel(unsigned type,unsigned index) {
+	constexpr uint8_t lengths[]={5,3,3,4,3,4,3,3,2,1,2,3,5,6,1,1};
+	if (type>=sizeof lengths || index>=lengths[type]) return -1;
+	if (type==8 || type==9 || type==14) return 449;
+	if (type==1 || type==2 || type==4 || type==5 || type==7 || type==11 || type==15)
+		return index ? 570 : 538;
+	return !index || (type==12 && index==4) ? 537 : 569;
+}
+
 struct TrainControl {
 	bool reverse, cruising;
 	float target;
+	static float approach(float speed,float gap) {
+		// v^2 = 2as, with 3 m/s^2 service braking. Keep crawling until
+		// the final physics step can advance exactly to the stop.
+		const float limit2=gap*(6.f/2500.f);
+		return speed*speed<=limit2 ? speed : copysignf(fmaxf(.005f,sqrtf(fmaxf(0.f,limit2))),speed);
+	}
 	float step(float speed, float acceleration) const {
 		if (!cruising) return speed;
 		const float diff = target-speed;

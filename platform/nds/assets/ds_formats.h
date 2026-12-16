@@ -13,6 +13,21 @@ typedef int16_t fx16;
 
 #define DS_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
+// GMIS v13. Zero denotes an empty slot or the original paint.
+struct GarageTuning {
+	uint16_t charge;
+	uint8_t parts[17], paint, third, fourth;
+};
+static_assert(sizeof(GarageTuning)==22);
+
+// GMIS v12 appends 16 hideout records before the outer CRC.
+struct GarageProgress {
+	uint16_t model, health;
+	int16_t heading;
+	uint8_t primary, secondary;
+};
+static_assert(sizeof(GarageProgress)==8);
+
 // GMIS v11. The geometry hash protects regional packs with different zone indices.
 struct TurfProgress {
 	uint32_t zoneHash;

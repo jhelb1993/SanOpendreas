@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include "game/fitness.h"
+#include "game/scm_garages.h"
 
 namespace save {
 
@@ -16,6 +17,8 @@ struct ScmGlobalDelta {
 
 // Logical progress + full player/inventory/SCM snapshot; backend owns wire codec & path.
 struct Progress {
+	scm::GarageCars cars;
+	scm::GarageTuning tuning;
 	uint8_t jumps[9];
 	bool gangWars;
 	uint32_t zoneHash;

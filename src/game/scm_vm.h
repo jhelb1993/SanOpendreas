@@ -271,6 +271,8 @@ struct PlaneOrder {
 	enum Mode : uint8_t { None, Point, Heading, Follow } mode;
 	float x,y,z,low,high;
 	int actor,car;
+	// Predict a moving target and blend into a holding turn inside the spacing radius.
+	float followCourse(const float* pos,const float* forward,const float* motion,float throttle);
 	// Return a velocity in metres/second. The caller supplies resolved targets.
 	bool velocity(const float* pos,const float* forward,float ground,float throttle,float dt,float* out) const;
 };
@@ -359,6 +361,7 @@ struct Host {
 	virtual int actorType(int) { return -1; }
 	virtual bool ambientEvents() { return false; }
 	virtual bool allowMapBrains() { return false; }
+	virtual int streetFurniture(int,int,float,float,float,float,ObjectPose&) { return 0; }
 	virtual int nearbyMapShop(ObjectPose&) { return 0; }
 	virtual bool nearbyGates(ObjectPose (&)[2]) { return false; }
 	virtual bool prepareVendor(int model) { return hasModelLoaded(model); }
@@ -415,7 +418,7 @@ struct Host {
 		if (charInAnyCar(h)) setCarExact(carUsing(h),x,y,z);
 		else setCharPos(h,x,y,z-charLift(h));
 	}
-	virtual bool canWarpFollower(int) { return true; }
+	virtual bool canWarpFollower(int, bool waiting) { return !waiting; }
 	virtual int swimState(int) { return 0; }
 	virtual bool charsNear(int,float) { return false; }
 	virtual bool bodyPosition(int h,float& x,float& y,float& z) {
@@ -446,10 +449,10 @@ struct Host {
 	}
 	virtual int driverOf(int car) { return isPlayerInCar(car) ? 1 : 0; }
 	virtual bool canCreateDriver(int car) { return !driverOf(car); }
-	int createDriver(int car, int type, int model) {
+	int createDriver(int car, int type, int model, uint32_t roll=0, bool random=false) {
 		float x, y, z;
 		if (car <= 0 || !canCreateDriver(car) || !getCarPos(car, x, y, z)) return 0;
-		const int actor = createChar(type, model, x, y, z);
+		const int actor = random ? randomPed(x,y,z,roll) : createChar(type, model, x, y, z);
 		if (actor <= 0) return 0;
 		const int area = vehicleArea(car);
 		if (charArea(actor) != area) setCharArea(actor, area);
@@ -468,6 +471,9 @@ struct Host {
 	virtual void convoy(int, bool) {}
 	virtual void stayOnBike(int, bool) {}
 	virtual CarMods* carMods(int) { return nullptr; }
+	virtual bool upgradeReady(int) { return false; }
+	virtual bool panelTap(int&,int&) { return false; }
+	virtual void snapshotPaint(int, bool) {}
 	virtual void wakeCar(int) {}
 	virtual void carIdle(int) {}
 	virtual void tempDrive(int,int,int,int) {}
@@ -488,6 +494,7 @@ struct Host {
 	virtual void forceCarLights(int, int) {}
 	virtual void setCarLights(int, bool) {}
 	virtual void setDoorRatio(int, int, float) {}
+	virtual void controlDoor(int car,int door,int,float ratio) { setDoorRatio(car,door,ratio); }
 	virtual void openCarDoor(int car, int door) { setDoorRatio(car, door, 1.f); }
 	virtual DoorInfo carDoorInfo(int, int) { return {}; }
 	virtual void changeCarPart(int, bool, int, PartAction, bool) {}
@@ -774,6 +781,14 @@ struct Host {
 		int source, handle;
 		float x, y, z, length;
 		uint32_t cooldown;
+		int32_t swing[4]{};
+		float last[3]{},velocity[3]{},vertical=0;
+		bool ready=false,manual=false;
+		float tipX() const { return x+swing[0]/4096.f; }
+		float tipY() const { return y+swing[1]/4096.f; }
+		float tipZ() const { return z-(ready ? vertical : length); }
+		int distance2(float px,float py,float pz) const;
+		void advance(unsigned ms);
 	};
 	Hoist hoists[4]{};
 	uint16_t liftCars{}, liftObjects{};
@@ -785,6 +800,9 @@ struct Host {
 	void drop(Hoist& r);
 	void enterCrane(int op);
 	void tickHoists(uint32_t ms);
+	virtual bool hookActor(int actor) {
+		return doesCharExist(actor) && !isCharDead(actor) && !carUsing(actor) && actorVisible(actor);
+	}
 	static constexpr int CarSlots=12;
 	struct CarLink {
 		ObjectPose local;
@@ -822,6 +840,20 @@ struct Host {
 	}
 	virtual void setIpl(const char*, bool, bool) {}
 	virtual int objectArea() const { return 0; }
+	enum ObjectState { Smashed=1, Damaged=2 };
+	virtual int mapObjectState(int, float, float, float, float, bool, int state) { return state; }
+	int objectState(int model,float x,float y,float z,float radius,bool smashedOnly) {
+		if (!(radius>=0) || !isfinite(radius) || !isfinite(x) || !isfinite(y) || !isfinite(z)) return 0;
+		float best=radius*radius;
+		int state=0;
+		if (const auto* o=objects.closest(model,x,y,z,radius,objectArea(),smashedOnly)) {
+			if (smashedOnly) return Smashed;
+			const float dx=x-o->pos[0],dy=y-o->pos[1],dz=z-o->pos[2];
+			best=dx*dx+dy*dy+dz*dz;
+			state=(!o->health ? Smashed : 0) | (o->damaged ? Damaged : 0);
+		}
+		return mapObjectState(model,x,y,z,best,smashedOnly,state);
+	}
 	int createObject(int model, float x, float y, float z) {
 		static_assert(ObjectPool::Capacity <= 16);
 		const int h = objects.available();
@@ -987,6 +1019,8 @@ struct Host {
 	virtual int charEvent(int) { return -1; }
 	virtual void setCharReaction(int, int, Reaction) {}
 	virtual CameraView gameCamera() { return {}; }
+	virtual bool garageCamera() const { return false; }
+	virtual void clipCamera(CameraView&) const {}
 	virtual void faceCamera(bool) {}
 	virtual void switchWidescreen(bool on) { (void)on; }
 	virtual bool explodeSceneCar(int, bool, bool) { return false; }
@@ -1082,10 +1116,16 @@ struct DamageHistory {
 			if (victim==Parent::Car) driver[id-1]=0;
 		}
 	}
-	void vehicleImpact(int victim,int car,int actor) {
+	void vehicleImpact(int victim,int car,int actor,int slot=-1) {
 		if (!key(Parent::Car,victim)) return;
 		record(Parent::Car,victim,Parent::Car,car);
+		if (!car && unsigned(slot)<contacts::Cars) source[victim]=Ambient+slot;
 		driver[victim-1]=key(Parent::Char,actor);
+	}
+	bool byCar(int victim,int car,Host* host) const {
+		if (!key(Parent::Car,victim) || !key(Parent::Car,car)) return false;
+		const int src=source[victim];
+		return src==car || (src>=Ambient && host && host->contactSlot(Parent::Car,car)==contacts::car(src-Ambient));
 	}
 	bool matches(Parent victim, int id, Parent attacker, int other) const {
 		const int i = key(victim, id);
@@ -1150,6 +1190,12 @@ struct StuntStats {
 
 class Vm {
 public:
+	const uint8_t* requestedMods() const { return m_requestedMods; }
+	int scriptedSwim(int actor) const {
+		for (const auto& p:m_pendingAnim)
+			if (p.actor==actor && p.slide.clip.task==0x07E1) return p.swimState;
+		return -1;
+	}
 	static constexpr int MAX_SCRIPT_CARS = DamageHistory::Cars;
 	DamageHistory damage{};
 	Vm() = default;
@@ -1292,6 +1338,11 @@ public:
 	void conversationActorRemoved(int actor);
 	const ScriptMenu* panel(int slot) const { return unsigned(slot)<2 ? m_panels[slot] : nullptr; }
 	const ScriptMenu* activePanel() const;
+	static const Shop* shopByName(const char* name);
+	static const ShopItem* stockAt(const Shop* shop,unsigned index);
+	static int workshopParts(int branch,int model,const ShopItem** out,int capacity);
+	int workshopPrice(const ShopItem& item) const { return priceOf(item); }
+	bool payWorkshop(const ShopItem* item,int price);
 	const char* brief(unsigned age) const {
 		return age<m_briefCount ? m_briefs[(m_nextBrief+2-age)%3] : "";
 	}
@@ -1302,6 +1353,7 @@ public:
 	void refreshCamera();
 	void takePhoto();
 	void entityRemoved(Parent kind, int h) {
+		if (kind==Parent::Char && m_visitor==h) m_visitor=0;
 		if (kind==Parent::Char && events.customer==h) events.customer=0;
 		if (kind==Parent::Char) for (auto& d:descents) if (d.actor==h) d={};
 		if (kind==Parent::Object && h>0) {
@@ -1566,6 +1618,7 @@ private:
 		float x, y, z, heading, speed;
 	};
 	struct PendingAnim {
+		uint8_t swimState;
 		int actor;
 		Slide slide;
 		float start[3];
@@ -1573,6 +1626,7 @@ private:
 	} m_pendingAnim[4]{};
 	PendingAnim* pendingAnim(int actor);
 	void advancePendingAnim(uint32_t ms);
+	void swimPose(PendingAnim& p, int state, float speed);
 	bool canDuck(int actor);
 	struct Social {
 		int actor,partner,style;
@@ -1654,7 +1708,7 @@ private:
 	};
 	struct ObjectWalk {
 		int actor, object, timeout;
-		float radius, x, y;
+		float radius, x, y, z;
 		uint16_t op;
 	} m_objectWalks[8]{};
 	ObjectWalk* objectWalk(int actor);
@@ -1671,6 +1725,11 @@ private:
 		Sequence* seq;
 		bool used, arrived;
 		uint8_t object;
+		int16_t furniture;
+		uint8_t first;
+		uint16_t action;
+		int duration;
+		bool map() const { return object || furniture; }
 		char name[17];
 	} m_spots[16]{};
 	Attractor* spot(int h);
@@ -1679,6 +1738,12 @@ private:
 	bool useAttractor(int actor, Attractor& a, bool there);
 	bool atSpot(int actor, const Attractor& a);
 	void advanceSpots();
+	void playActivity(int actor,int op,int duration);
+	bool visitFurniture(int actor,int model,const ObjectPose& pose,int duration,const char* name);
+	void streetVisits();
+	void releaseVisitor();
+	int m_visitor=0;
+	uint32_t m_visitDeadline=0;
 	void runSequence(int actor, Cursor cursor, TaskStage stage=Performing);
 	int scriptTaskStatus(int actor,int command);
 	struct DirectTask {

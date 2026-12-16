@@ -457,6 +457,7 @@ void spawnExplosion(float x, float y, float z, float radius, float damage, bool 
 	// Physical blast damage on peds, vehicles & player
 	peds::explosion(x, y, z, radius, damage, byPlayer);
 	auto& host = scm_host::host();
+	col::blastProps(x, y, z, radius, damage);
 	host.objects.blast(x, y, z, radius, damage, host.objectArea(), byPlayer);
 	if (byPlayer) scm_host::vm().effects.recordExplosion(x,y,z,0,host.objectArea());
 	veh::explosion(x, y, z, radius, damage, byPlayer);
@@ -812,6 +813,26 @@ void drawEffects(float ox, float oy, float oz, float yaw, float pitch) {
 		if (particles::enabled) for (const auto& p:effects.puffs) {
 			if (!p.life || p.area!=world::area()) continue;
 			static constexpr float east[]={1,0,0}, north[]={0,0,-1};
+			if (p.type==Fx::Puff::Fragment) {
+				const float x=p.sprite.x-ox,y=p.sprite.z-oz,z=oy-p.sprite.y;
+				if (effects.drawn>=32 || x*x+y*y+z*z>625.f) continue;
+				glBindTexture(GL_TEXTURE_2D,0);
+				glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(id++ & 63));
+				glColor(RGB15(p.sprite.r>>3,p.sprite.g>>3,p.sprite.b>>3));
+				glPushMatrix();
+				glTranslatef(x,y,z);
+				glRotateXi(p.life*43);
+				glRotateZi(p.life*71);
+				const v16 r=floattov16(p.sprite.size);
+				glBegin(GL_TRIANGLES);
+				glVertex3v16(-r,0,-r);
+				glVertex3v16(r,r,0);
+				glVertex3v16(0,-r,r);
+				glEnd();
+				glPopMatrix(1);
+				++effects.drawn;
+				continue;
+			}
 			if (p.type==Fx::Puff::Bird) {
 				const float wing[]={U[0]*.28f,U[1]*.28f,U[2]*.28f};
 				sprite(p.sprite,28,glow,R,wing);

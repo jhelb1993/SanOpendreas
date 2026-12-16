@@ -13,6 +13,7 @@
 //    (integer math, int64 for the cross products),
 //  - single-sided like CCollision::ProcessLineTriangle: a segment only hits a
 //    face it crosses from the front.
+namespace roadprops { struct Impact; }
 namespace col {
 
 struct Near;
@@ -86,7 +87,9 @@ bool sphereContact(const float c[3], float r, float out[3], uint8_t& surface);
 // (1/128 m). t = 16.16 fraction, p = hit point (cu), n = world normal (4.12).
 struct HitCu { int32_t t; int32_t p[3]; int32_t n[3]; uint8_t surface, light; uint16_t model, object; };
 bool castSegmentCu(const int32_t a[3], const int32_t b[3], HitCu& hit, bool buildings=true, bool objects=true, int ignoredObject = 0);
-bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface, int body = -1);
+void blastProps(float x,float y,float z,float radius,float strength);
+bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface, int body = -1,
+                     roadprops::Impact* impact = nullptr);
 // Restricts the following queries to the near instances overlapping the
 // world box [lo, hi] (cu) until unfocus(): one broad phase per vehicle step
 // instead of one per wheel line / body sphere.

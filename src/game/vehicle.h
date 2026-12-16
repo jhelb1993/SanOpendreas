@@ -25,7 +25,7 @@
 //    thrust / rudder / aquaplane, water resistance from the boat handling,
 //  - CHeli / CPlane: CVehicle::FlyingControl (FLIGHTMODEL_HELI / PLANE) with the
 //    flying handling, rotor spin-up, propellers and control surfaces,
-//  - CTrain: kinematic along the nearest tracks.dat loop (no physics),
+//  - CTrain: bogie-guided rail motion with off-track sliding after derailment,
 //  - ApplyGravity / ApplyAirResistance / ApplyMoveSpeed / ApplyTurnSpeed,
 //  - body vs map: a set of spheres around the body (col::sphereContactCu),
 //    impulse + friction like ApplyCollisionAlt, vehicle vs vehicle sphere pairs,
@@ -62,6 +62,9 @@ struct Vehicle {
 	bool improvedHandling, freebies;
 	float heliX, heliY, arrivalRadius;
 	bool gearUp, scriptFlight;
+	uint8_t gearTravel, bellyCooldown;
+	static constexpr int gearTicks=90;
+	float retraction() const { return gearTravel*(1.f/gearTicks); }
 	uint16_t modelId;
 	// CMatrix: world = pos + x * right + y * fwd + z * up
 	float pos[3], right[3], fwd[3], up[3];
@@ -73,6 +76,7 @@ struct Vehicle {
 	scm::VehicleTargeting targeting;
 	bool handbrake, horn, engineOn, lights;
 	uint8_t gear, numContact;
+	bool bodySupported;
 	float health;
 	float burnTimer;            // ms on fire
 	uint8_t colPrim, colSec, colourCount; // carcols indices and model palette pair count
@@ -80,6 +84,7 @@ struct Vehicle {
 	uint8_t dmg[vehmdl::COMP_COUNT];
 	float compDamage[vehmdl::COMP_COUNT];
 	float door[NUM_DOORS];      // 0 shut .. 1 open
+	uint8_t freeDoors;          // CDamageManager swinging door bits
 	bool asleep;
 	float skid;                 // sum of wheel skid for the audio
 	float speedFwd;             // DotProduct(m_vecMoveSpeed, GetForward())
@@ -124,6 +129,7 @@ int spawn(int vehIndex, float x, float y, float z, float heading, int colour = -
           const char* cutsceneModel = nullptr);
 int spawnGenerated(const scm::CarGenerator& gen);
 int spawnInFront(int vehIndex);   // debug / cheat spawn at a clear spot in front of CJ
+bool placed(int id);
 bool prepareCutscene(int id);
 void positionCutscene(int id, float x, float y, float z, const float right[3], const float fwd[3], const float up[3]);
 void advanceCutsceneWheels(int id, float distMoved);
@@ -147,8 +153,10 @@ void setTrainPos(int id, float x, float y, float z);
 bool trainStation(int id, int cities, bool skip);
 void trainStops(int id, bool on);
 void anchorBoat(int id, bool on);
-void missionTrain(int id, bool forward);
+void missionTrain(int id, bool forward, int type);
+int carriageModel(int id,int number);
 void setTrainSpeed(int id, float speed, bool cruise);
+void startAirborne(int id);
 void fullRotor(int id);
 void setPaint(int id, int paint);
 bool approachRoad(int id, float destX, float destY, float& x, float& y, float cutoff);
@@ -164,7 +172,9 @@ void draw(const View& v);
 struct Controls {
 	float steer, accel, brake, pitch, yaw;
 	bool handbrake, horn;
+	uint8_t hydraulics = 0; // FL, RL, FR, RR bits. All four request a hop.
 };
+bool waterContact(const Vehicle& v);
 bool cabinSubmerged(const Vehicle& v);
 void setControls(int id, const Controls& c);
 void ejectDriver(int id, bool byPlayer=true);
@@ -174,6 +184,7 @@ void loadCollision(int id, bool enabled);
 bool waitingForCollision(int id);
 void releaseLink(int id,const float* impulse,bool spin);
 void playbackPose(int id, const float* pos, const float* right, const float* forward, const float* velocity);
+bool wanderLinkOpen(int id);
 bool wanderTarget(int id, bool first, float& x, float& y);
 void setForwardSpeed(int id, float speed);
 float handlingMass(int id);
@@ -183,6 +194,8 @@ bool passingPoint(int id,int obstacle,float& x,float& y);
 void applyScriptForce(int id,const float* force,const float* offset);
 void setTurnSpeed(int id, const float* world, bool add);
 void syncScriptPose(int id);
+void syncOrientation(int id);
+bool airborne(int id);
 void setArea(int id, int area);
 void teleportExact(int id, float x, float y, float z);
 void setAITraction(int id, float factor);
@@ -191,6 +204,9 @@ void scriptDrive(int id, float x, float y, float speed, scm::DriveMode mode=scm:
 bool scriptMoving(int id);
 bool roadTraffic(int id);
 void alertTraffic(float x,float y);
+void cancelMedicalCall(int ped);
+bool officerReady(int active);
+bool helicopterReady();
 bool dispatchPatrol(int type,float x,float y,float tx,float ty);
 bool onScreen(int id);
 void switchSiren(int id, bool on);
@@ -208,6 +224,7 @@ int findEnterable(float x, float y, float z, float range);
 // Door ratio (0 shut .. 1 open) driven by the enter/exit anims; plays the
 // open / close sounds on the edges.
 void setDoor(int id, int door, float ratio);
+void controlDoor(int id,int door,int state,float ratio);
 // Ped vs vehicle: pushes (x, y) out of the bodies (vehicle `skip` excluded:
 // the car CJ is walking to / sitting in). `hit` (optional) gets the fastest
 // moving vehicle touched (CPed::KillPedWithCar input; id -1 = none), speed
@@ -229,6 +246,7 @@ bool spawnPoint(int vehIndex, float x, float y, float& ox, float& oy, float& oz)
 bool isRemote(int modelId);
 
 // Debug actions
+bool onFire(int id);
 void repair(int id);
 void blowUpCutscene(int id, bool effect, bool sound);
 void blowUp(int id);

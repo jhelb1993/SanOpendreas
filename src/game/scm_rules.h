@@ -139,12 +139,13 @@ struct Combat {
 		const int ticks=rate ? 120-(rate-1) : fallback;
 		return skill==1 ? ticks+6 : skill>=3 ? ticks-5 : ticks;
 	}
-	int firstMove() const {
-		// Select the first allowed attack in the style's combo.
-		if (!style) return 0;
-		if (moves && !(moves & 1)) return moves & 2 ? 1 : moves & 4 ? 2 : 0;
-		return 0;
+	// 07FE restricts every standing combo link. A zero mask uses the style defaults.
+	int nextMove(int current) const {
+		const int mask = (moves & 7) ? moves & 7 : 7;
+		for (int i=current+1; i<3; ++i) if (mask & (1<<i)) return i;
+		return -1;
 	}
+	int firstMove() const { return nextMove(-1); }
 };
 
 struct PlayerControls {
@@ -247,6 +248,7 @@ struct CarMods {
 	bool hasSave;
 	uint8_t lift[4], savedLift[4]; // FL, RL, FR, RR in 1/1024 metres
 	uint8_t colour3, colour4;
+	uint8_t savedThird, savedFourth, savedPrimary, savedSecondary, savedPaint;
 	int16_t dragDelta; // Q8 offset from a multiplier of one
 	bool taxiLight, forceSkids, engineBroken;
 	bool hydraulics() const { return fitted[9]!=0; }
@@ -272,7 +274,15 @@ struct CarMods {
 			if (restore) lift[i]=savedLift[i];
 			else savedLift[i]=lift[i];
 		}
-		if (restore) boostTicks=savedBoost; else savedBoost=boostTicks;
+		if (restore) {
+			boostTicks=savedBoost;
+			colour3=savedThird;
+			colour4=savedFourth;
+		} else {
+			savedBoost=boostTicks;
+			savedThird=colour3;
+			savedFourth=colour4;
+		}
 		hasSave=!restore;
 	}
 };
@@ -449,6 +459,9 @@ struct WorldRules {
 	bool ignoresPlayer(bool cop) const { return everyoneIgnore || (cop && policeIgnore); }
 	bool pursuit(int stars) const { return stars > 0 && !ignoresPlayer(true); }
 	// CWanted::UpdateWantedLevel, scaled for the DS traffic and pedestrian pools.
+	bool pursuitHeli(int stars) const {
+		return stars>=3 && policeHelis && traffic.emergency && pursuit(stars) && !traffic.blocked(497);
+	}
 	int pursuitCars(int stars) const {
 		if (!traffic.emergency || !pursuit(stars)) return 0;
 		return stars >= 4 ? 3 : stars >= 2 ? 2 : 1;

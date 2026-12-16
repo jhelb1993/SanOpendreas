@@ -64,7 +64,13 @@ out += ["};", "static constexpr uint16_t modOffsets[] = {"]
 for i in range(0, len(offsets), 16):
     out.append("\t" + ",".join(map(str, offsets[i:i+16])) + ",")
 out.append("};")
-# 06EC queries original remap availability even when the DS uses palette swaps.
+# Both pieces of a linked skirt or bonnet upgrade share one logical slot.
+out.append("static constexpr uint8_t modPairs[] = {")
+pairs = {**links, **{right: left for left, right in links.items()}}
+for i in range(1000, 1194, 16):
+    out.append("\t" + ",".join(str(pairs.get(j, 999)-999) for j in range(i, min(i+16,1194))) + ",")
+out.append("};")
+# 06EC queries the numbered remap dictionaries.
 with (data.parent / "models/gta3.img").open("rb") as archive:
     assert archive.read(4) == b"VER2"
     count = int.from_bytes(archive.read(4), "little")

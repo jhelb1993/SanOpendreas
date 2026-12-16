@@ -106,6 +106,29 @@ struct RecordV11 {
 	uint32_t crc;
 };
 
+static constexpr uint16_t VERSION_V12 = 12;
+struct RecordV12 {
+	RecordV4 base;
+	ds::PickupProgress pickups;
+	ds::JumpProgress jumps;
+	ds::FitnessProgress fitness;
+	ds::TurfProgress turf;
+	ds::GarageProgress cars[16];
+	uint32_t crc;
+};
+
+static constexpr uint16_t VERSION_V13 = 13;
+struct RecordV13 {
+	RecordV4 base;
+	ds::PickupProgress pickups;
+	ds::JumpProgress jumps;
+	ds::FitnessProgress fitness;
+	ds::TurfProgress turf;
+	ds::GarageProgress cars[16];
+	ds::GarageTuning tuning[16];
+	uint32_t crc;
+};
+
 static uint32_t crc32(const void* data, size_t len) {
 	const uint8_t* p = (const uint8_t*)data;
 	uint32_t c = 0xFFFFFFFFu;
@@ -134,8 +157,10 @@ static FILE* openSlot(int slot, const char* mode) {
 ReadStatus read(Progress& out, int slot) {
 	FILE* file = openSlot(slot, "rb");
 	if (!file) return ReadStatus::MISSING;
-	uint8_t buf[sizeof(RecordV11) + 1];
-	const size_t n = fread(buf, 1, sizeof buf, file);
+	// Keep the shared v4 prefix in place. The extra byte rejects oversized files.
+	struct { RecordV13 record; uint8_t extra; } input;
+	auto* buf=reinterpret_cast<uint8_t*>(&input);
+	const size_t n = fread(buf, 1, sizeof(RecordV13)+1, file);
 	fclose(file);
 	out = {};
 
@@ -176,13 +201,14 @@ ReadStatus read(Progress& out, int slot) {
 		}
 		return ReadStatus::OK;
 	}
-	const bool hasTurf = n == sizeof(RecordV11);
+	const bool tuned = n == sizeof(RecordV13);
+	const bool hasCars = tuned || n == sizeof(RecordV12);
+	const bool hasTurf = hasCars || n == sizeof(RecordV11);
 	const bool hasFitness = hasTurf || n == sizeof(RecordV8);
 	const bool hasJumps = hasFitness || n == sizeof(RecordV7);
 	const bool extended = hasJumps || n == sizeof(RecordV6);
 	if (extended || n == sizeof(RecordV4)) {
-		RecordV4 r{};
-		memcpy(&r, buf, sizeof r);
+		const auto& r=input.record.base;
 		if (extended) {
 			uint32_t check;
 			memcpy(&check, buf+n-4, 4);
@@ -194,8 +220,7 @@ ReadStatus read(Progress& out, int slot) {
 			ds::FitnessProgress f;
 			memcpy(&f, buf + sizeof(RecordV8) - 4 - sizeof f, sizeof f);
 			if (hasTurf) {
-				ds::TurfProgress turf;
-				memcpy(&turf,buf+n-4-sizeof turf,sizeof turf);
+				const auto& turf=input.record.turf;
 				if (turf.enabled>1) return ReadStatus::INVALID;
 				for (uint8_t bits:turf.territory)
 					if ((bits & (bits>>1)) & 0x55) return ReadStatus::INVALID;
@@ -229,7 +254,19 @@ ReadStatus read(Progress& out, int slot) {
 			out.fitness = {f.stamina, f.healthStat, f.hoursHungry, f.training, f.conditioning, {}};
 			memcpy(out.fitness.ticks, f.ticks, sizeof f.ticks);
 		}
-		const bool versionOK = hasTurf ? r.version==VERSION_V11 : hasFitness ? (r.version >= VERSION_V8 && r.version <= VERSION_V10) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
+		if (hasCars) {
+			static_assert(sizeof out.cars == sizeof(RecordV12::cars));
+			memcpy(out.cars,input.record.cars,sizeof out.cars);
+		}
+		if (tuned) {
+			static_assert(sizeof out.tuning==sizeof input.record.tuning);
+			memcpy(out.tuning,input.record.tuning,sizeof out.tuning);
+			for (const auto& t:out.tuning) {
+				if (t.paint>3 || t.charge>600) return ReadStatus::INVALID;
+				for (auto part:t.parts) if (part>194) return ReadStatus::INVALID;
+			}
+		}
+		const bool versionOK = tuned ? r.version==VERSION_V13 : hasCars ? r.version==VERSION_V12 : hasTurf ? r.version==VERSION_V11 : hasFitness ? (r.version >= VERSION_V8 && r.version <= VERSION_V10) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
 		                                : (r.version == VERSION_V4 || r.version == VERSION_V5);
 		if (r.magic != MAGIC || !versionOK || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
@@ -267,10 +304,12 @@ ReadStatus read(Progress& out, int slot) {
 }
 
 bool write(const Progress& progress, int slot) {
-	RecordV11 record{};
+	RecordV13 record{};
+	memcpy(record.tuning,progress.tuning,sizeof record.tuning);
+	memcpy(record.cars,progress.cars,sizeof record.cars);
 	auto& r = record.base;
 	r.magic = MAGIC;
-	r.version = VERSION_V11;
+	r.version = VERSION_V13;
 	r.vigilanteBest = progress.vigilanteBest;
 	r.vigilanteStops = progress.vigilanteStops;
 	r.highFade = progress.highFade;

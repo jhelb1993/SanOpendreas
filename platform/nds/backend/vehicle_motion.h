@@ -27,6 +27,7 @@ static_assert(sizeof(AxleGrip) == 12 && sizeof(WheelDemand) == 28 &&
 
 struct Gear;
 extern "C" {
+unsigned vehHydraulicStep(uint8_t* actual, const uint8_t* target, unsigned manual, unsigned rate);
 // On false, discard the partial output and use the scalar conversion.
 bool vehImportMotion(const float* position, fx::wp* world, fx::V* axesAndSpeed);
 uint64_t vehCarSteer(fx::q current, fx::q target, fx::q speed, fx::q lock);

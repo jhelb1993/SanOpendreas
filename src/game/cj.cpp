@@ -296,7 +296,7 @@ static bool buildPart(Part& p, const mdl::Model* m, s32& minZ) {
 }
 
 bool playScriptAnimation(const scm::Animation& request) {
-	return s_script.play(s_skel, request);
+	return player::g.health > 0.0f && s_script.play(s_skel, request);
 }
 
 // CPlayerPed::SetModelIndex. Keep CJ's animation associations and bind
@@ -388,7 +388,7 @@ static bool loadPart(int i) {
 }
 
 // The on-foot control set, pinned in RAM at load: locomotion, jump, unarmed
-// aim/fight, armed aim shuffle and NPC fall (~109 KB of ped.ifp's ~900 KB). Every
+// aim/fight (including the ground kick), armed aim shuffle and NPC fall. Every
 // other clip streams from the cart the first time it plays. Do not trim
 // JUMP_* or FIGHTIDLE: player.cpp switches to those immediately, and a miss
 // there froze CJ in the locomotion pose while jumping or aiming.
@@ -396,7 +396,7 @@ static const char* const k_resident[] = {
 	"idle_stance", "walk_player", "run_player", "sprint_civi",
 	"walk_start", "idle_tired", "run_stop", "run_stopr",
 	"jump_launch", "jump_launch_r", "jump_glide", "jump_land", "fall_land",
-	"fightidle", "fighta_1", "fighta_2", "fighta_3",
+	"fightidle", "fighta_1", "fighta_2", "fighta_3", "fighta_g",
 	"KO_skid_front", // shared NPC death fallback, including its final grounded pose
 	"fightsh_fwd", "fightsh_bwd", "fightsh_left", "fightsh_right",
 	"idle_armed", "gun_stand",

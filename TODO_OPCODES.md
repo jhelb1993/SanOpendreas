@@ -1,6 +1,6 @@
 # Partially implemented SCM opcodes
 
-The SCM VM has **700 known partial implementations**, including placeholder handlers. This checklist covers every stock opcode that [scm_coverage.mjs](tools/scm_coverage.mjs) marks as `known-partial`. Opcode names come from Sanny Builder 1.70 ([sa.json](sa.json)).
+The SCM VM has **533 known partial implementations**, including placeholder handlers. This checklist covers every stock opcode that [scm_coverage.mjs](tools/scm_coverage.mjs) marks as `known-partial`. Opcode names come from Sanny Builder 1.70 ([sa.json](sa.json)).
 
 Each opcode ID links to its handler in the VM. An unchecked box means the implementation still needs work or verification. Every functional stock opcode has a dedicated handler. The [coverage overview](GAMEPLAY-TODO.md) lists partial implementations separately from the other handlers.
 
@@ -351,29 +351,266 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [x] [`08A3`](src/game/scm_vm.cpp#L11445) `CAN_TRIGGER_GANG_WAR_WHEN_ON_A_MISSION`
 - [x] [`090C`](src/game/scm_vm.cpp#L11425) `SET_SPECIFIC_ZONE_TO_TRIGGER_GANG_WAR`
 
+## Destructible scenery and object contacts
+
+- [x] [`0716`](src/game/scm_vm.cpp#L10031) `IS_CLOSEST_OBJECT_OF_TYPE_SMASHED_OR_DAMAGED`
+- [x] [`07F0`](src/game/scm_vm.cpp#L10030) `HAS_OBJECT_OF_TYPE_BEEN_SMASHED`
+- [x] [`0723`](src/game/scm_vm.cpp#L9438) `BREAK_OBJECT`
+- [x] [`07F7`](src/game/scm_vm.cpp#L9986) `SET_OBJECT_COLLISION_DAMAGE_EFFECT`
+- [x] [`04DA`](src/game/scm_vm.cpp#L10023) `HAS_OBJECT_COLLIDED_WITH_ANYTHING`
+
+## Dynamic object physics
+
+- [x] [`0381`](src/game/scm_vm.cpp#L9944) `SET_OBJECT_VELOCITY`
+- [x] [`038C`](src/game/scm_vm.cpp#L9946) `ADD_TO_OBJECT_VELOCITY`
+- [x] [`0392`](src/game/scm_vm.cpp#L9984) `SET_OBJECT_DYNAMIC`
+- [x] [`05A1`](src/game/scm_vm.cpp#L9611) `ADD_TO_OBJECT_ROTATION_VELOCITY`
+- [x] [`05A2`](src/game/scm_vm.cpp#L9611) `SET_OBJECT_ROTATION_VELOCITY`
+
+## Lowrider hydraulics, traction and skidmarks
+
+- [x] [`07FF`](src/game/scm_vm.cpp#L6313) `SET_CAR_HYDRAULICS`
+- [x] [`07F5`](src/game/scm_vm.cpp#L6312) `CONTROL_CAR_HYDRAULICS`
+- [x] [`0803`](src/game/scm_vm.cpp#L6314) `DOES_CAR_HAVE_HYDRAULICS`
+- [x] [`09FE`](src/game/scm_vm.cpp#L6318) `RESET_VEHICLE_HYDRAULICS`
+- [x] [`0423`](src/game/scm_vm.cpp#L7543) `SET_CAR_TRACTION`
+- [x] [`07EE`](src/game/scm_vm.cpp#L6311) `SET_CAR_ALWAYS_CREATE_SKIDS`
+
+## Vehicle rotation, impulses and airborne checks
+
+- [x] [`01F3`](src/game/scm_vm.cpp#L9721) `IS_CAR_IN_AIR_PROPER`
+- [x] [`020D`](src/game/scm_vm.cpp#L8240) `IS_CAR_UPRIGHT`
+- [x] [`06BE`](src/game/scm_vm.cpp#L8517) `GET_CAR_ROLL`
+- [x] [`0731`](src/game/scm_vm.cpp#L8518) `SET_CAR_ROLL`
+- [x] [`077D`](src/game/scm_vm.cpp#L8519) `GET_CAR_PITCH`
+- [x] [`07D5`](src/game/scm_vm.cpp#L7499) `APPLY_FORCE_TO_CAR`
+- [x] [`07DA`](src/game/scm_vm.cpp#L8494) `ADD_TO_CAR_ROTATION_VELOCITY`
+- [x] [`07DB`](src/game/scm_vm.cpp#L8495) `SET_CAR_ROTATION_VELOCITY`
+
+## Mission trains, stations and derailments
+
+- [x] [`06D8`](src/game/scm_vm.cpp#L6637) `CREATE_MISSION_TRAIN`
+- [x] [`06DC`](src/game/scm_vm.cpp#L6649) `SET_TRAIN_SPEED`
+- [x] [`06DD`](src/game/scm_vm.cpp#L6650) `SET_TRAIN_CRUISE_SPEED`
+- [x] [`06DE`](src/game/scm_vm.cpp#L6594) `GET_TRAIN_CABOOSE`
+- [x] [`078A`](src/game/scm_vm.cpp#L6498) `GET_TRAIN_CARRIAGE`
+- [x] [`07C7`](src/game/scm_vm.cpp#L6643) `SET_MISSION_TRAIN_COORDINATES`
+- [x] [`0981`](src/game/scm_vm.cpp#L6595) `HAS_TRAIN_DERAILED`
+- [x] [`09CF`](src/game/scm_vm.cpp#L6629) `SET_TRAIN_FORCED_TO_SLOW_DOWN`
+- [x] [`0A06`](src/game/scm_vm.cpp#L6597) `IS_NEXT_STATION_ALLOWED`
+- [x] [`0A07`](src/game/scm_vm.cpp#L6598) `SKIP_TO_NEXT_ALLOWED_STATION`
+
+## Police helicopters and scripted flight
+
+- [x] [`096A`](src/game/scm_vm.cpp#L11460) `SWITCH_POLICE_HELIS`
+- [x] [`0727`](src/game/scm_vm.cpp#L6570) `POLICE_HELI_CHASE_ENTITY`
+- [x] [`0726`](src/game/scm_vm.cpp#L6571) `HELI_FOLLOW_ENTITY`
+- [x] [`0780`](src/game/scm_vm.cpp#L9759) `HELI_KEEP_ENTITY_IN_VIEW`
+- [x] [`04A2`](src/game/scm_vm.cpp#L6569) `HELI_GOTO_COORDS`
+- [x] [`04D0`](src/game/scm_vm.cpp#L9748) `SET_HELI_ORIENTATION`
+- [x] [`04D1`](src/game/scm_vm.cpp#L9749) `CLEAR_HELI_ORIENTATION`
+- [x] [`04DF`](src/game/scm_vm.cpp#L9750) `SET_HELI_STABILISER`
+- [x] [`0853`](src/game/scm_vm.cpp#L9751) `SET_HELI_REACHED_TARGET_DISTANCE`
+- [x] [`0743`](src/game/scm_vm.cpp#L9758) `HELI_LAND_AT_COORDS`
+- [x] [`0564`](src/game/scm_vm.cpp#L9742) `MAKE_HELI_COME_CRASHING_DOWN`
+- [x] [`07BB`](src/game/scm_vm.cpp#L9747) `ACTIVATE_HELI_SPEED_CHEAT`
+
+## Winches, lifting equipment and towing
+
+- [x] [`0788`](src/game/scm_vm.cpp#L9784) `ATTACH_WINCH_TO_HELI`
+- [x] [`078B`](src/game/scm_vm.cpp#L9784) `GRAB_ENTITY_ON_WINCH`
+- [x] [`0796`](src/game/scm_vm.cpp#L9785) `GET_ROPE_HEIGHT_FOR_OBJECT`
+- [x] [`0797`](src/game/scm_vm.cpp#L9785) `SET_ROPE_HEIGHT_FOR_OBJECT`
+- [x] [`0798`](src/game/scm_vm.cpp#L9785) `GRAB_ENTITY_ON_ROPE_FOR_OBJECT`
+- [x] [`08A5`](src/game/scm_vm.cpp#L9779) `WINCH_CAN_PICK_VEHICLE_UP`
+- [x] [`0916`](src/game/scm_vm.cpp#L9779) `WINCH_CAN_PICK_OBJECT_UP`
+- [x] [`0683`](src/game/scm_vm.cpp#L9907) `ATTACH_CAR_TO_CAR`
+- [x] [`0684`](src/game/scm_vm.cpp#L9921) `DETACH_CAR`
+- [x] [`0893`](src/game/scm_vm.cpp#L9927) `ATTACH_TRAILER_TO_CAB`
+- [x] [`08A4`](src/game/scm_vm.cpp#L6617) `CONTROL_MOVABLE_VEHICLE_PART`
+- [x] [`098D`](src/game/scm_vm.cpp#L6638) `GET_CAR_MOVING_COMPONENT_OFFSET`
+
+## Swimming, water contact and boat control
+
+- [x] [`04AD`](src/game/scm_vm.cpp#L5984) `IS_CHAR_IN_WATER`
+- [x] [`0965`](src/game/scm_vm.cpp#L5985) `IS_CHAR_SWIMMING`
+- [x] [`0966`](src/game/scm_vm.cpp#L6068) `GET_CHAR_SWIM_STATE`
+- [x] [`0A28`](src/game/scm_vm.cpp#L5506) `SET_SWIM_SPEED`
+- [x] [`07E1`](src/game/scm_vm.cpp#L2029) `TASK_SWIM_TO_COORD`
+- [x] [`04D8`](src/game/scm_vm.cpp#L6921) `SET_CHAR_DROWNS_IN_WATER`
+- [x] [`02BF`](src/game/scm_vm.cpp#L9525) `IS_CAR_IN_WATER`
+- [x] [`039C`](src/game/scm_vm.cpp#L6922) `SET_CAR_WATERTIGHT`
+- [x] [`02D3`](src/game/scm_vm.cpp#L6733) `BOAT_GOTO_COORDS`
+- [x] [`02DB`](src/game/scm_vm.cpp#L6739) `SET_BOAT_CRUISE_SPEED`
+- [x] [`0323`](src/game/scm_vm.cpp#L6740) `ANCHOR_BOAT`
+
+## Fixed-wing flight and landing gear
+
+- [x] [`04D2`](src/game/scm_vm.cpp#L6635) `PLANE_GOTO_COORDS`
+- [x] [`070F`](src/game/scm_vm.cpp#L6636) `PLANE_FLY_IN_DIRECTION`
+- [x] [`0710`](src/game/scm_vm.cpp#L6637) `PLANE_FOLLOW_ENTITY`
+- [x] [`0742`](src/game/scm_vm.cpp#L6660) `SET_PLANE_THROTTLE`
+- [x] [`0745`](src/game/scm_vm.cpp#L6679) `PLANE_STARTS_IN_AIR`
+- [x] [`08E6`](src/game/scm_vm.cpp#L6627) `SET_PLANE_UNDERCARRIAGE_UP`
+- [x] [`091F`](src/game/scm_vm.cpp#L6680) `GET_PLANE_UNDERCARRIAGE_POSITION`
+
+## Garage doors, mission deliveries and resprays
+
+- [x] [`021B`](src/game/scm_vm.cpp#L8725) `SET_TARGET_CAR_FOR_MISSION_GARAGE`
+- [x] [`0299`](src/game/scm_vm.cpp#L8726) `ACTIVATE_GARAGE`
+- [x] [`02B9`](src/game/scm_vm.cpp#L8727) `DEACTIVATE_GARAGE`
+- [x] [`02FA`](src/game/scm_vm.cpp#L8728) `CHANGE_GARAGE_TYPE`
+- [x] [`0360`](src/game/scm_vm.cpp#L8729) `OPEN_GARAGE`
+- [x] [`0361`](src/game/scm_vm.cpp#L8730) `CLOSE_GARAGE`
+- [x] [`03B0`](src/game/scm_vm.cpp#L8731) `IS_GARAGE_OPEN`
+- [x] [`03B1`](src/game/scm_vm.cpp#L8732) `IS_GARAGE_CLOSED`
+- [x] [`09D4`](src/game/scm_vm.cpp#L7057) `CLEAR_WANTED_LEVEL_IN_GARAGE`
+
+## Vehicle upgrades and paintjobs
+
+- [x] [`06E5`](src/game/scm_vm.cpp#L6521) `GET_AVAILABLE_VEHICLE_MOD`
+- [x] [`06E6`](src/game/scm_vm.cpp#L6522) `GET_VEHICLE_MOD_TYPE`
+- [x] [`06E7`](src/game/scm_vm.cpp#L6523) `ADD_VEHICLE_MOD`
+- [x] [`06E8`](src/game/scm_vm.cpp#L6524) `REMOVE_VEHICLE_MOD`
+- [x] [`06E9`](src/game/scm_vm.cpp#L6525) `REQUEST_VEHICLE_MOD`
+- [x] [`06EA`](src/game/scm_vm.cpp#L6526) `HAS_VEHICLE_MOD_LOADED`
+- [x] [`06EB`](src/game/scm_vm.cpp#L6527) `MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED`
+- [x] [`06ED`](src/game/scm_vm.cpp#L6248) `GIVE_VEHICLE_PAINTJOB`
+- [x] [`0988`](src/game/scm_vm.cpp#L6691) `GET_CURRENT_VEHICLE_PAINTJOB`
+- [x] [`096B`](src/game/scm_vm.cpp#L6511) `STORE_CAR_MOD_STATE`
+- [x] [`096C`](src/game/scm_vm.cpp#L6512) `RESTORE_CAR_MOD_STATE`
+
+## Mod shops and touch menus
+
+- [x] [`075E`](src/game/scm_vm.cpp#L11238) `LOAD_SHOP`
+- [x] [`0760`](src/game/scm_vm.cpp#L11252) `GET_ITEM_IN_SHOP`
+- [x] [`0783`](src/game/scm_vm.cpp#L11272) `GET_SHOPPING_EXTRA_INFO`
+- [x] [`08D4`](src/game/scm_vm.cpp#L11299) `CREATE_MENU`
+- [x] [`08D6`](src/game/scm_vm.cpp#L11364) `SET_MENU_COLUMN_ORIENTATION`
+- [x] [`08D8`](src/game/scm_vm.cpp#L11320) `GET_MENU_ITEM_ACCEPTED`
+- [x] [`08DB`](src/game/scm_vm.cpp#L11328) `SET_MENU_COLUMN`
+- [x] [`08EE`](src/game/scm_vm.cpp#L11347) `SET_MENU_ITEM_WITH_NUMBER`
+- [x] [`08EF`](src/game/scm_vm.cpp#L11347) `SET_MENU_ITEM_WITH_2_NUMBERS`
+- [x] [`0964`](src/game/scm_vm.cpp#L11299) `CREATE_MENU_GRID`
+- [x] [`09DB`](src/game/scm_vm.cpp#L11364) `SET_MENU_COLUMN_WIDTH`
+- [x] [`0A22`](src/game/scm_vm.cpp#L11366) `CHANGE_CAR_COLOUR_FROM_MENU`
+- [x] [`0A23`](src/game/scm_vm.cpp#L11365) `HIGHLIGHT_MENU_ITEM`
+
+## Gang recruitment and group orders
+
+- [x] [`07B4`](src/game/scm_vm.cpp#L9340) `SET_PLAYER_GROUP_RECRUITMENT`
+- [x] [`0956`](src/game/scm_vm.cpp#L9299) `FIND_MAX_NUMBER_OF_GROUP_MEMBERS`
+- [x] [`08F4`](src/game/scm_vm.cpp#L9344) `SET_SCRIPT_LIMIT_TO_GANG_SIZE`
+- [x] [`046D`](src/game/scm_vm.cpp#L9249) `GET_NUMBER_OF_FOLLOWERS`
+- [x] [`07CB`](src/game/scm_vm.cpp#L9334) `LISTEN_TO_PLAYER_GROUP_COMMANDS`
+- [x] [`0940`](src/game/scm_vm.cpp#L9322) `SET_GROUP_FOLLOW_STATUS`
+- [x] [`0A20`](src/game/scm_vm.cpp#L9328) `SET_PLAYER_GROUP_TO_FOLLOW_ALWAYS`
+- [x] [`0A31`](src/game/scm_vm.cpp#L9329) `SET_PLAYER_GROUP_TO_FOLLOW_NEVER`
+- [x] [`06F0`](src/game/scm_vm.cpp#L9286) `SET_GROUP_SEPARATION_RANGE`
+- [x] [`087F`](src/game/scm_vm.cpp#L9293) `SET_CHAR_NEVER_LEAVES_GROUP`
+- [x] [`09DD`](src/game/scm_vm.cpp#L9302) `MAKE_ROOM_IN_PLAYER_GANG_FOR_MISSION_PEDS`
+
+## Vehicle damage and collisions
+
+- [x] [`01EC`](src/game/scm_vm.cpp#L8669) `SET_CAR_HEAVY`
+- [x] [`03AB`](src/game/scm_vm.cpp#L7001) `SET_CAR_STRONG`
+- [x] [`03ED`](src/game/scm_vm.cpp#L7004) `SET_UPSIDEDOWN_CAR_NOT_DAMAGED`
+- [x] [`03F4`](src/game/scm_vm.cpp#L6995) `SET_ALL_CARS_CAN_BE_DAMAGED`
+- [x] [`0495`](src/game/scm_vm.cpp#L8431) `IS_CAR_ON_FIRE`
+- [x] [`051D`](src/game/scm_vm.cpp#L9561) `HAS_CAR_BEEN_DAMAGED_BY_CAR`
+- [x] [`053F`](src/game/scm_vm.cpp#L7012) `SET_CAN_BURST_CAR_TYRES`
+- [x] [`081D`](src/game/scm_vm.cpp#L6498) `SET_CAR_ENGINE_BROKEN`
+- [x] [`099A`](src/game/scm_vm.cpp#L8670) `SET_CAR_COLLISION`
+
+## Vehicle occupants and door control
+
+- [x] [`0430`](src/game/scm_vm.cpp#L7610) `WARP_CHAR_INTO_CAR_AS_PASSENGER`
+- [x] [`0526`](src/game/scm_vm.cpp#L7002) `SET_CHAR_STAY_IN_CAR_WHEN_JACKED`
+- [x] [`0560`](src/game/scm_vm.cpp#L7582) `CREATE_RANDOM_CHAR_AS_DRIVER`
+- [x] [`072A`](src/game/scm_vm.cpp#L2011) `TASK_WARP_CHAR_INTO_CAR_AS_DRIVER`
+- [x] [`072B`](src/game/scm_vm.cpp#L2184) `TASK_WARP_CHAR_INTO_CAR_AS_PASSENGER`
+- [x] [`08C6`](src/game/scm_vm.cpp#L6461) `SET_CHAR_CAN_BE_KNOCKED_OFF_BIKE`
+- [x] [`095E`](src/game/scm_vm.cpp#L7801) `CONTROL_CAR_DOOR`
+- [x] [`09C9`](src/game/scm_vm.cpp#L7668) `REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION`
+
+## Traffic behaviour and path switches
+
+- [x] [`00AE`](src/game/scm_vm.cpp#L6338) `SET_CAR_DRIVING_STYLE`
+- [x] [`048B`](src/game/scm_vm.cpp#L7735) `SET_CAR_RANDOM_ROUTE_SEED`
+- [x] [`06BB`](src/game/scm_vm.cpp#L8283) `TASK_DRIVE_POINT_ROUTE`
+- [x] [`01E7`](src/game/scm_vm.cpp#L6438) `SWITCH_ROADS_ON`
+- [x] [`01E8`](src/game/scm_vm.cpp#L6438) `SWITCH_ROADS_OFF`
+- [x] [`022A`](src/game/scm_vm.cpp#L6439) `SWITCH_PED_ROADS_ON`
+- [x] [`022B`](src/game/scm_vm.cpp#L6439) `SWITCH_PED_ROADS_OFF`
+- [x] [`091D`](src/game/scm_vm.cpp#L6440) `SWITCH_ROADS_BACK_TO_ORIGINAL`
+- [x] [`091E`](src/game/scm_vm.cpp#L6440) `SWITCH_PED_ROADS_BACK_TO_ORIGINAL`
+- [x] [`0994`](src/game/scm_vm.cpp#L6850) `MARK_ROAD_NODE_AS_DONT_WANDER`
+
+## Melee, recovery and threat scanning
+
+- [x] [`07FE`](src/game/scm_vm.cpp#L8043) `GIVE_MELEE_ATTACK_TO_CHAR`
+- [x] [`05BB`](src/game/scm_vm.cpp#L2026) `TASK_FALL_AND_GET_UP`
+- [x] [`0673`](src/game/scm_vm.cpp#L2033) `TASK_DIVE_AND_GET_UP`
+- [x] [`0946`](src/game/scm_vm.cpp#L8037) `SET_CHAR_USES_UPPERBODY_DAMAGE_ANIMS_ONLY`
+- [x] [`0688`](src/game/scm_vm.cpp#L2013) `TASK_TOGGLE_PED_THREAT_SCANNER`
+
+## Script camera channels and collision
+
+The DS uses four deterministic shake profiles and resolves obstructions against resident collision geometry.
+
+- [x] [`0920`](src/game/scm_vm.cpp#L11939) `CAMERA_SET_VECTOR_TRACK`
+- [x] [`0936`](src/game/scm_vm.cpp#L11940) `CAMERA_SET_VECTOR_MOVE`
+- [x] [`0922`](src/game/scm_vm.cpp#L11952) `CAMERA_SET_LERP_FOV`
+- [x] [`099C`](src/game/scm_vm.cpp#L6948) `CAMERA_SET_SHAKE_SIMULATION_SIMPLE`
+- [x] [`09EC`](src/game/scm_vm.cpp#L6896) `ALLOW_FIXED_CAMERA_COLLISION`
+
+## NPC approaches and following
+
+Streamed NPCs use resident path nodes. Footstep tracking retains eight positions per actor.
+
+- [x] [`05D9`](src/game/scm_vm.cpp#L8213) `TASK_GOTO_CHAR`
+- [x] [`06A8`](src/game/scm_vm.cpp#L8170) `TASK_GOTO_CHAR_OFFSET`
+- [x] [`0772`](src/game/scm_vm.cpp#L8219) `TASK_GOTO_CAR`
+- [x] [`0850`](src/game/scm_vm.cpp#L8220) `TASK_FOLLOW_FOOTSTEPS`
+- [x] [`0859`](src/game/scm_vm.cpp#L8221) `TASK_WALK_ALONGSIDE_CHAR`
+
+## Street furniture and scripted attractors
+
+The DS uses loaded street furniture and existing PED clips. Three related
+commands remain partial. The fifth field of 061D is undocumented. 0621
+supports matching sequence commands and standalone ATM or seating tasks.
+08A0 recognizes BENCH, SEAT and ATM placements alongside script objects.
+Other static map attractor types still need placement data.
+
+- [x] [`05C7`](src/game/scm_vm.cpp#L8303) `TASK_USE_ATM`
+- [x] [`06B0`](src/game/scm_vm.cpp#L8304) `TASK_SIT_DOWN`
+- [x] [`06E2`](src/game/scm_vm.cpp#L10492) `TASK_GO_TO_OBJECT`
+- [x] [`074C`](src/game/scm_vm.cpp#L8313) `TASK_USE_ATTRACTOR`
+- [x] [`0642`](src/game/scm_vm.cpp#L11711) `IS_CHAR_AT_SCRIPTED_ATTRACTOR`
+
 ## Overview
 
 | Category | Opcodes |
 |---|---:|
-| [Characters and groups](#bereich-1) | 114 |
-| [NPC tasks](#bereich-2) | 57 |
-| [Player and controls](#bereich-3) | 37 |
-| [Vehicles and garages](#bereich-4) | 87 |
-| [Aircraft, trains, boats and trailers](#bereich-5) | 39 |
-| [World and paths](#bereich-6) | 66 |
-| [Objects and pickups](#bereich-7) | 56 |
-| [Camera and cutscenes](#bereich-8) | 39 |
+| [Characters and groups](#bereich-1) | 96 |
+| [NPC tasks](#bereich-2) | 41 |
+| [Player and controls](#bereich-3) | 34 |
+| [Vehicles and garages](#bereich-4) | 40 |
+| [Aircraft, trains, boats and trailers](#bereich-5) | 5 |
+| [World and paths](#bereich-6) | 57 |
+| [Objects and pickups](#bereich-7) | 44 |
+| [Camera and cutscenes](#bereich-8) | 34 |
 | [Lighting and effects](#bereich-9) | 38 |
 | [HUD, radar and text](#bereich-10) | 53 |
 | [Audio and conversations](#bereich-11) | 16 |
-| [Streaming and scripts](#bereich-12) | 14 |
-| [Gameplay and statistics](#bereich-13) | 66 |
-| [Shops and menus](#bereich-14) | 17 |
+| [Streaming and scripts](#bereich-12) | 10 |
+| [Gameplay and statistics](#bereich-13) | 60 |
+| [Shops and menus](#bereich-14) | 4 |
 | [Math](#bereich-15) | 1 |
-| **Total** | **700** |
+| **Total** | **533** |
 
 <a id="bereich-1"></a>
-## Characters and groups (114)
+## Characters and groups (96)
 
 - [ ] [`0114`](src/game/scm_vm.cpp#L6995) `ADD_AMMO_TO_CHAR`
 - [ ] [`017B`](src/game/scm_vm.cpp#L6996) `SET_CHAR_AMMO`
@@ -391,24 +628,18 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`039E`](src/game/scm_vm.cpp#L6818) `SET_CHAR_CANT_BE_DRAGGED_OUT`
 - [ ] [`03A3`](src/game/scm_vm.cpp#L6017) `IS_CHAR_MALE`
 - [ ] [`03FE`](src/game/scm_vm.cpp#L6022) `SET_CHAR_MONEY`
-- [ ] [`0430`](src/game/scm_vm.cpp#L7413) `WARP_CHAR_INTO_CAR_AS_PASSENGER`
 - [ ] [`0433`](src/game/scm_vm.cpp#L7826) `SET_CHAR_IS_CHRIS_CRIMINAL`
 - [ ] [`0446`](src/game/scm_vm.cpp#L6816) `SET_CHAR_SUFFERS_CRITICAL_HITS`
 - [ ] [`0464`](src/game/scm_vm.cpp#L5906) `ATTACH_CHAR_TO_CAR`
-- [ ] [`046D`](src/game/scm_vm.cpp#L9036) `GET_NUMBER_OF_FOLLOWERS`
 - [ ] [`0480`](src/game/scm_vm.cpp#L8663) `CAN_CHAR_SEE_DEAD_CHAR`
 - [ ] [`0489`](src/game/scm_vm.cpp#L10338) `SHUT_CHAR_UP`
 - [ ] [`0491`](src/game/scm_vm.cpp#L7036) `HAS_CHAR_GOT_WEAPON`
-- [ ] [`04AD`](src/game/scm_vm.cpp#L5875) `IS_CHAR_IN_WATER`
 - [ ] [`04B8`](src/game/scm_vm.cpp#L6983) `GET_CHAR_WEAPON_IN_SLOT`
 - [ ] [`04C5`](src/game/scm_vm.cpp#L8675) `HAS_CHAR_BEEN_PHOTOGRAPHED`
-- [ ] [`04D8`](src/game/scm_vm.cpp#L6802) `SET_CHAR_DROWNS_IN_WATER`
 - [ ] [`04F4`](src/game/scm_vm.cpp#L5906) `ATTACH_CHAR_TO_OBJECT`
 - [ ] [`0503`](src/game/scm_vm.cpp#L9274) `CREATE_SWAT_ROPE`
 - [ ] [`051B`](src/game/scm_vm.cpp#L9345) `HAS_CHAR_BEEN_DAMAGED_BY_CAR`
-- [ ] [`0526`](src/game/scm_vm.cpp#L6805) `SET_CHAR_STAY_IN_CAR_WHEN_JACKED`
 - [ ] [`054A`](src/game/scm_vm.cpp#L7835) `SET_CHAR_CAN_BE_SHOT_IN_VEHICLE`
-- [ ] [`0560`](src/game/scm_vm.cpp#L7385) `CREATE_RANDOM_CHAR_AS_DRIVER`
 - [ ] [`0561`](src/game/scm_vm.cpp#L7341) `CREATE_RANDOM_CHAR_AS_PASSENGER`
 - [ ] [`0568`](src/game/scm_vm.cpp#L6817) `SET_CHAR_NEVER_TARGETTED`
 - [ ] [`0597`](src/game/scm_vm.cpp#L7668) `IS_CHAR_DUCKING`
@@ -417,13 +648,12 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0614`](src/game/scm_vm.cpp#L10234) `SET_CHAR_ANIM_CURRENT_TIME`
 - [ ] [`0619`](src/game/scm_vm.cpp#L11378) `SET_CHAR_COLLISION`
 - [ ] [`061A`](src/game/scm_vm.cpp#L10235) `GET_CHAR_ANIM_TOTAL_TIME`
-- [ ] [`061D`](src/game/scm_vm.cpp#L11272) `ADD_ATTRACTOR`
+- [ ] [`061D`](src/game/scm_vm.cpp#L11642) `ADD_ATTRACTOR`
 - [ ] [`061E`](src/game/scm_vm.cpp#L11300) `CLEAR_ATTRACTOR`
-- [ ] [`0621`](src/game/scm_vm.cpp#L11309) `CREATE_CHAR_AT_ATTRACTOR`
+- [ ] [`0621`](src/game/scm_vm.cpp#L11680) `CREATE_CHAR_AT_ATTRACTOR`
 - [ ] [`062F`](src/game/scm_vm.cpp#L9051) `CREATE_GROUP`
 - [ ] [`0630`](src/game/scm_vm.cpp#L9137) `SET_GROUP_LEADER`
 - [ ] [`0631`](src/game/scm_vm.cpp#L9138) `SET_GROUP_MEMBER`
-- [ ] [`0642`](src/game/scm_vm.cpp#L11323) `IS_CHAR_AT_SCRIPTED_ATTRACTOR`
 - [ ] [`0648`](src/game/scm_vm.cpp#L7997) `SET_FOLLOW_NODE_THRESHOLD_DISTANCE`
 - [ ] [`065C`](src/game/scm_vm.cpp#L11568) `REMOVE_DECISION_MAKER`
 - [ ] [`0680`](src/game/scm_vm.cpp#L11301) `ADD_PEDTYPE_AS_ATTRACTOR_USER`
@@ -431,7 +661,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`06AC`](src/game/scm_vm.cpp#L7778) `GET_CHAR_SPEED`
 - [ ] [`06AD`](src/game/scm_vm.cpp#L11550) `SET_GROUP_DECISION_MAKER`
 - [ ] [`06AE`](src/game/scm_vm.cpp#L11511) `LOAD_GROUP_DECISION_MAKER`
-- [ ] [`06F0`](src/game/scm_vm.cpp#L9073) `SET_GROUP_SEPARATION_RANGE`
 - [ ] [`06FF`](src/game/scm_vm.cpp#L5949) `ARE_ANY_CHARS_NEAR_CHAR`
 - [ ] [`070B`](src/game/scm_vm.cpp#L10142) `DROP_OBJECT`
 - [ ] [`0749`](src/game/scm_vm.cpp#L11478) `CLEAR_GROUP_DECISION_MAKER_EVENT_RESPONSE`
@@ -443,11 +672,9 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`07A1`](src/game/scm_vm.cpp#L9243) `SET_NEXT_DESIRED_MOVE_STATE`
 - [ ] [`07A9`](src/game/scm_vm.cpp#L9747) `IS_CHAR_IN_ANY_SEARCHLIGHT`
 - [ ] [`07B3`](src/game/scm_vm.cpp#L9060) `SET_GROUP_DEFAULT_TASK_ALLOCATOR`
-- [ ] [`07CB`](src/game/scm_vm.cpp#L9121) `LISTEN_TO_PLAYER_GROUP_COMMANDS`
 - [ ] [`07DD`](src/game/scm_vm.cpp#L7837) `SET_CHAR_SHOOT_RATE`
 - [ ] [`07E5`](src/game/scm_vm.cpp#L11515) `COPY_CHAR_DECISION_MAKER`
 - [ ] [`07E6`](src/game/scm_vm.cpp#L11512) `COPY_GROUP_DECISION_MAKER`
-- [ ] [`07FE`](src/game/scm_vm.cpp#L7838) `GIVE_MELEE_ATTACK_TO_CHAR`
 - [ ] [`0816`](src/game/scm_vm.cpp#L6133) `SET_CHAR_KINDA_STAY_IN_SAME_PLACE`
 - [ ] [`0818`](src/game/scm_vm.cpp#L7664) `IS_CHAR_IN_AIR`
 - [ ] [`0819`](src/game/scm_vm.cpp#L5957) `GET_CHAR_HEIGHT_ABOVE_GROUND`
@@ -458,22 +685,16 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0856`](src/game/scm_vm.cpp#L6023) `SET_CHAR_ALLOWED_TO_DUCK`
 - [ ] [`087D`](src/game/scm_vm.cpp#L10108) `SET_GROUP_SEQUENCE`
 - [ ] [`087E`](src/game/scm_vm.cpp#L7831) `SET_CHAR_DROPS_WEAPONS_WHEN_DEAD`
-- [ ] [`087F`](src/game/scm_vm.cpp#L9080) `SET_CHAR_NEVER_LEAVES_GROUP`
 - [ ] [`0887`](src/game/scm_vm.cpp#L5922) `SET_HEADING_LIMIT_FOR_ATTACHED_CHAR`
 - [ ] [`0889`](src/game/scm_vm.cpp#L5996) `GET_DEAD_CHAR_COORDINATES`
 - [ ] [`089F`](src/game/scm_vm.cpp#L5958) `GET_PED_TYPE`
-- [ ] [`08C6`](src/game/scm_vm.cpp#L6278) `SET_CHAR_CAN_BE_KNOCKED_OFF_BIKE`
 - [ ] [`08C7`](src/game/scm_vm.cpp#L6036) `SET_CHAR_COORDINATES_DONT_WARP_GANG`
 - [ ] [`093B`](src/game/scm_vm.cpp#L7824) `SET_CHAR_BULLETPROOF_VEST`
-- [ ] [`0940`](src/game/scm_vm.cpp#L9109) `SET_GROUP_FOLLOW_STATUS`
-- [ ] [`0946`](src/game/scm_vm.cpp#L7832) `SET_CHAR_USES_UPPERBODY_DAMAGE_ANIMS_ONLY`
 - [ ] [`0947`](src/game/scm_vm.cpp#L10311) `SET_CHAR_SAY_CONTEXT`
 - [ ] [`094D`](src/game/scm_vm.cpp#L10357) `IS_CHAR_TALKING`
 - [ ] [`094E`](src/game/scm_vm.cpp#L10340) `DISABLE_CHAR_SPEECH`
 - [ ] [`094F`](src/game/scm_vm.cpp#L10341) `ENABLE_CHAR_SPEECH`
 - [ ] [`0961`](src/game/scm_vm.cpp#L6135) `SET_CHAR_KEEP_TASK`
-- [ ] [`0965`](src/game/scm_vm.cpp#L5876) `IS_CHAR_SWIMMING`
-- [ ] [`0966`](src/game/scm_vm.cpp#L5959) `GET_CHAR_SWIM_STATE`
 - [ ] [`0978`](src/game/scm_vm.cpp#L11513) `COPY_SHARED_CHAR_DECISION_MAKER`
 - [ ] [`0982`](src/game/scm_vm.cpp#L7825) `SET_CHAR_FORCE_DIE_IN_CAR`
 - [ ] [`09A1`](src/game/scm_vm.cpp#L10142) `DROP_SECOND_OBJECT`
@@ -481,28 +702,23 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`09A8`](src/game/scm_vm.cpp#L7723) `IS_CHAR_HEAD_MISSING`
 - [ ] [`09B5`](src/game/scm_vm.cpp#L7833) `SET_CHAR_SIGNAL_AFTER_KILL`
 - [ ] [`09BC`](src/game/scm_vm.cpp#L6035) `SET_CHAR_COORDINATES_DONT_WARP_GANG_NO_OFFSET`
-- [ ] [`09C9`](src/game/scm_vm.cpp#L7471) `REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION`
 - [ ] [`09D5`](src/game/scm_vm.cpp#L10312) `SET_CHAR_SAY_CONTEXT_IMPORTANT`
 - [ ] [`09D6`](src/game/scm_vm.cpp#L10313) `SET_CHAR_SAY_SCRIPT`
 - [ ] [`09F2`](src/game/scm_vm.cpp#L11575) `DOES_DECISION_MAKER_EXIST`
 - [ ] [`09F4`](src/game/scm_vm.cpp#L7998) `IGNORE_HEIGHT_DIFFERENCE_FOLLOWING_NODES`
 - [ ] [`09F6`](src/game/scm_vm.cpp#L6806) `SET_CHAR_GET_OUT_UPSIDE_DOWN_CAR`
 - [ ] [`0A27`](src/game/scm_vm.cpp#L7830) `SET_DEATH_WEAPONS_PERSIST`
-- [ ] [`0A28`](src/game/scm_vm.cpp#L5396) `SET_SWIM_SPEED`
 
 <a id="bereich-2"></a>
-## NPC tasks (57)
+## NPC tasks (41)
 
-- [ ] [`05BB`](src/game/scm_vm.cpp#L7946) `TASK_FALL_AND_GET_UP`
 - [ ] [`05BC`](src/game/scm_vm.cpp#L7948) `TASK_JUMP`
 - [ ] [`05BE`](src/game/scm_vm.cpp#L7950) `TASK_DIE`
 - [ ] [`05C0`](src/game/scm_vm.cpp#L7941) `TASK_LOOK_AT_VEHICLE`
 - [ ] [`05C1`](src/game/scm_vm.cpp#L7951) `TASK_SAY`
 - [ ] [`05C2`](src/game/scm_vm.cpp#L7952) `TASK_SHAKE_FIST`
-- [ ] [`05C7`](src/game/scm_vm.cpp#L7952) `TASK_USE_ATM`
 - [ ] [`05C9`](src/game/scm_vm.cpp#L7959) `TASK_LOOK_ABOUT`
 - [ ] [`05D8`](src/game/scm_vm.cpp#L8076) `TASK_FOLLOW_POINT_ROUTE`
-- [ ] [`05D9`](src/game/scm_vm.cpp#L8008) `TASK_GOTO_CHAR`
 - [ ] [`0603`](src/game/scm_vm.cpp#L7974) `TASK_GO_TO_COORD_ANY_MEANS`
 - [ ] [`0634`](src/game/scm_vm.cpp#L7889) `TASK_KILL_CHAR_ON_FOOT_WHILE_DUCKING`
 - [ ] [`0635`](src/game/scm_vm.cpp#L7957) `TASK_AIM_GUN_AT_CHAR`
@@ -511,25 +727,15 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0667`](src/game/scm_vm.cpp#L7891) `TASK_AIM_GUN_AT_COORD`
 - [ ] [`0668`](src/game/scm_vm.cpp#L7958) `TASK_SHOOT_AT_COORD`
 - [ ] [`0672`](src/game/scm_vm.cpp#L7892) `TASK_DESTROY_CAR`
-- [ ] [`0673`](src/game/scm_vm.cpp#L7946) `TASK_DIVE_AND_GET_UP`
-- [ ] [`0688`](src/game/scm_vm.cpp#L7944) `TASK_TOGGLE_PED_THREAT_SCANNER`
 - [ ] [`06A5`](src/game/scm_vm.cpp#L7946) `TASK_DIVE_FROM_ATTACHMENT_AND_GET_UP`
-- [ ] [`06A8`](src/game/scm_vm.cpp#L7965) `TASK_GOTO_CHAR_OFFSET`
 - [ ] [`06A9`](src/game/scm_vm.cpp#L7941) `TASK_LOOK_AT_COORD`
-- [ ] [`06B0`](src/game/scm_vm.cpp#L7953) `TASK_SIT_DOWN`
-- [ ] [`06BB`](src/game/scm_vm.cpp#L8078) `TASK_DRIVE_POINT_ROUTE`
 - [ ] [`06C2`](src/game/scm_vm.cpp#L7893) `TASK_GO_TO_COORD_WHILE_AIMING`
-- [ ] [`06E2`](src/game/scm_vm.cpp#L10130) `TASK_GO_TO_OBJECT`
 - [ ] [`06E3`](src/game/scm_vm.cpp#L7879) `TASK_WEAPON_ROLL`
 - [ ] [`070A`](src/game/scm_vm.cpp#L10155) `TASK_PICK_UP_OBJECT`
 - [ ] [`0713`](src/game/scm_vm.cpp#L7894) `TASK_DRIVE_BY`
 - [ ] [`0729`](src/game/scm_vm.cpp#L7943) `TASK_USE_MOBILE_PHONE`
-- [ ] [`072A`](src/game/scm_vm.cpp#L7972) `TASK_WARP_CHAR_INTO_CAR_AS_DRIVER`
-- [ ] [`072B`](src/game/scm_vm.cpp#L7971) `TASK_WARP_CHAR_INTO_CAR_AS_PASSENGER`
-- [ ] [`074C`](src/game/scm_vm.cpp#L7962) `TASK_USE_ATTRACTOR`
 - [ ] [`074D`](src/game/scm_vm.cpp#L7895) `TASK_SHOOT_AT_CHAR`
 - [ ] [`0762`](src/game/scm_vm.cpp#L7950) `TASK_DEAD`
-- [ ] [`0772`](src/game/scm_vm.cpp#L8014) `TASK_GOTO_CAR`
 - [ ] [`078F`](src/game/scm_vm.cpp#L7947) `TASK_CLIMB`
 - [ ] [`07A3`](src/game/scm_vm.cpp#L7896) `TASK_GOTO_CHAR_AIMING`
 - [ ] [`07A5`](src/game/scm_vm.cpp#L7897) `TASK_KILL_CHAR_ON_FOOT_TIMED`
@@ -537,22 +743,19 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`07BC`](src/game/scm_vm.cpp#L7961) `TASK_SET_CHAR_DECISION_MAKER`
 - [ ] [`07C9`](src/game/scm_vm.cpp#L10131) `TASK_COMPLEX_PICKUP_OBJECT`
 - [ ] [`07CD`](src/game/scm_vm.cpp#L10175) `TASK_CHAR_SLIDE_TO_COORD`
-- [ ] [`07E1`](src/game/scm_vm.cpp#L7947) `TASK_SWIM_TO_COORD`
 - [ ] [`0804`](src/game/scm_vm.cpp#L10176) `TASK_CHAR_SLIDE_TO_COORD_AND_PLAY_ANIM`
 - [ ] [`0817`](src/game/scm_vm.cpp#L8077) `TASK_FOLLOW_PATROL_ROUTE`
 - [ ] [`0829`](src/game/scm_vm.cpp#L10177) `TASK_DIE_NAMED_ANIM`
-- [ ] [`0850`](src/game/scm_vm.cpp#L8015) `TASK_FOLLOW_FOOTSTEPS`
-- [ ] [`0859`](src/game/scm_vm.cpp#L8016) `TASK_WALK_ALONGSIDE_CHAR`
 - [ ] [`085B`](src/game/scm_vm.cpp#L7947) `TASK_KINDA_STAY_IN_SAME_PLACE`
 - [ ] [`088A`](src/game/scm_vm.cpp#L10178) `TASK_PLAY_ANIM_WITH_FLAGS`
-- [ ] [`08A0`](src/game/scm_vm.cpp#L11214) `TASK_USE_CLOSEST_MAP_ATTRACTOR`
+- [ ] [`08A0`](src/game/scm_vm.cpp#L11584) `TASK_USE_CLOSEST_MAP_ATTRACTOR`
 - [ ] [`099F`](src/game/scm_vm.cpp#L7960) `TASK_SET_IGNORE_WEAPON_RANGE_FLAG`
 - [ ] [`09A0`](src/game/scm_vm.cpp#L10154) `TASK_PICK_UP_SECOND_OBJECT`
 - [ ] [`0A1A`](src/game/scm_vm.cpp#L10179) `TASK_PLAY_ANIM_SECONDARY`
 - [ ] [`0A1D`](src/game/scm_vm.cpp#L7956) `TASK_HAND_GESTURE`
 
 <a id="bereich-3"></a>
-## Player and controls (37)
+## Player and controls (34)
 
 - [ ] [`00E2`](src/game/scm_vm.cpp#L8270) `GET_PAD_STATE`
 - [ ] [`015B`](src/game/scm_vm.cpp#L4767) `SHAKE_PAD`
@@ -572,7 +775,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0784`](src/game/scm_vm.cpp#L7265) `GIVE_PLAYER_CLOTHES`
 - [ ] [`0793`](src/game/scm_vm.cpp#L7267) `STORE_CLOTHES_STATE`
 - [ ] [`0794`](src/game/scm_vm.cpp#L7268) `RESTORE_CLOTHES_STATE`
-- [ ] [`07B4`](src/game/scm_vm.cpp#L9127) `SET_PLAYER_GROUP_RECRUITMENT`
 - [ ] [`0806`](src/game/scm_vm.cpp#L7731) `GET_TOTAL_NUMBER_OF_PEDS_KILLED_BY_PLAYER`
 - [ ] [`0858`](src/game/scm_vm.cpp#L9708) `SET_HEADING_FOR_ATTACHED_PLAYER`
 - [ ] [`0861`](src/game/scm_vm.cpp#L9709) `IS_ATTACHED_PLAYER_HEADING_ACHIEVED`
@@ -587,152 +789,65 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`09D9`](src/game/scm_vm.cpp#L5569) `USE_DETONATOR`
 - [ ] [`09EB`](src/game/scm_vm.cpp#L5412) `PLAYER_TAKE_OFF_GOGGLES`
 - [ ] [`09FF`](src/game/scm_vm.cpp#L4895) `SET_RESPAWN_POINT_FOR_DURATION_OF_MISSION`
-- [ ] [`0A20`](src/game/scm_vm.cpp#L9115) `SET_PLAYER_GROUP_TO_FOLLOW_ALWAYS`
-- [ ] [`0A31`](src/game/scm_vm.cpp#L9116) `SET_PLAYER_GROUP_TO_FOLLOW_NEVER`
 - [ ] [`0A3A`](src/game/scm_vm.cpp#L7737) `IS_LAST_BUILDING_MODEL_SHOT_BY_PLAYER`
 - [ ] [`0A4A`](src/game/scm_vm.cpp#L4775) `GET_PC_MOUSE_MOVEMENT`
 
 <a id="bereich-4"></a>
-## Vehicles and garages (87)
+## Vehicles and garages (40)
 
-- [ ] [`00AE`](src/game/scm_vm.cpp#L6154) `SET_CAR_DRIVING_STYLE`
 - [ ] [`01EA`](src/game/scm_vm.cpp#L7395) `GET_MAXIMUM_NUMBER_OF_PASSENGERS`
-- [ ] [`01EC`](src/game/scm_vm.cpp#L8462) `SET_CAR_HEAVY`
-- [ ] [`01F3`](src/game/scm_vm.cpp#L9700) `IS_CAR_IN_AIR_PROPER`
-- [ ] [`020D`](src/game/scm_vm.cpp#L8230) `IS_CAR_UPRIGHT`
 - [ ] [`0216`](src/game/scm_vm.cpp#L6310) `SET_TAXI_LIGHTS`
-- [ ] [`021B`](src/game/scm_vm.cpp#L8571) `SET_TARGET_CAR_FOR_MISSION_GARAGE`
-- [ ] [`0299`](src/game/scm_vm.cpp#L8572) `ACTIVATE_GARAGE`
-- [ ] [`02B9`](src/game/scm_vm.cpp#L8573) `DEACTIVATE_GARAGE`
-- [ ] [`02BF`](src/game/scm_vm.cpp#L9390) `IS_CAR_IN_WATER`
 - [ ] [`02CA`](src/game/scm_vm.cpp#L8688) `IS_CAR_ON_SCREEN`
-- [ ] [`02FA`](src/game/scm_vm.cpp#L8574) `CHANGE_GARAGE_TYPE`
 - [ ] [`0338`](src/game/scm_vm.cpp#L8693) `SET_CAR_VISIBLE`
-- [ ] [`0360`](src/game/scm_vm.cpp#L8575) `OPEN_GARAGE`
-- [ ] [`0361`](src/game/scm_vm.cpp#L8576) `CLOSE_GARAGE`
-- [ ] [`039C`](src/game/scm_vm.cpp#L6803) `SET_CAR_WATERTIGHT`
 - [ ] [`03A2`](src/game/scm_vm.cpp#L7466) `SET_CAR_STATUS`
-- [ ] [`03AB`](src/game/scm_vm.cpp#L6804) `SET_CAR_STRONG`
-- [ ] [`03B0`](src/game/scm_vm.cpp#L8577) `IS_GARAGE_OPEN`
-- [ ] [`03B1`](src/game/scm_vm.cpp#L8578) `IS_GARAGE_CLOSED`
-- [ ] [`03ED`](src/game/scm_vm.cpp#L6807) `SET_UPSIDEDOWN_CAR_NOT_DAMAGED`
-- [ ] [`0423`](src/game/scm_vm.cpp#L7536) `SET_CAR_TRACTION`
 - [ ] [`046E`](src/game/scm_vm.cpp#L5490) `GIVE_REMOTE_CONTROLLED_MODEL_TO_PLAYER`
 - [ ] [`048A`](src/game/scm_vm.cpp#L5516) `SET_ENABLE_RC_DETONATE`
-- [ ] [`048B`](src/game/scm_vm.cpp#L7537) `SET_CAR_RANDOM_ROUTE_SEED`
-- [ ] [`0495`](src/game/scm_vm.cpp#L8231) `IS_CAR_ON_FIRE`
 - [ ] [`04D6`](src/game/scm_vm.cpp#L5517) `SET_ENABLE_RC_DETONATE_ON_CONTACT`
 - [ ] [`04DB`](src/game/scm_vm.cpp#L5513) `REMOVE_RC_BUGGY`
 - [ ] [`0506`](src/game/scm_vm.cpp#L6484) `SET_CAR_MODEL_COMPONENTS`
-- [ ] [`051D`](src/game/scm_vm.cpp#L9347) `HAS_CAR_BEEN_DAMAGED_BY_CAR`
-- [ ] [`053F`](src/game/scm_vm.cpp#L6815) `SET_CAN_BURST_CAR_TYRES`
 - [ ] [`0594`](src/game/scm_vm.cpp#L6524) `SET_VEHICLE_TO_FADE_IN`
-- [ ] [`0683`](src/game/scm_vm.cpp#L9794) `ATTACH_CAR_TO_CAR`
-- [ ] [`0684`](src/game/scm_vm.cpp#L9808) `DETACH_CAR`
-- [ ] [`06BE`](src/game/scm_vm.cpp#L8500) `GET_CAR_ROLL`
-- [ ] [`06E5`](src/game/scm_vm.cpp#L6378) `GET_AVAILABLE_VEHICLE_MOD`
-- [ ] [`06E7`](src/game/scm_vm.cpp#L6380) `ADD_VEHICLE_MOD`
-- [ ] [`06E8`](src/game/scm_vm.cpp#L6381) `REMOVE_VEHICLE_MOD`
-- [ ] [`06ED`](src/game/scm_vm.cpp#L6113) `GIVE_VEHICLE_PAINTJOB`
 - [ ] [`06FD`](src/game/scm_vm.cpp#L8424) `SET_PLAYBACK_SPEED`
 - [ ] [`0705`](src/game/scm_vm.cpp#L8422) `START_PLAYBACK_RECORDED_CAR_USING_AI`
 - [ ] [`0706`](src/game/scm_vm.cpp#L8425) `SKIP_IN_PLAYBACK_RECORDED_CAR`
 - [ ] [`070C`](src/game/scm_vm.cpp#L11805) `EXPLODE_CAR_IN_CUTSCENE`
 - [ ] [`0715`](src/game/scm_vm.cpp#L5502) `TAKE_REMOTE_CONTROL_OF_CAR`
-- [ ] [`0731`](src/game/scm_vm.cpp#L8501) `SET_CAR_ROLL`
 - [ ] [`0763`](src/game/scm_vm.cpp#L8185) `SET_CAR_AS_MISSION_CAR`
-- [ ] [`077D`](src/game/scm_vm.cpp#L8502) `GET_CAR_PITCH`
 - [ ] [`079D`](src/game/scm_vm.cpp#L9661) `PLAYER_ENTERED_DOCK_CRANE`
 - [ ] [`079E`](src/game/scm_vm.cpp#L9661) `PLAYER_ENTERED_BUILDINGSITE_CRANE`
-- [ ] [`07D5`](src/game/scm_vm.cpp#L7492) `APPLY_FORCE_TO_CAR`
-- [ ] [`07DA`](src/game/scm_vm.cpp#L8477) `ADD_TO_CAR_ROTATION_VELOCITY`
-- [ ] [`07DB`](src/game/scm_vm.cpp#L8478) `SET_CAR_ROTATION_VELOCITY`
-- [ ] [`07EE`](src/game/scm_vm.cpp#L6311) `SET_CAR_ALWAYS_CREATE_SKIDS`
-- [ ] [`07F5`](src/game/scm_vm.cpp#L6312) `CONTROL_CAR_HYDRAULICS`
 - [ ] [`07F9`](src/game/scm_vm.cpp#L9661) `PLAYER_ENTERED_QUARRY_CRANE`
 - [ ] [`07FA`](src/game/scm_vm.cpp#L9661) `PLAYER_ENTERED_LAS_VEGAS_CRANE`
-- [ ] [`07FF`](src/game/scm_vm.cpp#L6313) `SET_CAR_HYDRAULICS`
-- [ ] [`0803`](src/game/scm_vm.cpp#L6314) `DOES_CAR_HAVE_HYDRAULICS`
-- [ ] [`081D`](src/game/scm_vm.cpp#L6315) `SET_CAR_ENGINE_BROKEN`
 - [ ] [`0841`](src/game/scm_vm.cpp#L6128) `SELECT_WEAPONS_FOR_VEHICLE`
 - [ ] [`084E`](src/game/scm_vm.cpp#L6141) `SET_VEHICLE_CAN_BE_TARGETTED`
 - [ ] [`085E`](src/game/scm_vm.cpp#L8423) `START_PLAYBACK_RECORDED_CAR_LOOPED`
 - [ ] [`0878`](src/game/scm_vm.cpp#L6224) `SET_VEHICLE_DIRT_LEVEL`
 - [ ] [`088B`](src/game/scm_vm.cpp#L6316) `SET_VEHICLE_AIR_RESISTANCE_MULTIPLIER`
-- [ ] [`08A4`](src/game/scm_vm.cpp#L6526) `CONTROL_MOVABLE_VEHICLE_PART`
-- [ ] [`08A5`](src/game/scm_vm.cpp#L9671) `WINCH_CAN_PICK_VEHICLE_UP`
 - [ ] [`08CB`](src/game/scm_vm.cpp#L11806) `EXPLODE_CAR_IN_CUTSCENE_SHAKE_AND_BITS`
 - [ ] [`08F2`](src/game/scm_vm.cpp#L6142) `VEHICLE_CAN_BE_TARGETTED_BY_HS_MISSILE`
 - [ ] [`08F3`](src/game/scm_vm.cpp#L6143) `SET_FREEBIES_IN_VEHICLE`
 - [ ] [`0939`](src/game/scm_vm.cpp#L9795) `ATTACH_CAR_TO_OBJECT`
 - [ ] [`0957`](src/game/scm_vm.cpp#L6813) `VEHICLE_DOES_PROVIDE_COVER`
-- [ ] [`095E`](src/game/scm_vm.cpp#L7601) `CONTROL_CAR_DOOR`
-- [ ] [`096B`](src/game/scm_vm.cpp#L6369) `STORE_CAR_MOD_STATE`
-- [ ] [`096C`](src/game/scm_vm.cpp#L6370) `RESTORE_CAR_MOD_STATE`
 - [ ] [`0975`](src/game/scm_vm.cpp#L6242) `IS_EMERGENCY_SERVICES_VEHICLE`
-- [ ] [`0988`](src/game/scm_vm.cpp#L6543) `GET_CURRENT_VEHICLE_PAINTJOB`
-- [ ] [`098D`](src/game/scm_vm.cpp#L6544) `GET_CAR_MOVING_COMPONENT_OFFSET`
-- [ ] [`099A`](src/game/scm_vm.cpp#L8463) `SET_CAR_COLLISION`
 - [ ] [`099B`](src/game/scm_vm.cpp#L8406) `CHANGE_PLAYBACK_TO_USE_AI`
 - [ ] [`09AB`](src/game/scm_vm.cpp#L10314) `RANDOM_PASSENGER_SAY`
 - [ ] [`09C4`](src/game/scm_vm.cpp#L6814) `SET_PETROL_TANK_WEAKPOINT`
 - [ ] [`09E9`](src/game/scm_vm.cpp#L6317) `GIVE_NON_PLAYER_CAR_NITRO`
-- [ ] [`09FE`](src/game/scm_vm.cpp#L6318) `RESET_VEHICLE_HYDRAULICS`
 - [ ] [`0A11`](src/game/scm_vm.cpp#L6319) `SET_EXTRA_CAR_COLOURS`
 - [ ] [`0A12`](src/game/scm_vm.cpp#L6320) `GET_EXTRA_CAR_COLOURS`
 - [ ] [`0A17`](src/game/scm_vm.cpp#L8695) `SET_HAS_BEEN_OWNED_FOR_CAR_GENERATOR`
 - [ ] [`0A21`](src/game/scm_vm.cpp#L6144) `IMPROVE_CAR_BY_CHEATING`
 
 <a id="bereich-5"></a>
-## Aircraft, trains, boats and trailers (39)
+## Aircraft, trains, boats and trailers (5)
 
-- [ ] [`02D3`](src/game/scm_vm.cpp#L6614) `BOAT_GOTO_COORDS`
-- [ ] [`02DB`](src/game/scm_vm.cpp#L6620) `SET_BOAT_CRUISE_SPEED`
-- [ ] [`0323`](src/game/scm_vm.cpp#L6621) `ANCHOR_BOAT`
-- [ ] [`04A2`](src/game/scm_vm.cpp#L6562) `HELI_GOTO_COORDS`
-- [ ] [`04D0`](src/game/scm_vm.cpp#L9727) `SET_HELI_ORIENTATION`
-- [ ] [`04D1`](src/game/scm_vm.cpp#L9728) `CLEAR_HELI_ORIENTATION`
-- [ ] [`04D2`](src/game/scm_vm.cpp#L6500) `PLANE_GOTO_COORDS`
-- [ ] [`04DF`](src/game/scm_vm.cpp#L9729) `SET_HELI_STABILISER`
 - [ ] [`0541`](src/game/scm_vm.cpp#L5572) `FIRE_HUNTER_GUN`
-- [ ] [`0564`](src/game/scm_vm.cpp#L9721) `MAKE_HELI_COME_CRASHING_DOWN`
-- [ ] [`06D8`](src/game/scm_vm.cpp#L6630) `CREATE_MISSION_TRAIN`
-- [ ] [`06DC`](src/game/scm_vm.cpp#L6642) `SET_TRAIN_SPEED`
-- [ ] [`06DD`](src/game/scm_vm.cpp#L6643) `SET_TRAIN_CRUISE_SPEED`
-- [ ] [`06DE`](src/game/scm_vm.cpp#L6587) `GET_TRAIN_CABOOSE`
 - [ ] [`070E`](src/game/scm_vm.cpp#L6554) `PLANE_ATTACK_PLAYER`
-- [ ] [`070F`](src/game/scm_vm.cpp#L6501) `PLANE_FLY_IN_DIRECTION`
-- [ ] [`0710`](src/game/scm_vm.cpp#L6502) `PLANE_FOLLOW_ENTITY`
 - [ ] [`0724`](src/game/scm_vm.cpp#L6555) `HELI_ATTACK_PLAYER`
-- [ ] [`0726`](src/game/scm_vm.cpp#L6564) `HELI_FOLLOW_ENTITY`
-- [ ] [`0727`](src/game/scm_vm.cpp#L6563) `POLICE_HELI_CHASE_ENTITY`
-- [ ] [`0742`](src/game/scm_vm.cpp#L6525) `SET_PLANE_THROTTLE`
-- [ ] [`0743`](src/game/scm_vm.cpp#L9737) `HELI_LAND_AT_COORDS`
-- [ ] [`0745`](src/game/scm_vm.cpp#L6541) `PLANE_STARTS_IN_AIR`
-- [ ] [`0780`](src/game/scm_vm.cpp#L9738) `HELI_KEEP_ENTITY_IN_VIEW`
-- [ ] [`0788`](src/game/scm_vm.cpp#L9676) `ATTACH_WINCH_TO_HELI`
-- [ ] [`078A`](src/game/scm_vm.cpp#L6491) `GET_TRAIN_CARRIAGE`
-- [ ] [`078B`](src/game/scm_vm.cpp#L9676) `GRAB_ENTITY_ON_WINCH`
-- [ ] [`07BB`](src/game/scm_vm.cpp#L9726) `ACTIVATE_HELI_SPEED_CHEAT`
-- [ ] [`07C7`](src/game/scm_vm.cpp#L6636) `SET_MISSION_TRAIN_COORDINATES`
-- [ ] [`0853`](src/game/scm_vm.cpp#L9730) `SET_HELI_REACHED_TARGET_DISTANCE`
-- [ ] [`0893`](src/game/scm_vm.cpp#L9814) `ATTACH_TRAILER_TO_CAB`
 - [ ] [`08A2`](src/game/scm_vm.cpp#L6556) `PLANE_ATTACK_PLAYER_USING_DOG_FIGHT`
-- [ ] [`08E6`](src/game/scm_vm.cpp#L6492) `SET_PLANE_UNDERCARRIAGE_UP`
-- [ ] [`091F`](src/game/scm_vm.cpp#L6542) `GET_PLANE_UNDERCARRIAGE_POSITION`
-- [ ] [`0981`](src/game/scm_vm.cpp#L6588) `HAS_TRAIN_DERAILED`
-- [ ] [`09CF`](src/game/scm_vm.cpp#L6622) `SET_TRAIN_FORCED_TO_SLOW_DOWN`
-- [ ] [`0A06`](src/game/scm_vm.cpp#L6590) `IS_NEXT_STATION_ALLOWED`
-- [ ] [`0A07`](src/game/scm_vm.cpp#L6591) `SKIP_TO_NEXT_ALLOWED_STATION`
 - [ ] [`0A1C`](src/game/scm_vm.cpp#L6145) `DISABLE_HELI_AUDIO`
 
 <a id="bereich-6"></a>
-## World and paths (66)
+## World and paths (57)
 
-- [ ] [`01E7`](src/game/scm_vm.cpp#L6254) `SWITCH_ROADS_ON`
-- [ ] [`01E8`](src/game/scm_vm.cpp#L6254) `SWITCH_ROADS_OFF`
-- [ ] [`022A`](src/game/scm_vm.cpp#L6255) `SWITCH_PED_ROADS_ON`
-- [ ] [`022B`](src/game/scm_vm.cpp#L6255) `SWITCH_PED_ROADS_OFF`
 - [ ] [`02C0`](src/game/scm_vm.cpp#L6651) `GET_CLOSEST_CHAR_NODE`
 - [ ] [`02C1`](src/game/scm_vm.cpp#L8041) `GET_CLOSEST_CAR_NODE`
 - [ ] [`02DD`](src/game/scm_vm.cpp#L7368) `GET_RANDOM_CHAR_IN_ZONE`
@@ -758,7 +873,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`06F8`](src/game/scm_vm.cpp#L8044) `GET_NTH_CLOSEST_CAR_NODE_WITH_HEADING`
 - [ ] [`0702`](src/game/scm_vm.cpp#L6444) `GET_PERCENTAGE_TAGGED_IN_AREA`
 - [ ] [`0703`](src/game/scm_vm.cpp#L6445) `SET_TAG_STATUS_IN_AREA`
-- [ ] [`0716`](src/game/scm_vm.cpp#L10043) `IS_CLOSEST_OBJECT_OF_TYPE_SMASHED_OR_DAMAGED`
 - [ ] [`072D`](src/game/scm_vm.cpp#L8332) `IS_FLAME_IN_ANGLED_AREA_2D`
 - [ ] [`072E`](src/game/scm_vm.cpp#L8332) `IS_FLAME_IN_ANGLED_AREA_3D`
 - [ ] [`073E`](src/game/scm_vm.cpp#L8164) `GET_RANDOM_CAR_IN_SPHERE_NO_SAVE`
@@ -767,7 +881,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0755`](src/game/scm_vm.cpp#L8063) `EXTEND_PATROL_ROUTE`
 - [ ] [`07A6`](src/game/scm_vm.cpp#L6420) `GET_NEAREST_TAG_POSITION`
 - [ ] [`07DF`](src/game/scm_vm.cpp#L7174) `REMOVE_OIL_PUDDLES_IN_AREA`
-- [ ] [`07F0`](src/game/scm_vm.cpp#L10036) `HAS_OBJECT_OF_TYPE_BEEN_SMASHED`
 - [ ] [`0810`](src/game/scm_vm.cpp#L8206) `GET_PARKING_NODE_IN_AREA`
 - [ ] [`0814`](src/game/scm_vm.cpp#L11345) `ADD_STUNT_JUMP`
 - [ ] [`0830`](src/game/scm_vm.cpp#L6161) `SET_POOL_TABLE_COORDS`
@@ -781,14 +894,11 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`08E5`](src/game/scm_vm.cpp#L7360) `GET_RANDOM_CHAR_IN_SPHERE_NO_BRAIN`
 - [ ] [`08FD`](src/game/scm_vm.cpp#L6697) `SET_HEATHAZE_EFFECT`
 - [ ] [`091C`](src/game/scm_vm.cpp#L11215) `GET_USER_OF_CLOSEST_MAP_ATTRACTOR`
-- [ ] [`091D`](src/game/scm_vm.cpp#L6256) `SWITCH_ROADS_BACK_TO_ORIGINAL`
-- [ ] [`091E`](src/game/scm_vm.cpp#L6256) `SWITCH_PED_ROADS_BACK_TO_ORIGINAL`
 - [ ] [`092E`](src/game/scm_vm.cpp#L7783) `GET_WATER_HEIGHT_AT_COORDS`
 - [ ] [`0971`](src/game/scm_vm.cpp#L6686) `SYNC_WATER`
 - [ ] [`0980`](src/game/scm_vm.cpp#L5771) `EXTINGUISH_FIRE_AT_POINT`
 - [ ] [`0985`](src/game/scm_vm.cpp#L7207) `SET_CHAR_USES_COLLISION_CLOSEST_OBJECT_OF_TYPE`
 - [ ] [`0986`](src/game/scm_vm.cpp#L5761) `CLEAR_ALL_SCRIPT_FIRE_FLAGS`
-- [ ] [`0994`](src/game/scm_vm.cpp#L6652) `MARK_ROAD_NODE_AS_DONT_WANDER`
 - [ ] [`09C0`](src/game/scm_vm.cpp#L8165) `GET_RANDOM_CAR_OF_TYPE_IN_ANGLED_AREA_NO_SAVE`
 - [ ] [`09C3`](src/game/scm_vm.cpp#L6965) `IS_COP_VEHICLE_IN_AREA_3D_NO_SAVE`
 - [ ] [`09DA`](src/game/scm_vm.cpp#L10838) `IS_MONEY_PICKUP_AT_COORDS`
@@ -797,7 +907,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0A45`](src/game/scm_vm.cpp#L6609) `SET_RAILTRACK_RESISTANCE_MULT`
 
 <a id="bereich-7"></a>
-## Objects and pickups (56)
+## Objects and pickups (44)
 
 - [ ] [`02CC`](src/game/scm_vm.cpp#L8674) `IS_OBJECT_ON_SCREEN`
 - [ ] [`02E1`](src/game/scm_vm.cpp#L10797) `CREATE_MONEY_PICKUP`
@@ -805,20 +915,14 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`034E`](src/game/scm_vm.cpp#L9621) `SLIDE_OBJECT`
 - [ ] [`035D`](src/game/scm_vm.cpp#L7797) `MAKE_OBJECT_TARGETTABLE`
 - [ ] [`0366`](src/game/scm_vm.cpp#L10028) `HAS_OBJECT_BEEN_DAMAGED`
-- [ ] [`0381`](src/game/scm_vm.cpp#L9946) `SET_OBJECT_VELOCITY`
-- [ ] [`038C`](src/game/scm_vm.cpp#L9948) `ADD_TO_OBJECT_VELOCITY`
-- [ ] [`0392`](src/game/scm_vm.cpp#L9990) `SET_OBJECT_DYNAMIC`
 - [ ] [`0418`](src/game/scm_vm.cpp#L9983) `SET_OBJECT_DRAW_LAST`
 - [ ] [`0453`](src/game/scm_vm.cpp#L9945) `SET_OBJECT_ROTATION`
 - [ ] [`04A6`](src/game/scm_vm.cpp#L10798) `CREATE_PROTECTION_PICKUP`
 - [ ] [`04D9`](src/game/scm_vm.cpp#L9991) `SET_OBJECT_RECORDS_COLLISIONS`
-- [ ] [`04DA`](src/game/scm_vm.cpp#L10029) `HAS_OBJECT_COLLIDED_WITH_ANYTHING`
 - [ ] [`04E7`](src/game/scm_vm.cpp#L9587) `IS_OBJECT_IN_WATER`
 - [ ] [`050E`](src/game/scm_vm.cpp#L9430) `SORT_OUT_OBJECT_COLLISION_WITH_CAR`
 - [ ] [`0517`](src/game/scm_vm.cpp#L10792) `CREATE_LOCKED_PROPERTY_PICKUP`
 - [ ] [`0518`](src/game/scm_vm.cpp#L10793) `CREATE_FORSALE_PROPERTY_PICKUP`
-- [ ] [`05A1`](src/game/scm_vm.cpp#L9609) `ADD_TO_OBJECT_ROTATION_VELOCITY`
-- [ ] [`05A2`](src/game/scm_vm.cpp#L9609) `SET_OBJECT_ROTATION_VELOCITY`
 - [ ] [`05A3`](src/game/scm_vm.cpp#L9588) `IS_OBJECT_STATIC`
 - [ ] [`05A7`](src/game/scm_vm.cpp#L9947) `ADD_VELOCITY_RELATIVE_TO_OBJECT_VELOCITY`
 - [ ] [`0654`](src/game/scm_vm.cpp#L9984) `SET_OBJECT_RENDER_SCORCHED`
@@ -826,12 +930,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0682`](src/game/scm_vm.cpp#L9900) `DETACH_OBJECT`
 - [ ] [`069A`](src/game/scm_vm.cpp#L9887) `ATTACH_OBJECT_TO_OBJECT`
 - [ ] [`069B`](src/game/scm_vm.cpp#L9888) `ATTACH_OBJECT_TO_CHAR`
-- [ ] [`0723`](src/game/scm_vm.cpp#L9438) `BREAK_OBJECT`
 - [ ] [`075A`](src/game/scm_vm.cpp#L9489) `PLAY_OBJECT_ANIM`
-- [ ] [`0796`](src/game/scm_vm.cpp#L9677) `GET_ROPE_HEIGHT_FOR_OBJECT`
-- [ ] [`0797`](src/game/scm_vm.cpp#L9677) `SET_ROPE_HEIGHT_FOR_OBJECT`
-- [ ] [`0798`](src/game/scm_vm.cpp#L9677) `GRAB_ENTITY_ON_ROPE_FOR_OBJECT`
-- [ ] [`07F7`](src/game/scm_vm.cpp#L9992) `SET_OBJECT_COLLISION_DAMAGE_EFFECT`
 - [ ] [`080A`](src/game/scm_vm.cpp#L10748) `GET_LEVEL_DESIGN_COORDS_FOR_OBJECT`
 - [ ] [`0815`](src/game/scm_vm.cpp#L10771) `SET_OBJECT_COORDINATES_AND_VELOCITY`
 - [ ] [`0827`](src/game/scm_vm.cpp#L7250) `CONNECT_LODS`
@@ -845,7 +944,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0907`](src/game/scm_vm.cpp#L9482) `GET_OBJECT_MASS`
 - [ ] [`0908`](src/game/scm_vm.cpp#L9468) `SET_OBJECT_TURN_MASS`
 - [ ] [`0909`](src/game/scm_vm.cpp#L9483) `GET_OBJECT_TURN_MASS`
-- [ ] [`0916`](src/game/scm_vm.cpp#L9671) `WINCH_CAN_PICK_OBJECT_UP`
 - [ ] [`0958`](src/game/scm_vm.cpp#L10794) `CREATE_SNAPSHOT_PICKUP`
 - [ ] [`0959`](src/game/scm_vm.cpp#L10795) `CREATE_HORSESHOE_PICKUP`
 - [ ] [`095A`](src/game/scm_vm.cpp#L10796) `CREATE_OYSTER_PICKUP`
@@ -857,7 +955,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0A0A`](src/game/scm_vm.cpp#L11235) `ENABLE_DISABLED_ATTRACTORS_ON_OBJECT`
 
 <a id="bereich-8"></a>
-## Camera and cutscenes (39)
+## Camera and cutscenes (34)
 
 - [ ] [`0003`](src/game/scm_vm.cpp#L4707) `SHAKE_CAM`
 - [ ] [`00C2`](src/game/scm_vm.cpp#L8647) `IS_POINT_ON_SCREEN`
@@ -885,15 +983,10 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0834`](src/game/scm_vm.cpp#L6750) `DO_CAMERA_BUMP`
 - [ ] [`08D1`](src/game/scm_vm.cpp#L11818) `GET_CUTSCENE_OFFSET`
 - [ ] [`08F0`](src/game/scm_vm.cpp#L11824) `APPEND_TO_NEXT_CUTSCENE`
-- [ ] [`0920`](src/game/scm_vm.cpp#L11716) `CAMERA_SET_VECTOR_TRACK`
-- [ ] [`0922`](src/game/scm_vm.cpp#L11728) `CAMERA_SET_LERP_FOV`
 - [ ] [`0924`](src/game/scm_vm.cpp#L6768) `SET_DARKNESS_EFFECT`
-- [ ] [`0936`](src/game/scm_vm.cpp#L11717) `CAMERA_SET_VECTOR_MOVE`
 - [ ] [`093D`](src/game/scm_vm.cpp#L11844) `SET_CINEMA_CAMERA`
 - [ ] [`0944`](src/game/scm_vm.cpp#L11627) `SET_CAMERA_IN_FRONT_OF_CHAR`
-- [ ] [`099C`](src/game/scm_vm.cpp#L6750) `CAMERA_SET_SHAKE_SIMULATION_SIMPLE`
 - [ ] [`09AD`](src/game/scm_vm.cpp#L6770) `SET_PLAYER_IN_CAR_CAMERA_MODE`
-- [ ] [`09EC`](src/game/scm_vm.cpp#L6698) `ALLOW_FIXED_CAMERA_COLLISION`
 - [ ] [`09EF`](src/game/scm_vm.cpp#L6726) `SET_VEHICLE_CAMERA_TWEAK`
 - [ ] [`0A1E`](src/game/scm_vm.cpp#L8677) `TAKE_PHOTO`
 - [ ] [`0A25`](src/game/scm_vm.cpp#L11668) `SET_CAMERA_POSITION_UNFIXED`
@@ -1019,13 +1112,9 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0A3C`](src/game/scm_vm.cpp#L10265) `SET_UP_CONVERSATION_END_NODE_WITH_SCRIPTED_SPEECH`
 
 <a id="bereich-12"></a>
-## Streaming and scripts (14)
+## Streaming and scripts (10)
 
 - [ ] [`0390`](src/game/scm_vm.cpp#L8887) `LOAD_TEXTURE_DICTIONARY`
-- [ ] [`06E6`](src/game/scm_vm.cpp#L6379) `GET_VEHICLE_MOD_TYPE`
-- [ ] [`06E9`](src/game/scm_vm.cpp#L6382) `REQUEST_VEHICLE_MOD`
-- [ ] [`06EA`](src/game/scm_vm.cpp#L6383) `HAS_VEHICLE_MOD_LOADED`
-- [ ] [`06EB`](src/game/scm_vm.cpp#L6384) `MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED`
 - [ ] [`0776`](src/game/scm_vm.cpp#L5849) `REQUEST_IPL`
 - [ ] [`0777`](src/game/scm_vm.cpp#L5850) `REMOVE_IPL`
 - [ ] [`0778`](src/game/scm_vm.cpp#L5851) `REMOVE_IPL_DISCREETLY`
@@ -1037,7 +1126,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0929`](src/game/scm_vm.cpp#L11338) `ALLOCATE_STREAMED_SCRIPT_TO_OBJECT`
 
 <a id="bereich-13"></a>
-## Gameplay and statistics (66)
+## Gameplay and statistics (60)
 
 - [ ] [`015D`](src/game/scm_vm.cpp#L6693) `SET_TIME_SCALE`
 - [ ] [`01F9`](src/game/scm_vm.cpp#L7694) `START_KILL_FRENZY`
@@ -1047,7 +1136,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0318`](src/game/scm_vm.cpp#L11914) `REGISTER_MISSION_PASSED`
 - [ ] [`03BF`](src/game/scm_vm.cpp#L6954) `SET_EVERYONE_IGNORE_PLAYER`
 - [ ] [`03C7`](src/game/scm_vm.cpp#L6788) `SET_WANTED_MULTIPLIER`
-- [ ] [`03F4`](src/game/scm_vm.cpp#L6798) `SET_ALL_CARS_CAN_BE_DAMAGED`
 - [ ] [`0424`](src/game/scm_vm.cpp#L5266) `ARE_MEASUREMENTS_IN_METRES`
 - [ ] [`042C`](src/game/scm_vm.cpp#L11461) `SET_TOTAL_NUMBER_OF_MISSIONS`
 - [ ] [`0445`](src/game/scm_vm.cpp#L4759) `ARE_ANY_CAR_CHEATS_ACTIVATED`
@@ -1076,13 +1164,10 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`08DE`](src/game/scm_vm.cpp#L4927) `SWITCH_ARREST_PENALTIES`
 - [ ] [`08E1`](src/game/scm_vm.cpp#L6434) `FIND_NUMBER_TAGS_TAGGED`
 - [ ] [`08EA`](src/game/scm_vm.cpp#L11442) `SET_CREATE_RANDOM_GANG_MEMBERS`
-- [ ] [`08F4`](src/game/scm_vm.cpp#L9131) `SET_SCRIPT_LIMIT_TO_GANG_SIZE`
 - [ ] [`08F8`](src/game/scm_vm.cpp#L10614) `SHOW_UPDATE_STATS`
 - [ ] [`090D`](src/game/scm_vm.cpp#L11436) `CLEAR_SPECIFIC_ZONES_TO_TRIGGER_GANG_WAR`
 - [ ] [`0923`](src/game/scm_vm.cpp#L6271) `SWITCH_AMBIENT_PLANES`
 - [ ] [`0950`](src/game/scm_vm.cpp#L11581) `SET_UP_SKIP`
-- [ ] [`0956`](src/game/scm_vm.cpp#L9086) `FIND_MAX_NUMBER_OF_GROUP_MEMBERS`
-- [ ] [`096A`](src/game/scm_vm.cpp#L11446) `SWITCH_POLICE_HELIS`
 - [ ] [`0970`](src/game/scm_vm.cpp#L4933) `FORCE_DEATH_RESTART`
 - [ ] [`0974`](src/game/scm_vm.cpp#L4936) `RESET_STUFF_UPON_RESURRECTION`
 - [ ] [`0983`](src/game/scm_vm.cpp#L11443) `SET_ONLY_CREATE_GANG_MEMBERS`
@@ -1091,8 +1176,6 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`09A6`](src/game/scm_vm.cpp#L11929) `SHOW_BLIPS_ON_ALL_LEVELS`
 - [ ] [`09AF`](src/game/scm_vm.cpp#L11582) `SET_UP_SKIP_AFTER_MISSION`
 - [ ] [`09BF`](src/game/scm_vm.cpp#L6192) `SET_FORCE_RANDOM_CAR_MODEL`
-- [ ] [`09D4`](src/game/scm_vm.cpp#L6919) `CLEAR_WANTED_LEVEL_IN_GARAGE`
-- [ ] [`09DD`](src/game/scm_vm.cpp#L9089) `MAKE_ROOM_IN_PLAYER_GANG_FOR_MISSION_PEDS`
 - [ ] [`09E0`](src/game/scm_vm.cpp#L11583) `SET_UP_SKIP_FOR_SPECIFIC_VEHICLE`
 - [ ] [`09E4`](src/game/scm_vm.cpp#L6177) `SET_AIRCRAFT_CARRIER_SAM_SITE`
 - [ ] [`09E6`](src/game/scm_vm.cpp#L11447) `ENABLE_BURGLARY_HOUSES`
@@ -1107,25 +1190,12 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 - [ ] [`0A4B`](src/game/scm_vm.cpp#L8292) `IS_PC_USING_JOYPAD`
 
 <a id="bereich-14"></a>
-## Shops and menus (17)
+## Shops and menus (4)
 
 - [ ] [`075D`](src/game/scm_vm.cpp#L11001) `LOAD_PRICES`
-- [ ] [`075E`](src/game/scm_vm.cpp#L11029) `LOAD_SHOP`
-- [ ] [`0760`](src/game/scm_vm.cpp#L11051) `GET_ITEM_IN_SHOP`
-- [ ] [`0783`](src/game/scm_vm.cpp#L11070) `GET_SHOPPING_EXTRA_INFO`
 - [ ] [`0790`](src/game/scm_vm.cpp#L11069) `BUY_ITEM`
 - [ ] [`08C8`](src/game/scm_vm.cpp#L11010) `ADD_PRICE_MODIFIER`
-- [ ] [`08D4`](src/game/scm_vm.cpp#L11091) `CREATE_MENU`
-- [ ] [`08D6`](src/game/scm_vm.cpp#L11156) `SET_MENU_COLUMN_ORIENTATION`
-- [ ] [`08D8`](src/game/scm_vm.cpp#L11112) `GET_MENU_ITEM_ACCEPTED`
-- [ ] [`08DB`](src/game/scm_vm.cpp#L11120) `SET_MENU_COLUMN`
-- [ ] [`08EE`](src/game/scm_vm.cpp#L11139) `SET_MENU_ITEM_WITH_NUMBER`
-- [ ] [`08EF`](src/game/scm_vm.cpp#L11139) `SET_MENU_ITEM_WITH_2_NUMBERS`
 - [ ] [`0942`](src/game/scm_vm.cpp#L11058) `HAS_PLAYER_BOUGHT_ITEM`
-- [ ] [`0964`](src/game/scm_vm.cpp#L11091) `CREATE_MENU_GRID`
-- [ ] [`09DB`](src/game/scm_vm.cpp#L11156) `SET_MENU_COLUMN_WIDTH`
-- [ ] [`0A22`](src/game/scm_vm.cpp#L11158) `CHANGE_CAR_COLOUR_FROM_MENU`
-- [ ] [`0A23`](src/game/scm_vm.cpp#L11157) `HIGHLIGHT_MENU_ITEM`
 
 <a id="bereich-15"></a>
 ## Math (1)

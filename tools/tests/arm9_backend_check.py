@@ -531,6 +531,161 @@ def streaming():
         assert cpu.mem_read(D, 24) == pack("6i", *lo, *hi)
 
 
+def plane():
+    source = random.Random(0x0745)
+    one = 1 << 24
+    for i in range(512):
+        speed = source.randint(-one, 3*one)
+        angle = source.randint(-2*one, 2*one)
+        if i < 9:
+            speed = [one//8, one//4, 3*one//8][i%3]
+            angle = [3*one//8, 5*one//8, 7*one//8][i//3]
+        lift = max(0, min(one, (speed-one//8)*4, ((7*one//8-angle)//2)*4))
+        assert call("vehPlaneLiftScale", speed, angle) == lift
+        current, target = [source.randint(-4096, 204800) for _ in range(2)]
+        delta = source.randint(0,4096)
+        result = max(current-delta, min(target, current+delta))
+        assert call("vehPlaneSlew", current, target, delta) == (result & 0xffffffff)
+
+
+def hoist():
+    source = random.Random(0x0788)
+    for _ in range(512):
+        s = [source.randint(-200000, 200000) for _ in range(4)]
+        dt, spring, damping = source.randint(1,410), source.randint(0,8100), source.randint(3700,4096)
+        put(A, "4i", *s)
+        call("vehHoistSwing", A, dt, spring, damping)
+        for k in range(2):
+            s[k+2] = ((s[k+2] - ((s[k]*spring)>>12))*damping)>>12
+            s[k] += (s[k+2]*dt)>>12
+        assert cpu.mem_read(A,16) == pack("4i", *s)
+        delta = [source.randint(-16383, 16383) for _ in range(3)]
+        assert call("vehHookDistance2", *delta) == sum(n*n for n in delta)
+
+
+def helicopter():
+    source = random.Random(0x0727)
+    for i in range(512):
+        x, y, z = [source.randint(-(1<<28), 1<<28) for _ in range(3)]
+        if i == 0:
+            x = y = z = 0
+        fraction = [0, 65536, 32768][i] if i<3 else source.randrange(65537)
+        climb = source.randrange(4097)
+        lo = call("vehHeliRange2", x, y)
+        hi = cpu.reg_read(arm.UC_ARM_REG_R1)
+        assert (hi << 32) | (lo & 0xffffffff) == x*x+y*y
+        put(A, "3i", x, y, z)
+        call("vehHeliAdvance", A, fraction, climb)
+        def advance(n):
+            return (abs(n)*fraction >> 16) * (-1 if n<0 else 1)
+        assert cpu.mem_read(A, 12) == pack("3i", advance(x), advance(y), min(climb,max(-climb,z)))
+
+
+def train_track():
+    import bisect
+    source = random.Random(0x06D8)
+    for count in (1, 2, 3, 7, 32, 100):
+        distances = [0] + sorted(source.randrange(65536) for _ in range(count-1))
+        for i, d in enumerate(distances):
+            put(A+8*i, "3hH", 10, -10, 4, d)
+        for d in distances + [0, 65535] + [source.randrange(65536) for _ in range(100)]:
+            assert call("vehRailSegment", A, count, d) == bisect.bisect_right(distances, d)-1
+    for i in range(512):
+        a, b = [[source.randint(-32768,32767) for _ in range(3)] for _ in range(2)]
+        f = [0, 65536, 32768][i] if i<3 else source.randrange(65537)
+        put(A, "3h", *a)
+        put(B, "3h", *b)
+        call("vehRailLerp", A, B, f, C)
+        assert cpu.mem_read(C, 12) == pack("3i", *(x*65536+(y-x)*f for x,y in zip(a,b)))
+
+
+def hydraulics():
+    source = random.Random(0x07F5)
+    for i in range(512):
+        manual = i % 16
+        rate = 85 if i & 16 else 32
+        current = [source.randrange(256) for _ in range(4)]
+        script = [source.randrange(256) for _ in range(4)]
+        put(A, "4B", *current)
+        put(B, "4B", *script)
+        goal = [255 if manual & (1 << j) else 0 for j in range(4)] if manual else script
+        actual = [min(max(g, c-rate), c+rate) for c,g in zip(current,goal)]
+        flags = sum(((v != 0) + 16*(v != current[j])) << j for j,v in enumerate(actual))
+        assert call("vehHydraulicStep", A, B, manual, rate) == flags
+        assert cpu.mem_read(A, 4) == bytes(actual)
+        assert cpu.mem_read(B, 4) == bytes(script)
+
+
+def prop_motion():
+    randomizer = random.Random(0x0392)
+    for i in range(384):
+        steps = i % 6 + 1
+        pos = [randomizer.randint(-13000000, 13000000) for _ in range(3)]
+        vel = [randomizer.randint(-30000, 30000) for _ in range(3)]
+        put(A, "3i", *pos)
+        put(B, "3i", *vel)
+        call("propIntegrate", A, B, steps)
+        vel[2] -= 42 * steps
+        assert cpu.mem_read(B, 12) == pack("3i", *vel)
+        assert cpu.mem_read(A, 12) == pack("3i", *(p + (v*1092*steps >> 12) for p,v in zip(pos,vel)))
+        normal = [(0,0,4096), (-4096,0,0), (0,4096,0), (2458,0,3277)][i % 4]
+        damping = 3328 if i % 3 else 3776
+        put(A, "3i", *normal)
+        speed = max(0, -sum(n*v for n,v in zip(normal,vel)) >> 12)
+        assert call("propBounce", B, A, damping) == speed
+        if speed:
+            impulse = speed * (damping + (1536 if speed > 320 else 0)) >> 12
+            vel = [(v*damping+n*impulse+2048) >> 12 for n,v in zip(normal,vel)]
+        assert cpu.mem_read(B, 12) == pack("3i", *vel)
+
+
+def traffic_paths():
+    # Scalar PathSwitches::apply oracle. Include signed bounds, nested
+    # restoration, untouched bytes, and both graph kinds on the same data.
+    gen = random.Random(0x91D)
+    for cars in (0, 1):
+        for count in range(25):
+            boxes = []
+            for i in range(count):
+                lo = tuple(gen.randint(-32768, 0) for _ in range(3))
+                hi = tuple(gen.randint(0, 32767) for _ in range(3))
+                kind, mode = gen.randrange(2), gen.randrange(3)
+                boxes.append((lo, hi, kind, mode))
+                put(B + i*14, "6hBB", *lo, *hi, kind, mode)
+            nodes = [(0, 0, 0), (-32768, 0, 32767)]
+            nodes.extend(edge for box in boxes for edge in box[:2])
+            nodes.extend(tuple(gen.randint(-32768, 32767) for _ in range(3)) for _ in range(64))
+            expected = bytearray()
+            for i, pt in enumerate(nodes):
+                flags = gen.randrange(256)
+                raw = pack("3hHI4B", *pt, 3, i, 4, 7, flags ^ 255, flags)
+                cpu.mem_write(A+16*i, raw)
+                for lo, hi, kind, mode in reversed(boxes):
+                    if kind == cars and all(a <= p <= b for a,p,b in zip(lo,pt,hi)):
+                        mask = 2-cars
+                        if mode == 1:
+                            flags &= ~mask
+                        if mode == 2:
+                            flags |= mask
+                        break
+                expected.extend(raw[:14] + bytes([flags, raw[15]]))
+            call("trafficApplyPaths", A, len(nodes), B, count*2+cars)
+            assert cpu.mem_read(A, len(expected)) == expected
+    call("trafficApplyPaths", 0, 0, 0, 0)
+
+
+def traffic_signals():
+    for x, y in ((0, 0), (-24120, 20160), (32760, -32760)):
+        put(B, "3h", x, y, 0)
+        assert not call("trafficSignalNear", A, 0, B)
+        for dx, dy in ((0, 0), (160, 0), (-161, 0), (96, 128), (96, 129), (0, -159)):
+            for z in (7, 8, 46, 72, 73):
+                a, b = ((k + 32768) % 65536 - 32768 for k in (x+dx, y+dy))
+                put(A, "8h", x, y, -20, 0, a, b, z, 0)
+                expected = 8 <= z <= 72 and (a-x)**2+(b-y)**2 <= 160**2
+                assert call("trafficSignalNear", A, 2, B) == expected
+
+
 def vehicle_route_filters():
     for n in range(65):
         queue = rng.sample(range(65536), n)
@@ -615,15 +770,15 @@ def agent_perception():
         elif code:
             assert exact > f(radius*radius)
 
-        speed = rng.choice([0., .11999, .12, .12001, .3, rng.uniform(.1, 1.9)])
+        speed = rng.choice([0., .07499, .075, .09, .11999, .12, .12001, .3, rng.uniform(.1, 1.9)])
         mx, my = f(speed*math.cos(angle)), f(speed*math.sin(angle))
         put(C, "2f", mx, my)
         candidate = call("pedThreatCandidate", A, C, B)
         u, v = int(mx*16384), int(my*16384)
-        assert candidate == (u*u+v*v >= 0x380000 and (
+        assert candidate == (u*u+v*v >= 0x160000 and (
             max(abs(dx),abs(dy)) > 8192 or
             (dx*u+dy*v >= -0x40000 and abs(dx*v-dy*u) <= 0x40000+128*(abs(u)+abs(v)))))
-        if speed >= .12:
+        if speed >= .075:
             along = ((a-x)*mx + (b-y)*my)/speed
             side = ((a-x)*my - (b-y)*mx)/speed
             if 0 <= along <= 4+speed*50 and abs(side) <= 1.8:
@@ -966,6 +1121,17 @@ def motion():
         call("vehUnrotate", A, B, D)
         out = [sum(x*y for x, y in zip(row, p)) >> 24 for row in rows]
         assert cpu.mem_read(D, 12) == pack("3i", *out)
+        w = [x >> 3 for x in p]
+        factor = (1 << 48) // ((1 << 24) + (sum(x*x for x in w) >> 26))
+        put(B, "3i", *w)
+        call("vehSpinAxes", A, B, factor)
+        result = []
+        for row in rows:
+            mid = add(row, scale(cross(w, row), 1 << 23))
+            result.extend(add(row, scale(cross(w, mid), factor)))
+        assert cpu.mem_read(A, 36) == pack("9i", *result)
+        put(A, "9i", *sum(rows, []))
+        put(B, "3i", *p)
         call("vehTurnAxes", A, B)
         assert cpu.mem_read(A, 36) == pack("9i", *sum([add(r, cross(p, r)) for r in rows], []))
         put(A, "6i", *move, *turn)
@@ -2836,6 +3002,14 @@ if __name__ == "__main__":
     drivetrain()
     agent_proximity()
     vehicle_route_filters()
+    plane()
+    hoist()
+    helicopter()
+    train_track()
+    hydraulics()
+    prop_motion()
+    traffic_paths()
+    traffic_signals()
     agent_perception()
     pedestrian_render()
     sector_visibility()

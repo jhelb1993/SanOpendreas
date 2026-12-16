@@ -68,7 +68,7 @@ struct WorldEffects {
 		float offset[3], direction[3], drift[3];
 	};
 	struct Puff {
-		enum Type : uint8_t { Smoke, Spray, Stain, Bird };
+		enum Type : uint8_t { Smoke, Spray, Stain, Bird, Fragment };
 		Corona sprite;
 		float velocity[3];
 		uint16_t life, duration;
@@ -96,6 +96,23 @@ struct WorldEffects {
 	}
 	void forgetVehicle(int id) {
 		if (id>=0) for (auto& c:charges) if (c.vehicle==id) c={};
+	}
+	// CBreakManager: reuse free effect slots, never displace a mission effect.
+	void fragments(const float* pos,int area,int intensity) {
+		static constexpr int8_t dir[][2]={{4,1},{-3,3},{-1,-4},{3,-3},{-4,-1},{1,4}};
+		const int power=intensity<1 ? 1 : intensity>4 ? 4 : intensity;
+		int n=0;
+		for (auto& p:puffs) if (!p.life) {
+			p={};
+			p.type=Puff::Fragment;
+			p.area=area;
+			p.life=p.duration=450+power*60+25*n;
+			p.sprite={pos[0],pos[1],pos[2]+.15f,.065f+.025f*(n%3),182,161,131};
+			p.velocity[0]=dir[n][0]*(.3f+.12f*power);
+			p.velocity[1]=dir[n][1]*(.3f+.12f*power);
+			p.velocity[2]=2.f+.4f*power+.3f*(n%3);
+			if (++n==power+2) break;
+		}
 	}
 	void flash(const float* a,const float* b,uint8_t area) {
 		const float dx=b[0]-a[0],dy=b[1]-a[1],dz=b[2]-a[2];
@@ -246,7 +263,7 @@ struct WorldEffects {
 			p.sprite.x += p.velocity[0]*dt;
 			p.sprite.y += p.velocity[1]*dt;
 			p.sprite.z += p.velocity[2]*dt;
-			if (p.type==Puff::Spray) p.velocity[2]-=9.81f*dt;
+			if (p.type==Puff::Spray || p.type==Puff::Fragment) p.velocity[2]-=9.81f*dt;
 		}
 		clock += ms;
 		uint16_t pending = 0;

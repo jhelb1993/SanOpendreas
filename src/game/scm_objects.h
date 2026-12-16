@@ -122,6 +122,26 @@ struct Object : ObjectPose {
 		ObjectPose::rotate(x, y, z);
 		dirty = true;
 	}
+	void rest() {
+		dynamic=false;
+		for (float& v:velocity) v=0;
+		stopTurning();
+		dirty=true;
+	}
+	void setDynamic(bool active) {
+		if (parent!=Parent::None || !health || removal) return;
+		uprooted=active;
+		if (!active) rest();
+		else dynamic=dirty=true;
+	}
+	void setMotion(bool spin,bool add,float x,float y,float z) {
+		if (parent!=Parent::None || !health || removal) return;
+		float* target=spin ? angular : velocity;
+		if (add) { x+=target[0]; y+=target[1]; z+=target[2]; }
+		if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return;
+		target[0]=x; target[1]=y; target[2]=z;
+		if (x || y || z) dynamic=dirty=true;
+	}
 	void stopTurning() { angular[0] = angular[1] = angular[2] = 0; }
 	void turn(float dt) {
 		if (!angular[0] && !angular[1] && !angular[2]) return;
@@ -153,11 +173,11 @@ struct Object : ObjectPose {
 	bool matchesCause(int type) const {
 		return (unsigned)type <= Fall && cause == type + 1;
 	}
-	void impact(float speed) {
+	void impact(float speed, bool byPlayer=false, int type=UnknownDamage) {
 		if (!collision || removal || !health) return;
 		if (record) collided = true;
 		if (breakable && speed > 5)
-			hit(speed >= 100 ? health : int(speed * 10), EntityRules::Collision, UnknownDamage, false);
+			hit(speed >= 100 ? health : int(speed * 10), EntityRules::Collision, type, byPlayer);
 	}
 };
 
@@ -238,10 +258,11 @@ struct ObjectPool {
 			if (d2 >= radius*radius) continue;
 			const float loss = amount * (1.f - sqrtf(d2) / radius);
 			o.hit(loss >= o.health ? o.health : int(loss), EntityRules::Explosion, Blast, byPlayer);
-			if (!o.health || !o.dynamic || o.frozen || o.parent != Parent::None ||
+			if (!o.health || (!o.dynamic && !o.uprooted) || o.frozen || o.locked || o.parent != Parent::None ||
 			    !o.rules.allows(EntityRules::Explosion, byPlayer) || d2 < .0001f) continue;
 			// CPhysical::ApplyMoveForce / ApplyTurnForce. Approximate contact
 			// half a metre below the centre for the DS point-body simulation.
+			o.dynamic=o.dirty=true;
 			const float impulse = loss / sqrtf(d2);
 			const float kick = impulse / fmaxf(o.mass, 1.f);
 			o.velocity[0] += dx*kick;

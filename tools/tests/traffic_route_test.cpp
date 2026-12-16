@@ -1,5 +1,6 @@
 // g++ -std=c++17 -O2 -ffp-contract=off -Isrc tools/tests/traffic_route_test.cpp -o /tmp/traffic-test
 #include "game/traffic_route.h"
+#include "game/dispatch.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -36,7 +37,73 @@ static void check(Node a, Node b, const Node* next) {
 	}
 }
 
+static void dispatchTiming() {
+	for (unsigned dt : {1u,2u,3u,4u,6u}) {
+		veh::Dispatch d{};
+		for (unsigned elapsed=0;elapsed<=1200;elapsed+=dt) {
+			for (int units=0;units<4;++units)
+				assert(d.patrol(units)==(elapsed>=360u+180u*units));
+			assert(d.flight()==(elapsed>=720));
+			d.update(dt,true,true);
+		}
+		d.update(dt,true,false);
+		assert(d.patrol(0) && !d.flight());
+		d.update(dt,false,false);
+		assert(!d.patrol(0));
+	}
+	veh::Dispatch d{};
+	d.now=0xffffff00u;
+	assert(!d.ready(1));
+	d.update(479,false,false);
+	assert(!d.ready(1));
+	d.update(1,false,false);
+	assert(d.ready(1) && !d.ready(-1));
+	d.update(599,false,false);
+	assert(!d.ready(-1) && !d.ready(-2));
+	d.update(1,false,false);
+	assert(!d.ready(-2) && !d.ready(0));
+	d.update(600,false,false);
+	assert(!d.ready(-2));
+	d.update(600,false,false);
+	assert(d.ready(-2));
+	puts("Dispatch timing, incident changes, cancellation and clock wrap passed");
+}
+
 int main() {
+	dispatchTiming();
+	using namespace veh;
+	int greens=0,clearance=0;
+	for (unsigned t=0;t<1320;++t) {
+		const auto a=trafficPhase(t,false),b=trafficPhase(t,true);
+		assert(a==Light::Red || b==Light::Red);
+		assert(trafficPhase(t+660,false)==b);
+		greens+=a==Light::Green;
+		clearance+=a==Light::Red && b==Light::Red;
+	}
+	assert(greens==480 && clearance==120);
+	assert(stopForLight(Light::Red,49.f,.08f));
+	assert(!stopForLight(Light::Green,49.f,0));
+	assert(stopForLight(Light::Amber,144.f,.08f));
+	assert(!stopForLight(Light::Amber,64.f,.08f));
+	assert(approachSpeed(49.f)==0 && approachSpeed(64.f)<approachSpeed(100.f));
+	assert(passWindow(7.f,1024.f,0,false));
+	assert(slowPass(2,12,2500,.04f,false));
+	assert(!slowPass(2,12,2500,.04f,true));
+	assert(!slowPass(2,12,1600,.04f,false));
+	assert(!slowPass(0,12,2500,.04f,false));
+	assert(!slowPass(1,12,2500,.09f,false));
+	assert(streetSpeed(2)>streetSpeed(1) && streetSpeed(1)>streetSpeed(0));
+	for (int style=0;style<=6;++style) {
+		QueueWait wait{};
+		int honks=0;
+		for (int i=0;i<600;++i) { wait.step(true); honks+=wait.horn(style); }
+		assert(honks==15 && wait.ticks==255);
+		wait.step(false);
+		assert(!wait.ticks && !wait.horn(style));
+	}
+	assert(!passWindow(7.f,1024.f,0,true));
+	assert(!passWindow(7.f,1024.f,.05f,false));
+	assert(!passWindow(7.f,400.f,0,false));
 	Node a{}, b{}, n{};
 	b.x = 8;
 	n.x = 16;

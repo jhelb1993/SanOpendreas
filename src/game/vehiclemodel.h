@@ -41,7 +41,7 @@ enum Anim : uint8_t {
 	ANIM_MOVABLE, // misc_a, controlled by SCM 08A4
 };
 // moving_* blurred discs show while the rotor / prop is fast, static_* while slow
-enum Vis : uint8_t { VIS_ALWAYS, VIS_FAST, VIS_SLOW };
+enum Vis : uint8_t { VIS_ALWAYS, VIS_FAST, VIS_SLOW, VIS_GEAR };
 constexpr int MAX_ANIM_M = 12;
 
 struct Part {
@@ -61,7 +61,21 @@ struct Part {
 
 enum State : uint8_t { STATE_FREE, STATE_PENDING, STATE_TEXTURES, STATE_READY, STATE_FAILED };
 
+struct Upgrade {
+	u32* list;
+	uint16_t tris, radius;
+};
+const Upgrade* upgrade(int part); // model minus 999, zero means empty
+void streamTuning(const uint8_t* requests);
+void applyPaint(struct Model& m,int paint);
+bool paintReady(int handle,int paint);
+
 struct Model {
+	int16_t mounts[14][3]; // Q8 vehicle-local upgrade dummies
+	uint16_t mountsPresent;
+	uint8_t remaps[3]; // texture cache index + 1
+	uint8_t currentRemap;
+	bool hasRemap;
 	uint8_t state, refs;
 	uint8_t retries;            // DMDL reads that found no STREAM block for it
 	bool dispatch;             // priority while loading an assigned emergency unit

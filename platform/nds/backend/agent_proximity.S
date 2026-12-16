@@ -252,7 +252,7 @@ pedThreatCandidate:
     fixed   r1, 4, r8, 14, 128
     smulbb  r2, r7, r7
     smlabb  r2, r8, r8, r2
-    cmp     r2, #0x380000     @ speed < 0.117 m/tick
+    cmp     r2, #0x160000     @ conservative speed filter before .075 m/tick
     blo     2f
     delta   0, r4
     delta   4, r5

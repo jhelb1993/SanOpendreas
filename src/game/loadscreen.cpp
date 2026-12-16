@@ -223,7 +223,7 @@ static bool jobCutscene() {
 			world::setArea(cutscene::sceneArea());
 			cutscene::placeOriginal();
 		} else if (cutscene::preloadOriginal("prolog3")) {
-			cutscene::queueNext(nullptr, 0);
+			cutscene::queueNext("policeride", 0);
 			world::setArea(cutscene::sceneArea());
 			cutscene::placeOriginal();
 		}
@@ -323,6 +323,7 @@ static bool jobNextScene() {
 		col::resetForNewGame();
 	} else col::resetScene();
 	if (cutscene::preloadOriginal(next)) {
+		if (!strcmp(next, "prolog3") && missions::newGame()) cutscene::queueNext("policeride", 0);
 		world::setArea(cutscene::sceneArea());
 		cutscene::placeOriginal();
 	} else {

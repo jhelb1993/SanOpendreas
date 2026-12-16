@@ -254,6 +254,7 @@ int main() {
 				timecycle::update(player::g.x, player::g.y, player::g.z);   // CTimeCycle::Update
 				float worldX = player::g.x, worldY = player::g.y;
 				float wx = 0, wy = 0;
+				if (scene) cutscene::streamingLead(wx, wy);
 				if (!scene && player::driving()) {
 					if (const veh::Vehicle* cv = veh::get(player::vehicleId())) {
 						// Sector center leads the vehicle by 0.6 seconds.

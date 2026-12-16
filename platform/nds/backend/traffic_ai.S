@@ -84,3 +84,89 @@ begin trafficBrake
     movle r0,#0
     bx lr
 end trafficBrake
+
+@ RoadLight[8 bytes] and PathNode share a Q3 xyz prefix. Match the deck
+@ (lamp 1..9 m above road) before the 20 m horizontal distance check.
+begin trafficSignalNear
+    cmp r1,#0
+    moveq r0,#0
+    bxeq lr
+    push {r4-r7,lr}
+    ldrsh r4,[r2]
+    ldrsh r5,[r2,#2]
+    ldrsh r6,[r2,#4]
+1:
+    ldrsh r3,[r0,#4]
+    sub r3,r3,r6
+    sub r3,r3,#8
+    cmp r3,#64
+    bhi 2f
+    ldrsh r2,[r0]
+    sub r2,r2,r4
+    add ip,r2,#160
+    cmp ip,#320
+    bhi 2f
+    ldrsh r3,[r0,#2]
+    sub r3,r3,r5
+    add ip,r3,#160
+    cmp ip,#320
+    bhi 2f
+    smulbb r7,r2,r2
+    smlabb r7,r3,r3,r7
+    cmp r7,#25600
+    movls r0,#1
+    popls {r4-r7,pc}
+2:
+    add r0,r0,#8
+    subs r1,r1,#1
+    bne 1b
+    mov r0,#0
+    pop {r4-r7,pc}
+end trafficSignalNear
+
+@ CPathFind::SwitchRoadsOffInArea. r3 = box count * 2 + graph kind.
+@ Read the original flags for every node. Newer boxes override older ones.
+begin trafficApplyPaths
+    cmp r1,#0
+    bxeq lr
+    push {r4-r11,lr}
+    and r4,r3,#1
+    rsb r5,r4,#2
+    mov r3,r3,lsr #1
+    rsb r3,r3,r3,lsl #3
+    add r3,r2,r3,lsl #1
+1:
+    ldrb r6,[r0,#15]
+    mov r7,r3
+    ldrsh r8,[r0]
+    ldrsh r9,[r0,#2]
+    ldrsh r10,[r0,#4]
+2:
+    cmp r7,r2
+    beq 4f
+    sub r7,r7,#14
+    ldrb r11,[r7,#12]
+    cmp r11,r4
+    bne 2b
+.macro pathAxis reg,lo,hi
+    ldrsh ip,[r7,#\lo]
+    cmp \reg,ip
+    blt 2b
+    ldrsh ip,[r7,#\hi]
+    cmp \reg,ip
+    bgt 2b
+.endm
+    pathAxis r8,0,6
+    pathAxis r9,2,8
+    pathAxis r10,4,10
+    ldrb ip,[r7,#13]
+    cmp ip,#1
+    biceq r6,r6,r5
+    orrhi r6,r6,r5
+4:
+    strb r6,[r0,#14]
+    add r0,r0,#16
+    subs r1,r1,#1
+    bne 1b
+    pop {r4-r11,pc}
+end trafficApplyPaths

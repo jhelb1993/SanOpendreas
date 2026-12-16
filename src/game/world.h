@@ -2,6 +2,8 @@
 
 #include "game/world_area.h"
 
+namespace col { struct Near; }
+namespace roadprops { struct Impact; }
 namespace scm { struct WorldEvents; }
 
 #include <stdint.h>
@@ -61,8 +63,18 @@ int debugIplCount(int mask);
 #endif
 void resetIpls();
 bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap);
+int mapObjectState(int model,float x,float y,float z,float best,bool smashedOnly,int state);
+#ifdef GTASADS_PROPTEST
+bool loosePropMoved();
+#endif
+void stepProps(unsigned steps);
+bool uproot(const col::Near&, roadprops::Impact&, int dx, int dy, int dz);
 bool collisionEnabled(const Instance& in);
+// Q3 lamp centres, matching the road graph. No streamed pointers escape.
+struct RoadLight { int16_t x,y,z; uint8_t eastWest,visible; };
+int roadLights(RoadLight* lights,int capacity,float x,float y,float z);
 bool nearbyGates(float x, float y, float z, Instance (&out)[2]);
+int streetFurniture(int model,int task,float x,float y,float z,float radius,Instance& out);
 int nearbyMapShop(float x, float y, float z, Instance& out, const scm::WorldEvents& events);
 void syncObjects();
 #ifdef GTASADS_SCMOBJECTTEST

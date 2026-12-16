@@ -11,6 +11,15 @@ namespace scm {
 struct CameraView {
 	static constexpr float DefaultFov = 75.17818f;
 	float eye[3]{}, target[3]{}, fov = DefaultFov, roll = 0;
+
+	// Keep a constant near-plane clearance, independent of the shot length.
+	void shorten(float hit) {
+		const float dx=eye[0]-target[0], dy=eye[1]-target[1], dz=eye[2]-target[2];
+		const float length=sqrtf(dx*dx+dy*dy+dz*dz);
+		if (!(length>.02f) || !(hit>=0 && hit<=1)) return;
+		const float t=fmaxf(.02f/length, hit-.15f/length);
+		for (int k=0;k<3;++k) eye[k]=target[k]+(eye[k]-target[k])*t;
+	}
 };
 
 template<int N>
@@ -33,16 +42,42 @@ struct CameraTrack {
 		else elapsed += ms < duration - elapsed ? ms : duration - elapsed;
 	}
 	void sample(float* out) const {
-		if (!enabled) return;
-		if (!running()) {
+		if (enabled) sampleAt(elapsed, out);
+	}
+	void sampleAt(uint32_t ms, float* out) const {
+		if (ms >= duration) {
 			for (int i = 0; i < N; ++i) out[i] = to[i];
 			return;
 		}
-		float t = (float)elapsed / duration;
+		float t = (float)ms / duration;
 		if (ease) t = t*t*(3.f-2.f*t);
 		for (int i = 0; i < N; ++i) out[i] = from[i] + (to[i]-from[i])*t;
 	}
 };
+
+// Deterministic camera motion without consuming gameplay random numbers.
+// Sample two independent axes at the script clock, even with frame skip.
+inline void cameraShake(unsigned pattern, uint32_t elapsed, uint32_t duration,
+                        float amplitude, float& yaw, float& pitch, float& roll) {
+	if (elapsed>=duration || !(amplitude>0)) return;
+	const float gain=amplitude*(1.f-(float)elapsed/duration);
+	auto noise=[&](unsigned period, unsigned seed) {
+		const unsigned i=elapsed/period;
+		const float t=float(elapsed%period)/period;
+		auto value=[&](unsigned n) {
+			unsigned x=(n+seed)*0x9e3779b9u;
+			x=(x^(x>>16))*0x85ebca6bu;
+			return float(x>>16)/32768.f-1.f;
+		};
+		return value(i)+(value(i+1)-value(i))*t*t*(3.f-2.f*t);
+	};
+	constexpr unsigned periods[]={95,170,65,42};
+	const unsigned period=periods[pattern&3];
+	const float x=noise(period,17)*gain, y=noise(period+13,73)*gain;
+	yaw+=x*(pattern==2 ? .003f : .012f);
+	pitch+=y*(pattern==1 ? .005f : .014f);
+	if (pattern==1 || pattern==3) roll+=x*.28f;
+}
 
 // Either an entity-relative eye or a fixed eye with a moving target.
 // Store handles only. World entities can disappear between VM updates.
@@ -123,9 +158,6 @@ struct ScriptCamera {
 				view.target[i] = shot.target[i];
 			}
 		}
-		move.sample(view.eye);
-		track.sample(view.target);
-		zoom.sample(&view.fov);
 		if (remaining) {
 			float t = (float)remaining / blendMs;
 			// Linear motion followed by constant deceleration over the final fraction.
@@ -137,6 +169,10 @@ struct ScriptCamera {
 			view.fov += (previous.fov-view.fov)*t;
 			view.roll += (previous.roll-view.roll)*t;
 		}
+		// Independent script channels override only their part of a live blend.
+		move.sample(view.eye);
+		track.sample(view.target);
+		zoom.sample(&view.fov);
 	}
 	void restore(CameraView game) {
 		apply(game);

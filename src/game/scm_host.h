@@ -8,7 +8,12 @@
 // Connects main.scm + script.img opcodes to player, script peds, vehicles,
 // objects, pickups, mission spheres, world, radar, weather, cutscene,
 // entry-exit, stats and GXT subsystems within fixed memory pools.
+namespace carrec { struct Bank; }
 namespace scm_host {
+carrec::Bank& recordings();
+#ifdef GTASADS_POLICEFLIGHTTEST
+int debugPoliceFlight(bool& light);
+#endif
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
 unsigned debugDetention();
 #endif
@@ -16,9 +21,11 @@ unsigned debugDetention();
 // Supplies a world-space movement request to the normal player controller.
 int playerWalk(float& dx, float& dy);
 bool objectSolid(int h);
+bool objectContact(int h,int body,float speed,int vx=0,int vy=0);
 bool objectIgnoresVehicle(int object, int vehicle);
 void objectPose(int slot, const scm::Object& o, scm::ObjectPose& out);
 scm::Garages& garages();
+int garageVehicle(int handle);
 bool init();       // loading job: opens game:/data/script/main.scm + script.img
 bool resetForLoad(bool hasGlobals);
 bool startCampaign(); // starts real MAIN thread from main.scm
@@ -28,9 +35,15 @@ void update();     // once per in-game frame (VM + pickup collection + blip sync
 void drawOverlay();
 void drawWorldEffects(float originX, float originY, float originZ, float yaw); // pickups + red mission spheres
 bool ready();
+bool equipmentChord(int model,uint32_t held);
 bool controlOn();
 int taxiCustomer();
 void toggleRecruit();
+#ifdef GTASADS_SCMSEATTEST
+void seatTest(unsigned frame);
+#endif
+void addTrafficPassenger(int id,unsigned roll);
+void driverDisplaced(int id);
 bool pullDriver(int vehicle, bool low);
 void warpGroup(int fromArea);
 // Damage hooks use live pool indices. A negative victim ped denotes CJ.

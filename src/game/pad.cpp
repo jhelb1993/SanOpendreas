@@ -41,7 +41,8 @@ void update(const input::State& in, bool driving) {
 
 const Pad& get() { return s_override ? *s_override : s_pad; }
 const Pad& raw() { return s_pad; }
-bool hornHeld() { return s_lFrames > TAP_FRAMES; }
+void consumeHorn() { s_lMoved=true; }
+bool hornHeld() { return !s_lMoved && s_lFrames > TAP_FRAMES; }
 void setOverride(const Pad* p) { s_override = p; }
 
 void consumeEdges() {

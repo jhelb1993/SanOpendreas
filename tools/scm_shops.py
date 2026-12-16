@@ -39,7 +39,7 @@ for a in rows("shopping.dat"):
         if category in ("haircuts", "clothes"):
             first, second = int(a[3]), key(a[2])
         elif category == "tattoos":
-            first, second = int(a[2]), int(a[3]) if a[3] != "-" else -1
+            first, second = int(a[2]) if a[2] != "-" else -1, key(a[3])
         elif category == "food":
             first = int(a[3])
         elif len(a) == 8:

@@ -108,11 +108,15 @@ struct Groups {
 		waiting = !waiting;
 		return true;
 	}
+	bool shouldWait(bool ignoresOrders) const {
+		return order == Never || (order == Manual && waiting && !ignoresOrders);
+	}
 	int limit = Capacity;
 
-	// DS approximation based on RESPECT_TOTAL display tiers in statdisp.dat.
+	// CStats::FindMaxNumberOfGroupMembers skips a one-member tier.
 	int recruitLimit(float respect) const {
-		const int tier = 1 + (respect >= 10) + (respect >= 60) + (respect >= 160) +
+		if (!(respect >= 10)) return 0;
+		const int tier = 2 + (respect >= 60) + (respect >= 160) +
 		                 (respect >= 330) + (respect >= 540) + (respect >= 800);
 		return tier < limit ? tier : limit;
 	}
@@ -129,7 +133,10 @@ struct Groups {
 		if (actor <= 1) return;
 		for (auto& group : entries) {
 			if (group.leader == actor) group.leader = 0;
-			for (int& member : group.members) if (member == actor) member = 0;
+			for (int& member : group.members) if (member == actor) {
+				member = 0;
+				if (&group == entries && order == Manual && !group.size()) waiting = false;
+			}
 		}
 	}
 	bool assign(int id, int actor, bool leader) {

@@ -87,6 +87,13 @@ static bool scriptAllows(int i, const Entry& e) {
 	return missions::entryAllowed(e.name, e.entrance[0], e.entrance[1]);
 }
 
+bool usableOnFoot(int index) {
+	if (s_disabled || index<0 || index>=s_count || (s_failed[index>>3] & (1u<<(index&7)))) return false;
+	const Entry& e=s_entries[index];
+	return e.sourceArea==world::area() && !(e.runtimeFlags & (DisableFoot|DisableExit)) &&
+	       (s_unlocked || scriptAllows(index,e));
+}
+
 static int closest(float x, float y, float z, bool inside) {
 	if (s_disabled) return -1;
 	int best = -1;

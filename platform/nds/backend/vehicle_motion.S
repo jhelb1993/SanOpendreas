@@ -197,6 +197,36 @@ begin vehTurnAxes
     pop     {r4-r11,pc}
 end vehTurnAxes
 
+// Implicit midpoint rotation for fast spins. For each axis v compute
+// v + w x (v + w x v / 2) / (1 + dot(w,w)/4). Keep this rare path in RAM.
+.section .text.vehSpinAxes,"ax",%progbits
+.balign 4
+.global vehSpinAxes
+.type vehSpinAxes,%function
+vehSpinAxes:
+    push    {r4-r11,lr}
+    sub     sp, sp, #12
+    ldmia   r1, {r4-r6}
+    mov     r1, r2
+    add     r2, r0, #36
+    push    {r1,r2}
+1:
+    ldmia   r0, {r7-r9}
+    add     r2, sp, #8
+    mov     r3, #0x800000
+    crossAdd 1
+    ldmia   r2, {r7-r9}
+    mov     r2, r0
+    ldr     r3, [sp]
+    crossAdd 1
+    add     r0, r0, #12
+    ldr     r2, [sp, #4]
+    cmp     r0, r2
+    bne     1b
+    add     sp, sp, #20
+    pop     {r4-r11,pc}
+end vehSpinAxes
+
 // pos += move * step + centre correction. Sign-extend each Q24 addend
 // independently, avoiding an intermediate 32-bit sum.
 begin vehMovePosition

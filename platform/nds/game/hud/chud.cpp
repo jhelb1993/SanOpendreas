@@ -791,6 +791,22 @@ void draw(bool showRadar, bool showZones) {
 		sideTitle=stunt.shown==scm::StuntStats::Wheelie ? "WHEELIE" : "STOPPIE";
 		side=result;
 	}
+	// Borrow the instruction box only while checking stats or giving orders.
+	char gang[32];
+	auto& groups = scm_host::vm().groups();
+	if (!scmLine && !side && !showChat && !bannerActive() && !p.inVehicle &&
+	    (vital || (in.held & input::AIM)) && scm_host::controlOn() && !scm_host::vm().activePanel()) {
+		const int members = groups.entries[0].size();
+		const int cap = groups.recruitLimit(scm_host::host().totalRespect());
+		const bool manual = groups.order == scm::Groups::Manual;
+		if (in.tapped && in.touchX >= s_missionBox.x && in.touchY >= s_missionBox.y &&
+		    in.touchY < s_missionBox.y+s_missionBox.h && groups.toggleWait()) sfx::select_();
+		snprintf(gang,sizeof gang,"GANG %d/%d%s",members,cap,
+		         members ? (groups.waiting ? " WAIT" : " FOLLOW") : "");
+		sideTitle = gang;
+		side = members ? (manual ? (groups.waiting ? "Tap to follow" : "Tap to wait") : "Order locked") :
+		       !groups.recruitment ? "Recruiting off" : !cap ? (groups.limit ? "Need respect" : "Group locked") : "R + Y Recruit";
+	}
 	const char* instrStr = scmLine ? scmLine : side ? side : missions::instruction();
 	sig = mix(missions::completed() * 8 + missions::objective(), (u32)(uintptr_t)instrStr);
 	if (side) {

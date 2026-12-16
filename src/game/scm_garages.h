@@ -6,6 +6,20 @@
 
 namespace scm {
 
+// One stable slot per stock hideout type, independent of IPL load order.
+struct StoredCar {
+	uint16_t model, health;
+	int16_t heading; // radians * 4096
+	uint8_t primary, secondary;
+};
+using GarageCars = StoredCar[16];
+struct StoredTuning {
+	uint16_t charge;
+	uint8_t parts[17], paint, third, fourth;
+};
+using GarageTuning = StoredTuning[16];
+
+
 // CGarage. Store the two IPL basis vectors and height interval in eighths
 // of a metre. The four XY corners need not be aligned with the map axes.
 struct Garage {
@@ -13,10 +27,23 @@ struct Garage {
 	enum Door : uint8_t { Auto, Open, Closed };
 	char name[9];
 	int16_t x, y, bottom, top, ax, ay, bx, by;
-	uint8_t originalType, type;
+	uint8_t originalType, type, shop;
 	Door door;
 	bool inactive, free;
 	int16_t target;
+	static constexpr int Travel = 48;
+	uint8_t lift;
+	int slot() const {
+		if (type != originalType) return -1;
+		if (type >= 16 && type <= 18) return type-16;
+		if (type >= 24 && type <= 32) return type-21;
+		return type >= 39 && type <= 42 ? type-27 : -1;
+	}
+	bool advance(bool raise, bool blocked, int ticks) {
+		const int next = lift + ((raise || (blocked && lift)) ? ticks : -ticks);
+		lift = next <= 0 ? 0 : next >= Travel ? Travel : next;
+		return lift == Travel;
+	}
 
 	static char upper(char c) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; }
 	bool named(const char* label) const {
@@ -27,11 +54,19 @@ struct Garage {
 		}
 		return false;
 	}
+	// Stock exterior bays. Explicit mission types and delivery targets take priority.
+	int workshop() const { return !target && type==originalType ? shop : 0; }
+	int shopKind() const {
+		if (named("MODLAST")) return 2;
+		if (named("MDS1SFS")) return 3;
+		return named("BODLAWN") || named("MODGLAS") || named("VECMOD") || named("MDSSFSE") ? 1 : 0;
+	}
 	void reset() {
 		type = originalType;
 		door = Auto;
 		inactive = free = false;
 		target = 0;
+		lift = 0;
 	}
 	bool contains(int px, int py, int pz) const {
 		if (pz < bottom || pz > top) return false;
@@ -65,33 +100,40 @@ struct Garages {
 	enum Result { Unavailable = -1, Poor = -2, Stop = -3, Rejected = -4, Clean = -5 };
 	int lastResult = Unavailable;
 	int visit = -1;
-	uint64_t doors = 0;
+	GarageCars stored{};
+	GarageTuning tuning{};
+	uint8_t live[16]{}; // transient pool index + 1
+	int repairing = -1, delay = 0;
+	uint64_t doors = 0, clear = 0;
 	static_assert(Capacity <= 64);
-	// CGarage::Update. Only toggle geometry when the proximity mask changes.
-	bool updateDoors(int px, int py) {
-		uint64_t next = 0;
-		for (int i = 0; i < count; ++i) {
-			const auto& g = entries[i];
-			if (g.originalType != Garage::Respray || !g.open(noSprays)) continue;
-			if (g.door == Garage::Open || g.near(px, py, 24 * 8)) next |= uint64_t(1) << i;
+	const Garage* doorAt(int x, int y, int z) const {
+		const Garage* best = nullptr;
+		constexpr int range=16*8;
+		int distance = range*range;
+		for (int i=0; i<count; ++i) {
+			const auto& g=entries[i];
+			if (z < g.bottom-8 || z > g.top+8 || !g.near(x,y,range)) continue;
+			const int dx=x-g.centerX(), dy=y-g.centerY(), d=dx*dx+dy*dy;
+			if (d<distance) { best=&g; distance=d; }
 		}
-		if (doors == next) return false;
-		doors = next;
-		return true;
+		return best;
 	}
-	bool openDoorAt(int x, int y, int z) const {
-		for (uint64_t bits = doors; bits; bits &= bits - 1) {
-			const auto& g = entries[__builtin_ctzll(bits)];
-			if (z >= g.bottom - 8 && z <= g.top + 8 && g.near(x, y, 10 * 8)) return true;
-		}
-		return false;
+	void cancel() { repairing = -1; delay = 0; }
+	void removed(int id) {
+		if (serviced == id || repairing == id) leave();
+		for (auto& v:live) if (v == id+1) v=0;
 	}
 	void leave() {
+		cancel();
 		visit = serviced = -1;
 		lastResult = Unavailable;
 	}
 	void reset() {
 		freeSprays = noSprays = false;
+		doors = clear = 0;
+		memset(stored,0,sizeof stored);
+		memset(tuning,0,sizeof tuning);
+		memset(live,0,sizeof live);
 		leave();
 		for (int i = 0; i < count; i++) entries[i].reset();
 	}
@@ -133,6 +175,7 @@ struct Garages {
 						g.ax = q[3] - g.x; g.ay = q[4] - g.y;
 						g.bx = q[5] - g.x; g.by = q[6] - g.y;
 						g.type = g.originalType = (uint8_t)type;
+						g.shop=g.shopKind();
 						entries[count++] = g;
 					}
 				}
@@ -148,7 +191,7 @@ struct Garages {
 		const int x = (int)(pos[0]*8.f), y = (int)(pos[1]*8.f), z = (int)(pos[2]*8.f);
 		for (int i = 0; i < count; ++i) {
 			const auto& g = entries[i];
-			if (g.type != Garage::Respray || !g.contains(x, y, z)) continue;
+			if (g.type != Garage::Respray || g.workshop() || !g.contains(x, y, z)) continue;
 			if (visit != i) { leave(); visit = i; }
 			if (serviced == id || !g.open(noSprays) || (g.target && g.target != handle)) return Unavailable;
 			if (!eligible) return Rejected;
@@ -156,7 +199,7 @@ struct Garages {
 			if (!stopped) return Stop;
 			const int fee = freeSprays || g.free ? 0 : 100;
 			if (cash < fee) return Poor;
-			serviced = id;
+
 			return fee;
 		}
 		leave();

@@ -1,4 +1,5 @@
 #include "game/contact_log.h"
+#include "game/road_props.h"
 #include "game/collision.h"
 
 #include <math.h>
@@ -440,9 +441,39 @@ static void closestOnSegment(const int16_t* p, const int16_t* q, const int32_t c
 	}
 }
 
+static void retirePlacement(Near& n) {
+	// Focused queries borrow this entry until the end of the physics step.
+	n.lo[0]=1<<26;
+	n.hi[0]=-(1<<26);
+	invalidateObjects();
+}
+
+void blastProps(float x,float y,float z,float radius,float strength) {
+	if (!(radius>0 && strength>0) || world::area()) return;
+	const int32_t origin[]={cu(x),cu(y),cu(z)};
+	const int range=cu(fminf(radius,32.f));
+	if (!range) return;
+	for (int i=0;i<s_numNear;++i) {
+		auto& n=s_near[i];
+		if (n.object || n.lo[0]>n.hi[0]) continue;
+		int32_t d[3];
+		for (int j=0;j<3;++j)
+			d[j]=origin[j]<n.lo[j] ? n.lo[j]-origin[j] : origin[j]>n.hi[j] ? n.hi[j]-origin[j] : 0;
+		if (iabs(d[0])>=range || iabs(d[1])>=range || iabs(d[2])>=range) continue;
+		const int dist=math_backend::squareRoot32(distanceSquared(d[0],d[1],d[2]));
+		if (dist>=range) continue;
+		if (!d[0] && !d[1]) d[0]=1;
+		const int length=math_backend::squareRoot32(d[0]*d[0]+d[1]*d[1]);
+		const int kick=math_backend::divide32(int(fminf(strength,200.f)*14)*(range-dist),range);
+		roadprops::Impact hit{math_backend::divide32(kick*d[0],length),
+		                      math_backend::divide32(kick*d[1],length),1500.f};
+		if (world::uproot(n,hit,-d[0],-d[1],0)) retirePlacement(n);
+	}
+}
+
 // walls: faces with |n.z| < 0.6 only and a horizontal push (CJ, the floor is
 // groundAt's); otherwise every face, pushed along the contact normal (cars).
-static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0, int body=-1) {
+static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0, int body=-1, roadprops::Impact* impact=nullptr) {
 	bool touched = false;
 	forSphere(w, rc, [&](const Near& n) {
 		if (n.object && (n.object==ignoredObject || !scm_host::objectSolid(n.object))) return;
@@ -452,6 +483,9 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 		const int32_t lo[3] = { C[0] - rc, C[1] - rc, C[2] - rc }, hi[3] = { C[0] + rc, C[1] + rc, C[2] + rc };
 		if (!overlaps(c->bmin, c->bmax, lo, hi)) return;
 		const View v = view(c);
+		const int32_t before[3]={w[0],w[1],w[2]};
+		const bool prior=touched;
+		const uint8_t priorSurface=surface ? *surface : 0;
 		// moves the sphere along `dir` (model space, any length) by `amount` cu,
 		// horizontally in the world
 		auto push = [&](const int32_t dir[3], int32_t len, int32_t amount) {
@@ -465,7 +499,6 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			w[0] += pw[0];
 			w[1] += pw[1];
 			if (!walls) w[2] += pw[2];
-			if (n.object) contacts::recent.object(body,n.object);
 			toLocal(n, w, C);
 			touched = true;
 		};
@@ -570,6 +603,30 @@ static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, i
 			const int32_t q[3] = { s.c[0], s.c[1], s.c[2] };
 			pushFrom(q, rc + s.r);
 		}
+		if (!n.object && !impact) return;
+		const int dx=w[0]-before[0],dy=w[1]-before[1],dz=w[2]-before[2];
+		if (!(dx || dy || dz)) return;
+		bool broken=false;
+		if (n.object) {
+			float speed=0;
+			const unsigned bit=contacts::Log::bit(n.object);
+			if (impact && !(impact->contacted & bit)) {
+				const int approach=-(impact->vx*dx+impact->vy*dy);
+				if (approach>0) {
+					const int depth=math_backend::squareRoot32(dx*dx+dy*dy+dz*dz);
+					speed=math_backend::divide32(approach,depth)*(50.f/4096.f);
+					if (speed>5) impact->contacted|=bit;
+				}
+			}
+			broken=scm_host::objectContact(n.object,body,speed,impact ? impact->vx : 0,impact ? impact->vy : 0);
+		} else broken=world::uproot(n,*impact,dx,dy,dz);
+		if (broken) {
+			// Undo only this placement's push. Other walls in this query still block.
+			memcpy(w,before,sizeof before);
+			touched=prior;
+			*surface=priorSurface;
+			retirePlacement(s_near[&n-s_near]);
+		}
 	});
 	return touched;
 }
@@ -587,12 +644,12 @@ bool pushSphere(float& x, float& y, float z, float r, int ignoredObject, int bod
 	return touched;
 }
 
-bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface, int body) {
+bool sphereContactCu(const int32_t c[3], int32_t rc, int32_t out[3], uint8_t& surface, int body, roadprops::Impact* impact) {
 	if (!s_numNear || !s_numSub) return false;
 	const perf::Tick t0 = perf::ticks();
 	int32_t w[3] = { c[0], c[1], c[2] };
 	surface = 0;
-	const bool touched = sphereCore(w, rc, false, &surface, 0, body);
+	const bool touched = sphereCore(w, rc, false, &surface, 0, body, impact);
 	for (int k = 0; k < 3; k++) out[k] = w[k] - c[k];
 	const u32 us = perf::usSince(t0);
 	s_queryUs += us;

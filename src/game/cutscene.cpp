@@ -12,6 +12,8 @@
 #include "game/anim.h"
 #include "game/animstore.h"
 #include "game/cj.h"
+#include "game/carrec.h"
+#include "game/scm_host.h"
 #include "game/collision.h"
 #include "game/hud/chud.h"
 #include "game/hud/radar.h"
@@ -173,7 +175,26 @@ static void positionCar(CarActor& car, uint32_t time) {
 	veh::positionCutscene(car.id, wx, wy, wz, right, fwd, up);
 }
 
+// INTRO switches from .cut actors to two CVehicleRecording paths.
+static bool s_ride;
+static carrec::Track s_paths[2];
+static scm::CameraView s_rideView;
+static float s_leadX, s_leadY;
+void streamingLead(float& x, float& y) {
+	if (s_original && s_ride) { x = s_leadX; y = s_leadY; }
+}
+static constexpr unsigned SECOND_LEG = 24551 + 13000;
+static constexpr unsigned DROP = SECOND_LEG + 29125;
+static constexpr unsigned RIDE_FRAMES = (SECOND_LEG + 32665) * 60 / 1000 + 1;
+
 static void releaseCars() {
+	if (s_ride) {
+		for (int i = 0; i < 2; ++i) {
+			s_paths[i].stop();
+			scm_host::recordings().remove(scm_host::host(), 706 + i);
+		}
+		s_ride = false;
+	}
 	for (CarActor& car : s_cars) {
 		if (car.id >= 0) veh::remove(car.id);
 		animstore::release(car.clip);
@@ -247,7 +268,7 @@ bool start(const Shot* shots, uint8_t count) {
 void stop() {
 	if (active()) {
 		const bool original = s_original;
-		const bool follow = original && s_nextName[0] != '\0' && timing::vblanks() - s_start >= s_total;
+		const bool follow = original && !s_skipped && s_nextName[0] != '\0' && timing::vblanks() - s_start >= s_total;
 		s_original = false;
 		s_shots = nullptr;
 		s_count = 0;
@@ -321,10 +342,123 @@ bool skipPressed(uint32_t keysDown) {
 	return (keysDown & (input::PAUSE | input::PRIMARY | input::SECONDARY)) != 0;
 }
 
+// INTRO uses long roadside shots. Keep the rails close enough for the DS
+// sector cache and follow the recorded vehicle between the authored turns.
+static void rideCamera(unsigned ms, const float pos[3]) {
+	static constexpr scm::CameraTrack<3> rail{{2374.16f,-1308.25f,25.62f}, {2375.67f,-1390.43f,26.08f},
+	                                          0,6800,true,false,false};
+	static constexpr scm::CameraTrack<3> pan{{2305.54f,-1384.75f,23.2f}, {2303.52f,-1384.39f,23.06f},
+	                                         0,5700,true,false,false};
+	static constexpr scm::CameraTrack<3> aim{{2300.96f,-1380.94f,23.5f}, {2300.96f,-1380.94f,24.1f},
+	                                         0,5700,true,true,false};
+	static constexpr scm::CameraTrack<1> zoom{{75.f},{62.f},0,5700,true,true,false};
+	auto& view=s_rideView;
+	view.fov=scm::CameraView::DefaultFov;
+	view.roll=0;
+	if (ms>=9500 && ms<16200) {
+		rail.sampleAt(ms-9500,view.eye);
+	} else if (ms>=32300 && ms<SECOND_LEG) {
+		pan.sampleAt(ms-32300,view.eye);
+		aim.sampleAt(ms-32300,view.target);
+		zoom.sampleAt(ms-32300,&view.fov);
+	} else if (ms>=48000 && ms<51600) {
+		view.eye[0]=2163.08f;
+		view.eye[1]=-1387.76f;
+		view.eye[2]=23.84f;
+	} else if (ms>=23500 && ms<29500 && s_cars[1].id>=0) {
+		float yaw=0, pitch=0;
+		scm::cameraShake(1,ms-23500,6000,1.25f,yaw,pitch,view.roll);
+		view.target[1]+=yaw*9.f;
+		view.target[2]+=pitch*9.f;
+	}
+	// Cast from the subject, not the distant aiming point beyond the car.
+	scm::CameraView safe=view;
+	if (ms<DROP-450) {
+		memcpy(safe.target,pos,sizeof safe.target);
+		safe.target[2]+=.35f;
+	}
+	scm_host::host().clipCamera(safe);
+	memcpy(view.eye,safe.eye,sizeof view.eye);
+}
+
+static void updateRide(unsigned frame) {
+	const unsigned ms = frame * 1000 / 60;
+	auto& path = s_paths[ms >= SECOND_LEG];
+	const unsigned at = ms >= SECOND_LEG ? ms - SECOND_LEG : ms;
+	if (at > path.time) path.advance(at - (unsigned)path.time);
+	float pos[3], r[3], f[3], velocity[3];
+	path.sample(pos, r, f, velocity);
+	const float up[] = {0, 0, 1};
+	auto& car = s_cars[0];
+	if (car.hasPrev)
+		veh::advanceCutsceneWheels(car.id, (pos[0]-car.prevPos[0])*f[0] + (pos[1]-car.prevPos[1])*f[1]);
+	memcpy(car.prevPos, pos, sizeof pos);
+	car.hasPrev = true;
+	veh::positionCutscene(car.id, pos[0], pos[1], pos[2], r, f, up);
+
+	// Southbound track at Jefferson. Keep the consist clear before path 707.
+	const float right[] = {-1,0,0}, south[] = {0,-1,0};
+	const float trainY = -1257.5f - (ms > 10000 ? (ms-10000)*.009f : 0.f);
+	for (int i = 1; i < s_numCars; ++i)
+		if (s_cars[i].id >= 0)
+			veh::positionCutscene(s_cars[i].id, 2284.9f, trainY + (i-1)*18.f, 24.55f, right, south, up);
+
+	const auto& v = *veh::get(car.id);
+	float seat[] = {.45f,-.65f,0.f}, passenger[3];
+	if (const auto* model = vehmdl::get(v.model)) vehmdl::passengerPosition(*model, 2, seat);
+	veh::toWorld(v, seat, passenger);
+	const unsigned roll = DROP - 300;
+	const float lead = at >= path.duration() || ms >= roll ? 0.f : 30.f;
+	s_leadX = velocity[0] * lead;
+	s_leadY = velocity[1] * lead;
+	if (ms >= roll - 350 && ms < roll + 1500) {
+		const int t = (int)ms - (int)roll;
+		veh::setDoor(car.id, veh::DOOR_RR, t < 0 ? (350+t)/350.f : (850-t)/350.f);
+	}
+	const unsigned phase = ms < roll ? 0 : ms < roll+1100 ? 1 : ms < roll+2450 ? 2 : 3;
+	const char* anim = !phase ? "CAR_sitp" : phase == 1 ? "CAR_rollout_RHS" :
+	                   phase == 2 ? "getup" : cj::motion().idle;
+	const cj::Clip clip = {anim, 1, phase == 0 || phase == 3, phase == 1, false, !frame, 0};
+	cj::pose(&clip, 1);
+	if (frame > s_animTick) cj::advance(frame - s_animTick);
+	s_animTick = frame;
+	if (!phase) {
+		player::setCutsceneAnchor(passenger[0], passenger[1], passenger[2]-cj::lift());
+		player::g.heading = veh::heading(v);
+	} else {
+		const float t = phase == 1 ? (ms-roll)/1100.f : 1.f;
+		player::setCutsceneAnchor(2235.9f + 3.47f*t, -1259.4f - 2.54f*t, 22.94f);
+		player::g.heading = 4.76f;
+	}
+
+	// Car-relative shots keep the subject inside the DS streaming window.
+	const bool crossing = ms >= 20700 && ms < SECOND_LEG;
+	const bool front = ms < 6000 || (ms >= 12900 && ms < 20700) ||
+	                   (ms >= 45500 && ms < 54400);
+	const float side = crossing ? -3.f : front ? 2.5f : -1.8f;
+	const float back = front ? 5.2f : -6.f;
+	for (int i = 0; i < 2; ++i) {
+		s_rideView.eye[i] = pos[i] + side*r[i] + back*f[i];
+		s_rideView.target[i] = pos[i] + (crossing ? 3.f : 0.f)*f[i];
+	}
+	s_rideView.eye[2] = pos[2] + (crossing ? 2.6f : front ? 1.1f : 2.f);
+	s_rideView.target[2] = pos[2] + .35f;
+	if (ms >= DROP - 450) {
+		s_rideView.eye[0] = 2233.f;
+		s_rideView.eye[1] = -1260.6f;
+		s_rideView.eye[2] = 24.6f;
+		s_rideView.target[0] = player::g.x;
+		s_rideView.target[1] = player::g.y;
+		s_rideView.target[2] = 23.7f;
+	}
+	rideCamera(ms,pos);
+}
+
 void update(uint32_t keysDown) {
 	if (!active()) return;
 	const uint32_t elapsed = timing::vblanks() - s_start;
-	if (s_original && elapsed < s_total) {
+	if (s_original && s_ride && elapsed < s_total) updateRide(elapsed);
+	else if (s_original && elapsed < s_total) {
 		const uint32_t dt = elapsed - s_animTick;
 		if (dt) {
 			cj::advance(dt);
@@ -417,6 +551,14 @@ static void evalOriginalCam(uint32_t elapsed, float eye[3], float target[3], flo
 bool view(float eye[3], float target[3], float* fovY, float* rollDeg) {
 	if (!active()) return false;
 	uint32_t elapsed = timing::vblanks() - s_start;
+	if (s_original && s_ride) {
+		memcpy(eye, s_rideView.eye, sizeof s_rideView.eye);
+		memcpy(target, s_rideView.target, sizeof s_rideView.target);
+		if (fovY) *fovY = s_rideView.fov==scm::CameraView::DefaultFov ? 60.f :
+			atanf(.75f*tanf(s_rideView.fov*(3.14159265f/360.f)))*(360.f/3.14159265f);
+		if (rollDeg) *rollDeg = s_rideView.roll;
+		return true;
+	}
 	if (s_original) {
 		evalOriginalCam(elapsed, eye, target, fovY, rollDeg);
 		return true;
@@ -560,6 +702,31 @@ bool preloadOriginal(const char* name) {
 	s_stage = strcmp(name, "prolog1") == 0 ? 0 : 1;
 	s_cutArea = defaultAreaForScene(name);
 	s_audioTrack = audioTrackForScene(name);
+	if (!strcmp(name, "policeride")) {
+		s_ride = s_ready = true;
+		s_total = RIDE_FRAMES;
+		s_animBlock = animstore::NO_BLOCK;
+		s_carWaitAt = timing::vblanks();
+		for (int id = 706; id <= 707; ++id) scm_host::recordings().request(id);
+		// INTRO locals 43..66 (duration) and 68..91 (start), in milliseconds.
+		static constexpr struct { unsigned start, duration; const char* key; } lines[] = {
+			{0,3050,"PRO@24"}, {3150,2530,"PRO@25"}, {6000,1600,"PRO@26"},
+			{9190,1530,"PRO@49"}, {10810,5510,"PRO@27"}, {16600,2560,"PRO@28"},
+			{21000,1350,"PRO@29"}, {23500,3760,"PRO@30"}, {27260,2450,"PRO@30B"},
+			{30700,3620,"PRO@31"}, {35000,1440,"PRO@33"}, {36750,1739,"PRO@32"},
+			{38489,2450,"PRO@34"}, {40939,971,"PRO@35"}, {41910,1320,"PRO@36"},
+			{43230,1342,"PRO@37"}, {44572,1747,"PRO@38"}, {46700,2355,"PRO@40"},
+			{49500,4400,"PRO@41"}, {55900,3111,"PRO@43"}, {59500,3400,"PRO@44"},
+			{62900,1180,"PRO@45"}, {64080,1700,"PRO@47"}, {65780,2500,"PRO@46"}
+		};
+		for (auto& line : lines) {
+			auto& sub = s_subtitles[s_subCount++];
+			sub.from = line.start * 60 / 1000;
+			sub.to = (line.start + line.duration) * 60 / 1000;
+			strcpy(sub.key, line.key);
+		}
+		return true;
+	}
 	char path[64], line[256];
 	snprintf(path, sizeof path, "game:/anim/cuts/%s.cut", name);
 	FILE* f = fopen(path, "rb");
@@ -634,6 +801,19 @@ bool preloadOriginal(const char* name) {
 
 bool preloadActorsStep() {
 	if (!s_ready || !s_placed) return true;
+	if (s_ride) {
+		auto& bank = scm_host::recordings();
+		bank.service(scm_host::host(), "game:/data/paths/carrec.img");
+		if (bank.loaded(706) && bank.loaded(707)) {
+			for (int i = 0; i < 2; ++i) s_paths[i].start(*bank.find(706 + i), false, false);
+			return true;
+		}
+		if (timing::vblanks() - s_carWaitAt < 300) return false;
+		hud::log("INTRO: missing recording");
+		player::teleport(s_return[0], s_return[1], s_return[2], s_return[3]);
+		reset();
+		return true;
+	}
 	if (!s_actorStage) {
 		peds::suspendForCutscene();
 		pedmodel::discardUnused();
@@ -683,6 +863,18 @@ bool preloadActorsStep() {
 
 bool preloadVehiclesStep() {
 	if (!s_ready || !s_placed) return true;
+	if (s_ride && !s_carStage) {
+		const int models[] = {596, 537, 569, 569};
+		for (int model : models) {
+			auto& car = s_cars[s_numCars++];
+			const int ix = vehdata::findModel(model);
+			snprintf(car.model, sizeof car.model, "%d", model);
+			car.id = ix < 0 ? -1 : veh::spawn(ix, player::g.x, player::g.y, player::g.z, 0);
+		}
+		s_carStage = 1;
+		s_carWaitAt = timing::vblanks();
+		return false;
+	}
 	if (!s_carStage) {
 		for (int i = 0; i < s_numCars; i++) {
 			CarActor& car = s_cars[i];
@@ -722,6 +914,16 @@ bool preloadVehiclesStep() {
 		}
 	for (int i = 0; i < s_numCars; i++)
 		if (s_cars[i].id >= 0) hud::log("cutscene car %s: ready", s_cars[i].model);
+	if (s_ride && s_cars[1].id < 0) {
+		for (int i = 2; i < s_numCars; ++i) {
+			if (s_cars[i].id >= 0) veh::remove(s_cars[i].id);
+			s_cars[i].id = -1;
+		}
+	}
+	if (s_ride && s_cars[0].id < 0) {
+		player::teleport(s_return[0], s_return[1], s_return[2], s_return[3]);
+		reset();
+	}
 	return true;
 }
 
@@ -734,7 +936,8 @@ bool placeOriginal() {
 		s_return[3] = player::g.heading;
 		s_haveReturn = true;
 	}
-	syncAnchor(0);
+	if (s_ride) player::setCutsceneAnchor(2431.61f, -1254.06f, 23.55f);
+	else syncAnchor(0);
 	s_placed = true;
 	return true;
 }
@@ -743,6 +946,13 @@ bool startOriginal() {
 	if (!s_ready || !s_placed || active()) return false;
 	s_original = true;
 	s_animTick = 0;
+	if (s_ride) {
+		peds::suspendForCutscene();
+		veh::get(s_cars[0].id)->npcDriver = true;
+		updateRide(0);
+		begin(s_total);
+		return true;
+	}
 	cj::setCutsceneBlock(s_animBlock);
 	cj::startCutsceneClip("csplay");
 	releasePendingPlayer();
@@ -756,12 +966,16 @@ bool startOriginal() {
 }
 
 void drawPlayer(float x, float y, float z) {
+	if (s_original && s_ride) {
+		cj::draw(player::g.x-x, player::g.y-y, player::g.z-z, player::g.heading);
+		return;
+	}
 	if (!s_original || s_animTick < s_playerVisibleFrom) return;
 	cj::drawCutscene(s_offset[0] - x, s_offset[1] - y, s_offset[2] + OBJ_Z_OFFSET - z);
 }
 
 void drawActors(float x, float y, float z) {
-	if (!s_original) return;
+	if (!s_original || s_ride) return;
 	float eye[3], target[3], fovY = 60.0f;
 	if (!view(eye, target, &fovY)) return;
 	const float dir[3] = { target[0] - eye[0], target[1] - eye[1], target[2] - eye[2] };

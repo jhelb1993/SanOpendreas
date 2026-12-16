@@ -135,12 +135,13 @@ float speedOnFoot();
 void scriptVelocity(float* out);
 void setScriptVelocity(const float* velocity);
 int swimState();
+void scriptSwim(float z);
 bool stoppedOnFoot();
 bool driving();           // sitting in it (CTaskSimpleCarDrive)
 bool enteringCar();
 bool vehicleTransition();
 void requestScriptExit();
-void scriptBailout();
+void scriptBailout(bool bikeImpact=false);
 bool rollingFromCar();
 void cancelScriptExit();
 bool canStartMission();

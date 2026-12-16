@@ -15,6 +15,7 @@
 #include <cstdlib>
 
 namespace scm_host {
+scm::Garages& garages() { static scm::Garages bays; return bays; }
 int starts;
 struct StoryHost : scm::Host {
 	peddata::Zone turf[2]{};
@@ -804,12 +805,23 @@ int main(int argc, char** argv) {
 	assert(g.maxHealth == 125 && g.fitness.stamina == 110);
 	vm.enableGangWars(true);
 	scm_host::story.turf[1].capture(2);
+	scm_host::garages().stored[0]={562,750,-3200,7,12};
+	auto& tuning=scm_host::garages().tuning[0];
+	tuning.parts[2]=148;
+	tuning.parts[8]=10;
+	tuning.paint=2;
+	tuning.charge=87;
 	assert(missions::saveSlot(5));
+	scm_host::garages().stored[0]={};
+	tuning={};
 	g.fitness = {};
 	g.maxArmour = g.muscle = g.fat = 0;
 	vm.setFightingStyle(4, 0);
 	assert(missions::loadSlot(5));
 	assert(vm.rules().gangWars && scm_host::story.turf[1].grove() && scm_host::story.turf[1].capturedFrom==2);
+	const auto& parked=scm_host::garages().stored[0];
+	assert(tuning.parts[2]==148 && tuning.parts[8]==10 && tuning.paint==2 && tuning.charge==87);
+	assert(parked.model==562 && parked.health==750 && parked.heading==-3200 && parked.primary==7 && parked.secondary==12);
 	assert(g.maxArmour == 150 && g.muscle == 300 && g.fat == 45);
 	assert(vm.rules().playerCombat.style == 6 && vm.rules().playerCombat.moves == 2);
 	assert(g.fitness.train(player::Fitness::Sprint,6,g.maxHealth,g.health));
@@ -823,10 +835,30 @@ int main(int argc, char** argv) {
 	restored.zoneHash^=1;
 	assert(save::write(restored,5) && missions::loadSlot(5));
 	assert(vm.rules().gangWars && !scm_host::story.turf[1].capturedFrom);
-	save::RecordV11 invalid{};
+	save::RecordV13 invalid{};
 	FILE* slot=save::openSlot(5,"rb");
 	assert(slot && fread(&invalid,sizeof invalid,1,slot)==1);
 	fclose(slot);
+	save::RecordV12 v12{};
+	memcpy(&v12,&invalid,sizeof v12-4);
+	v12.base.version=12;
+	v12.base.crc=save::crc32(&v12.base,sizeof v12.base-4);
+	v12.crc=save::crc32(&v12,sizeof v12-4);
+	slot=save::openSlot(5,"wb");
+	assert(slot && fwrite(&v12,sizeof v12,1,slot)==1);
+	fclose(slot);
+	assert(missions::loadSlot(5) && parked.model==562 && !tuning.parts[2] && !tuning.paint);
+	puts("Tuning roundtrip and v12 migration passed");
+	save::RecordV11 v11{};
+	memcpy(&v11,&invalid,sizeof v11-4);
+	v11.base.version=11;
+	v11.base.crc=save::crc32(&v11.base,sizeof v11.base-4);
+	v11.crc=save::crc32(&v11,sizeof v11-4);
+	slot=save::openSlot(5,"wb");
+	assert(slot && fwrite(&v11,sizeof v11,1,slot)==1);
+	fclose(slot);
+	assert(missions::loadSlot(5) && !parked.model && vm.rules().gangWars);
+	puts("Garage car save and v11 migration passed");
 	invalid.turf.territory[0]=3;
 	invalid.crc=save::crc32(&invalid,sizeof invalid-4);
 	slot=save::openSlot(5,"wb");

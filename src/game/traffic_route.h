@@ -5,6 +5,43 @@
 
 namespace veh {
 
+// CTrafficLights. 8 s green, 2 s amber and 1 s clearance per direction.
+enum class Light : uint8_t { Green, Amber, Red };
+inline Light trafficPhase(uint32_t ticks,bool eastWest) {
+	const unsigned t=(ticks%1320+(eastWest ? 660 : 0))%1320;
+	return t<480 ? Light::Green : t<600 ? Light::Amber : Light::Red;
+}
+inline bool stopForLight(Light light,float distance2,float speed) {
+	return light==Light::Red || (light==Light::Amber && (distance2>100.f || speed<.025f));
+}
+inline float approachSpeed(float d2) {
+	return d2<=49.f ? 0.f : d2<81.f ? .021f : d2<144.f ? .045f : .075f;
+}
+inline bool passWindow(float gap,float remaining2,float speed,bool oncoming) {
+	return !oncoming && speed<.01f && speed>-.01f && gap>=6.f && gap<=14.f && remaining2>900.f;
+}
+
+
+// CCarCtrl traffic behaviour at 60 Hz. One short horn per stationary queue.
+struct QueueWait {
+	uint8_t ticks;
+	void step(bool blocked) {
+		if (!blocked) ticks=0;
+		else if (ticks<255) ++ticks;
+	}
+	bool horn(unsigned style) const {
+		const unsigned start=style==2 ? 100 : style==1 ? 135 : 180;
+		return ticks>=start && ticks<start+15;
+	}
+};
+inline float streetSpeed(unsigned style) {
+	return style==2 ? .115f : style==1 ? .1f : style==6 ? .08f : .09f;
+}
+inline bool slowPass(unsigned style,float gap,float remaining2,float speed,bool opposing) {
+	return (style==1 || style==2 || style==5) && !opposing && speed>=.01f &&
+	       speed<.055f && gap>=8.f && gap<=15.f && remaining2>45.f*45.f;
+}
+
 // Path cells are paged. Keep coordinates rather than pointers into the graph.
 struct TrafficRoute {
 	// One path quantisation step below the pavement on typical city roads.

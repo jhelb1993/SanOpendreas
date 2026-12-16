@@ -6,6 +6,29 @@
 
 int main() {
 	using peds::fightChance;
+	static_assert(peds::guardChance(90,20,false)>peds::guardChance(30,60,false));
+	static_assert(peds::guardChance(30,60,true)<peds::guardChance(30,60,false));
+	for (unsigned mask=0;mask<8;++mask) {
+		assert(peds::scannerEnabled(mask,false,false)==!(mask&1));
+		assert(peds::scannerEnabled(mask,true,false)==!(mask&2));
+		assert(peds::scannerEnabled(mask,false,true)==!(mask&4));
+		assert(peds::scannerEnabled(mask,true,true)==!(mask&2));
+	}
+	for (int dt=1;dt<=8;++dt) {
+		float dive=0.f, step=0.f;
+		for (int t=0;t<90;t+=dt) {
+			dive+=peds::evadeStep(t,dt,true);
+			step+=peds::evadeStep(t,dt,false);
+		}
+		assert(dive==2.f && step>1.5999f && step<1.6001f);
+	}
+	int hold=-1;
+	assert(!peds::groundElapsed(hold,1000) && hold==-1);
+	hold=48;
+	assert(!peds::groundElapsed(hold,0) && hold==48);
+	assert(!peds::groundElapsed(hold,47) && hold==1);
+	assert(peds::groundElapsed(hold,4) && hold==0);
+	assert(peds::groundElapsed(hold,0));
 	using Pool = scm::Pickups;
 	constexpr int street = fightChance(30, 45, false, false);
 	static_assert(street > 0 && street < 100);

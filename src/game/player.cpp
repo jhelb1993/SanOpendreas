@@ -19,6 +19,7 @@
 #include "game/entryexits.h"
 #include "game/hud/chud.h"
 #include "game/melee.h"
+#include "game/ped_reaction.h"
 #include "game/animstore.h"
 #include "game/menu/menu.h"
 #include "game/missions.h"
@@ -36,6 +37,7 @@
 #include "game/zones.h"
 #include "hud/hud.h"
 #include "platform/input.h"
+#include "game/workshop.h"
 #include "platform/timing.h"
 
 // New-game snapshot (CPlayerInfo::Clear, CStats::Init, CClock::Initialise) plus
@@ -586,6 +588,14 @@ static void enterSwim(float wz) {
 	poseOne("Swim_Tread", true, false, true);
 }
 
+void scriptSwim(float z) {
+	float level;
+	if (!water::levelAt(g.x,g.y,level)) return;
+	enterSwim(level);
+	g.z=z;
+	s_diving=z<level-1.6f;
+}
+
 static void exitSwim() {
 	if (s_action != ACT_SWIM && s_action != ACT_PARACHUTE) return;
 	s_action = ACT_NONE;
@@ -877,7 +887,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 	if (s_action == ACT_PUNCH) {
 		// CTaskSimpleFight with melee.dat's UNARMED_1..4: the strike lands at the
 		// move's hit frame, a press during the move queues the next one, which
-		// starts at the chain frame (FightA_1 -> 2 -> 3; FightA_G alone)
+		// starts at the chain frame (FightA_1 -> 2 -> 3, then FightA_G on a fallen target)
 		const melee::Info& mv = melee::move(s_fightStyle, s_combo);
 		const int t = cj::clipTime(mv.clip);
 		if (!s_swung && t >= melee::hitTicks(mv) - 4) {
@@ -889,15 +899,22 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 			s_struck = true;
 			peds::meleeHit(g.x, g.y, g.z, g.heading, melee::REACH, s_slots[s_slot].type, s_combo, s_fightStyle);
 		}
-		if (attackDown && melee && s_combo < melee::MOVE_HIT_3) s_queued = true;
+		if (attackDown && melee) s_queued = true;
 		const bool ended = t < 0 || cj::clipEnded(mv.clip);
-		if (s_queued && s_struck && (t >= melee::chainTicks(mv) || ended)) {
-			s_combo++;
-			s_queued = s_swung = s_struck = false;
-			// Fight clips carry the authored lunge on the root (FIGHT_* are
-			// CAN_EXTRACT_VELOCITY). Extracting it moves the ped for real.
-			poseOne(melee::move(s_fightStyle, s_combo).clip, false, true, true);
-		} else if (ended) {
+		if (s_queued && melee && s_struck && (t >= melee::chainTicks(mv) || ended)) {
+			// Resolve after damage. A queued press during the finisher can now
+			// reach the newly fallen victim, even if the press preceded impact.
+			const bool down = peds::downedInFront(g.x, g.y, g.z, g.heading, melee::REACH);
+			const int next = scm_host::rules().playerCombat.nextMove(s_combo);
+			if (down || next >= 0) {
+				s_combo = down ? int(melee::MOVE_GROUND) : next;
+				s_queued = s_swung = s_struck = false;
+				poseOne(melee::move(s_fightStyle, s_combo).clip, false, true, true);
+				return;
+			}
+			s_queued = false;
+		}
+		if (ended) {
 			s_action = ACT_NONE;
 		} else {
 			poseOne(mv.clip, false, true, false);
@@ -918,8 +935,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		poseOne(s_hitClip, false, (s_recoveryOp == 0x0673 || s_recoveryOp == 0x06A5), false);
 		const bool lying = cj::clipEnded(s_hitClip) || cj::clipPhase(s_hitClip) < 0.0f;
 		if (s_recoveryOp) {
-			if (!lying || s_groundTicks < 0) return;
-			if (s_groundTicks > 0 && --s_groundTicks > 0) return;
+			if ((s_recoveryOp==0x0673 && s_downTotal<32) || !lying || !peds::groundElapsed(s_groundTicks, 1)) return;
 		}
 		if (s_recoveryOp || (lying && ++s_downSteps > 60) || ++s_downTotal > 240) {
 			s_action = ACT_GETUP;
@@ -935,10 +951,6 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		} else {
 			poseOne(s_getupClip, false, false, false);
 		}
-		return;
-	}
-	if (s_action == ACT_DEAD) {
-		poseOne(s_hitClip, false, false, false);
 		return;
 	}
 	if (s_action == ACT_LAUNCH) {
@@ -1271,6 +1283,20 @@ static void updateMove(const input::State& in) {
 	}
 	if (s_action == ACT_SWIM) {
 		if (controls.jump && pd.jumpJustDown && !s_diving && tryStartClimb()) return;
+		const int scripted=scm_host::vm().scriptedSwim(1);
+		if (scripted>=0) {
+			s_swimState=scripted;
+			updateBreath(s_diving);
+			const int scale=scm_host::rules().playerCombat.swimScale();
+			g.speed=2.f*scale/256.f;
+			poseOne(scripted==0 ? "Swim_Tread" : scripted==5 ? "Swim_Glide" : scripted>=3 ? "Swim_Under" :
+			        scripted==2 ? "SWIM_crawl" : "Swim_Breast",true,false,false);
+			s_swimFraction+=scale ? scale : 256;
+			cj::advance(s_swimFraction>>8);
+			s_swimFraction&=255;
+			return;
+		}
+		const bool surfacing=s_diving && pd.attackJustDown;
 		const bool diveStart=pd.attackJustDown && !s_diving;
 		if (pd.attackJustDown) {
 			s_diving = !s_diving;
@@ -1281,7 +1307,7 @@ static void updateMove(const input::State& in) {
 		}
 		s_footPhase = -1.0f;
 		updateBreath(s_diving);
-		s_swimState=diveStart ? 3 : s_diving ? 4 : !hasMoveInput ? 0 : pd.sprint ? 2 : 1;
+		s_swimState=surfacing ? 5 : diveStart ? 3 : s_diving ? 4 : !hasMoveInput ? 0 : pd.sprint ? 2 : 1;
 		const int rate=scm_host::rules().playerCombat.swimScale();
 		const float swimSpeed=rate/256.f;
 		if (s_diving) {
@@ -1460,6 +1486,16 @@ static void updateMove(const input::State& in) {
 		cj::rootDelta(mx, my);
 		float s, c;
 		trig::sincos(g.heading, s, c);
+		if (s_action == ACT_DOWN && s_recoveryOp == 0x0673) {
+			mx = 0.f;
+			my = peds::evadeStep(s_downTotal,1,true);
+			if (s_downTotal<32) ++s_downTotal;
+		}
+		if (s_action == ACT_PUNCH) {
+			// Keep the planted foot still and stop authored lunges at contact.
+			if (s_combo == melee::MOVE_GROUND) mx = my = 0.f;
+			else if (my > 0.f) my = peds::meleeAdvance(g.x, g.y, g.z, -s, c, my);
+		}
 		const float wx = mx * c - my * s;
 		const float wy = mx * s + my * c;
 		g.x += wx;
@@ -1601,6 +1637,7 @@ static void collide() {
 		float wz = 0.0f;
 		if (water::levelAt(g.x, g.y, wz)) {
 			if (s_action == ACT_SWIM) {
+				if (scm_host::vm().scriptedSwim(1)>=0) return;
 				float z;
 				if (!s_diving && floorAt(g.z + 1.4f, g.z - 0.5f, z) && z >= wz - 1.0f) {
 					g.z = z;
@@ -1608,7 +1645,7 @@ static void collide() {
 					return;
 				}
 				if (s_diving) {
-					if (g.z >= wz - 1.35f) { s_diving = false; g.z = wz - 1.25f; }
+					if (g.z >= wz - 1.35f) { s_swimState=5; s_diving = false; g.z = wz - 1.25f; }
 					else if (floorAt(g.z + 1.0f, g.z - 0.4f, z) && g.z < z) g.z = z;
 				} else {
 					g.z = wz - 1.25f;
@@ -1889,9 +1926,9 @@ bool vehicleTransition() {
 bool rollingFromCar() {
 	return s_action==ACT_GLIDE && !strcmp(s_glideClip,"CAR_rollout_LHS");
 }
-void scriptBailout() {
+void scriptBailout(bool bikeImpact) {
 	const auto* v=driving() ? veh::get(s_car) : nullptr;
-	if (!v || fabsf(v->speedFwd)<.06f || s_style==ES_DIRECT) {
+	if (!v || (!bikeImpact && (fabsf(v->speedFwd)<.06f || s_style==ES_DIRECT))) {
 		if (s_carTask!=CT_NONE) endCarTask(true);
 		return;
 	}
@@ -1899,7 +1936,8 @@ void scriptBailout() {
 	const float bvx = v->moveSpeed[0] * 42.0f, bvy = v->moveSpeed[1] * 42.0f;
 	const float dmg = fminf(25.0f, fabsf(v->speedFwd) * 45.0f);
 	endCarTask(true);
-	if (scm_host::rules().player.allows(scm::EntityRules::Collision)) takeDamage(dmg, -1, scm::Fall);
+	if (dmg>0 && scm_host::rules().player.allows(scm::EntityRules::Collision)) takeDamage(dmg, -1, scm::Fall);
+	if (g.health<=0.f) return;
 	s_action = ACT_GLIDE;
 	s_jumpVX = bvx; s_jumpVY = bvy; s_jumpVZ = 1.8f;
 	s_glideClip = "CAR_rollout_LHS";
@@ -2054,6 +2092,20 @@ static void driveStep(veh::Vehicle& v, u32 held) {
 		c.accel = (held & (input::UP | input::PRIMARY)) ? 1.0f : 0.0f;
 		c.brake = (held & (input::DOWN | input::SECONDARY)) ? 1.0f : 0.0f;
 		c.handbrake = held & input::AIM;
+		if (!s_remote && !s_wantExit && v.cls==veh::CLS_AUTOMOBILE &&
+		    v.mods.hydraulics() && (held & input::WALK)) {
+			// CAutomobile::HydraulicControl. Intersect axle and side for a single corner.
+			const unsigned axle=held&input::UP ? 5 : held&input::DOWN ? 10 : 15;
+			const unsigned side=held&input::LEFT ? 3 : held&input::RIGHT ? 12 : 15;
+			if (c.handbrake || axle!=15 || side!=15) {
+				c.hydraulics=c.handbrake ? 15 : axle & side;
+				pad::consumeHorn();
+				c.steer=0;
+				c.accel=(held&input::PRIMARY) ? 1.f : 0.f;
+				c.brake=(held&input::SECONDARY) ? 1.f : 0.f;
+				c.handbrake=false;
+			}
+		}
 		c.horn = pad::hornHeld();
 		// CBike::ProcessControlInputs. Keep single D-pad pedals and let
 		// an explicit face button free the opposite direction for balance.
@@ -2065,7 +2117,7 @@ static void driveStep(veh::Vehicle& v, u32 held) {
 	}
 	if (!v.access.canPlayerExit()) { s_wantExit = false; s_exitBrakeTicks = 0; }
 	else if (scm_host::rules().controls.enterExit && pd.enterExitJustDown) s_wantExit = true;
-	if (s_wantExit) { c.pitch = 0; c.accel = 0.0f; c.brake = v.speedFwd > 0.0f && !flying ? 1.0f : 0.0f; c.steer = 0.0f; }
+	if (s_wantExit) { c.hydraulics=0; c.pitch = 0; c.accel = 0.0f; c.brake = v.speedFwd > 0.0f && !flying ? 1.0f : 0.0f; c.steer = 0.0f; }
 	veh::setControls(s_car, c);
 	const float s = v.rawSteer;
 	const float ws = fabsf(s) > 1.0f ? 1.0f : fabsf(s);
@@ -2153,6 +2205,11 @@ static bool carStep(u32 held) {
 			}
 			--s_waterCheck;
 			updateBreath(s_submerged && !(v->rules.flags & scm::EntityRules::Watertight));
+		}
+		if (!s_remote && (scm_host::equipmentChord(v->modelId,held) ||
+		    (v->cls==veh::CLS_PLANE && (held&input::WALK) && (held&input::JUMP)))) {
+			pad::consumeHorn();
+			held&=~(input::JUMP|input::WALK|input::UP|input::DOWN);
 		}
 		driveBy(*v, held);
 		driveStep(*v, held);
@@ -2258,9 +2315,12 @@ static void applyDamage(float damage, int attacker, int cause, int sourceCar, ui
 	}
 	g.health -= damage;
 	if (g.health < 1.0f) g.health = 0.0f;
+	else if (kind == scm::EntityRules::Bullet && scm_host::rules().playerCombat.upperOnly && !isDown())
+		cj::playScriptAnimation({"HIT_front","ped",0x0946,400,20,false,true,true,false,false,false});
 }
 
 void explosionDamage(float x, float y, float, float damage, int sourceCar) {
+	if (g.health <= 0.0f) return;
 	if (!scm_host::rules().player.allows(scm::EntityRules::Explosion)) return;
 	applyDamage(damage, -1, scm::Blast, sourceCar, scm::EntityRules::Explosion);
 	if (s_carTask != CT_NONE) return;
@@ -2274,6 +2334,7 @@ void explosionDamage(float x, float y, float, float damage, int sourceCar) {
 }
 
 void hitByVehicle(float vx, float vy, float damage, int sourceCar) {
+	if (g.health <= 0.0f) return;
 	if (!scm_host::rules().player.allows(scm::EntityRules::Collision)) return;
 	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) return;
 	if (s_carTask == CT_GOTO) endCarTask(false);
@@ -2377,11 +2438,24 @@ static float relHeading(float fx, float fy) {
 static void dieNow(float rel) {
 	const bool front = fabsf(rel) < 0.785f, back = fabsf(rel) > 2.356f;
 	s_hitClip = front ? "KO_skid_front" : back ? "KO_skid_back" : rel > 0.0f ? "KO_spin_L" : "KO_spin_R";
+	// A full-weight script track would mask the fall even after the clip ends.
+	cj::scriptTrack().stop();
+	clearAimLock();
+	g.aiming = g.blocking = s_crouching = s_diving = false;
+	s_firePoseTicks = s_recoveryOp = 0;
+	s_scriptLaunch = false;
+	g.speed = s_stepVX = s_stepVY = 0.0f;
+	s_step = {};
 	s_action = ACT_DEAD;
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
 	pedmove::suspend(s_move);
 	if (!scm_host::ambientSpeechMuted(-1)) aeped::sayPain(aeped::PAIN_CJ_DEATH, pedPos());
 	poseOne(s_hitClip, false, false, true);
+	if (cj::clipTime(s_hitClip) < 0) {
+		s_hitClip = "KO_skid_front"; // pinned even under streaming pressure
+		poseOne(s_hitClip, false, false, true);
+	}
+	chud::showBanner(chud::BANNER_WASTED, "WASTED", nullptr, 0, 0, 210);
 }
 
 void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int cause, int style) {
@@ -2398,6 +2472,10 @@ void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int ca
 	const float rel = relHeading(fx, fy);
 	const bool front = fabsf(rel) < 0.785f, back = fabsf(rel) > 2.356f;
 	if (g.health <= 0.0f) { dieNow(rel); return; }
+	if (scm_host::rules().playerCombat.upperOnly && !isDown() && !melee::knocksDown(style,move)) {
+		cj::playScriptAnimation({"HIT_front","ped",0x0946,400,20,false,true,true,false,false,false});
+		return;
+	}
 	if (s_action == ACT_GETUP) {
 		// CTaskSimpleGetUp::MakeAbortable: once the getup is under way a
 		// non-fatal hit does not put CJ back on the floor
@@ -2439,7 +2517,8 @@ static int starsForChaos(uint32_t chaos) {
 }
 
 int suspendedStars() {
-	return s_paroleTicks ? starsForChaos(s_paroleChaos) : 0;
+	const int stars=s_paroleTicks ? starsForChaos(s_paroleChaos) : 0;
+	return stars>scm_host::rules().maxWanted ? scm_host::rules().maxWanted : stars;
 }
 
 // CWanted::UpdateWantedLevel
@@ -2448,13 +2527,14 @@ static void updateWanted() {
 	static const uint32_t limit[] = {0, 179, 549, 1199, 2399, 4599, 4600};
 	const uint32_t maximum = limit[scm_host::rules().maxWanted];
 	if (s_chaos > maximum) s_chaos = maximum;
+	if (s_paroleChaos > maximum) s_paroleChaos = maximum;
 	g.wantedLevel = starsForChaos(s_chaos);
 }
 
 // CWanted::Suspend: a new offence during parole restores the previous chaos.
 void suspendWanted() {
-	if (!s_chaos) return;
-	s_paroleChaos = s_chaos;
+	if (!s_chaos && !s_paroleTicks) return;
+	if (s_chaos) s_paroleChaos = s_chaos;
 	s_paroleTicks = 20 * 60;
 	s_chaos = s_wantedMs = 0;
 	updateWanted();
@@ -2484,6 +2564,13 @@ void setWantedLevel(int level) {
 // heading once it moves), distance and height from the model's size;
 // aircraft sit further back and look along their pitch a little
 static void updateCarCamera(const veh::Vehicle& v, bool looking) {
+	if (veh::workshop().active()) {
+		s_camYaw=wrap(s_camYaw+.012f);
+		s_camPitch=.23f;
+		s_camCarDist=4.9f;
+		s_lookH=.45f;
+		return;
+	}
 	const vehmdl::Model* m = vehmdl::get(v.model);
 	const float len = m ? m->bmax[1] - m->bmin[1] : 4.5f;
 	const float top = m ? m->bmax[2] : 1.0f;
@@ -2607,7 +2694,7 @@ void update(bool control) {
 		weaponmodel::addBlood(g.x,g.y,g.z+1.f);
 	}
 	const bool frozen = (scm_host::rules().playerRemoved || scm_host::rules().playerFrozen || scm_host::host().mountFor(1)) && s_carTask == CT_NONE;
-	if (frozen) control = false;
+	if (frozen || g.health <= 0.0f) control = false;
 	const auto& in = control ? input::get() : neutral;
 	pad::update(in, s_carTask == CT_DRIVE);
 	if (!control) pad::consumeEdges();
@@ -2670,7 +2757,7 @@ void update(bool control) {
 		else s_step.dx=s_step.dy=s_step.dz=0;
 		const float px=g.x, py=g.y, pz=g.z;
 		g.blocking = false;
-		if (frozen) cj::advance(1); // script clips keep ticking without applying root motion
+		if (s_action == ACT_DEAD || frozen) cj::advance(1); // advance the current pose without root motion
 		else if (scm_host::rules().playerCombat.jetpack && g.health>0 && s_carTask==CT_NONE &&
 		         s_action==ACT_NONE) jetpackStep(in);
 		else if (!(s_carTask != CT_NONE && carStep(in.held))) {
@@ -2699,10 +2786,7 @@ void update(bool control) {
 	if (g.health <= 0.0f) {
 		if (s_carTask != CT_NONE) endCarTask(true);
 		// shot / starved / blown up on foot: CTaskComplexDie (a fall finishes first)
-		if (s_action != ACT_DEAD && s_action != ACT_GLIDE) {
-			dieNow(0.0f);
-			chud::showBanner(chud::BANNER_WASTED, "WASTED", nullptr, 0, 0, 210);
-		}
+		if (s_action != ACT_DEAD && s_action != ACT_GLIDE) dieNow(0.0f);
 		if (s_wastedT == 0.f && dv) selectRestart(false);
 		if ((s_wastedT += (float)dv / 60.0f) > 3.0f) finishRestart(false);
 	} else if (s_action == ACT_BUSTED) {
@@ -2722,7 +2806,10 @@ void update(bool control) {
 	}
 	updateCamera();
 
-	if (s_paroleTicks) s_paroleTicks = dv < s_paroleTicks ? s_paroleTicks - dv : 0;
+	if (s_paroleTicks) {
+		s_paroleTicks = dv < s_paroleTicks ? s_paroleTicks - dv : 0;
+		if (!s_paroleTicks) s_paroleChaos=0;
+	}
 	if (g.health>0 && g.wantedLevel<4 && g.wantedLevel<scm_host::rules().maxWanted && !world::area() &&
 	    scm_host::rules().militaryZone(g.x,g.y,g.z)) setWantedLevel(4);
 	// CWanted::Update: a chaos point goes every second nobody from the police is near
