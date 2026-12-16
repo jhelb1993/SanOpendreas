@@ -1221,6 +1221,9 @@ bool recoverOnRoad(int id, int nodes) {
 	return false;
 }
 
+// Never clone an ambulance into ordinary traffic after its call ends.
+static bool randomTrafficModel(int model) { return model!=416; }
+
 static int trafficModel(const peddata::Zone* zone) {
 	const int forced=scm_host::rules().traffic.forcedModel;
 	if (forced>=0) return vehdata::findModel(forced);
@@ -1256,6 +1259,7 @@ static int trafficModel(const peddata::Zone* zone) {
 		const int n = peddata::carGroupSize(group);
 		if (!n) continue;
 		const int index = peddata::carGroupMember(group, rand() % n);
+		if (index<0 || !randomTrafficModel(vehdata::modelId(index))) continue;
 		if (vehdata::type(index) == vehdata::VEH_CAR || vehdata::type(index) == vehdata::VEH_MTRUCK) return index;
 	}
 	return -1;
@@ -2126,7 +2130,11 @@ bool spawnEmergency(int model,float x,float y,float z) {
 }
 
 // CCarCtrl::GenerateEmergencyServicesCar. Keep a slot for mission vehicles.
-static uint32_t nextCall;
+static uint32_t nextCall, lastAmbulance;
+static constexpr uint32_t AmbulanceInterval=60*60; // VBlanks, independent of render FPS
+static bool ambulanceAvailable(bool occupied,uint32_t now) {
+	return !occupied && now-lastAmbulance>=AmbulanceInterval;
+}
 static void emergencyDispatch() {
 	const auto& r=scm_host::rules();
 	if (!r.traffic.emergency || world::area() || count()>=MAX-1 ||
@@ -2134,10 +2142,12 @@ static void emergencyDispatch() {
 	    !scm_host::controlOn()) return;
 	const auto& g=player::g;
 	const Vehicle* fire=nullptr;
+	bool ambulanceOnRoad=false;
 	for (const auto& c:g_cars) {
 		const auto& v=c.v;
 		if (v.status==STATUS_FREE || !v.inArea(0)) continue;
 		if (c.responseTicks) return;
+		if (v.modelId==416 && v.npcDriver && v.status!=STATUS_WRECKED) ambulanceOnRoad=true;
 		if (!c.placed || v.hidden || v.scriptOwned || fabsf(v.pos[2]-g.z)>5.f) continue;
 		const float x=v.pos[0]-g.x,y=v.pos[1]-g.y;
 		if (x*x+y*y<32.f*32.f && (v.status==STATUS_WRECKED ? c.wreckBurn>0 :
@@ -2147,8 +2157,11 @@ static void emergencyDispatch() {
 	const int model=fire ? 407 : 416;
 	if (r.traffic.blocked(model)) return;
 	if (fire) memcpy(pos,fire->pos,sizeof pos);
-	else if (!peds::patientNear(g.x,g.y,g.z,25.f,pos)) return;
-	nextCall=s_trafficFrame+(sendUnit(model,pos[0],pos[1],pos[2],true) ? 300 : 30);
+	else if (!ambulanceAvailable(ambulanceOnRoad,timing::vblanks()) ||
+	         !peds::patientNear(g.x,g.y,g.z,25.f,pos)) return;
+	const bool sent=sendUnit(model,pos[0],pos[1],pos[2],true);
+	if (sent && !fire) lastAmbulance=timing::vblanks();
+	nextCall=s_trafficFrame+(sent ? 300 : 30);
 }
 
 static void spawnTraffic(bool civilians = true, bool patrols = true) {
@@ -2170,7 +2183,7 @@ static void spawnTraffic(bool civilians = true, bool patrols = true) {
 		if (!v.policePursuit) {
 			if (!v.scriptOwned && !v.scriptDriver && !v.playerOwned && !c.roadblock && !c.ambientTrain)
 				++traffic;
-			civilian[v.model] = true;
+			if (randomTrafficModel(v.modelId)) civilian[v.model] = true;
 		}
 		else if (v.status != STATUS_WRECKED && v.health >= 250.f && !v.mods.engineBroken) {
 			++pursuing;
@@ -2484,7 +2497,7 @@ void serviceTest(unsigned frame) {
 	const auto& g=player::g;
 	auto& rules=const_cast<scm::WorldRules&>(scm_host::rules());
 	static int patient=-1,blocks,quiet,yielded,truck,ambulance,crew,bike,cleared,putOut;
-	static int wreck=-1,rider=-1,hp,loaded;
+	static int wreck=-1,rider=-1,hp,loaded,dispatchChecks;
 	static float startX,startY;
 	if (frame>660) return;
 	if (frame==1) cutscene::stop();
@@ -2544,7 +2557,22 @@ void serviceTest(unsigned frame) {
 		peds::Info info{};
 		if (patient>=0) peds::info(patient,info);
 		hp=(int)info.health;
+		const uint32_t ready=lastAmbulance+AmbulanceInterval;
+		if (!randomTrafficModel(416) && randomTrafficModel(400)) ++dispatchChecks;
+		if (!ambulanceAvailable(false,ready-1) && ambulanceAvailable(false,ready)) ++dispatchChecks;
+		if (!ambulanceAvailable(true,ready)) ++dispatchChecks;
 		removeAll();
+		// Another injury after the first vehicle despawns must not trigger a repeat call.
+		if (ambulance && patient>=0) {
+			peds::setScriptPedHealth(patient,45);
+			nextCall=0;
+			float pos[3];
+			if (peds::patientNear(g.x,g.y,g.z,25.f,pos)) {
+				emergencyDispatch();
+				if (!count() && !nextCall) ++dispatchChecks;
+			}
+			peds::setScriptPedHealth(patient,hp);
+		}
 		if (scm_host::host().spawnEmergency(523,g.x+20,g.y+7,g.z)) {
 			for (int i=0;i<MAX;++i) if (get(i) && get(i)->modelId==523) rider=i;
 		}
@@ -2565,6 +2593,7 @@ void serviceTest(unsigned frame) {
 		const auto* v=get(rider);
 		const bool moved=bike==2 && v && v->modelId==523 && hypotf(v->pos[0]-startX,v->pos[1]-startY)>1.f;
 		if (auto* f=fopen("fat:/service.txt","w")) {
+			fprintf(f,"medicalChecks=%d ",dispatchChecks);
 			fprintf(f,"bikeSlot=%d state=%d blocks=%d cleared=%d yield=%d bikes=%d riderMoved=%d quiet=%d truck=%d fireOut=%d ambulance=%d crew=%d health=%d heap=%d\n",
 			        rider,loaded,blocks,cleared,yielded,bike,moved,quiet,truck,putOut,ambulance,crew,hp,mem::check());
 			fclose(f);
@@ -3312,6 +3341,7 @@ void init() {
 	removeAll();
 	vehmdl::init();
 	s_trafficFrame = s_trafficPhase = nextCall = nextBarrier = 0;
+	lastAmbulance=timing::vblanks()-AmbulanceInterval;
 	s_stats = {};
 	s_trainDelay = 0;
 	skid::clear();

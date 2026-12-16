@@ -1091,6 +1091,11 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   an emergency vehicle toward the requested position. 06D0 gates automatic
   calls separately from explicit 085A requests. Every 15 frames the DS can
   dispatch one unit to a nearby vehicle fire or an injured pedestrian.
+  Automatic ambulances require at least 3600 VBlanks between successful
+  dispatches and no other NPC-driven ambulance on the road. This cooldown
+  does not gate fire engines or scripted requests. Model 416 is excluded
+  from random vehicle groups and low-memory civilian mesh reuse, including
+  after its response ends. Explicit model selections remain available.
   Script actors and script vehicles are excluded from automatic treatment.
   The crew streams after vehicle placement, using the same temporary
   scratch mechanism as police. One vehicle slot stays available for missions.
@@ -1101,6 +1106,8 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
   receives only the 250 HP needed to stop the fire. Wrecks stay wrecks.
   DEBUG QUICKTEST with `GTASADS_SCMSERVICETEST` writes dispatch, crew,
   siren, bike, roadblock and heap checks at frame 660 to `fat:/service.txt`.
+  `medicalChecks=4` covers random selection, cooldown timing, occupied
+  roads and a repeat call after the first ambulance despawns.
   09BF overrides random civilian models.
   09B0 controls player entry. 095D intersects the vertical interval 15 to
   65 cm above the feet with the oriented body of a car or bike. This is a
