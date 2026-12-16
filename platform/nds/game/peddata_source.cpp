@@ -255,7 +255,7 @@ bool initStep() {
 	}
 	case 3:
 		ok = table(s_zones, s_hdr.zoneOffset, s_hdr.numZones);
-		if (ok) for (int i = 0; i < s_hdr.numZones; ++i) s_zones[i].noCops = 0;
+		if (ok) for (int i = 0; i < s_hdr.numZones; ++i) s_zones[i].capturedFrom = s_zones[i].noCops = 0;
 		break;
 	case 4:
 		if (s_hdr.numZones) {
@@ -369,13 +369,13 @@ void resetScriptZones() {
 	for (int i = 0; i < s_hdr.numZones; ++i) {
 		const auto& d = s_zoneDefaults[i];
 		Zone& z = s_zones[i];
-		z.noCops = 0;
+		z.capturedFrom = z.noCops = 0;
 		z.popType = d.population; z.races = d.races; z.dealer = d.dealer;
 		memcpy(z.gang, d.gang, sizeof z.gang);
 	}
 }
 
-const Zone* zoneTable(int& count) {
+Zone* zoneTable(int& count) {
 	count = s_zones ? s_hdr.numZones : 0;
 	return s_zones;
 }

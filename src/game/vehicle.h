@@ -56,13 +56,12 @@ struct Vehicle {
 	int16_t vehIndex;           // vehdata record
 	scm::CarMods mods;
 	bool convoy, bikeImpact;
-	uint8_t plateDesign, extras;
+	uint8_t extras;
 	bool heliStable, heliFacing;
 	uint8_t heliBoost;
 	bool improvedHandling, freebies;
 	float heliX, heliY, arrivalRadius;
 	bool gearUp, scriptFlight;
-	char plate[9];
 	uint16_t modelId;
 	// CMatrix: world = pos + x * right + y * fwd + z * up
 	float pos[3], right[3], fwd[3], up[3];
@@ -168,8 +167,9 @@ struct Controls {
 };
 bool cabinSubmerged(const Vehicle& v);
 void setControls(int id, const Controls& c);
-void ejectDriver(int id);
+void ejectDriver(int id, bool byPlayer=true);
 void holdPosition(int id);
+void freezePosition(int id, bool frozen);
 void loadCollision(int id, bool enabled);
 bool waitingForCollision(int id);
 void releaseLink(int id,const float* impulse,bool spin);
@@ -190,6 +190,8 @@ void setRouteSeed(int id, int seed);
 void scriptDrive(int id, float x, float y, float speed, scm::DriveMode mode=scm::DriveMode::Normal);
 bool scriptMoving(int id);
 bool roadTraffic(int id);
+void alertTraffic(float x,float y);
+bool dispatchPatrol(int type,float x,float y,float tx,float ty);
 bool onScreen(int id);
 void switchSiren(int id, bool on);
 void setDriver(int id, bool player, bool scripted = false);   // STATUS_PLAYER / STATUS_PHYSICS (+ engine)

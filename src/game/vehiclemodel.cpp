@@ -375,8 +375,9 @@ static bool compilePart(Model& m, Part& p, const mdl::Geometry& geo, int e,
 // Allow one vehicle to borrow a scratch reservation across texture uploads.
 static Model* s_scratchSource;
 
-static bool patrol(const Model& m) {
-	return player::g.wantedLevel && scm::TrafficRules::policeModel(m.info.modelId);
+static bool priorityVehicle(const Model& m) {
+	return m.dispatch ||
+	       (player::g.wantedLevel && scm::TrafficRules::policeModel(m.info.modelId));
 }
 
 static void releaseSource(Model& m) {
@@ -439,7 +440,7 @@ static LoadResult startLoad(Model& m) {
 			}
 		}
 	}
-	if (s_scratchSource == &m && patrol(m))
+	if (s_scratchSource == &m && priorityVehicle(m))
 		world::releaseRam(8192, true);
 	mdl::Model* view = m.blob ? mdl::load(m.blob) : nullptr;
 	if (m.blob && !view && world::releaseRam(16384)) view = mdl::load(m.blob);
@@ -684,7 +685,7 @@ static bool finishLoad(Model& m) {
 		Part& part = m.parts[i];
 		const u32 bytes = staged[i].bytes;
 		part.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
-		if (!part.list && world::releaseRam(bytes, patrol(m))) part.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
+		if (!part.list && world::releaseRam(bytes, priorityVehicle(m))) part.list = (u32*)mem::alloc(bytes, mem::TAG_MODEL);
 		if (!part.list) return false;
 		memcpy(part.list, staged[i].data, bytes);
 		gx::flushList(part.list);

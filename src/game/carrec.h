@@ -21,15 +21,17 @@ static_assert(sizeof(Frame) == 32);
 struct Clip {
 	Frame* frames;
 	uint32_t offset;
-	uint16_t id, bytes, read, count;
-	uint8_t users;
+	uint16_t id, bytes, read, count, searched;
+	uint8_t users, retry;
 	bool released;
 };
 
 // Only the requested paths occupy STREAM. Service one IMG sector per tick,
 // including directory lookup. A removal defers freeing active playback data.
 struct Bank {
-	Clip clips[12]{};
+	static constexpr unsigned Budget = 96 * 1024;
+	Clip clips[16]{};
+	unsigned next = 0;
 	FILE* file = nullptr;
 	uint32_t cursor = 0, entries = 0, allocated = 0;
 
@@ -46,7 +48,6 @@ struct Bank {
 		if (auto* c = find(id)) { c->released = false; return; }
 		for (auto& c : clips) if (!c.id) {
 			c.id = id;
-			cursor = 0;
 			return;
 		}
 	}
@@ -64,14 +65,21 @@ struct Bank {
 		for (auto& c : clips) discard(host, c);
 		if (file) fclose(file);
 		file = nullptr;
-		cursor = entries = 0;
+		cursor = entries = next = 0;
 	}
 
 	template<class Host> void service(Host& host, const char* path) {
 		Clip* pending = nullptr;
-		for (auto& c : clips) {
-			if (c.released && !c.users) discard(host, c);
-			if (c.id && !c.count && (!pending || c.offset)) pending = &c;
+		// Keep scanning from the current directory page as new requests arrive.
+		// A clip waiting for free STREAM space must not block smaller clips.
+		for (auto& c : clips) if (c.released && !c.users) discard(host, c);
+		constexpr unsigned slots = sizeof clips / sizeof *clips;
+		for (unsigned i = 0; i < slots; ++i) {
+			auto& c = clips[(next + i) % slots];
+			if (c.retry) { --c.retry; continue; }
+			if (!c.id || c.count || (!c.frames && allocated + c.bytes > Budget)) continue;
+			if (!pending || c.frames || (!pending->offset && c.offset)) pending = &c;
+			if (c.frames) break;
 		}
 		if (!pending) {
 			if (file) { fclose(file); file = nullptr; }
@@ -89,6 +97,7 @@ struct Bank {
 			}
 			entries = header[1];
 			cursor = 0;
+			for (auto& slot : clips) slot.searched = 0;
 		}
 		auto& c = *pending;
 		if (!c.offset) {
@@ -96,7 +105,8 @@ struct Bank {
 			Row rows[16];
 			const unsigned n = entries - cursor < 16 ? entries - cursor : 16;
 			if (fseek(file, 8 + cursor * sizeof(Row), SEEK_SET) || fread(rows, sizeof(Row), n, file) != n) {
-				cursor = entries;
+				for (auto& slot : clips) if (!slot.offset) discard(host, slot);
+				return;
 			} else {
 				cursor += n;
 				for (unsigned i = 0; i < n; ++i) {
@@ -112,15 +122,15 @@ struct Bank {
 					}
 				}
 			}
-			if (cursor == entries)
-				for (auto& slot : clips) if (!slot.offset) discard(host, slot);
+			if (cursor == entries) cursor = 0;
+			for (auto& slot : clips)
+				if (slot.id && !slot.offset && (slot.searched += n) >= entries) discard(host, slot);
 			return;
 		}
 		if (!c.frames) {
-			if (allocated + c.bytes > 96 * 1024 || !(c.frames = (Frame*)host.allocBytes(c.bytes))) {
-				discard(host, c);
-				return;
-			}
+			next = (&c - clips + 1) % slots;
+			c.frames = (Frame*)host.allocBytes(c.bytes);
+			if (!c.frames) { c.retry = 15; return; }
 			allocated += c.bytes;
 		}
 		if (fseek(file, c.offset + c.read, SEEK_SET) ||
@@ -149,6 +159,7 @@ struct Track {
 	Clip* clip;
 	float time, speed;
 	int index;
+	uint16_t pending;
 	bool paused, loop, ai;
 
 	void stop() {
@@ -157,11 +168,31 @@ struct Track {
 	}
 	void start(Clip& c, bool repeat, bool drive) {
 		stop();
-		clip = &c;
-		++c.users;
+		pending = c.id;
 		speed = 1;
 		loop = repeat;
 		ai = drive;
+		attach(&c);
+	}
+	// A pending start holds only the ID, never a pointer into a reusable slot.
+	bool attach(Clip* c) {
+		if (!pending) return false;
+		if (!c || c->id != pending || c->released) { stop(); return false; }
+		if (!c->count) return false;
+		pending = 0;
+		clip = c;
+		++c->users;
+		return true;
+	}
+	// CVehicleRecording::RestoreInfoForCar. Steering and reverse throttle
+	// use signed bytes in the PC archive. Pedal states are held per frame.
+	template<class Vehicle> void controls(Vehicle& v) const {
+		const auto& f = clip->frames[time >= duration() ? clip->count - 1 : index];
+		const bool hold = paused || !speed || v.held();
+		v.steer = hold ? 0.f : f.steering * .05f;
+		v.gas = hold ? 0.f : int8_t(f.gas) * .01f;
+		v.brake = hold ? 0.f : f.brake * .01f;
+		v.handbrake = hold || f.handbrake;
 	}
 	float duration() const { return clip->frames[clip->count - 1].ms; }
 	bool advance(unsigned ms) {

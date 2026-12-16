@@ -35,7 +35,13 @@ struct PopRow {
 struct Zone {
 	int16_t x1, y1, x2, y2;
 	uint8_t popType, races, dealer, noCops; // runtime flag in the reserved DPED byte
-	uint8_t gang[10], pad2[2];
+	uint8_t gang[10], capturedFrom, reserved; // runtime only, 1 Ballas or 2 Vagos
+	bool grove() const { return gang[1]>gang[0]+gang[2]; }
+	void capture(uint8_t rival) {
+		capturedFrom=rival==2 ? 2 : 1;
+		gang[0]=gang[2]=0;
+		gang[1]=25;
+	}
 };
 
 struct PathCell { uint16_t first, count; };

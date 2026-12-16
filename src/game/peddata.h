@@ -44,7 +44,7 @@ int pedGroupOf(int popGroup, int worldZone);
 bool popRow(int zoneType, int weekend, int slot, PopRow& out);
 // CTheZones::GetZoneInfo: the smallest zone around (x, y), or null.
 const Zone* zoneAt(float x, float y);
-const Zone* zoneTable(int& count);
+Zone* zoneTable(int& count);
 Zone* scriptZone(const char* label);
 void resetScriptZones();
 

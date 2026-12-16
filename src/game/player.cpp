@@ -233,6 +233,7 @@ static CarTask s_carTask;
 static int s_car = -1;
 static int s_taskSteps;
 static bool s_wantExit, s_low;
+static uint8_t s_exitBrakeTicks;
 static float s_wastedT;
 static float s_bustedT;
 static int s_bustedStars;
@@ -1072,8 +1073,10 @@ static void playFootSteps() {
 	auto crossed = [&](float t) { return prev <= ph ? prev < t && ph >= t : prev < t || ph >= t; };
 	const float vol = c == pedmove::CYCLE_SPRINT ? 0.0f : c == pedmove::CYCLE_RUN ? -6.0f : -12.0f;
 	const float speed = c == pedmove::CYCLE_SPRINT ? 1.2f : c == pedmove::CYCLE_RUN ? 1.1f : 0.9f;
-	if (crossed(1.0f / 15.0f)) aeped::footstep(true, vol, speed, s_surface, pedPos());
-	if (crossed(0.5f + 1.0f / 15.0f)) aeped::footstep(false, vol, speed, s_surface, pedPos());
+	const bool left=crossed(1.0f / 15.0f), right=crossed(0.5f + 1.0f / 15.0f);
+	if (left || right) peds::hearFootstep(c==pedmove::CYCLE_WALK ? 3.f : c==pedmove::CYCLE_RUN ? 7.f : 10.f);
+	if (left) aeped::footstep(true, vol, speed, s_surface, pedPos());
+	if (right) aeped::footstep(false, vol, speed, s_surface, pedPos());
 }
 
 static void updateBreath(bool submerged) {
@@ -1586,7 +1589,8 @@ static void collide() {
 	hit.id = -1;
 	if (solid) veh::pushPed(g.x, g.y, g.z + 1.0f, col::PED_RADIUS, vehicleId(), &hit, contacts::Player);
 	static uint32_t s_lastHit;
-	if (hit.id >= 0 && hit.speed > 0.08f && timing::vblanks() - s_lastHit > 30) {
+	if (hit.id >= 0 && hit.speed > 0.08f && timing::vblanks() - s_lastHit > 30 &&
+	    scm_host::rules().player.allows(scm::EntityRules::Collision)) {
 		s_lastHit = timing::vblanks();
 		hitByVehicle(hit.vx * 60.0f, hit.vy * 60.0f, hit.speed * 120.0f, hit.id);
 		veh::pedHitSound(hit.id, g.x, g.y, g.z);
@@ -1811,6 +1815,7 @@ bool attachedMatrix(float ox, float oy, float oz, s32 out[12]) {
 }
 
 static void endCarTask(bool onFoot) {
+	s_exitBrakeTicks = 0;
 	pad::setOverride(nullptr);
 	veh::Vehicle* v = veh::get(s_car);
 	if (v && s_carTask != CT_GOTO) {
@@ -1878,10 +1883,46 @@ static void endCarTask(bool onFoot) {
 
 void leaveVehicleNow() { endCarTask(true); }
 
+bool vehicleTransition() {
+	return s_carTask != CT_NONE && (s_carTask != CT_DRIVE || s_wantExit);
+}
+bool rollingFromCar() {
+	return s_action==ACT_GLIDE && !strcmp(s_glideClip,"CAR_rollout_LHS");
+}
+void scriptBailout() {
+	const auto* v=driving() ? veh::get(s_car) : nullptr;
+	if (!v || fabsf(v->speedFwd)<.06f || s_style==ES_DIRECT) {
+		if (s_carTask!=CT_NONE) endCarTask(true);
+		return;
+	}
+	// Moving-vehicle bailout (CAR_rollout_LHS) with momentum + road-rash damage!
+	const float bvx = v->moveSpeed[0] * 42.0f, bvy = v->moveSpeed[1] * 42.0f;
+	const float dmg = fminf(25.0f, fabsf(v->speedFwd) * 45.0f);
+	endCarTask(true);
+	if (scm_host::rules().player.allows(scm::EntityRules::Collision)) takeDamage(dmg, -1, scm::Fall);
+	s_action = ACT_GLIDE;
+	s_jumpVX = bvx; s_jumpVY = bvy; s_jumpVZ = 1.8f;
+	s_glideClip = "CAR_rollout_LHS";
+	poseOne(s_glideClip, false, false, true);
+}
+
+void requestScriptExit() {
+	if (enteringCar()) { endCarTask(true); return; }
+	const auto* v = driving() ? veh::get(s_car) : nullptr;
+	if (!v || !v->access.canPlayerExit() || s_wantExit) return;
+	s_wantExit = true;
+	s_exitBrakeTicks = 180; // Give the driver time to stop before the usual moving exit.
+}
+void cancelScriptExit() {
+	if (s_exitBrakeTicks && driving()) s_wantExit = false;
+	s_exitBrakeTicks = 0;
+}
+
 static void startDriving(bool scripted = false) {
 	s_waterCheck = 0;
 	s_carTask = CT_DRIVE;
 	s_pedalTicks = 0;
+	s_exitBrakeTicks = 0;
 	s_wantExit = false;
 	g.inVehicle = true;
 	veh::setDriver(s_car, true, scripted);
@@ -1940,10 +1981,13 @@ bool takeRemote(int id) {
 
 void enterVehicleNow(int id) {
 	veh::Vehicle* v = veh::get(id);
-	if (!v || v->status == veh::STATUS_WRECKED || !vehmdl::ready(v->model)) return;
-	if (s_carTask != CT_NONE) endCarTask(false);
+	// Script warps may follow CREATE_CAR in the same VM tick. The model
+	// slot exists before texture upload and carPoints refreshes each step.
+	const auto* model = v ? vehmdl::get(v->model) : nullptr;
+	if (!model || model->state==vehmdl::STATE_FAILED || v->status==veh::STATUS_WRECKED) return;
 	vehdata::Info info;
 	if (!vehdata::read(v->vehIndex, info)) return;
+	if (s_carTask != CT_NONE) endCarTask(false);
 	s_car = id;
 	chooseStyle(*v, info);
 	startDriving(true);
@@ -2019,7 +2063,7 @@ static void driveStep(veh::Vehicle& v, u32 held) {
 			if (chord==(input::SECONDARY|input::UP)) { c.pitch=-1; c.accel=0; }
 		}
 	}
-	if (!v.access.canPlayerExit()) s_wantExit = false;
+	if (!v.access.canPlayerExit()) { s_wantExit = false; s_exitBrakeTicks = 0; }
 	else if (scm_host::rules().controls.enterExit && pd.enterExitJustDown) s_wantExit = true;
 	if (s_wantExit) { c.pitch = 0; c.accel = 0.0f; c.brake = v.speedFwd > 0.0f && !flying ? 1.0f : 0.0f; c.steer = 0.0f; }
 	veh::setControls(s_car, c);
@@ -2122,18 +2166,10 @@ static bool carStep(u32 held) {
 				g.vehicleName = nullptr;
 				if (s_style == ES_DIRECT) endCarTask(true);
 				else startCarTask(CT_GETOUT);
+			} else if (s_exitBrakeTicks) {
+				--s_exitBrakeTicks;
 			} else {
-				// Moving-vehicle bailout (CAR_rollout_LHS) with momentum + road-rash damage!
-				const float bvx = v->moveSpeed[0] * 42.0f, bvy = v->moveSpeed[1] * 42.0f;
-				const float dmg = fminf(25.0f, fabsf(v->speedFwd) * 45.0f);
-				veh::setDriver(s_car, false);
-				g.vehicleName = nullptr;
-				endCarTask(true);
-				if (scm_host::rules().player.allows(scm::EntityRules::Collision)) takeDamage(dmg, -1, scm::Fall);
-				s_action = ACT_GLIDE;
-				s_jumpVX = bvx; s_jumpVY = bvy; s_jumpVZ = 1.8f;
-				s_glideClip = "CAR_rollout_LHS";
-				poseOne(s_glideClip, false, false, true);
+				scriptBailout();
 			}
 		}
 		return true;
@@ -2211,8 +2247,8 @@ void vehicleExploded(int id) {
 
 // CPedDamageResponseCalculator::AccountForPedDamageStats / AccountForPedArmour.
 // Keep the original attacker and vehicle for SCM damage queries.
-static void applyDamage(float damage, int attacker, int cause, int sourceCar) {
-	if (damage <= 0.0f || g.health <= 0.0f || !scm_host::rules().player.allows(0)) return;
+static void applyDamage(float damage, int attacker, int cause, int sourceCar, uint16_t kind) {
+	if (damage <= 0.0f || g.health <= 0.0f || !scm_host::rules().player.allows(kind)) return;
 	scm_host::pedDamaged(-1, attacker, sourceCar, false, cause);
 	damage *= 0.33f;
 	if (cause != scm::Fall && cause != scm::Drowning) {
@@ -2226,7 +2262,7 @@ static void applyDamage(float damage, int attacker, int cause, int sourceCar) {
 
 void explosionDamage(float x, float y, float, float damage, int sourceCar) {
 	if (!scm_host::rules().player.allows(scm::EntityRules::Explosion)) return;
-	applyDamage(damage, -1, scm::Blast, sourceCar);
+	applyDamage(damage, -1, scm::Blast, sourceCar, scm::EntityRules::Explosion);
 	if (s_carTask != CT_NONE) return;
 	const float dx = g.x - x, dy = g.y - y, d = math_backend::squareRoot(dx * dx + dy * dy) + 0.1f;
 	s_action = ACT_GLIDE;
@@ -2241,7 +2277,7 @@ void hitByVehicle(float vx, float vy, float damage, int sourceCar) {
 	if (!scm_host::rules().player.allows(scm::EntityRules::Collision)) return;
 	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) return;
 	if (s_carTask == CT_GOTO) endCarTask(false);
-	applyDamage(damage, -1, scm::RunOver, sourceCar);
+	applyDamage(damage, -1, scm::RunOver, sourceCar, scm::EntityRules::Collision);
 	s_action = ACT_GLIDE;
 	s_jumpVX = vx * 0.8f;
 	s_jumpVY = vy * 0.8f;
@@ -2251,7 +2287,7 @@ void hitByVehicle(float vx, float vy, float damage, int sourceCar) {
 }
 
 void takeDamage(float damage, int attacker, int cause) {
-	applyDamage(damage, attacker, cause, -1);
+	applyDamage(damage, attacker, cause, -1, scm::EntityRules::proofFor(cause));
 }
 
 bool isDown() { return s_action == ACT_DOWN || s_action == ACT_GETUP || s_action == ACT_DEAD || s_action == ACT_BUSTED; }
@@ -2351,13 +2387,13 @@ static void dieNow(float rel) {
 void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int cause, int style) {
 	if (!scm_host::rules().player.allows(scm::EntityRules::Melee)) return;
 	if (s_action == ACT_DEAD || g.health <= 0.0f) return;
-	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) { takeDamage(damage, attacker, cause); return; }
+	if (s_carTask != CT_NONE && s_carTask != CT_GOTO) { applyDamage(damage, attacker, cause, -1, scm::EntityRules::Melee); return; }
 	if (g.blocking && s_action == ACT_NONE && fabsf(relHeading(fx, fy)) <= 1.22f) {
 		aeped::pedHit(pedPos());
 		return;
 	}
 	if (s_carTask == CT_GOTO) endCarTask(false);
-	takeDamage(damage, attacker, cause);
+	applyDamage(damage, attacker, cause, -1, scm::EntityRules::Melee);
 	aeped::pedHit(pedPos());
 	const float rel = relHeading(fx, fy);
 	const bool front = fabsf(rel) < 0.785f, back = fabsf(rel) > 2.356f;

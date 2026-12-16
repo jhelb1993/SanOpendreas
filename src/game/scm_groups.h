@@ -48,6 +48,20 @@ struct Relationships {
 		    (from != to || from == 6)) return Attitudes::Respect;
 		return Attitudes::Neutral;
 	}
+	// A per-ped override is directional. Clearing a matching inherited value
+	// must suppress the default without modifying the rest of the ped type.
+	bool changeActor(Attitudes& actor, int from, int to, int value, bool clear) const {
+		if ((unsigned)value > Attitudes::Hate || ((unsigned)to >= 32 && !(clear && to == -1))) return false;
+		bool changed = false;
+		for (int i = to < 0 ? 0 : to; i < (to < 0 ? 32 : to + 1); ++i) {
+			const int local = actor.get(i);
+			const int current = local == Attitudes::Inherit ? get(from, i) : local;
+			if (clear && current != value) continue;
+			actor.set(i, clear ? Attitudes::Neutral : value);
+			changed |= clear || current != value;
+		}
+		return changed;
+	}
 	void change(int from, int to, int value, bool clear) {
 		if ((unsigned)from >= 32 || (unsigned)value > Attitudes::Hate) return;
 		if (!clear || get(from, to) == value)

@@ -12,7 +12,7 @@ struct Track {
 	State* state;
 	State* face;
 	State* upper;
-	int16_t headYaw;
+	int16_t headYaw, headPitch;
 	void turnHead(const anim::Skeleton* skel, s32* world) const;
 	bool active() const { return state || face || upper; }
 	void stopBody();

@@ -1,4 +1,5 @@
 #include "game/pedmodel.h"
+#include "game/scm_host.h"
 #include "game/peds.h"
 #include "game/player.h"
 
@@ -176,12 +177,14 @@ void vblank() {
 // ----------------------------------------------------------------------------
 static Model* s_officerSource;
 
-// Wanted dispatch can borrow scratch for the regional mesh. Only its
+// Emergency crews and active gang waves can borrow scratch for the regional mesh. Only its
 // smaller runtime allocations compete with the resident map.
-static bool pursuitOfficer(const Model& m) {
-	if (!player::g.wantedLevel) return false;
+static bool emergencyCrew(const Model& m) {
+	const auto& war=scm_host::rules().war;
 	const auto* info = m.pedIndex >= 0 ? peddata::model(m.pedIndex) : nullptr;
-	return info && info->pedType == peddata::PT_COP;
+	return info && ((war.active() && info->pedType==peddata::PT_GANG1+war.local.gang) ||
+	                info->pedType==peddata::PT_MEDIC || info->pedType==peddata::PT_FIREMAN ||
+	                (player::g.wantedLevel && info->pedType==peddata::PT_COP));
 }
 
 static void releaseSource(Model& m) {
@@ -229,7 +232,7 @@ static LoadResult startLoad(Model& m) {
 	}
 	m.blob = mem::alloc(de.size, mem::TAG_MODEL);
 	if (!m.blob && world::releaseRam(de.size)) m.blob = mem::alloc(de.size, mem::TAG_MODEL);
-	if (!m.blob && !s_officerSource && de.size <= 16 * 1024 && pursuitOfficer(m)) {
+	if (!m.blob && !s_officerSource && de.size <= 16 * 1024 && emergencyCrew(m)) {
 		m.blob = mem::reserveScratchTail(de.size);
 		if (m.blob) s_officerSource = &m;
 	}
@@ -252,7 +255,7 @@ static LoadResult readMesh(Model& m) {
 	m.bytesRead += bytes;
 	m.remaining -= bytes;
 	if (m.remaining) return LOAD_MORE;
-	if (s_officerSource == &m && player::g.wantedLevel) world::releaseRam(4096, true);
+	if (s_officerSource == &m && emergencyCrew(m)) world::releaseRam(4096, true);
 	m.view = mdl::load(m.blob);
 	if (!m.view) return LOAD_RETRY;   // no STREAM block right now (not a broken model)
 	if (!m.view->nodes || m.view->numBones > anim::MAX_NODES || !anim::prepare(m.view)) {
@@ -298,7 +301,7 @@ static mdl::Model* compactSkeleton(Model& owner, const mdl::Model* v) {
 	const int nb = v->numBones;
 	const size_t bytes = sizeof(mdl::Model) + nb * (sizeof(anim::Node) + 48 + 48 + 12 + 16);
 	uint8_t* p = (uint8_t*)mem::alloc(bytes, mem::TAG_MODEL);
-	if (!p && pursuitOfficer(owner) && world::releaseRam(bytes, true))
+	if (!p && emergencyCrew(owner) && world::releaseRam(bytes, true))
 		p = (uint8_t*)mem::alloc(bytes, mem::TAG_MODEL);
 	if (!p) return nullptr;
 	mdl::Model* m = (mdl::Model*)p;
@@ -381,7 +384,7 @@ static bool compile(Model& m) {
 		if (!seg) return;
 		const u32 n = dl->finish();
 		seg->list = n ? (u32*)mem::alloc(n * 4, mem::TAG_MODEL) : nullptr;
-		if (n && !seg->list && pursuitOfficer(m) && world::releaseRam(n * 4, true))
+		if (n && !seg->list && emergencyCrew(m) && world::releaseRam(n * 4, true))
 			seg->list = (u32*)mem::alloc(n * 4, mem::TAG_MODEL);
 		if (!seg->list) { ok = false; return; }
 		memcpy(seg->list, buf, n * 4);

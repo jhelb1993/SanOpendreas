@@ -69,7 +69,7 @@ static constexpr int MAX_MELEE_ON_PLAYER = 2;           // attackers striking CJ
 // ----------------------------------------------------------------------------
 // Ped
 // ----------------------------------------------------------------------------
-enum DamageKind : uint8_t { DMG_MELEE, DMG_BULLET, DMG_CAR, DMG_EXPLOSION, DMG_FIRE };
+enum DamageKind : uint8_t { DMG_MELEE, DMG_BULLET, DMG_CAR, DMG_EXPLOSION, DMG_FIRE, DMG_SPRAY };
 
 struct Ped {
 	scm::EntityRules rules;
@@ -95,7 +95,7 @@ struct Ped {
 	uint8_t goalMode;
 	bool avoidCars;
 	uint8_t missingRootTicks;
-	bool stay, holdPosition;
+	bool stay, holdPosition, smartFlee, fleePlayer, wanderPause, pieceApproach;
 	pedroute::Route route;
 	int16_t pedIndex;
 	int32_t from, to;
@@ -118,14 +118,16 @@ struct Ped {
 	uint32_t needUntil, deathFrame;
 	uint16_t money;
 	uint8_t poseAge, surface;
-	uint8_t passengerCar, seat;    // vehicle pool index + 1, zero on foot
+	uint8_t passengerCar, seat, shuffleBlend;    // vehicle pool index + 1, zero on foot
 	bool approaching, atDoor, dragged;
 	int decision;
-	uint8_t responseEvent, responseTicks;
+	PedEvent event;
 	scm::Reaction reaction;
 	scm::ActorState* actorState;
 	bool singleFile;
 	bool interiorAmbient, pursuingWanted;
+	uint16_t crimeTicks; // limited to ambient actors, independent of SCM wanted flags
+	bool assault, detained, responding, waveMember;
 	bool scriptOwned;             // created by SCM mission script; never auto-despawned
 	const char* clip;             // one-shot reaction clip
 	const char* getup;            // the getup that follows the knock-down clip
@@ -139,6 +141,7 @@ struct Ped {
 static mem::Pool<Ped> s_pool;
 static Stats s_stats;
 static uint32_t s_frame;
+static int s_crimeDelay;
 static bool s_inited;
 static int s_driverModel = -1;
 static bool s_driverLow;
@@ -163,7 +166,7 @@ struct Pop {
 	uint8_t ok[64] = {};          // IsPedAppropriateForCurrentZone per peddata model (bitset)
 };
 static Pop s_pop;
-static int s_numCiv, s_numGang[10], s_numGangTotal, s_numCops, s_numDealers, s_live;
+static int s_numCiv, s_numGang[10], s_numGangTotal, s_numCops, s_numDealers, s_live, s_ambient;
 
 // CStreaming ped models held for the population (one ref each)
 static int8_t s_held[pedmodel::MAX];
@@ -265,9 +268,9 @@ static bool canSee(const Ped& p, float x, float y, float z, float range) {
 	const int sn = sinLerp(angle), cs = cosLerp(angle);
 	const int facing = inside ? agentFacing(test >> 32, sn, cs) : 0;
 	if (facing < 0) return false;
-	if (!facing && (-sn * (1.f / 4096) * (x - p.x) + cs * (1.f / 4096) * (y - p.y)) <= 0.f)
-		return false;
-	return lineOfSight(p, x, y, z);
+	const float dx=x-p.x, dy=y-p.y;
+	const float dot=(-sn*dx+cs*dy)*(1.f/4096);
+	return scm::Sight::inFront(dot,dx*dx+dy*dy) && lineOfSight(p,x,y,z);
 }
 
 // weapon.dat damage (STD skill) for CJ's hits on peds; melee scaled like
@@ -354,15 +357,18 @@ static void updatePopCycle() {
 	else { pOther = 0.0f; pDealers /= sum; pGangs /= sum; pCops /= sum; }
 	const peddata::PopRow& r = s_pop.row;
 	s_pop.density = scm_host::rules().pedDensity;
-	const float maxPeds = s_pop.density * (float)r.maxPeds * (float)dbg::opts.pedDensity * 0.01f;
+	const float base = float(r.maxPeds) * dbg::opts.pedDensity * .01f;
+	const float maxPeds = s_pop.density * base;
 	// GetCurrentPercOther_Peds: rain keeps people indoors
 	const float otherRain = (float)r.percOther * (1.0f - sqrtf(weather::g.rain) * 0.8f);
 	s_pop.nDealers = maxPeds * (r.percDealers / 100.0f * pDealers);
 	s_pop.nGang = maxPeds * (r.percGang / 100.0f * pGangs);
+	if (z && maxPeds>0 && scm_host::rules().gangWars && scm_host::rules().war.random &&
+	    (z->gang[0] || z->gang[1] || z->gang[2]))
+		s_pop.nGang=fmaxf(s_pop.nGang,z->grove() ? 2.f : 3.f);
 	s_pop.nCops = maxPeds * (r.percCops / 100.0f * pCops);
 	s_pop.nOther = maxPeds * (pOther * otherRain / 100.0f);
-	s_pop.maxPeds = (int)(maxPeds + 0.5f);
-	if (s_pop.maxPeds > MAX) s_pop.maxPeds = MAX;
+	s_pop.maxPeds = scm_host::rules().pedLimit(base,MAX);
 	// IsPedAppropriateForCurrentZone: members of the active groups, race allowed
 	memset(s_pop.ok, 0, sizeof s_pop.ok);
 	for (int g = 0; g < peddata::NUM_PERC_GROUPS; g++) {
@@ -545,6 +551,7 @@ static void setTarget(Ped& p) {
 static int nextNode(int from, int at) {
 	const peddata::PathNode* n = peddata::node(at);
 	if (!n) return -1;
+	const auto* prev=peddata::node(from);
 	int cand[16], nc = 0, back = -1;
 	for (int k = 0; k < n->numLinks && nc < 16; k++) {
 		const int l = peddata::link(n, k);
@@ -554,6 +561,9 @@ static int nextNode(int from, int at) {
 		if (l == from) { back = l; continue; }
 		if ((ln->flags & peddata::PATHNODE_DONT_WANDER) && irand(4)) continue;
 		cand[nc++] = l;
+		// Weight forward links twice without excluding turns or allocating a route.
+		if (prev && nc<16 && int64_t(n->x-prev->x)*(ln->x-n->x)+int64_t(n->y-prev->y)*(ln->y-n->y)>0)
+			cand[nc++]=l;
 	}
 	return nc ? cand[irand(nc)] : back;
 }
@@ -578,9 +588,16 @@ static float pathZ(const Ped& p) {
 struct Encounter {
 	Ped *first, *second;
 	int ticks, delay, cursor;
-	bool argument;
+	bool argument, shaking;
+	void finishGreeting() {
+		if (!shaking) return;
+		for (Ped* p : {first,second})
+			if (p && p->script.command(0x062E,nullptr,0x0823)==1) p->script.stopBody();
+		shaking=false;
+	}
 	bool involves(const Ped& p) const { return first == &p || second == &p; }
 	void stop() {
+		finishGreeting();
 		first = second = nullptr;
 		ticks = 0;
 		delay = 240;
@@ -592,11 +609,14 @@ static void setTask(Ped& p, uint8_t task, int32_t dur = 0) {
 	if (s_encounter.involves(p)) s_encounter.stop();
 	const bool wasAction = p.task >= TASK_HIT;
 	if (task != TASK_GETUP) p.recoveryOp = 0;
-	p.dragged = false;
+	p.responding = p.dragged = p.pieceApproach = false;
+	if (task!=TASK_ATTACK) p.assault=false;
+	if (task!=TASK_HANDSUP) p.detained=false;
+	if (p.event.task!=task) p.event.task=0;
 	p.task = task;
 	p.arrest = {};
 	p.scriptAim = p.scriptCrouch = false;
-	p.scriptedStand = false;
+	p.scriptedStand = p.wanderPause = false;
 	p.t = 0;
 	p.dur = dur;
 	p.sub = 0;
@@ -607,10 +627,11 @@ static void setTask(Ped& p, uint8_t task, int32_t dur = 0) {
 
 // back on the path graph from wherever a flee / fight left the ped
 static void resumeWander(Ped& p) {
+	p.pursuingWanted=false;
 	p.target = TARGET_NONE;
 	if (p.stay) { setTask(p, TASK_STAND, INT32_MAX); return; }
 	const int n = peddata::nearestNode(p.x, p.y, p.z, 30.0f);
-	if (n < 0) { setTask(p, TASK_STAND, 600); return; }
+	if (n < 0) { setTask(p,TASK_STAND,90); p.wanderPause=true; return; }
 	p.from = n;
 	const int to = nextNode(-1, n);
 	p.to = to >= 0 ? to : n;
@@ -623,9 +644,10 @@ static void resumeWander(Ped& p) {
 	setTask(p, p.leader >= 0 ? TASK_FOLLOW : TASK_WANDER);
 }
 
-static void startAttack(Ped& p, int target) {
+static void startAttack(Ped& p, int target, bool acquaintance = false) {
 	if (!alive(p) || (target == TARGET_PLAYER && ignoresPlayer(p))) return;
-	p.pursuingWanted=false;
+	p.assault=p.pursuingWanted=false;
+	if (p.actorState) p.actorState->acquaintanceAttack = acquaintance;
 	if (p.target != target) p.arrest = {};
 	p.target = (int8_t)target;
 	p.leader = -1;
@@ -636,13 +658,14 @@ static void startAttack(Ped& p, int target) {
 
 // the reactions themselves hand over with fleeNow; events arriving during one
 // only change what follows it
-static void fleeNow(Ped& p, float fx, float fy, int32_t dur) {
+static void fleeNow(Ped& p, float fx, float fy, int32_t dur, bool smart=true) {
+	p.smartFlee = smart;
 	p.thx = fx;
 	p.thy = fy;
 	p.leader = -1;
 	const bool already = p.task == TASK_FLEE;
 	setTask(p, TASK_FLEE, dur);
-	p.from = peddata::nearestNode(p.x, p.y, p.z, 10.0f);
+	p.from = smart ? peddata::nearestNode(p.x, p.y, p.z, 10.0f) : -1;
 	p.to = -1;
 	if (!already && p.voiceCd <= 0 && irand(2) && !scm_host::ambientSpeechMuted(s_pool.indexOf(&p))) {
 		aeped::sayPedPain(p.female, aeped::PAIN_PED_PANIC, voicePos(p));
@@ -650,8 +673,9 @@ static void fleeNow(Ped& p, float fx, float fy, int32_t dur) {
 	}
 }
 
-static void startFlee(Ped& p, float fx, float fy, int32_t dur) {
+static void startFlee(Ped& p, float fx, float fy, int32_t dur, int source=TARGET_NONE) {
 	if (!alive(p)) return;
+	p.fleePlayer=source==TARGET_PLAYER;
 	if (p.task == TASK_HIT || p.task == TASK_FALL || p.task == TASK_GETUP || p.task == TASK_DIVE) {
 		p.thx = fx;
 		p.thy = fy;
@@ -670,16 +694,18 @@ static int indexOf(const Ped& p) { return s_pool.indexOf(&p); }
 // CPedGroupIntelligence: a gang walking together answers an event as one
 // (GangMbr.ped informs the group, RANDOM.grp picks the group task). `attack`:
 // TASK_GROUP_KILL_THREATS_BASIC, else TASK_GROUP_FLEE_THREAT.
-static void respondAsGroup(Ped& p, bool attack, int target, float fx, float fy) {
+static void respondAsGroup(Ped& p, bool attack, int target, float fx, float fy, int event) {
 	const int self = indexOf(p);
 	const int leader = p.leader >= 0 ? p.leader : self;
 	for (int i = 0; i < MAX; i++) {
 		Ped* o = pedAt(i);
 		if (!o || !alive(*o) || (i != self && i != leader && o->leader != leader)) continue;
-		if (o->gang != p.gang) continue;
+		if (o->gang != p.gang || o->event.blocks(event) || o->passengerCar || o->scriptFrozen ||
+		    !o->script.interruptible() || (target==TARGET_PLAYER && ignoresPlayer(*o))) continue;
+		o->event.begin(event,attack ? TASK_ATTACK : TASK_FLEE);
 		o->ignoreT = 0;
 		if (attack) startAttack(*o, target);
-		else startFlee(*o, fx, fy, 480 + irand(360));
+		else startFlee(*o, fx, fy, 480 + irand(360),target);
 	}
 }
 
@@ -718,27 +744,61 @@ static bool targetPos(const Ped& p, float& x, float& y, float& z) {
 // scanner "gang member attacked"), civilians who see a death run.
 static bool respondToEvent(Ped& p, int event, int source, float x, float y);
 
-static void alarmOthers(const Ped& victim, int attacker, float ax, float ay, bool died) {
+// CEventEditableResponse::InformRespectedFriends. Select by distance so
+// reusing a low pool slot cannot steal a limited alert from a closer ally.
+static void informFriends(const Ped& p, int source, int event, bool respect, float radius=15.f) {
+	if (source==TARGET_NONE) return;
+	int limit=MAX;
+	if (p.actorState && p.actorState->combat.informCustom) {
+		const auto& c=p.actorState->combat;
+		limit=c.informCount;
+		radius=c.informRadius;
+		respect=true;
+	}
+	if (!limit || radius<=0.f) return;
+	const int self=indexOf(p);
+	struct Candidate { Ped* ped; float d2; } candidates[MAX];
+	int count=0;
+	for (int i=0;i<MAX;++i) {
+		Ped* o=pedAt(i);
+		if (!o || i==self || i==source || !alive(*o) || o->passengerCar || o->approaching || o->atDoor ||
+		    o->scriptFrozen || o->scriptedStand || o->task>TASK_FOLLOW || o->event.blocks(event) ||
+		    o->reaction==scm::Reaction::Passive || !o->script.interruptible() ||
+		    (source==TARGET_PLAYER && (ignoresPlayer(*o) || friendOfPlayer(*o)))) continue;
+		const bool group=(p.gang!=0xff && p.gang==o->gang) ||
+		    (p.groupSlot && (p.groupLeader==i || (o->groupSlot && p.groupLeader==o->groupLeader))) ||
+		    (o->groupSlot && o->groupLeader==self);
+		if (!group && (!respect || attitude(p,o->socialType)!=scm::Attitudes::Respect)) continue;
+		const float dx=o->x-p.x,dy=o->y-p.y,d2=dx*dx+dy*dy;
+		if (d2>radius*radius || fabsf(o->z-p.z)>=4.f) continue;
+		int n=count++;
+		while (n && candidates[n-1].d2>d2) { candidates[n]=candidates[n-1]; --n; }
+		candidates[n]={o,d2};
+	}
+	for (int n=0;n<count && n<limit;++n) {
+		auto& ally=*candidates[n].ped;
+		ally.script.stop();
+		startAttack(ally,source);
+		ally.event.begin(event,TASK_ATTACK);
+	}
+}
+
+static void alarmOthers(const Ped& victim, int attacker, float ax, float ay, bool died, bool respect=false) {
 	const bool turf=died && attacker==TARGET_PLAYER && victim.gang!=0xFF &&
 	                scm_host::vm().gangCasualty(victim.gang,victim.x,victim.y,victim.z);
-	const auto* alerts=victim.actorState && victim.actorState->combat.informCustom ? &victim.actorState->combat : nullptr;
-	int remaining=alerts ? alerts->informCount : 0;
-	const int vi = indexOf(victim);
-	for (int i = 0; i < MAX; i++) {
-		Ped* o = pedAt(i);
-		if (!o || i == vi || !alive(*o) || i == attacker) continue;
-		if (attacker == TARGET_PLAYER && ignoresPlayer(*o)) continue;
-		const float dx = o->x - victim.x, dy = o->y - victim.y;
-		const float d2 = dx * dx + dy * dy;
-		const bool ally=victim.gang!=0xFF && o->gang==victim.gang;
-		if (alerts && remaining && attacker!=TARGET_NONE && d2<=alerts->informRadius*alerts->informRadius &&
-		    (ally || attitude(victim,o->socialType)==scm::Attitudes::Respect)) {
-			startAttack(*o,attacker);
-			--remaining;
-		} else if (!alerts && ally && d2 < (turf ? 30.f*30.f : 15.f*15.f)) startAttack(*o, attacker);
-		else if (died && o->gang == 0xFF && !isCop(*o) && d2 < 14.0f * 14.0f && o->task != TASK_ATTACK &&
-		         !respondToEvent(*o,11,vi,victim.x,victim.y))
-			startFlee(*o, ax, ay, 420 + irand(300));
+	informFriends(victim,attacker,9,respect,turf ? 30.f : 15.f);
+	if (!died) return;
+	const int vi=indexOf(victim);
+	for (int i=0;i<MAX;++i) {
+		Ped* o=pedAt(i);
+		if (!o || i==vi || !alive(*o) || i==attacker || o->passengerCar || o->scriptFrozen ||
+		    (attacker==TARGET_PLAYER && ignoresPlayer(*o))) continue;
+		const float dx=o->x-victim.x,dy=o->y-victim.y;
+		if (o->gang==0xff && !isCop(*o) && dx*dx+dy*dy<196.f && o->task!=TASK_ATTACK &&
+		    !respondToEvent(*o,11,vi,victim.x,victim.y)) {
+			startFlee(*o,ax,ay,420+irand(300),attacker);
+			o->event.begin(11,TASK_FLEE);
+		}
 	}
 }
 
@@ -750,8 +810,15 @@ static void attackerPos(int attacker, float& x, float& y) {
 
 // CEventHandler: convert supported scripted responses to local task types.
 // The reduced relationship model has respect, hate, like and dislike columns.
-static int eventResponse(Ped& p, int event, int source) {
-	if (!p.scriptOwned || !p.decision) return -1;
+static int eventResponse(Ped& p, int event, int source, bool* inform=nullptr) {
+	int decision=p.decision;
+	if (!p.scriptOwned || !decision) {
+		if (p.scriptOwned || (event!=11 && event!=15) || p.recruited || p.groupSlot ||
+		    (p.pedType!=peddata::PT_CIVMALE && p.pedType!=peddata::PT_CIVFEMALE) ||
+		    (source==TARGET_PLAYER && friendOfPlayer(p))) return -1;
+		const int nerve=p.stat ? int(p.stat->temper)-p.stat->fear : 0;
+		decision=65536+(nerve>20 ? 3 : nerve< -20 ? 4 : 2);
+	}
 	const Ped* other = source >= 0 ? pedAt(source) : nullptr;
 	int relation = 3;
 	if (source==TARGET_PLAYER || other) {
@@ -761,60 +828,54 @@ static int eventResponse(Ped& p, int event, int source) {
 		else if (value==scm::Attitudes::Respect || (!other && p.groupSlot && p.groupLeader==TARGET_PLAYER)) relation=0;
 		else if (value==scm::Attitudes::Like || (other && p.pedType==other->pedType)) relation=2;
 	}
-	const int task = scm_host::vm().pedEventTask(p.decision, p.reaction, event, relation, p.passengerCar != 0, irand(32768));
+	const int task = scm_host::vm().pedEventTask(decision, p.reaction, event, relation, p.passengerCar != 0, irand(32768));
 	switch (task) {
 	case 200: case 203: case 251: return TASK_STAND;
-	case 300: case 600:
-		if (p.script.interruptible()) {
+	case 300: case 600: case 920: case 935:
+		if (!p.passengerCar && p.script.interruptible() && p.task<=TASK_FOLLOW) {
 			if (other) p.heading=headingTo(other->x-p.x,other->y-p.y);
 			else if (source==TARGET_PLAYER) p.heading=headingTo(player::g.x-p.x,player::g.y-p.y);
+			p.event.begin(event);
 		}
 		return TASK_STAND;
 	case 601: return TASK_HANDSUP;
 	case 603: return TASK_DIVE;
 	case 427: return TASK_COWER;
-	case 726: return TASK_FLEE;
-	case 1200: case 1502: case 1700: {
-		// Inform group members or respected friends without interrupting
-		// an unrelated mission order or recursively broadcasting the event.
+	case 726: case 927: return TASK_FLEE;
+	case 1200: case 1502: case 1700:
 		if (source==TARGET_NONE || relation==0 || !p.script.interruptible()) return TASK_STAND;
-		const int self=indexOf(p);
-		for (int i=0;i<MAX;++i) {
-			auto* ally=pedAt(i);
-			if (!ally || i==self || i==source || !alive(*ally) || ally->passengerCar ||
-			    ally->scriptFrozen || ally->script.state || ally->scriptedStand ||
-			    ally->task>TASK_FOLLOW || ally->reaction==scm::Reaction::Passive) continue;
-			const bool group=(p.gang!=0xff && p.gang==ally->gang) ||
-			                 (p.groupSlot && (p.groupLeader==i || (ally->groupSlot && p.groupLeader==ally->groupLeader))) ||
-			                 (ally->groupSlot && ally->groupLeader==self);
-			if (!group && (task!=1700 || attitude(p,ally->socialType)!=scm::Attitudes::Respect)) continue;
-			const float dx=ally->x-p.x,dy=ally->y-p.y;
-			if (dx*dx+dy*dy<225.f && fabsf(p.z-ally->z)<4.f &&
-			    (source!=TARGET_PLAYER || !ignoresPlayer(*ally))) startAttack(*ally,source);
-		}
+		if (inform) *inform=task==1700; // damage notifies once via alarmOthers
+		else informFriends(p,source,event,task==1700);
 		return TASK_ATTACK;
-	}
 	case 311: case 412: case 415: return TASK_COWER;
 	case 413: return TASK_HANDSUP;
 	case 908: case 909: case 910: case 911: return TASK_FLEE;
+	case 1020: case 1022: case 1024: case 1029:
 	case 1000: case 1001: case 1002: case 1028: case 1105: return source == TARGET_NONE ? TASK_STAND : TASK_ATTACK;
 	default: return -1;
 	}
 }
 
 static bool respondToEvent(Ped& p, int event, int source, float x, float y) {
-	const int task = eventResponse(p, event, source);
-	if (task < 0 || task==TASK_DIVE) return false;
-	if (task == TASK_STAND || !p.script.interruptible()) return true;
-	if (p.responseEvent != 9 || !p.responseTicks) {
-		p.responseEvent = (uint8_t)event;
-		p.responseTicks = 60;
+	if (p.event.blocks(event) || p.scriptFrozen || !p.script.interruptible()) return true;
+	if (p.event.current(p.task)==event && p.event.task) return true;
+	const int task=eventResponse(p,event,source);
+	if (task==TASK_STAND) return true;
+	if (p.passengerCar) {
+		if (task>=0) p.event.begin(event);
+		return true; // seated actors must not start a pedestrian movement task
 	}
+	if (task<0 || task==TASK_DIVE) {
+		if (event==12) p.event.begin(event,TASK_DIVE);
+		return false;
+	}
+	p.event.begin(event,task);
 	p.script.stop();
-	if (task == TASK_ATTACK) startAttack(p, source);
-	else if (task == TASK_FLEE) startFlee(p, x, y, 480);
+	if (task == TASK_ATTACK) startAttack(p, source, event == 36);
+	else if (task == TASK_FLEE) startFlee(p, x, y, 480,source);
 	else {
 		p.thx = x; p.thy = y;
+		p.fleePlayer=source==TARGET_PLAYER;
 		setTask(p, task, 180);
 	}
 	return true;
@@ -884,12 +945,12 @@ static bool fightsBack(const Ped& p, int attacker) {
 
 // CEventDamage (decision makers reduced to the ped type and its stats).
 // `move`: the melee.dat move of a melee hit (-1 otherwise).
-static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int weapon, int attacker, bool knockDown,
+static bool damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int weapon, int attacker, bool knockDown,
                    float vx = 0.0f, float vy = 0.0f, int move = -1, int sourceCar = -1) {
 	using R = scm::EntityRules;
-	static constexpr uint16_t kinds[] = { R::Melee, R::Bullet, R::Collision, R::Explosion, R::Fire };
-	if (kind==DMG_BULLET && p.passengerCar && p.actorState && p.actorState->combat.protectedInCar) return;
-	if (!alive(p) || !p.rules.allows(kinds[kind], attacker == TARGET_PLAYER)) return;
+	static constexpr uint16_t kinds[] = { R::Melee, R::Bullet, R::Collision, R::Explosion, R::Fire, 0 };
+	if (kind==DMG_BULLET && p.passengerCar && p.actorState && p.actorState->combat.protectedInCar) return false;
+	if (dmg <= 0.f || !alive(p) || !p.rules.allows(kinds[kind], attacker == TARGET_PLAYER)) return false;
 	// CPedDamageResponseCalculator::AccountForPedDamageStats
 	if (p.stat) dmg *= p.stat->defendWeakness / 20.f;
 	if (kind == DMG_MELEE || kind == DMG_BULLET) {
@@ -935,6 +996,10 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 		}
 		// CTaskComplexDie: KO_* by the weapon and the side it came from
 		p.health = 0.0f;
+		if (p.waveMember) {
+			p.waveMember=false;
+			scm_host::vm().waveDefeat();
+		}
 		dropInventory(p);
 		if (kind == DMG_BULLET) p.clip = front ? (irand(2) ? "KO_shot_front" : "KO_shot_stom") : back ? "KO_skid_back" : rel > 0.0f ? "KO_spin_L" : "KO_spin_R";
 		else p.clip = front ? "KO_skid_front" : back ? "KO_skid_back" : rel > 0.0f ? "KO_spin_L" : "KO_spin_R";
@@ -947,21 +1012,21 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 		float ax = fx, ay = fy;
 		attackerPos(attacker, ax, ay);
 		alarmOthers(p, attacker, ax, ay, true);
-		return;
+		return true;
 	}
 	if (p.voiceCd <= 0 && !scm_host::ambientSpeechMuted(indexOf(p))) {
 		aeped::sayPedPain(p.female, aeped::PAIN_PED_GENERIC, vp);
 		p.voiceCd = 90;
 	}
+	p.event.begin(9);
 	if (p.actorState && ((p.actorState->combat.upperOnly && !knockDown && (kind==DMG_BULLET || kind==DMG_MELEE)) ||
 	                     (p.actorState->combat.vest && kind==DMG_BULLET)))
-		return; // preserve locomotion when no upper-body overlay is available
+		return true; // preserve locomotion when no upper-body overlay is available
 	// the response once the reaction is over
 	uint8_t after = TASK_FLEE;
 	const auto reaction = p.scriptOwned ? p.reaction : scm::Reaction::Normal;
-	p.responseEvent = 9;
-	p.responseTicks = 60;
-	const int response = eventResponse(p, 9, attacker);
+	bool inform=false;
+	const int response = eventResponse(p,9,attacker,&inform);
 	if (attacker == TARGET_PLAYER && ignoresPlayer(p)) after = TASK_STAND;
 	else if (response >= 0) {
 		after = (uint8_t)response;
@@ -973,6 +1038,7 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 		after = TASK_ATTACK;
 		p.target = (int8_t)attacker;
 	}
+	p.fleePlayer=attacker==TARGET_PLAYER;
 	attackerPos(attacker, p.thx, p.thy);
 	if (attacker == TARGET_NONE) { p.thx = fx; p.thy = fy; }
 	if (move == melee::MOVE_GROUND) {
@@ -992,6 +1058,7 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 		setTask(p, TASK_HIT);
 	}
 	if (after == TASK_ATTACK) {
+		if (p.actorState) p.actorState->acquaintanceAttack = false;
 		p.pursuingWanted = false;
 		p.lostT = 0;
 	}
@@ -1000,7 +1067,17 @@ static void damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 	p.leader = -1;
 	float ax = fx, ay = fy;
 	attackerPos(attacker, ax, ay);
-	alarmOthers(p, attacker, ax, ay, false);
+	alarmOthers(p,attacker,ax,ay,false,inform);
+	return true;
+}
+
+static DamageKind traceKind(int cause) {
+	using R = scm::EntityRules;
+	switch (R::proofFor(cause)) {
+	case R::Fire: return DMG_FIRE;
+	case R::Explosion: return DMG_EXPLOSION;
+	default: return cause == player::WEAPON_SPRAYCAN ? DMG_SPRAY : DMG_BULLET;
+	}
 }
 
 static void damageTarget(Ped& p, float dmg, DamageKind kind, int move = -1) {
@@ -1009,9 +1086,11 @@ static void damageTarget(Ped& p, float dmg, DamageKind kind, int move = -1) {
 		if (kind == DMG_MELEE) {
 			player::meleeHitBy(p.x, p.y, move, dmg, indexOf(p), p.weapon, p.fightStyle);
 		} else {
-			if (player::g.inVehicle && scm_host::rules().playerCombat.protectedInCar) return;
-			if (scm_host::rules().player.allows(scm::EntityRules::Bullet)) player::takeDamage(dmg, indexOf(p), p.weapon);
-			aeped::bulletHitPed({ player::g.x, player::g.y, player::g.z + 1.0f });
+			const auto& policy = scm_host::rules();
+			if (kind == DMG_BULLET && player::g.inVehicle && policy.playerCombat.protectedInCar) return;
+			if (!policy.player.allows(scm::EntityRules::proofFor(p.weapon))) return;
+			player::takeDamage(dmg, indexOf(p), p.weapon);
+			if (kind == DMG_BULLET) aeped::bulletHitPed({ player::g.x, player::g.y, player::g.z + 1.0f });
 		}
 		return;
 	}
@@ -1026,8 +1105,8 @@ static const pedmove::PoseApi k_api = { pedanim::apiPose, pedanim::apiPhase, ped
 
 static void applyRoot(Ped& p) {
 	if (p.anim.rootX == 0.f && p.anim.rootY == 0.f) return;
-	if (p.scriptOwned && (p.stay || (p.holdPosition &&
-	    (p.task == TASK_ATTACK || p.task == TASK_FLEE || p.task == TASK_DIVE)))) return;
+	if (p.scriptOwned && (p.stay || (p.actorState && p.actorState->timedStand) || (p.holdPosition &&
+	    (p.task == TASK_ATTACK || p.task == TASK_FLEE || p.task == TASK_DIVE || p.task == TASK_HIT)))) return;
 	const float c = fcos(p.heading), s = fsin(p.heading);
 	p.x += p.anim.rootX * c - p.anim.rootY * s;
 	p.y += p.anim.rootX * s + p.anim.rootY * c;
@@ -1035,8 +1114,14 @@ static void applyRoot(Ped& p) {
 
 // SetRealMoveAnim for an AI ped: the move blend chases `blend` (walk 1, run
 // 2) at PlayerControlZelda's rate, the motion group's clips do the rest.
+static bool duckRequested(const Ped& p) {
+	return p.actorState && p.actorState->duckRequested && !p.passengerCar;
+}
+
 static void locomote(Ped& p, float want, float blend, bool sprint, int dt) {
 	const mdl::Model* sk = skel(p);
+	// CPed::SetStayInSamePlace allows turning and explicit walking orders.
+	if (p.holdPosition && (p.task==TASK_ATTACK || p.task==TASK_FLEE)) blend=0;
 	if (blend>0 && p.actorState) want+=p.actorState->combat.sway(s_frame);
 	pedmove::turn(p.heading, want, DT * (float)dt, false);
 	p.move.prevBlend = p.move.moveBlend;
@@ -1044,7 +1129,12 @@ static void locomote(Ped& p, float want, float blend, bool sprint, int dt) {
 	p.move.moveBlend = blend <= 0.f ? 0.f : pedApproach(p.move.moveBlend, blend, step);
 	p.move.moveState = p.move.moveBlend <= 0.0f ? pedmove::PEDMOVE_NONE : p.move.moveBlend > 1.0f ? pedmove::PEDMOVE_RUN : pedmove::PEDMOVE_WALK;
 	pedanim::bind(&p.anim, sk, dt);
-	pedmove::setRealMoveAnim(p.move, p.mo, sprint && blend > 0.0f, false, DT * (float)dt, k_api);
+	if (duckRequested(p)) {
+		const bool moving = blend > 0.f;
+		const cj::Clip clip = { moving ? "GunCrouchFwd" : "WEAPON_crouch", 1.f, true, moving, false, false, 0.f };
+		pedmove::suspend(p.move);
+		pedanim::pose(p.anim, sk, &clip, 1, dt);
+	} else pedmove::setRealMoveAnim(p.move, p.mo, sprint && blend > 0.0f, false, DT * (float)dt, k_api);
 	pedanim::advance(p.anim, sk, dt);
 	applyRoot(p);
 }
@@ -1066,7 +1156,7 @@ static void oneShot(Ped& p, const char* clip, bool loop, bool extract, int dt) {
 	const bool restart = p.t == 0;
 	// HitA_* contains metres of staged XY travel. Strip it from the pose
 	// without moving the collision body. Keep the authored vertical motion.
-	const bool hit = p.task == TASK_HIT;
+	const bool hit = p.task == TASK_HIT || p.recoveryOp==0x0622;
 	const bool fall = p.task == TASK_FALL || p.task == TASK_DEAD;
 	const cj::Clip c = { clip, 1.0f, loop, extract, false, restart, 0.0f };
 	pedmove::suspend(p.move);
@@ -1134,15 +1224,8 @@ static float avoid(Ped& p, float want, int dt) {
 
 static void fireAt(Ped& p, float tx, float ty, float tz, float d, bool point = false, bool* hit=nullptr) {
 	p.shotFrame = s_frame + 1;
-	// Ambient police can respond to a visible offence independently of CJ's wanted level.
-	if (!p.scriptOwned && !isCop(p) && scm_host::rules().ambientCrime) {
-		for (int i = 0; i < MAX; ++i) {
-			Ped* cop = pedAt(i);
-			if (cop && isCop(*cop) && !cop->scriptOwned && alive(*cop) &&
-			    (cop->task == TASK_WANDER || cop->task == TASK_STAND) &&
-			    canSee(*cop, p.x, p.y, p.z, seeingRange(*cop))) startAttack(*cop, indexOf(p));
-		}
-	}
+	// A witness must still see the suspect when scanning for a target.
+	if (!p.scriptOwned && !isCop(p) && scm_host::rules().ambientCrime) p.crimeTicks=900;
 	aeweapon::fire(p.weapon, p.x, p.y, p.z + 1.2f);
 	const float a[3] = { p.x, p.y, p.z + 1.3f };
 	float b[3] = { tx, ty, point ? tz : tz + 1.1f };
@@ -1169,7 +1252,7 @@ static void fireAt(Ped& p, float tx, float ty, float tz, float d, bool point = f
 	                  : p.weapon == player::WEAPON_DESERT_EAGLE ? 14.0f : p.weapon == player::WEAPON_AK47 ? 9.0f : 8.0f;
 	if (hit) *hit=true;
 	if (point) return; // A point has no actor handle. Never damage the previous target.
-	damageTarget(p, dmg, DMG_BULLET);
+	damageTarget(p, dmg, traceKind(p.weapon));
 }
 
 static void advanceScript(Ped& p, int dt) {
@@ -1181,10 +1264,11 @@ static void advanceScript(Ped& p, int dt) {
 // Steer past the end of a vehicle when a path leaves the door on
 // one side and heads back through the body (e.g. after TASK_LEAVE_CAR).
 static bool aroundVehicle(const Ped& p, float& dx, float& dy) {
+	const auto origin=agentXY(p.x,p.y);
 	for (int i=0; i<veh::MAX; ++i) {
 		const auto* v=veh::get(i);
 		if (!v || v->noCollision || v->hidden || !v->inArea(world::area()) ||
-		    fabsf(v->pos[0]-p.x)>6 || fabsf(v->pos[1]-p.y)>6 || fabsf(v->pos[2]-p.z)>2.5f) continue;
+		    !agentInBox(origin,v->pos[0],v->pos[1],49) || fabsf(v->pos[2]-p.z)>2.5f) continue;
 		const auto* m=vehmdl::get(v->model);
 		if (!m) continue;
 		const float pos[]={p.x,p.y,p.z+1};
@@ -1209,10 +1293,11 @@ static bool aroundVehicle(const Ped& p, float& dx, float& dy) {
 static bool freeWalker(const Ped& p) {
 	return p.task == TASK_WANDER && !p.area && p.near && alive(p) &&
 	       (p.pedType == peddata::PT_CIVMALE || p.pedType == peddata::PT_CIVFEMALE) &&
-	       !p.scriptOwned && !p.script.state && !p.scriptFrozen && !p.scriptedStand &&
+	       !p.scriptOwned && (!p.script.state || (s_encounter.shaking && s_encounter.involves(p))) &&
+	       !p.scriptFrozen && !p.scriptedStand &&
 	       !p.groupSlot && p.leader < 0 && !p.recruited && !p.stay && !p.holdPosition &&
 	       !p.approaching && !p.atDoor && !p.passengerCar && !p.signalTicks &&
-	       !p.responseTicks && !p.weapon && !p.vz;
+	       !p.event.ticks && !p.weapon && !p.vz;
 }
 
 static bool withinEarshot(const Ped& a, const Ped& b) {
@@ -1221,13 +1306,58 @@ static bool withinEarshot(const Ped& a, const Ped& b) {
 	return d2 >= 0.81f && d2 <= 5.76f && fabsf(a.z - b.z) < 0.55f;
 }
 
+static bool encounterSight(const Ped& a,const Ped& b) {
+	const float from[]={a.x,a.y,a.z+1.5f}, to[]={b.x,b.y,b.z+1.5f};
+	return scm_host::host().clearActorSight(0,0,from,to);
+}
+
+static bool detained(const Ped& p) {
+	return p.detained || (p.actorState && p.actorState->combat.detained);
+}
+
+static bool wantedSuspect(const Ped& p) {
+	if (!alive(p) || detained(p) || p.passengerCar || p.atDoor || p.approaching) return false;
+	return p.actorState ? p.actorState->combat.wanted : p.crimeTicks && scm_host::rules().ambientCrime;
+}
+
+// Use the existing staggered acquaintance scan. No additional population or
+// per-frame search. Only start short, unarmed incidents between free walkers.
+static bool streetAssault(Ped& a,Ped& b) {
+	if (s_crimeDelay>0 || !scm_host::rules().ambientCrime || !freeWalker(b) ||
+	    s_encounter.involves(b) || a.gang==0xff || a.weapon || !a.near || a.scriptOwned ||
+	    a.groupSlot || a.leader>=0 || a.task!=TASK_WANDER || a.crimeTicks ||
+	    fabsf(a.z-b.z)>1.f || !canSee(a,b.x,b.y,b.z,5.f) ||
+	    !scm_host::host().ambientEvents() || !scm_host::controlOn()) return false;
+	startAttack(a,indexOf(b));
+	a.assault=true;
+	a.crimeTicks=900;
+	s_crimeDelay=1200+irand(1200);
+	return true;
+}
+
 static void updateEncounter(int dt) {
+	if (s_crimeDelay>0) s_crimeDelay-=dt;
 	auto& e = s_encounter;
 	if (e.first) {
+		const int before=e.ticks;
 		e.ticks += dt;
 		if (!freeWalker(*e.first) || (e.second && (!freeWalker(*e.second) ||
-		    !withinEarshot(*e.first, *e.second))) ||
-		    e.ticks >= (e.second ? (e.argument ? 192 : 312) : 150)) e.stop();
+		    !withinEarshot(*e.first,*e.second) || (e.ticks%15<dt && !encounterSight(*e.first,*e.second)))) ||
+		    e.ticks >= (e.second ? (e.argument ? 192 : 312) : 150)) { e.stop(); return; }
+		if (e.second && !e.argument && before<30 && e.ticks>=30) {
+			const float dx=e.first->x-e.second->x,dy=e.first->y-e.second->y;
+			// Ambient greetings never evict a mission animation block.
+			if (dx*dx+dy*dy<=1.35f*1.35f && animstore::scriptBlock("gangs")!=animstore::NO_BLOCK) {
+				scm::Animation clip={"hndshkca","gangs",0x0823,-1,8,false,true,true,false,false,false};
+				e.shaking=e.first->script.play(skel(*e.first),clip);
+				strcpy(clip.name,"hndshkcb");
+				if (e.shaking && !e.second->script.play(skel(*e.second),clip)) e.finishGreeting();
+			}
+		}
+		if (e.shaking && (!e.first->script.state || !e.second->script.state)) {
+			e.finishGreeting();
+			e.ticks=30;
+		}
 		return;
 	}
 	// Only one walker looks for a partner per scan, even in a dense crowd.
@@ -1241,11 +1371,15 @@ static void updateEncounter(int dt) {
 		for (int i = 0; i < MAX; ++i) {
 			Ped* b = pedAt(i);
 			if (!b || a == b || !freeWalker(*b) || b->t < 120 ||
-			    !withinEarshot(*a, *b) || !lineOfSight(*a, b->x, b->y, b->z)) continue;
+			    !withinEarshot(*a, *b) || !encounterSight(*a,*b)) continue;
+			const float dx=b->x-a->x,dy=b->y-a->y,d2=dx*dx+dy*dy;
+			if (!scm::Sight::inFront(-fsin(a->heading)*dx+fcos(a->heading)*dy,d2) &&
+			    !scm::Sight::inFront(fsin(b->heading)*dx-fcos(b->heading)*dy,d2)) continue;
 			e.first = a;
 			e.second = b;
 			const int temper = (a->stat ? a->stat->temper : 50) + (b->stat ? b->stat->temper : 50);
 			e.argument = irand(600) < temper;
+			if (!e.argument && d2<=1.35f*1.35f) animstore::requestGreeting();
 			return;
 		}
 		if (!irand(12)) e.first = a;
@@ -1265,6 +1399,7 @@ static void encounterStep(Ped& p, int dt) {
 	} else {
 		pedmove::turn(p.heading, headingTo(other->x - p.x, other->y - p.y), DT * dt, false);
 		const bool first = e.first == &p;
+		if (e.shaking) { locomote(p,p.heading,0.f,false,dt); return; }
 		if (e.argument) {
 			if (first && t >= 30 && t < 102) clip = "fucku";
 			if (!first && t >= 102) clip = "fucku";
@@ -1292,7 +1427,118 @@ static void encounterStep(Ped& p, int dt) {
 	locomote(p, p.heading, 0.f, false, dt);
 }
 
+// CTaskComplexSmartFleePoint. Only inspect resident links. Check the
+// winning path for a wall, with at most one alternate ray per decision.
+static void chooseEscape(Ped& p, float ax, float ay, int avoidNode) {
+	const auto* n=peddata::node(p.from);
+	if (!n) return;
+	const float inv=1.f/fmaxf(1.f,hw_sqrtf(ax*ax+ay*ay));
+	const float fx=-fsin(p.heading), fy=fcos(p.heading);
+	int best=-1, second=-1;
+	float score=-100.f, runner=-100.f;
+	for (int i=0; i<n->numLinks && i<12; ++i) {
+		const int id=peddata::link(n,i);
+		const auto* b=peddata::node(id);
+		if (!b || (b->flags & peddata::PATHNODE_SWITCHED_OFF)) continue;
+		const float dx=peddata::nodeX(b)-p.x, dy=peddata::nodeY(b)-p.y;
+		const float len=hw_sqrtf(dx*dx+dy*dy);
+		if (len<1.f || fabsf(peddata::nodeZ(b)-p.z)>2.f+.55f*len) continue;
+		bool through=false;
+		for (int j=0;j<b->numLinks && j<6;++j) {
+			const int out=peddata::link(b,j);
+			const auto* c=peddata::node(out);
+			if (out!=p.from && c && !(c->flags & peddata::PATHNODE_SWITCHED_OFF)) { through=true; break; }
+		}
+		const float rank=(3.f*(dx*ax+dy*ay)*inv+fx*dx+fy*dy)/len
+		                 -(through ? 0.f : 2.5f)-(id==avoidNode ? 5.f : 0.f);
+		if (rank>score) { runner=score; second=best; score=rank; best=id; }
+		else if (rank>runner) { runner=rank; second=id; }
+	}
+	for (int id : {best,second}) {
+		const auto* b=peddata::node(id);
+		if (b && lineOfSight(p,peddata::nodeX(b),peddata::nodeY(b),peddata::nodeZ(b))) {
+			p.to=id;
+			setTarget(p);
+			return;
+		}
+	}
+}
+
+// CTaskSimpleArrestPed. A suspect is never a melee or shooting target
+// just because a script marked them wanted. Use the same hold as on foot.
+static void pursueSuspect(Ped& p,int dt) {
+	Ped* s=p.target>=0 ? pedAt(p.target) : nullptr;
+	if (!s || !wantedSuspect(*s) || p.t>=1200) {
+		p.pursuingWanted=false;
+		p.scanT=0;
+		resumeWander(p);
+		return;
+	}
+	const float dx=s->x-p.x,dy=s->y-p.y,dz=s->z-p.z,d2=dx*dx+dy*dy;
+	if (d2>40.f*40.f) { resumeWander(p); return; }
+	const float heading=headingTo(dx,dy);
+	if (p.arrest.inReach(false,dx,dy,dz) && encounterSight(p,*s)) {
+		locomote(p,heading,0.f,false,dt);
+		oneShot(p,"ARRESTgun",true,false,dt);
+		if (!p.arrest.advance(false,dt)) return;
+		if (s->scriptOwned) scm_host::detainPed(p.target);
+		else {
+			s->crimeTicks=0;
+			s->target=TARGET_NONE;
+			setTask(*s,TASK_HANDSUP,600);
+			s->detained=true;
+		}
+		resumeWander(p);
+		return;
+	}
+	p.arrest={};
+	locomote(p,avoid(p,heading,dt),2.f,false,dt);
+}
+
+// CTaskComplexMedicTreatInjuredPed. Recheck the patient at contact so
+// recycled slots, mission actors and fatalities cannot be healed.
+static Ped* patient(float x,float y,float z,float radius) {
+	Ped* best=nullptr;
+	float limit=radius*radius;
+	for (int i=0;i<MAX;++i) {
+		Ped* p=pedAt(i);
+		if (!p || p->scriptOwned || !alive(*p) || p->health>60.f || p->passengerCar ||
+		    p->atDoor || p->approaching || p->responding || p->task==TASK_ATTACK ||
+		    fabsf(p->z-z)>2.f) continue;
+		const float dx=p->x-x,dy=p->y-y,d=dx*dx+dy*dy;
+		if (d<limit) { best=p; limit=d; }
+	}
+	return best;
+}
+
+bool patientNear(float x,float y,float z,float radius,float* pos) {
+	const auto* p=patient(x,y,z,radius);
+	if (!p) return false;
+	pos[0]=p->x; pos[1]=p->y; pos[2]=p->z;
+	return true;
+}
+
+static void scan(Ped& p,int i);
+
 static void taskStep(Ped& p, int dt) {
+	// 01F7 releases a pursuit immediately, even during a set-piece approach.
+	if (!p.scriptOwned && isCop(p) && p.task==TASK_ATTACK && p.target==TARGET_PLAYER && ignoresPlayer(p)) {
+		resumeWander(p);
+		p.scanT=0;
+		scan(p,indexOf(p));
+	}
+	if (p.crimeTicks) p.crimeTicks=scm_host::rules().ambientCrime && p.crimeTicks>dt ? p.crimeTicks-dt : 0;
+	if (p.actorState && p.actorState->combat.detained && alive(p) && p.task<=TASK_ATTACK) {
+		oneShot(p,"handsup",false,false,dt);
+		return;
+	}
+	// CTaskSimpleStandStill uses the VM clock, including after streaming
+	// or an AI LOD skip. Hit and recovery clips retain priority.
+	if (p.actorState && p.actorState->timedStand && p.task<=TASK_ATTACK && alive(p)) {
+		if (p.task!=TASK_STAND) setTask(p,TASK_STAND,0);
+		locomote(p,p.heading,0,false,dt);
+		return;
+	}
 	if (s_encounter.involves(p)) {
 		if (freeWalker(p)) {
 			encounterStep(p, dt);
@@ -1328,27 +1574,52 @@ static void taskStep(Ped& p, int dt) {
 	}
 	switch (p.task) {
 	case TASK_WANDER: {
-		if (scm_host::rules().traffic.paths.count) {
-			const auto* target = peddata::node(p.to);
-			if (target && (target->flags & peddata::PATHNODE_SWITCHED_OFF)) { resumeWander(p); break; }
-		}
+		const auto* target=peddata::node(p.to);
+		if (!target || (target->flags & peddata::PATHNODE_SWITCHED_OFF) ||
+		    scm_host::vm().wanderMarks.blocked(p.to)) { resumeWander(p); break; }
 		const float dx = p.tx - p.x, dy = p.ty - p.y;
 		if (dx * dx + dy * dy < 0.5f) {
 			const int n = nextNode(p.from, p.to);
-			if (n < 0) { setTask(p, TASK_STAND, 300); break; }
+			if (n < 0) { setTask(p,TASK_STAND,90); p.wanderPause=true; break; }
 			p.from = p.to;
 			p.to = n;
 			setTarget(p);
 		}
-		locomote(p, avoid(p, headingTo(p.tx - p.x, p.ty - p.y), dt), 1.0f, false, dt);
+		float wx=p.tx-p.x, wy=p.ty-p.y;
+		if (p.near && p.scriptOwned) aroundVehicle(p,wx,wy);
+		locomote(p,avoid(p,headingTo(wx,wy),dt),1.f,false,dt);
 		// CTaskComplexWanderStandard: now and then stop for a while
-		if (p.t > 600 && irand(5000) < dt) setTask(p, TASK_STAND, 120 + irand(240));
+		if (p.t>600 && irand(5000)<dt) {
+			setTask(p,TASK_STAND,120+irand(240));
+			p.wanderPause=true;
+		}
 		break;
 	}
 	case TASK_STAND:
-		if (p.scriptAim) oneShot(p, p.scriptCrouch ? "WEAPON_crouch" : "Gun_stand", true, false, dt);
+		if (p.responding && p.t<p.dur) {
+			Ped* hurt=p.pedType==peddata::PT_MEDIC ? patient(p.tx,p.ty,p.z,7.f) : nullptr;
+			if (hurt) { p.tx=hurt->x; p.ty=hurt->y; }
+			const float dx=p.tx-p.x,dy=p.ty-p.y,d2=dx*dx+dy*dy;
+			const float facing=headingTo(dx,dy);
+			if (hurt && d2<4.f && encounterSight(p,*hurt)) {
+				oneShot(p,"DUCK_cower",true,false,dt);
+				if ((p.sub+=dt)>=45) {
+					hurt->health=100.f;
+					setTask(p,TASK_STAND,90);
+				}
+			} else {
+				p.sub=0;
+				const bool walk=d2>(hurt ? 3.f : 12.f);
+				locomote(p,walk ? avoid(p,facing,dt) : facing,walk ? 1.6f : 0.f,false,dt);
+			}
+			break;
+		}
+		if (p.scriptAim) oneShot(p, (p.scriptCrouch || duckRequested(p)) ? "WEAPON_crouch" : "Gun_stand", true, false, dt);
 		else locomote(p, p.heading, 0.0f, false, dt);
-		if (!p.stay && !p.script.state && p.t >= p.dur) setTask(p, p.leader >= 0 ? TASK_FOLLOW : TASK_WANDER);
+		if (!p.stay && !p.script.state && p.t >= p.dur) {
+			if (p.wanderPause || !peddata::node(p.to)) resumeWander(p);
+			else setTask(p,p.leader>=0 ? TASK_FOLLOW : TASK_WANDER);
+		}
 		break;
 	case TASK_FOLLOW: {
 		// An SCM coordinate target has no group leader. Use the same root
@@ -1362,7 +1633,7 @@ static void taskStep(Ped& p, int dt) {
 			} else {
 				const bool detour=p.avoidCars && aroundVehicle(p,dx,dy);
 				const float d2=dx*dx+dy*dy;
-				const bool run = p.goalMode >= 6 && d2 > 1.0f;
+				const bool run = !duckRequested(p) && p.goalMode >= 6 && d2 > 1.0f;
 				float want=headingTo(dx,dy);
 				if (!detour && p.route.enabled && d2>2.25f) want=avoid(p,want,dt);
 				const float x=p.x, y=p.y;
@@ -1396,35 +1667,28 @@ static void taskStep(Ped& p, int dt) {
 		break;
 	}
 	case TASK_FLEE: {
+		if (p.fleePlayer && p.dur!=INT32_MAX && player::g.health>0) {
+			p.thx=player::g.x; p.thy=player::g.y;
+		}
 		const float ax = p.x - p.thx, ay = p.y - p.thy;
-		float want = headingTo(ax, ay);
-		const peddata::PathNode* target = peddata::node(p.to);
-		if (target && (p.x - p.tx) * (p.x - p.tx) + (p.y - p.ty) * (p.y - p.ty) < 2.0f * 2.0f) {
-			p.from = p.to;
-			p.to = -1;
-			target = nullptr;
-		}
-		if (!target && p.from >= 0) {
-			const peddata::PathNode* n = peddata::node(p.from);
-			int best = -1;
-			float score = -1e10f;
-			for (int k = 0; n && k < n->numLinks; k++) {
-				const int to = peddata::link(n, k);
-				const peddata::PathNode* next = peddata::node(to);
-				if (!next || (next->flags & peddata::PATHNODE_SWITCHED_OFF)) continue;
-				const float dx = peddata::nodeX(next) - p.x, dy = peddata::nodeY(next) - p.y;
-				const float length = hw_sqrtf(dx * dx + dy * dy);
-				if (length < 1.0f) continue;
-				const float heading = (dx * ax + dy * ay) / (length * fmaxf(1.0f, hw_sqrtf(ax * ax + ay * ay)));
-				const float forward = (-fsin(p.heading) * dx + fcos(p.heading) * dy) / length;
-				const float rank = heading * 2.0f + forward + frand() * 0.3f;
-				if (rank > score) { score = rank; best = to; }
+		float dx=ax, dy=ay;
+		if (p.smartFlee && !p.holdPosition) {
+			const auto* node=peddata::node(p.to);
+			const float tx=p.tx-p.x, ty=p.ty-p.y;
+			const bool reached=node && tx*tx+ty*ty<4.f;
+			const bool retry=p.t%30<dt;
+			const bool blocked=node && ((node->flags & peddata::PATHNODE_SWITCHED_OFF) ||
+			                   (retry && (p.sub || tx*ax+ty*ay<0.f)));
+			if (reached || blocked || (!node && retry)) {
+				const int rejected=blocked ? p.to : -1;
+				p.from=reached ? p.to : !p.t ? p.from : peddata::nearestNode(p.x,p.y,p.z,10.f);
+				p.to=-1;
+				chooseEscape(p,ax,ay,rejected);
 			}
-			p.to = best;
-			if (best >= 0) setTarget(p);
-			target = peddata::node(best);
+			if (peddata::node(p.to)) { dx=p.tx-p.x; dy=p.ty-p.y; }
+			if (p.near) aroundVehicle(p,dx,dy);
 		}
-		if (target) want = headingTo(p.tx - p.x, p.ty - p.y);
+		float want=dx || dy ? headingTo(dx,dy) : p.heading;
 		if (p.sub) want += p.sub == 1 ? 0.8f : -0.8f;
 		locomote(p, avoid(p, want, dt), 2.0f, true, dt);
 		const float flee = p.stat ? (float)p.stat->fleeDistance : 15.0f;
@@ -1433,19 +1697,25 @@ static void taskStep(Ped& p, int dt) {
 		break;
 	}
 	case TASK_ATTACK: {
-		if (p.pursuingWanted) {
-			const auto* suspect=p.target>=0 ? pedAt(p.target) : nullptr;
-			if (!suspect || !suspect->actorState || !suspect->actorState->combat.wanted) {
-				p.pursuingWanted=false;
-				resumeWander(p);
-				break;
-			}
+		if (p.pursuingWanted) { pursueSuspect(p,dt); break; }
+		if (p.assault && (!p.crimeTicks || p.struck || p.t>=240)) {
+			if (p.crimeTicks) startFlee(p,p.x+fsin(p.heading),p.y-fcos(p.heading),360);
+			else resumeWander(p);
+			break;
 		}
 		float tx, ty, tz;
 		if (!targetPos(p, tx, ty, tz) || (p.target == TARGET_PLAYER && (ignoresPlayer(p) || (isCop(p) && !hatesPlayer(p))))) { resumeWander(p); break; }
 		const float dx = tx - p.x, dy = ty - p.y, d = hw_sqrtf(dx * dx + dy * dy);
 		// CTaskSimpleArrestPed: proximity alone never arrests a standing player.
 		if (isCop(p) && p.target == TARGET_PLAYER) {
+			if (p.pieceApproach) {
+				const float ax=p.tx-p.x,ay=p.ty-p.y;
+				if (p.t<240 && d>6.f && ax*ax+ay*ay>2.25f && !player::isBusted()) {
+					locomote(p,avoid(p,headingTo(ax,ay),dt),2.f,false,dt);
+					break;
+				}
+				p.pieceApproach=false;
+			}
 			if (player::isBusted()) {
 				p.arrest = {};
 				locomote(p, headingTo(dx, dy), 0.0f, false, dt);
@@ -1504,7 +1774,7 @@ static void taskStep(Ped& p, int dt) {
 			}
 			if (d > 18.0f && !(p.actorState && p.actorState->combat.ignoreRange)) { locomote(p, want, 2.0f, false, dt); break; }
 			pedmove::turn(p.heading, want, DT * (float)dt, true);
-			oneShot(p, "Gun_stand", true, false, dt);
+			oneShot(p, duckRequested(p) ? "WEAPON_crouch" : "Gun_stand", true, false, dt);
 			if ((p.cooldown -= dt) <= 0 && fabsf(wrap(want - p.heading)) < 0.3f) {
 				fireAt(p, tx, ty, tz, d);
 				p.cooldown = 45 + irand(50);
@@ -1635,6 +1905,7 @@ static void taskStep(Ped& p, int dt) {
 		if (p.t >= p.dur) fleeNow(p, p.thx, p.thy, 420 + irand(300));
 		break;
 	case TASK_HANDSUP:
+		if (p.detained && p.t>=p.dur) { resumeWander(p); break; }
 		oneShot(p, "handsup", false, false, dt);
 		if (p.t >= p.dur) fleeNow(p, p.thx, p.thy, 420 + irand(300));
 		break;
@@ -1655,29 +1926,46 @@ static void taskStep(Ped& p, int dt) {
 // ----------------------------------------------------------------------------
 static bool calm(const Ped& p) { return p.task <= TASK_FOLLOW; }
 
+// CEventSoundQuiet follows the animation contact even with SFX disabled.
+void hearFootstep(float radius) {
+	const auto& g=player::g;
+	for (int i=0;i<MAX;++i) {
+		Ped* p=pedAt(i);
+		if (!p || !p->scriptOwned || !p->decision || p->passengerCar || !alive(*p) ||
+		    !calm(*p) || ignoresPlayer(*p) || p->event.ticks || p->approaching || p->atDoor ||
+		    (p->blockedScans & (p->script.state || p->scriptedStand || p->task==TASK_FOLLOW ? 4 : 1))) continue;
+		const float dx=p->x-g.x,dy=p->y-g.y,dz=p->z-g.z;
+		const float range=fminf(radius,sense(*p,radius));
+		if (dx*dx+dy*dy+dz*dz<=range*range) respondToEvent(*p,62,TARGET_PLAYER,g.x,g.y);
+	}
+}
+
 static void gunShotFrom(float sx, float sy, int shooter) {
+	if (!world::area()) veh::alertTraffic(sx,sy);
 	for (int i = 0; i < MAX; i++) {
 		Ped* p = pedAt(i);
-		if (!p || !alive(*p) || i == shooter || p->task == TASK_ATTACK || p->task >= TASK_HIT) continue;
+		if (!p || !alive(*p) || detained(*p) || i == shooter || p->task == TASK_ATTACK || p->task >= TASK_HIT) continue;
 		const float dx = p->x - sx, dy = p->y - sy, d2 = dx * dx + dy * dy;
 		const auto& rules=scm_host::rules();
 		const bool rioter=rules.riots && !s_pop.worldZone && !isCop(*p) && p->gang==0xff;
 		const float hearing=rioter ? rules.riotHearing : sense(*p,30.f);
 		if (d2 > hearing*hearing) continue;
 		if (shooter == TARGET_PLAYER && ignoresPlayer(*p)) continue;
+		if (p->passengerCar && (p->blockedScans&2)) continue;
 		if (respondToEvent(*p, 15, shooter, sx, sy)) continue;
 		if (shooter == TARGET_PLAYER) {
 			if (hatesPlayer(*p) && !isCop(*p)) {
 				// CEventGunShot -> GangMbr informs the group -> RANDOM.grp:
 				// KILL_THREATS_BASIC or FLEE_THREAT, even odds (CJ in sight)
 				const bool attack = canSee(*p, player::g.x, player::g.y, player::g.z, seeingRange(*p)) ? irand(2) != 0 : irand(4) == 0;
-				respondAsGroup(*p, attack, TARGET_PLAYER, sx, sy);
+				respondAsGroup(*p, attack, TARGET_PLAYER, sx, sy, 15);
 				continue;
 			}
-			if (hatesPlayer(*p)) { startAttack(*p, TARGET_PLAYER); continue; }
+			if (hatesPlayer(*p)) { startAttack(*p, TARGET_PLAYER); p->event.begin(15,TASK_ATTACK); continue; }
 			if (isCop(*p) && d2 < 20.0f * 20.0f) {   // gunfire next to a cop
 				if (player::g.wantedLevel < 1) player::setWantedLevel(1);
 				startAttack(*p, TARGET_PLAYER);
+				p->event.begin(15,TASK_ATTACK);
 				continue;
 			}
 			if (friendOfPlayer(*p)) continue;
@@ -1686,12 +1974,14 @@ static void gunShotFrom(float sx, float sy, int shooter) {
 		}
 		if (p->task == TASK_FLEE || p->task == TASK_COWER) continue;
 		if (d2 < 8.0f * 8.0f && p->stat && p->stat->fear > 60 && !irand(3)) {
+			p->fleePlayer=shooter==TARGET_PLAYER;
 			p->thx = sx;
 			p->thy = sy;
 			setTask(*p, TASK_COWER, 150 + irand(180));
 		} else {
-			startFlee(*p, sx, sy, 480 + irand(360));
+			startFlee(*p, sx, sy, 480 + irand(360),shooter);
 		}
+		p->event.begin(15,p->task);
 	}
 }
 
@@ -1706,6 +1996,7 @@ static bool aimedAt(const Ped& p) {
 }
 
 static void scan(Ped& p, int i) {
+	if (detained(p)) return;
 	const player::State& g = player::g;
 	if (!ignoresPlayer(p) && aimedAt(p) && calm(p)) {
 		if (respondToEvent(p, 31, TARGET_PLAYER, g.x, g.y)) return;
@@ -1714,13 +2005,15 @@ static void scan(Ped& p, int i) {
 			startAttack(p, TARGET_PLAYER);
 		} else if (hatesPlayer(p)) {
 			// CEventGunAimedAt (seen) -> the group: kill or flee, even odds
-			if (canSee(p, g.x, g.y, g.z, seeingRange(p))) respondAsGroup(p, irand(2) != 0, TARGET_PLAYER, g.x, g.y);
+			if (canSee(p, g.x, g.y, g.z, seeingRange(p))) respondAsGroup(p, irand(2) != 0, TARGET_PLAYER, g.x, g.y, 31);
 		} else if (!friendOfPlayer(p)) {
+			p.fleePlayer=true;
 			p.thx = g.x;
 			p.thy = g.y;
 			if (p.stat && p.stat->fear < 70 + irand(30)) setTask(p, TASK_HANDSUP, 120 + irand(100));
-			else startFlee(p, g.x, g.y, 480 + irand(360));
+			else startFlee(p, g.x, g.y, 480 + irand(360),TARGET_PLAYER);
 		}
+		if (!calm(p)) p.event.begin(31,p.task);
 		return;
 	}
 	if (!calm(p)) return;
@@ -1733,31 +2026,51 @@ static void scan(Ped& p, int i) {
 	// walk past usually draws looks, not always a fight. Followers wait for
 	// their leader's decision.
 	const float here[] = {p.x, p.y}, playerXY[] = {g.x, g.y};
+	if (p.scriptOwned && p.decision && !ignoresPlayer(p) && g.health>0.f &&
+	    attitude(p,peddata::PT_PLAYER1)==scm::Attitudes::Dislike &&
+	    canSee(p,g.x,g.y,g.z,seeingRange(p)) && respondToEvent(p,37,TARGET_PLAYER,g.x,g.y)) return;
 	if (g.health > 0.0f && hatesPlayer(p) && agentWithin(here, playerXY, seeingRange(p)) &&
 	    (!g.inVehicle || p.weapon >= player::WEAPON_PISTOL)) {
-		if (p.scriptOwned && canSee(p, g.x, g.y, g.z, seeingRange(p)) &&
-		    respondToEvent(p, 36, TARGET_PLAYER, g.x, g.y)) return;
-		if (isCop(p)) { startAttack(p, TARGET_PLAYER); return; }
+		if (p.scriptOwned && canSee(p,g.x,g.y,g.z,seeingRange(p))) {
+			// M_Steal investigates silhouettes before identifying a distant actor.
+			const bool dim=!world::area() && (player::g_clockH>=21 || player::g_clockH<6);
+			if (dim && p.decision && !agentWithin(here,playerXY,5.f) &&
+			    respondToEvent(p,63,TARGET_PLAYER,g.x,g.y)) return;
+			if (respondToEvent(p,36,TARGET_PLAYER,g.x,g.y)) return;
+		}
+		if (isCop(p) || (p.attitudes && p.attitudes->get(peddata::PT_PLAYER1) == scm::Attitudes::Hate &&
+		                 canSee(p, g.x, g.y, g.z, seeingRange(p)))) {
+			startAttack(p, TARGET_PLAYER, true);
+			p.event.begin(36,TASK_ATTACK);
+			return;
+		}
 		if (p.leader < 0 && p.ignoreT <= 0 && canSee(p, g.x, g.y, g.z, seeingRange(p))) {
-			if (irand(7) < 2) { respondAsGroup(p, true, TARGET_PLAYER, g.x, g.y); return; }
+			if (irand(7) < 2) { respondAsGroup(p, true, TARGET_PLAYER, g.x, g.y, 36); return; }
 			ignoreAsGroup(p, (int16_t)(SCAN_MIN + irand(SCAN_RAND)));
 		}
 	}
 	for (int j = 0; j < MAX; j++) {
-		const Ped* o = pedAt(j);
+		Ped* o = pedAt(j);
 		if (!o || j==i || !alive(*o)) continue;
-		if (isCop(p) && !p.scriptOwned && o->actorState && o->actorState->combat.wanted &&
+		if (detained(*o)) continue;
+		if (isCop(p) && !p.scriptOwned && wantedSuspect(*o) &&
 		    canSee(p,o->x,o->y,o->z,seeingRange(p))) {
 			startAttack(p,j);
 			p.pursuingWanted=true;
 			return;
 		}
-		if (!(p.actorState && p.actorState->combat.aggressive) && !hates(p,*o)) continue;
+		if (s_crimeDelay<=0 && p.gang!=0xff && !p.scriptOwned && !p.weapon &&
+		    scm_host::rules().ambientCrime && freeWalker(*o) && !irand(8) && streetAssault(p,*o)) return;
+		if (!(p.actorState && p.actorState->combat.aggressive) && !hates(p,*o)) {
+			if (p.scriptOwned && p.decision && attitude(p,o->socialType)==scm::Attitudes::Dislike &&
+			    canSee(p,o->x,o->y,o->z,sense(p,10.f)) && respondToEvent(p,37,j,o->x,o->y)) return;
+			continue;
+		}
 		if ((p.groupSlot && (j == p.groupLeader || (o->groupSlot && o->groupLeader == p.groupLeader))) ||
 		    (o->groupSlot && o->groupLeader == i)) continue;
 		const float there[] = {o->x, o->y};
 		if (agentWithin(here, there, sense(p,10.f))) {
-			if (!respondToEvent(p,36,j,o->x,o->y)) startAttack(p,j);
+			if (!respondToEvent(p,36,j,o->x,o->y)) { startAttack(p,j,true); p.event.begin(36,TASK_ATTACK); }
 			return;
 		}
 	}
@@ -1784,6 +2097,7 @@ static void vehicleThreat(Ped& p) {
 		p.heading = headingTo(sx, sy);
 		p.clip = spd > 0.25f ? "EV_dive" : "EV_step";
 		p.leader = -1;
+		p.fleePlayer=false;
 		setTask(p, TASK_DIVE);
 		return;
 	}
@@ -1841,7 +2155,10 @@ static void physics(Ped& p, int dt) {
 			col::pushSphere(p.x, p.y, p.z + 1.0f, PED_R, ignoredObject, contacts::ped(indexOf(p)));
 			if (p.task == TASK_FLEE) {
 				const float mx = p.x - ox, my = p.y - oy;
-				if (mx * mx + my * my > 0.0004f * dt * dt) p.sub = (uint8_t)(1 + irand(2));
+				if (mx * mx + my * my > 0.0004f * dt * dt) {
+					// Slide along the wall instead of alternating left/right at each hit.
+					if (!p.sub) p.sub = mx*fcos(p.heading)+my*fsin(p.heading)<0 ? 1 : 2;
+				}
 				else if (p.t % 60 < dt) p.sub = 0;
 			}
 		}
@@ -1906,7 +2223,7 @@ static void separate() {
 			if (fabsf(dx) >= r) continue;
 			const float dy = b->y - a->y, d2 = dx * dx + dy * dy;
 			if (d2 >= r * r || d2 < 1e-6f || fabsf(a->z - b->z) > 1.5f) continue;
-			const float d = hw_sqrtf(d2), push = (r - d) * 0.5f / d;
+			const float d = hw_sqrtf(d2), push = (r - d) * (a->scriptFrozen || b->scriptFrozen ? 1.f : .5f) / d;
 			contacts::recent.record(contacts::ped(indexOf(*a)),contacts::ped(indexOf(*b)));
 			if (!a->scriptFrozen) { a->x -= dx * push; a->y -= dy * push; }
 			if (!b->scriptFrozen) {
@@ -1936,9 +2253,12 @@ bool pushPlayer(float& x, float& y, float z, float r) {
 		if (d2 >= rr * rr || d2 < 1e-6f) continue;
 		const float d = hw_sqrtf(d2), push = (rr - d) / d;
 		contacts::recent.record(contacts::Player,contacts::ped(i));
-		// both give way (CJ is heavier: he moves 2/3 less)
-		x += dx * push * 0.4f; y += dy * push * 0.4f;
-		p->x -= dx * push * 0.6f; p->y -= dy * push * 0.6f;
+		// A frozen actor still blocks CJ, but cannot be pushed.
+		const float share = p->scriptFrozen ? 1.f : .4f;
+		x += dx * push * share; y += dy * push * share;
+		if (!p->scriptFrozen) {
+			p->x -= dx * push * .6f; p->y -= dy * push * .6f;
+		}
 		origin = agentXY(x, y);
 		touched = true;
 	}
@@ -2172,6 +2492,11 @@ static int findNewPedType(Cat& cat) {
 
 	if (s_pop.zone && s_pop.zone->noCops) cops = 0.f;
 	float dealers = s_pop.nDealers - (float)s_numDealers;
+	if (rules.gangWars && rules.war.random && !rules.war.active() && s_pop.zone &&
+	    s_pop.zone->capturedFrom && s_pop.zone->grove() && s_numGang[1]<2) {
+		const int mi=residentModel(CAT_GANG,1);
+		if (mi>=0) { cat=CAT_GANG; return mi; }
+	}
 	float gangs = rules.war.random ? s_pop.nGang - (float)s_numGangTotal : 0.f;
 	for (float* c : { &civ, &cops, &dealers, &gangs })
 		if (*c < 2.0f) *c *= frand();
@@ -2212,13 +2537,12 @@ static int findNewPedType(Cat& cat) {
 // CPopulation::AddToPopulation (+ PlaceGangMembers: gangs walk in twos and threes)
 static bool needsOfficer() {
 	return s_numCops < scm_host::rules().pursuitCops(player::g.wantedLevel) &&
-	       s_pop.maxPeds > 0 && (!s_pop.zone || !s_pop.zone->noCops);
+	       dbg::opts.pedDensity > 0 && (!s_pop.zone || !s_pop.zone->noCops);
 }
 
 // CPopulation::AddPed. Only recycle a distant ambient walker once the
 // replacement mesh and a valid spawn point are both available.
-static bool officerSlot() {
-	if (!s_pool.full() && s_live < s_pop.maxPeds) return true;
+static bool retireWalker() {
 	Ped* victim = nullptr;
 	float farthest = 16.f * 16.f;
 	for (int i = 0; i < MAX; ++i) {
@@ -2237,7 +2561,87 @@ static bool officerSlot() {
 	return true;
 }
 
+static bool officerSlot() {
+	return !s_pool.full() || retireWalker();
+}
+
 static void countPeds();
+
+// CSetPiece::TryToGenerateCopPed. Reserve the last slot for script actors.
+static int responderIndex(int model) {
+	return peddata::findModel(model==416 ? 274 : model==407 ? 277 : 280);
+}
+
+void requestResponder(int model) {
+	const int mi=responderIndex(model);
+	if (mi<0 || pedmodel::find(mi)>=0 || !pedmodel::inArchive(mi)) return;
+	// Queue a normal LRU load. Only an actual pedestrian pins this model.
+	const int h=pedmodel::request(mi);
+	if (h>=0) pedmodel::release(h);
+}
+
+bool deployResponder(int model,float x,float y,float z,float tx,float ty) {
+	if (!dbg::opts.peds || dbg::opts.pedDensity<=0 || count()>=MAX-1 || world::area()) return false;
+	const bool police=scm::TrafficRules::policeModel(model);
+	const auto* zone=peddata::zoneAt(x,y);
+	if (police && ((zone && zone->noCops) || copNear(x,y,3.f))) return false;
+	int mi=responderIndex(model);
+	if (police && (mi<0 || !pedmodel::ready(pedmodel::find(mi)))) mi=residentModel(CAT_COP,0);
+	if (mi<0 || !pedmodel::ready(pedmodel::find(mi))) return false;
+	col::Hit ground{};
+	if (col::groundAt(x,y,z+1.f,z-2.f,ground)) z=ground.z;
+	else {
+		const int n=peddata::nearestNode(x,y,z,7.f);
+		if (n<0) return false;
+		const auto* node=peddata::node(n);
+		x=peddata::nodeX(node); y=peddata::nodeY(node); z=peddata::nodeZ(node);
+	}
+	auto* p=addPed(mi,x,y,z,headingTo(tx-x,ty-y));
+	if (!p) return false;
+	if (police && scm_host::rules().pursuit(player::g.wantedLevel)) startAttack(*p,TARGET_PLAYER);
+	else {
+		setTask(*p,TASK_STAND,480);
+		p->wanderPause=true;
+		p->responding=!police;
+		p->tx=tx; p->ty=ty;
+	}
+	return true;
+}
+
+bool dispatchOfficer(float x,float y,float tx,float ty) {
+	const auto& rules=scm_host::rules();
+	if (!dbg::opts.peds || dbg::opts.pedDensity<=0 || !rules.streaming ||
+	    !rules.pursuitCops(player::g.wantedLevel)) return false;
+	countPeds();
+	Ped* officer=nullptr;
+	if (needsOfficer() && count()<MAX-1) {
+		const int mi=residentModel(CAT_COP,0);
+		const int n=peddata::nearestNode(x,y,player::g.z,12.f);
+		if (mi>=0 && n>=0) {
+			const auto* node=peddata::node(n);
+			const float px=peddata::nodeX(node),py=peddata::nodeY(node);
+			const float dx=px-player::g.x,dy=py-player::g.y;
+			const auto* zone=peddata::zoneAt(px,py);
+			if (dx*dx+dy*dy>=36.f && (!zone || !zone->noCops) && !copNear(px,py,2.f))
+				officer=addPed(mi,px,py,peddata::nodeZ(node),headingTo(tx-px,ty-py));
+		}
+	}
+	if (!officer) {
+		float best=30.f*30.f;
+		for (int i=0;i<MAX;++i) {
+			auto* p=pedAt(i);
+			if (!p || !isCop(*p) || !alive(*p) || p->scriptOwned || p->groupSlot || p->passengerCar ||
+			    p->pieceApproach || !(calm(*p) || (p->task==TASK_ATTACK && p->target==TARGET_PLAYER))) continue;
+			const float dx=p->x-x,dy=p->y-y,px=p->x-player::g.x,py=p->y-player::g.y;
+			if (dx*dx+dy*dy<best && px*px+py*py>12.f*12.f) { best=dx*dx+dy*dy; officer=p; }
+		}
+	}
+	if (!officer) return false;
+	startAttack(*officer,TARGET_PLAYER);
+	officer->tx=tx; officer->ty=ty; officer->pieceApproach=true; officer->t=0;
+	countPeds();
+	return true;
+}
 
 void deployOfficer(float x, float y, float z) {
 	if (!dbg::opts.peds || !scm_host::rules().streaming || !needsOfficer()) return;
@@ -2259,7 +2663,7 @@ void deployOfficer(float x, float y, float z) {
 }
 
 static bool addToPopulation(bool start) {
-	const bool full = s_pool.full() || s_live >= s_pop.maxPeds;
+	const bool full = s_pool.full() || s_ambient >= s_pop.maxPeds;
 	const bool dispatch = !start && needsOfficer();
 	if (full && !dispatch) return false;
 	Cat cat = CAT_COP;
@@ -2289,7 +2693,7 @@ static bool addToPopulation(bool start) {
 	}
 	if (cat == CAT_GANG) {
 		const int members = 1 + irand(2);
-		for (int k = 0; k < members && !s_pool.full() && s_live + 1 + k < s_pop.maxPeds; k++) {
+		for (int k = 0; k < members && !s_pool.full() && s_ambient + 1 + k < s_pop.maxPeds; k++) {
 			const float side = (k & 1) ? 1.1f : -1.1f;
 			const int m2 = residentModel(CAT_GANG, p->gang);
 			Ped* f = addPed(m2 >= 0 ? m2 : mi, x + fcos(heading) * side, y + fsin(heading) * side, z, heading);
@@ -2304,12 +2708,13 @@ static bool addToPopulation(bool start) {
 }
 
 static void countPeds() {
-	s_numCiv = s_numCops = s_numDealers = s_numGangTotal = s_live = 0;
+	s_numCiv = s_numCops = s_numDealers = s_numGangTotal = s_live = s_ambient = 0;
 	memset(s_numGang, 0, sizeof s_numGang);
 	for (int i = 0; i < MAX; i++) {
 		const Ped* p = pedAt(i);
 		if (!p || !alive(*p)) continue;
 		s_live++;
+		if (!p->scriptOwned && !p->groupSlot) ++s_ambient;
 		if (p->gang != 0xFF) { s_numGang[p->gang]++; s_numGangTotal++; }
 		else if (isCop(*p)) s_numCops++;
 		else if (p->pedType == peddata::PT_DEALER) s_numDealers++;
@@ -2331,7 +2736,7 @@ static void manage(Ped& p) {
 		if (!visible(p.x, p.y, p.z + 1.0f, 1.2f) && (age > 30 * 60 || d2 > REMOVE_FAR * REMOVE_FAR)) removePed(p);
 		return;
 	}
-	if (d2 > REMOVE_DIST * REMOVE_DIST && !visible(p.x, p.y, p.z + 1.0f, 1.2f)) { removePed(p); return; }
+	if (!p.pieceApproach && d2 > REMOVE_DIST * REMOVE_DIST && !visible(p.x, p.y, p.z + 1.0f, 1.2f)) { removePed(p); return; }
 	if (scm_host::rules().riots && !s_pop.worldZone && s_frame % 60 == 1 &&
 	    !isCop(p) && p.gang == 0xff && calm(p) && d2 < 25*25)
 		startFlee(p,player::g.x,player::g.y,360);
@@ -2345,6 +2750,7 @@ static void manage(Ped& p) {
 // ----------------------------------------------------------------------------
 void init() {
 	s_encounter = {};
+	s_crimeDelay=900;
 	if (s_driverModel >= 0) pedmodel::release(s_driverModel);
 	s_driverModel = -1;
 	if (s_pool.capacity()) {
@@ -2394,7 +2800,7 @@ bool initStep() {
 	}
 	started = false;
 	countPeds();
-	for (int i = 0; i < 40 && s_live < s_pop.maxPeds; i++) {
+	for (int i = 0; i < 40 && !s_pool.full() && s_ambient < s_pop.maxPeds; i++) {
 		addToPopulation(true);
 		countPeds();
 	}
@@ -2489,6 +2895,25 @@ PassengerStage stepPassenger(int idx, int vehicle, int seat, PassengerStage stag
 	float door[3];
 	if (!p || !p->scriptOwned || !alive(*p) || !m || !passengerAnchor(*m, seat, true, door))
 		return PassengerStage::None;
+	if (stage==PassengerStage::Shuffle) {
+		// CAR_shuffle_RHS is authored relative to the door. Drive lateral
+		// travel from the car's seat dummies so wide and low cars agree.
+		const char* clip=(m->info.modelFlags & 4) ? "CAR_Lshuffle_RHS" : "CAR_shuffle_RHS";
+		if (!p->shuffleBlend) {
+			pedanim::reset(p->anim);
+			p->t=0;
+			p->still=false;
+		}
+		const cj::Clip c={clip,1.f,false,false,false,!p->shuffleBlend,0.f};
+		pedanim::pose(p->anim,skel(*p),&c,1,dt,true);
+		pedanim::advance(p->anim,skel(*p),dt);
+		p->t+=dt;
+		p->poseValid=false;
+		if (clipDone(*p,clip) || p->t>=60) return PassengerStage::Seated;
+		const float phase=pedanim::phase(p->anim,clip);
+		p->shuffleBlend=1+int(254.f*fminf(1.f,fmaxf(0.f,phase)));
+		return stage;
+	}
 	if (stage == PassengerStage::Walk) {
 		if (!p->approaching) {
 			setTask(*p, TASK_STAND);
@@ -2552,17 +2977,19 @@ static void interiorPopulation(int area) {
 	if (!area && !previousArea) return;
 	previousArea=area;
 	const auto& rules=scm_host::rules();
-	const bool enabled=area && rules.interiorPeds && rules.pedDensity>0 && dbg::opts.pedDensity>0;
+	const int limit = area && rules.interiorPeds ? rules.pedLimit(2.f * dbg::opts.pedDensity * .01f,2) : 0;
 	int count=0;
 	for (int i=0;i<MAX;++i) {
 		auto* p=s_pool.at(i);
 		if (!p || !p->interiorAmbient || p->scriptOwned) continue;
 		const float dx=p->x-player::g.x,dy=p->y-player::g.y;
-		if (!enabled || p->area!=area || dx*dx+dy*dy>18*18 ||
+		if (!area || !rules.interiorPeds || p->area!=area || dx*dx+dy*dy>18*18 ||
+		    (count>=limit && calm(*p) && !p->onScreen && i!=player::aimLock().ped &&
+		     !visible(p->x,p->y,p->z+1.f,1.2f)) ||
 		    (p->deathFrame && s_frame-p->deathFrame>600)) removePed(*p);
 		else ++count;
 	}
-	if (!enabled || !rules.streaming || count>=2 || s_frame%30!=1 || col::nearPending()) return;
+	if (!rules.streaming || count>=limit || s_frame%30!=1 || col::nearPending()) return;
 	const int model=residentModel(CAT_CIV,0);
 	if (model<0) return;
 	const auto& g=player::g;
@@ -2613,8 +3040,15 @@ void update(int dt) {
 			if (!p || (!p->scriptOwned && !p->interiorAmbient)) continue;
 			if (!p->scriptOwned && p->task==TASK_WANDER) setTask(*p,TASK_STAND,600);
 			p->near = true;
+			p->event.advance(dt);
 			advanceScript(*p, dt);
 			if (p->scriptFrozen && alive(*p)) continue;
+			if (p->attitudes && alive(*p) && !p->passengerCar && !p->approaching && !p->atDoor) {
+				const bool scripted = p->script.state || p->scriptedStand || p->task == TASK_FOLLOW;
+				if (!(p->blockedScans & (scripted ? 4 : 1)) && ((s_frame + i) & 7) == 0) scan(*p, i);
+				if (p->scanT > 0) p->scanT -= dt;
+				if (p->ignoreT > 0) p->ignoreT -= dt;
+			}
 			taskStep(*p, dt);
 			physics(*p, dt);
 			deadPedPickups(*p);
@@ -2630,7 +3064,7 @@ void update(int dt) {
 	const auto& rules=scm_host::rules();
 	static unsigned lastPolicy=0;
 	const bool pursuing = rules.pursuit(player::g.wantedLevel);
-	const unsigned policy=rules.war.random | (rules.war.gangsOnly()<<1) | (pursuing<<2);
+	const unsigned policy=rules.war.random | (rules.war.gangsOnly()<<1) | (pursuing<<2) | (rules.gangWars<<3);
 	const bool changed=rules.streaming && policy!=lastPolicy;
 	if (changed || s_frame % 60 == 1 || s_pop.density != rules.pedDensity) updatePopCycle();
 	if (rules.streaming && (changed || s_frame % 90 == 7 || (pursuing && !s_numCops && s_frame % 24 == 7))) {
@@ -2639,12 +3073,22 @@ void update(int dt) {
 	}
 	countPeds();
 	for (int i = 0; i < MAX; i++)
-		if (Ped* p = pedAt(i)) manage(*p);
+		if (Ped* p = pedAt(i)) {
+			if (p->waveMember && rules.war.local.phase!=scm::GangWar::Fighting) {
+				p->waveMember=false;
+				if (alive(*p) && p->task==TASK_ATTACK && p->target==TARGET_PLAYER) resumeWander(*p);
+			}
+			manage(*p);
+		}
 #ifdef GTASADS_ASMTEST
 	s_stats.populationUs = timing::usSince(populationStart);
 	const u32 spawnStart = timing::ticks();
 #endif
-	if (scm_host::rules().streaming && dbg::opts.peds && s_frame % 6 == 0) addToPopulation(false);
+	if (rules.streaming && dbg::opts.peds && s_frame % 6 == 0) {
+		if (rules.pedDensity < 1.f && s_ambient > s_pop.maxPeds && !needsOfficer()) {
+			if (retireWalker()) countPeds();
+		} else addToPopulation(false);
+	}
 #ifdef GTASADS_ASMTEST
 	s_stats.spawnUs = timing::usSince(spawnStart);
 #endif
@@ -2664,6 +3108,7 @@ void update(int dt) {
 			period = d2 < COL_RANGE * COL_RANGE ? 1 : d2 < 25.f * 25.f ? 2 : 4;
 		}
 		p->near = period == 1;
+		p->event.advance(dt);
 		advanceScript(*p, dt);
 		if (p->approaching || p->atDoor) continue; // stepped by the SCM passenger task
 		if (p->passengerCar) {
@@ -2693,7 +3138,6 @@ void update(int dt) {
 		const u32 ta = timing::ticks();
 		if (p->voiceCd > 0) p->voiceCd -= pdt;
 		if (p->scanT > 0) p->scanT = (int16_t)(p->scanT - pdt);
-		if (p->responseTicks) p->responseTicks = pdt >= p->responseTicks ? 0 : p->responseTicks-pdt;
 		if (p->ignoreT > 0) p->ignoreT = (int16_t)(p->ignoreT - pdt);
 		if (p->task != TASK_ATTACK && p->cooldown > 0) p->cooldown -= pdt;
 		if (p->actorState && p->actorState->combat.bleeding && alive(*p) && ((s_frame+i)&15)<(unsigned)every)
@@ -2825,12 +3269,21 @@ void draw(const View& v, const Visible& visible) {
 		if (p.passengerCar) {
 			car = veh::get(p.passengerCar - 1);
 			if (!car || !car->inArea(world::area()) || car->hidden || !vehmdl::ready(car->model)) continue;
-			if (!passengerAnchor(*vehmdl::get(car->model), p.seat, p.atDoor, seat)) continue;
+			const auto& model=*vehmdl::get(car->model);
+			if (!passengerAnchor(model,p.seat,p.atDoor,seat)) continue;
+			if (p.shuffleBlend) {
+				float to[3];
+				if (passengerAnchor(model,p.seat==DRIVER_SEAT ? 0 : 2,false,to)) {
+					const float t=p.shuffleBlend*(1.f/255.f);
+					for (int j=0;j<3;++j) seat[j]+=(to[j]-seat[j])*t;
+					seat[2]+=(model.info.modelFlags & 4) ? .672f : .358f;
+				}
+			}
 		}
 		if (!p.poseValid || (!p.still && ++p.poseAge >= pedPoseRateSquared(vis[k].distanceSquared))) {
 			const u32 te = timing::ticks();
 			pedanim::evaluate(p.anim, m.skel, p.world, &p.script);
-			if (p.script.headYaw) p.script.turnHead(m.skel, p.world);
+			if (p.script.headYaw || p.script.headPitch) p.script.turnHead(m.skel, p.world);
 			const u32 one = timing::usSince(te);
 			poseUs += one;
 			if (one > s_stats.posePeakUs) s_stats.posePeakUs = one;
@@ -2914,7 +3367,7 @@ static Ped* strikeTarget(float x, float y, float z, float heading, float range, 
 	for (int i = 0; i < MAX; i++) {
 		if (locked >= 0 && i != locked) continue;
 		Ped* p = pedAt(i);
-		if (!p || !alive(*p) || isDown(*p) != ground || fabsf(p->z - z) > 1.2f) continue;
+		if (!p || p->passengerCar || !alive(*p) || isDown(*p) != ground || fabsf(p->z - z) > 1.2f) continue;
 		// a body on the floor lies about 0.8 m from its origin along its fall
 		const float dx = p->x - x, dy = p->y - y;
 		const float along = dx * fx + dy * fy, side = fabsf(dx * fy - dy * fx);
@@ -2932,12 +3385,22 @@ bool downedInFront(float x, float y, float z, float heading, float range) {
 bool meleeHit(float x, float y, float z, float heading, float range, int weaponType, int move, int style) {
 	const bool ground = move == melee::MOVE_GROUND;
 	Ped* best = strikeTarget(x, y, z, heading, ground ? range + 0.3f : range, ground);
-	if (!best) return false;
+	if (!best && ground) return false;
 	// melee.dat damage for fists, weapon.dat's for melee weapons (their own
 	// combos are not ported: the fist moves carry them)
 	const bool fists = weaponType == player::WEAPON_UNARMED || weaponType == player::WEAPON_BRASSKNUCKLE;
 	float dmg = fists ? (float)melee::move(style, move).damage * melee::muscleFactor(player::g.muscle) : weaponDamage(weaponType);
 	if (weaponType == player::WEAPON_BRASSKNUCKLE) dmg *= 1.5f;
+	if (!best) {
+		const float a[] = {x,y,z+0.85f};
+		const float b[] = {x-fsin(heading)*range,y+fcos(heading)*range,a[2]};
+		col::Hit wall{};
+		if (col::available() && col::castSegment(a,b,wall)) {
+			const float end[] = {wall.x,wall.y,wall.z};
+			return veh::bulletHit(a,end,dmg,weaponType);
+		}
+		return veh::bulletHit(a,b,dmg,weaponType);
+	}
 	const bool knock = melee::knocksDown(style, move) || (!fists && !ground && !irand(3));
 	damage(*best, dmg, x, y, DMG_MELEE, weaponType, TARGET_PLAYER, knock, 0.0f, 0.0f, move);
 	return true;
@@ -2979,10 +3442,13 @@ bool bulletHit(const float a[3], float b[3], int weaponType) {
 	}
 	if (!best) return false;
 	for (int k = 0; k < 3; k++) b[k] = a[k] + (b[k] - a[k]) * bestT;
-	// headshots: x3 (the player's shots on peds)
-	weaponmodel::addBlood(b[0], b[1], b[2]);
-	damage(*best, weaponDamage(weaponType) * (head && !(best->rules.flags & scm::EntityRules::NoCritical) ? 3.0f : 1.0f), a[0], a[1], DMG_BULLET, weaponType, TARGET_PLAYER, false);
-	if (head && best->health<=0 && best->actorState && !(best->rules.flags & scm::EntityRules::NoCritical))
+	// Proofs stop damage and hit effects, while the trace still ends here.
+	const auto kind = traceKind(weaponType);
+	const bool critical = kind == DMG_BULLET && head && !(best->rules.flags & scm::EntityRules::NoCritical);
+	if (!damage(*best, weaponDamage(weaponType) * (critical ? 3.f : 1.f), a[0], a[1],
+	            kind, weaponType, TARGET_PLAYER, false)) return true;
+	if (kind == DMG_BULLET) weaponmodel::addBlood(b[0], b[1], b[2]);
+	if (critical && best->health<=0 && best->actorState)
 		best->actorState->combat.headMissing=true;
 	return true;
 }
@@ -2999,12 +3465,18 @@ void pullFromSeat(int idx, const veh::Vehicle& car, bool low) {
 	p->clip = low ? "CAR_LjackedLHS" : "CAR_jackedLHS";
 	p->getup = "getup";
 	p->poseValid = false;
-	if (p->scriptOwned) p->after = TASK_STAND;
+	if (p->scriptOwned) {
+		const int response=eventResponse(*p,7,TARGET_PLAYER);
+		p->after=response<0 ? uint8_t(TASK_STAND) : uint8_t(response);
+		if (p->after==TASK_ATTACK) p->target=TARGET_PLAYER;
+		p->thx=player::g.x; p->thy=player::g.y;
+		p->event.begin(7);
+	}
 	setTask(*p, TASK_FALL);
 	p->dragged = true;
 }
 
-void carjackEject(const veh::Vehicle& car, bool low, bool cop) {
+void carjackEject(const veh::Vehicle& car, bool low, bool cop, bool byPlayer) {
 	const float x = car.pos[0], y = car.pos[1];
 	// Reuse the seated model. No path node or new model I/O required.
 	if (!s_pool.capacity()) return;
@@ -3032,9 +3504,10 @@ void carjackEject(const veh::Vehicle& car, bool low, bool cop) {
 	Ped* p = addPed(model, x, y, car.pos[2], veh::heading(car));
 	if (!p) return;
 	p->from = p->to = -1;
-	p->thx = player::g.x;
-	p->thy = player::g.y;
-	p->after = cop || p->gang != 0xFF ? TASK_ATTACK : TASK_FLEE;
+	p->fleePlayer=byPlayer;
+	p->thx = byPlayer ? player::g.x : x;
+	p->thy = byPlayer ? player::g.y : y;
+	p->after = byPlayer && (cop || p->gang != 0xFF) ? TASK_ATTACK : TASK_FLEE;
 	if (p->after == TASK_ATTACK) p->target = TARGET_PLAYER;
 	pullFromSeat(indexOf(*p), car, low);
 }
@@ -3065,8 +3538,10 @@ void setScriptPassenger(int idx, int vehicle, int seat) {
 	const veh::Vehicle* car = veh::get(vehicle);
 	if (p->atDoor) veh::setDoor(p->passengerCar - 1, passengerDoor(p->seat), 0.f);
 	p->approaching = p->atDoor = false;
+	p->shuffleBlend=0;
 	p->clip = nullptr;
 	pedanim::reset(p->anim);
+	if (car && p->actorState) p->actorState->duckRequested = false;
 	p->passengerCar = car ? vehicle + 1 : 0;
 	p->seat = seat;
 	p->poseValid = false;
@@ -3099,12 +3574,15 @@ void removeScriptPed(int idx, bool releaseOnly) {
 	if (!p) return;
 	if (p->area != 0) releaseOnly = false;
 	p->script.stop();
-	p->script.headYaw = 0;
+	p->script.headYaw = p->script.headPitch = 0;
 	p->poseValid = false;
 	p->holdPosition = false;
 	if (releaseOnly && p->stay && p->task == TASK_STAND) setTask(*p, TASK_STAND, 30);
 	p->stay = false;
 	if (releaseOnly && p->task == TASK_FLEE && p->dur == INT32_MAX) resumeWander(*p);
+	p->decision=0;
+	p->reaction=scm::Reaction::Normal;
+	p->event={};
 	p->blockedScans = 0;
 	p->scriptFrozen = false;
 	p->scriptOwned = false;
@@ -3158,7 +3636,7 @@ void setScriptPedHealth(int idx, float hp) {
 			p->actorState->dropped=false;
 			p->actorState->combat.headMissing=false;
 		}
-		p->health = hp;
+		p->health = p->actorState ? p->actorState->cappedHealth(hp) : hp;
 		if (hp <= 0) p->script.stop();
 	}
 }
@@ -3172,14 +3650,33 @@ scriptanim::Track* scriptTrack(int idx) {
 	return p && p->scriptOwned ? &p->script : nullptr;
 }
 
-void setHeadYaw(int idx, int16_t yaw) {
-	if (Ped* p = pedAt(idx); p && p->scriptOwned && p->script.headYaw != yaw) {
+void setHeadAngles(int idx, int16_t yaw, int16_t pitch) {
+	if (Ped* p = s_pool.at(idx); p && p->scriptOwned &&
+	    (p->script.headYaw != yaw || p->script.headPitch != pitch)) {
 		p->script.headYaw = yaw;
+		p->script.headPitch = pitch;
 		p->poseValid = false;
 	}
 }
 
 // CTaskComplexFallAndGetUp / CTaskComplexEvasiveDiveAndGetUp
+void rollFromCar(int idx,const veh::Vehicle& car,bool left) {
+	auto* p=pedAt(idx);
+	if (!p || !p->scriptOwned || !alive(*p) || p->passengerCar) return;
+	setTask(*p,TASK_FALL,12);
+	p->recoveryOp=0x0622;
+	p->clip=left ? "CAR_rollout_LHS" : "CAR_rollout_RHS";
+	p->getup="getup";
+	p->after=TASK_STAND;
+	p->heading=veh::heading(car);
+	p->vx=car.moveSpeed[0]*42.f;
+	p->vy=car.moveSpeed[1]*42.f;
+	p->vz=1.8f;
+	p->launchZ=p->z;
+	p->mountDrop=true;
+	p->poseValid=false;
+}
+
 void scriptRecover(int idx, int op, bool front, int ticks) {
 	Ped* p = pedAt(idx);
 	if (!p || !p->scriptOwned || !alive(*p) || p->passengerCar) return;
@@ -3284,9 +3781,29 @@ void setGroupArea(int idx, int area, float x, float y, float z) {
 	if (alive(*p) && !p->script.state && !p->scriptedStand) setTask(*p, TASK_STAND, 600);
 }
 
+void refreshAcquaintances(int idx) {
+	auto* p = s_pool.at(idx);
+	if (!p || !p->actorState || !alive(*p)) return;
+	p->scanT = p->ignoreT = 0;
+	// Preserve explicit tasks, retaliation and responses to wanted suspects.
+	if (!p->actorState->acquaintanceAttack || p->actorState->combat.aggressive) return;
+	const auto* target = p->target >= 0 ? s_pool.at(p->target) : nullptr;
+	if (p->target == TARGET_PLAYER ? hatesPlayer(*p) : target && hates(*p, *target)) return;
+	p->actorState->acquaintanceAttack = false;
+	if (p->task == TASK_ATTACK) {
+		p->target = TARGET_NONE;
+		setTask(*p, TASK_STAND, 300);
+	} else if (p->task >= TASK_HIT && p->after == TASK_ATTACK) p->after = TASK_STAND;
+}
+
 void bindScriptActor(int idx, int type, const scm::Attitudes* attitudes, scm::ActorState* state, bool recruited) {
 	if (Ped* p = pedAt(idx)) {
 		if (!p->scriptOwned) {
+			if (state) {
+				state->combat.detained=p->detained;
+				state->combat.wanted=p->crimeTicks!=0;
+			}
+			p->crimeTicks=0;
 			p->recruited = p->scriptOwned = true;
 			p->leader = -1;
 			setTask(*p, TASK_STAND);
@@ -3352,7 +3869,7 @@ void setScriptRules(int idx, scm::EntityRules rules) {
 
 int scriptEvent(int idx) {
 	const auto* p = pedAt(idx);
-	return p && p->responseTicks ? p->responseEvent : -1;
+	return p && alive(*p) ? p->event.current(p->task) : -1;
 }
 
 void setScriptReaction(int idx, int decision, scm::Reaction reaction) {
@@ -3396,12 +3913,25 @@ float scriptSpeed(int idx) {
 	return hw_sqrtf(p->step.squared())/(p->stepTicks*DT);
 }
 
+bool prepareEscapeAim(int idx) {
+	auto* p=pedAt(idx);
+	if (!p || !p->scriptOwned || p->task>=TASK_HIT || p->passengerCar) return false;
+	if (p->task!=TASK_STAND || !p->scriptedStand || p->dur!=INT32_MAX)
+		clearScriptPedTasks(idx,INT32_MAX);
+	return true;
+}
+
 bool scriptStopped(int idx) {
 	const auto* p = pedAt(idx);
 	if (!p || !p->scriptOwned) return false;
 	if (p->scriptFrozen) return true;
 	if (p->approaching || p->atDoor || p->passengerCar) return false;
 	return p->move.moveBlend == 0.f && p->vx*p->vx + p->vy*p->vy + p->vz*p->vz < .2f*.2f;
+}
+
+float clipPhase(int idx, const char* name) {
+	const auto* p = pedAt(idx);
+	return p && p->scriptOwned ? pedanim::phase(p->anim, name) : -1.f;
 }
 
 bool playingClip(int idx, const char* name) {
@@ -3411,7 +3941,7 @@ bool playingClip(int idx, const char* name) {
 
 bool scriptWandering(int idx) {
 	const auto* p = idx >= 0 ? pedAt(idx) : nullptr;
-	return p && alive(*p) && p->task == TASK_WANDER;
+	return p && alive(*p) && (p->task==TASK_WANDER || p->wanderPause);
 }
 
 bool scriptAttacking(int idx) {
@@ -3451,21 +3981,25 @@ void mountScriptPed(int idx, bool attached) {
 void freezeScriptPed(int idx, bool frozen) {
 	if (Ped* p = s_pool.at(idx); p && p->scriptOwned) {
 		p->scriptFrozen = frozen;
-		if (frozen) p->arrest = {};
+		if (frozen) {
+			p->arrest = {};
+			p->step = {};
+			p->stepTicks = p->acc = 0;
+		}
 	}
 }
 
 // CTaskComplexSmartFleePed. Keep the chosen path between threat updates.
 // The SCM host owns distance and time limits, including an unlimited duration.
-void scriptFlee(int idx, float x, float y) {
+void scriptFlee(int idx, float x, float y, bool smart) {
 	Ped* p = pedAt(idx);
 	if (!p || !p->scriptOwned || !alive(*p) || p->task >= TASK_HIT) return;
-	if (p->task != TASK_FLEE || p->dur != INT32_MAX) fleeNow(*p, x, y, INT32_MAX);
+	if (p->task != TASK_FLEE || p->dur != INT32_MAX || p->smartFlee!=smart) fleeNow(*p, x, y, INT32_MAX, smart);
 	else { p->thx = x; p->thy = y; }
 }
 
 void holdScriptPosition(int idx, bool hold) {
-	if (Ped* p = pedAt(idx); p && p->scriptOwned) p->holdPosition = hold;
+	if (Ped* p = s_pool.at(idx); p && p->scriptOwned) p->holdPosition = hold;
 }
 
 void setScriptMoney(int idx, uint16_t amount) {
@@ -3582,7 +4116,7 @@ int findLockTarget(float x, float y, float z, float heading, bool fists,
 			bestScore = score;
 			best = i;
 			tx = p->x; ty = p->y; tz = p->z + 1.15f;
-			hpRatio = p->health > 100.0f ? 1.0f : p->health < 0.0f ? 0.0f : p->health * 0.01f;
+			hpRatio = scm::ActorState::healthRatio(p->health,p->actorState);
 			if (i == previousPed) break;
 		}
 	}
@@ -3608,22 +4142,82 @@ bool inDrivingLane(const veh::Vehicle& car) {
 	return false;
 }
 
-bool gangOpposition(int gang,float x,float y) {
-	bool fighting=false;
-	for (int i=0;i<MAX;++i) {
+// CGangWars::CreateAttackWave. Recruit nearby rivals first, then fill
+// one vacant spot per poll from streamed pedestrian paths and meshes.
+bool gangOpposition(int gang,float,float) {
+	const auto& rules=scm_host::rules();
+	const auto& e=rules.war.local;
+	const auto& g=player::g;
+	const int needed=e.wave-e.defeated;
+	int members=0;
+	for (int pass=0;pass<2;++pass) for (int i=0;i<MAX;++i) {
 		auto* p=pedAt(i);
-		if (!p || p->gang!=gang || p->scriptOwned || p->passengerCar || !alive(*p)) continue;
-		const float dx=p->x-x,dy=p->y-y;
-		if (dx*dx+dy*dy>45.f*45.f) continue;
-		if (calm(*p)) startAttack(*p,TARGET_PLAYER);
-		if (p->task==TASK_ATTACK && p->target==TARGET_PLAYER) fighting=true;
+		if (!p || p->waveMember!=(pass==0) || p->gang!=gang || !alive(*p) ||
+		    p->scriptOwned || p->passengerCar || p->approaching || p->atDoor ||
+		    p->dragged || p->groupSlot || p->responding || p->area) continue;
+		const float dx=p->x-g.x,dy=p->y-g.y;
+		if (dx*dx+dy*dy>35.f*35.f || fabsf(p->z-g.z)>5.f) {
+			p->waveMember=false;
+			continue;
+		}
+		if (calm(*p) || p->task==TASK_FLEE || (p->task==TASK_ATTACK && p->target!=TARGET_PLAYER))
+			startAttack(*p,TARGET_PLAYER);
+		if (!p->waveMember && p->task!=TASK_ATTACK) continue;
+		p->waveMember=true;
+		if (++members>=needed) return true;
 	}
-	return fighting;
+	if (!rules.streaming || !dbg::opts.peds || dbg::opts.pedDensity<=0) return members>0;
+	int mi=residentModel(CAT_GANG,gang);
+	if (mi<0) {
+		const int pg=peddata::GROUP_BALLAS+gang;
+		for (int k=0;k<peddata::groupSize(pg);++k) {
+			mi=peddata::groupMember(pg,k);
+			if (mi<0 || !pedmodel::inArchive(mi)) continue;
+			if (pedmodel::find(mi)<0) {
+				int h=pedmodel::request(mi);
+				if (h<0 && freePopulationModel()) h=pedmodel::request(mi);
+				if (h>=0) pedmodel::release(h);
+			}
+			break;
+		}
+		return members>0;
+	}
+	static constexpr int dirs[][2]={{16,0},{0,16},{-16,0},{0,-16}};
+	for (int k=0;k<4;++k) {
+		const auto& d=dirs[(k+members+e.wave)&3];
+		const int n=peddata::nearestNode(g.x+d[0],g.y+d[1],g.z,14.f);
+		if (n<0) continue;
+		const auto* node=peddata::node(n);
+		const float x=peddata::nodeX(node),y=peddata::nodeY(node),z=peddata::nodeZ(node);
+		const float dx=g.x-x,dy=g.y-y;
+		if (dx*dx+dy*dy<49.f || fabsf(g.z-z)>4.f) continue;
+		bool occupied=false;
+		for (int i=0;i<MAX;++i) if (auto* p=pedAt(i))
+			if (alive(*p) && fabsf(p->x-x)<1.f && fabsf(p->y-y)<1.f) occupied=true;
+		if (occupied || (s_pool.full() && !retireWalker())) continue;
+		if (auto* p=addPed(mi,x,y,z,headingTo(dx,dy))) {
+			p->waveMember=true;
+			startAttack(*p,TARGET_PLAYER);
+			return true;
+		}
+	}
+	return members>0;
 }
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTURFTEST)
+int debugWave() {
+	int n=0;
+	for (int i=0;i<MAX;++i) if (auto* p=pedAt(i); p && p->waveMember) ++n;
+	if (n==scm_host::rules().war.local.wave)
+		for (int i=0;i<MAX;++i) if (auto* p=pedAt(i); p && p->waveMember)
+			damage(*p,500,player::g.x,player::g.y,DMG_MELEE,0,TARGET_PLAYER,false);
+	return n;
+}
+#endif
 
 bool canRunBrain(int i) {
 	const auto* p = pedAt(i);
-	return p && !p->scriptOwned && !p->area && alive(*p) &&
+	return p && !p->waveMember && !p->scriptOwned && !p->responding && !p->area && alive(*p) &&
 	       (p->task == TASK_WANDER || p->task == TASK_STAND);
 }
 
@@ -3660,6 +4254,169 @@ int spawnNear(float x, float y, float z, int modelId) {
 	resumeWander(*p);
 	return indexOf(*p);
 }
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+unsigned debugCrime() {
+	const auto& g=player::g;
+	auto& policy=const_cast<scm::WorldRules&>(scm_host::rules());
+	const bool ignore=policy.policeIgnore,crime=policy.ambientCrime;
+	const int delay=s_crimeDelay;
+	Ped* cop=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	Ped* a=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	Ped* b=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	unsigned result=0;
+	if (cop && a && b) {
+		for (auto* p:{cop,a,b}) {
+			p->x=g.x;
+			p->y=g.y+(p==cop ? 1.f : p==a ? 2.f : 4.f);
+			p->z=g.z; p->heading=0.f; p->near=true;
+			p->pedType=p==cop ? peddata::PT_COP : peddata::PT_CIVMALE;
+			p->gang=p==a ? 1 : 0xff;
+			p->weapon=0;
+			setTask(*p,TASK_WANDER);
+		}
+		s_crimeDelay=0;
+		policy.ambientCrime=false;
+		if (!streetAssault(*a,*b)) result|=1;
+		policy.ambientCrime=true;
+		if (streetAssault(*a,*b)) result|=2;
+		policy.policeIgnore=false;
+		startAttack(*cop,TARGET_PLAYER);
+		policy.policeIgnore=true;
+		taskStep(*cop,1);
+		if (cop->pursuingWanted && cop->target==indexOf(*a)) result|=4;
+		for (int i=0;i<10;++i) taskStep(*cop,4);
+		if (!a->detained && cop->arrest.ticks==41) result|=8;
+		a->z+=2.f;
+		taskStep(*cop,4);
+		a->z-=2.f;
+		if (!a->detained && !cop->arrest.ticks) result|=16;
+		for (int i=0;i<12;++i) taskStep(*cop,4);
+		if (a->detained && !a->crimeTicks && a->task==TASK_HANDSUP && !player::isBusted()) result|=32;
+	}
+	for (auto* p:{a,b}) if (p) removePed(*p);
+	// An explicit 09B6 mark works with both ambient crime and CJ pursuit disabled.
+	if (cop && result==63) {
+		auto& h=scm_host::host();
+		policy.ambientCrime=false;
+		const int actor=h.createChar(4,-1,g.x,g.y+2,g.z);
+		if (auto* flags=h.actorCombat(actor)) {
+			auto mark=[&] {
+				flags->wanted=true;
+				cop->heading=0.f;
+				cop->scanT=0;
+				scan(*cop,indexOf(*cop));
+			};
+			mark();
+			taskStep(*cop,10);
+			if (cop->pursuingWanted && cop->arrest.ticks==10) result|=64;
+			flags->wanted=false;
+			taskStep(*cop,1);
+			if (!cop->pursuingWanted && !cop->arrest.ticks && !h.arrested(actor)) result|=128;
+			mark();
+			for (int i=0;i<9;++i) taskStep(*cop,5);
+			if (h.arrested(actor) && !flags->wanted) result|=256;
+			h.deleteChar(actor);
+		}
+	}
+	if (cop) removePed(*cop);
+	policy.policeIgnore=ignore;
+	policy.ambientCrime=crime;
+	s_crimeDelay=delay;
+	return result;
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPAIRTEST)
+unsigned debugFriends(int stealth) {
+	const auto& g=player::g;
+	Ped* victim=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	Ped* far=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	Ped* near=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	if (!victim || !far || !near) return 0;
+	scm::ActorState state{};
+	scm::Attitudes neutral{};
+	neutral.set(peddata::PT_PLAYER1,scm::Attitudes::Neutral);
+	for (auto* p:{victim,far,near}) {
+		p->x=g.x+(p==victim ? 0.f : p==far ? 5.f : 2.f);
+		p->y=g.y; p->z=g.z; p->gang=42;
+		p->attitudes=&neutral;
+		setTask(*p,TASK_WANDER);
+	}
+	victim->actorState=&state;
+	auto& c=state.combat;
+	c.informCustom=true; c.informCount=1; c.informRadius=1;
+	informFriends(*victim,TARGET_PLAYER,9,false);
+	unsigned result=near->task==TASK_WANDER && far->task==TASK_WANDER;
+	c.informRadius=8;
+	informFriends(*victim,TARGET_PLAYER,9,false);
+	if (near->task==TASK_ATTACK && far->task==TASK_WANDER && scriptEvent(indexOf(*near))==9) result|=2;
+	near->event.advance(61);
+	if (scriptEvent(indexOf(*near))==9) result|=4;
+	setTask(*near,TASK_WANDER);
+	if (scriptEvent(indexOf(*near))==-1) result|=8;
+	c.informCount=0;
+	informFriends(*victim,TARGET_PLAYER,9,false);
+	if (near->task==TASK_WANDER && far->task==TASK_WANDER) result|=16;
+	victim->scriptOwned=true;
+	victim->decision=stealth;
+	neutral.set(peddata::PT_PLAYER1,scm::Attitudes::Hate);
+	victim->x=g.x+1.f;
+	hearFootstep(3.f);
+	if (scriptEvent(indexOf(*victim))==62) result|=32;
+	victim->event.advance(60);
+	victim->x=g.x;
+	victim->y=g.y-6.f;
+	victim->heading=0.f;
+	victim->scanT=0;
+	victim->near=false;
+	const auto hour=player::g_clockH;
+	player::g_clockH=23;
+	scan(*victim,indexOf(*victim));
+	player::g_clockH=hour;
+	if (scriptEvent(indexOf(*victim))==63) result|=64;
+	victim->scriptOwned=false;
+	for (auto* p:{victim,far,near}) { p->attitudes=nullptr; p->actorState=nullptr; removePed(*p); }
+	return result;
+}
+
+bool debugEncounter(bool start) {
+	auto& e=s_encounter;
+	if (!start) {
+		if (!e.shaking || !e.first || !e.second) return false;
+		Ped* a=e.first;
+		Ped* b=e.second;
+		a->scriptOwned=true;
+		a->decision=65540; // R_Weak, direct threat
+		respondToEvent(*a,31,TARGET_PLAYER,player::g.x,player::g.y);
+		respondToEvent(*a,15,TARGET_PLAYER,player::g.x,player::g.y);
+		a->scriptOwned=false;
+		a->decision=0;
+		return !e.first && !e.second && !a->script.state && !b->script.state &&
+		       scriptEvent(indexOf(*a))==31 && a->task==TASK_HANDSUP && b->task==TASK_WANDER;
+	}
+	e.stop();
+	const auto& g=player::g;
+	Ped* a=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	Ped* b=pedAt(spawnNear(g.x,g.y,g.z,-1));
+	if (!a || !b) return false;
+	for (auto* p:{a,b}) {
+		p->x=g.x+2; p->y=g.y+(p==a ? 0.f : 1.f); p->z=g.z;
+		p->heading=p==a ? 0 : PI;
+		p->pedType=peddata::PT_CIVMALE;
+		p->weapon=0; p->gang=0xff; p->near=true;
+		setTask(*p,TASK_WANDER);
+		p->t=180;
+	}
+	e.cursor=indexOf(*a);
+	e.delay=0;
+	updateEncounter(1);
+	if (e.first!=a || e.second!=b) return false;
+	e.argument=false;
+	animstore::requestGreeting();
+	return true;
+}
+#endif
 
 void removeAll() {
 	for (int i = 0; i < MAX; i++)

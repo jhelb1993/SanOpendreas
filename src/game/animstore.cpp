@@ -34,6 +34,8 @@ static constexpr int SCRIPT_COUNT = 8 + 3; // room for the three optional gym st
 static Block s_blocks[SCRIPT_BASE + SCRIPT_COUNT];
 struct Request { char file[32]; uint32_t hash; };
 static Request s_requests[SCRIPT_COUNT];
+static Request* s_greeting;
+static void dropRequest(int i);
 static int s_numBlocks;
 static Clip* s_clips;
 static int s_numClips;
@@ -145,13 +147,32 @@ void requestScriptBlock(const char* name) {
 	const uint32_t h = sa_hash::fnv1a(name);
 	Request* freeSlot = nullptr;
 	for (auto& r : s_requests) {
-		if (r.file[0] && r.hash == h) return;
+		if (r.file[0] && r.hash == h) {
+			if (&r==s_greeting) s_greeting=nullptr; // now owned by a mission
+			return;
+		}
 		if (!r.file[0] && !freeSlot) freeSlot = &r;
+	}
+	if (!freeSlot && s_greeting) {
+		freeSlot=s_greeting;
+		dropRequest(int(freeSlot-s_requests));
 	}
 	if (!freeSlot) return;
 	freeSlot->hash = h;
 	memcpy(freeSlot->file, name, len);
 	memcpy(freeSlot->file + len, ".ifp", 5);
+}
+
+// Queue in the last spare slot. Script requests can reclaim it even while
+// the two reference-counted handshake clips are playing.
+void requestGreeting() {
+	if (s_greeting || scriptBlock("gangs")!=NO_BLOCK || scriptBlockPending("gangs")) return;
+	for (int i=SCRIPT_COUNT-1;i>=0;--i) if (!s_requests[i].file[0]) {
+		s_greeting=&s_requests[i];
+		s_greeting->hash=sa_hash::fnv1a("gangs");
+		strcpy(s_greeting->file,"gangs.ifp");
+		break;
+	}
 }
 
 static constexpr const char* gyms[] = {"fight_b", "fight_c", "fight_d"};
@@ -179,12 +200,13 @@ void serviceScriptBlocks() {
 		anim_source::Directory dir{};
 		auto* reader = anim_source::openArchive(r.file, dir);
 		if (reader) install(SCRIPT_BASE + i, reader, dir);
-		else r = {};
+		else dropRequest(i);
 		return;
 	}
 }
 
 static void dropRequest(int i) {
+	if (s_greeting==&s_requests[i]) s_greeting=nullptr;
 	s_requests[i] = {};
 	auto& b = s_blocks[SCRIPT_BASE + i];
 	if (!b.reader) return;

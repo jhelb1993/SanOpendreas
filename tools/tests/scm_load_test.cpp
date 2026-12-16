@@ -1,6 +1,9 @@
 // g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -DGL_TEXTURE_TYPE_ENUM=int -Itools/hosthud -I. -Isrc -Iplatform/nds tools/tests/scm_load_test.cpp src/game/{missions,scm_vm}.cpp platform/nds/platform/scripts.cpp -o /tmp/gtasands-load-test
 // Run from the repo root. The test creates isolated game: and fat: paths.
 #include "game/missions.h"
+#include "game/collision.h"
+#include "game/taxi.h"
+#include "game/vigilante.h"
 #include "game/player.h"
 #include "game/melee.h"
 #include "game/vehicle.h"
@@ -14,6 +17,8 @@
 namespace scm_host {
 int starts;
 struct StoryHost : scm::Host {
+	peddata::Zone turf[2]{};
+	peddata::Zone* gangZones(int& n) override { n=2; return turf; }
 	int reps=0,foodModel=0,stick=0,button=0;
 	float spent=0;
 	bool marked=false;
@@ -42,6 +47,7 @@ struct StoryHost : scm::Host {
 		player::eatMeal(hp);
 		if (calories) setFloatStat(21,player::g.fat+hp);
 	}
+	bool hasModelLoaded(int) override { return true; }
 	bool animationLoaded(const char*) override { return true; }
 	void playAnimation(int h,const scm::Animation& a) override {
 		if (!strcmp(a.block,"food")) { assert(h==1 && a.name[0]); return; }
@@ -144,7 +150,13 @@ bool resetForLoad(bool saved) {
 	return true;
 }
 }
+namespace vigilante { bool update(bool) { return false; } void reset(const save::Progress*) {} void saveProgress(save::Progress&) {} }
+namespace taxi { bool active() { return false; } bool update(bool) { return false; } void reset(unsigned) {} unsigned fares() { return 0; } }
+namespace pedmodel { void discardUnused() {} }
+namespace animstore { void trim(uint32_t) {} }
 namespace player {
+void clearWeapons() {}
+void positionEntryCamera(float) {}
 State g{};
 void setBodyStats(float fat, float muscle) { g.fat = fat; g.muscle = muscle; }
 void refillSprint() {}
@@ -169,6 +181,7 @@ void placeOnGround() {}
 void leaveVehicleNow() { g.inVehicle = false; }
 }
 namespace world {
+void setExitFloor(uint16_t) {}
 bool preloadAreaStep(float, float, float, bool, bool) { return true; }
 static int current;
 void setArea(int a) { current = a; }
@@ -204,12 +217,14 @@ int findModel(int) { return 1; }
 }
 namespace timing { static uint32_t now; uint32_t vblanks() { return now; } }
 namespace col {
+bool nearPending() { return false; }
+bool groundAt(float,float,float,float,Hit& hit,int) { hit={}; return true; }
 void resetScene() {}
 bool preloadAreaStep(float, float, float) { return true; }
 }
 namespace cutscene { void triggerChain(const char*, const char*) {} }
 namespace chud { void clearBanner() {} void showBanner(BannerKind, const char*, const char*, int, int, uint32_t) {} }
-namespace aestream { bool play(uint32_t, float, bool, bool, uint32_t) { return true; } }
+namespace aestream { bool play(uint32_t, float, bool, bool) { return true; } }
 namespace sfx { void select_() {} void error() {} }
 
 static void completePrologue() {
@@ -787,11 +802,14 @@ int main(int argc, char** argv) {
 	vm.setFightingStyle(6, 2);
 	for (int i=0; i<5999; ++i) g.fitness.train(player::Fitness::Sprint,6,g.maxHealth,g.health);
 	assert(g.maxHealth == 125 && g.fitness.stamina == 110);
+	vm.enableGangWars(true);
+	scm_host::story.turf[1].capture(2);
 	assert(missions::saveSlot(5));
 	g.fitness = {};
 	g.maxArmour = g.muscle = g.fat = 0;
 	vm.setFightingStyle(4, 0);
 	assert(missions::loadSlot(5));
+	assert(vm.rules().gangWars && scm_host::story.turf[1].grove() && scm_host::story.turf[1].capturedFrom==2);
 	assert(g.maxArmour == 150 && g.muscle == 300 && g.fat == 45);
 	assert(vm.rules().playerCombat.style == 6 && vm.rules().playerCombat.moves == 2);
 	assert(g.fitness.train(player::Fitness::Sprint,6,g.maxHealth,g.health));
@@ -800,6 +818,22 @@ int main(int argc, char** argv) {
 	assert(g.maxHealth == 201 && g.health == 156);
 	save::Progress restored{};
 	assert(save::read(restored,5)==save::ReadStatus::OK && restored.jumps[8]==32);
+	assert(restored.gangWars && restored.territory[0]==8);
+	// A different regional pack must never inherit another district's ownership.
+	restored.zoneHash^=1;
+	assert(save::write(restored,5) && missions::loadSlot(5));
+	assert(vm.rules().gangWars && !scm_host::story.turf[1].capturedFrom);
+	save::RecordV11 invalid{};
+	FILE* slot=save::openSlot(5,"rb");
+	assert(slot && fread(&invalid,sizeof invalid,1,slot)==1);
+	fclose(slot);
+	invalid.turf.territory[0]=3;
+	invalid.crc=save::crc32(&invalid,sizeof invalid-4);
+	slot=save::openSlot(5,"wb");
+	assert(slot && fwrite(&invalid,sizeof invalid,1,slot)==1);
+	fclose(slot);
+	assert(save::read(restored,5)==save::ReadStatus::INVALID);
+	puts("Gang territory save, regional mismatch and invalid ownership passed");
 	v4.version = 5;
 	v4.highFade = 0;
 	v4.crc = save::crc32(&v4, sizeof v4 - sizeof v4.crc);
@@ -824,7 +858,7 @@ int main(int argc, char** argv) {
 	FILE* current = save::openSlot(4,"rb");
 	assert(current && fread(&damaged,sizeof damaged,1,current)==1);
 	fclose(current);
-	// v8 has the same wire size but only knows the currently selected style.
+	// Keep the shared prefix. v8 only knows the currently selected style.
 	damaged.base.version=8;
 	damaged.fitness.style=6;
 	damaged.fitness.learnedStyles=0;

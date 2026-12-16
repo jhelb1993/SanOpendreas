@@ -580,7 +580,7 @@ void physSetup(Car& c) {
 		const float hull = fmaxf(H * 0.6f, 0.4f);
 		c.k.buoy = fx::fromFloat(0.008f * (50.0f / 60.0f) / (6.0f * sub * hull));
 	}
-	if (!v.linked && !v.scriptFlight && (v.cls==CLS_TRAIN || (!v.exactPlacement && !v.noCollision))) physPlace(c);
+	if (!v.linked && !v.scriptFlight && (v.cls==CLS_TRAIN || (!v.frozen && !v.exactPlacement && !v.noCollision))) physPlace(c);
 	v.exactPlacement=false;
 }
 
@@ -1095,6 +1095,7 @@ static void collideTrain(Car& car, const Car& train, V delta) {
 	RailContact hit;
 	if (!railContact(car, train, delta, 0, hit)) return;
 	contacts::recent.record(contacts::car(int(&car-g_cars)),contacts::car(int(&train-g_cars)));
+	if (car.v.frozen) return;
 	const V correction = hit.normal * hit.depth;
 	for (int k = 0; k < 3; ++k) car.pos[k] += correction[k];
 	const V cw = rot(car, car.com);
@@ -1162,7 +1163,7 @@ void physPair(Car& A, Car& B) {
 			rab = rab < 1.0f / 64.0f ? 1.0f / 64.0f : rab > 64.0f ? 64.0f : rab;
 			rAB = fx::fromFloat(rab);
 			rBA = fx::fromFloat(1.0f / rab);
-			ta = fx::fromFloat(mb / (ma + mb));
+			ta = A.v.frozen ? 0 : B.v.frozen ? ONE : fx::fromFloat(mb / (ma + mb));
 			cwA = rot(A, A.com);
 			cwB = rot(B, B.com);
 			prepared = true;
@@ -1175,10 +1176,26 @@ void physPair(Car& A, Car& B) {
 		if (vn >= 0) return;
 		const q kA = massRel(A, pa - cwA, n), kB = massRel(B, pb - cwB, n);
 		// j / m_a and j / m_b of j = -1.1 vn / (1 / (m_a kA) + 1 / (m_b kB))
-		const q dvA = div(mul(-F(1.1), vn), fx::inv(kA) + div(rAB, kB));
-		const q dvB = div(mul(-F(1.1), vn), div(rBA, kA) + fx::inv(kB));
-		applyForce(A, n * dvA, pa, cwA);
-		applyForce(B, n * -dvB, pb, cwB);
+		const q bounce = mul(-F(1.1), vn);
+		// A frozen body has zero inverse mass. Keep the reaction impulse
+		// for damage on both cars, but move only the free body.
+		const auto reaction = [](q change, q ratio) {
+			const int64_t scaled = (int64_t(change) * ratio) >> fx::SH;
+			return scaled > INT32_MAX ? INT32_MAX : q(scaled);
+		};
+		q dvA, dvB;
+		if (A.v.frozen) {
+			dvB = mul(bounce, kB);
+			dvA = reaction(dvB, rBA);
+		} else if (B.v.frozen) {
+			dvA = mul(bounce, kA);
+			dvB = reaction(dvA, rAB);
+		} else {
+			dvA = div(bounce, fx::inv(kA) + div(rAB, kB));
+			dvB = div(bounce, div(rBA, kA) + fx::inv(kB));
+		}
+		if (!A.v.frozen) applyForce(A, n * dvA, pa, cwA);
+		if (!B.v.frozen) applyForce(B, n * -dvB, pb, cwB);
 		if (dvA > A.impactJ) { A.impactJ = dvA; A.impactRel = pa; }
 		if (dvB > B.impactJ) { B.impactJ = dvB; B.impactRel = pb; }
 		A.v.asleep = B.v.asleep = false;
@@ -1195,6 +1212,7 @@ void physPair(Car& A, Car& B) {
 			// physStep has already published the pre-contact pose. CJ and the
 			// camera read this view immediately after the pair loop.
 			for (Car* c : {&A, &B}) {
+				if (c->v.frozen) continue;
 				c->speedFwd = dot(c->move, c->fwd);
 				for (int i = 0; i < 3; ++i) c->v.pos[i] = floatOf(c->pos[i]);
 				fx::toFloat3(c->move, c->v.moveSpeed);

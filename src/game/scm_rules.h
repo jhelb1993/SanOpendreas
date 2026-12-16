@@ -8,11 +8,12 @@ namespace scm {
 
 // CVehicle::CanPedOpenLocks. Script warps bypass ordinary boarding checks.
 struct CarAccess {
-	enum Lock : uint8_t { Normal, Unlocked, Locked, PlayerOnlyLock, PlayerInside, InitiallyLocked, ForceShut, DamageableLock };
+	enum Lock : uint8_t { Normal, Unlocked, Locked, PlayerOnlyLock, PlayerInside, CopCar, ForceShut, DamageableLock };
 	uint8_t lock;
 	bool canEnter(bool player) const {
-		return lock <= Unlocked || (lock == PlayerOnlyLock && !player);
+		return lock <= Unlocked || lock == ForceShut || (lock == PlayerOnlyLock && !player);
 	}
+	bool canDamageDoors() const { return lock <= Unlocked || lock == DamageableLock; }
 	bool canPlayerExit() const { return lock != PlayerInside; }
 };
 
@@ -39,7 +40,7 @@ struct CarLights {
 };
 
 // SCM WeaponType also represents environmental damage events.
-enum DamageCause : int { UnknownDamage = -1, Rammed = 49, RunOver = 50, Blast = 51, Drowning = 53, Fall = 54 };
+enum DamageCause : int { UnknownDamage = -1, Rammed = 49, RunOver = 50, Blast = 51, Drowning = 53, Fall = 54, AnyMelee = 56, AnyWeapon = 57 };
 
 // Script peds sample water at 4 Hz. Match CJ's default ten seconds of air.
 struct Submersion {
@@ -65,6 +66,21 @@ struct EntityRules {
 	};
 	uint16_t flags;
 
+	// CPhysical::CanPhysicalBeDamaged. SCM damage causes are shared by
+	// actors and CJ. A trace may carry fire or spray, not just bullets.
+	static uint16_t proofFor(int cause) {
+		if (unsigned(cause) <= 15) return Melee;
+		if (cause >= 22 && cause <= 34) return Bullet;
+		switch (cause) {
+		case 16: case 19: case 20: case 21: case 35: case 36:
+		case 39: case 40: case Blast: return Explosion;
+		case 18: case 37: return Fire;
+		case 38: case 52: return Bullet;
+		case Rammed: case RunOver: case Fall: return Collision;
+		case Drowning: return NoDrown;
+		default: return 0; // Unknown or untyped, still subject to OnlyPlayer.
+		}
+	}
 	bool canDrown() const { return allows(NoDrown); }
 	float collisionScale() const { return flags & Strong ? 0.5f : 1.f; }
 	void set(uint16_t mask, uint16_t bits) { flags = (flags & ~mask) | (bits & mask); }
@@ -103,7 +119,7 @@ struct Combat {
 	bool hideWeapon, protectedInCar, noDuck;
 	bool bleeding, dropWeapon, upperOnly, signalAfterKill, jetpack;
 	bool persistDrops, fastReload, noCollision;
-	bool vest, priority, dieInCar, drugged, wanted, informCustom;
+	bool vest, priority, dieInCar, drugged, wanted, informCustom, detained;
 	uint8_t informCount;
 	float informRadius;
 	float sway(uint32_t tick) const {
@@ -139,17 +155,15 @@ struct PlayerControls {
 	bool sprint = true, neverTired = false;
 };
 
-// CCarGenerator. Plate text belongs to the generator across vehicle removals.
+// CCarGenerator. DS skips the optional plate operand.
 struct CarGenerator {
 	float x, y, z, heading;
 	int16_t modelId, prim, sec;
 	uint16_t minDelay, maxDelay;
 	uint8_t alarmChance, lockChance;
 	bool forceSpawn, owned, parkingLot;
-	char plate[9];
 };
 
-// CCustomCarPlateMgr. A later request for the same model replaces its label.
 struct CarExtras {
 	int model;
 	int first, second;
@@ -167,43 +181,6 @@ struct PathRequest {
 	bool active;
 	bool contains(float x,float y) const {
 		return active && x>=x1 && x<=x2 && y>=y1 && y<=y2;
-	}
-};
-
-struct CustomPlates {
-	struct Entry { uint16_t model; char text[9]; uint8_t design; };
-	Entry pending[8];
-
-	void set(int model, const char* text) {
-		if (model <= 0 || model > 65535) return;
-		Entry* slot = nullptr;
-		for (auto& e : pending) {
-			if (e.model == model) { slot = &e; break; }
-			if (!e.model && !slot) slot = &e;
-		}
-		if (!slot) return;
-		if (!text[0]) { *slot = {}; return; }
-		slot->model = model;
-		for (char& ch : slot->text) ch = 0;
-		for (int i = 0; i < 8 && text[i]; ++i) slot->text[i] = text[i];
-	}
-	void setDesign(int model, int design) {
-		if (model <= 0 || model > 65535 || (unsigned)design > 2) return;
-		Entry* slot = nullptr;
-		for (auto& e : pending) {
-			if (e.model == model) { slot = &e; break; }
-			if (!e.model && !slot) slot = &e;
-		}
-		if (slot) { slot->model = model; slot->design = design+1; }
-	}
-	bool take(int model, char (&out)[9], uint8_t* design = nullptr) {
-		for (auto& e : pending) if (e.model && e.model == model) {
-			if (design) *design = e.design;
-			for (int i = 0; i < 9; ++i) out[i] = e.text[i];
-			e = {};
-			return true;
-		}
-		return false;
 	}
 };
 
@@ -234,12 +211,20 @@ struct ActorStep {
 // ScriptPed owns this state even when its world model streams out.
 struct ActorState {
 	Inventory inventory;
-	bool dropped, stay;
+	int maxHealth; // zero keeps uncapped mission health until 08AF
+	float cappedHealth(float hp) const {
+		return maxHealth > 0 && hp > maxHealth ? float(maxHealth) : hp;
+	}
+	static float healthRatio(float hp, const ActorState* state) {
+		const int limit = state && state->maxHealth > 0 ? state->maxHealth : 100;
+		return hp <= 0 ? 0.f : hp >= limit ? 1.f : hp / limit;
+	}
+	bool dropped, stay, duckRequested, acquaintanceAttack;
 	float tiltX,tiltY;
 	Combat combat;
 	float armour, range, followRange;
 	bool useFollowRange, ignoreNodeHeight;
-	bool customRange, invisible, retained, retiring;
+	bool customRange, invisible, retained, retiring, timedStand;
 	uint16_t fadeMs;
 	int opacity() const { return retiring ? 1 + (500-fadeMs)*30/500 : 31; }
 
@@ -410,15 +395,30 @@ struct GangWar {
 	enum Phase : uint8_t { Idle, Provoked, Fighting };
 	struct Encounter {
 		char label[9]{};
-		uint8_t gang=0, casualties=0;
+		uint8_t gang=0, casualties=0, wave=1, defeated=0;
+		bool defending=false;
 		Phase phase=Idle;
 		float x=0,y=0;
 		uint32_t started=0,nextCheck=0,lastContact=0;
 	} local{};
-	char trainingZone[9]{}, allowed[8][9]{};
-	uint8_t count=0;
+	uint32_t defenseCheck=0;
+	// Indexed by info.zon, independent of the regional DPED subset.
+	static constexpr unsigned ZoneLimit=512;
+	uint8_t allowed[ZoneLimit/8]{};
+	uint16_t count=0;
+	char trainingZone[9]{};
 	bool training=false, random=true, only=false;
-	bool permits(const char* key) const;
+	void allow(unsigned index) {
+		if (index>=ZoneLimit) return;
+		const uint8_t bit=1u<<(index%8);
+		if (!(allowed[index/8]&bit)) {
+			allowed[index/8]|=bit;
+			++count;
+		}
+	}
+	bool contains(unsigned index) const {
+		return index<ZoneLimit && (allowed[index/8] & (1u<<(index%8)));
+	}
 	bool active() const { return local.phase!=Idle; }
 	bool visible() const { return active() && !training; }
 	bool gangsOnly() const { return random && only; }
@@ -458,6 +458,27 @@ struct WorldRules {
 		return stars > 4 ? 4 : stars;
 	}
 	float carDensity = 1, pedDensity = 1, wanted = 1;
+	// CCarCtrl::GenerateOneRandomCar. Keep a fractional spawn rate even
+	// when two different densities round to the same DS population cap.
+	static constexpr uint16_t RateUnit = 1000;
+	uint16_t carRate = RateUnit;
+	// CPopulation: scale the DS-sized population, including small interiors.
+	int pedLimit(float base, int capacity) const {
+		const float target = (base > capacity ? float(capacity) : base) * pedDensity;
+		return target >= capacity ? capacity : target > 0 ? int(target + .5f) : 0;
+	}
+	void setCarDensity(float scale) {
+		carDensity = scale;
+		carRate = uint16_t(scale * RateUnit + .5f);
+	}
+	int trafficLimit() const { return (5 * carRate + RateUnit / 2) / RateUnit; }
+	bool trafficDue(uint16_t& phase) const {
+		if (!carRate) { phase = 0; return false; }
+		phase += carRate;
+		if (phase < 24 * RateUnit) return false;
+		phase -= 24 * RateUnit;
+		return true;
+	}
 	bool interiorPeds = false;
 	bool streaming = true, ambientPlanes = true;
 	bool scriptWidescreen = false, pauseInWidescreen = false, vitalStats = true;
@@ -466,7 +487,6 @@ struct WorldRules {
 	Roadblocks roadblocks{};
 	CarExtras extras{};
 	PathRequest pathRequest{};
-	CustomPlates plates{};
 	float railResistance = 1.f;
 	bool randomTrains = true;
 	int lastBuilding=-1; // Packed world model index. Zero is valid.
@@ -525,6 +545,9 @@ struct WorldRules {
 		roadblocks.generation = generation;
 	}
 
+	bool carBurning(const EntityRules& car, float health, bool byPlayer=false) const {
+		return health < 250.f && allowsCar(car, EntityRules::Fire, byPlayer);
+	}
 	bool allowsCar(const EntityRules& car, uint16_t kind, bool byPlayer = false) const {
 		return carsCanBeDamaged && car.allows(kind, byPlayer);
 	}

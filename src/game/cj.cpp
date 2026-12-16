@@ -929,7 +929,7 @@ static void drawPose(const m4x3* entity, float x, float y, float z, float headin
 	}
 	if (scripted) s_script.blend(skel, ptrs, w, n, s_world);
 	else anim::blendWorld(skel, ptrs, w, n, s_world);
-	if (s_script.headYaw && !cutscene::active()) s_script.turnHead(skel, s_world);
+	if ((s_script.headYaw || s_script.headPitch) && !cutscene::active()) s_script.turnHead(skel, s_world);
 	shoulderBoneRotation(s_world);
 	animScaleBones(s_world, s_scale, std::min<int>(skel->numBones, anim::MAX_NODES));
 

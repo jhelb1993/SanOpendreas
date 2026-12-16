@@ -251,6 +251,8 @@ struct Sight {
 	float eye[3], sy, cy, sp, cp, tanX, nearZ, farZ;
 	float sr=0, cr=1;
 	enum Mask { Buildings=1, Cars=2, Chars=4, Objects=8, Particles=16 };
+	// Horizontal 120 degree cone. Avoid acos and normalization on ARM9.
+	static bool inFront(float dot,float length2) { return dot>0 && 4.f*dot*dot>=length2; }
 	bool contains(const float* p, float radius) const {
 		if (!(tanX>0 && radius>=0 && isfinite(radius))) return false;
 		const float x=p[0]-eye[0], y=p[1]-eye[1], z=p[2]-eye[2];
@@ -280,7 +282,13 @@ struct Host {
 	virtual float sightRange(int) { return 30; }
 	virtual bool seesDead(int,int) { return false; }
 	virtual void requestPhoto(bool) {}
-	bool sees(int actor,const float* target,bool front);
+	virtual bool clearActorSight(int,int,const float* a,const float* b) {
+		return clearSight(a,b,Sight::Buildings|Sight::Objects|Sight::Cars);
+	}
+	bool sees(int actor,const float* target,bool front,int subject=0);
+	bool spots(int actor,int subject,bool front);
+	virtual bool socialReady(int) { return true; }
+	virtual void stopSocialClip(int,int) {}
 	bool onScreen(bool object,int h,bool photo=false);
 
 	virtual ~Host() = default;
@@ -363,6 +371,8 @@ struct Host {
 		return createChar(4,-1,x,y,z);
 	}
 	virtual int nearestIdlePed(float,float,float,float) { return 0; }
+	virtual bool gangMission() { return false; }
+	virtual void gangNotice(const char*) {}
 	virtual bool gangOpposition(int,float,float) { return false; }
 	virtual int findPed(const char*,float,float,float,float,unsigned,uint32_t) { return 0; }
 	virtual int borrowPed(int, float) { return 0; }
@@ -387,7 +397,7 @@ struct Host {
 	virtual void switchAudioZone(const char*,bool) {}
 	virtual float soundLevel(int,float,float,float) { return 0; }
 	virtual void setRadioChannel(int) {}
-	virtual void setFriendlyBlip(int, bool) {}
+	virtual void setFriendlyBlip(int h, bool on) { if (auto* r = scriptRadar()) r->setFriendly(h, on); }
 	virtual void increasePlayerLimit(bool, int) {}
 	virtual int playerMaxArmour() { return 0; }
 	virtual int buildingIndex(int) { return -1; }
@@ -429,7 +439,25 @@ struct Host {
 	virtual void taskEnterDriver(int actor, int car, int, bool) {
 		if (actor == 1) warpPlayerIntoCar(car);
 	}
+	virtual bool canWarpDriver(int actor,int car) {
+		if (!doesCharExist(actor) || isCharDead(actor) || isCarDead(car)) return false;
+		const int driver = driverOf(car);
+		return !driver || driver == actor;
+	}
 	virtual int driverOf(int car) { return isPlayerInCar(car) ? 1 : 0; }
+	virtual bool canCreateDriver(int car) { return !driverOf(car); }
+	int createDriver(int car, int type, int model) {
+		float x, y, z;
+		if (car <= 0 || !canCreateDriver(car) || !getCarPos(car, x, y, z)) return 0;
+		const int actor = createChar(type, model, x, y, z);
+		if (actor <= 0) return 0;
+		const int area = vehicleArea(car);
+		if (charArea(actor) != area) setCharArea(actor, area);
+		taskEnterDriver(actor, car, -1, true);
+		if (driverOf(car) == actor) return actor;
+		deleteChar(actor);
+		return 0;
+	}
 	virtual void carEscort(int, int, Escort) {}
 	virtual void carWander(int) {}
 	virtual void setCarForwardSpeed(int, float) {}
@@ -473,10 +501,12 @@ struct Host {
 	virtual bool carWaitingCollision(int) { return false; }
 	virtual void taskDriveWander(int, int, float, int) {}
 	virtual void taskLeaveNow(int, int) {}
+	virtual void taskBailout(int actor,int car) { taskLeaveNow(actor,car); }
+	virtual bool shuffling(int) { return false; }
 	virtual void dismissCompanions() {}
 	virtual void taskFlee(int, int, float, int) {}
 	virtual void taskApproach(int,int,int,int,float) {}
-	virtual void taskEscape(int,int,int,float,float,float,float,int,float) {}
+	virtual void taskEscape(int,int,int,float,float,float,float,int,float,bool=false,int=0,int=0) {}
 	virtual void taskPathRadius(int actor,float x,float y,float z,int mode,int ms,float) {
 		taskWalk(actor,x,y,z,mode,0x0A2E,ms);
 	}
@@ -499,7 +529,7 @@ struct Host {
 	virtual void taskAimOrder(int,int,const AimOrder&) {}
 	virtual void taskShootPoint(int, float, float, float, int) {}
 	virtual void taskLook(int, int) {}
-	virtual void lookDirection(int, float, float) {}
+	virtual void lookDirection(int, float, float, float) {}
 	virtual void taskDrive(int, int, float, float, float, float) {}
 	virtual int driveVehicle(int actor,int car,int) { return car>0 ? car : carUsing(actor); }
 	virtual void driveTo(int actor,int car,float x,float y,float z,float speed,DriveMode,int,int style) {
@@ -517,6 +547,9 @@ struct Host {
 	virtual void taskEnterPassenger(int, int, int, int) {}
 	virtual void warpPassenger(int actor, int car, int seat) { taskEnterPassenger(actor, car, -1, seat); }
 	virtual void taskLeaveCar(int, int) {}
+	virtual void taskLeaveAny(int actor) {
+		if (const int car=carUsing(actor); car>0) taskLeaveCar(actor,car);
+	}
 	virtual int passengerCapacity(int) { return 0; }
 	virtual int seatOccupant(int, int) { return 0; }
 	virtual bool seatFree(int car, int seat) {
@@ -533,6 +566,8 @@ struct Host {
 	virtual void leaveAndFlee(int, int, float, float, float) {}
 	virtual void everyoneLeave(int) {}
 	virtual int passengerCar(int) { return 0; }
+	// Physical slot for an ambient vehicle which has no SCM handle.
+	virtual int occupiedVehicleSlot(int) { return -1; }
 	bool charInCar(int actor, int car) {
 		return car > 0 && (actor == 1 ? isPlayerInCar(car) : passengerCar(actor) == car);
 	}
@@ -561,7 +596,8 @@ struct Host {
 	virtual int language() { return 0; }
 	virtual int cityAt(float,float,float) { return 0; }
 	virtual void zoneName(float,float,float,bool,char[8]) {}
-	virtual const peddata::Zone* gangZones(int& count) { count=0; return nullptr; }
+	virtual int gangZoneIndex(const char*) { return -1; }
+	virtual peddata::Zone* gangZones(int& count) { count=0; return nullptr; }
 	virtual int populationZone(float,float) { return 0; }
 	virtual bool inZone(const char*,float,float,float,bool) { return false; }
 	virtual void refreshPopulation(bool) {}
@@ -581,6 +617,7 @@ struct Host {
 	virtual void removeCharWeapon(int,int) {}
 	virtual int getCharWeaponAmmo(int handle, int wep) { (void)handle; (void)wep; return 0; }
 	virtual void taskStand(int, int) {}
+	virtual void taskStandStill(int actor,int ms) { taskStand(actor,ms); }
 	virtual void retainActor(int) {}
 	virtual void retireActor(int actor) { deleteChar(actor); }
 	virtual int charArmour(int) { return 0; }
@@ -805,6 +842,13 @@ struct Host {
 	}
 	virtual int bindObjectClip(int, const char*, const char*) { return 0; }
 	virtual void releaseObjectClip(int) {}
+	void setObjectCollision(int h,bool enabled) {
+		if (auto* o=objects.get(h)) {
+			o->collision = enabled && !o->removal;
+			if (!o->collision) contacts::recent.forgetObject(h);
+			o->dirty = true;
+		}
+	}
 	virtual void deleteObject(int h) {
 		if (auto* o = objects.get(h)) {
 			contacts::recent.forgetObject(h);
@@ -989,7 +1033,7 @@ struct Host {
 	virtual int addBlipForCar(int carHandle) { (void)carHandle; return 0; }
 	virtual bool doesBlipExist(int blipHandle) { return blipHandle > 0; }
 	virtual void removeBlip(int blipHandle) { (void)blipHandle; }
-	virtual void changeBlipColour(int blipHandle, int colour) { (void)blipHandle; (void)colour; }
+	virtual void changeBlipColour(int h, int colour) { if (auto* r = scriptRadar()) r->setColour(h, colour); }
 
 	// Diagnostics & memory allocator hooks (defaults use malloc/free if null)
 	virtual void* allocBytes(size_t bytes) { (void)bytes; return nullptr; }
@@ -1010,13 +1054,19 @@ struct Host {
 struct DamageHistory {
 	static constexpr int Cars = Host::CarSlots, Peds = 16;
 	uint8_t source[1 + Cars + 1 + Peds]{};
+	// 051C needs the driver at impact even when 051D reports the car.
+	uint8_t driver[Cars]{};
 	// Store ID + 1 so a zero-filled slot differs from an unarmed hit (ID 0).
 	uint8_t cause[1 + Cars + 1 + Peds]{};
 	void setCause(Parent kind, int handle, int type) {
 		if (const int i = key(kind, handle)) cause[i] = (unsigned)type <= Fall ? type + 1 : 0;
 	}
 	bool matchesCause(Parent kind, int handle, int type) const {
-		return (unsigned)type <= Fall && cause[key(kind, handle)] == type + 1;
+		const int actual=int(cause[key(kind,handle)])-1;
+		if (actual<0) return false;
+		if (type==AnyMelee) return actual<=15;
+		if (type==AnyWeapon) return actual<=46 || actual==52;
+		return actual==type;
 	}
 	static int key(Parent kind, int handle) {
 		if (kind == Parent::Car && handle > 0 && handle <= Cars) return handle;
@@ -1027,16 +1077,47 @@ struct DamageHistory {
 		return 0;
 	}
 	void record(Parent victim, int id, Parent attacker, int other) {
-		if (const int i = key(victim, id)) source[i] = key(attacker, other);
+		if (const int i=key(victim,id)) {
+			source[i]=key(attacker,other);
+			if (victim==Parent::Car) driver[id-1]=0;
+		}
+	}
+	void vehicleImpact(int victim,int car,int actor) {
+		if (!key(Parent::Car,victim)) return;
+		record(Parent::Car,victim,Parent::Car,car);
+		driver[victim-1]=key(Parent::Char,actor);
 	}
 	bool matches(Parent victim, int id, Parent attacker, int other) const {
 		const int i = key(victim, id);
-		return source[i] && source[i] == key(attacker, other);
+		const int target=key(attacker,other);
+		if (!i || !target) return false;
+		return source[i]==target || (victim==Parent::Car && attacker==Parent::Char && driver[id-1]==target);
+	}
+	// A traffic car can hurt a mission actor before it has a script handle.
+	static constexpr int Ambient = 128;
+	static_assert(Cars + 1 + Peds < Ambient);
+	void recordAmbient(int victim, int slot) {
+		if (const int i = key(Parent::Char,victim))
+			source[i] = unsigned(slot) < 128 ? Ambient + slot : 0;
+	}
+	void forgetAmbient(int slot) {
+		if (unsigned(slot) < 128)
+			for (auto& s : source) if (s == Ambient + slot) s = 0;
+	}
+	bool byChar(int victim, int actor, Host* host) const {
+		const int src = source[key(Parent::Char,victim)];
+		if (!src || !key(Parent::Char,actor)) return false;
+		if (src == key(Parent::Char,actor)) return true;
+		if (!host) return false;
+		if (src >= Ambient) return host->occupiedVehicleSlot(actor) == src - Ambient;
+		return src <= Cars && host->charInCar(actor,src);
 	}
 	void remove(Parent kind, int id) {
 		const int k = key(kind, id);
 		if (!k) return;
 		source[k] = cause[k] = 0;
+		if (kind==Parent::Car) driver[id-1]=0;
+		else for (auto& d:driver) if (d==k) d=0;
 		for (auto& s : source) if (s == k) s = 0;
 	}
 };
@@ -1099,13 +1180,22 @@ public:
 	void setRandomTrains(bool enabled) { m_rules.randomTrains = enabled; }
 	Roadblocks& roadblocks() { return m_rules.roadblocks; }
 	CarExtras& extras() { return m_rules.extras; }
-	CustomPlates& plates() { return m_rules.plates; }
 	Presentation& presentation() { return m_rules.presentation; }
 	bool gangCasualty(int gang,float x,float y,float z);
+	void enableGangWars(bool on) {
+		if (on && !m_rules.gangWars) m_rules.war.defenseCheck=m_timeMs+180000;
+		m_rules.gangWars=on;
+		if (!on) m_rules.war.local={};
+	}
+	void waveDefeat() {
+		auto& e=m_rules.war.local;
+		if (e.phase==GangWar::Fighting && e.defeated<e.wave) ++e.defeated;
+	}
 	bool canStartGangWar() const {
 		return m_rules.gangWars && (m_rules.missionGangWars ||
-		       !(m_missionRunning || (m_hasMissionFlag && globalInt(m_missionFlagOff))));
+		       !(m_missionRunning || (m_host && m_host->gangMission()) || (m_hasMissionFlag && globalInt(m_missionFlagOff))));
 	}
+	bool standingStill(int actor);
 	void endJetpack() { m_rules.playerCombat.jetpack=false; }
 	// Small per-model ledger for the current script counting interval.
 	struct ModelKills {
@@ -1173,9 +1263,15 @@ public:
 		m_rules.playerCombat.moves = moves;
 	}
 	void resetMissionRules(bool keepStyle = true) {
+		const bool wars=m_rules.gangWars;
+		const auto defense=m_rules.war.defenseCheck;
 		const auto combat = m_rules.playerCombat;
 		m_rules.reset();
-		if (keepStyle) setFightingStyle(combat.style, combat.moves);
+		if (keepStyle) {
+			setFightingStyle(combat.style, combat.moves);
+			m_rules.gangWars=wars;
+			m_rules.war.defenseCheck=defense;
+		}
 		else m_learnedStyles = 0;
 	}
 	void useDetonator() {
@@ -1483,7 +1579,9 @@ private:
 		uint32_t elapsed;
 		uint16_t op;
 		bool approaching;
-		float approach;
+		uint8_t phase;
+		float approach, goalX, goalY;
+		uint32_t nextCheck;
 	} m_social[4]{};
 	bool socialPending(int actor,int op) const;
 	void cancelSocial(int actor);
@@ -1514,10 +1612,15 @@ private:
 		uint8_t index;
 		bool reverse, animating;
 	};
-	Route* m_routes[2]{};
+	// A yielding thread must not flush another script's point builder.
+	Route* m_routes[MAX_THREADS+1]{};
+	Route*& routeBuilder(Thread& t,bool patrol) {
+		return m_routes[patrol ? MAX_THREADS : int(&t-m_threads)];
+	}
+	void flushRoute(Thread& t,bool patrol);
 	Follower m_followers[8]{};
 	void releaseRoute(Route* path);
-	void extendRoute(const RoutePoint& point,const PatrolClip* clip);
+	void extendRoute(Thread& t,const RoutePoint& point,const PatrolClip* clip);
 	Follower* follower(int actor);
 	void stopRoute(Follower& r);
 	void routeLeg(Follower& r);
@@ -1586,6 +1689,7 @@ private:
 	DirectTask* directTask(int actor) {
 		return actor==1 ? m_direct : actor>=100 && actor<116 ? &m_direct[actor-99] : nullptr;
 	}
+	bool gangZoneAllowed(const char* key) const;
 	void advanceGangWar();
 	void advanceEvents();
 	int startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose, int& owner);
@@ -1621,6 +1725,7 @@ private:
 	int openSequence(Thread& t);
 	Run* running(int actor);
 	void cancelRun(int actor);
+	void clearActorTasks(int actor);
 	void submit(Thread& t, int actor, const Task& task);
 	void startTask(int actor, const Task& task);
 	void perform(Thread& thread, int actor, Sequence* s, int first, int last, TaskStage stage=Performing);
@@ -1713,7 +1818,17 @@ private:
 	void advanceMessage(bool big,uint32_t ms);
 	void clearMessage(bool big,const char* key,const int* style);
 	HudVisibility m_visibility{};
-	struct Decision { int handle; Reaction reaction; bool group; uint8_t profile; };
+	struct Decision {
+		int handle;
+		Reaction reaction;
+		bool group;
+		uint8_t profile;
+		// Clearing stock events must not consume a weighted response slot.
+		uint32_t cleared[3]{};
+		bool suppresses(unsigned event) const {
+			return event<96 && (cleared[event/32] & (1u<<(event%32)));
+		}
+	};
 	int decisionProfile(int handle) const;
 	Decision m_decisions[16]{};
 	struct Response {

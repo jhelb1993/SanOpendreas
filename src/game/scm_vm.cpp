@@ -205,6 +205,7 @@ void Vm::serviceModels() {
 }
 
 void Vm::releaseLocals(Thread& t) {
+	flushRoute(t,false);
 	if (t.sceneTicket && m_host) m_host->cancelScene(t.sceneTicket);
 	t.sceneTicket = 0;
 	releaseModels(t);
@@ -1178,7 +1179,12 @@ int Vm::eventTask(int decision, int event, int relation, bool inCar, uint32_t ro
 		custom = true;
 		if (r.modes & (inCar ? 1 : 2)) total += r.weights[relation];
 	}
-	if (!total) return custom ? 200 : -1;
+	if (!total) {
+		if (custom) return 200;
+		for (const auto& d:m_decisions)
+			if (d.handle==decision && d.suppresses(event)) return 200;
+		return -1;
+	}
 	int choice = roll % total;
 	for (const auto& r : m_responses) {
 		if (r.handle != decision || r.event != event || !(r.modes & (inCar ? 1 : 2))) continue;
@@ -1202,8 +1208,7 @@ int Vm::pedEventTask(int decision, Reaction profile, int event, int relation, bo
 	if (custom>=0) return custom;
 	const int id=decisionProfile(decision);
 	if (id<0) return profile==Reaction::Passive ? 200 : -1;
-	if (id==6) return 200;
-	struct DecisionRow { uint16_t task; uint8_t event, modes, weight[4]; };
+	struct DecisionRow { uint16_t task; uint8_t event, modes; uint16_t weight[4]; };
 #include "game/scm_decisions.inc"
 	const unsigned mode=inCar ? 1 : 2;
 	int total=0;
@@ -1211,7 +1216,7 @@ int Vm::pedEventTask(int decision, Reaction profile, int event, int relation, bo
 		const auto& r=rows[i];
 		if (r.event==event && (r.modes&mode)) total+=r.weight[relation];
 	}
-	if (!total) return -1;
+	if (!total) return id==6 ? 200 : -1;
 	int choice=roll%total;
 	for (int i=offsets[id];i<offsets[id+1];++i) {
 		const auto& r=rows[i];
@@ -1275,23 +1280,32 @@ Vm::Look* Vm::lookFor(int actor) {
 void Vm::clearLook(int actor) {
 	if (auto* g = lookFor(actor)) {
 		*g = {};
-		if (m_host) m_host->lookDirection(actor, 0, 0);
+		if (m_host) m_host->lookDirection(actor, 0, 0, 0);
 	}
 }
 
 // CTaskComplexLookAtEntity. Keep the secondary task independent of locomotion.
 void Vm::updateLook(Look& g, uint32_t dt) {
-	float x, y, z;
+	float x, y, z, targetZ=0;
 	if (!m_host || (g.ms >= 0 && dt >= (uint32_t)g.ms) || m_host->isCharDead(g.actor) ||
 	    !m_host->getCharPos(g.actor, x, y, z) ||
-	    (g.kind == Parent::Char && !m_host->getCharPos(g.target, g.x, g.y, z)) ||
+	    (g.kind == Parent::Char && (!world::shareArea(m_host->charArea(g.actor),m_host->charArea(g.target)) ||
+	     !m_host->getCharPos(g.target, g.x, g.y, targetZ))) ||
 	    (g.kind == Parent::Car && !m_host->getCarPos(g.target, g.x, g.y, z)) ||
 	    (g.kind == Parent::Object && !m_host->getObjectPos(g.target, g.x, g.y, z))) {
 		clearLook(g.actor);
 		return;
 	}
 	if (g.ms >= 0) g.ms -= dt;
-	m_host->lookDirection(g.actor, g.x - x, g.y - y);
+	float dz=0;
+	if (g.kind == Parent::Char) {
+		auto eyeHeight=[&](int actor) {
+			if (m_host->prone(actor) || m_host->isCharDead(actor)) return .25f;
+			return m_host->charInAnyCar(actor) ? .65f : 1.6f;
+		};
+		dz=(targetZ-z)+(eyeHeight(g.target)-eyeHeight(g.actor));
+	}
+	m_host->lookDirection(g.actor, g.x - x, g.y - y, dz);
 }
 
 void Vm::releaseRoute(Route* path) {
@@ -1300,10 +1314,16 @@ void Vm::releaseRoute(Route* path) {
 	else free(path);
 }
 
-void Vm::extendRoute(const RoutePoint& point,const PatrolClip* clip) {
+void Vm::flushRoute(Thread& t,bool patrol) {
+	auto*& path = routeBuilder(t,patrol);
+	releaseRoute(path);
+	path = nullptr;
+}
+
+void Vm::extendRoute(Thread& t,const RoutePoint& point,const PatrolClip* clip) {
 	// CPointRoute contains positions only. Keep animation labels off the
 	// common path, including copies held by active tasks and sequences.
-	auto*& path=m_routes[clip != nullptr];
+	auto*& path=routeBuilder(t,clip != nullptr);
 	if (path && path->count>=Route::Capacity) return;
 	if (!path || path->refs>1) {
 		const auto size=clip ? sizeof(PatrolRoute) : sizeof(Route);
@@ -1397,18 +1417,26 @@ void Vm::advanceRoutes() {
 	}
 }
 
-bool Host::sees(int actor,const float* target,bool front) {
+bool Host::spots(int actor,int subject,bool front) {
+	float p[3];
+	if (actor==subject || !actorVisible(actor) || !actorVisible(subject) || !world::shareArea(charArea(actor),charArea(subject)) ||
+	    !world::visibleInArea(charArea(subject),objectArea()) || !getCharPos(subject,p[0],p[1],p[2])) return false;
+	p[2]+=prone(subject) || isCharDead(subject) ? .25f : charInAnyCar(subject) ? .65f : ducking(subject) ? .8f : 1.2f;
+	return sees(actor,p,front,subject);
+}
+
+bool Host::sees(int actor,const float* target,bool front,int subject) {
 	float eye[3];
 	if (!actorVisible(actor) || isCharDead(actor) || !world::visibleInArea(charArea(actor),objectArea()) ||
 	    !getCharPos(actor,eye[0],eye[1],eye[2])) return false;
-	eye[2]+=1.5f;
+	eye[2]+=prone(actor) ? .3f : charInAnyCar(actor) ? .7f : ducking(actor) ? .95f : 1.5f;
 	const float x=target[0]-eye[0], y=target[1]-eye[1], z=target[2]-eye[2], range=sightRange(actor);
-	if (!(x*x+y*y+z*z<=range*range)) return false;
+	if (!(range>0 && x*x+y*y+z*z<=range*range)) return false;
 	if (front) {
-		const float angle=getCharHeading(actor)*.01745329252f;
-		if (cosf(angle)*y-sinf(angle)*x<=0) return false;
+		const float angle=getCharHeading(actor)*DEG_TO_RAD;
+		if (!Sight::inFront(cosf(angle)*y-sinf(angle)*x,x*x+y*y)) return false;
 	}
-	return clearSight(eye,target,Sight::Buildings|Sight::Objects);
+	return clearActorSight(actor,subject,eye,target);
 }
 
 bool Host::onScreen(bool object,int h,bool photo) {
@@ -1489,6 +1517,18 @@ Vm::Run* Vm::running(int actor) {
 	return nullptr;
 }
 
+void Vm::clearActorTasks(int actor) {
+	if (const int slot=speechSlot(actor); slot>=0 && m_voices[slot].speechOp==0x05C1)
+		clearVoice(slot);
+	cancelRun(actor);
+	clearLook(actor);
+	if (actor==1) endJetpack();
+	else if (m_host) {
+		if (auto* c=m_host->actorCombat(actor)) c->jetpack=false;
+	}
+	if (m_host) m_host->taskClear(actor);
+}
+
 void Vm::cancelRun(int actor) {
 	if (auto* d=directTask(actor)) *d={};
 	for (auto& a : m_spots) if (a.object && a.actor == actor) clearSpot(a);
@@ -1510,6 +1550,10 @@ void Vm::cancelRun(int actor) {
 
 // CPedScriptedTaskRecord::GetStatus. Query live tasks, including
 // secondary layers that can outlive the primary command.
+bool Vm::standingStill(int actor) {
+	return scriptTaskStatus(actor,0x05BA)==Performing;
+}
+
 int Vm::scriptTaskStatus(int actor,int command) {
 	if (!m_host || actor<=0) return Finished;
 	const auto* run=running(actor);
@@ -1521,7 +1565,7 @@ int Vm::scriptTaskStatus(int actor,int command) {
 			if (status!=Finished) return status;
 		}
 		if (lookFor(actor) || speechSlot(actor)>=0) return Performing;
-		for (int op : {0x0A1A,0x0967})
+		for (int op : {0x0A1A,0x0967,0x04EB})
 			if (m_host->animationCommand(actor,0x062E,nullptr,op)==1) return Secondary;
 		return Finished;
 	}
@@ -1539,7 +1583,7 @@ int Vm::scriptTaskStatus(int actor,int command) {
 		       (d->duration<0 || m_timeMs-d->started<(uint32_t)d->duration) ? Performing : Finished;
 	}
 	if (command==0x05E2 && run && run->current().op==command) return waiting(*run) ? Performing : Finished;
-	if (command==0x0A1A || command==0x0967)
+	if (command==0x0A1A || command==0x0967 || command==0x04EB)
 		return m_host->animationCommand(actor,0x062E,nullptr,command)==1 ? Secondary : Finished;
 	if (const auto* p=pendingAnim(actor); p && p->slide.clip.task==command) {
 		if (command==0x0605 || command==0x0812)
@@ -1559,12 +1603,14 @@ int Vm::scriptTaskStatus(int actor,int command) {
 	}
 	if (const auto* g = lookFor(actor); g && g->op == command)
 		return Performing;
-	if (command == 0x05BB || command == 0x0673 || command == 0x06A5)
+	if (command==0x0676) return m_host->shuffling(actor) ? Performing : Finished;
+	if (command == 0x0622 || command == 0x05BB || command == 0x0673 || command == 0x06A5)
 		return m_host->recoveryTask(actor) == command ? Performing : Finished;
 	if (command==0x078F || command==0x07CD || command==0x07E1)
 		return actor==1 && command==0x078F && m_host->playerClimbing() ? Performing : Finished;
 	if (command == 0x05BC)
 		return m_host->jumping(actor) ? Performing : Finished;
+	if ((command==0x0633 || command==0x05CB || command==0x05DE) && (run ? run->current().op!=command : !d || d->command!=command)) return Finished;
 	if (command == 0x05CB || command == 0x05CA || command == 0x05CD || command == 0x0633 || command == 0x072B)
 		return m_host->passengerBusy(actor) ? Performing : Finished;
 	if (command==0x05DE || command==0x05E2 || command==0x0639 || command==0x06BA || AimOrder::handles(command) || (command>=0x05D9 && command<=0x05DC) || command==0x0751 ||
@@ -1587,7 +1633,7 @@ void Vm::submit(Thread& t, int actor, const Task& task) {
 		return;
 	}
 	if (!m_host) return;
-	if (task.op != 0x085B && task.op != 0x099F && task.op != 0x07BC && task.op != 0x05C1 && task.op != 0x0A1A && task.op != 0x05BF && task.op != 0x05C0 && task.op != 0x0655 && task.op != 0x06A9) {
+	if (task.op != 0x04EB && task.op != 0x085B && task.op != 0x099F && task.op != 0x07BC && task.op != 0x05C1 && task.op != 0x0A1A && task.op != 0x05BF && task.op != 0x05C0 && task.op != 0x0655 && task.op != 0x06A9) {
 		cancelRun(actor);
 		if (auto* d=directTask(actor)) {
 			d->command=task.op;
@@ -1650,6 +1696,22 @@ void Vm::updateObjectWalk(ObjectWalk& w, uint32_t ms) {
 void Vm::advanceObjects(uint32_t ms) {
 	for (int i=0; i<ObjectPool::Capacity; ++i) {
 		auto& o = m_host->objects.slots[i];
+		if (o.used && o.released && !o.removal) {
+			// Released props stay usable nearby. Retire distant props only
+			// after an uninterrupted grace period out of view.
+			float x,y,z;
+			m_host->getPlayerPos(x,y,z);
+			const float dx=o.pos[0]-x, dy=o.pos[1]-y, dz=o.pos[2]-z;
+			const bool away=!world::visibleInArea(o.area,m_host->objectArea()) ||
+			                dx*dx+dy*dy+dz*dz > 40.f*40.f;
+			if (!away || !m_host->objects.disposable(i+1) || m_host->onScreen(true,i+1))
+				o.unusedMs=0;
+			else if (ms >= 5000u-o.unusedMs) {
+				entityRemoved(Parent::Object,i+1);
+				m_host->deleteObject(i+1);
+				continue;
+			} else o.unusedMs+=ms;
+		}
 		if (o.used && o.anim.end && o.anim.speed != 0) {
 			auto& a = o.anim;
 			const int64_t step = (int64_t)(ms * 60.f * a.speed);
@@ -1761,12 +1823,16 @@ bool Vm::touchingActors(int first,int second) {
 }
 
 bool Vm::socialPending(int actor,int op) const {
-	for (const auto& s:m_social) if (s.op && s.actor==actor && s.op==op) return true;
+	for (const auto& s:m_social) if (s.op==op && op && (s.actor==actor || (s.phase && s.partner==actor && (actor!=1 || op==0x0823)))) return true;
 	return false;
 }
 
 void Vm::cancelSocial(int actor) {
 	for (auto& s:m_social) if (s.op && (s.actor==actor || (s.partner && s.partner==actor))) {
+		if (s.phase && m_host) {
+			m_host->stopSocialClip(s.actor,s.op);
+			if (s.partner!=1 || s.op==0x0823) m_host->stopSocialClip(s.partner,s.op);
+		}
 		if (s.approaching && m_host && m_host->walkActive(s.actor,s.op)) m_host->taskClear(s.actor);
 		s={};
 	}
@@ -1775,20 +1841,21 @@ void Vm::cancelSocial(int actor) {
 void Vm::advanceSocial(uint32_t ms) {
 	for (auto& s:m_social) {
 		if (!s.op) continue;
-		const bool greet=s.op==0x0823;
+		const bool greet=s.op==0x0823, chat=s.op==0x0677;
 		const char* block=greet ? "gangs" : "riot";
 		const int actor=s.actor, partner=s.partner;
 		auto onFoot=[&](int h) {
 			return m_host->doesCharExist(h) && !m_host->isCharDead(h) && !m_host->charInAnyCar(h);
 		};
-		if (!onFoot(actor) || (greet && (!onFoot(partner) || m_host->charArea(actor)!=m_host->charArea(partner))) ||
-		    ms>=8000-s.elapsed) { cancelSocial(actor); continue; }
+		if (!onFoot(actor) || ((greet || chat) && (!onFoot(partner) ||
+		    !world::shareArea(m_host->charArea(actor),m_host->charArea(partner)) ||
+		    !m_host->socialReady(actor) || !m_host->socialReady(partner))) || ms>=8000-s.elapsed) { cancelSocial(actor); continue; }
 		s.elapsed+=ms;
-		if (!m_host->animationLoaded(block)) {
+		if (!chat && !s.phase && !m_host->animationLoaded(block)) {
 			if (s.elapsed>=2000) cancelSocial(actor);
 			continue;
 		}
-		if (!greet) {
+		if (!greet && !chat) {
 			m_host->playAnimation(actor,{"RIOT_ANGRY","riot",s.op,-1,8,false,true,true,false,false,false});
 			s={};
 			continue;
@@ -1797,17 +1864,49 @@ void Vm::advanceSocial(uint32_t ms) {
 		if (!m_host->getCharPos(actor,x,y,z) || !m_host->getCharPos(partner,tx,ty,tz) ||
 		    fabsf(z-tz)>1.5f) { cancelSocial(actor); continue; }
 		const float dx=tx-x,dy=ty-y,d2=dx*dx+dy*dy;
-		if (d2>1.6f*1.6f) {
-			if (s.approaching) {
-				if (!m_host->walkActive(actor,s.op)) cancelSocial(actor);
-			} else if (actor!=1 && isfinite(d2)) {
+		if (!isfinite(d2) || d2<.04f || (chat && d2>36.f)) { cancelSocial(actor); continue; }
+		if (greet && !s.phase && d2>1.35f*1.35f) {
+			const float mx=tx-s.goalX,my=ty-s.goalY;
+			if (actor==1) { cancelSocial(actor); continue; }
+			if (!s.approaching || (s.elapsed>=s.nextCheck && mx*mx+my*my>.25f)) {
 				const float k=.85f/sqrtf(d2);
-				m_host->taskWalk(actor,tx-dx*k,ty-dy*k,tz,s.approach>1.f ? 6 : 4,s.op,8000);
+				m_host->taskWalk(actor,tx-dx*k,ty-dy*k,tz,s.approach>1.f ? 6 : 4,s.op,8000-s.elapsed);
+				s.goalX=tx; s.goalY=ty; s.nextCheck=s.elapsed+250;
 				s.approaching=true;
-			} else cancelSocial(actor);
+			} else if (!m_host->walkActive(actor,s.op) && mx*mx+my*my<=.25f) cancelSocial(actor);
 			continue;
 		}
+		const bool check=!s.phase || s.elapsed>=s.nextCheck;
+		if ((greet && (d2>2.56f || fabsf(z-tz)>.55f)) || (check &&
+		    !m_host->spots(actor,partner,false))) { cancelSocial(actor); continue; }
 		if (s.approaching && m_host->walkActive(actor,s.op)) m_host->taskClear(actor);
+		s.approaching=false;
+		if (!s.phase) s.elapsed=0;
+		if (check) s.nextCheck=s.elapsed+250;
+		if (s.phase) {
+			if (m_host->animationCommand(actor,0x062E,nullptr,s.op)!=1 ||
+			    ((partner!=1 || greet) && m_host->animationCommand(partner,0x062E,nullptr,s.op)!=1) ||
+			    (chat && s.elapsed>=3600)) { cancelSocial(actor); continue; }
+			if (greet || (!check && (s.phase==2 || s.elapsed<1800))) continue;
+		}
+		if (chat) {
+			const float heading=atan2f(-dx,dy)*RAD_TO_DEG;
+			m_host->turnChar(actor,heading);
+			if (partner!=1) m_host->turnChar(partner,heading+180.f);
+			const int phase=s.elapsed<1800 ? 1 : 2;
+			if (phase==s.phase) continue;
+			s.phase=phase;
+			auto gesture=[&](int h,bool speak) {
+				Animation clip{"","ped",s.op,-1,8,true,true,true,false,false,false};
+				strcpy(clip.name,speak ? "IDLE_chat" : "IDLE_stance");
+				m_host->playAnimation(h,clip);
+			};
+			const bool lead=bool(s.style)==(phase==1);
+			gesture(actor,lead);
+			if (partner!=1) gesture(partner,!lead);
+			continue;
+		}
+		s.phase=1;
 		if (dx || dy) {
 			const float heading=atan2f(-dx,dy)*RAD_TO_DEG;
 			m_host->turnChar(actor,heading);
@@ -1821,7 +1920,6 @@ void Vm::advanceSocial(uint32_t ms) {
 		m_host->playAnimation(actor,clip);
 		if (style==2) strcpy(clip.name,"hndshkcb");
 		m_host->playAnimation(partner,clip);
-		s={};
 	}
 }
 
@@ -1869,7 +1967,10 @@ void Vm::startTask(int actor, const Task& task) {
 		if (c) c->jetpack=true;
 		break;
 	}
-	case 0x05B9: case 0x05BA: m_host->taskStand(actor, a[0].i); break;
+	// CTaskSimplePause only waits on its timer. Unlike StandStill it
+	// must not stop the body clip, reset a seat or force a standing pose.
+	case 0x05B9: break;
+	case 0x05BA: m_host->taskStandStill(actor, a[0].i); break;
 	case 0x05CA: case 0x05CB:
 		m_host->boardCar(actor, a[0].i, a[1].i, task.op == 0x05CB ? -2 : a[2].i, a[3].i);
 		break;
@@ -2016,9 +2117,11 @@ void Vm::startTask(int actor, const Task& task) {
 	case 0x06C7: if (actor>0) m_host->tempDrive(actor,a[0].i,a[1].i,a[2].i); break;
 	case 0x05D2: m_host->taskDriveWander(actor, a[0].i, a[1].f, a[2].i); break;
 	case 0x06A8: m_host->taskOffset(actor,a[0].i,a[1].i,a[2].f,a[3].f); break;
-	case 0x05DD: m_host->taskFlee(actor, a[0].i, a[1].f, a[2].i); break;
+	case 0x05DD:
+		if (isfinite(a[1].f)) m_host->taskFlee(actor, a[0].i, a[1].f, a[2].i);
+		break;
 	case 0x0633:
-		if (const int car=m_host->carUsing(actor); car>0) m_host->taskLeaveCar(actor,car);
+		m_host->taskLeaveAny(actor);
 		break;
 	case 0x05D9: case 0x0772:
 		if (isfinite(a[2].f)) m_host->taskApproach(actor,task.op,a[0].i,a[1].i,fmaxf(.4f,a[2].f));
@@ -2032,13 +2135,14 @@ void Vm::startTask(int actor, const Task& task) {
 		break;
 	case 0x05DB: case 0x0751:
 		if (isfinite(a[1].f) && (task.op!=0x0751 || isfinite(a[6].f)))
-			m_host->taskEscape(actor,task.op,a[0].i,0,0,0,a[1].f,a[2].i,task.op==0x0751 ? a[6].f : 0);
+			m_host->taskEscape(actor,task.op,a[0].i,0,0,0,a[1].f,a[2].i,task.op==0x0751 ? a[6].f : 0,
+			                   task.op==0x0751 && a[3].i,task.op==0x0751 ? a[4].i : 0,task.op==0x0751 ? a[5].i : 0);
 		break;
 	case 0x0A2E:
 		if (isfinite(a[0].f) && isfinite(a[1].f) && isfinite(a[2].f) && isfinite(a[5].f))
 			m_host->taskPathRadius(actor,a[0].f,a[1].f,a[2].f,a[3].i,a[4].i,fmaxf(.05f,a[5].f));
 		break;
-	case 0x0622: m_host->taskLeaveNow(actor, a[0].i); break;
+	case 0x0622: m_host->taskBailout(actor, a[0].i); break;
 	case 0x05D1:
 		if (isfinite(a[1].f) && isfinite(a[2].f) && isfinite(a[3].f) && isfinite(a[4].f))
 			m_host->driveTo(actor,a[0].i,a[1].f,a[2].f,a[3].f,a[4].f,
@@ -2136,17 +2240,23 @@ void Vm::startTask(int actor, const Task& task) {
 		if (isfinite(a[0].f) && isfinite(a[1].f) && isfinite(a[2].f))
 			m_host->taskFace(actor,0,a[0].f,a[1].f);
 		break;
-	case 0x0677: case 0x0A1D: { // Chat / gesture toward another actor
-		float x, y, z, tx, ty, tz;
-		if (!m_host->getCharPos(actor,x,y,z) || !m_host->getCharPos(a[0].i,tx,ty,tz)) break;
-		if (x != tx || y != ty) m_host->turnChar(actor, atan2f(x - tx, ty - y) * RAD_TO_DEG);
-		if (task.op == 0x0677) {
-			m_host->playAnimation(actor, {"IDLE_chat", "ped", task.op, -1, 8, false, true, true, false, false, false});
-			// Paired scripts issue both tasks together. Offset the listener's gestures.
-			if (!a[1].i) m_host->animationCommand(actor, 0x0614, "IDLE_chat", .5f);
-		} else if (task.op == 0x0A1D) {
-			m_host->playAnimation(actor, {"endchat_01", "ped", task.op, -1, 8, false, true, true, false, false, false});
+	case 0x0677: {
+		const int partner=a[0].i;
+		if (actor<=0 || partner<=0 || actor==partner) break;
+		cancelSocial(actor);
+		cancelSocial(partner);
+		for (auto& s:m_social) if (!s.op) {
+			s.actor=actor; s.partner=partner; s.style=a[1].i!=0; s.op=task.op;
+			advanceSocial(0);
+			break;
 		}
+		break;
+	}
+	case 0x0A1D: {
+		float x,y,z,tx,ty,tz;
+		if (!m_host->getCharPos(actor,x,y,z) || !m_host->getCharPos(a[0].i,tx,ty,tz)) break;
+		if (x!=tx || y!=ty) m_host->turnChar(actor,atan2f(x-tx,ty-y)*RAD_TO_DEG);
+		m_host->playAnimation(actor, {"endchat_01", "ped", task.op, -1, 8, false, true, true, false, false, false});
 		break;
 	}
 	}
@@ -2217,7 +2327,8 @@ bool Vm::waiting(const Run& r) {
 	case 0x0729:
 		if (a[0].i) return m_host->animationCommand(r.actor, 0x0611, "phone_in", 0) != 0;
 		return m_host->animationCommand(r.actor, 0x0611, "phone_out", 0) != 0;
-	case 0x05BB: case 0x0673: case 0x06A5: return m_host->recoveryTask(r.actor) == task.op;
+	case 0x0676: return m_host->shuffling(r.actor);
+	case 0x0622: case 0x05BB: case 0x0673: case 0x06A5: return m_host->recoveryTask(r.actor) == task.op;
 	case 0x078F:
 		if (r.actor==1) return m_host->playerClimbing();
 		[[fallthrough]];
@@ -2241,7 +2352,7 @@ bool Vm::waiting(const Run& r) {
 	}
 	case 0x072B:
 	case 0x05CA: case 0x05CB: case 0x05CD: case 0x0633: return m_host->passengerBusy(r.actor);
-	case 0x05D9: case 0x05DA: case 0x05DB: case 0x05DC: case 0x0751:
+	case 0x05DE: case 0x05D9: case 0x05DA: case 0x05DB: case 0x05DC: case 0x0751:
 	case 0x06E4: case 0x0772: case 0x0850: case 0x0859: case 0x0A2E:
 	case 0x06A8:
 	case 0x0634: case 0x0637: case 0x0667: case 0x0672: case 0x06C2:
@@ -2510,11 +2621,11 @@ void Vm::finishBrain() {
 	e.nextBrain = m_timeMs+5000;
 }
 
-bool GangWar::permits(const char* key) const {
+bool Vm::gangZoneAllowed(const char* key) const {
 	if (!key || !*key) return false;
-	if (*trainingZone) return eqNoCase(key,trainingZone);
-	for (int i=0;i<count;++i) if (eqNoCase(key,allowed[i])) return true;
-	return count==0;
+	const auto& war=m_rules.war;
+	if (*war.trainingZone) return eqNoCase(key,war.trainingZone);
+	return !war.count || (m_host && war.contains(m_host->gangZoneIndex(key)));
 }
 
 // CGangWars::RegisterKillByPlayer. Only rival casualties in the same turf
@@ -2525,7 +2636,7 @@ bool Vm::gangCasualty(int gang,float x,float y,float z) {
 	auto& war=m_rules.war;
 	char label[9]{};
 	m_host->zoneName(x,y,z,true,label);
-	if (!war.permits(label)) return false;
+	if (!gangZoneAllowed(label)) return false;
 	const auto* zone=m_host->scriptZone(label);
 	if (!zone || !zone->gang[gang] || zone->gang[1]>zone->gang[0]+zone->gang[2]) return false;
 	auto& e=war.local;
@@ -2542,6 +2653,7 @@ bool Vm::gangCasualty(int gang,float x,float y,float z) {
 		e.x=x; e.y=y;
 		e.started=e.lastContact=m_timeMs;
 		e.nextCheck=m_timeMs+3000;
+		if (!war.training) m_host->gangNotice("Gang war started");
 	}
 	return true;
 }
@@ -2549,22 +2661,73 @@ bool Vm::gangCasualty(int gang,float x,float y,float z) {
 void Vm::advanceGangWar() {
 	auto& war=m_rules.war;
 	auto& e=war.local;
-	if (!e.casualties) return;
-	if (!m_host || !canStartGangWar() || m_host->getArea() || m_host->isPlayerDead() ||
-	    !war.permits(e.label) || m_timeMs-e.started>=(war.active() ? 60000u : 30000u)) {
-		e={};
+	if (!m_host || !canStartGangWar()) { e={}; return; }
+	// Local counterattacks only. Never take a distant district away while
+	// the player is elsewhere, in an interior or occupied by a mission.
+	if (!e.casualties) {
+		if (war.training || (int32_t)(m_timeMs-war.defenseCheck)<0) return;
+		war.defenseCheck=m_timeMs+5000;
+		if (!m_host->ambientEvents() || m_host->getArea() || m_host->isPlayerDead() || m_host->arrested(1)) return;
+		float x,y,z;
+		m_host->getPlayerPos(x,y,z);
+		char label[9]{};
+		m_host->zoneName(x,y,z,true,label);
+		const auto* zone=gangZoneAllowed(label) ? m_host->scriptZone(label) : nullptr;
+		if (!zone || !zone->capturedFrom || !zone->grove()) return;
+		e.defending=true;
+		e.gang=zone->capturedFrom==2 ? 2 : 0;
+		memcpy(e.label,label,sizeof label);
+		e.casualties=3;
+		e.phase=GangWar::Provoked;
+		e.x=x; e.y=y; e.started=e.lastContact=m_timeMs;
+		e.nextCheck=m_timeMs+5000;
+		war.defenseCheck=m_timeMs+180000;
+		m_host->gangNotice("Defend your turf!");
 		return;
 	}
+	if (!war.active() && m_timeMs-e.started>=30000) { e={}; return; }
 	if (!war.active() || (int32_t)(m_timeMs-e.nextCheck)<0) return;
 	e.nextCheck=m_timeMs+500;
 	float x,y,z;
 	m_host->getPlayerPos(x,y,z);
 	x-=e.x; y-=e.y;
-	if (x*x+y*y>100.f*100.f) { e={}; return; }
+	const bool lost=m_host->isPlayerDead() || m_host->arrested(1) || m_host->getArea() ||
+	                x*x+y*y>100.f*100.f || m_timeMs-e.started>=180000;
+	if (lost || e.defeated>=e.wave) {
+		if (!lost && e.wave<3) {
+			++e.wave;
+			e.defeated=0;
+			e.phase=GangWar::Provoked;
+			e.lastContact=m_timeMs;
+			e.nextCheck=m_timeMs+3000;
+			return;
+		}
+		auto* zone=m_host->scriptZone(e.label);
+		if (!war.training && zone) {
+			if (!lost && !e.defending) zone->capture(e.gang);
+			if (lost && e.defending && zone->capturedFrom) {
+				zone->capturedFrom=0;
+				zone->gang[1]=0;
+				zone->gang[e.gang]=25;
+			}
+			war.defenseCheck=m_timeMs+180000;
+			m_host->refreshPopulation(false);
+			m_host->gangNotice(lost ? (e.defending ? "Territory lost" : "Gang war lost") :
+			                   (e.defending ? "Territory defended" : "Territory gained"));
+		}
+		e={};
+		return;
+	}
 	if (m_host->gangOpposition(e.gang,e.x,e.y)) {
+		if (e.phase!=GangWar::Fighting && !war.training)
+			m_host->gangNotice(e.wave==1 ? "Wave 1 / 3" : e.wave==2 ? "Wave 2 / 3" : "Final wave");
 		e.phase=GangWar::Fighting;
 		e.lastContact=m_timeMs;
-	} else if (m_timeMs-e.lastContact>=(e.phase==GangWar::Fighting ? 5000u : 12000u)) e={};
+	} else if (m_timeMs-e.lastContact>=(e.phase==GangWar::Fighting ? 5000u : 12000u)) {
+		// A missing path/model or a despawn cannot win or lose territory.
+		if (!war.training) m_host->gangNotice("Gang war ended");
+		e={};
+	}
 }
 
 // CARPARK1 runs one block per deck. Keep its generators separate from
@@ -2677,11 +2840,14 @@ void Vm::advanceEvents() {
 		}
 		if (e.pieceCount && m_rules.traffic.emergency && m_rules.pursuit(m_host->wantedLevel()) &&
 		    (int32_t)(m_timeMs-e.nextPiece) >= 0) {
-			e.nextPiece = m_timeMs+150;
-			for (int i = 0; i < e.pieceCount; ++i) {
-				const auto& p = e.pieces[i];
-				if (!p.contains(pos[0],pos[1])) continue;
-				if (m_host->setPiece(p)) e.nextPiece = m_timeMs+20000;
+			e.nextPiece=m_timeMs+150;
+			e.agePieces(m_timeMs);
+			for (int i=0;i<e.pieceCount;++i) {
+				auto& p=e.pieces[i];
+				if (p.cooldown || !p.contains(pos[0],pos[1]) ||
+				    !p.eligible(m_host->wantedLevel(),m_host->isPlayerInAnyCar())) continue;
+				if (!m_host->setPiece(p)) continue;
+				p.cooldown=40;
 				break;
 			}
 		}
@@ -5917,7 +6083,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			const int h = m_params[0].i;
 			if (op == 0x0825) m_host->spinRotor(h);
 			else if (h > 1 && op == 0x01C5) m_host->retainActor(h);
-			else if (h > 1) m_host->retireActor(h);
+			else if (h > 1) {
+				m_groups.detach(h);
+				cancelRun(h);
+				clearLook(h);
+				m_host->retireActor(h);
+			}
 		}
 		return 0;
 	case 0x06DB: // DELETE_ALL_TRAINS
@@ -6315,14 +6486,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		extras() = {m_params[0].i,m_params[1].i,m_params[2].i};
 		return 0;
-	case 0x0771: // CUSTOM_PLATE_DESIGN_FOR_NEXT_CAR
+	case 0x0771: // CUSTOM_PLATE_DESIGN_FOR_NEXT_CAR (DS dummy)
+		return skipOneParam(t, false) && skipOneParam(t, false) ? 0 : 2;
 	case 0x078A: // GET_TRAIN_CARRIAGE
 	case 0x08E6: { // SET_PLANE_UNDERCARRIAGE_UP
 		collectParams(t,2);
 		if (t.faulted) return 2;
 		const int h=m_params[0].i,n=m_params[1].i;
-		if (op == 0x0771) plates().setDesign(h,n);
-		else if (op == 0x078A) storeGlobalOrLocalInt(m_host ? m_host->carriage(h,n) : -1);
+		if (op == 0x078A) storeGlobalOrLocalInt(m_host ? m_host->carriage(h,n) : -1);
 		else if (m_host) m_host->landingGear(h,n != 0);
 		return 0;
 	}
@@ -6400,12 +6571,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		else m_host->heliFollow(m_params[0].i,m_params[1].i,m_params[2].i,m_params[3].f);
 		return 0;
 	case 0x0674: { // CUSTOM_PLATE_FOR_NEXT_CAR
-		collectParams(t, 1);
-		const int model = m_params[0].i;
-		char text[9];
-		readTextLabel(t, text, sizeof text);
-		if (!t.faulted) plates().set(model, text);
-		return 0;
+		// DS dummy. The model can be an array reference and the label
+		// can be a length-prefixed string. Neither operand is an output.
+		const bool model = skipOneParam(t, false);
+		if (!model) return 2;
+		const bool label = skipOneParam(t, false);
+		return label ? 0 : 2;
 	}
 	case 0x06D9: // DELETE_MISSION_TRAINS
 	case 0x06DA: // MARK_MISSION_TRAINS_AS_NO_LONGER_NEEDED
@@ -6619,7 +6790,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const float f = m_params[0].f;
 		const float scale = !(f > 0) ? 0 : f > 10 ? 10 : f;
-		if (op == 0x01EB) m_rules.carDensity = scale;
+		if (op == 0x01EB) m_rules.setCarDensity(scale);
 		else if (op == 0x03DE) m_rules.pedDensity = scale;
 		else m_rules.wanted = scale;
 		return 0;
@@ -7070,7 +7241,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			}
 			if (obj) {
 				auto& o=pool.slots[obj-pool.slots];
-				if (op==0x088D) { o.collision=value!=0; o.dirty=true; }
+				if (op==0x088D) m_host->setObjectCollision(int(&o-pool.slots)+1,value!=0);
 				else o.visible=value!=0;
 			}
 		}
@@ -7213,18 +7384,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x0560: // CREATE_RANDOM_CHAR_AS_DRIVER
 	case 0x0129: { // CREATE_CHAR_INSIDE_CAR
-		collectParams(t, op == 0x0560 ? 1 : 3);
-		const int car = m_params[0].i;
-		float x = 0, y = 0, z = 0;
-		int h = 0;
-		if (m_host && !m_host->driverOf(car) && m_host->getCarPos(car, x, y, z)) {
-			h = m_host->createChar(op == 0x0560 ? 4 : m_params[1].i, op == 0x0560 ? -1 : m_params[2].i, x, y, z);
-			if (h) {
-				m_host->taskEnterDriver(h, car, -1, true);
-				if (m_host->driverOf(car) != h) { m_host->deleteChar(h); h = 0; }
-			}
-		}
-		storeGlobalOrLocalInt(h);
+		const bool random = op == 0x0560;
+		collectParams(t, random ? 1 : 3);
+		if (t.faulted) return 2;
+		storeGlobalOrLocalInt(m_host ? m_host->createDriver(m_params[0].i, random ? 4 : m_params[1].i,
+		                                                   random ? -1 : m_params[2].i) : 0);
 		return 0;
 	}
 	case 0x01E9: // GET_NUMBER_OF_PASSENGERS
@@ -7819,6 +7983,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		                   op == 0x0677 || op == 0x0688 || op == 0x0673) ? 4 :
 		                  (op == 0x072B || op == 0x0635 || op == 0x05BB || op == 0x05CB || op == 0x05BF || op == 0x05C0 || op == 0x0655) ? 3 : 2;
 		collectParams(t, count);
+		if (t.faulted) return 2;
 		Task task{};
 		task.op = op;
 		for (int i = 1; i < count; ++i) task.args[i - 1] = m_params[i];
@@ -7891,9 +8056,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x05D6: // FLUSH_ROUTE
 	case 0x0754: { // FLUSH_PATROL_ROUTE
-		auto*& path=m_routes[op==0x0754];
-		releaseRoute(path);
-		path=nullptr;
+		flushRoute(t,op==0x0754);
 		return 0;
 	}
 	case 0x05D7: // EXTEND_ROUTE
@@ -7907,7 +8070,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			if (!t.faulted) readTextLabel(t,labels.block,sizeof labels.block);
 			if (t.faulted) return 2;
 		}
-		if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z)) extendRoute(p,op==0x0755 ? &labels : nullptr);
+		if (isfinite(p.x) && isfinite(p.y) && isfinite(p.z)) extendRoute(t,p,op==0x0755 ? &labels : nullptr);
 		return 0;
 	}
 	case 0x05D8: // TASK_FOLLOW_POINT_ROUTE
@@ -7916,7 +8079,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x07E7: { // TASK_DRIVE_POINT_ROUTE_ADVANCED
 		collectParams(t,op==0x07E7 ? 6 : 3);
 		if (t.faulted) return 2;
-		auto* path=m_routes[op==0x0817];
+		auto* path=routeBuilder(t,op==0x0817);
 		if (!path) return 0;
 		Task task{};
 		task.op=op;
@@ -7941,15 +8104,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0792: // CLEAR_CHAR_TASKS_IMMEDIATELY char
 		collectParams(t, 1);
 		if (t.faulted) return 2;
-		if (const int slot=speechSlot(m_params[0].i); slot>=0 && m_voices[slot].speechOp==0x05C1)
-			clearVoice(slot);
-		cancelRun(m_params[0].i);
-		clearLook(m_params[0].i);
-		if (m_params[0].i==1) endJetpack();
-		else if (m_host) {
-			if (auto* c=m_host->actorCombat(m_params[0].i)) c->jetpack=false;
-		}
-		if (m_host) m_host->taskClear(m_params[0].i);
+		clearActorTasks(m_params[0].i);
 		return 0;
 	case 0x0449: // IS_CHAR_SITTING_IN_ANY_CAR
 	case 0x00DF: // IS_CHAR_IN_ANY_CAR char
@@ -8104,7 +8259,13 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x036A: // WARP_CHAR_INTO_CAR char car
 		collectParams(t, 2);
-		if (m_host) m_host->taskEnterDriver(m_params[0].i, m_params[1].i, -1, true);
+		if (t.faulted) return 2;
+		if (m_host && m_host->canWarpDriver(m_params[0].i,m_params[1].i)) {
+			// WarpCharIntoCar flushes the old task before seating the driver.
+			const int actor=m_params[0].i, car=m_params[1].i;
+			clearActorTasks(actor);
+			m_host->taskEnterDriver(actor,car,-1,true);
+		}
 		return 0;
 	case 0x00E2: // GET_PAD_STATE
 		collectParams(t,2);
@@ -8504,13 +8665,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int actor=m_params[0].i, target=m_params[1].i;
 		bool seen=false;
-		float p[3];
 		if (op==0x0480) seen=m_host && m_host->seesDead(actor,target);
-		else if (m_host && actor!=target && m_host->actorVisible(target) &&
-		         world::visibleInArea(m_host->charArea(target),m_host->objectArea()) && m_host->getCharPos(target,p[0],p[1],p[2])) {
-			p[2]+=m_host->isCharDead(target) ? .25f : 1.2f;
-			seen=m_host->sees(actor,p,op==0x09ED);
-		}
+		else if (m_host) seen=m_host->spots(actor,target,op==0x09ED);
 		updateCompareFlag(t,seen);
 		return 0;
 	}
@@ -8645,7 +8801,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const auto* zones=m_host ? m_host->gangZones(count) : nullptr;
 		for (int i=0;i<count;++i) {
 			const auto* gang=zones[i].gang;
-			if (gang[1]>gang[0]+gang[2]) { ++held; ++total; }
+			if (zones[i].grove()) { ++held; ++total; }
 			else if (gang[0]!=gang[2]) ++total;
 		}
 		storeGlobalOrLocalInt(total ? 100*held/total : 0);
@@ -9193,7 +9349,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const auto victim = op < 0x051C ? Parent::Char : Parent::Car;
 		const auto attacker = (op & 1) ? Parent::Car : Parent::Char;
-		updateCompareFlag(t, damage.matches(victim, m_params[0].i, attacker, m_params[1].i));
+		// HasCharBeenDamagedByChar also accepts the actor's current vehicle.
+		updateCompareFlag(t, op == 0x051A ? damage.byChar(m_params[0].i,m_params[1].i,m_host)
+		                                  : damage.matches(victim,m_params[0].i,attacker,m_params[1].i));
 		return 0;
 	}
 	case 0x054E: // CLEAR_CHAR_LAST_DAMAGE_ENTITY
@@ -9398,7 +9556,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		if (auto* o = currentObject(m_params[0].i); o && !o->removal) {
 			o->removal = Object::RemovalMs;
-			o->collision = false;
+			m_host->setObjectCollision(m_params[0].i,false);
 			o->stealable = false;
 			o->dirty = true;
 		}
@@ -9763,7 +9921,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x01C4: // MARK_OBJECT_AS_NO_LONGER_NEEDED
 	case 0x01C7: { // DONT_REMOVE_OBJECT
 		collectParams(t, 1);
+		if (t.faulted) return 2;
 		if (auto* o = m_host ? m_host->objects.get(m_params[0].i) : nullptr) {
+			if (!o->released || op==0x01C7) o->unusedMs=0;
 			o->released = op == 0x01C4;
 			if (t.mapScript==Thread::Vending && o->released && o->model==-172) o->removal=Object::RemovalMs;
 			o->mission = false;
@@ -9843,8 +10003,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		case 0x0750: o->visible = value != 0; break;
 		case 0x0566: o->area = value; break;
 		case 0x0382:
-			o->collision = value != 0;
-			if (!o->collision) contacts::recent.forgetObject(m_params[0].i);
+			m_host->setObjectCollision(m_params[0].i,value!=0);
 			break;
 		case 0x0550: o->frozen = value != 0; break;
 		case 0x0905:
@@ -9917,7 +10076,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		gen.minDelay = clamp(m_params[10].i, 65535);
 		gen.maxDelay = clamp(m_params[11].i, 65535);
 		if (gen.maxDelay < gen.minDelay) gen.maxDelay = gen.minDelay;
-		if (op == 0x09E2) readTextLabel(t, gen.plate, sizeof gen.plate);
+		if (op == 0x09E2 && !skipOneParam(t, false)) return 2; // optional plate text
 		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(m_host ? m_host->createCarGenerator(gen) : 0);
 		return 0;
@@ -10370,7 +10529,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		auto& s = m_text.style;
 		const bool on = m_params[0].i != 0;
 		switch (op) {
-		case 0x033F: s.width = m_params[0].f; s.height = m_params[1].f; break;
+		case 0x033F: s.setScale(m_params[0].f, m_params[1].f); break;
 		case 0x0340: s.colour = {byte(m_params[0].i), byte(m_params[1].i), byte(m_params[2].i), byte(m_params[3].i)}; break;
 		case 0x0341: s.justify = on; break;
 		case 0x0342: s.centre = on; if (on) s.right = false; break;
@@ -10582,7 +10741,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		const int h=m_params[0].i;
 		const auto* o=currentObject(h);
 		updateCompareFlag(t,o && (op==0x095B ? o->uprooted :
-			(o->health && (o->area==13 || o->area==m_host->objectArea()) &&
+			(o->health && o->collision && !o->removal && (o->area==13 || o->area==m_host->objectArea()) &&
 			 (m_host->objectBlocked(h,*o) || m_host->areaOccupied(m_host->objectBox(*o),Sight::Objects|Sight::Buildings,o)))));
 		return 0;
 	}
@@ -11048,7 +11207,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int h=m_params[0].i;
 		const int event=m_host && m_host->doesCharExist(h) && !m_host->isCharDead(h) ? m_host->charEvent(h) : -1;
-		if (op == 0x074F) updateCompareFlag(t,event >= 0 && event == m_params[1].i);
+		if (op == 0x074F) updateCompareFlag(t,event >= 0 && (m_params[1].i == -1 || event == m_params[1].i));
 		else storeGlobalOrLocalInt(event);
 		return 0;
 	}
@@ -11269,14 +11428,13 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		auto& war=m_rules.war;
 		if (op==0x08B3) memcpy(war.trainingZone,label,sizeof label);
-		else if (*label && war.count<8) {
-			for (int i=0;i<war.count;++i) if (eqNoCase(label,war.allowed[i])) return 0;
-			memcpy(war.allowed[war.count++],label,sizeof label);
-		}
-		if (!war.permits(war.local.label)) war.local={};
+		else if (*label && m_host) war.allow(m_host->gangZoneIndex(label));
+		// Re-evaluate only when a restriction changes, never on every tick.
+		if (war.local.casualties && !gangZoneAllowed(war.local.label)) war.local={};
 		return 0;
 	}
 	case 0x090D: // CLEAR_SPECIFIC_ZONES_TO_TRIGGER_GANG_WAR
+		memset(m_rules.war.allowed,0,sizeof m_rules.war.allowed);
 		m_rules.war.count=0;
 		m_rules.war.trainingZone[0]=0;
 		return 0;
@@ -11292,7 +11450,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (op==0x08AC) m_rules.war.training=m_params[0].i!=0;
 		if (op==0x08EA) m_rules.war.random=m_params[0].i!=0;
 		if (op==0x0983) m_rules.war.only=m_params[0].i!=0;
-		if (op==0x0879) m_rules.gangWars=m_params[0].i!=0;
+		if (op==0x0879) enableGangWars(m_params[0].i!=0);
 		if (op==0x08A3) m_rules.missionGangWars=m_params[0].i!=0;
 		if ((op==0x0879 || op==0x08A3) && !canStartGangWar()) m_rules.war.local={};
 		if (op==0x096A) m_rules.policeHelis=m_params[0].i!=0;
@@ -11331,6 +11489,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		for (auto& r : m_responses) {
 			if (r.handle == handle && r.event == event && (clear || !r.task)) r = {};
 			if (!r.handle && !slot) slot = &r;
+		}
+		if (clear && event<96) {
+			for (auto& d:m_decisions)
+				if (d.handle==handle) d.cleared[event/32] |= 1u<<(event%32);
+			return 0;
 		}
 		if (!slot) return 0;
 		slot->handle = handle;
@@ -11377,6 +11540,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			handle = m_nextDecision;
 			const int profile=copy ? (src==-1 ? 8 : decisionProfile(src)) : src ? src+7 : 6;
 			d = {handle, reaction, group, (uint8_t)profile};
+			if (copy) for (const auto& original:m_decisions)
+				if (original.handle==src) memcpy(d.cleared,original.cleared,sizeof(d.cleared));
 			break;
 		}
 		storeGlobalOrLocalInt(handle);

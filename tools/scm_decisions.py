@@ -1,4 +1,4 @@
-"""Extract the decision rows consumed by the DS event scanner."""
+"""Extract weighted responses from the stock pedestrian decision files."""
 from pathlib import Path
 import sys
 
@@ -15,7 +15,7 @@ for name in profiles:
     count = 0
     for line in path.read_text(encoding="latin1").splitlines():
         fields = line.split(",")
-        if fields[0] not in {"9", "11", "12", "15", "31", "36"}:
+        if not fields[0].isdigit():
             continue
         for i in range(2, len(fields) - 1, 13):
             task = int(fields[i])
@@ -25,10 +25,10 @@ for name in profiles:
             modes = int(fields[i+5]) | (int(fields[i+6]) << 1)
             if not any(weights) or not modes:
                 continue
-            assert len(weights) == 4 and all(0 <= w <= 255 for w in weights)
+            assert len(weights) == 4 and all(0 <= w <= 65535 for w in weights)
             lines.append("\t{%d,%s,%d,{%s}}," % (task, fields[0], modes, ",".join(map(str, weights))))
             count += 1
     offsets.append(offsets[-1] + count)
-assert offsets[-1] < 256
-lines += ["};", "static constexpr uint8_t offsets[] = {" + ",".join(map(str, offsets)) + "};"]
+assert offsets[-1] < 65536
+lines += ["};", "static constexpr uint16_t offsets[] = {" + ",".join(map(str, offsets)) + "};"]
 Path("src/game/scm_decisions.inc").write_text("\n".join(lines) + "\n")

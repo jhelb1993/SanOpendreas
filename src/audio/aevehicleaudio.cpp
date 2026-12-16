@@ -315,6 +315,9 @@ void event(int h, Event ev, float x, float y, float z, float intensity) {
 	case EV_START_ENGINE:
 		play(e, BANK_VEHICLE_GEN, SND_GENERIC_START, x, y, z, ae::defaultVolume(AE_START_ENGINE), 1.0f, 2.0f, 0, -1, 0.05f);
 		break;
+	case EV_BODY_HIT:
+		play(e,BANK_COLLISIONS,SND_COL_SOLID_METAL,x,y,z,CRASH_VOL-12.f,1.f,1.5f,0,-1,.06f);
+		break;
 	case EV_CRASH: {
 		// CAECollisionAudioEntity::PlayOneShotCollisionSound (car vs anything):
 		// a colcarNN thump scaled by the impulse, metal on hard hits

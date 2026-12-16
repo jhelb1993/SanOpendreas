@@ -124,6 +124,16 @@ static void campaignGlobals() {
 	vm.setGlobalInt(0x664, 0);
 }
 
+// Hash only immutable bounds. Regional DPED packs may omit entire districts.
+static uint32_t zoneHash(const peddata::Zone* zones,int count) {
+	uint32_t hash=2166136261u;
+	for (int i=0;i<count;++i) {
+		const auto& z=zones[i];
+		for (int16_t edge:{z.x1,z.y1,z.x2,z.y2}) hash=(hash^uint16_t(edge))*16777619u;
+	}
+	return hash;
+}
+
 static bool saveToSlot(int slot) {
 	if (s_yolo) return false;
 	save::Progress p{};
@@ -131,6 +141,12 @@ static bool saveToSlot(int slot) {
 	const auto& events = scm_host::vm().events;
 	if (events.indexed) memcpy(p.jumps,events.done,sizeof p.jumps);
 	p.missionsPassed = s_passed;
+	p.gangWars=scm_host::vm().rules().gangWars;
+	int count=0;
+	const auto* zones=scm_host::host().gangZones(count);
+	p.zoneHash=zoneHash(zones,count);
+	for (int i=0;i<count && i<int(sizeof p.territory)*4;++i)
+		if (zones[i].grove()) p.territory[i/4]|=zones[i].capturedFrom<<(2*(i%4));
 	vigilante::saveProgress(p);
 	p.taxiFares = taxi::fares();
 	p.money = player::g.money;
@@ -211,6 +227,16 @@ static bool applyLoaded(const save::Progress& progress, bool applyPos) {
 		if (word.offset >= 8) vm.setGlobalInt(word.offset, word.value);
 	}
 	vm.restoreStoryRelationships();
+	vm.enableGangWars(progress.gangWars);
+	int count=0;
+	auto* zones=scm_host::host().gangZones(count);
+	if (progress.zoneHash==zoneHash(zones,count)) {
+		for (int i=0;i<count && i<int(sizeof progress.territory)*4;++i) {
+			const int owner=(progress.territory[i/4]>>(2*(i%4)))&3;
+			if (owner) zones[i].capture(owner==2 ? 2 : 0);
+		}
+		scm_host::host().refreshPopulation(false);
+	}
 	s_passed = progress.missionsPassed;
 	s_thread = -1;
 	s_car = s_ryder = 0;
@@ -325,6 +351,7 @@ void init() {
 	s_yolo = s_pendingYolo;
 	s_pendingYolo = false;
 	if (s_yolo) {
+		scm_host::vm().enableGangWars(true);
 		// Keep the normal Grove Street spawn. Do not read the story autosave.
 		player::g.money = 350;
 		target();

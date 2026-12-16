@@ -106,6 +106,7 @@ struct Object : ObjectPose {
 	float velocity[3], angular[3]; // metres and degrees per second
 	static constexpr uint16_t RemovalMs = 400;
 	uint16_t removal;
+	uint16_t unusedMs; // 01C4 grace period, independent of explicit fade-out
 	uint8_t hand; // 0 for ordinary attachments, 1 primary, 2 secondary
 	bool stealable, targetable;
 	EntityRules rules;
@@ -153,6 +154,7 @@ struct Object : ObjectPose {
 		return (unsigned)type <= Fall && cause == type + 1;
 	}
 	void impact(float speed) {
+		if (!collision || removal || !health) return;
 		if (record) collided = true;
 		if (breakable && speed > 5)
 			hit(speed >= 100 ? health : int(speed * 10), EntityRules::Collision, UnknownDamage, false);
@@ -205,11 +207,25 @@ struct ObjectPool {
 			if (o.parent == type && o.parentHandle == handle) o.detach();
 		}
 	}
+	bool unowned(int h) const {
+		const auto& o = slots[h-1];
+		if (!o.used || !o.released || o.mapOwner || o.parent != Parent::None) return false;
+		for (const auto& child : slots)
+			if (child.used && child.parent == Parent::Object && child.parentHandle == h) return false;
+		return true;
+	}
+	bool disposable(int h) const {
+		if (!unowned(h)) return false;
+		const auto& o=slots[h-1];
+		const int pair=o.detail ? o.detail : o.lod;
+		return !pair || unowned(pair);
+	}
 	int available() const {
 		int released = 0;
 		for (int i = 0; i < Capacity; ++i) {
 			if (!slots[i].used) return i+1;
-			if (slots[i].released) released = i+1;
+			if (disposable(i+1) && (!released || slots[i].unusedMs > slots[released-1].unusedMs))
+				released = i+1;
 		}
 		return released;
 	}

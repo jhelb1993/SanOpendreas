@@ -169,6 +169,11 @@ int main() {
 		                      !cutscene::active() && !entryexits::busy() && !missions::busy() &&
 		                      !scm_host::vm().tripBusy() && !scm_host::vm().fade().active() && video::canRepeatFrame();
 		const bool render = skip.draw(FrontEndMenuManager.m_frameSkip, gameplay, timing::vblanks());
+		if (!render) {
+			// Keep one-shot SCM sprites until a geometry frame can submit them.
+			auto& q = scriptsprites::commands;
+			for (int i = 0; i < q.count; ++i) q.draws[i].pending = q.draws[i].slot != 0;
+		}
 		u32 t = timing::ticks();
 		if (render) {
 			video::beginFrame();
@@ -288,7 +293,7 @@ int main() {
 		// DMA copies the dirty HUD regions to VRAM C during VBlank
 		t = timing::ticks();
 		hud::draw();
-		scriptsprites::service();
+		if (render) scriptsprites::service();
 		timing::setSection(timing::SEC_HUD, timing::usSince(t));
 		if (streamed) world::finishFrame();
 		timing::frameEnd(render);

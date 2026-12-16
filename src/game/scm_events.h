@@ -11,7 +11,17 @@ namespace scm {
 struct WorldEvents {
 	struct Piece {
 		int16_t xy[12];
-		uint8_t type;
+		// eSetPieceType. The eighth type also occurs in the stock MAIN.
+		enum : uint8_t { AlleySlow=1, Block, Intercept, Officer, Officers, BlockPair, InterceptPair, AlleyMedium };
+		uint8_t type, cooldown; // tenths of a second, occupies the former padding
+		bool foot() const { return type==Officer || type==Officers; }
+		int units() const { return type==Block || type==Intercept || type==Officer ? 1 : 2; }
+		bool eligible(int stars,bool driving) const {
+			if (stars<=0) return false;
+			if (foot()) return true;
+			if (type==AlleySlow || type==AlleyMedium) return !driving;
+			return driving && stars>=2;
+		}
 		bool contains(int x, int y) const {
 			return x >= xy[0] && y >= xy[1] && x <= xy[2] && y <= xy[3];
 		}
@@ -44,7 +54,15 @@ struct WorldEvents {
 	uint8_t done[10]{};
 	int jumping = -1, vehicle = -1;
 	bool reached = false;
-	uint32_t started = 0, nextPiece = 0, nextBrain = 0;
+	uint32_t started = 0, nextPiece = 0, nextBrain = 0, pieceClock = 0;
+	void agePieces(uint32_t now) {
+		const uint32_t ticks=(now-pieceClock)/100;
+		pieceClock+=ticks*100;
+		for (int i=0;i<pieceCount;++i) {
+			auto& t=pieces[i].cooldown;
+			t=ticks>=t ? 0 : t-ticks;
+		}
+	}
 	int brainThread = -1, owner = 0, script = -1;
 	int pairThread = -1, pairOwner = 0;
 	int parkingLevel=-1, customer=0;
@@ -53,6 +71,8 @@ struct WorldEvents {
 
 	void reset() {
 		pieceCount = indexed ? 209 : 0;
+		pieceClock=0;
+		for (int i=0;i<pieceCount;++i) pieces[i].cooldown=0;
 		jumpCount = indexed ? 70 : 0;
 		brainCount = indexed ? 40 : 0;
 		nameCount = indexed ? 22 : 0;
@@ -93,6 +113,7 @@ struct WorldEvents {
 			auto& p = pieces[pieceCount++];
 			memcpy(p.xy,q,sizeof p.xy);
 			p.type = value;
+			p.cooldown=0;
 		}
 		return true;
 	}

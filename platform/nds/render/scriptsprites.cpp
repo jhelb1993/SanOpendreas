@@ -35,7 +35,9 @@ static void drop(Slot& s) {
 }
 
 void service() {
-	if (!bytes && !commands.count && !staged) return;
+	if (!bytes && !commands.count && !staged && !commands.dirty) return;
+	commands.dirty = false;
+	int preload = -1;
 	for (int i = 0; i < scm::SpriteCommands::Slots; ++i) {
 		auto& s = slots[i];
 		auto& b = commands.bindings[i];
@@ -49,6 +51,10 @@ void service() {
 				s.retry = 0;
 			}
 		}
+		if (b.preload) {
+			commands.dirty = true;
+			if (!b.changed && !s.retry && preload < 0) preload = i;
+		}
 		s.used = s.drawn;
 		s.drawn = false;
 	}
@@ -61,8 +67,14 @@ void service() {
 		if (next < 0 && !s.texture && !s.retry && !commands.bindings[idx].changed)
 			next = idx;
 	}
-	if (staged || next < 0) return;
-	const auto& b = commands.bindings[next];
+	// LOAD_SPRITE warms idle slots, but must never evict an active HUD
+	// texture. A visible DRAW_SPRITE always wins the next read.
+	if (staged) return;
+	const bool demand = next >= 0;
+	if (!demand) next = preload;
+	if (next < 0) return;
+	auto& b = commands.bindings[next];
+	b.preload = false;
 	char path[48];
 	snprintf(path, sizeof path, "game:/models/txd/%s.txd", b.dictionary);
 	TxdFile file;
@@ -70,6 +82,7 @@ void service() {
 	if (!staged) { slots[next].retry = 60; return; }
 	pending = next;
 	const unsigned size = staged->texelBytes + 2 * staged->numColors + 16;
+	if (!demand && bytes + size > Budget) { discard(); return; }
 	for (auto& s : slots) {
 		if (bytes + size <= Budget) break;
 		if (s.texture && !s.needed && !s.used) drop(s);
@@ -90,7 +103,7 @@ void vblank() {
 
 static void layer(bool before) {
 	for (int i = 0; i < commands.count; ++i) {
-		const auto& d = commands.draws[i];
+		auto& d = commands.draws[i];
 		if (d.beforeFade != before) continue;
 		const float w = d.width * .5f, h = d.height * .5f;
 		const sprite::Rect r{d.x-w, d.y-h, d.x+w, d.y+h};
@@ -102,7 +115,11 @@ static void layer(bool before) {
 		if (!d.slot) sprite::rect(r, {c.r, c.g, c.b});
 		else {
 			auto& s = slots[d.slot-1];
-			if (!s.texture || commands.bindings[d.slot-1].changed) continue;
+			if (!s.texture || commands.bindings[d.slot-1].changed) {
+				d.pending = !s.retry;
+				continue;
+			}
+			d.pending = false;
 			if (d.angle) sprite::drawRotated(s.texture,r,{c.r,c.g,c.b},d.angle);
 			else sprite::draw(s.texture, r, {c.r, c.g, c.b});
 			s.drawn = true;

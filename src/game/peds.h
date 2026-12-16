@@ -27,6 +27,9 @@ namespace scm { struct FireRegion; struct Attitudes; enum class Reaction : uint8
 namespace veh { struct Vehicle; }
 
 namespace peds {
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+unsigned debugCrime();
+#endif
 bool inDrivingLane(const veh::Vehicle& car);
 
 constexpr int MAX = 12;   // mem::budget::MAX_PEDS
@@ -95,6 +98,10 @@ int findLockTarget(float x, float y, float z, float heading, bool fists,
 bool pushPlayer(float& x, float& y, float z, float r);
 // CWanted::WorkOutPolicePresence: a live cop within r m.
 void deployOfficer(float x, float y, float z);
+bool patientNear(float x,float y,float z,float radius,float* pos);
+void requestResponder(int vehicleModel);
+bool deployResponder(int vehicleModel,float x,float y,float z,float tx,float ty);
+bool dispatchOfficer(float x,float y,float tx,float ty);
 bool copNear(float x, float y, float r);
 
 // --- debug ---
@@ -106,7 +113,7 @@ void clearAmbientSphere(const scm::FireRegion& region);
 void clearAmbientArea(const float* lo, const float* hi);
 void removeScriptPed(int idx, bool releaseOnly = false);
 constexpr int DRIVER_SEAT = 3; // internal, outside the three SCM passenger indices
-enum class PassengerStage : uint8_t { None, Walk, Open, GetIn, CloseIn, Seated, GetOut, CloseOut };
+enum class PassengerStage : uint8_t { None, Walk, Open, GetIn, CloseIn, Seated, GetOut, CloseOut, Shuffle };
 PassengerStage stepPassenger(int idx, int vehicle, int seat, PassengerStage stage, int dt, int mode = 0);
 void setScriptPassenger(int idx, int vehicle, int seat);
 int spawnReadyScriptPed(int modelId, float x, float y, float z);
@@ -118,16 +125,18 @@ void setScriptPedHealth(int idx, float hp);
 void setScriptPedWeapon(int idx, int weaponType);
 scriptanim::Track* scriptTrack(int idx);
 void stopScriptFace(int idx);
+void rollFromCar(int idx,const veh::Vehicle& car,bool left);
 void scriptRecover(int idx, int op, bool front, int ticks);
 int recoveryTask(int idx);
 void scriptJump(int idx);
 bool jumping(int idx);
 bool inAir(int idx);
 void scriptDie(int idx, bool immediate);
-void setHeadYaw(int idx, int16_t yaw);
+void setHeadAngles(int idx, int16_t yaw, int16_t pitch);
 bool playScriptAnimation(int idx, const scm::Animation& request);
 void setScriptAnimGroup(int idx, int group);
 bool freePopulationModel();
+void refreshAcquaintances(int idx);
 void bindScriptActor(int idx, int type, const scm::Attitudes* attitudes, scm::ActorState* state, bool recruited = false);
 void setScriptArea(int idx, int area);
 void setGroupArea(int idx, int area, float x, float y, float z);
@@ -137,11 +146,12 @@ int nearbyRecruit();
 void setScannerMask(int idx, uint8_t blocked);
 void setScriptRules(int idx, scm::EntityRules rules);
 int scriptEvent(int idx);
+void hearFootstep(float radius);
 void setScriptReaction(int idx, int decision, scm::Reaction reaction);
 void setScriptPedGoal(int idx, float x, float y, float z, int mode, bool path, float radius = .4f);
 void freezeScriptPed(int idx, bool frozen);
 void mountScriptPed(int idx, bool attached);
-void scriptFlee(int idx, float x, float y);
+void scriptFlee(int idx, float x, float y, bool smart);
 void holdScriptPosition(int idx, bool hold);
 void setScriptMoney(int idx, uint16_t amount);
 void setScriptStay(int idx, bool stay);
@@ -151,7 +161,9 @@ float scriptLift(int idx);
 void scriptVelocity(int idx,float* out);
 void setScriptVelocity(int idx,const float* velocity);
 bool scriptStopped(int idx);
+bool prepareEscapeAim(int idx);
 bool playingClip(int idx, const char* name);
+float clipPhase(int idx, const char* name);
 bool scriptWandering(int idx);
 bool scriptAttacking(int idx);
 bool scriptWalking(int idx);
@@ -164,8 +176,12 @@ void clearScriptPedTasks(int idx, int ticks = 300);
 extern unsigned draggedDraws;
 #endif
 // Ambient traffic needs a new pedestrian. Scripted drivers keep their actor.
-void carjackEject(const veh::Vehicle& car, bool low, bool isCop);
+void carjackEject(const veh::Vehicle& car, bool low, bool isCop, bool byPlayer);
 void pullFromSeat(int idx, const veh::Vehicle& car, bool low);
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPAIRTEST)
+bool debugEncounter(bool start);
+unsigned debugFriends(int stealth);
+#endif
 void removeAll();
 void suspendForCutscene();
 void suspendForShop();

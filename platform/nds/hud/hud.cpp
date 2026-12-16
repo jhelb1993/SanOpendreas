@@ -46,6 +46,12 @@ void asmTest(int f);
 #include "game/entryexits.h"
 #include "platform/save.h"
 #include "game/vehicle.h"
+#ifdef GTASADS_SCMSERVICETEST
+namespace veh { void serviceTest(unsigned); }
+#endif
+#ifdef GTASADS_SCMTURFTEST
+namespace peds { int debugWave(); }
+#endif
 #include "game/vehiclemodel.h"
 #include "platform/video.h"
 #include "render/renderer.h"
@@ -284,8 +290,7 @@ static void drawGameHud() {
 		if (!source || !*source || !strcmp(source, "MISSING")) continue;
 		if (title && !strncmp(line.key, "LOAD_", 5)) {
 			line.y = 220.f + (line.y - 200.f) * 2.f;
-			line.style.width *= 1.5f;
-			line.style.height *= 1.25f;
+			line.style.setScale(line.style.width * 1.5f, line.style.height * 1.25f);
 		}
 		hudfont::printScript(line, source, vm.fade().alpha);
 		restore = true;
@@ -1393,6 +1398,51 @@ static void scmCauseTest(int frame) {
 	float x, y, z;
 	if (h.getCarPos(car, x, y, z)) {
 		const float a[] = {x - 2, y, z}, b[] = {x + 2, y, z};
+		using R = scm::EntityRules;
+		h.setCarRules(car, R::Proofs, R::Bullet | R::Melee | R::Explosion | R::Fire);
+		const int hp = h.getCarHealth(car);
+		veh::bulletHit(a, b, 20, player::WEAPON_PISTOL);
+		veh::bulletHit(a, b, 20, player::WEAPON_UNARMED);
+		veh::explosion(x, y, z, 2.f, 1.f);
+		fprintf(f, "protected=%d ", hp == h.getCarHealth(car));
+		h.setCarHealth(car, 200);
+		fprintf(f, "fireproof=%d ", !h.carInfo(car).burning);
+		h.setCarRules(car, R::Proofs, R::Bullet);
+		fprintf(f, "burning=%d ", h.carInfo(car).burning);
+		h.setCarHealth(car, hp);
+		veh::bulletHit(a, b, 20, player::WEAPON_UNARMED);
+		fprintf(f, "melee=%d\n", h.getCarHealth(car) < hp);
+		h.fixCar(car);
+		h.setCarHeading(car,0);
+		h.setCarLock(car,scm::CarAccess::Unlocked);
+		h.setCarRules(car,R::Proofs,0);
+		auto punch=[&]() {
+			return peds::meleeHit(x-1.6f,y,z-.85f,-1.5707963f,1.35f,player::WEAPON_UNARMED,0,0);
+		};
+		damage.remove(Parent::Car,car);
+		h.setCarRules(car,R::Invulnerable,R::Invulnerable);
+		const bool contact=punch();
+		const bool denied=h.getCarHealth(car)==1000 && !damage.matchesCause(Parent::Car,car,0);
+		h.setCarRules(car,R::Invulnerable|R::OnlyPlayer|R::HideDamage,R::OnlyPlayer|R::HideDamage);
+		veh::explosion(x,y,z,2.f,1.f,false);
+		const bool playerOnly=h.getCarHealth(car)==1000 && !damage.matchesCause(Parent::Car,car,scm::Blast);
+		for (int i=0;i<5;++i) punch();
+		const bool hidden=h.getCarHealth(car)<1000 && !h.carVisiblyDamaged(car);
+		const bool fist=damage.matchesCause(Parent::Car,car,0) && damage.matchesCause(Parent::Car,car,scm::AnyMelee) &&
+		                damage.matchesCause(Parent::Car,car,scm::AnyWeapon) && damage.matches(Parent::Car,car,Parent::Char,1);
+		h.setCarRules(car,R::HideDamage,0);
+		punch();
+		const bool fresh=!h.carVisiblyDamaged(car);
+		for (int i=0;i<4;++i) punch();
+		const bool panel=h.carVisiblyDamaged(car);
+		h.setCarRules(car,R::HideDamage,R::HideDamage);
+		const bool preserved=h.carVisiblyDamaged(car);
+		h.fixCar(car);
+		h.changeCarPart(car,false,2,scm::PartAction::Remove,false);
+		const bool noDebris=!h.carVisiblyDamaged(car);
+		fprintf(f,"contact=%d denied=%d only=%d hidden=%d fist=%d fresh=%d panel=%d preserved=%d parts=%d\n",
+		        contact,denied,playerOnly,hidden,fist,fresh,panel,preserved,noDebris);
+		h.setCarRules(car,R::OnlyPlayer|R::HideDamage,0);
 		veh::bulletHit(a, b, 20, player::WEAPON_PISTOL);
 		player::takeDamage(1.f, -1, player::WEAPON_UNARMED);
 		fprintf(f, "hp=%d type=%d source=%d unarmed=%d\n", h.getCarHealth(car),
@@ -1414,6 +1464,9 @@ static void scmSeatsTest(int frame) {
 	auto& h=scm_host::host();
 	const auto& g=player::g;
 	static int car,actor,capacity,reserved,seated,moved,exiting,freeAfter;
+	static int other,driver;
+	static bool sliding,locked,swapped,bailout,recovered,flee,ran;
+	static float sx,sy;
 	if (frame==1) cutscene::stop();
 	if (frame==25) car=h.createCar(492,g.x+4,g.y,g.z+1);
 	if (frame==60) {
@@ -1425,18 +1478,57 @@ static void scmSeatsTest(int frame) {
 		h.warpPassenger(actor,car,1);
 		seated=h.seatOccupant(car,1)==actor && h.passengerCount(car)==1;
 		h.shuffleSeat(actor,car);
+		sliding=h.shuffling(actor) && !h.seatFree(car,1) && !h.seatFree(car,2);
+		other=h.createChar(4,-1,g.x+2,g.y,g.z);
+		h.warpPassenger(other,car,2);
+		locked=!h.carUsing(other);
+	}
+	if (frame==90) {
 		moved=h.seatFree(car,1) && h.seatOccupant(car,2)==actor && h.passengerCount(car)==1;
-	}
-	if (frame==63) {
+		h.warpPassenger(other,car,1);
 		h.everyoneLeave(car);
-		exiting=h.passengerBusy(actor) && !h.seatFree(car,2);
+		exiting=h.passengerBusy(actor) && h.passengerBusy(other) && !h.seatFree(car,2);
 	}
-	if (frame!=120) return;
-	freeAfter=h.seatFree(car,2) && !h.passengerCount(car) && !h.carUsing(actor);
+	if (frame==180) {
+		freeAfter=h.seatFree(car,2) && !h.passengerCount(car) && !h.carUsing(actor) && !h.carUsing(other);
+		h.taskEnterDriver(other,car,-1,true);
+		float x,y,z;
+		h.getCarPos(car,x,y,z);
+		h.setCharPos(actor,x-2,y,g.z);
+		h.boardCar(actor,car,9000,-2,6);
+	}
+	if (frame==300) {
+		driver=h.driverOf(car);
+		swapped=driver==actor && !h.carUsing(other);
+		const int id=h.occupiedVehicleSlot(actor);
+		if (auto* v=veh::get(id)) {
+			v->speedFwd=.2f;
+			v->moveSpeed[1]=.2f;
+			h.taskBailout(actor,car);
+			bailout=!h.carUsing(actor) && h.recoveryTask(actor)==0x0622;
+		}
+	}
+	// The left rollout and get-up alone span 180 animation ticks. Poll the
+	// actual task so the next warp cannot interrupt a successful recovery.
+	static int recoveryFrame;
+	if (frame>300 && !recoveryFrame && bailout && !h.recoveryTask(actor)) recoveryFrame=frame;
+	if (frame==535) {
+		recovered=recoveryFrame>300 && h.doesCharExist(actor) && !h.isCharDead(actor);
+		h.warpPassenger(actor,car,0);
+		float z;
+		h.getCarPos(car,sx,sy,z);
+		h.leaveAndFlee(actor,car,sx,sy+12,g.z);
+		flee=h.walkActive(actor,0x05CF) && h.passengerBusy(actor);
+	}
+	if (frame!=680) return;
+	float px,py,pz;
+	ran=h.getCharPos(actor,px,py,pz) && !h.carUsing(actor) && py>sy+2;
 	auto* f=fopen("fat:/scmseats.txt","w");
 	if (!f) return;
 	fprintf(f,"car=%d actor=%d capacity=%d reserved=%d seated=%d moved=%d exiting=%d free=%d heap=%d\n",
 	        car,actor,capacity,reserved,seated,moved,exiting,freeAfter,mem::check());
+	fprintf(f,"slide=%d locked=%d swapped=%d driver=%d bailout=%d recovered=%d flee=%d ran=%d recoveryFrame=%d\n",
+	        sliding,locked,swapped,driver,bailout,recovered,flee,ran,recoveryFrame);
 	fclose(f);
 }
 #endif
@@ -1986,10 +2078,60 @@ static void scmIplTest(int frame) {
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
 static void scmEventTest(int frame) {
 	if (frame == 1) cutscene::stop();
-	if (frame != 120) return;
 	auto& e = scm_host::vm().events;
+	using P=scm::WorldEvents::Piece;
+	static int patrols,assigned;
+	static float start[veh::MAX][2];
+	static bool quiet,pair,foot;
+	static unsigned crime,detention;
+	if (frame==72) crime=peds::debugCrime();
+	if (frame==75) detention=scm_host::debugDetention();
+	auto& h=scm_host::host();
+	const auto& g=player::g;
+	if (frame==80) {
+		P p{};
+		p.type=P::AlleyMedium;
+		for (int i=0;i<2;++i) {
+			float road[4];
+			if (!veh::closestRoad(g.x+(i ? 25 : -25),g.y,g.z,1,road)) continue;
+			auto* a=p.xy+4+4*i;
+			a[0]=scm::WorldEvents::fixed(road[0]); a[1]=scm::WorldEvents::fixed(road[1]);
+			a[2]=scm::WorldEvents::fixed(g.x); a[3]=scm::WorldEvents::fixed(g.y);
+		}
+		player::setWantedLevel(0);
+		quiet=!h.setPiece(p);
+		player::setWantedLevel(2);
+		pair=h.setPiece(p);
+		for (int i=0;i<veh::MAX;++i) {
+			const auto* v=veh::get(i);
+			if (!v || !v->policePursuit) continue;
+			++patrols;
+			assigned|=1<<i;
+			start[i][0]=v->pos[0]; start[i][1]=v->pos[1];
+		}
+	}
+	if (frame>=90 && frame<145 && !foot && !(frame%6)) {
+		P p{};
+		p.type=P::Officers;
+		for (int i=0;i<2;++i) {
+			auto* a=p.xy+4+4*i;
+			a[0]=scm::WorldEvents::fixed(g.x+(i ? 18 : -18)); a[1]=scm::WorldEvents::fixed(g.y);
+			a[2]=scm::WorldEvents::fixed(g.x); a[3]=scm::WorldEvents::fixed(g.y);
+		}
+		foot=h.setPiece(p);
+	}
+	if (frame!=150) return;
 	auto* f = fopen("fat:/scmevent.txt", "w");
 	if (!f) return;
+	int moved=0;
+	for (int i=0;i<veh::MAX;++i) {
+		const auto* v=veh::get(i);
+		if (!(assigned&(1<<i)) || !v || !v->policePursuit) continue;
+		const float dx=v->pos[0]-start[i][0],dy=v->pos[1]-start[i][1];
+		if (dx*dx+dy*dy>1.f) ++moved;
+	}
+	fprintf(f,"crime=%u detention=%u\n",crime,detention);
+	fprintf(f,"quiet=%d pair=%d patrols=%d moved=%d foot=%d stars=%d\n",quiet,pair,patrols,moved,foot,g.wantedLevel);
 	const auto& jump = e.jumps[0];
 	int pos[3] = {jump.xyz[0],jump.xyz[1],jump.xyz[2]};
 	e.updateJump(1,true,pos,10);
@@ -2139,7 +2281,7 @@ static void scmRadarTest(int frame) {
 			const int id = h.addBlipForCoord(p.x + (i%11-5)*12, p.y + (i/11-2)*18, p.z, 0);
 			if (i == 0) first = id;
 			if (id) ++count;
-			r.scale(id, 1);
+			r.scale(id, i == 0 ? 9 : 1 + i % 4);
 			r.appearance(id, 2);
 		}
 		pickup = h.createPickup(1240, 1, p.x + 12, p.y + 35, p.z, 0);
@@ -2196,7 +2338,7 @@ static void scmBatchTest(int frame) {
 		scm::CarGenerator g{};
 		g.x = p.x + 9; g.y = p.y; g.z = p.z;
 		g.modelId = 492; g.forceSpawn = true;
-		memcpy(g.plate, "OWN TEST", sizeof g.plate);
+		g.prim = 11; g.sec = 21;
 		handle = h.createCarGenerator(g);
 		h.setGeneratorOwned(handle, true);
 		h.switchCarGenerator(handle, 1);
@@ -2222,7 +2364,7 @@ static void scmBatchTest(int frame) {
 			h.switchCarSiren(car, false);
 			fprintf(f, "siren=%d,%d\n", on, v->siren);
 		}
-		if (strcmp(v->plate, "OWN TEST")) continue;
+		if (v->modelId != 492 || v->colPrim != 11 || v->colSec != 21 || v->npcDriver) continue;
 		if (cop >= 0) peds::setScriptPedPos(cop, v->pos[0] + 2, v->pos[1], v->pos[2]);
 		player::setWantedLevel(0);
 		veh::setDriver(i, true);
@@ -2257,8 +2399,6 @@ static void scmGenTest(int frame) {
 		g.modelId = 492; g.prim = 11; g.sec = 21;
 		g.lockChance = 100; g.forceSpawn = true;
 		g.minDelay = g.maxDelay = 1000;
-		memcpy(g.plate, "PARK 123", sizeof g.plate);
-		scm_host::vm().plates().set(492, "NEXT");
 		const int handle = h.createCarGenerator(g);
 		h.switchCarGenerator(handle, 2);
 		if (auto* f = fopen("fat:/scmgen.txt", "w")) {
@@ -2268,19 +2408,18 @@ static void scmGenTest(int frame) {
 	}
 	for (int i = 0; i < veh::MAX; ++i) {
 		const auto* v = veh::get(i);
-		if (!v || strcmp(v->plate, "PARK 123")) continue;
+		if (!v || v->modelId != 492 || !v->generatedUnowned || v->npcDriver) continue;
 		++seen;
 		if (auto* f = fopen("fat:/scmgen.txt", "a")) {
-			fprintf(f, "vb=%lu spawn=%d plate=[%s] colours=%d,%d lock=%d\n",
-			        (unsigned long)timing::vblanks(), seen, v->plate, v->colPrim, v->colSec, v->access.lock);
+			fprintf(f, "vb=%lu spawn=%d colours=%d,%d lock=%d\n",
+			        (unsigned long)timing::vblanks(), seen, v->colPrim, v->colSec, v->access.lock);
 			fclose(f);
 		}
 		veh::remove(i);
 	}
 	if (frame == 180) {
-		auto* v = veh::get(veh::spawn(vehdata::findModel(492), player::g.x + 9, player::g.y, player::g.z, 0));
 		if (auto* f = fopen("fat:/scmgen.txt", "a")) {
-			fprintf(f, "total=%d next=[%s] heap=%d\n", seen, v ? v->plate : "failed", mem::check());
+			fprintf(f, "total=%d heap=%d\n", seen, mem::check());
 			fclose(f);
 		}
 	}
@@ -2293,18 +2432,10 @@ static void scmRailTest(int frame) {
 	if (frame == 1) { cutscene::stop(); vm.setRandomTrains(false); }
 	if (frame == 30) {
 		player::teleport(2563.5f, 2264.6f, 2.6f, 0);
-		vm.plates().set(492, "DS 12345");
-		const int model = vehdata::findModel(492);
-		auto* a = veh::get(veh::spawn(model, player::g.x + 4, player::g.y, player::g.z, 0));
-		auto* b = veh::get(veh::spawn(model, player::g.x - 4, player::g.y, player::g.z, 0));
-		if (auto* f = fopen("fat:/scmrail.txt", "w")) {
-			fprintf(f, "first=[%s] second=[%s]\n", a ? a->plate : "failed", b ? b->plate : "failed");
-			fclose(f);
-		}
 	}
 	if (frame == 100) vm.setRandomTrains(true);
 	if (frame < 40 || frame > 240 || frame % 20) return;
-	if (auto* f = fopen("fat:/scmrail.txt", "a")) {
+	if (auto* f = fopen("fat:/scmrail.txt", frame == 40 ? "w" : "a")) {
 		int trains = 0;
 		float speed = 0;
 		for (int i = 0; i < veh::MAX; ++i) {
@@ -2397,6 +2528,41 @@ static void scmStuckTest(int frame) {
 	fprintf(f, "upright=%d stopped=%d reset=%d driver=%d heap=%d\n", v->up[2] > .99f,
 	        h.getCarSpeed(car) == 0.f, !check.stuck() && !check.onRoof(), player::driving(), mem::check());
 	fclose(f);
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMNPCSTATTEST)
+static void scmNpcStatTest(int frame) {
+	if (frame==1) cutscene::stop();
+	static int actor,car;
+	auto& h=scm_host::host();
+	if (frame==35) {
+		const auto& g=player::g;
+		actor=h.createChar(4,7,g.x+2,g.y,g.z);
+		car=h.createCar(492,g.x,g.y+6,g.z+1);
+		h.taskStay(actor,true);
+	}
+	if (frame!=105) return;
+	auto* f=fopen("fat:/npcstat.txt","w");
+	if (!f) return;
+	const int before=h.getCharHealth(actor);
+	h.setMaxHealth(actor,250);
+	const int raised=h.getCharHealth(actor);
+	h.setCharHealth(actor,300);
+	const int capped=h.getCharHealth(actor);
+	h.setMaxHealth(actor,80);
+	const int lowered=h.getCharHealth(actor);
+	auto& history=scm_host::vm().damage;
+	using scm::Parent;
+	history.record(Parent::Char,actor,Parent::Car,car);
+	const bool outside=history.byChar(actor,1,&h);
+	h.warpPlayerIntoCar(car);
+	const bool inside=history.byChar(actor,1,&h);
+	h.deleteCar(car);
+	fprintf(f,"hp=%d,%d,%d,%d vehicle=%d,%d,%d heap=%d\n",before,raised,capped,lowered,
+	        outside,inside,history.byChar(actor,1,&h),mem::check());
+	fclose(f);
+	h.deleteChar(actor);
 }
 #endif
 
@@ -2590,6 +2756,44 @@ static void scmRoadTest(int frame) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMDUCKTEST)
+static void scmDuckTest(int frame) {
+	if (frame == 1) cutscene::stop();
+	static int actor, other;
+	auto& h = scm_host::host();
+	using A = scm::Attitudes;
+	if (frame == 35) {
+		actor = h.createChar(4, 7, player::g.x + 2, player::g.y, player::g.z);
+		other = h.createChar(25, 7, player::g.x + 5, player::g.y, player::g.z);
+	}
+	if (frame != 80 && frame != 94 && frame != 115) return;
+	auto* f = fopen("fat:/scmduck.txt", frame == 80 ? "w" : "a");
+	if (!f) return;
+	for (int i=0; i<peds::MAX; ++i) {
+		peds::Info q{};
+		if (peds::info(i,q) && q.modelId==7)
+			fprintf(f,"fr=%d i=%d task=%d target=%d pos=%d,%d,%d\n",frame,i,q.task,q.target,int(q.x),int(q.y),int(q.z));
+	}
+	if (frame == 80) {
+		h.taskWalk(actor, player::g.x + 2, player::g.y + 5, player::g.z, 4, 0x05D3, -1);
+		h.toggleDuck(actor, true);
+		fprintf(f, "actors=%d,%d duck=%d walking=%d\n", actor, other, h.ducking(actor), h.walkActive(actor, 0x05D3));
+	} else if (frame == 94) {
+		fprintf(f, "movingClip=%d duck=%d\n", int(h.animationCommand(actor, 0x0611, "GunCrouchFwd", 0)), h.ducking(actor));
+		h.taskClear(actor);
+		h.changeAttitude(actor, A::Hate, 25, false);
+	} else {
+		fprintf(f, "cleared=%d attack=%d\n", !h.ducking(actor), h.walkActive(actor, 0x05E2));
+		h.changeAttitude(actor, A::Like, 25, false);
+		fprintf(f, "peace=%d\n", !h.walkActive(actor, 0x05E2));
+		h.taskKillChar(actor, 1);
+		h.changeAttitude(actor, A::Respect, 0, false);
+		fprintf(f, "explicit=%d heapok=%d\n", h.walkActive(actor, 0x05E2), mem::check());
+	}
+	fclose(f);
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLOCKTEST)
 static void scmLockTest(int frame) {
 	if (frame == 1) cutscene::stop();
@@ -2605,6 +2809,13 @@ static void scmLockTest(int frame) {
 	if (frame == 85) {
 		h.openCarDoor(car, 2);
 		h.setCarLock(car, 6);
+		fprintf(f, "forceShut=%d closed=%d\n", h.carLock(car), h.carDoorInfo(car, 2).ratio == 0);
+		h.openCarDoor(car, 2);
+		h.setCarLock(car, 7);
+		const int driver = h.createDriver(car, 4, 7);
+		const int duplicate = h.createDriver(car, 4, 7);
+		fprintf(f, "driver=%d seated=%d duplicate=%d\n", driver, h.driverOf(car), duplicate);
+		h.deleteChar(driver);
 		h.taskEnterDriver(1, car, 5000, false);
 		h.taskEnterPassenger(actor, car, 5000, 0);
 		fprintf(f, "car=%d actor=%d lock=%d closed=%d player=%d npc=%d\n", car, actor, h.carLock(car),
@@ -2622,6 +2833,7 @@ static void scmLockTest(int frame) {
 		if (frame == 86) h.forceCarLights(car, 1);
 		if (frame == 87) h.forceCarLights(car, 0);
 		if (frame == 88) h.setCarLights(car, false);
+		if (frame == 89) fprintf(f, "lockDone=%d\n", mem::check());
 	}
 	fclose(f);
 }
@@ -3020,6 +3232,71 @@ static void scmActionTest(int frame) {
 		        host.getCharHealth(actor), mem::check());
 		fclose(f);
 		last = state;
+	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPAIRTEST)
+static void scmPairTest(int frame) {
+	if (frame==1) cutscene::stop();
+	if (frame<55 || frame>450) return;
+	auto& h=scm_host::host();
+	auto& vm=scm_host::vm();
+	static int a,b;
+	static bool front,behind,first,second,paired,stopped,wander;
+	static float x,y;
+	if (frame==55) {
+		const auto& g=player::g;
+		a=h.createChar(4,-1,g.x+1.5f,g.y,g.z);
+		b=h.createChar(4,-1,g.x+1.5f,g.y+1.1f,g.z);
+		h.setCharHeading(a,0);
+		front=h.spots(a,b,true);
+		h.setCharHeading(a,180);
+		behind=h.spots(a,b,false) && !h.spots(a,b,true);
+		static uint8_t code[128];
+		unsigned n=0;
+		auto word=[&](int v) { code[n++]=v; code[n++]=v>>8; };
+		auto number=[&](int v) { code[n++]=scm::PARAM_INT16; word(v); };
+		word(0x060A); number(4); code[n++]=scm::PARAM_GLOBAL_VAR; word(128);
+		word(0x0677); number(a); number(b); number(1); number(1);
+		word(1); number(3900);
+		word(0x0823); number(a); number(b);
+		const float ratio=1;
+		code[n++]=scm::PARAM_FLOAT; memcpy(code+n,&ratio,4); n+=4; number(2);
+		word(1); number(3000);
+		word(0x05DE); number(a);
+		word(0x004E);
+		if (vm.openBuffer(code,n,1024,false)) vm.startThread(0);
+	}
+	static bool moved;
+	if (frame<=380) {
+		auto clip=[&](int id,const char* name) { return h.animationCommand(id,0x0611,name,0)==1; };
+		first|=clip(a,"IDLE_chat") && clip(b,"IDLE_stance");
+		second|=clip(b,"IDLE_chat") && clip(a,"IDLE_stance");
+		if (!paired && clip(a,"hndshkca") && clip(b,"hndshkcb")) {
+			paired=true;
+			h.taskClear(b);
+		} else if (paired && !clip(a,"hndshkca") && !clip(b,"hndshkcb")) stopped=true;
+		float px,py,z;
+		h.getCharPos(a,px,py,z);
+		if (!wander && h.walkActive(a,0x05DE)) { wander=true; x=px; y=py; }
+		if (frame==380) moved=wander && (px-x)*(px-x)+(py-y)*(py-y)>.25f;
+	}
+	static bool encounter,released;
+	static unsigned friends;
+	if (frame==380) {
+		h.deleteChar(a); h.deleteChar(b);
+		h.removeAnimation("gangs");
+		friends=peds::debugFriends(vm.globalInt(128));
+		encounter=peds::debugEncounter(true);
+	}
+	if (frame>380 && !released) released=peds::debugEncounter(false);
+	if (frame==450) {
+		if (auto* f=fopen("fat:/pair.txt","w")) {
+			fprintf(f,"events=%u meet=%d released=%d pairFront=%d rear=%d lead=%d reply=%d greeting=%d stopped=%d wander=%d moved=%d heap=%d\n",
+			        friends,encounter,released,front,behind,first,second,paired,stopped,wander,moved,mem::check());
+			fclose(f);
+		}
 	}
 }
 #endif
@@ -3596,6 +3873,143 @@ static void scmPropDamageTest(int frame) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMESCAPETEST)
+static void scriptEscapeTest(int frame) {
+	if (frame==1) cutscene::stop();
+	if (frame<50 || frame>310) return;
+	auto& h=scm_host::host();
+	const auto& g=player::g;
+	static int actor,id;
+	static float x,y,z;
+	static bool moved,smart,expired,board,drive,occupied,taken,travel,interrupted;
+	if (frame==50) {
+		x=g.x+2; y=g.y; z=g.z;
+		id=veh::spawn(vehdata::findModel(492),g.x,g.y+6,g.z+1,0.f);
+		actor=h.createChar(4,-1,x,y,z);
+		h.taskEscape(actor,0x05DA,0,g.x,g.y,z,50,5000,0);
+	}
+	float px,py,pz;
+	h.getCharPos(actor,px,py,pz);
+	if (frame==90) {
+		moved=h.actorVisible(actor) && px>x+.2f;
+		x=px; y=py;
+		h.taskFlee(actor,1,50,1200);
+		smart=h.walkActive(actor,0x05DD);
+	}
+	auto* v=veh::get(id);
+	if (frame==145 && v) {
+		// Stationary road traffic fixture. Keep the driver until the door opens.
+		if (veh::recoverOnRoad(id,8)) {
+			veh::holdPosition(id);
+			v->npcDriver=true;
+			occupied=veh::roadTraffic(id);
+		}
+		expired=!h.walkActive(actor,0x05DD);
+		smart=smart && (px-x)*(px-x)+(py-y)*(py-y)>.04f;
+		h.setCharPos(actor,v->pos[0]-2*v->right[0],v->pos[1]-2*v->right[1],v->pos[2]-.5f);
+		h.taskEscape(actor,0x0751,1,0,0,0,100,1,8);
+		interrupted=h.passengerBusy(actor);
+	}
+	if (frame==148 && v) {
+		interrupted=interrupted && !h.passengerBusy(actor) && !h.walkActive(actor,0x0751) &&
+		            !v->scriptOwned && v->npcDriver;
+		h.taskEscape(actor,0x0751,1,0,0,0,100,20000,8);
+		board=h.passengerBusy(actor) && (!occupied || v->npcDriver);
+	}
+	if (frame>=145 && v && v->npcDriver) veh::holdPosition(id);
+	if (frame>=145 && v && v->scriptDriver && veh::scriptMoving(id)) {
+		if (!drive) { x=v->pos[0]; y=v->pos[1]; }
+		drive=true;
+		const float dx=v->pos[0]-x,dy=v->pos[1]-y;
+		if (dx*dx+dy*dy>1.f) travel=true;
+		taken=occupied && !v->npcDriver;
+	}
+	if (frame==285) h.deleteChar(actor);
+	if (frame==310) {
+		if (auto* f=fopen("fat:/escape.txt","w")) {
+			fprintf(f,"interrupted=%d travel=%d occupied=%d taken=%d escapeMove=%d smart=%d expired=%d board=%d drive=%d released=%d heap=%d\n",
+			        interrupted,travel,occupied,taken,moved,smart,expired,board,drive,v && !v->scriptOwned && !v->scriptDriver,mem::check());
+			fclose(f);
+		}
+	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMNPCMOTIONTEST)
+static void scriptNpcMotionTest(int frame) {
+	static int actor, car;
+	static bool pitch, blocked, busy, visible, contact;
+	if (frame==1) cutscene::stop();
+	auto& h=scm_host::host();
+	const auto& g=player::g;
+	if (frame==50) {
+		actor=h.createChar(4,-1,g.x+2,g.y,g.z);
+		car=h.createCar(492,g.x+5,g.y,g.z+1);
+		h.actorPolicy(actor,0x0350,true);
+		h.freezeChar(actor,true);
+		h.lookDirection(1,0,4,2);
+		pitch=cj::scriptTrack().headPitch>0;
+		h.lookDirection(1,0,0,0);
+		pitch=pitch && !cj::scriptTrack().headPitch;
+	}
+	if (frame==95) {
+		float x,y,z;
+		if (h.getCharPos(actor,x,y,z)) {
+			float px=x+.2f, py=y;
+			visible=h.actorVisible(actor);
+			contact=peds::pushPlayer(px,py,z,.36f);
+			float afterX, afterY, afterZ;
+			blocked=visible && contact && px>x+.5f && h.getCharPos(actor,afterX,afterY,afterZ)
+			        && afterX==x && afterY==y;
+		}
+		h.freezeChar(actor,false);
+		h.warpPlayerIntoCar(car);
+	}
+	if (frame==105) {
+		h.taskLeaveAny(1);
+		busy=h.passengerBusy(1);
+	}
+	if (frame==210) {
+		if (FILE* f=fopen("fat:/npcmotion.txt","w")) {
+			fprintf(f,"visible=%d contact=%d pitch=%d blocked=%d busy=%d exited=%d\n",visible,contact,pitch,blocked,busy,
+			        player::vehicleId()<0 && !h.passengerBusy(1));
+			fclose(f);
+		}
+	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLIFETIMETEST)
+static void scriptLifetimeTest(int frame) {
+	if (frame==1) cutscene::stop();
+	if (frame!=75) return;
+	auto& h=scm_host::host();
+	const auto& g=player::g;
+	const int car=h.createCar(492,g.x+4,g.y,g.z+1);
+	const int actor=h.createChar(4,7,g.x+2,g.y,g.z);
+	const bool valid=h.canWarpDriver(actor,car);
+	if (valid) h.taskEnterDriver(actor,car,-1,true);
+	const bool seated=actor>0 && h.driverOf(car)==actor;
+	const bool reserved=!h.canWarpDriver(1,car);
+	h.retireActor(actor);
+	const bool freed=!h.doesCharExist(actor) && h.canWarpDriver(1,car);
+	if (freed) h.taskEnterDriver(1,car,-1,true);
+	const bool driving=h.isPlayerInCar(car);
+	h.deleteCar(car);
+	const int prop=h.createObject(-264,g.x+2,g.y,g.z);
+	h.setObjectCollision(prop,false);
+	const bool off=!scm_host::objectSolid(prop);
+	h.setObjectCollision(prop,true);
+	const bool on=scm_host::objectSolid(prop);
+	h.deleteObject(prop);
+	if (auto* f=fopen("fat:/lifetime.txt","w")) {
+		fprintf(f,"warp=%d seat=%d reserved=%d freed=%d driving=%d solid=%d,%d heap=%d\n",
+		        valid,seated,reserved,freed,driving,off,on,mem::check());
+		fclose(f);
+	}
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_SCMOBJECTTEST)
 static void scriptObjectTest(int frame) {
 	auto& host = scm_host::host();
@@ -3780,20 +4194,93 @@ static void scriptHudTest(int frame) {
 }
 #endif
 
+#if defined(GTASADS_DEBUG) && defined(GTASADS_FREEZETEST)
+static void freezeTest(int frame) {
+	if (frame == 1) cutscene::stop();
+	if (frame < 25 || frame >= 225) return;
+	auto& h = scm_host::host();
+	static int fixed, moving;
+	static float x, y, z;
+	static bool hit, stable, blocked;
+	static int health;
+	const bool reverse = frame >= 125;
+	const int t = (frame - 25) % 100;
+	if (!t) {
+		x = player::g.x + 3; y = player::g.y + 2; z = player::g.z + 3;
+		int first = h.createCar(492, x, y, z);
+		int second = h.createCar(492, x, y, z);
+		fixed = reverse ? second : first;
+		moving = reverse ? first : second;
+		h.freezeCar(fixed, true);
+		h.setCarExact(moving, x, y - 6, z - 2.3f);
+		hit = false;
+		stable = blocked = fixed && moving;
+	}
+	float a = 0, b = 0, c = 0;
+	if (t < 83) {
+		stable &= h.getCarPos(fixed, a, b, c) && fabsf(a-x)+fabsf(b-y)+fabsf(c-z) < .002f;
+		stable &= h.getCarSpeed(fixed) == 0;
+	}
+	if (t == 40) {
+		const float spin[3] = {0,0,3};
+		h.setCarTurn(fixed, spin, true);
+		h.setCarForwardSpeed(fixed, 18);
+		const float force[3] = {0,1000,0};
+		h.forceCar(fixed, force, spin);
+		h.freezeCar(fixed, true);
+		stable &= !h.getCarSpeed(fixed);
+		h.getCarPos(moving, a, b, z);
+		h.setCarExact(fixed, x, y, z);
+		h.setCarExact(moving, x, y - 6, z);
+		h.setCarHeading(moving, 0);
+		health = h.getCarHealth(fixed);
+		h.setCarForwardSpeed(moving, 12);
+	}
+	if (t > 40 && t < 83) {
+		// The VM has consumed the substep contact log by HUD time.
+		hit |= h.carsTouching(fixed, moving) || h.getCarHealth(fixed) < health;
+		blocked &= h.getCarPos(moving, a, b, c) && b < y - 2;
+	}
+	if (t == 83) {
+		h.deleteCar(moving);
+		h.freezeCar(fixed, false);
+		h.setCarForwardSpeed(fixed, 8);
+		h.freezeCar(fixed, false);
+	}
+	if (t == 96) {
+		h.getCarPos(fixed,a,b,c);
+		if (auto* f = fopen("fat:/freeze.txt", reverse ? "a" : "w")) {
+			fprintf(f,"order=%d stable=%d hit=%d blocked=%d resumed=%d dy=%d damage=%d heap=%d\n",
+			        reverse,stable,hit,blocked,b > y + .15f,int((b-y)*100),health-h.getCarHealth(fixed),mem::check());
+			fclose(f);
+		}
+		h.deleteCar(fixed);
+	}
+}
+#endif
+
 #if defined(GTASADS_DEBUG) && defined(GTASADS_CARRECTEST)
 static void recordingTest(int frame) {
 	auto& host = scm_host::host();
-	static int car, start;
-	static bool loaded, moved, paused, skipped, frozen, ended, looped, released, ai;
+	static int car, start, cancelled;
+	static bool queued, stopped, loaded, moved, paused, skipped, frozen, ended, looped, released, ai;
+	static bool steering, pedals, pauseControls;
 	static float x, y, z, oldX, oldY;
 	if (frame == 1) cutscene::stop();
 	if (frame == 25) {
 		car = host.createCar(492, player::g.x + 4, player::g.y, player::g.z);
+		cancelled = host.createCar(492, player::g.x - 4, player::g.y, player::g.z);
 		host.requestRecording(1);
+		host.requestRecording(1);
+		host.startPlayback(car, 1, false, false);
+		host.startPlayback(cancelled, 1, false, false);
+		host.stopPlayback(cancelled, false);
+		queued = !host.recordingLoaded(1) && !host.playingRecording(car);
 	}
 	if (!start && car && host.recordingLoaded(1)) {
 		start = frame;
-		host.startPlayback(car, 1, false, false);
+		stopped = cancelled && !host.playingRecording(cancelled);
+		host.deleteCar(cancelled);
 		loaded = host.playingRecording(car) && host.getCarPos(car, x, y, z) && fabsf(x + 2050.594f) < .01f;
 		oldX = x; oldY = y;
 		host.playbackSpeed(car, 4);
@@ -3801,6 +4288,14 @@ static void recordingTest(int frame) {
 	if (!start && frame < 140) return;
 	const int t = frame - start;
 	host.getCarPos(car, x, y, z);
+	for (int i = 0; i < veh::MAX && t <= 25; ++i) {
+		const auto* v = veh::get(i);
+		if (!v || !v->playback || v->modelId != 492) continue;
+		if (t <= 15) {
+			steering |= v->steer < -.4f;
+			pedals |= v->gas > .9f && v->brake > .9f;
+		} else pauseControls |= !v->steer && !v->gas && !v->brake && v->handbrake;
+	}
 	if (t == 15) {
 		moved = fabsf(x-oldX) + fabsf(y-oldY) > .05f;
 		host.pausePlayback(car, true);
@@ -3830,6 +4325,8 @@ static void recordingTest(int frame) {
 	}
 	if (t != 45 && frame != 140) return;
 	if (FILE* out = fopen("fat:/gtasads_carrec.txt", "w")) {
+		fprintf(out, "queued=%d cancelled=%d start=%d\n", queued, stopped, start);
+		fprintf(out, "steering=%d pedals=%d pauseControls=%d\n", steering, pedals, pauseControls);
 		fprintf(out, "car=%d loaded=%d moved=%d paused=%d skipped=%d frozen=%d ended=%d looped=%d aiActive=%d released=%d stopped=%d heap=%d\n",
 		        car, loaded, moved, paused, skipped, frozen, ended, looped, ai, released, !host.playingRecording(car), mem::check());
 		fclose(out);
@@ -3994,6 +4491,68 @@ static void groupTest(int frame) {
 		        peds::info(ped, info) && info.health > 0, (int)mem::check());
 		fclose(out);
 	}
+}
+#endif
+
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSTYLETEST)
+static void scmStyleTest(int frame) {
+	auto& host = scm_host::host();
+	static int actor;
+	if (frame == 1) cutscene::stop();
+	if (frame == 35) actor = host.createChar(4, 7, player::g.x + 2, player::g.y, player::g.z);
+	if (frame == 85) host.toggleDuck(actor, true);
+	if (frame != 100) return;
+	auto* out = fopen("fat:/scmstyle.txt", "w");
+	if (!out) return;
+	auto phase = [&](int h, const char* name) { return host.animationCommand(h, 0x0613, name, 0); };
+	const char* base = cj::animName();
+	const float cjTime = phase(1, base);
+	const float npcTime = phase(actor, "weapon_CROUCH");
+	fprintf(out, "base=%s cj=%d npc=%d missing=%d\n", base, int(cjTime*1000), int(npcTime*1000),
+	        phase(actor,"no_clip")==0 && phase(-1,"no_clip")==0);
+	host.playAnimation(1, {"IDLE_stance","ped",0x0605,-1,8,true,true,true,false,false,false});
+	host.animationCommand(1,0x0614,"IDLE_stance",.375f);
+	host.playAnimation(1, {"IDLE_stance","ped",0x0A1A,-1,8,true,true,true,false,false,false});
+	const float first = phase(1,"IDLE_stance");
+	host.animationCommand(1,0x0614,"IDLE_stance",.125f);
+	host.playAnimation(1, {"factalk","ped",0x0967,-1,0,true,false,false,false,false,false});
+	host.animationCommand(1,0x0614,"FACTALK",.625f);
+	host.animationCommand(1,0x0612,"factalk",0);
+	host.animationCommand(1,0x0393,"IDLE_stance",.5f);
+	const float before = phase(1,"IDLE_stance");
+	cj::scriptTrack().advance(1);
+	const float delta = (phase(1,"IDLE_stance") - before) * host.animationCommand(1,0x061A,"IDLE_stance",0);
+	fprintf(out,"first=%d upper=%d face=%d halfTick=%d\n",first==0, int(before*1000+.5f),
+	        int(phase(1,"factalk")*1000+.5f), fabsf(delta-1000.f/120)<.1f);
+	host.taskClear(1);
+	host.deleteChar(actor);
+	scm::TextDraw line{};
+	line.x = 320;
+	line.style.centre = true;
+	line.style.proportional = false;
+	line.style.edge = 2;
+	auto measure = [&](float x, float y) {
+		line.style.setScale(x,y);
+		const u16 black = subfb::rgb(0,0,0);
+		subfb::clear(black);
+		hudfont::printScript(line,"M",0);
+		const auto* pixels = subfb::frame();
+		int l=256,r=-1,t=192,b=-1;
+		for (int j=0;j<192;++j) for (int i=0;i<256;++i) {
+			if (pixels[j*256+i]==black) continue;
+			if (i<l) l=i;
+			if (i>r) r=i;
+			if (j<t) t=j;
+			if (j>b) b=j;
+		}
+		fprintf(out,"width=%d pixels=%dx%d\n",hudfont::scriptWidth(line.style,"~r~MM~n~M"),r-l+1,b-t+1);
+	};
+	measure(1,1);
+	measure(3,1);
+	measure(3,6.23f);
+	measure(20,24);
+	fprintf(out,"styleHeap=%d\n",mem::check());
+	fclose(out);
 }
 #endif
 
@@ -4389,6 +4948,38 @@ void draw() {
 			// the SD so headless test runs can confirm the full path rendered
 			static int s_gameFrames;
 			++s_gameFrames;
+#ifdef GTASADS_SCMTURFTEST
+			{
+				static char label[9]{};
+				static int mask,peak,can,started,phases;
+				auto& vm=scm_host::vm();
+				const auto& g=player::g;
+				if (s_gameFrames==1) cutscene::stop();
+				if (s_gameFrames==60) {
+					scm_host::host().zoneName(g.x,g.y,g.z,true,label);
+					if (auto* z=peddata::scriptZone(label)) {
+						z->gang[0]=25; z->gang[1]=0;
+						vm.enableGangWars(true);
+						for (int i=0;i<3;++i) vm.gangCasualty(0,g.x,g.y,g.z);
+						can=vm.canStartGangWar(); started=vm.rules().war.active();
+					}
+				}
+				const auto& e=vm.rules().war.local;
+				phases|=1<<e.phase;
+				if (e.phase==scm::GangWar::Fighting) {
+					int n=peds::debugWave();
+					if (n>peak) peak=n;
+					if (n==e.wave) mask|=1<<(n-1);
+				}
+				if (s_gameFrames==600) if (auto* out=fopen("fat:/turf.txt","w")) {
+					const auto* z=peddata::scriptZone(label);
+					fprintf(out,"turf3 mask=%d peak=%d zone=%s captured=%d phase=%d wave=%d kills=%d heap=%d\n",
+					        mask,peak,label,z ? z->capturedFrom : -1,e.phase,e.wave,e.defeated,mem::check());
+					fprintf(out,"can=%d started=%d phases=%d enabled=%d peds=%d\n",can,started,phases,vm.rules().gangWars,peds::count());
+					fclose(out);
+				}
+			}
+#endif
 #ifdef GTASADS_GATETEST
 			gateTest(s_gameFrames);
 #endif
@@ -4409,6 +5000,15 @@ void draw() {
 #endif
 #ifdef GTASADS_SCMPROPDAMAGETEST
 			scmPropDamageTest(s_gameFrames);
+#endif
+#ifdef GTASADS_SCMESCAPETEST
+			scriptEscapeTest(s_gameFrames);
+#endif
+#ifdef GTASADS_SCMNPCMOTIONTEST
+			scriptNpcMotionTest(s_gameFrames);
+#endif
+#ifdef GTASADS_SCMLIFETIMETEST
+			scriptLifetimeTest(s_gameFrames);
 #endif
 #ifdef GTASADS_SCMOBJECTTEST
 			scriptObjectTest(s_gameFrames);
@@ -4535,6 +5135,9 @@ void draw() {
 #ifdef GTASADS_SCMLINKSTEST
 			scmLinksTest(s_gameFrames);
 #endif
+#ifdef GTASADS_SCMSERVICETEST
+			veh::serviceTest(s_gameFrames);
+#endif
 #ifdef GTASADS_SCMTRAFFICMODSTEST
 			scmTrafficModsTest(s_gameFrames);
 #endif
@@ -4577,6 +5180,9 @@ void draw() {
 #ifdef GTASADS_SCMSTUCKTEST
 			scmStuckTest(s_gameFrames);
 #endif
+#ifdef GTASADS_SCMNPCSTATTEST
+			scmNpcStatTest(s_gameFrames);
+#endif
 #ifdef GTASADS_SCMPOLICYTEST
 			scmPolicyTest(s_gameFrames);
 #endif
@@ -4585,6 +5191,9 @@ void draw() {
 #endif
 #ifdef GTASADS_SCMROADTEST
 			scmRoadTest(s_gameFrames);
+#endif
+#ifdef GTASADS_SCMDUCKTEST
+			scmDuckTest(s_gameFrames);
 #endif
 #ifdef GTASADS_SCMLOCKTEST
 			scmLockTest(s_gameFrames);
@@ -4610,6 +5219,9 @@ void draw() {
 #ifdef GTASADS_SCMACTIONTEST
 			scmActionTest(s_gameFrames);
 #endif
+#ifdef GTASADS_SCMPAIRTEST
+			scmPairTest(s_gameFrames);
+#endif
 #ifdef GTASADS_SCMSOCIALTEST
 			scmSocialTest(s_gameFrames);
 #endif
@@ -4631,11 +5243,17 @@ void draw() {
 #ifdef GTASADS_SCMDRIVETEST
 			scmDriveTest(s_gameFrames);
 #endif
+#ifdef GTASADS_FREEZETEST
+			freezeTest(s_gameFrames);
+#endif
 #ifdef GTASADS_CARRECTEST
 			recordingTest(s_gameFrames);
 #endif
 #ifdef GTASADS_GROUPTEST
 			groupTest(s_gameFrames);
+#endif
+#ifdef GTASADS_SCMSTYLETEST
+			scmStyleTest(s_gameFrames);
 #endif
 #ifdef GTASADS_SCMTEST
 			scmTest(s_gameFrames);

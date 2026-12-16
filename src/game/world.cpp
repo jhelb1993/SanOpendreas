@@ -430,9 +430,10 @@ void syncObjects() {
 		auto& o = objects.slots[i];
 		auto& p = s_props[i];
 		// Static shops keep their sector mesh. Moving gate leaves replace it.
-		const int model = o.used && (!o.mapOwner || o.collision) ? scriptModel(o.model) : -1;
+		const bool gate = o.model==-24 || o.model==-25;
+		const int model = o.used && (!o.mapOwner || gate) ? scriptModel(o.model) : -1;
 		const bool active = model >= 0 && o.health && (o.area == s_area || o.area == 13);
-		const bool solid = active && !o.detail && o.collision && o.parent == scm::Parent::None && (!o.dynamic || o.frozen);
+		const bool solid = active && scm_host::objectSolid(i+1);
 		if (solid != p.solid || (solid && o.dirty)) col::invalidateObjects();
 		p.visible = active && o.visible;
 		p.drawLast = o.drawLast;

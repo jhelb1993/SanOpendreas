@@ -9,9 +9,13 @@
 // objects, pickups, mission spheres, world, radar, weather, cutscene,
 // entry-exit, stats and GXT subsystems within fixed memory pools.
 namespace scm_host {
+#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+unsigned debugDetention();
+#endif
 
 // Supplies a world-space movement request to the normal player controller.
 int playerWalk(float& dx, float& dy);
+bool objectSolid(int h);
 bool objectIgnoresVehicle(int object, int vehicle);
 void objectPose(int slot, const scm::Object& o, scm::ObjectPose& out);
 scm::Garages& garages();
@@ -34,6 +38,7 @@ void carDamaged(int vehicle, int sourceCar = -1, bool byPlayer = false, int caus
 bool ambientSpeechMuted(int ped);
 void pedDamaged(int ped, int sourcePed = -1, int sourceCar = -1, bool byPlayer = false, int cause = scm::UnknownDamage);
 void actorRemoved(int worldPed);
+bool detainPed(int worldPed);
 void clearMissionUi();
 scm::Vm& vm();
 scm::Host& host();

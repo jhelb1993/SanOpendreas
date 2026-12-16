@@ -96,6 +96,16 @@ struct RecordV8 {
 	uint32_t crc;
 };
 
+static constexpr uint16_t VERSION_V11 = 11;
+struct RecordV11 {
+	RecordV4 base;
+	ds::PickupProgress pickups;
+	ds::JumpProgress jumps;
+	ds::FitnessProgress fitness;
+	ds::TurfProgress turf;
+	uint32_t crc;
+};
+
 static uint32_t crc32(const void* data, size_t len) {
 	const uint8_t* p = (const uint8_t*)data;
 	uint32_t c = 0xFFFFFFFFu;
@@ -124,7 +134,7 @@ static FILE* openSlot(int slot, const char* mode) {
 ReadStatus read(Progress& out, int slot) {
 	FILE* file = openSlot(slot, "rb");
 	if (!file) return ReadStatus::MISSING;
-	uint8_t buf[sizeof(RecordV8) + 1];
+	uint8_t buf[sizeof(RecordV11) + 1];
 	const size_t n = fread(buf, 1, sizeof buf, file);
 	fclose(file);
 	out = {};
@@ -166,7 +176,8 @@ ReadStatus read(Progress& out, int slot) {
 		}
 		return ReadStatus::OK;
 	}
-	const bool hasFitness = n == sizeof(RecordV8);
+	const bool hasTurf = n == sizeof(RecordV11);
+	const bool hasFitness = hasTurf || n == sizeof(RecordV8);
 	const bool hasJumps = hasFitness || n == sizeof(RecordV7);
 	const bool extended = hasJumps || n == sizeof(RecordV6);
 	if (extended || n == sizeof(RecordV4)) {
@@ -181,7 +192,17 @@ ReadStatus read(Progress& out, int slot) {
 		}
 		if (hasFitness) {
 			ds::FitnessProgress f;
-			memcpy(&f, buf + n - 4 - sizeof f, sizeof f);
+			memcpy(&f, buf + sizeof(RecordV8) - 4 - sizeof f, sizeof f);
+			if (hasTurf) {
+				ds::TurfProgress turf;
+				memcpy(&turf,buf+n-4-sizeof turf,sizeof turf);
+				if (turf.enabled>1) return ReadStatus::INVALID;
+				for (uint8_t bits:turf.territory)
+					if ((bits & (bits>>1)) & 0x55) return ReadStatus::INVALID;
+				out.gangWars=turf.enabled;
+				out.zoneHash=turf.zoneHash;
+				memcpy(out.territory,turf.territory,sizeof out.territory);
+			}
 			if (!(f.maxHealth >= 1 && f.maxHealth <= 65535 && f.maxArmour >= 0 && f.maxArmour <= 65535 &&
 			      f.fat >= 0 && f.fat <= 1000 && f.muscle >= 0 && f.muscle <= 1000 &&
 			      f.stamina >= 0 && f.stamina <= 1000 && f.healthStat >= 569 && f.healthStat <= 1000 &&
@@ -194,7 +215,7 @@ ReadStatus read(Progress& out, int slot) {
 			out.muscle = f.muscle;
 			out.style = f.style;
 			out.moves = f.moves;
-			if (r.version == VERSION_V10) {
+			if (r.version >= VERSION_V10) {
 				if (r.vigilanteBest > 12 || r.vigilanteBest > r.vigilanteStops) return ReadStatus::INVALID;
 				out.taxiFares = r.flags >> 1;
 				if (out.taxiFares > 50) return ReadStatus::INVALID;
@@ -208,7 +229,7 @@ ReadStatus read(Progress& out, int slot) {
 			out.fitness = {f.stamina, f.healthStat, f.hoursHungry, f.training, f.conditioning, {}};
 			memcpy(out.fitness.ticks, f.ticks, sizeof f.ticks);
 		}
-		const bool versionOK = hasFitness ? (r.version >= VERSION_V8 && r.version <= VERSION_V10) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
+		const bool versionOK = hasTurf ? r.version==VERSION_V11 : hasFitness ? (r.version >= VERSION_V8 && r.version <= VERSION_V10) : extended ? r.version == (hasJumps ? VERSION_V7 : VERSION_V6)
 		                                : (r.version == VERSION_V4 || r.version == VERSION_V5);
 		if (r.magic != MAGIC || !versionOK || r.passed > 150 ||
 		    r.money < 0 || r.money > 99999999 || r.area > 18 ||
@@ -246,10 +267,10 @@ ReadStatus read(Progress& out, int slot) {
 }
 
 bool write(const Progress& progress, int slot) {
-	RecordV8 record{};
+	RecordV11 record{};
 	auto& r = record.base;
 	r.magic = MAGIC;
-	r.version = VERSION_V10;
+	r.version = VERSION_V11;
 	r.vigilanteBest = progress.vigilanteBest;
 	r.vigilanteStops = progress.vigilanteStops;
 	r.highFade = progress.highFade;
@@ -286,6 +307,10 @@ bool write(const Progress& progress, int slot) {
 	record.fitness = {progress.maxHealth, progress.maxArmour, progress.fat, progress.muscle, f.stamina,
 	                  f.healthStat, f.hoursHungry, f.training, f.conditioning, {}, progress.style, progress.moves, progress.learnedStyles, 0};
 	memcpy(record.fitness.ticks, f.ticks, sizeof f.ticks);
+	record.turf.zoneHash=progress.zoneHash;
+	record.turf.enabled=progress.gangWars;
+	static_assert(sizeof record.turf.territory==sizeof progress.territory);
+	memcpy(record.turf.territory,progress.territory,sizeof progress.territory);
 	record.crc = crc32(&record, sizeof record - sizeof record.crc);
 	FILE* file = openSlot(slot, "wb");
 	if (!file) return false;

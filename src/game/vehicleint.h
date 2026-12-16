@@ -92,7 +92,11 @@ struct Car {
 	q rotorSpeed, rotorAngle, propAngle;
 	// train (kinematic on a tracks.dat loop)
 	int16_t alarmTicks; // -1 armed, positive while sounding
-	uint8_t roadblock;
+	uint8_t roadblock, blockSide;
+	int8_t yieldSide;
+	bool crewDeployed, automaticCall, muteSiren;
+	uint16_t responseTicks;
+	float goalZ;
 	uint16_t blockGeneration;
 	bool anchored, stationStops;
 	uint8_t stationWait;
@@ -108,6 +112,7 @@ struct Car {
 	uint32_t trafficBorn;
 	uint16_t trafficOffscreen;
 	bool trafficSeen, roadPose;
+	uint8_t escapeTicks, pieceTicks, pieceType;
 	float rideHeight;
 	// state
 	bool placed;

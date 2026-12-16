@@ -207,6 +207,42 @@ static void dilate(const u8* cov, int w, int h, int e, u8* out) {
 
 #endif
 
+// Oversized SCM titles share the normal cache-miss buffers. Expand a
+// single row at a time, including the outline outside the glyph bounds.
+static void largeGlyph(int fi, u8 id, int x, int y, int w, int h, u16 c, u16 drop, u8 alpha, int edge) {
+	if (w > subfb::W || h > subfb::H || x + w + edge <= 0 || x - edge >= subfb::W ||
+	    y + h + edge <= 0 || y - edge >= subfb::H) return;
+	const int rows = id < 0xC0 ? 19 : 16;
+	rasterCov(fi, id, 15, rows, s_covTmp);
+	u8* const column = s_covTmp + 15 * 19;
+	u8* const fill = s_strTmp;
+	u8* const stroke = fill + subfb::W;
+	const unsigned dx = (15u << 16) / w, dy = (unsigned(rows) << 16) / h;
+	for (int i = 0; i < w; ++i) column[i] = (i * dx) >> 16;
+	for (int j = -edge; j < h + edge; ++j) {
+		if (unsigned(y + j) >= subfb::H) continue;
+		if (edge) {
+			const int top = j < edge ? 0 : j - edge;
+			const int bottom = j + edge >= h ? h - 1 : j + edge;
+			u8 peaks[15] = {};
+			for (int row = int((top * dy) >> 16); row <= int((bottom * dy) >> 16); ++row)
+				for (int k = 0; k < 15; ++k)
+					if (s_covTmp[row * 15 + k] > peaks[k]) peaks[k] = s_covTmp[row * 15 + k];
+			memset(stroke, 0, w + 2 * edge);
+			for (int i = 0; i < w; ++i) {
+				const u8 coverage = peaks[column[i]];
+				if (coverage) for (int k = i; k <= i + 2 * edge; ++k)
+					if (coverage > stroke[k]) stroke[k] = coverage;
+			}
+			subfb::mask(x - edge, y + j, w + 2 * edge, 1, stroke, w + 2 * edge, drop, alpha);
+		}
+		if (j < 0 || j >= h) continue;
+		const u8* row = s_covTmp + 15 * ((j * dy) >> 16);
+		for (int i = 0; i < w; ++i) fill[i] = row[column[i]];
+		subfb::mask(x, y + j, w, 1, fill, w, c, alpha);
+	}
+}
+
 // draw one glyph: cell 16x20 in the 256x256 coverage map, quad 32*sw x 20*sh.
 // edge>0 stamps the drop-colored dilated stroke first, then the fill on top.
 static void glyph(int fi, u8 id, int x, int y, float sw, float sh,
@@ -214,8 +250,11 @@ static void glyph(int fi, u8 id, int x, int y, float sw, float sh,
 	const int dstW = (int)(32.0f * sw);
 	const int dstH = (int)((id < 0xC0 ? 20.0f : 16.0f) * sh);
 	const int swd = dstW + 2 * edge, shd = dstH + 2 * edge;
-	if (dstW <= 0 || dstH <= 0 || dstW * dstH > (int)sizeof s_covTmp ||
-	    swd > 32 || shd > 32) return;
+	if (dstW <= 0 || dstH <= 0) return;
+	if (swd > 32 || shd > 32 || dstW * dstH > (int)sizeof s_covTmp) {
+		largeGlyph(fi, id, x, y, dstW, dstH, c, drop, alpha, edge);
+		return;
+	}
 
 	const u8* fill = nullptr;
 	const u8* stroke = nullptr;
@@ -263,14 +302,17 @@ static void codeColor(char ch, u8& r, u8& g, u8& b) {
 		if (e.c == ch) { r = e.r; g = e.g; b = e.b; return; }
 }
 
-// SCM positions use the original 640x480 canvas. Keep the glyphs inside the
-// coverage cache limits even for oversized title text.
-// Report virtual 640-wide script units. Match printScript's font mapping,
-// scale cap and colour codes, taking the longest explicit line.
+// Measure and wrap in script units. Convert to DS pixels only at draw time.
+static Style scriptStyle(const scm::TextStyle& s) {
+	return s.font == 2 ? STYLE_MENU : s.font == 3 ? STYLE_PRICEDOWN : STYLE_GOTHIC;
+}
+
+static float scriptAdvance(const scm::TextStyle& s, Style st, u8 ch) {
+	return s.proportional ? prop(st, remap(st, ch - 32), s.width) : 20.f * s.width;
+}
 int scriptWidth(const scm::TextStyle& s, const char* text) {
-	if (!s_ok || !(s.width > 0)) return 0;
-	const Style st = s.font == 2 ? STYLE_MENU : s.font == 3 ? STYLE_PRICEDOWN : STYLE_GOTHIC;
-	const float sw = s.width >= 1.875f ? 1.875f : s.width;
+	if (!s_ok || !text || !(s.width > 0 && s.height > 0)) return 0;
+	const Style st = scriptStyle(s);
 	float longest=0, line=0;
 	for (const auto* p=(const u8*)text; *p; ++p) {
 		if (*p=='~' && p[1] && p[2]=='~') {
@@ -278,7 +320,7 @@ int scriptWidth(const scm::TextStyle& s, const char* text) {
 			p+=2;
 		} else if (*p=='\n') line=0;
 		else {
-			line += s.proportional ? prop(st,remap(st,*p-32),sw) : 20.f*sw;
+			line += scriptAdvance(s, st, *p);
 			if (line > longest) longest=line;
 		}
 	}
@@ -296,16 +338,15 @@ void printScript(const scm::TextDraw& line, const char* source, int fade) {
 	const u16 drop = subfb::rgb(s.drop.r, s.drop.g, s.drop.b);
 	const int edge = s.edge ? (s.edge > 2 ? 2 : 1) : 0;
 	const int shadow = s.shadow ? (s.shadow > 2 ? 2 : 1) : 0;
-	const Style st = s.font == 2 ? STYLE_MENU : s.font == 3 ? STYLE_PRICEDOWN : STYLE_GOTHIC;
+	const Style st = scriptStyle(s);
 	const int fi = texOf(st);
-	const float sw = s.width >= 1.875f ? 0.75f : s.width * 0.4f;
-	const float sh = s.height >= 4.f ? 1.4f : s.height * 0.35f;
-	const int x = (int)(line.x * 0.4f);
-	int y = (int)(line.y * 0.4f);
-	const int height = (int)(20.f * sh);
+	const float sw = s.width * .4f, sh = s.height * .4f;
+	const int glyphWidth = int(32.f * sw), height = int(20.f * sh);
+	if (!glyphWidth || !height) return;
+	int y = int(line.y * .4f);
 	const float limit = s.centre ? s.centreSize : s.right ? line.x : s.wrap - line.x;
-	const float maxWidth = limit > 0 && limit < 640 ? limit * 0.4f : 256.f;
-	auto advance = [&](u8 ch) { return s.proportional ? prop(st, remap(st, ch - 32), sw) : 20.f * sw; };
+	const float maxWidth = limit > 0 && limit < 640 ? limit : 640.f;
+	auto advance = [&](u8 ch) { return scriptAdvance(s, st, ch); };
 	char text[128];
 	line.format(source, text, sizeof text);
 	u8 r = s.colour.r, g = s.colour.g, b = s.colour.b;
@@ -327,9 +368,9 @@ void printScript(const scm::TextDraw& line, const char* source, int fade) {
 		}
 		const bool justify = s.justify && !s.right && !s.centre && spaces && *end && *end != '\n';
 		const float extra = justify ? (maxWidth - width) / spaces : 0.f;
-		float px = s.centre ? x - width * 0.5f : s.right ? x - width : x;
+		float pen = line.x - (s.centre ? width * .5f : s.right ? width : 0.f);
 		if (s.background && width > 0)
-			subfb::rectBlend((int)px - 2, y, (int)(justify ? maxWidth : width) + 4, height, subfb::rgb(0,0,0), alpha / 2);
+			subfb::rectBlend(int(pen * .4f) - 2, y, int((justify ? maxWidth : width) * .4f) + 4, height, subfb::rgb(0,0,0), alpha / 2);
 		for (const u8* p = start; p < end; ++p) {
 			if (*p == '~' && end - p >= 3 && p[2] == '~') {
 				const char code = p[1] >= 'A' && p[1] <= 'Z' ? p[1] + 32 : p[1];
@@ -341,14 +382,15 @@ void printScript(const scm::TextDraw& line, const char* source, int fade) {
 				p += 2;
 				continue;
 			}
-			if (*p == ' ') px += extra;
-			else if (px >= -32 && px < subfb::W) {
+			const int px = int(pen * .4f);
+			if (*p == ' ') pen += extra;
+			else if (px + glyphWidth + edge + shadow > 0 && px - edge < subfb::W) {
 				const u8 id = remap(st, *p - 32);
 				if (shadow && dropAlpha) glyph(fi, id, (int)px + shadow, y + shadow, sw, sh, drop, 0, dropAlpha, 0);
 				if (edge && dropAlpha) glyph(fi, id, (int)px, y, sw, sh, drop, drop, dropAlpha, edge);
 				glyph(fi, id, (int)px, y, sw, sh, subfb::rgb(r,g,b), 0, alpha, 0);
 			}
-			px += advance(*p);
+			pen += advance(*p);
 		}
 		start = end + (*end == '\n');
 		while (*start == ' ') ++start;

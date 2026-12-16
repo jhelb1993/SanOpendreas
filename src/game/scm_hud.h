@@ -44,15 +44,26 @@ struct ScriptRadar {
 		float x, y, z;
 		Target target;
 		uint16_t handle;
-		uint8_t radius, display, appearance;
+		uint16_t radius;
+		uint8_t display, appearance;
+		// CRadar::ChangeBlipScale. Fit the outlined square inside the DS disc.
+		int drawRadius(bool frontend = false) const {
+			return frontend ? 1 : radius > 34 ? 34 : radius;
+		}
 		bool friendly, always, shortRange;
 		int16_t entry;
 		int16_t area;
-		TextColour colour;
+		// Keep the SCM colour key so 07E0 can toggle a threat without
+		// overwriting an explicit palette index or packed RGBA.
+		uint32_t colour;
 		TextColour tint() const {
-			if (friendly || appearance == 1) return {40, 200, 60, 255};
-			if (appearance == 2) return {220, 40, 40, 255};
-			return colour;
+			// CRadar::GetRadarTraceColour (bright script markers).
+			if (appearance == 1) return hudColour(2);
+			if (appearance == 2) return hudColour(0);
+			if (colour == 7) return hudColour(friendly ? 2 : 0);
+			static constexpr uint8_t palette[] = {0, 1, 3, 4, 11, 0, 3, 0, 11};
+			if (colour < sizeof palette) return hudColour(palette[colour]);
+			return {uint8_t(colour >> 24), uint8_t(colour >> 16), uint8_t(colour >> 8), uint8_t(colour)};
 		}
 	};
 	static constexpr int Capacity = 64;
@@ -75,9 +86,9 @@ struct ScriptRadar {
 		for (int i = 0; i < Capacity; ++i) {
 			auto& m = slots[i];
 			if (m.target != Free) continue;
-			m = {x,y,z,target,(uint16_t)handle,2,2,0,false,false,false,-1,(int16_t)level,{255,220,40,255}};
-			if (target == Car) m.colour = {80,180,255,255};
-			if (target == Char) m.colour = {220,50,50,255};
+			const uint32_t colour = target == Car || target == Char ? 7u :
+			                        target == Object || target == Pickup ? 1u : 8u;
+			m = {x,y,z,target,(uint16_t)handle,1,2,0,false,false,false,-1,(int16_t)level,colour};
 			++version;
 			return i + 1;
 		}
@@ -101,9 +112,21 @@ struct ScriptRadar {
 		onMission = hideFrontend = allLevels = false;
 		version = next;
 	}
+	void setFriendly(int h, bool on) {
+		if (auto* m = get(h); m && m->friendly != on) {
+			m->friendly = on;
+			++version;
+		}
+	}
+	void setColour(int h, uint32_t colour) {
+		if (auto* m = get(h); m && m->colour != colour) {
+			m->colour = colour;
+			++version;
+		}
+	}
 	void scale(int h, int size) {
 		if (auto* m = get(h)) {
-			const int radius = size < 1 ? 1 : size > 5 ? 5 : size;
+			const uint16_t radius = size < 0 ? 0 : size > 65535 ? 65535 : size;
 			if (m->radius != radius) { m->radius = radius; ++version; }
 		}
 	}

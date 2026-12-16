@@ -138,6 +138,11 @@ int swimState();
 bool stoppedOnFoot();
 bool driving();           // sitting in it (CTaskSimpleCarDrive)
 bool enteringCar();
+bool vehicleTransition();
+void requestScriptExit();
+void scriptBailout();
+bool rollingFromCar();
+void cancelScriptExit();
 bool canStartMission();
 bool hiddenInVehicle();   // RC toy driven from outside: CJ is not drawn
 bool takeRemote(int id);

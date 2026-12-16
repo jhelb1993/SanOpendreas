@@ -17,6 +17,7 @@
 #include "game/entryexits.h"
 #include "game/scm_hud.h"
 #include "game/scm_host.h"
+#include "game/peddata.h"
 #include "game/missions.h"
 #include "game/world.h"
 #include "game/player.h"
@@ -59,9 +60,9 @@ static bool mapPosition(const scm::ScriptRadar::Marker& m,float& x,float& y) {
 	return s_script.visible(m);
 }
 
-static void drawMarker(const scm::ScriptRadar::Marker& m, int x, int y) {
+static void drawMarker(const scm::ScriptRadar::Marker& m, int x, int y, bool frontend) {
 	const auto c = m.tint();
-	const int r = m.radius;
+	const int r = m.drawRadius(frontend);
 	subfb::rect(x-r-1, y-r-1, 2*r+3, 2*r+3, subfb::rgb(0, 0, 0));
 	subfb::rect(x-r, y-r, 2*r+1, 2*r+1, subfb::rgb(c.r, c.g, c.b));
 }
@@ -418,7 +419,7 @@ u32 signature() {
 	mix((u32)(int)s_range);
 	mix(s_script.version);
 	mix(u32(entryexits::playerEntry() + 1));
-	mix(scm_host::rules().stadium);
+	mix(scm_host::rules().stadium | (scm_host::rules().gangWars<<1) | (scm_host::rules().war.training<<2));
 	const auto& war=scm_host::rules().war;
 	if (war.visible()) { mix(war.local.started); mix(war.local.phase); }
 	// Scripts can disable a blip even when CJ is outside door range.
@@ -631,6 +632,39 @@ static void drawGangArea(int x,int y,int radius) {
 	subfb::circle(x,y,radius,colour);
 }
 
+// CRadar::DrawAreaOnRadar. March in world coordinates (Q12) so the
+// ownership layer rotates with the map. No additional framebuffer.
+static void drawTerritory(float x,float y,float c,float s,bool pause) {
+	const auto& rules=scm_host::rules();
+	if (!rules.gangWars || rules.stadium || rules.war.training || world::area()) return;
+	const int cx=pause ? subfb::W/2 : CX, cy=pause ? subfb::H/2 : CY;
+	const int step=pause ? 4*4096 : int(s_range*4096/R);
+	const int a=int(c*step), b=int(s*step), ox=int(x*4096), oy=int(y*4096);
+	const int reach=pause ? subfb::W/2*step : R*step;
+	const u16 green=(rgb(40,192,72)&0x7bde)>>1;
+	int count=0;
+	const auto* zones=peddata::zoneTable(count);
+	for (int i=0;i<count;++i) {
+		const auto& z=zones[i];
+		if (!z.grove()) continue;
+		const int x1=z.x1*4096,x2=z.x2*4096,y1=z.y1*4096,y2=z.y2*4096;
+		if (x2<ox-reach || x1>ox+reach || y2<oy-reach || y1>oy+reach) continue;
+		const int r=R-1;
+		auto* fb=pause ? subfb::frame() : subfb::frame(cx-R,cy-R,2*R+1,2*R+1);
+		const int top=pause ? -cy : -r, bottom=pause ? cy-1 : r;
+		for (int j=top;j<=bottom;++j) {
+			if (pause && (oy-a*j<y1 || oy-a*j>=y2)) continue;
+			const int half=pause ? cx : disc.half[abs(j)]-1;
+			int wx=ox+b*j-a*half,wy=oy-a*j-b*half;
+			auto* row=fb+(cy+j)*subfb::STRIDE+cx;
+			for (int k=-half;k<=half-int(pause);++k,wx+=a,wy+=b) {
+				if (unsigned(wx-x1)<unsigned(x2-x1) && unsigned(wy-y1)<unsigned(y2-y1))
+					row[k]=0x8000 | (green+((row[k]&0x7bde)>>1));
+			}
+		}
+	}
+}
+
 void drawPauseMap(float centerX, float centerY) {
 	constexpr int step = 4 << 12;
 	const s64 texPerUnit = ((s64)64 << 16) / 500;
@@ -646,6 +680,7 @@ void drawPauseMap(float centerX, float centerY) {
 		drawRow<6>(fb + y * subfb::STRIDE, subfb::W, U0, V, dU, 0);
 	}
 	if (!s_script.hideFrontend) {
+		drawTerritory(centerX,centerY,1,0,true);
 		const auto& war=scm_host::rules().war;
 		if (war.visible()) drawGangArea(subfb::W/2+(int)((war.local.x-centerX)*.25f),
 		                              subfb::H/2-(int)((war.local.y-centerY)*.25f),11);
@@ -672,7 +707,7 @@ void drawPauseMap(float centerX, float centerY) {
 			if (!mapPosition(m,wx,wy)) continue;
 			const int x = subfb::W / 2 + (int)((wx - centerX) / 4.f);
 			const int y = subfb::H / 2 - (int)((wy - centerY) / 4.f);
-			if ((unsigned)x < subfb::W && (unsigned)y < subfb::H) drawMarker(m, x, y);
+			if ((unsigned)x < subfb::W && (unsigned)y < subfb::H) drawMarker(m, x, y, true);
 		}
 	}
 	const int playerX = subfb::W / 2 + (int)((player::g.x - centerX) / 4.0f);
@@ -702,7 +737,7 @@ void drawFullPoints(int left, int top, int size) {
 		if (!mapPosition(m,wx,wy)) continue;
 		const int x = ((int)wx + 3000) * size / 6000;
 		const int y = (3000 - (int)wy) * size / 6000;
-		if ((unsigned)x < (unsigned)size && (unsigned)y < (unsigned)size) drawMarker(m, left + x, top + y);
+		if ((unsigned)x < (unsigned)size && (unsigned)y < (unsigned)size) drawMarker(m, left + x, top + y, true);
 	}
 }
 
@@ -742,13 +777,13 @@ static void drawBlips(float c, float s) {
 		if (!mapPosition(m,wx,wy)) continue;
 		const float dx = wx - player::g.x, dy = wy - player::g.y;
 		float u = (dx*c + dy*s) * k, v = (-dx*s + dy*c) * k;
-		const float d = u*u + v*v, limit = R - m.radius - 1;
+		const float d = u*u + v*v, limit = R - (m.drawRadius() + 1) * 1.415f;
 		if (d > limit*limit) {
 			if (m.shortRange && !(m.always && s_script.zoom)) continue;
 			const float scale = limit / sqrtf(d);
 			u *= scale; v *= scale;
 		}
-		drawMarker(m, CX + (int)u, CY - (int)v);
+		drawMarker(m, CX + (int)u, CY - (int)v, false);
 	}
 	for (int i = 0; i < 16; i++) {
 		const Blip& b = s_blips[i];
@@ -817,6 +852,7 @@ void draw(bool showBlips) {
 	++mapDraws;
 #endif
 	const float c = cosf(player::g.heading), s = sinf(player::g.heading);
+	drawTerritory(player::g.x,player::g.y,c,s,false);
 	if (!scm_host::rules().stadium) drawPoints(c, s);
 	// north indicator on the rim (world-north direction -> radar space)
 	if (s_north.col) {

@@ -33,7 +33,7 @@ struct Params {
 };
 void update(int h, const Params& p);
 
-enum Event : uint8_t { EV_DOOR_OPEN, EV_DOOR_CLOSE, EV_START_ENGINE, EV_CRASH, EV_PED_HIT, EV_WINDSCREEN, EV_EXPLOSION, EV_PART_OFF, EV_TYRE_BURST };
+enum Event : uint8_t { EV_DOOR_OPEN, EV_DOOR_CLOSE, EV_START_ENGINE, EV_CRASH, EV_PED_HIT, EV_WINDSCREEN, EV_EXPLOSION, EV_PART_OFF, EV_TYRE_BURST, EV_BODY_HIT };
 void event(int h, Event e, float x, float y, float z, float intensity = 0.0f);
 
 }

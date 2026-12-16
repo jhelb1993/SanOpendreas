@@ -15,6 +15,12 @@ struct TextStyle {
 	uint8_t font = 1, shadow = 0, edge = 0;
 	bool centre = false, right = false, justify = false, proportional = true;
 	bool background = false, beforeFade = false;
+
+	// Cap a single 32x20 glyph at the 640x480 virtual canvas.
+	void setScale(float x, float y) {
+		width = !(x > 0) ? 0 : x > 20 ? 20 : x;
+		height = !(y > 0) ? 0 : y > 24 ? 24 : y;
+	}
 };
 struct TextDraw {
 	TextStyle style;

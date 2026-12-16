@@ -23,6 +23,7 @@ int openArchive(const char* entry);
 int findBlock(const char* name);     // by DANM block name ("ped", "fat")
 // SCM requests are idempotent. Service at most one archive directory per frame.
 void requestScriptBlock(const char* name);
+void requestGreeting();
 void serviceScriptBlocks();
 int scriptBlock(const char* name);
 bool scriptBlockPending(const char* name);

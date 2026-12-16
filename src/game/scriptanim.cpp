@@ -132,22 +132,27 @@ float Track::command(int op, const char* name, float value) {
 	if (op == 0x062E) return state && (float)state->task == value && !state->finished ? 1 : 7;
 	if (!name) return 0;
 	const uint32_t hash = sa_hash::fnv1a(name);
-	if (op == 0x0611 && face && face->hash == hash) return 1;
-	State* layer = upper && upper->hash == hash ? upper : state;
-	if (!layer || layer->hash != hash) return 0;
+	State* layer = face && face->hash == hash ? face : upper && upper->hash == hash ? upper : state;
+	// Phase zero is a valid first frame. The host only falls back to
+	// locomotion for a missing association.
+	if (!layer || layer->hash != hash) return op == 0x0613 ? -1.f : 0.f;
 	auto& s = *layer;
 	switch (op) {
 	case 0x0611: return 1;
-	case 0x0613: return anim::phase(s.player);
+	case 0x0613:
+		if (!s.player.duration || s.player.time >= s.player.duration) return anim::phase(s.player);
+		return (s.player.time + s.fraction / 256.f) / s.player.duration;
 	case 0x061A: return (s.player.duration * 1000.0f) / 60.0f;
 	case 0x0612: s.paused = value == 0; break;
 	case 0x0393: s.speed = !(value > 0) ? 0 : value >= 16 ? 4096 : (int)(value * 256); break;
-	case 0x0614:
-		anim::setTime(s.player, !(value > 0) ? 0 : value >= 1 ? s.player.duration :
-		              (int)(value * s.player.duration + 0.5f));
-		s.fraction = 0;
+	case 0x0614: {
+		const int end = s.player.duration * 256;
+		const int at = !(value > 0) ? 0 : value >= 1 ? end : int(value * end + .5f);
+		anim::setTime(s.player, at >> 8);
+		s.fraction = at & 255;
 		s.finished = false;
 		break;
+	}
 	}
 	return 0;
 }
@@ -159,7 +164,8 @@ void Track::turnHead(const anim::Skeleton* skel, s32* world) const {
 	while (head < skel->numBones && skel->nodes[head].boneId != 5) ++head;
 	if (head == skel->numBones) return;
 	const s32 sn = sinLerp(headYaw), cs = cosLerp(headYaw);
-	const s32 x = world[12 * head + 9], y = world[12 * head + 10];
+	const s32 sp = sinLerp(headPitch), cp = cosLerp(headPitch);
+	const s32 x = world[12 * head + 9], y = world[12 * head + 10], z = world[12 * head + 11];
 	for (int i = head; i < skel->numBones; ++i) {
 		int parent = i;
 		while (parent > head) parent = skel->nodes[parent].parent;
@@ -167,7 +173,13 @@ void Track::turnHead(const anim::Skeleton* skel, s32* world) const {
 		s32* row = world + 12 * i;
 		for (int k = 0; k < 4; ++k, row += 3) {
 			const s32 px = k == 3 ? x : 0, py = k == 3 ? y : 0;
-			const s32 dx = row[0] - px, dy = row[1] - py;
+			const s32 dx = row[0] - px;
+			s32 dy = row[1] - py;
+			if (headPitch) {
+				const s32 pz = k == 3 ? z : 0, dz = row[2] - pz;
+				row[2] = pz + mulf32(dy, sp) + mulf32(dz, cp);
+				dy = mulf32(dy, cp) - mulf32(dz, sp);
+			}
 			row[0] = px + mulf32(dx, cs) - mulf32(dy, sn);
 			row[1] = py + mulf32(dx, sn) + mulf32(dy, cs);
 		}

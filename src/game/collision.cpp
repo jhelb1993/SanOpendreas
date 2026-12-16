@@ -334,8 +334,8 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 	}
 #endif
 	auto test = [&](const Near& n) {
-		if (n.object && n.object==ignoredObject) return;
-		if (!(n.object ? objects : buildings)) return;
+		// The cached near list can outlive a script collision change.
+		if (n.object ? (!objects || n.object==ignoredObject || !scm_host::objectSolid(n.object)) : !buildings) return;
 		int32_t O[3], E[3];
 #ifdef ARM9
 		colLocalPair(&n, wa, O, wb, E);
@@ -445,7 +445,7 @@ static void closestOnSegment(const int16_t* p, const int16_t* q, const int32_t c
 static bool sphereCore(int32_t w[3], int32_t rc, bool walls, uint8_t* surface, int ignoredObject=0, int body=-1) {
 	bool touched = false;
 	forSphere(w, rc, [&](const Near& n) {
-		if (n.object && n.object==ignoredObject) return;
+		if (n.object && (n.object==ignoredObject || !scm_host::objectSolid(n.object))) return;
 		const Model* c = n.c;
 		int32_t C[3];
 		toLocal(n, w, C);
