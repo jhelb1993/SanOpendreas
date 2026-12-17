@@ -4,12 +4,15 @@
 #include "engine/original_world.h"
 #include "engine/clock.h"
 
-#define PC_MODEL_CACHE 48
-#define PC_TEXTURE_CACHE 128
+#define PC_MODEL_CACHE 512
+#define PC_TEXTURE_CACHE 2048
+#define PC_VIEW_RANGE 350.0f
 
 typedef struct {
     int32_t id;
     dff_model mesh;
+    void *packed;
+    unsigned packed_size;
     unsigned last_used;
     int loaded;
 } pc_model_slot;
@@ -22,16 +25,29 @@ typedef struct {
 
 typedef struct {
     original_world world;
+    struct pc_placement *placements;
+    void (*draw_vehicle)(const unsigned char light[3]);
+    void (*draw_peds)(const unsigned char light[3]);
+    void (*draw_actor)(const unsigned char light[3]);
     pc_model_slot cache[PC_MODEL_CACHE];
     pc_texture_slot textures[PC_TEXTURE_CACHE];
-    unsigned frame;
+    // Hints only. Validate keys on every hit, including after eviction.
+    uint16_t model_hint[2048], texture_hint[4096];
+    unsigned frame, mesh_reads;
+    unsigned model_limit, texture_limit, read_limit;
+    float view_range;
+    int low_end, packed;
     sa_clock clock;
     float clock_fraction;
     float x, y, z;
-    float yaw, pitch;
+    float yaw, pitch, aspect;
 } pc_world_view;
 
+void pc_water_open(gamefiles *files);
+void pc_water_draw(const pc_world_view *view);
+void pc_water_close(void);
 int pc_world_open(pc_world_view *view, const char *source);
+void pc_world_set_low_end(pc_world_view *view, int enabled);
 void pc_world_close(pc_world_view *view);
 void pc_world_move(pc_world_view *view, float world_x, float world_y, float turn,
                    float look, float vertical, float dt);

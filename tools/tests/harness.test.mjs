@@ -11,7 +11,7 @@ import {ZipWriter} from '../../web/zip.mjs';
 const root = resolve(import.meta.dirname, '../..');
 
 test('native target profiles match the browser selector', async t => {
-    const build = spawnSync('make', ['-f', 'tools/portable/Makefile', 'build/harness'],
+    const build = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile', 'build/harness'],
         {cwd: root, encoding: 'utf8'});
     if (build.error?.code === 'ENOENT') return t.skip('C compiler unavailable');
     assert.equal(build.status, 0, build.stderr);
@@ -48,7 +48,7 @@ test('native target profiles match the browser selector', async t => {
 });
 
 test('future console profile is recognized but not exposed before its backend exists', async t => {
-    const build = spawnSync('make', ['-f', 'tools/portable/Makefile', 'build/harness'],
+    const build = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile', 'build/harness'],
         {cwd: root, encoding: 'utf8'});
     if (build.error?.code === 'ENOENT') return t.skip('C compiler unavailable');
     assert.equal(build.status, 0, build.stderr);
@@ -112,18 +112,24 @@ test('PC builds invoke the native backends without copying game assets', async t
     }
     const bin = join(temp, 'bin');
     await mkdir(bin);
-    await writeFile(join(bin, 'make'),
+    await writeFile(join(bin, process.platform === 'openbsd' ? 'gmake' : 'make'),
         '#!/bin/sh\nprintf "%s\\n" "$*" >> "$BUILD_LOG"\n');
-    await chmod(join(bin, 'make'), 0o755);
+    await chmod(join(bin, process.platform === 'openbsd' ? 'gmake' : 'make'), 0o755);
     const log = join(temp, 'commands.txt');
-    for (const target of ['linux', 'windows']) {
+    const targets = ['linux', 'linux-x86-lowend', 'linux-aarch64-rpi', 'openbsd', 'windows'];
+    for (const target of targets) {
         const result = spawnSync(join(root, 'build/harness'),
             ['build', target, '--source', game], {cwd: root, encoding: 'utf8',
                 env: {...process.env, BUILD_LOG: log, PATH: `${bin}:${process.env.PATH}`}});
         assert.equal(result.status, 0, result.stderr);
     }
-    assert.equal(await readFile(log, 'utf8'),
-        '-f platform/pc/Makefile linux\n-f platform/pc/Makefile windows\n');
+    const convert = `-j4 -f platform/pc/Makefile PC_SOURCE=${game} pc-assets\n`;
+    const assets = spawnSync(join(root, 'build/harness'), ['assets', 'linux', '--source', game],
+        {cwd: root, encoding: 'utf8', env: {...process.env, BUILD_LOG: log, PATH: `${bin}:${process.env.PATH}`}});
+    assert.equal(assets.status, 0, assets.stderr);
+    assert.equal(await readFile(log, 'utf8'), targets.map(target =>
+        (target.startsWith('linux-') ? convert : '') +
+        `-j4 -f platform/pc/Makefile ${target}\n`).join('') + convert);
 });
 
 test('PC packaging keeps original bytes and produces a readable ZIP64 archive', async t => {

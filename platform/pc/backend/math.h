@@ -28,6 +28,12 @@ inline int32_t squareRootFixed(int32_t a) {
 	return a > 0 ? (int32_t)sqrt((double)a * 4096.0) : 0;
 }
 inline float angle(float y, float x) { return atan2f(y, x); }
+// One turn is 32768 angle units. Return signed 20.12 components.
+inline void sincosFixed(int angle, int32_t& s, int32_t& c) {
+	const float radians = float(angle & 0x7fff) * (6.28318530718f / 32768.f);
+	s = (int32_t)lroundf(sinf(radians) * 4096.f);
+	c = (int32_t)lroundf(cosf(radians) * 4096.f);
+}
 inline void sincos(float radians, float& s, float& c) {
 	s = sinf(radians);
 	c = cosf(radians);

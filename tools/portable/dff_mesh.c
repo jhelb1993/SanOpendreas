@@ -287,6 +287,38 @@ void dff_free_model(dff_model *model) {
     memset(model, 0, sizeof *model);
 }
 
+// CClumpModelInfo collision plugin. COL2/3 sphere offsets are relative
+// to the size field, and each record ends with four surface bytes.
+int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
+    if (!body) return 0;
+    body->count = 0;
+    chunk clump, extension, col;
+    if (!data || !first(data, 0, length, 0x10, &clump) ||
+        !first(data, clump.start, clump.end, 3, &extension) ||
+        !first(data, extension.start, extension.end, 0x253f2fa, &col)) return 0;
+    const uint8_t *p = data + col.start;
+    size_t size = col.end - col.start;
+    if (size < 108 || (memcmp(p,"COL3",4) && memcmp(p,"COL2",4)) ||
+        read32(p+4) > size-8 || read32(p+4) < 100) return 0;
+    size = read32(p+4) + 8;
+    unsigned count = read16(p+72);
+    size_t offset = read32(p+84);
+    if (!count || count > sizeof body->spheres / sizeof body->spheres[0] ||
+        offset < 104 || offset > size-4 || count > (size-4-offset)/20) return 0;
+    for (unsigned i=0; i<count; ++i) {
+        const uint8_t *s = p + 4 + offset + 20*i;
+        float x = read_float(s,0), y = read_float(s+4,0);
+        float z = read_float(s+8,0), r = read_float(s+12,0);
+        if (!(fabsf(x)<32 && fabsf(y)<32 && fabsf(z)<32 && r>0 && r<16)) return 0;
+        body->spheres[i].x=x;
+        body->spheres[i].y=y;
+        body->spheres[i].z=z;
+        body->spheres[i].r=r;
+    }
+    body->count = count;
+    return 1;
+}
+
 int dff_parse_model(const uint8_t *data, size_t length, dff_model *model) {
     if (!data || !model) return 0;
     memset(model, 0, sizeof *model);

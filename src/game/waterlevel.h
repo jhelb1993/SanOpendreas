@@ -20,6 +20,7 @@ const Bounds* bounds();
 
 // Lazy: reads the table from the open vehicles.dveh on first use.
 bool available();
+void shutdown();
 // CWaterLevel::GetWaterLevelNoWaves: surface z at (x, y), false = no water.
 bool levelAt(float x, float y, float& z);
 bool levelCu(int32_t x, int32_t y, int32_t& z);   // SA world in cu (1/128 m)

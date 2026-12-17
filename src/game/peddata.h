@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "game/ped_types.h"
+#include "game/popcycle.h"
 
 // The ped half of CModelInfo + CPedStats + CPopulation's ped groups + CPopCycle's
 // table + CTheZones' zone info + CPathFind's ped nodes, from data/peds.dped
@@ -37,9 +38,6 @@ int findAnimGroup(const char* name);
 // CPopulation::m_PedGroups: model indices of ePopcyclePedGroup g.
 int groupSize(int g);
 int groupMember(int g, int k);
-// CPopulation::m_TranslationArray: ePopcycleGroup (0..17 others, 18.. gangs) and
-// world zone (0 LA, 1 SF, 2 VG) -> ePopcyclePedGroup.
-int pedGroupOf(int popGroup, int worldZone);
 // CPopCycle::m_nMaxNumPeds & co for [zone type][weekend][2 h slot].
 bool popRow(int zoneType, int weekend, int slot, PopRow& out);
 // CTheZones::GetZoneInfo: the smallest zone around (x, y), or null.

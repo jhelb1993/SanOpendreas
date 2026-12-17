@@ -1,4 +1,12 @@
 #include "platform/pc/world_view.h"
+#include "platform/pc/game_state_bridge.h"
+#include "engine/world_memory.h"
+#ifndef _WIN32
+#include "platform/pc/assets/lowend.h"
+#include "platform/pc/hud.h"
+void pc_draw_signal(int id,const float* matrix);
+int pc_prop_pose(const ipl_instance* in,float* pose);
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -11,9 +19,28 @@
 
 #define PC_PI 3.14159265358979323846f
 
+struct pc_placement {
+    const ide_object *object;
+    pc_model_slot *slot;
+    float switch_distance;
+    int covered, pending;
+};
+
 int pc_world_open(pc_world_view *view, const char *source) {
     memset(view, 0, sizeof *view);
     if (!original_world_open(&view->world, source)) return 0;
+    view->placements = world_records(view->world.instance_count, sizeof *view->placements);
+    if (!view->placements) { original_world_close(&view->world); return 0; }
+    for (size_t i = 0; i < view->world.instance_count; ++i) {
+        const ipl_instance *item = view->world.instances + i;
+        const ide_object *object = original_world_model(&view->world, item->model);
+        view->placements[i].object = object;
+        if (item->lod < 0 || !object) continue;
+        struct pc_placement *parent = &view->placements[item->lod];
+        parent->switch_distance = fmaxf(parent->switch_distance, fmaxf(110.f, object->draw_distance));
+    }
+    pc_water_open(&view->world.files);
+    pc_world_set_low_end(view, 0);
     view->x = 2495.0f;
     view->y = -1664.0f;
     view->z = 15.2f;
@@ -24,11 +51,49 @@ int pc_world_open(pc_world_view *view, const char *source) {
     return 1;
 }
 
-void pc_world_close(pc_world_view *view) {
-    for (unsigned i = 0; i < PC_MODEL_CACHE; i++)
+static void trim_cache(pc_world_view *view, unsigned models, unsigned textures) {
+    for (unsigned i = models; i < view->model_limit; ++i) {
         if (view->cache[i].loaded > 0) dff_free_model(&view->cache[i].mesh);
-    for (unsigned i = 0; i < PC_TEXTURE_CACHE; i++)
+        world_release(view->cache[i].packed);
+        view->cache[i] = (pc_model_slot){0};
+    }
+    for (unsigned i = textures; i < view->texture_limit; ++i) {
         if (view->textures[i].loaded > 0) glDeleteTextures(1, &view->textures[i].id);
+        view->textures[i] = (pc_texture_slot){0};
+    }
+    memset(view->model_hint, 0, sizeof view->model_hint);
+    memset(view->texture_hint, 0, sizeof view->texture_hint);
+}
+
+void pc_world_set_low_end(pc_world_view *view, int enabled) {
+    unsigned models = enabled ? 256 : PC_MODEL_CACHE;
+    unsigned textures = enabled ? 1024 : PC_TEXTURE_CACHE;
+    if (enabled != view->low_end) {
+        trim_cache(view, 0, 0);
+#ifndef _WIN32
+        // Keep the stream open for already initialized collision records.
+        if (enabled && !view->packed) {
+            const char *path=getenv("GTASADS_PC_PACK");
+            view->packed=pc_pack_open(&view->world.files,path ? path : PC_PACK_PATH);
+            fprintf(stderr,"Low-End assets: %s\n",view->packed ? "packed" : "original fallback");
+        }
+#endif
+    }
+    view->model_limit = models;
+    view->texture_limit = textures;
+    view->view_range = enabled ? 200.f : PC_VIEW_RANGE;
+    view->read_limit = enabled ? 8 : 16;
+    view->low_end = enabled;
+}
+
+void pc_world_close(pc_world_view *view) {
+    trim_cache(view, 0, 0);
+#ifndef _WIN32
+    pc_pack_close();
+#endif
+    pc_water_close();
+    world_release(view->placements);
+    view->placements = NULL;
     original_world_close(&view->world);
 }
 
@@ -50,54 +115,133 @@ void pc_world_move(pc_world_view *view, float world_x, float world_y, float turn
     }
 }
 
+#ifndef _WIN32
+static int valid_mesh(const uint8_t *p, size_t bytes) {
+    const uint8_t *end=p+bytes;
+    while (p<end) {
+        if ((size_t)(end-p)<sizeof(pc_geometry)) return 0;
+        const pc_geometry *g=(const pc_geometry *)p;
+        p+=sizeof *g;
+        if (!g->vertices || g->vertices>(size_t)(end-p)/sizeof(pc_vertex)) return 0;
+        p+=g->vertices*sizeof(pc_vertex);
+        for (unsigned m=0;m<g->batches;m++) {
+            if ((size_t)(end-p)<sizeof(pc_batch)) return 0;
+            const pc_batch *b=(const pc_batch *)p;
+            p+=sizeof *b;
+            if (b->texture[127] || b->count%3 || b->count>(size_t)(end-p)/2) return 0;
+            const uint16_t *indices=(const uint16_t *)p;
+            for (unsigned i=0;i<b->count;i++) if (indices[i]>=g->vertices) return 0;
+            size_t span=(b->count*2+3)&~3u;
+            if (span>(size_t)(end-p)) return 0;
+            p+=span;
+        }
+    }
+    return p==end;
+}
+#endif
+
 static pc_model_slot *mesh_for(pc_world_view *view, const ide_object *object) {
-    pc_model_slot *oldest = &view->cache[0];
-    for (unsigned i = 0; i < PC_MODEL_CACHE; i++) {
+    uint16_t *hint = &view->model_hint[(unsigned)object->id % 2048];
+    pc_model_slot *oldest = &view->cache[*hint];
+    if (oldest->loaded && oldest->id == object->id) {
+        oldest->last_used = view->frame;
+        return oldest->loaded > 0 ? oldest : NULL;
+    }
+    for (unsigned i = 0; i < view->model_limit; i++) {
         pc_model_slot *slot = &view->cache[i];
-        if (slot->loaded && slot->id == object->id) {
+        if (!slot->loaded) { oldest = slot; break; }
+        if (slot->id == object->id) {
+            *hint = (uint16_t)i;
             slot->last_used = view->frame;
             return slot->loaded > 0 ? slot : NULL;
         }
-        if (!slot->loaded || slot->last_used < oldest->last_used) oldest = slot;
+        if (slot->last_used < oldest->last_used) oldest = slot;
     }
     if (oldest->loaded && oldest->last_used == view->frame) return NULL;
+    if (view->mesh_reads >= view->read_limit) return NULL;
+    view->mesh_reads++;
+    *hint = (uint16_t)(oldest - view->cache);
     if (oldest->loaded > 0) dff_free_model(&oldest->mesh);
+    world_release(oldest->packed);
+    oldest->packed=NULL;
     oldest->mesh = (dff_model){0};
     oldest->id = object->id;
     oldest->last_used = view->frame;
+#ifndef _WIN32
+    if (view->low_end && view->packed) {
+        const pc_pack_entry *e=pc_find(pc_key(PC_MESH,object->txd,object->name));
+        uint8_t *data=pc_unpack_alloc(e);
+        if (data && valid_mesh(data,e->size)) {
+            oldest->packed=data;
+            oldest->packed_size=e->size;
+            oldest->loaded=1;
+            return oldest;
+        }
+        world_release(data);
+    }
+#endif
     oldest->loaded = original_world_load_mesh(&view->world, object, &oldest->mesh) ?
                      1 : -1;
     return oldest->loaded > 0 ? oldest : NULL;
 }
 
 static unsigned texture_for(pc_world_view *view, const char *txd, const char *name) {
-    pc_texture_slot *oldest = &view->textures[0];
-    for (unsigned i = 0; i < PC_TEXTURE_CACHE; i++) {
+    uint32_t key = 2166136261u;
+    for (const char *p = txd; *p; ++p) key = (key ^ (uint8_t)*p) * 16777619u;
+    for (const char *p = name; *p; ++p) key = (key ^ (uint8_t)*p) * 16777619u;
+    uint16_t *hint = &view->texture_hint[key % 4096];
+    pc_texture_slot *oldest = &view->textures[*hint];
+    if (oldest->loaded && !strcmp(oldest->txd, txd) && !strcmp(oldest->name, name)) {
+        oldest->last_used = view->frame;
+        return oldest->id;
+    }
+    for (unsigned i = 0; i < view->texture_limit; i++) {
         pc_texture_slot *slot = &view->textures[i];
-        if (slot->loaded && !strcmp(slot->txd, txd) && !strcmp(slot->name, name)) {
+        if (!slot->loaded) { oldest = slot; break; }
+        if (!strcmp(slot->txd, txd) && !strcmp(slot->name, name)) {
+            *hint = (uint16_t)i;
             slot->last_used = view->frame;
             return slot->loaded > 0 ? slot->id : 0;
         }
-        if (!slot->loaded || slot->last_used < oldest->last_used) oldest = slot;
+        if (slot->last_used < oldest->last_used) oldest = slot;
     }
     if (oldest->loaded && oldest->last_used == view->frame) return 0;
+    *hint = (uint16_t)(oldest - view->textures);
     if (oldest->loaded > 0) glDeleteTextures(1, &oldest->id);
     uint8_t *rgba = NULL;
     uint16_t width = 0, height = 0;
-    int loaded = original_world_load_texture(&view->world, txd, name,
+#ifndef _WIN32
+    if (view->low_end && view->packed) {
+        const pc_pack_entry *e=pc_find(pc_key(PC_TEXTURE,txd,name));
+        if (e) {
+            width=e->extra&65535;
+            height=e->extra>>16;
+            if (width<=256 && height<=256 && e->size==4u*width*height) rgba=pc_unpack_alloc(e);
+        }
+    }
+#endif
+    int from_pack = rgba != NULL;
+    int loaded = from_pack || original_world_load_texture(&view->world, txd, name,
                                               &rgba, &width, &height);
     oldest->loaded = loaded ? 1 : -1;
     oldest->id = 0;
     if (loaded) {
         glGenTextures(1, &oldest->id);
         glBindTexture(GL_TEXTURE_2D, oldest->id);
+#ifdef GL_GENERATE_MIPMAP
+        // Linux requests a compatibility context with OpenGL 2.1.
+        glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+#else
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+#endif
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, rgba);
-        free(rgba);
+        if (from_pack) world_release(rgba);
+        else free(rgba);
     }
     snprintf(oldest->txd, sizeof oldest->txd, "%s", txd);
     snprintf(oldest->name, sizeof oldest->name, "%s", name);
@@ -118,8 +262,38 @@ static void instance_matrix(const ipl_instance *instance, GLfloat m[16]) {
     memcpy(m, matrix, sizeof matrix);
 }
 
+#ifndef _WIN32
+static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
+                        const ide_object *object, const uint8_t light[3]) {
+    const uint8_t *p=slot->packed, *end=p+slot->packed_size;
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    while (p<end) {
+        const pc_geometry *g=(const pc_geometry *)p;
+        const pc_vertex *v=(const pc_vertex *)(g+1);
+        glVertexPointer(3,GL_FLOAT,sizeof *v,v->xyz);
+        glTexCoordPointer(2,GL_FLOAT,sizeof *v,v->uv);
+        p=(const uint8_t *)(v+g->vertices);
+        for (unsigned m=0;m<g->batches;m++) {
+            const pc_batch *b=(const pc_batch *)p;
+            p+=sizeof *b;
+            unsigned texture=*b->texture ? texture_for(view,object->txd,b->texture) : 0;
+            if (texture) {
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(GL_TEXTURE_2D,texture);
+            } else glDisable(GL_TEXTURE_2D);
+            glColor3ub(b->color[0]*light[0]/255,b->color[1]*light[1]/255,b->color[2]*light[2]/255);
+            glDrawElements(GL_TRIANGLES,b->count,GL_UNSIGNED_SHORT,p);
+            p+=(b->count*2+3)&~3u;
+        }
+    }
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+}
+#endif
+
 static void draw_model(pc_world_view *view, const dff_model *model,
-                       const ide_object *object) {
+                       const ide_object *object, const uint8_t light[3]) {
     for (uint32_t g = 0; g < model->geometry_count; g++) {
         const dff_geometry *geometry = &model->geometries[g];
         if (!geometry->vertices || !geometry->triangles) continue;
@@ -130,7 +304,8 @@ static void draw_model(pc_world_view *view, const dff_model *model,
                 const dff_material *material = &geometry->materials[m];
                 if (*material->texture && geometry->uvs)
                     texture = texture_for(view, object->txd, material->texture);
-                glColor3ub(material->rgba[0], material->rgba[1], material->rgba[2]);
+                glColor3ub(material->rgba[0] * light[0] / 255, material->rgba[1] * light[1] / 255,
+                           material->rgba[2] * light[2] / 255);
             } else {
                 unsigned tint = (unsigned)object->id * 2654435761u;
                 glColor3ub((GLubyte)(130 + (tint & 31)),
@@ -152,7 +327,7 @@ static void draw_model(pc_world_view *view, const dff_model *model,
                     const double *pos = geometry->vertices + (size_t)index * 3;
                     if (texture) {
                         const double *uv = geometry->uvs + (size_t)index * 2;
-                        glTexCoord2d(uv[0], 1.0 - uv[1]);
+                        glTexCoord2d(uv[0], uv[1]);
                     }
                     glVertex3d(pos[0], pos[2], -pos[1]);
                 }
@@ -165,45 +340,119 @@ static void draw_model(pc_world_view *view, const dff_model *model,
 void pc_world_draw(pc_world_view *view, int width, int height) {
     if (width < 1 || height < 1) return;
     glViewport(0, 0, width, height);
-    glClearColor(0.27f, 0.48f, 0.67f, 1.0f);
+    pc_environment env;
+    pc_environment_update(&view->clock, view->clock_fraction, view->x, view->y, view->z,
+                          view->view_range, &env);
+    const GLfloat fog[4] = {env.horizon[0]/255.f, env.horizon[1]/255.f, env.horizon[2]/255.f, 1};
+    glClearColor(fog[0], fog[1], fog[2], 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    const float horizon = fmaxf(-2.f, tanf(view->pitch) / .7f);
+    glBegin(GL_QUADS);
+    glColor3ubv(env.horizon);
+    glVertex2f(-1,horizon); glVertex2f(1,horizon);
+    glColor3ubv(env.top);
+    glVertex2f(1,horizon+1); glVertex2f(-1,horizon+1);
+    glVertex2f(-1,horizon+1); glVertex2f(1,horizon+1);
+    glVertex2f(1,horizon+3); glVertex2f(-1,horizon+3);
+    glEnd();
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_FOG);
     glFogi(GL_FOG_MODE, GL_LINEAR);
-    glFogf(GL_FOG_START, 90.0f);
-    glFogf(GL_FOG_END, 230.0f);
-    const GLfloat fog[4] = {0.27f, 0.48f, 0.67f, 1.0f};
+    glFogf(GL_FOG_START, env.fog_start);
+    glFogf(GL_FOG_END, env.fog_end);
     glFogfv(GL_FOG_COLOR, fog);
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
     const double aspect = (double)width / height;
-    glFrustum(-0.07 * aspect, 0.07 * aspect, -0.07, 0.07, 0.1, 240.0);
+    view->aspect = (float)aspect;
+    glFrustum(-0.07 * aspect, 0.07 * aspect, -0.07, 0.07, 0.1, view->view_range + 50.0);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
     glRotatef(view->pitch * (180.0f / PC_PI), 1, 0, 0);
     glRotatef(view->yaw * (180.0f / PC_PI), 0, 1, 0);
     glTranslatef(-view->x, -view->z, view->y);
     view->frame++;
-    for (size_t i = 0; i < view->world.instance_count; i++) {
+    view->mesh_reads = 0;
+    // Resolve detailed meshes before their parent. Cache entries touched
+    // this frame cannot be evicted until the following frame.
+    for (size_t i = 0; i < view->world.instance_count; ++i) {
+        view->placements[i].slot = NULL;
+        view->placements[i].covered = view->placements[i].pending = 0;
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        for (size_t i = 0; i < view->world.instance_count; ++i) {
+            const ipl_instance *instance = &view->world.instances[i];
+            struct pc_placement *item = view->placements + i;
+            const ide_object *object = item->object;
+            if (!object || instance->area || (item->covered && !item->pending)) continue;
+            if ((item->switch_distance > 0) != (pass == 2)) continue;
+            const int hour = (int)view->clock.hour;
+            if (object->on != object->off &&
+                (object->on < object->off ? hour < object->on || hour >= object->off :
+                                            hour < object->on && hour >= object->off)) continue;
+            // Every member of a linked group switches at the same distance.
+            struct pc_placement *parent = instance->lod < 0 ? NULL : &view->placements[instance->lod];
+            const ipl_instance *anchor = parent && parent->object ? &view->world.instances[instance->lod] : instance;
+            const float dx = (float)anchor->transform[0] - view->x;
+            const float dy = (float)anchor->transform[1] - view->y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > view->view_range * view->view_range || (pass < 2 && (d2 >= 110.f * 110.f) != pass)) continue;
+            if (parent && parent->object && d2 > parent->switch_distance * parent->switch_distance) continue;
+            item->slot = mesh_for(view, object);
+            if (parent) {
+                if (item->slot) parent->covered = 1;
+                else parent->pending = 1;
+            }
+        }
+    }
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, .45f);
+    for (size_t i = 0; i < view->world.instance_count; ++i) {
+        const struct pc_placement *item = view->placements + i;
+        if (!item->slot) continue;
         const ipl_instance *instance = &view->world.instances[i];
-        if (instance->area != 0) continue;
-        float dx = (float)instance->transform[0] - view->x;
-        float dy = (float)instance->transform[1] - view->y;
-        if (dx * dx + dy * dy > 200.0f * 200.0f) continue;
-        const ide_object *object = original_world_model(&view->world, instance->model);
-        if (!object) continue;
-        pc_model_slot *slot = mesh_for(view, object);
-        if (!slot) continue;
+        if (instance->lod >= 0 && view->placements[instance->lod].slot) continue;
         GLfloat m[16];
         instance_matrix(instance, m);
         glPushMatrix();
         glTranslatef((GLfloat)instance->transform[0],
                      (GLfloat)instance->transform[2],
                      (GLfloat)-instance->transform[1]);
+#ifndef _WIN32
+        float pose[7];
+        int fallen=pc_prop_pose(instance,pose);
+        if (fallen) {
+            glTranslatef(pose[0],pose[2]-pose[6],-pose[1]);
+            glRotatef(pose[3],pose[4],0,pose[5]);
+            glTranslatef(0,pose[6],0);
+        }
+#endif
         glMultMatrixf(m);
-        draw_model(view, &slot->mesh, object);
+#ifndef _WIN32
+        if (item->slot->packed) draw_packed(view,item->slot,item->object,env.light);
+        else
+#endif
+        draw_model(view, &item->slot->mesh, item->object, env.light);
+#ifndef _WIN32
+        if (!fallen && instance->model>=1283 && instance->model<=1352)
+            pc_draw_signal(instance->model,m);
+#endif
         glPopMatrix();
     }
+    glDisable(GL_ALPHA_TEST);
+    if (view->draw_vehicle) view->draw_vehicle(env.light);
+    if (view->draw_peds) view->draw_peds(env.light);
+    if (view->draw_actor) view->draw_actor(env.light);
+    pc_water_draw(view);
+#ifndef _WIN32
+    if (view->draw_vehicle) pc_draw_world_blips(view);
+#endif
     glDisable(GL_FOG);
     glDisable(GL_DEPTH_TEST);
 }

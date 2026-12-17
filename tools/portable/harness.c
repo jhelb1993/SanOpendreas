@@ -104,7 +104,8 @@ static int load_profile(const char *name, Profile *profile) {
                  !strcmp(profile->package, "sd") && length > suffix &&
                  !strcmp(profile->artifact + length - suffix, extension);
     } else if (!strcmp(profile->platform, "pc"))
-        valid &= !strcmp(profile->assets, "original") && !profile->rules[0] &&
+        valid &= (!strcmp(profile->assets, "original") || !strcmp(profile->assets, "lowend")) &&
+                 !profile->rules[0] &&
                  !strcmp(profile->package, "original") &&
                  !strcmp(profile->variant, name);
     else
@@ -207,13 +208,31 @@ int main(int argc, char **argv) {
             }
         }
         if (!ds) {
+#ifdef __OpenBSD__
+            const char *pc_make = "gmake";
+#else
+            const char *pc_make = "make";
+#endif
+            const int assets_only=!strcmp(action,"assets");
+            if (!strcmp(profile.assets,"lowend") ||
+                (assets_only && (!strcmp(target,"linux") || !strcmp(target,"openbsd")))) {
+                char arg[4096];
+                if (snprintf(arg,sizeof arg,"PC_SOURCE=%s",source)>=(int)sizeof arg) return 2;
+                const char *const convert[]={pc_make,"-j4","-f","platform/pc/Makefile",
+                                             arg,"pc-assets",NULL};
+                if (run(convert)) return 1;
+                if (assets_only) return 0;
+            }
             if (!strcmp(action, "build")) {
                 if (strcmp(profile.variant, "linux") &&
+                    strcmp(profile.variant, "linux-x86-lowend") &&
+                    strcmp(profile.variant, "linux-aarch64-rpi") &&
+                    strcmp(profile.variant, "openbsd") &&
                     strcmp(profile.variant, "windows")) {
                     fprintf(stderr, "No PC backend for %s.\n", profile.variant);
                     return 1;
                 }
-                const char *const pc[] = {"make", "-f", "platform/pc/Makefile",
+                const char *const pc[] = {pc_make, "-j4", "-f", "platform/pc/Makefile",
                                           profile.variant, NULL};
                 if (run(pc)) return 1;
                 printf("Built build/%s/%s (original game files required at runtime).\n",

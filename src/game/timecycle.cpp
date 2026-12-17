@@ -5,11 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "game/entryexits.h"
-#include "game/player.h"
-#include "game/scm_rules.h"
+#include "platform/environment.h"
+#include "platform/files.h"
 #include "game/weather.h"
-#include "hud/hud.h"
+#include "platform/log.h"
 #include "mem/mem.h"
 
 namespace timecycle {
@@ -55,7 +54,7 @@ static void parseLine(const char* line, Colours& c) {
 		&farClip, &fogStart, &lightOnGround, &lowR, &lowG, &lowB, &botR, &botG, &botB,
 		&waterR, &waterG, &waterB, &waterA, &fx1A, &fx1R, &fx1G, &fx1B, &fx2A, &fx2R, &fx2G, &fx2B,
 		&cloudAlpha, &highLight, &waterFog, &dirMult);
-	if (n < 51) hud::log("\x1b[33mtimecyc: short line (%d)\x1b[39m", n);
+	if (n < 51) logging::message("\x1b[33mtimecyc: short line (%d)\x1b[39m", n);
 	c = Colours{
 		(u8)ambR, (u8)ambG, (u8)ambB, (u8)ambObjR, (u8)ambObjG, (u8)ambObjB,
 		(u8)skyTopR, (u8)skyTopG, (u8)skyTopB, (u8)skyBotR, (u8)skyBotG, (u8)skyBotB,
@@ -81,8 +80,8 @@ bool loadStep() {
 		if (!s_tab) return true;
 		memset(s_tab, 0, sizeof(Colours) * NUM_HOURS * weather::NUM_WEATHERS);
 	}
-	if (!s_file && !(s_file = fopen("game:/data/timecyc.dat", "r"))) {
-		hud::log("\x1b[31mtimecyc.dat missing\x1b[39m");
+	if (!s_file && !(s_file = files::open("game:/data/timecyc.dat", "r"))) {
+		logging::message("\x1b[31mtimecyc.dat missing\x1b[39m");
 		s_loadWeather = weather::NUM_WEATHERS;   // all-zero table: black sky, no fog
 		return true;
 	}
@@ -97,7 +96,7 @@ bool loadStep() {
 	if (++s_loadWeather < weather::NUM_WEATHERS) return false;
 	fclose(s_file);
 	s_file = nullptr;
-	hud::log("timecyc: %d weathers x %d hours", (int)weather::NUM_WEATHERS, NUM_HOURS);
+	logging::message("timecyc: %d weathers x %d hours", (int)weather::NUM_WEATHERS, NUM_HOURS);
 	return true;
 }
 
@@ -143,7 +142,8 @@ void update(float camX, float camY, float camZ) {
 	static const u8 k_samples[NUM_HOURS + 1] = { 0, 5, 6, 7, 12, 19, 20, 22, 24 };
 	static const u8 k_grey[NUM_HOURS] = { 30, 30, 30, 50, 60, 60, 50, 35 };
 
-	float hours = player::minutesToday() / 60.0f;
+	const float minutes = environment::minutesToday();
+	float hours = minutes / 60.0f;
 	if (hours > 23.999f) hours = 23.999f;
 	int cur = 0;
 	while (hours >= (float)k_samples[cur + 1]) cur++;
@@ -158,7 +158,8 @@ void update(float camX, float camY, float camZ) {
 	blend(s_cur, a, b, (int)(weather::g.interpolation * 256.0f));
 
 	// ENEX colours are one-based indices into the two extra colour tracks.
-	const int extra = entryexits::skyColour() - 1;
+	const auto script = environment::colours();
+	const int extra = script.sky - 1;
 	if (extra >= 0 && extra < 2 * NUM_HOURS) {
 		const auto& sky = sample(extra % NUM_HOURS, weather::EXTRACOLOURS_1 + extra / NUM_HOURS);
 		s_cur.skyTopR = sky.skyTopR; s_cur.skyTopG = sky.skyTopG; s_cur.skyTopB = sky.skyTopB;
@@ -166,7 +167,6 @@ void update(float camX, float camY, float camZ) {
 	}
 
 	// CTimeCycle::StartExtraColour. Fade back to the live weather / ENEX sky.
-	const auto& script=scm_host::rules().presentation.extraColour;
 	if (script.weight && script.index>=0 && script.index<2*NUM_HOURS) {
 		const auto& colour=sample(script.index%NUM_HOURS,weather::EXTRACOLOURS_1+script.index/NUM_HOURS);
 		const int weight=(script.weight*256+500)/1000;
@@ -174,7 +174,7 @@ void update(float camX, float camY, float camZ) {
 	}
 
 	// m_VectorToSun: one full turn per day, noon overhead
-	const float ang = player::minutesToday() * (3.14159265f / 720.0f);
+	const float ang = minutes * (3.14159265f / 720.0f);
 	float v[3] = { 0.7f + sinf(ang), -0.7f, 0.2f - cosf(ang) };
 	const float inv = 1.0f / sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
 	for (int i = 0; i < 3; i++) s_toSun[i] = v[i] * inv;
@@ -191,7 +191,7 @@ const float* vectorToSun() { return s_toSun; }
 void belowHorizonGrey(u8& r, u8& g, u8& b) { r = s_grey[0]; g = s_grey[1]; b = s_grey[2]; }
 
 float dayNightBalance() {
-	const float m = player::minutesToday();
+	const float m = environment::minutesToday();
 	if (m < 360.0f) return 1.0f;
 	if (m < 420.0f) return (420.0f - m) / 60.0f;
 	if (m < 1200.0f) return 0.0f;

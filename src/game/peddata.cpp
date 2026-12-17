@@ -3,16 +3,6 @@
 
 namespace peddata {
 
-int pedGroupOf(int group, int worldZone) {
-	// ePopcycleGroup -> first ePopcyclePedGroup; LA/SF/VG variants are adjacent.
-	static const uint8_t base[18] = { 0, 3, 6, 9, 10, 11, 14, 17, 20, 23, 26, 29, 30, 33, 36, 39, 40, 41 };
-	static const uint8_t triple[18] = { 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0 };
-	if (worldZone < 0 || worldZone > 2) worldZone = 0;
-	if (group >= 0 && group < 18) return base[group] + (triple[group] ? worldZone : 0);
-	if (group >= 18 && group < 33) return group + 24;
-	return -1;
-}
-
 #ifdef ARM9
 static_assert(sizeof(PathNode) == 16 && offsetof(PathNode, x) == 0 && offsetof(PathNode, y) == 2);
 static_assert(sizeof(Zone) == 24 && offsetof(Zone, y2) == 6);

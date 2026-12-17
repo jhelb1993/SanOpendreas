@@ -1,4 +1,5 @@
 #include "platform/anim_source.h"
+#include "platform/pc/assets/lowend.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@ namespace anim_source {
 
 struct Reader {
 	ifp_package* original;
+	uint8_t* packed;
 };
 
 static gamefiles s_game;
@@ -37,6 +39,7 @@ static bool same(const char* a, const char* b) {
 void close(Reader* reader) {
 	if (!reader) return;
 	ifp_release(reader->original);
+	mem::free(reader->packed);
 	mem::free(reader);
 }
 
@@ -58,6 +61,7 @@ static Reader* parsed(uint8_t* bytes, size_t length, Directory& out) {
 		return nullptr;
 	}
 	reader->original = package;
+	reader->packed = nullptr;
 	for (size_t i = 0; i < count; i++) {
 		const size_t seqCount = ifp_sequence_count(package, i);
 		if (seqCount > UINT16_MAX || seqCount > (SIZE_MAX - sizeof(anim_backend::ClipData)) / sizeof(anim_backend::Track)) {
@@ -87,9 +91,85 @@ static Reader* parsed(uint8_t* bytes, size_t length, Directory& out) {
 	return reader;
 }
 
+#ifndef _WIN32
+// DANM v2/v3 contains the same fixed-point keys as the native evaluator.
+// Validate all track spans once before publishing the clip directory.
+static uint16_t u16(const uint8_t* p) { return p[0] | (uint16_t(p[1])<<8); }
+static uint32_t u32(const uint8_t* p) { return u16(p) | (uint32_t(u16(p+2))<<16); }
+
+static Reader* packedFile(const pc_pack_entry* entry, Directory& out) {
+	if (!entry || entry->size<32) return nullptr;
+	auto* reader=(Reader*)mem::zalloc(sizeof(Reader),mem::TAG_ANIM);
+	if (!reader) return nullptr;
+	auto* data=(uint8_t*)mem::alloc(entry->size,mem::TAG_ANIM);
+	reader->packed=data;
+	if (!data || !pc_unpack(entry,data) || memcmp(data,"DANM",4) ||
+	    (u16(data+4)!=2 && u16(data+4)!=3) || data[31]) {
+		close(reader);
+		return nullptr;
+	}
+	const uint32_t count=u16(data+6);
+	if (!count || count>(entry->size-32)/32) { close(reader); return nullptr; }
+	auto* entries=(Entry*)mem::alloc(count*sizeof(Entry),mem::TAG_ANIM);
+	if (!entries) { close(reader); return nullptr; }
+	for (uint32_t i=0;i<count;i++) {
+		const auto* dir=data+32+i*32;
+		uint32_t pos=u32(dir+24), length=u32(dir+28);
+		if (dir[23] || length<28 || pos>entry->size || length>entry->size-pos) goto invalid;
+		const auto* p=data+pos;
+		const auto* end=p+length;
+		uint32_t n=u16(p+24);
+		uint32_t bytes=sizeof(anim_backend::ClipData)+n*sizeof(anim_backend::Track);
+		p+=28;
+		for (uint32_t j=0;j<n;j++) {
+			if (end-p<32 || p[26]>1 || p[27]>11) goto invalid;
+			uint32_t keys=u16(p+28)*(p[26] ? 16u : 10u);
+			uint32_t span=32+((keys+3)&~3u);
+			if (span>size_t(end-p)) goto invalid;
+			p+=span;
+			bytes+=keys;
+		}
+		entries[i]={sa_hash::fnv1a((const char*)dir),i,bytes};
+	}
+	out={sa_hash::fnv1a((const char*)data+8),count,entries};
+	fprintf(stderr,"Packed animations: %u clips\n",count);
+	return reader;
+invalid:
+	mem::free(entries);
+	close(reader);
+	return nullptr;
+}
+
+static bool readPacked(const uint8_t* data,uint32_t index,void* dst,uint32_t bytes) {
+	if (index>=u16(data+6)) return false;
+	const uint8_t* p=data+u32(data+32+32*index+24);
+	const uint16_t count=u16(p+24);
+	size_t size=sizeof(anim_backend::ClipData)+count*sizeof(anim_backend::Track);
+	if (size>bytes) return false;
+	auto* clip=(anim_backend::ClipData*)dst;
+	auto* tracks=(anim_backend::Track*)(clip+1);
+	*clip={tracks,count};
+	p+=28;
+	for (unsigned i=0;i<count;i++) {
+		const uint16_t frames=u16(p+28);
+		size_t keys=frames*(p[26] ? 16u : 10u);
+		if (keys>bytes-size) return false;
+		auto* output=(uint8_t*)dst+size;
+		tracks[i]={int16_t(u16(p+24)),frames,p[26],p[27],output};
+		memcpy(output,p+32,keys);
+		size+=keys;
+		p+=32+((keys+3)&~size_t(3));
+	}
+	return size==bytes;
+}
+#endif
+
 Reader* openFile(const char* path, Directory& out) {
 	if (!s_rootReady || !path) return nullptr;
 	const char* relative = !strncmp(path, "game:/", 6) ? path + 6 : path;
+#ifndef _WIN32
+	if (auto* reader=packedFile(pc_find(pc_key(PC_ANIM,"",relative)),out)) return reader;
+#endif
 	uint8_t* bytes = nullptr;
 	size_t length = 0;
 	return gamefiles_read_file(&s_game, relative, &bytes, &length) ?
@@ -165,6 +245,9 @@ static int shifted(int32_t value, int shift) {
 }
 
 bool read(Reader* reader, uint32_t index, void* dst, uint32_t bytes) {
+#ifndef _WIN32
+	if (reader->packed) return readPacked(reader->packed,index,dst,bytes);
+#endif
 	const ifp_package* pkg = reader->original;
 	if (index >= ifp_animation_count(pkg)) return false;
 	const size_t count = ifp_sequence_count(pkg, index);

@@ -1,4 +1,6 @@
 #include "engine/original_world.h"
+#include "engine/world_memory.h"
+#include "tools/portable/enex.h"
 #include "tools/portable/txd.h"
 #include "tools/portable/worldplan.h"
 
@@ -33,6 +35,31 @@ static int load_archive(original_world *world, unsigned pack) {
     return ok;
 }
 
+// Read exterior shop entrances alongside the text IPL, without opening it
+// again during play. Keep ambient icons outside the SCM trace budget.
+static void landmarks(original_world *world, const char *text, size_t length,
+                      const ipl_instance *placed, size_t count) {
+    static const struct { const char *prefix; unsigned sprite; } kinds[] = {
+        {"ammun",6},{"barber",7},{"fdburg",10},{"fdchick",14},{"fdpiza",29},
+        {"fdrest",17},{"diner",17},{"gym",54},{"cloth",45},{"police",30},
+        {"tatto",39},{"carmod",27}
+    };
+    enex_entry *doors=NULL;
+    size_t n=0;
+    if (!enex_parse(text,length,placed,count,&doors,&n)) return;
+    for (size_t i=0; i<n && world->landmark_count<sizeof world->landmarks/sizeof *world->landmarks; i++) {
+        const enex_entry *door=&doors[i];
+        double x=door->values[0],y=door->values[1];
+        if (door->source_area || !(x>=-3000 && x<3000 && y>=-3000 && y<3000)) continue;
+        for (size_t j=0;j<sizeof kinds/sizeof *kinds;j++) {
+            if (strncmp(door->name,kinds[j].prefix,strlen(kinds[j].prefix))) continue;
+            world->landmarks[world->landmark_count++]=(world_landmark){(float)x,(float)y,kinds[j].sprite};
+            break;
+        }
+    }
+    free(doors);
+}
+
 static int add_text(original_world *world, const char *path, int ide) {
     uint8_t *bytes;
     size_t length;
@@ -56,13 +83,43 @@ static int add_text(original_world *world, const char *path, int ide) {
         ok = ipl_parse_text((const char *)bytes, length, &instances, &count);
         if (ok && count) ok = append((void **)&world->instances, &world->instance_count,
                                      sizeof *instances, instances, count);
+        if (ok) landmarks(world,(const char *)bytes,length,instances,count);
         free(instances);
     }
     free(bytes);
     return ok;
 }
 
-static int append_streams(original_world *world) {
+// Text IPLs and their binary streams refer to the same file-local LOD array.
+typedef struct { size_t first, count; } ipl_range;
+
+static void rebase_lods(ipl_instance *items, size_t n, ipl_range base) {
+    for (size_t i = 0; i < n; ++i) {
+        int32_t local = items[i].lod;
+        items[i].lod = local >= 0 && (size_t)local < base.count &&
+                       base.first <= (size_t)(INT32_MAX - local) ?
+                       (int32_t)base.first + local : -1;
+    }
+}
+
+static ipl_range stream_base(const char *name, const worldplan_file *files,
+                             const ipl_range *ranges, size_t total) {
+    size_t length = (size_t)(strstr(name, "_stream") - name);
+    for (size_t i = 0; i < total; ++i) {
+        if (!ranges[i].count) continue;
+        const char *base = files[i].path;
+        for (const char *p = base; *p; ++p)
+            if (*p == '/' || *p == '\\') base = p + 1;
+        if (strlen(base) != length + 4 || base[length] != '.') continue;
+        size_t j = 0;
+        while (j < length && tolower((unsigned char)base[j]) == tolower((unsigned char)name[j])) ++j;
+        if (j == length) return ranges[i];
+    }
+    return (ipl_range){0,0};
+}
+
+static int append_streams(original_world *world, const worldplan_file *files,
+                          const ipl_range *ranges, size_t total) {
     for (unsigned pack = 0; pack < 2; pack++) {
         for (size_t i = 0; i < world->archive_count[pack]; i++) {
             const img_entry *entry = &world->archives[pack][i];
@@ -77,6 +134,7 @@ static int append_streams(original_world *world) {
             ipl_instance *instances = NULL;
             size_t count = 0;
             if (ok) ok = ipl_parse_binary(bytes, entry->size, &instances, &count);
+            if (ok && count) rebase_lods(instances, count, stream_base(entry->name, files, ranges, total));
             if (ok && count) ok = append((void **)&world->instances, &world->instance_count,
                                          sizeof *instances, instances, count);
             free(instances);
@@ -107,14 +165,27 @@ int original_world_open(original_world *world, const char *directory) {
     int ok = worldplan_parse_dat((const char *)data, length, &paths, &count);
     free(data);
     if (!ok) goto fail;
+    ipl_range *ranges = world_records(count, sizeof *ranges);
+    if (!ranges) { free(paths); goto fail; }
     size_t loaded = 0;
     for (size_t i = 0; i < count; i++) {
+        size_t first = world->instance_count;
         if (add_text(world, paths[i].path, !paths[i].kind)) loaded++;
         else fprintf(stderr, "Could not read original map file: %s\n", paths[i].path);
+        if (world->instance_count > first) {
+            ranges[i] = (ipl_range){first,world->instance_count - first};
+            rebase_lods(world->instances + first, ranges[i].count, ranges[i]);
+        }
     }
+    ok = loaded >= count / 2 && append_streams(world, paths, ranges, count);
+    world_release(ranges);
     free(paths);
-    if (loaded < count / 2 || !append_streams(world) ||
+    if (!ok ||
         !world->model_count || !world->instance_count) goto fail;
+    // As in worldplan, the low byte is the IPL area. Upper flag bits also
+    // occur on exterior objects, including the beach and its linked LOD.
+    for (size_t i=0; i<world->instance_count; ++i)
+        world->instances[i].area = (uint8_t)world->instances[i].area;
     qsort(world->models, world->model_count, sizeof *world->models, order_models);
     return 1;
 fail:
@@ -144,6 +215,10 @@ const ide_object *original_world_model(const original_world *world, int32_t id) 
 
 int original_world_load_mesh(const original_world *world, const ide_object *model,
                              dff_model *mesh) {
+    return original_world_load_vehicle_mesh(world, model, mesh, NULL);
+}
+int original_world_load_vehicle_mesh(const original_world *world, const ide_object *model,
+                                     dff_model *mesh, dff_body *body) {
     char name[128];
     size_t n = strlen(model->name);
     if (n > sizeof name - 5) return 0;
@@ -158,6 +233,7 @@ int original_world_load_mesh(const original_world *world, const ide_object *mode
             int ok = gamefiles_read_range((gamefiles *)&world->files, pack,
                 (uint32_t)entry->offset, (uint32_t)(entry->offset >> 32),
                 entry->size, bytes) && dff_parse_model(bytes, entry->size, mesh);
+            if (ok && body) dff_parse_body(bytes, entry->size, body);
             free(bytes);
             return ok;
         }

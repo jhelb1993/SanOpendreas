@@ -23,7 +23,7 @@ static int down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
 
 int main(int argc, char **argv) {
     const char *source = argc > 1 ? argv[1] : "game";
-    pc_world_view view;
+    static pc_world_view view;
     if (!pc_world_open(&view, source)) {
         fprintf(stderr, "Could not load original game data from %s\n", source);
         return 1;
@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     pc_anim_set_root(source);
     pc_files_set_root(source);
     pc_game_load_text();
+    pc_environment_init(view.x,view.y);
     HINSTANCE instance = GetModuleHandleA(NULL);
     WNDCLASSA cls = {0};
     cls.style = CS_OWNDC;
@@ -108,10 +109,10 @@ int main(int argc, char **argv) {
             SetWindowTextA(window, title);
         }
     }
+    pc_world_close(&view);
     wglMakeCurrent(NULL, NULL);
     wglDeleteContext(context);
     ReleaseDC(window, dc);
     DestroyWindow(window);
-    pc_world_close(&view);
     return 0;
 }

@@ -4,7 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "hud/hud.h"
+#include "platform/files.h"
+#include "platform/log.h"
 #include "platform/timing.h"
 
 namespace ae {
@@ -15,12 +16,13 @@ static constexpr int EVENT_VOLUMES = 256;
 static int8_t s_eventVol[EVENT_VOLUMES];
 
 void loadEventVolumes() {
-	FILE* f = fopen("game:/audio/config/eventvol.dat", "rb");
+	for (auto& volume:s_eventVol) volume=0;
+	FILE* f = files::open("game:/audio/config/eventvol.dat", "rb");
 	if (!f) {
-		hud::log("\x1b[33maudio: eventvol.dat missing\x1b[39m");
+		logging::message("\x1b[33maudio: eventvol.dat missing\x1b[39m");
 		return;
 	}
-	if (fread(s_eventVol, 1, EVENT_VOLUMES, f) != EVENT_VOLUMES) hud::log("\x1b[33maudio: eventvol short\x1b[39m");
+	if (fread(s_eventVol, 1, EVENT_VOLUMES, f) != EVENT_VOLUMES) logging::message("\x1b[33maudio: eventvol short\x1b[39m");
 	fclose(f);
 }
 

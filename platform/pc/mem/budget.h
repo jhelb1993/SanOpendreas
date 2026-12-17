@@ -4,6 +4,7 @@
 
 namespace mem::budget {
 
+constexpr int AUDIO_SOUNDS = 32;
 constexpr size_t COL_CACHE_BYTES = 64 * 1024 * 1024;
 constexpr int COL_NEAR_MAX = 256;
 constexpr int WORLD_SECTOR_SLOTS = 256;

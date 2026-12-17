@@ -11,6 +11,13 @@
 #include <stdint.h>
 
 typedef struct {
+    float x,y;
+    unsigned sprite;
+} world_landmark;
+
+typedef struct {
+    world_landmark landmarks[256];
+    size_t landmark_count;
     gamefiles files;
     ide_object *models;
     size_t model_count;
@@ -27,6 +34,8 @@ void original_world_close(original_world *world);
 const ide_object *original_world_model(const original_world *world, int32_t id);
 int original_world_load_mesh(const original_world *world, const ide_object *model,
                              dff_model *mesh);
+int original_world_load_vehicle_mesh(const original_world *world, const ide_object *model,
+                                     dff_model *mesh, dff_body *body);
 int original_world_load_texture(const original_world *world, const char *txd,
                                 const char *name, uint8_t **rgba,
                                 uint16_t *width, uint16_t *height);

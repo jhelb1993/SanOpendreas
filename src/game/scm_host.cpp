@@ -3473,16 +3473,11 @@ public:
 			if (v->dmg[i] != veh::DMG_OK) return true;
 		return false;
 	}
-	static uint8_t tyreMask(int tyre) {
-		// Bike front/rear each span two suspension contacts.
-		static constexpr uint8_t masks[] = {1, 2, 4, 8, 5, 10, 15};
-		return (unsigned)tyre < 7 ? masks[tyre] : 0;
-	}
 	void setTyreBurst(int car, int tyre, bool burst) override {
-		if (doesCarExist(car)) veh::setTyresBurst(s_cars[car - 1], tyreMask(tyre), burst);
+		if (doesCarExist(car)) veh::setTyresBurst(s_cars[car - 1], scm::tyreMask(tyre), burst);
 	}
 	bool tyreBurst(int car, int tyre) override {
-		return doesCarExist(car) && (veh::get(s_cars[car - 1])->burst & tyreMask(tyre));
+		return doesCarExist(car) && (veh::get(s_cars[car - 1])->burst & scm::tyreMask(tyre));
 	}
 	void freezeCar(int car, bool state) override {
 		if (!doesCarExist(car)) return;

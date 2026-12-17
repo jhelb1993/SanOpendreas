@@ -23,6 +23,11 @@ inline float angle(float y, float x) {
 	if (fy || fx) return f32tofloat(atan2_f32(fy, fx));
 	return y == 0.0f && x == 0.0f ? 0.0f : atan2f(y, x);
 }
+// One turn is 32768 angle units. Return signed 20.12 components.
+inline void sincosFixed(int angle, int32_t& s, int32_t& c) {
+	s = sinLerp(angle);
+	c = cosLerp(angle);
+}
 inline void sincos(float radians, float& s, float& c) {
 	const int angle = (int)(radians * 5215.19f) & 0x7FFF;
 	s = (float)sinLerp(angle) * (1.0f / 4096.0f);

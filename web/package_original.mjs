@@ -2,7 +2,7 @@ import {indexFiles, missingFiles} from './folder.mjs';
 import {ZipWriter} from './zip.mjs';
 
 export async function packageOriginal({target, files, destination, progress = () => {}}) {
-    if (!['linux', 'windows'].includes(target))
+    if (!['linux', 'linux-x86-lowend', 'linux-aarch64-rpi', 'openbsd', 'windows'].includes(target))
         throw new Error('Unknown PC target.');
     const original = indexFiles(files);
     const missing = missingFiles(original);

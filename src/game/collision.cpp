@@ -965,6 +965,15 @@ void resetForNewGame() {
 	s_preload = Preload::Pending;
 }
 
+void shutdown() {
+	resetForNewGame();
+	mem::free(s_refs);
+	mem::free(s_index);
+	s_refs = nullptr;
+	s_index = nullptr;
+	s_numModels = 0;
+}
+
 bool preloadAreaStep(float x, float y, float z) {
 	if (!s_index) return false;
 	step(x, y, z, PRELOAD_US);

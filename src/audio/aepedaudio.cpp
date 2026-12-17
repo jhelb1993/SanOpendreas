@@ -8,7 +8,8 @@
 #include "audio/aebankloader.h"
 #include "audio/aesoundmanager.h"
 #include "audio/audioengine.h"
-#include "hud/hud.h"
+#include "platform/files.h"
+#include "platform/log.h"
 
 namespace aeped {
 
@@ -24,9 +25,10 @@ static uint16_t s_surface[MAX_SURFACES];
 static int s_numSurfaces;
 
 bool loadSurfaceAudio() {
-	FILE* f = fopen("game:/data/surfaud.dat", "rb");
+	s_numSurfaces=0;
+	FILE* f = files::open("game:/data/surfaud.dat", "rb");
 	if (!f) {
-		hud::log("\x1b[33msurfaud.dat missing\x1b[39m");
+		logging::message("\x1b[33msurfaud.dat missing\x1b[39m");
 		return true;
 	}
 	// rows are in eSurfaceType order (the names match surfinfo.dat's)
@@ -47,7 +49,7 @@ bool loadSurfaceAudio() {
 		s_surface[s_numSurfaces++] = bits;
 	}
 	fclose(f);
-	hud::log("surfaud: %d surfaces", s_numSurfaces);
+	logging::message("surfaud: %d surfaces", s_numSurfaces);
 	return true;
 }
 

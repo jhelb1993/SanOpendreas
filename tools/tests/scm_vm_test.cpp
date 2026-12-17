@@ -5848,6 +5848,7 @@ static void testRoadRoutes() {
 			return true;
 		}
 		bool getCharPos(int a,float& x,float& y,float& z) override {
+			if (!doesCharExist(a) || goals[a-100].empty()) return false;
 			x=goals[a-100].back(); y=2; z=3; return true;
 		}
 		bool getCarPos(int h,float& x,float& y,float& z) override {

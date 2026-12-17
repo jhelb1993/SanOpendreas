@@ -3,11 +3,9 @@
 #include <math.h>
 #include <stdlib.h>
 
-#include "audio/aeweatheraudio.h"
-#include "game/debugopts.h"
-#include "game/player.h"
+#include "platform/environment.h"
 #include "game/timecycle.h"
-#include "platform/timing.h"
+#include "platform/frame_clock.h"
 
 namespace weather {
 
@@ -167,26 +165,28 @@ bool isRainy() { return g.rain >= 0.2f; }
 static u32 s_debugFlash;
 static u32 s_thunderAtMs;   // WhenToPlayLightningSound
 void debugFlash() {
-	s_debugFlash = timing::vblanks() + 10;
+	s_debugFlash = frame_clock::vblanks() + 10;
 	g.lightningDuration = 10;
-	s_thunderAtMs = timing::vblanks() * 50u / 3u + (20 - 10) * 150;
+	s_thunderAtMs = frame_clock::vblanks() * 50u / 3u + (20 - 10) * 150;
 }
 
 static u32 s_lastVbl;
 
 void update(float camX, float camY, float camZ) {
-	const u32 vbl = timing::vblanks();
+	const u32 vbl = frame_clock::vblanks();
+	const bool checkRegion = (vbl >> 4) != (s_lastVbl >> 4) || !s_lastVbl;
 	u32 dv = vbl - s_lastVbl;
 	s_lastVbl = vbl;
 	if (dv > 6) dv = 6;
 	const float timeStep = dv * (50.0f / 60.0f);   // CTimer::ms_fTimeStep is in 1/50 s
 	const u32 timeMs = vbl * 50u / 3u;
 
-	if ((vbl & 15) == 0) g.region = findRegion(camX, camY);
+	if (checkRegion) g.region = findRegion(camX, camY);
 
 	// one list step per game hour; the blend is the fraction of the hour
+	const auto clock = environment::clock();
 	const float prev = g.interpolation;
-	g.interpolation = ((float)player::clockSeconds() / 60.0f + (float)player::g_clockM) / 60.0f;
+	g.interpolation = ((float)clock.second / 60.0f + (float)clock.minute) / 60.0f;
 	if (g.interpolation < prev) {
 		g.region = findRegion(camX, camY);
 		g.oldType = g.newType;
@@ -222,11 +222,11 @@ void update(float camX, float camY, float camZ) {
 		g.lightningFlash = g.lightningBurst = false;
 	}
 	if (s_thunderAtMs && timeMs > s_thunderAtMs) {
-		aeweather::thunder();   // m_WeatherAudioEntity.AddAudioEvent(AE_THUNDER)
+		environment::thunder();   // m_WeatherAudioEntity.AddAudioEvent(AE_THUNDER)
 		s_thunderAtMs = 0;
 	}
 	if (vbl < s_debugFlash) g.lightningFlash = (vbl >> 1) & 1;
-	if (!dbg::opts.weatherFx) g.lightningFlash = false;
+	if (!environment::weatherEffects()) g.lightningFlash = false;
 
 	g.wetRoads = isRainyType(g.oldType) ? (isRainyType(g.newType) ? 1.0f : 1.0f - g.interpolation)
 	                                    : (isRainyType(g.newType) ? g.interpolation : 0.0f);
@@ -240,7 +240,7 @@ void update(float camX, float camY, float camZ) {
 	g.foggynessSF = lerpOldToNew([](Type t) { return t == FOGGY_SF; });
 	g.extraSunnyness = lerpOldToNew(isExtraSunny);
 	g.rainbow = isCloudy(g.oldType) && isSunny(g.newType) && g.interpolation < 0.5f &&
-	            player::g_clockH > 6 && player::g_clockH < 21
+	            clock.hour > 6 && clock.hour < 21
 	            ? 1.0f - fabsf(g.interpolation - 0.25f) * 4.0f : 0.0f;
 	g.sunGlare = lerpOldToNew([](Type t) { return isExtraSunny(t) || isSunny(t); });
 	if (g.sunGlare > 0.0f) {
@@ -275,9 +275,9 @@ void update(float camX, float camY, float camZ) {
 	g.windDir[1] = scale * wy;
 	g.windDir[2] *= scale;
 
-	const unsigned h = player::g_clockH;
-	g.trafficLightsBrightness = h > 20 ? 1.0f : h > 19 ? player::g_clockM / 60.0f : h > 6 ? 0.0f
-	                          : h > 5 ? 1.0f - player::g_clockM / 60.0f : 1.0f;
+	const unsigned h = clock.hour;
+	g.trafficLightsBrightness = h > 20 ? 1.0f : h > 19 ? clock.minute / 60.0f : h > 6 ? 0.0f
+	                          : h > 5 ? 1.0f - clock.minute / 60.0f : 1.0f;
 	g.headLightsSpectrum = g.rain > g.foggyness ? g.rain : g.foggyness;
 	if (g.headLightsSpectrum > 1.0f) g.headLightsSpectrum = 1.0f;
 

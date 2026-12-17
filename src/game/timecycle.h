@@ -41,7 +41,7 @@ bool loadStep();
 bool loaded();
 
 // CTimeCycle::Update -> CalcColoursForPoint at the camera. Reads the game
-// clock (player::) and the weather blend (weather::).
+// clock (environment::) and the weather blend (weather::).
 void update(float camX, float camY, float camZ);
 
 const Colours& current();

@@ -1,4 +1,5 @@
 #include "game/hud/chud.h"
+#include "game/hud_names.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -53,7 +54,7 @@ static const int AMMO_Y = 56;
 static const int VEHICLE_Y = 158, ZONE_Y = 170;
 
 // DrawWanted state (0xBAA414 block in the original): level display + flash
-enum NameState { NAME_DONT_SHOW, NAME_FADE_IN, NAME_SHOW, NAME_FADE_OUT, NAME_SWITCH };
+using hud_names::nameFsm;
 static int s_zoneState, s_vehicleState;
 static int s_zoneTimer, s_zoneFade;
 static int s_vehicleTimer, s_vehicleFade;
@@ -89,59 +90,6 @@ static void barChart(int x, int y, int w, int h, float pct, u16 color) {
 	subfb::hline(x, y + h - 1, w, c_black);
 	subfb::rect(x, y, 1, h, c_black);
 	subfb::rect(x + w - 1, y, 1, h, c_black);
-}
-
-// NAME_* fade machine used by both zone and vehicle names; dt = ms this frame
-static int nameFsm(int& state, int& timer, int& fade, const GxtChar* req,
-                   const GxtChar*& last, const GxtChar*& show, int& otherState, int dt) {
-	if (!req) {
-		state = NAME_DONT_SHOW;
-		timer = fade = 0;
-		last = nullptr;
-		return -1;
-	}
-	if (req != last) {
-		switch (state) {
-		case NAME_DONT_SHOW:
-			state = NAME_FADE_IN;
-			timer = fade = 0;
-			show = req;
-			if (otherState == NAME_SHOW || otherState == NAME_FADE_IN) otherState = NAME_FADE_OUT;
-			break;
-		default:
-			state = NAME_SWITCH;
-			timer = 0;
-			break;
-		}
-		last = req;
-	}
-	if (state == NAME_DONT_SHOW) return -1;
-	int alpha;
-	switch (state) {
-	case NAME_SHOW:
-		if (timer > 3000) { state = NAME_FADE_OUT; fade = 1000; }
-		alpha = 255;
-		break;
-	case NAME_FADE_IN:
-		fade += dt;
-		if (fade > 1000) { fade = 1000; state = NAME_SHOW; }
-		alpha = fade * 255 / 1000;
-		break;
-	case NAME_FADE_OUT:
-		fade -= dt;
-		if (fade < 0) { state = NAME_DONT_SHOW; fade = 0; }
-		alpha = fade * 255 / 1000;
-		break;
-	case NAME_SWITCH:
-		fade -= dt;
-		if (fade < 0) { timer = 0; state = NAME_FADE_IN; fade = 0; show = req; }
-		alpha = fade * 255 / 1000;
-		break;
-	default:
-		alpha = 0;
-	}
-	timer += dt;
-	return alpha;
 }
 
 // ---- elements (DrawClock/DrawMoney/DrawAmmo/DrawWanted/RenderXxxBar ports) --

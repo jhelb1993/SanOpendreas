@@ -1,3 +1,5 @@
+#include "game/police_stations.h"
+#include "game/hospitals.h"
 #include "game/contact_log.h"
 #include "game/scm_host.h"
 #include "game/sfx.h"
@@ -469,25 +471,8 @@ void refillSprint() {
 
 // CRestart: authentic GTA SA hospital and police station respawn coordinates
 using scm::RestartPoint;
-static const RestartPoint k_hospitals[] = {
-	{ 1178.0f, -1324.0f, 14.1f, 4.71f },  // All Saints General (Los Santos)
-	{ 2033.0f, -1405.0f, 17.2f, 3.14f },  // County General (Jefferson, LS)
-	{ 1242.0f,   327.0f, 19.8f, 0.0f  },  // Crippen Memorial (Montgomery)
-	{ -2655.0f,  639.0f, 14.5f, 3.14f },  // San Fierro Medical Center
-	{ 1607.0f,  1818.0f, 10.8f, 0.0f  },  // Las Venturas Hospital
-	{ -2201.0f, -2307.0f, 30.6f, 0.0f },  // Angel Pine Medical Center
-	{ -320.0f,  1049.0f, 20.3f, 0.0f  },  // Fort Carson Medical Center
-	{ -1515.0f, 2525.0f, 55.8f, 0.0f  },  // El Quebrados Medical Center
-};
-static const RestartPoint k_police[] = {
-	{ 1553.0f, -1675.0f, 16.2f, 1.57f },  // Pershing Square LSPD
-	{  627.0f,  -571.0f, 17.6f, 0.0f  },  // Dillimore Sheriff
-	{ -1606.0f,  716.0f, 13.9f, 0.0f  },  // SFPD Headquarters
-	{ 2287.0f,  2429.0f, 10.8f, 0.0f  },  // LVPD Headquarters
-	{ -2162.0f, -2386.0f, 30.6f, 0.0f },  // Angel Pine Sheriff
-	{ -211.0f,   978.0f, 19.5f, 0.0f  },  // Fort Carson Sheriff
-	{ -1390.0f, 2639.0f, 56.0f, 0.0f  },  // El Quebrados Sheriff
-};
+using scm::k_hospitals;
+using scm::k_police;
 
 static const RestartPoint& nearestRestart(bool police) {
 	const RestartPoint* list = police ? k_police : k_hospitals;

@@ -10,7 +10,7 @@ Build/run/test commands and working rules live in `AGENTS.md`; this file is the
 PC install --C asset_build sync--> game/ --C asset_build convert--> nitrofs/ --ndstool--> build/fat-gtasads.{nds,dsi}
                                                                          |                 build/gtasads.{nds,dsi} + build/gtasads/ (SD)
 ARM9 runtime (src/ + platform/nds/): boot -> intro movies -> title -> frontend menu -> loading jobs -> INGAME loop
-PC install --engine/original_world.c--> platform/pc/ OpenGL world explorer (no offline asset conversion)
+PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot and driving, Windows explorer)
 ```
 
 - Top screen = main engine, 3D (`render/`). Bottom screen = sub engine, 2D: either the
@@ -51,19 +51,425 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL world explorer (no o
   preparation. The profile's `artifact` names the output; `package` describes
   web distribution, not a CLI ZIP action. Existing `make` targets still write
   the legacy paths under `build/` and `nitrofs/`.
-- `linux` and `windows` profiles validate original game files without
-  converting or copying them. `build linux|windows` compiles the experimental
-  PC world explorer to `build/linux/gtasa` or `build/windows/gtasa.exe`.
+- PC profiles require the original game directory. The i686 and Raspberry Pi
+  profiles automatically run the host converter `tools/portable/pc_lowend.c`.
+  Native Linux and OpenBSD can request the same pack via `assets TARGET`.
+  The PC-only SAPK v2 file at `build/pc-lowend.pak` has a CRC-checked sorted
+  directory and independently zlib-compressed records. Its fixed-width
+  little-endian layout is defined in `platform/pc/assets/lowend.h`.
+  The converter reuses the native DFF/TXD, worldcol and IFP converters.
+  The SDL renderer submits material batches with float vertices and 16-bit
+  indices and uploads world textures capped at 256×256. The Low-End startup
+  path pages precomputed collision models through the shared collision cache
+  and reads DANM keys for pedestrian animations. The original game directory
+  supplies the map index, player model and missing render assets. Switching
+  graphics clears render caches. The collision and animation readers keep
+  their startup data until shutdown. No DS wire format changes are involved.
+- Both PC renderers use the low byte of IPL area fields, following
+  `worldplan`. Upper placement flags on beaches and other exterior objects
+  must survive area filtering as exterior geometry. SAPK v2 invalidates
+  older packs that skipped these placements.
+- `platform/pc/water.cpp` reads visible exterior polygons from
+  `data/water.dat` using the portable vehicle parser. It feeds the shared
+  `src/game/waterlevel.cpp` queries, excludes high interior pools outside the
+  signed centimetre range, and draws translucent water after opaque geometry
+  with time-cycle colour and scrolling procedural ripples. The physical
+  surface remains flat. The SDL player can tread water, swim and walk
+  ashore. Dry ground is recorded every 30 stable simulation steps for
+  recovery from voids and excursions beyond the playable map.
+- SDL2 builds share `platform/pc/main_sdl.c` and use separate object directories
+  under `build/<profile>/`. Native `linux` and experimental native `openbsd`
+  start with Standard graphics. `linux-x86-lowend` (i686) and `linux-aarch64-rpi`
+  (ARMv8-A) default to Low-End. F1 saves the preset per profile via SDL's
+  preferences directory. Lowering the cache limits frees surplus meshes and
+  GL textures between frames and invalidates lookup hints. The Windows
+  explorer uses a separate Win32 entry point.
   It loads original gta.dat/IDE/IPL/IMG/DFF/TXD files at runtime, with SDL2 +
-  OpenGL on Linux and Win32 + OpenGL on Windows. The executable currently
-  supports world exploration and the shared in-game clock, but not the DS
-  player, physics, HUD, missions, audio or save system. It must not be called
-  a gameplay-equivalent GTA port. Additional console profiles can be listed
+  OpenGL on Linux and OpenBSD (untested) and Win32 + OpenGL on Windows. The executable currently
+  supports world exploration, the shared clock, weather, time cycle and
+  linked exterior LODs. Linux starts on foot in Grove Street and retains
+  free camera on F2. Windows currently runs the explorer only.
+  Missions, streamed music and saves are still DS-only. Additional console profiles can be listed
   before a backend exists, but unsupported platforms refuse CLI builds and
   are withheld from the browser selector.
+- SDL audio shares AESoundManager, the vehicle, pedestrian and weather
+  entities and twin loops with the DS build. The shared event and surface
+  tables use the platform file layer. During vehicle loading,
+  `platform/pc/audio_banks.cpp` reads PakFiles.dat and BankLkup.dat and
+  opens the original FEET, GENRL and PAIN_A archives. It queues individual
+  PCM16 sounds and services them on the game thread with a 1.5 ms loading
+  budget and 0.8 ms during play. Up to 512 samples and 16 MiB stay resident
+  until the audio device closes. Missing audio leaves gameplay available.
+  `platform/pc/audio.cpp` follows the camera and assigns the player and
+  nearest vehicles to the shared eight vehicle entities. The shared
+  manager prioritizes 32 virtual voices across 14 output channels. SDL
+  mixes 48 kHz stereo float samples, using linear interpolation, original
+  loop points, playback rates, gain, panning and a final output clamp.
+  The mixer callback never allocates or reads files. A device lock guards
+  channel updates. Free camera and focus loss pause output. F3 mutes
+  effects and minus/equals adjust volume for the current session.
+  Vehicle events include gear sweeps, horn (H), pursuit sirens, skidding,
+  doors, engine start, impacts and fire. Distance travelled drives surface
+  footsteps. Landings, swings, contact, player pain and weather use the
+  same event tables. The SDL port has no streaming music or dialogue yet.
+- The SDL HUD in `platform/pc/hud.cpp` loads font1 from models/fonts.txd
+  and decodes one of the 144 radar TXDs in gta3.img per loading step.
+  A 1536×1536 atlas spans 6000 world units, with the northwest tile at
+  the top left. A textured disc rotates with camera yaw and follows the
+  player's position. Its radius eases from 180 to 350 m with speed.
+  The player arrow uses heading relative to the camera. Pricedown digits
+  show the view clock and player money above the health bar. The gameplay
+  pass runs after water, preserves OpenGL state and hides in free camera.
+  Desktop SCM time, money and player health callbacks use those same fields.
+- The SDL host in platform/pc/scm_vehicle.cpp implements weather forcing
+  and release (01B5–01B7), regional weather at spawn (0915), clock snapshots
+  (0253/0254), time queries (00BF/00C1) and calendar advance (088E). Clock restore keeps elapsed
+  minutes and the days-passed stat independent of the saved date.
+  The shared rules for 01EB/03DE scale traffic and pedestrian budgets.
+  0732–0734 filter new vehicles, 06D0 gates pursuit and 0975 classifies
+  emergency models. 01B4 and 09E7 share the input lock, with sprint, door
+  and jump controls from 06AF, 07CC and 0901.
+- 0223, 0226 and 0184 share the live NPC and player health values. 08AF
+  clamps current health and subsequent healing for civilians, officers
+  and CJ. 035F and 04DD affect NPC and player armour. 055E, 055F and 0945
+  handle player limits. Damage follows the 0851 armour flag. 02A9 and 02AB
+  distinguish local player melee from counters and direct script damage.
+  Other damage sources still need separate checks. The SDL HUD
+  uses 0826 and 03E7 to show or flash supported elements. 09B9 and 09BA
+  control vehicle and zone names from GXT. Both backends use the same
+  fade logic in src/game/hud_names.h. The PC_TEST_RULES regression runs
+  small SCM programs against the desktop host in place of PCDRIVE.
+- Desktop radar uses the shared 64-slot scm::ScriptRadar in the PCDRIVE
+  host. Globals 72–108 hold ten patrol blips. Global 112 holds the objective.
+  0186 and 0187 track live vehicle and character positions after VM updates.
+  Each patrol changes from light blue to red when the officer dismounts
+  (0165). 0164 removes old traces. Entity removal and slot reuse detach
+  traces before another entity can inherit the handle. pc_radar::objective
+  queues a world coordinate (018A) or a sprite (02A8). Distant objectives
+  stay on the rim. Short-range traces, flash and zoom use the VM flags.
+  075C queries live handles. 07E0 changes threat tint and 0168 scales
+  plain radar traces. 018B selects neither, world, radar or both via the
+  shared display bits. pc_draw_world_blips draws the DS-style translucent
+  ring after water with depth writes disabled, independently of the HUD.
+  Exterior landmarks use a separate list of up to 256 entrance positions
+  from enex_parse during text IPL loading. The HUD decodes at most one
+  icon from models/hud.txd per radar tile job. Missing sprites use the
+  outlined trace fallback. No radar texture reads happen while driving.
+- The SDL civilian loading job in `platform/pc/pedestrians.cpp` samples
+  up to 32 distinct civilian models (20 at Low-End startup) from the
+  21 urban groups in pedgrp.dat using peds.ide. The loading job shuffles
+  candidates independently of path selection and loads one original model
+  or NODES area per step. Walkers and civilian drivers share the same pool
+  across the map. Cars retain their driver's skin until the driver leaves.
+  Two further jobs in `platform/pc/population.cpp` read the 480 popcycle.dat
+  rows and scan main.scm with the DPED converter's pedscm_scan. The mutable
+  SCM zone table uses the indices of info.zon. The smallest XY zone sets
+  the population type, with type 5 as fallback. The clock selects the
+  weekday or weekend row in two-hour slots. DS and SDL share the weekend
+  boundaries and city group mapping in `src/game/popcycle.h`.
+  Spawn weights the available urban groups by that row among the least
+  used skins, selecting the oldest assignment within each group. If no
+  weighted group is available, the oldest least-used model wins. The
+  row's pedestrian limit is capped by the graphics profile before SCM
+  density (03DE). 0767 updates zone types, 08D3 reads the current type
+  and 09B7 blocks new patrol dispatches without removing existing officers.
+  08CA restores the zone defaults saved during loading.
+  Pedestrian node indices include each area's vehicle prefix. Compact links
+  retain the source area and node numbers for cross-area walks.
+  Up to 15 pedestrians (seven in Low-End) wander, pause, avoid the player,
+  take turns chatting in pairs and run sideways from approaching vehicles.
+  The 60 Hz step uses path heights outside the local collision window.
+  SCM character queries read handles 2–16. Handle 1 remains the player.
+- Ambient gangs use the same actor slots and paths. The SDL loading job
+  reserves three skins per gang (two at Low-End startup) from pedgrp.dat
+  groups 42–49, separate from drivers and ordinary walkers. The two unused
+  aliases of the Aztecas do not get separate slots. The zone strengths,
+  popcycle gang percentage and SCM flags 08EA and 0983 affect new arrivals.
+  Regular spawns prefer distinct models and stop at the available skins.
+  Gang-only mode permits repeats. 076C and 076D modify and read the same
+  strengths used by 08E2. 089F reports the live actor type.
+  A player hit alerts nearby members of that gang within 12 m of the
+  victim who can see the player. Passive encounters use the VM relationship
+  table and player-ignore rule. Only Hate can initiate an unprovoked fight.
+  PC_TEST_GANG exercises retaliation, territory changes and spawn flags.
+- SDL captures relative mouse movement for camera rotation and releases it
+  while settings are open or focus is lost. The shared pad maps left click
+  to attack and right click to targeting. The 60 Hz walking loop buffers
+  taps and checks range, facing, height and map occlusion at each contact.
+  Short PCMELEE threads share the PCDRIVE interpreter. Each hit, counter,
+  wallet and pickup event uses its own SCM locals so simultaneous events
+  cannot overwrite one another.
+  Opcode 0851 updates health. Civilian fear and temper in pedstats.dat
+  influence the choice between 05DD (flee) and 05E2 (fight). A fighter
+  follows the player between swings and rechecks sight and reach at
+  contact. Each swing renews pursuit for twelve seconds. The task ends
+  beyond 25 m, on a large height change, or if the player dies, enters
+  a vehicle or swims.
+  A fatal hit suppresses both responses and holds the final fall pose
+  for up to ten seconds. Vehicle initialization failure leaves a direct
+  host fallback for on-foot damage and reactions.
+- Desktop free roam assigns $5–50 via 03FE on civilian spawn. PCMELEE checks
+  0118 before and after damage, then creates a cash pickup with 02E1 at
+  the fallen civilian's coordinates. The shared temporary pickup pool uses
+  60 Hz timestamps. After 45 ticks a living player within 1.25 m can
+  collect cash through 0214, 0109 and 0215. Unclaimed cash expires after
+  45 seconds. OpenGL draws a rotating bundle without a new texture.
+- Desktop WASD input applies the selected walk, run or sprint speed on
+  the first movement tick. Turning while moving still uses pedmove::turn.
+  The idle-to-run and idle-to-sprint animation transitions take 50 ms.
+- PCDRIVE sets the six-star cap via 01F0. The SCM host accumulates chaos
+  for actual melee damage (5 for a civilian hit, 25 for a civilian
+  knockout and 45 for an officer hit before the script multiplier). Stars start at 50, 180, 550, 1200, 2400 and
+  4600 points. A newly earned first star starts a 15-second grace period
+  before decay. Outside an 18 m police radius, one point then fades per
+  second. Direct SCM wanted level overrides bypass the grace period.
+  01C0 reads the live level and 010F gates patrol dispatch.
+- Desktop policing shares the LAPD officer (280) and cruiser (596)
+  models across ten patrol slots with SCM handles 17–26 for officers.
+  The [CWanted pursuit limits](https://github.com/gta-reversed/gta-reversed/blob/master/source/game_sa/Wanted.cpp#L90-L126)
+  allow 1/3/4/6/8/10 officers and 1/2/2/2/3/3 cars for stars 1–6.
+  The desktop scheduler waits six seconds before the first dispatch and
+  10/7/5 seconds between reinforcements at stars 1–2/3–4/5–6 respectively.
+  Nearby unoccupied cruisers still count against the car budget within
+  65 m. Each officer owns their arrest timer, pose, pursuit state and blip.
+  traffic.cpp selects an approaching lane 60–120 m away with an onward
+  link, outside restricted zones and at least 38 m from other cruisers.
+  The camera check uses the current view pose and rendered aspect ratio
+  with extra clearance at the edges. Foot backup requires an off-camera
+  floor hit 14–24 m away and a player on foot. SCM creates and directs
+  the patrol via 00A5, 0175, 0129, 00AD, 00AE and 00AF. An officer can
+  spawn on foot via 009A when no patrol car can be placed. 05CD and 06E4
+  handle dismount and pursuit. The arrest hold requires a stationary
+  target for 0.75 s on foot or 2 s at the driver door. 0741, 0110 and
+  00BA handle arrest, clearing stars and the three-second BUSTED banner.
+  Desktop and DS share restart coordinates in game/police_stations.h.
+- Desktop death handling in platform/pc/scm_vehicle.cpp starts PCDEATH
+  on zero health (including 0970). It checks 0118, clears wanted status
+  via 0110 and posts WASTED via 00BA. During the three-second hold,
+  pc_play_move blocks movement and keeps the down or seated animation.
+  The shared CRestart state resolves the next override (016E), mission
+  override, nearby extra hospital (08DF) or registered station (016C).
+  Free roam allows all cities and falls back to the eight DS locations
+  in src/game/hospitals.h until scripts supply stations. Restart applies
+  0414/08DD fee rules, advances the clock and calendar by twelve hours,
+  releases the car and resets the camera, collision scene and dry
+  recovery point. The same transition works without the optional car job.
+- `platform/pc/actor.cpp` shares the HAnim hierarchy and skinning code
+  between player parts and civilian models. Civilian foot height comes from
+  the skinned idle pose. IDLE_chat overlays rotations on that pose so the
+  unkeyed legs and root stay upright. Both PC and DS apply
+  `game/shoulders.h` to player bones 301 and 302 after pose blending.
+- The SDL vehicle loading job in `platform/pc/car_model.cpp` reads the
+  Greenwood, Premier and Bravura definitions and handling through vehparse, resolves the original
+  DFF frame hierarchy, wheel dummies and front seat, and uploads one model
+  or generic TXD texture at a time. `platform/pc/car.cpp` shares the player
+  and collision grid with the walking controller. Four ground probes sample
+  the road below the rotated DFF wheel dummies. The mesh loader reads
+  up to 32 COL2/COL3 spheres from the vehicle's DFF clump extension in
+  the same pass. A missing or invalid body uses eight fallback spheres.
+  The transformed spheres check world geometry and other cars in 3D.
+  Pair contacts weight the normals and contact points by squared penetration.
+  CPhysical::ApplyCollision and ApplyCollisionAlt use mass and turn mass
+  to transfer linear and angular momentum at the contact point. The SDL player car uses a 60 Hz adaptation of
+  CAutomobile::ProcessControlInputs, ProcessCarWheelPair and
+  CVehicle::ProcessWheel (gta-reversed 7beed6d0). Steering filters the
+  keyboard axis and squares its magnitude. Countersteering into a slide
+  and the handbrake bypass the normal speed-dependent steering limit.
+  The limiter uses the dry tarmac coefficient and forward speed along
+  the chassis. Opposite lock requires lateral chassis speed above 2.5 m/s
+  against the steering input. Rear slip alone does not lift the limit.
+  cTransmission gear thresholds and acceleration are cached per model.
+  Pedal direction, gear selection and engine inertia use velocity projected
+  onto the pitched forward axis, including the vertical part of SCM 04BA.
+  The player transmission can cross multiple thresholds after a speed
+  change. Traffic uses CalculateGearForSimpleCar and changes one gear per
+  tick. 0918 overrides automatic ignition for a vehicle. 081D blocks
+  restarts while broken. FIX_CAR restores automatic ignition. The same
+  engine state gates traction, traffic acceleration and engine audio.
+  Traffic spends 09E9 charge only when accelerating above 2.5 m/s. It
+  doubles the acceleration limit for up to 60 ticks without bypassing
+  route speed targets. This approximates nitrous on the path controller.
+  ApplyAirResistance scales all three velocity components using total
+  speed and the shared 088B per-car multiplier (0 to 8).
+  The per-frame coasting impulse uses the reference 30 Hz frame limit.
+  The vehicle load job reads the rubber row of surface.dat and the wet
+  grip coefficients and adhesion groups from surfinfo.dat. Missing tables
+  default to dry road. CAutomobile::DoBurstAndSoftGroundRatios reduces
+  intact wheel compression on sand by a fraction of tyre radius. Speed,
+  wet roads and off-road flags reduce sink. DoSoftGroundResistance slows
+  motion parallel to the chassis once per tick with any sand contact.
+  Grass and gravel use their own wet coefficients in the loose group.
+  The two off-road flags increase loose-surface grip by 15% or 40%.
+  Each tyre combines braking or drive force with lateral demand, limited
+  by surface grip, rain, tyre damage, axle bias and previous slip. Wheel
+  forces use the steered forward and lateral axes tangent to each road
+  surface. A burst tyre retains half its adhesion. A locked wheel carries
+  traction loss into the next tick even when its demand is below the grip
+  limit. Reverse wheelspin is cleared after resolving the contact impulse.
+  Anti-dive uses the actual brake or drive state of each wheel.
+  Suspension and tyres use the 3D velocity and moment arm at each patch.
+  A 0.1 degree/s yaw dead zone applies only with straight steering and
+  four intact, rolling tyres without slip.
+  The handbrake locks the rear wheels. Simultaneous gas and brake can
+  spin driven rear wheels from rest. Steering during a rear burnout
+  generates yaw based on axle position and turn mass. Hot rear tyres
+  do not boost grip while the handbrake is engaged. Independent wheel rates
+  decay in the air, respond to throttle on driven wheels and drop to zero
+  under lock. Slip at the patch feeds the vehicle's original skid loop and
+  `platform/pc/tyre_effects.cpp`. The renderer draws shared CSkidmarks
+  strips and up to 48 short-lived smoke billboards. Low-End halves smoke
+  emission frequency. SCM 07EE enables forced marks on moving, grounded
+  tyres, including nearby traffic, without adding smoke or sound.
+  CAutomobile::SetupSuspensionLines sets static ride height from wheel
+  radius, suspension limits and spring strength. During player driving,
+  ProcessSuspension integrates vertical velocity, pitch and roll under
+  gravity, road-normal forces, damping and wheel torque. All four dampers
+  sample the same chassis motion before their reactions are applied.
+  ProcessCarWheelPair scales grip by eight times the product of spring
+  compression fraction, spring strength and axle bias, capped at two.
+  Dampers influence chassis motion separately. Spring compression controls
+  rendered hub height. Each CAutomobile suspension line runs along the
+  chassis up axis from the upper stop to full extension plus tyre radius.
+  The hit fraction determines spring travel. The COL hit point supplies the
+  torque arm and tyre trail location. At full compression a desktop contact
+  solver applies nonnegative impulses along each road normal. It alternates
+  wheel order for up to twelve passes and stops early once the largest
+  impulse change divided by chassis mass falls below 0.0001 m/s. Vertical
+  overlap correction uses the road slope. A single axle landing retains
+  pitch and vertical momentum. Unsupported wheels contribute no tyre
+  impulse. 06A2 and 02E3 include vertical speed. 09D0
+  checks the contact mask. 01F3 accounts for clearance and body support
+  so an overturned car resting on its roof does not count as airborne.
+  With fewer than three wheel contacts for over 500 ms, steering changes
+  the local centre of mass height. The effect grows for one second and
+  resets at three contacts. Frame uses the top of the COL spheres as an
+  estimate of the original bounding box height. 01F4 tests chassis up Z
+  below -0.5. 0190 and 0191 manage the shared 018F timer (> 2000 ms).
+  Inverted cars without the player lose 200 health per second unless
+  protected by 03ED or the damage rules. The last point is reserved for
+  the fire timer. 03ED also suppresses inverted non-player impacts.
+  With neither wheel nor body support, CAutomobile::ProcessAI applies
+  driver torque about the chassis axes. A/D rolls the chassis, Space
+  redirects that input to yaw, and I/K or keypad 8/2 controls pitch.
+  Throttle blocks pitch and roll. The 1 rad/s limit only restricts input
+  that would increase spin. Impact momentum is preserved and drivers can
+  counterrotate. This uses a neutral driving skill multiplier. SCM control
+  locks and forced braking disable aerial input. Without driven wheel
+  contact, cTransmission free-revs under throttle using engine inertia
+  and resets the drive response to 0.1 for touchdown.
+  Gravity continues past full suspension travel. A longer ground query
+  tracks the landing surface and limits falls into unloaded geometry.
+  Pitch and roll wrap through full turns. Motion uses up to 16 collision
+  substeps per tick based on linear and angular speed. ApplyTurnSpeed
+  rotates the entire basis about the centre of mass using Rodrigues'
+  formula. The renderer and camera use the closest equivalent Euler heading.
+  02F8 and 02F9 use the horizontal components of the pitched forward axis.
+  Resting bodies probe one extra COL unit below the hull to bridge rounding
+  gaps. Sphere contacts approximate the body. Buoyancy is unsupported.
+  Inside 10 m, traffic uses the same springs with acceleration and cornering
+  from the path controller. Distant cars use route elevation and slope.
+  Local coasting vehicles retain their vertical and angular motion after
+  collisions. Parked cars use a static fit when spawned.
+  The renderer measures the DFF wheel radius in the YZ plane once and
+  scales each axle to the IDE diameter.
+  The player can enter at the nearest unobstructed front door below 1.5 m/s
+  and exit at low speed onto clear ground. An overturned car uses a checked
+  landing without the upright door animation. The player approaches the door,
+  opens it, pulls out any driver, enters, closes the door and takes control.
+  Entering an empty car from the right adds the seat shuffle. Approaching
+  an occupied car on the right tries a path around the rear or front.
+  Each animation advances at 60 Hz. During the door clips the car renderer
+  positions the player relative to ped_frontseat using unextracted ped.ifp
+  root motion. The door angle is applied at the matching door dummy in the
+  DFF hierarchy for opaque and glass passes. Steering, throttle and repeat
+  interaction are ignored until the transition ends.
+- `platform/pc/traffic.cpp` loads one original NODES file per job step
+  through pedpath_parse, keeping vehicle nodes with area-local indices and
+  cross-area links. Closed, roadblock and water nodes are excluded from routes.
+  SCM 0423 scales AI acceleration and braking per vehicle from 0 to 8.
+  Steering authority saturates at 2. The factor defaults to 1 and has
+  no effect on player driving, including after a carjacking.
+  The ambient driver loop runs at 60 Hz and shares veh::TrafficRoute lane
+  offsets, projected heights and bend lookahead with ARM9. Drivers brake for
+  cars and the player. Near the player they also probe the collision grid.
+  Standard targets eight cars and Low-End five. Traffic spawns 32–125 m
+  away and retires beyond 160 m. Missing roads leave the parked car usable.
+  Near drivers use a seated civilian rig. Beyond 22 m or without a
+  civilian model the renderer uses a silhouette. Pulling out a driver
+  transfers the same model to the pedestrian pool for CAR_jackedLHS,
+  recovery, escape and a return to the nearest connected footpath.
+  A seated traffic driver does not yet have a pedestrian handle.
+- `platform/pc/road_rules.h` shares the ARM9 light phases and passing
+  windows in `game/traffic_route.h`. At road load time, exterior signal
+  heads within 20 m horizontally and 1–9 m above a junction mark it as
+  controlled. The SDL world draw pass lights the loaded pole using the same
+  60 Hz clock as traffic. A car committed on green clears the junction.
+  On long segments drivers check the left lane for other vehicles before
+  passing a parked or slow car. They steer back after 7 m of clearance.
+- Desktop vehicle contacts project relative velocity onto the collision
+  normal. Mass, turn mass and contact offsets determine the linear and
+  angular impulses. When several cars overlap the proposed pose, the
+  solver selects the fastest closing contact and ignores separating pairs.
+  Automobile restitution is 0.05 and tapers below 3 m/s for car pairs.
+  SCM 01EC doubles the effective linear and angular mass in vehicle pairs.
+  06A3 still returns the handling mass in kilograms. 099A disables body,
+  wheel and pedestrian contacts. With collision disabled, the car integrates
+  scripted velocity and angular motion without gravity or driver input.
+  CPhysical::ApplyFriction uses the relative
+  velocity of the contact points after impact, including spin. Opposing
+  tangential impulses are capped at 25% of the normal impulse and at the
+  impulse needed to cancel slip. Map contacts use the same calculation
+  against a stationary surface. A blocked substep retries once with the
+  outgoing velocity to preserve travel along the other body.
+  Parked cars coast after a hit and traffic temporarily
+  suspends route steering. Above 3 m/s, CAutomobile::VehicleDamage converts
+  normal impulse to 50 Hz units, subtracts a mass-dependent threshold and
+  scales health loss by handling.cfg and player involvement. A fatal collision
+  leaves one health point for the fire timer. The impact direction in body
+  space selects bumpers, doors, wings, hood, windscreen or trunk. Roof and
+  underbody contacts do not damage bumpers.
+  Heavy impacts can crack the windscreen. Zero health disables propulsion.
+  The desktop SCM host exposes health,
+  visible damage and repair. Repairs restore intact meshes and 1000 health.
+- Desktop vehicle damage uses SCM door order (hood, trunk, LF, RF, LR, RR)
+  and seven independent panel bits. Removed components stay absent until
+  repaired. DFF frames are classified during loading and all child meshes
+  inherit the hinge or removal of their parent. Only separately modelled
+  parts can detach. The PC renderer offsets damaged bumper, door, hood and
+  trunk components in body space according to accumulated impulse. Each
+  component stores a bounded displacement in centimetres. Local and full
+  repairs clear it. Shared DFF geometry and collision spheres stay intact.
+  A 12-entry cosmetic fragment pool reuses the original
+  meshes for 150 ticks. Hard side impacts can puncture a tyre and repeated
+  severe collisions can knock off a door or bumper. SCM tyre masks are
+  shared in scm_rules.h. Wheel rendering remaps FL/RL/FR/RR to FL/FR/RL/RR.
+  Flats reduce grip and acceleration, add drag and pull toward the flat side.
+  NPC traffic also lowers cruise speed. The shared carBurning rule drives
+  0495 and visual effects. Five seconds of fire disables the engine and
+  leaves a burning wreck for 20 seconds. Full repair clears both timers.
+  PC_TEST_PARTS checks the VM and draws the damage stages. PC_TEST_STEER
+  compares flat and intact handling.
+- The desktop collision source uses the shared roadprops thresholds plus
+  standalone crates and box stacks from dynamic2.ide. A successful impact
+  retires the individual COL placement. Up to 64 loose or toppled props
+  animate in the original and packed render paths. Their motion is cosmetic
+  and the original placement returns after 20 s once over 110 m away.
+- `platform/pc/scm_vehicle.cpp` connects a desktop `scm::Host` to the same
+  `src/game/scm_vm.cpp` interpreter as ARM9. The resident PCDRIVE thread
+  starts from a small in-memory SCM buffer. It creates and orients model
+  492, then reads model, position, heading, speed, occupancy, health (0227)
+  and world velocity (06A2) each tick. 00AA/00AB and 0174/0175 read
+  and set position and heading. 02E3 includes lateral speed, while 04BA
+  replaces velocity along the forward axis. 0221 holds the service brakes
+  without selecting reverse. Impact history retains the vehicle
+  and player driver for 051C/051D. Collision proof and visual damage rules
+  apply independently of the physical impulse.
+  The window title and vehicle tests consume these SCM results.
+  Handles 1–12 address the shared vehicle pool. Taking a traffic car stops
+  its AI and redirects the SCM queries without changing its handle. Original MAIN and script.img threads remain disabled.
 - `build/harness export-web` generates `web/profiles.json` from the same
   profiles for the browser target selector. The installer retains its DS/DSi
-  conversion + SD ZIP path and adds original-only Linux/Windows ZIP64 exports
+  conversion + SD ZIP path and adds original-only PC ZIP64 exports
   (paths normalised to lowercase). ZIP export is a web workflow; these PC
   archives have no executable. Those require a streaming file-save browser;
   the original files stay local.
@@ -96,7 +502,8 @@ decoding lives in `platform/nds/assets/anim_source.cpp`, and inlined DS
 track accessors retain zero-copy playback. PC links the same evaluator/cache
 with a reader for original ANP3/ANPK IFP files and `anim/anim.img` entries;
 it builds track descriptors in memory, not converted assets on disk. The
-explorer still has no animated character or shared player/world frame loop.
+Linux player uses that sampler for idle, walking, running, sprinting and jumping.
+The full shared player/world frame loop remains pending.
 `src/platform/files.h` resolves logical `game:/` reads per backend; shared
 GXT loading and `info.zon` zone queries now run on both targets. The PC
 explorer uses those same data readers for its current-zone window title,
@@ -108,8 +515,8 @@ The DPED/DVEH file readers and table caching live in
 records are checked against DS wire layouts. Water level/intersection math
 remains in `src/game/waterlevel.cpp` while GX water drawing is in
 `platform/nds/render/water.cpp`. `src/game/pedanim.cpp` uses the neutral
-animation skeleton and is linked by both targets, though PC has not yet
-connected its character model/renderer or its population/vehicle simulation.
+animation skeleton and is linked by both targets. The Linux avatar renderer
+uses the neutral animation sampler directly.
 `src/game/skidmarks.cpp` keeps registration, trail geometry and fading state;
 `platform/nds/render/skidmarks.cpp` owns GX drawing and the debug option.
 The shared state reads elapsed milliseconds through `src/platform/uptime.h`.
@@ -119,14 +526,31 @@ the existing explorer uses this same `input::State` as shared `pad.cpp`.
 `src/game/entryexits.cpp` now owns the transition state machine and marker/fade
 decisions, with DENX loading in `platform/nds/game/entry_source.cpp`, GX marker
 and sub-screen fade in `platform/nds/render/entryexits.cpp`. PC still needs
-an original entry/exit data reader and shared world/collision/player backends.
+an entry/exit data reader and interior streaming support.
 Collision BVH traversal, near-instance streaming, ground/cast/sphere queries
 and statistics now live in `src/game/collision.cpp`, using compact logical
 records (`collision_types.h`), compile-time math/perf backends, and a
 `collision_source` reader. DWLD offsets and wire layout checks live in
 `platform/nds/game/collision_source.cpp`; all GX registers for collision
-debug drawing are in `platform/nds/render/collision_debug.cpp`. The PC
-original-COL reader and PC `world::SectorView` producer are still missing.
+debug drawing are in `platform/nds/render/collision_debug.cpp`.
+
+Linux startup advances archive, clothing and spawn jobs between SDL event
+polls. `platform/pc/collision_source.cpp` reads COL archives from gta3.img
+and gta_int.img using the portable worldcol parser. Model records stay in
+host RAM. The exterior grid uses 128 m cells and supplies nearby placements
+as `world::SectorView` records to the shared collision cache. Script objects,
+vehicle damage, destructible props and interior collisions are pending.
+`col::shutdown` releases the shared cache before the PC discards its index.
+
+`platform/pc/actor.cpp` reads five player.img clothing parts, composes the
+torso texture, reconstructs HAnim bone parents and bind matrices, and skins
+vertices on the CPU using the fixed-point animation evaluator. The Linux
+on-foot loop in `platform/pc/walk.cpp` steps at 60 Hz and uses shared collision
+rays and ped spheres for walking, jumping and the chase camera. A wall that
+forces the camera into the body hides the local mesh until the camera clears.
+F2 suspends movement while the explorer camera is active. Failed startup
+jobs report the failing stage and leave the explorer usable.
+
 DWLD raw offsets are now exposed only by `platform/nds/game/world_file.h`,
 not the shared world contract; world loading/rendering still need separation.
 
@@ -188,7 +612,7 @@ not the shared world contract; world loading/rendering still need separation.
 | `game/debugopts.*` | `dbg::opts` runtime switches edited from the debug UI |
 | `platform/nds/hud/hud.*` | bottom-screen owner: GAME (chud) vs DEBUG (console), log ring, DEBUG hudok marker |
 | `platform/nds/hud/debugui.*` | touch tabs LOG / PERF / MEM / GAME / REND / SKY / CHTS |
-| `platform/pc/` | original-format world reader, Linux SDL2/GL and Windows Win32/GL frontends, interactive free-roam camera (not gameplay parity) |
+| `platform/pc/` | original-format world reader, Linux SDL2/GL and Windows Win32/GL frontends, Linux on-foot loop, animated player and free camera |
 
 Other dirs: `tools/` (C/WASM asset pipeline, C target launcher, `hosthud/` host HUD harness, `dldi/`, `dsshot.mjs` optional DEBUG screenshot -> PNG), `profiles/` (build/asset modes), `platform/` (native backends), `game/` (gitignored PC
 files), `nitrofs/` (gitignored output), `build/` (ROMs, SD directory, `tmp/` per-variant objects,
@@ -358,10 +782,26 @@ Simulation is fixed-step 60 Hz (one `updateMove` per elapsed vblank, max 4).
 
 ## 5. Time cycle, weather and sky
 
+The shared CWeather and CTimeCycle code reads the clock, sky overrides and
+weather effects through `src/platform/environment.h`. The NDS adapter uses
+the player, ENEX, SCM presentation state, debug options and thunder audio.
+The PC bridge uses the explorer clock and original timecyc.dat. PC audio and
+scripted colour overrides remain pending. The ARM9 colour blend keeps its
+assembly routine. Linux uses the portable path. Head rotation also uses
+the selected math backend for fixed-point trigonometry and multiplication.
+
+The PC explorer resolves file-local LOD references in both text and streamed
+IPLs. It caches IDE pointers at startup, selects nearby meshes before distant
+ones, and retains a loaded parent while linked children are pending. Each
+frame allows 16 new mesh reads. The 350 m search radius and 512 mesh and
+2,048 texture slots are PC limits. Actual bytes depend on the original files.
+The PC renderer applies the time cycle to sky, fog and material lighting
+and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
+
 - **Clock** (`player.cpp`, CClock): 60 vblanks = 1 game minute at `dbg::opts.clockRate` 1
   (0 = frozen, 10, 60). `player::clockSeconds()` (0..59), `minutesToday()` (fractional),
   `setClock(h, m)`. New game 12:00, day 1/1.
-- **CWeather** (`game/weather.*`): state in `weather::g`. Region from position every 16 frames
+- **CWeather** (`game/weather.*`): state in `weather::g`. Region from position every 16 clock ticks
   (LA/SF/LV/DESERT/DEFAULT, `findRegion` = original boxes); 64-entry lists per region (bytes,
   verbatim from `Data/Weather.def.h`). `interpolation = (sec/60 + min)/60`; when it wraps (new
   hour) old = new and new = forced type or the next list entry. Derived each frame: rain,

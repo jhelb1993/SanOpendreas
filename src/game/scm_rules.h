@@ -6,6 +6,13 @@
 
 namespace scm {
 
+inline uint8_t tyreMask(int tyre) {
+	// Bike front/rear each span two suspension contacts.
+	static constexpr uint8_t masks[] = {1, 2, 4, 8, 5, 10, 15};
+	return (unsigned)tyre < 7 ? masks[tyre] : 0;
+}
+
+
 // CVehicle::CanPedOpenLocks. Script warps bypass ordinary boarding checks.
 struct CarAccess {
 	enum Lock : uint8_t { Normal, Unlocked, Locked, PlayerOnlyLock, PlayerInside, CopCar, ForceShut, DamageableLock };

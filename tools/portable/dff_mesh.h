@@ -52,6 +52,12 @@ typedef struct {
     dff_hanim *hanim;
 } dff_model;
 
+typedef struct {
+    unsigned count;
+    struct { float x,y,z,r; } spheres[32];
+} dff_body;
+
+int dff_parse_body(const uint8_t *bytes, size_t length, dff_body *body);
 int dff_parse_model(const uint8_t *bytes, size_t length, dff_model *model);
 void dff_free_model(dff_model *model);
 

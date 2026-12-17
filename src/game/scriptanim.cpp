@@ -1,5 +1,5 @@
 #include "game/scriptanim.h"
-#include <nds.h>
+#include "backend/math.h"
 
 #include "engine/hash.h"
 #include "game/animstore.h"
@@ -170,8 +170,10 @@ void Track::turnHead(const anim::Skeleton* skel, s32* world) const {
 	int head = 0;
 	while (head < skel->numBones && skel->nodes[head].boneId != 5) ++head;
 	if (head == skel->numBones) return;
-	const s32 sn = sinLerp(headYaw), cs = cosLerp(headYaw);
-	const s32 sp = sinLerp(headPitch), cp = cosLerp(headPitch);
+	s32 sn, cs, sp, cp;
+	math_backend::sincosFixed(headYaw, sn, cs);
+	math_backend::sincosFixed(headPitch, sp, cp);
+	using math_backend::multiplyFixed;
 	const s32 x = world[12 * head + 9], y = world[12 * head + 10], z = world[12 * head + 11];
 	for (int i = head; i < skel->numBones; ++i) {
 		int parent = i;
@@ -184,11 +186,11 @@ void Track::turnHead(const anim::Skeleton* skel, s32* world) const {
 			s32 dy = row[1] - py;
 			if (headPitch) {
 				const s32 pz = k == 3 ? z : 0, dz = row[2] - pz;
-				row[2] = pz + mulf32(dy, sp) + mulf32(dz, cp);
-				dy = mulf32(dy, cp) - mulf32(dz, sp);
+				row[2] = pz + multiplyFixed(dy, sp) + multiplyFixed(dz, cp);
+				dy = multiplyFixed(dy, cp) - multiplyFixed(dz, sp);
 			}
-			row[0] = px + mulf32(dx, cs) - mulf32(dy, sn);
-			row[1] = py + mulf32(dx, sn) + mulf32(dy, cs);
+			row[0] = px + multiplyFixed(dx, cs) - multiplyFixed(dy, sn);
+			row[1] = py + multiplyFixed(dx, sn) + multiplyFixed(dy, cs);
 		}
 	}
 }

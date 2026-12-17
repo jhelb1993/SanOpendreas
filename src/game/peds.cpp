@@ -332,7 +332,7 @@ static bool appropriate(int pedIndex) { return pedIndex >= 0 && pedIndex < 512 &
 // CPopCycle::Update + UpdatePercentages
 static void updatePopCycle() {
 	const int wd = player::g_weekday, h = (int)player::g_clockH;
-	s_pop.weekend = wd == 7 || wd == 0 ? 1 : wd == 1 ? (h >= 20 ? 0 : 1) : wd == 6 ? (h >= 20 ? 1 : 0) : 0;
+	s_pop.weekend = peddata::weekend(wd,h);
 	s_pop.slot = h / 2;
 	s_pop.zone = peddata::zoneAt(player::g.x, player::g.y);
 	s_pop.zoneType = s_pop.zone ? s_pop.zone->popType : 5;

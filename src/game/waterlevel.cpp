@@ -36,6 +36,7 @@ bool available() {
 		mem::free(s_poly);
 		mem::free(s_box);
 		s_poly = nullptr;
+		s_box = nullptr;
 		logging::message("\x1b[33mwater table read failed\x1b[39m");
 		return false;
 	}
@@ -54,6 +55,15 @@ bool available() {
 	}
 	logging::message("water: %d polygons", s_count);
 	return true;
+}
+
+void shutdown() {
+	mem::free(s_poly);
+	mem::free(s_box);
+	s_poly = nullptr;
+	s_box = nullptr;
+	s_count = s_last = 0;
+	s_tried = false;
 }
 
 const vehdata::WaterPolygon* polygons(int& count) {

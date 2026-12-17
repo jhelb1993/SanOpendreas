@@ -1,4 +1,7 @@
 nds
 dsi
 linux
+linux-x86-lowend
+linux-aarch64-rpi
+openbsd
 windows

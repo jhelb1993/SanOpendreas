@@ -2,6 +2,13 @@
 
 #include "game/text/gxt.h"
 #include "game/zones.h"
+#include "game/timecycle.h"
+#include "game/weather.h"
+#include "platform/environment.h"
+#ifndef _WIN32
+#include "audio/aeweatheraudio.h"
+#endif
+#include <math.h>
 
 extern "C" void pc_game_load_text(void) {
 	TheText.load("game:/text/american.gxt");
@@ -10,4 +17,39 @@ extern "C" void pc_game_load_text(void) {
 
 extern "C" const char* pc_game_zone(float x, float y) {
 	return (const char*)zones::nameAt(x, y);
+}
+
+namespace environment {
+static Clock current;
+Clock clock() { return current; }
+Overrides colours() { return {0,-1,0}; }
+bool weatherEffects() { return true; }
+void thunder() {
+#ifndef _WIN32
+    aeweather::thunder();
+#endif
+}
+}
+
+extern "C" void pc_environment_init(float x, float y) {
+	weather::init();
+	weather::setToAppropriateTypeNow(x,y);
+	while (!timecycle::loadStep()) {}
+}
+
+extern "C" void pc_environment_update(const sa_clock* time, float fraction, float x, float y, float z,
+                                      float range, pc_environment* out) {
+	environment::current={time->hour,time->minute,unsigned(fraction*60.f)};
+	weather::update(x,y,z);
+	timecycle::update(x,y,z);
+	const auto& c=timecycle::current();
+	if (!timecycle::loaded() || c.farClip<=0) {
+		*out={{68,122,171},{125,166,201},{255,255,255},range*.5f,range};
+		return;
+	}
+	// Scale the fog interval to the visible sector window.
+	const float end=fminf(range,float(c.farClip));
+	const float start=end*fmaxf(0.f,fminf(.90f,float(c.fogStart)/c.farClip));
+	*out={{c.skyTopR,c.skyTopG,c.skyTopB},{c.skyBotR,c.skyBotG,c.skyBotB},{},start,end};
+	timecycle::worldLight(out->light[0],out->light[1],out->light[2]);
 }

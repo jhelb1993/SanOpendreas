@@ -1,3 +1,4 @@
+#include "engine/world_memory.h"
 #include "mem/mem.h"
 
 #include <limits.h>
@@ -114,3 +115,10 @@ void summary(char* buf, int n) {
 bool check() { return true; }
 
 }
+
+extern "C" void* world_records(size_t count, size_t size) {
+	if (!size || count > SIZE_MAX / size) return nullptr;
+	return mem::zalloc(count * size, mem::TAG_WORLD);
+}
+
+extern "C" void world_release(void* records) { mem::free(records); }

@@ -121,6 +121,13 @@ static const Zone* smallest(float x,float y,const float* height) {
 	return best;
 }
 
+int infoCount() { return s_count; }
+
+int infoAt(float x,float y) {
+    const auto* z=smallest(x,y,nullptr);
+    return z ? int(z-s_zones) : -1;
+}
+
 void scriptName(float x,float y,float z,bool info,char out[8]) {
 	const auto* zone=smallest(x,y,&z);
 	memset(out,0,8);

@@ -56,6 +56,7 @@ bool prefetchModel(uint16_t model, bool entity = false);
 void update(float x, float y, float z);
 void resetScene();
 void resetForNewGame();
+void shutdown();
 bool preloadAreaStep(float x, float y, float z);
 // True while a collision record needed near the player is still streaming:
 // the player must not start falling through it.
