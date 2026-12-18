@@ -1,4 +1,4 @@
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 #include <nds.h>
 #include <math.h>
 #include <initializer_list>
@@ -535,12 +535,12 @@ static void rotationTest(FILE* out) {
 	        errors, cases, norm, convert, cpp, assembly);
 }
 
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 namespace renderer { extern u32 skyUs, playerUs, reserveUs; }
 #endif
 namespace world {
 bool textureStateValid();
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 extern bool disablePrediction, legacyLod;
 extern u32 storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
 extern u32 patchFrames, roadSamples, roadGaps, roadMissing;
@@ -616,7 +616,7 @@ static void matrixTest() {
 	// Best of short batches to avoid including an unrelated VBlank IRQ.
 	u32 cpp = ticks128([&] { anim::matMulCpp(a, b, ref); });
 	u32 assembly = ticks128([&] { animMatMul(a, b, arm); });
-	if (FILE* out = fopen("fat:/gtasads_matrix.txt", "w")) {
+	if (FILE* out = fopen("fat:/sanopendreas_matrix.txt", "w")) {
 		fprintf(out, "matrix errors=%lu/1024 cpp=%lu arm=%lu ticks/128\n", errors, cpp, assembly);
 		fclose(out);
 	}
@@ -724,7 +724,7 @@ static void profileDrive(int f, int car) {
 }
 
 static void writeDriveProfile() {
-	FILE* out = fopen("fat:/gtasads_drive.csv", "w");
+	FILE* out = fopen("fat:/sanopendreas_drive.csv", "w");
 	if (!out) return;
 	fprintf(out, "frame,frameUs,blanks,cpuUs,waitUs,renderUs,simUs,hudUs,audioUs,worldUs,scanUs,updateUs,sectorsUs,compileUs,"
 	             "reads,bytes,readUs,seeks,seekUs,steps,physicsUs,trafficUs,poses,poseUs,radarUs,uploadUs,uploadBytes,traffic,models,polys,inCar,colUs,playerUs,pedUs,statsUs,missionUs,compileCount,failures,slowestModel,slowestUs,evictions,reloads,slices,failReason,failBytes,largestFree,pedModelUs,pedPopUs,pedSpawnUs,pedTaskUs,pedPhysUs,pedLive,missing,missingNear\n");
@@ -748,7 +748,7 @@ static void writeDriveProfile() {
 void asmTest(int f) {
 	static int car = -1;
 	static bool bike;
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	static bool occupied;
 #else
 	static int entered;
@@ -777,11 +777,11 @@ void asmTest(int f) {
 		player::respawn();
 		player::g.heading = 0;
 		player::debugSetView(0, 0.3f);
-#ifdef GTASADS_PREDICTTEST
-		if (FILE* flag = fopen("fat:/gtasads_bike.txt", "r")) {
+#ifdef SANOPENDREAS_PREDICTTEST
+		if (FILE* flag = fopen("fat:/sanopendreas_bike.txt", "r")) {
 			bike = true;
 			fclose(flag);
-		} else if (FILE* flag = fopen("fat:/gtasads_carjack.txt", "r")) {
+		} else if (FILE* flag = fopen("fat:/sanopendreas_carjack.txt", "r")) {
 			occupied = true;
 			fclose(flag);
 		}
@@ -794,7 +794,7 @@ void asmTest(int f) {
 #endif
 		car = veh::spawnInFront(vehdata::findModel(bike ? 522 : 492));
 	}
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	static int candidate = -1, cleared, fallen, drivingAt, pulling;
 	static float startX, startY;
 	if (f == 420 && occupied && veh::get(car)) {
@@ -842,13 +842,13 @@ void asmTest(int f) {
 	}
 #endif
 	if (f == 610) input::debugHold(KEY_UP);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	if (f == 1) {
-		if (FILE* flag = fopen("fat:/gtasads_legacy_lod.txt", "r")) {
+		if (FILE* flag = fopen("fat:/sanopendreas_legacy_lod.txt", "r")) {
 			world::legacyLod = true;
 			fclose(flag);
 		}
-		if (FILE* flag = fopen("fat:/gtasads_no_prediction.txt", "r")) {
+		if (FILE* flag = fopen("fat:/sanopendreas_no_prediction.txt", "r")) {
 			world::disablePrediction = true;
 			fclose(flag);
 		}
@@ -903,7 +903,7 @@ void asmTest(int f) {
 			++frames;
 		}
 		if (f == finish) {
-			if (FILE* out = fopen("fat:/gtasads_prediction.txt", "w")) {
+			if (FILE* out = fopen("fat:/sanopendreas_prediction.txt", "w")) {
 				if (occupied && veh::get(car)) {
 					const auto& v = *veh::get(car);
 					fprintf(out, "inReach=%d pullFrames=%d driverDraws=%u\n", candidate == car, pulling, peds::draggedDraws);
@@ -948,7 +948,7 @@ void asmTest(int f) {
 
 	static u32 start, cpu, drawn, poses, poseUs, driving, inView, readyInView;
 	static u32 lastTick, lastVBlank, wait, peak, peakCpu, late, extra;
-#ifdef GTASADS_RADAR_BG2
+#ifdef SANOPENDREAS_RADAR_BG2
 	static u32 frames, copies, ticksBG, deferred, overruns;
 #endif
 	static veh::Stats before;
@@ -961,7 +961,7 @@ void asmTest(int f) {
 			lastVBlank = video::presentVBlanks;
 			wait = peak = peakCpu = late = extra = 0;
 			cpu = drawn = poses = poseUs = driving = inView = readyInView = 0;
-#ifdef GTASADS_RADAR_BG2
+#ifdef SANOPENDREAS_RADAR_BG2
 			frames = radar::bgFrames;
 			copies = radar::bgCopies;
 			ticksBG = radar::bgTicks;
@@ -1005,14 +1005,14 @@ void asmTest(int f) {
 		const auto& vs = veh::stats();
 		const u32 steps = vs.steps - before.steps;
 		const u32 count = steps ? steps : 1;
-		FILE* out = fopen("fat:/gtasads_asm.txt", end == 210 ? "w" : "a");
+		FILE* out = fopen("fat:/sanopendreas_asm.txt", end == 210 ? "w" : "a");
 		if (!out) return;
 		fprintf(out, "%s frame=%luus cpu=%luus drawn=%lu/60 poses=%lu poseUs=%lu steps=%lu awake=%lu step=%luus query=%luus pair=%luus inCar=%lu heap=%d\n",
 		        end == 210 ? "walk" : end == 330 ? "crowd" : "drive",
 		        elapsed / 60, cpu / 60, drawn, poses, poseUs, steps, vs.totalAwake - before.totalAwake,
 		        (vs.totalStepUs - before.totalStepUs) / count, (vs.totalQueryUs - before.totalQueryUs) / count,
 		        (vs.totalPairUs - before.totalPairUs) / count, driving, (int)mem::check());
-#ifndef GTASADS_PREDICTTEST
+#ifndef SANOPENDREAS_PREDICTTEST
 		if (end == 690) {
 			const float dx = player::g.x - driveX, dy = player::g.y - driveY;
 			const auto* v = veh::get(car);
@@ -1034,7 +1034,7 @@ void asmTest(int f) {
 		fprintf(out, "render scan=%lu draw=%lu models=%lu candidates=%lu culled=%lu lists=%lu radar=%lu redraws=%lu\n",
 		        scan / 60, draw / 60, models, candidates, culled, ws.listBytes,
 		        redraws ? (radar::mapUs - radarUs) / redraws : 0, redraws);
-#ifdef GTASADS_RADAR_BG2
+#ifdef SANOPENDREAS_RADAR_BG2
 		fprintf(out, "bg2 frames=%lu copies=%lu us=%lu deferred=%lu overruns=%lu\n",
 		        radar::bgFrames - frames, radar::bgCopies - copies, timerTicks2usec(radar::bgTicks - ticksBG),
 		        radar::bgDeferred - deferred, radar::bgOverruns - overruns);
@@ -1049,7 +1049,7 @@ void asmTest(int f) {
 		if (end == 690) {
 			writeDriveProfile();
 			matrixTest();
-			if (FILE* matrix = fopen("fat:/gtasads_matrix.txt", "a")) {
+			if (FILE* matrix = fopen("fat:/sanopendreas_matrix.txt", "a")) {
 				rotationTest(matrix);
 				lerpTest(matrix);
 				vectorTest(matrix);

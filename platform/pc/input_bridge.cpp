@@ -1,6 +1,7 @@
 #include "platform/pc/input_bridge.h"
 
 #include "game/pad.h"
+#include "engine/input_bits.h"
 #include "game/pedmove_core.h"
 #include "game/trig.h"
 #include "platform/pc/platform/input.h"
@@ -36,8 +37,10 @@ extern "C" void pc_actions_update(uint32_t held, uint32_t pressed, float camera_
 	actions->walk = p.pedWalk;
 	actions->sprint = p.sprint;
 	actions->jump = p.jumpJustDown;
+	actions->duck = (pressed & SA_INPUT_DUCK)!=0;
 	actions->attack = p.attack;
 	actions->aim = p.target;
+	actions->free_aim = 0;
 	actions->interact = p.enterExitJustDown;
 	pad::consumeEdges();
 }

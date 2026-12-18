@@ -1,4 +1,4 @@
-# gtasads - GTA San Andreas port to Nintendo DS
+# SanOpendreas - GTA San Andreas port to Nintendo DS
 
 C++17 ARM9 homebrew (BlocksDS/libnds/picolibc), porting the gta-reversed decompilation, with a
 C/WASM asset pipeline that converts the PC game files into DS-native formats packed in NitroFS.
@@ -44,12 +44,12 @@ at the spawn (~15-25 while driving).
 - Target harness: `./build.sh list`, `./build.sh nds|dsi` (build shorthand),
   `./build.sh assets nds|dsi|linux|windows
   --source game`, `./build.sh build nds|dsi|linux|windows --source game`.
-  Outputs: `build/<target>/gtasads.nds|dsi` plus `build/<target>/gtasads/`.
+  Outputs: `build/<target>/sanopendreas.nds|dsi` plus `build/<target>/sanopendreas/`.
   Windows uses `build.cmd` with MinGW-w64 GCC and GNU Make for asset conversion;
   the BlocksDS toolchain is also required to compile DS ROMs.
   Profiles live in `profiles/*.conf`; `make -f tools/portable/Makefile
   web/profiles.json` exports browser choices. The experimental PC runtime
-  builds `build/linux/gtasa` or `build/windows/gtasa.exe`, reading original
+  builds `build/linux/sanopendreas` or `build/windows/sanopendreas.exe`, reading original
   assets at runtime without conversion; run with the game directory as its
   argument. It currently explores the original world, not the full DS
   gameplay loop. Browser PC ZIPs include originals only, no executable.
@@ -59,29 +59,29 @@ at the spawn (~15-25 while driving).
   the remaining gameplay loop is not yet shared by the PC executable.
   Windows cross-compiles those C++ sources with Clang's MinGW target and links
   them with MinGW GCC (no C++ standard library dependency in that slice).
-- `make build -j16` -> `build/fat-gtasads.nds`, `build/fat-gtasads.dsi`,
-  `build/gtasads.nds`, `build/gtasads.dsi`, `build/gtasads/` (SD assets).
-  `fat-` means assets embedded in the ROM; the unprefixed variants need `build/gtasads/`
+- `make build -j16` -> `build/fat-sanopendreas.nds`, `build/fat-sanopendreas.dsi`,
+  `build/sanopendreas.nds`, `build/sanopendreas.dsi`, `build/sanopendreas/` (SD assets).
+  `fat-` means assets embedded in the ROM; the unprefixed variants need `build/sanopendreas/`
   copied to the SD root. `.dsi` boots DSi mode and gets ~16 MB RAM (STREAM TLSF
   uses the extra RAM) and the faster ARM9 clock. Runs the asset build
   first if `resources.toml` or `tools/portable/**`
   changed. **Must stay warning-free** (`-Wall -Wextra`, libnds headers are `-isystem`).
 - `make ASSETS=0 build` skips the asset pipeline (fast code iteration).
   `make ASSETS=0 build-sd-dsi` builds one variant; other targets are `build-ds`,
-  `build-dsi`, `build-sd-ds`. `DEBUG=1` = `-Og -DGTASADS_DEBUG`.
+  `build-dsi`, `build-sd-ds`. `DEBUG=1` = `-Og -DSANOPENDREAS_DEBUG`.
 - `make build-quick` (= `QUICKTEST=1`): skips intro movies, auto-starts the game, forces the GAME
   HUD screen. Per-variant `build/tmp/*/.optsig` forces recompilation when flags change.
   Note: every make invocation must repeat the same flags, or it rebuilds with the default ones.
 - `STORAGE=sd`: assets not embedded; the registered read-only `game:` device
-  routes to `sd:/gtasads/` on DSi or `fat:/gtasads/` via DLDI on DS. The
+  routes to `sd:/sanopendreas/` on DSi or `fat:/sanopendreas/` via DLDI on DS. The
   ~615 KB ROM boots under TWiLight Menu++ (the ~390 MB NitroFS build is for
   direct launch, not nds-bootstrap).
 - SD ROMs are DLDI-patched automatically. `make sdcard` builds both SD ROMs and stages
-  `build/gtasads/`. `make run` launches DSi embedded; `make run-ds` DS embedded;
+  `build/sanopendreas/`. `make run` launches DSi embedded; `make run-ds` DS embedded;
   `make run-sd` DSi SD; `make run-sd-ds` DS SD. Run profiles live in
   `build/emulator/`; DSi emulation reads locally provided `biosdsi9.bin`,
   `biosdsi7.bin`, `dsifirmware.bin` and `dsinand.bin` from
-  `build/emulator/firmware/` (or configured `[DSi]` paths from
+  `firmware/` (or configured `[DSi]` paths from
   `~/.config/melonDS/melonDS.toml`, overridable via `MELONDS_CONFIG`).
   The profiles copy the writable NAND and firmware; source dumps remain untouched.
   Keep melonDS's DSi SD emulation enabled for both DSi variants: without it,
@@ -93,16 +93,16 @@ at the spawn (~15-25 while driving).
   `resources.toml`; the C tool `build/asset_manifest` generates
   `web/resources.json` for the CLI and browser (refreshed automatically by Make).
 - Full radio is SD-only: `make radio-sync` copies the original PC station packs,
-  `make radio-assets` converts them to `build/radio/gtasads/`, then `make stage-sd`
-  stages them with normal assets in `build/gtasads/`. Neither the default asset
+  `make radio-assets` converts them to `build/radio/sanopendreas/`, then `make stage-sd`
+  stages them with normal assets in `build/sanopendreas/`. Neither the default asset
   build nor embedded ROM includes them; User Tracks is excluded. The
   `game/audio/radio_config/TrakLkup.dat` must match the station packs (not
   necessarily `game/audio/CONFIG/TrakLkup.dat`).
 
 ## Verification
-- Smoke: `timeout -s INT 8 melonds build/fat-gtasads.nds` must not crash (exit 124 = still running).
+- Smoke: `timeout -s INT 8 melonds build/fat-sanopendreas.nds` must not crash (exit 124 = still running).
   You can't see the screen: ask the user for screenshots when visuals matter.
-- Headless numbers (preferred): DEBUG builds write `fat:/gtasads_hudok.txt` after 120 in-game
+- Headless numbers (preferred): DEBUG builds write `fat:/sanopendreas_hudok.txt` after 120 in-game
   frames: hud stats, mem summary, fps/cpu per section, per-tag bytes, VRAM, a `sky:` line
   (weather, sky colours, far/fog, sun z, polys) and the last log lines.
   ```
@@ -118,83 +118,83 @@ at the spawn (~15-25 while driving).
   bug: the BlocksDS DEBUG filesystem marker blocks while writing `sd:/`, so
   DSi DEBUG file-based tests need a newer melonDS or hardware. DSi release
   SD and embedded ROMs reach the game in melonDS; DS DEBUG SD reaches gameplay
-  with `heapok=1`. `-DGTASADS_NO_FS_PROBE` disables only the early filesystem
+  with `heapok=1`. `-DSANOPENDREAS_NO_FS_PROBE` disables only the early filesystem
   marker when testing DSi DEBUG in melonDS 1.1.
-- Headless screenshots (DEBUG with `-DGTASADS_SCREENSHOTTEST`, or COLTEST/VEHTEST/PEDTEST/WORLDTEST):
+- Headless screenshots (DEBUG with `-DSANOPENDREAS_SCREENSHOTTEST`, or COLTEST/VEHTEST/PEDTEST/WORLDTEST):
   the hudok block captures the 3D screen at frames 120 + k*90
-  (`build/emulator/ds-sd/sd-root/gtasads_shot0..5.dscr`: N, W, S, E, bird's eye, 150 m west after a teleport) and writes
-  `gtasads_hudok2.txt` after the teleport. Convert + look at them: `node tools/dsshot.mjs
-  build/emulator/ds-sd/sd-root/gtasads_shot0.dscr /tmp/shot0.png`, then read the PNG. Needs ~100 s of emulator time
+  (`build/emulator/ds-sd/sd-root/sanopendreas_shot0..5.dscr`: N, W, S, E, bird's eye, 150 m west after a teleport) and writes
+  `sanopendreas_hudok2.txt` after the teleport. Convert + look at them: `node tools/dsshot.mjs
+  build/emulator/ds-sd/sd-root/sanopendreas_shot0.dscr /tmp/shot0.png`, then read the PNG. Needs ~100 s of emulator time
   (`timeout -s INT 100`). The capture borrows VRAM D (textures there are garbage afterwards);
   ordinary DEBUG runs do not capture, so opening pause does not inherit corrupted textures.
 - To test a specific state headless (time, weather...), add a temporary `#ifdef` hook in a loading
   job and pass it through `OPT="-Og -DMYHOOK=..." DEBUG=1 QUICKTEST=1`;
   remove it afterwards.
 - Fat-backend probe: `strings dldi.bin | grep probe` -> `probe ok`.
-- Collision test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DGTASADS_COLTEST"`
+- Collision test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DSANOPENDREAS_COLTEST"`
   turns the skeleton + collision overlays on for all shots, then after the screenshot sequence
   runs CJ north / west with a held d-pad (`input::debugHold`), drops him from 6 m and writes
-  `gtasads_coltest.txt` (pos, camera distance, near list per 20 frames) + shot6 / shot7.
+  `sanopendreas_coltest.txt` (pos, camera distance, near list per 20 frames) + shot6 / shot7.
   Needs `timeout -s INT 140`. `node tools/dsshot.mjs IN OUT --scale 3` zooms to check 1-px outlines.
-- Audio test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DGTASADS_AUDTEST"`
+- Audio test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DSANOPENDREAS_AUDTEST"`
   runs, jumps, punches, rain + lightning, M4 bursts, sandstorm after frame 600;
-  `gtasads_audtest.txt` = `aud:` stats per phase, `gtasads_aud_<phase>.wav` = the real mixer output
-  (capture units). `node tools/audwav.mjs build/emulator/ds-sd/sd-root/gtasads_aud_run.wav [--png out.png]` prints
+  `sanopendreas_audtest.txt` = `aud:` stats per phase, `sanopendreas_aud_<phase>.wav` = the real mixer output
+  (capture units). `node tools/audwav.mjs build/emulator/ds-sd/sd-root/sanopendreas_aud_run.wav [--png out.png]` prints
   peak/RMS/clipping. Needs `timeout -s INT 170`; don't rebuild the ROM while it runs, and keep the
   melonDS window unfocused (key presses there move CJ and skew the numbers).
   Native BlocksDS capture may halve the requested duration when both buffers
   no longer fit in STREAM; a DS run recorded 1.25 s, L/R peaks -15 dBFS and
   zero clipped samples.
-- Radio test (DEBUG, SD assets staged): `DEBUG=1 QUICKTEST=1 OPT="-Og -DGTASADS_RADIOTEST"`
+- Radio test (DEBUG, SD assets staged): `DEBUG=1 QUICKTEST=1 OPT="-Og -DSANOPENDREAS_RADIOTEST"`
   enables Always Radio at frame 600 and taps L twice (second tap while moving), then disables it.
-  `gtasads_radiotest.txt` reports station / track / stream service µs / FPS, and
-  `gtasads_radio.wav` captures the real mixer. Use `timeout -s INT 145`; `make stage-sd`
+  `sanopendreas_radiotest.txt` reports station / track / stream service µs / FPS, and
+  `sanopendreas_radio.wav` captures the real mixer. Use `timeout -s INT 145`; `make stage-sd`
   stages the separately built radio packs before `make run-sd-ds`.
-- Vehicle test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DGTASADS_VEHTEST"` spawns a
+- Vehicle test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DSANOPENDREAS_VEHTEST"` spawns a
   Greenwood, presses Y (walk to door, open, getin, close), drives west into a second car, brakes, gets out,
-  sets the health under 250 (fire -> explosion). `gtasads_vehtest.txt` (car/CJ state per 20 frames, crash damage
+  sets the health under 250 (fire -> explosion). `sanopendreas_vehtest.txt` (car/CJ state per 20 frames, crash damage
   lines), shot6..shot10. Needs `timeout -s INT 200`.
-- Ped test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DGTASADS_PEDTEST"` places a ped in
-  front of CJ (shot0), punches it (its gang mate joins), gives a pistol and shoots the other; `gtasads_pedtest.txt` =
+- Ped test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DSANOPENDREAS_PEDTEST"` places a ped in
+  front of CJ (shot0), punches it (its gang mate joins), gives a pistol and shoots the other; `sanopendreas_pedtest.txt` =
   CJ + every ped's task / health / distance per 20 frames. Needs `timeout -s INT 110`. Peds look flat in captures
   (their textures are in VRAM D, borrowed by the capture).
-- World/path test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DGTASADS_WORLDTEST"`
+- World/path test (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-Og -DSANOPENDREAS_WORLDTEST"`
   teleports from Ganton through San Fierro, Las Venturas, its northern outskirts and a countryside town;
-  `gtasads_worldtest.txt` records loaded path/road nodes, population, traffic, render and memory counts,
-  including the path-read time and `heapok`. Allow `timeout -s INT 200` and inspect `gtasads_world_*.dscr`.
-- Urban detail A/B (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_DETAILTEST"`
+  `sanopendreas_worldtest.txt` records loaded path/road nodes, population, traffic, render and memory counts,
+  including the path-read time and `heapok`. Allow `timeout -s INT 200` and inspect `sanopendreas_world_*.dscr`.
+- Urban detail A/B (DEBUG): `DEBUG=1 QUICKTEST=1 OPT="-O2 -DSANOPENDREAS_DETAILTEST"`
   holds the camera in Ganton, then cycles wires, clutter and telegraph poles on/off
-  in 150-frame phases. `gtasads_detailtest.txt` logs 81-frame averages of FPS,
+  in 150-frame phases. `sanopendreas_detailtest.txt` logs 81-frame averages of FPS,
   3D/map/scan time, polygons, model memory and heap health; add
-  `-DGTASADS_DETAILTEST_SF` for a San Fierro street rich in cable models
-  (`gtasads_detail_sf.txt`). Use `timeout -s INT 170 make ... run-sd-ds`
+  `-DSANOPENDREAS_DETAILTEST_SF` for a San Fierro street rich in cable models
+  (`sanopendreas_detail_sf.txt`). Use `timeout -s INT 170 make ... run-sd-ds`
   and the same flags for the build and run; allow for scene streaming and
   traffic/population variations when comparing phases.
 - Cutscene skip regression: use `DEBUG=1 QUICKTEST=1 CUTSKIPTEST=1` on an SD
   build. It starts PROLOG1 despite a
-  pre-existing save, skips at frame 40, and the usual `gtasads_hudok.txt` /
-  `gtasads_shot0.dscr` should show exterior world models at CJ's restored spawn.
-- World flicker regression: add `-DGTASADS_FLICKERTEST` to `OPT` on a
+  pre-existing save, skips at frame 40, and the usual `sanopendreas_hudok.txt` /
+  `sanopendreas_shot0.dscr` should show exterior world models at CJ's restored spawn.
+- World flicker regression: add `-DSANOPENDREAS_FLICKERTEST` to `OPT` on a
   `DEBUG=1 QUICKTEST=1` SD build. Run the
   matching `run-sd-ds` or `run-sd` target with the same flags for ~100 s,
   interrupting melonDS with SIGINT so the virtual SD syncs. The test holds
   westward movement from frame 100 to 800, stops an opening cutscene if one
   started, and records frames 100-850 in
-  `build/emulator/{ds,dsi}-sd/sd-root/gtasads_flickertest.txt`: model reloads,
+  `build/emulator/{ds,dsi}-sd/sd-root/sanopendreas_flickertest.txt`: model reloads,
   evictions, previously drawn instances dropped by the polygon budget, and
-  STREAM free/largest-block sizes. `gtasads_flickershot.dscr` captures the
+  STREAM free/largest-block sizes. `sanopendreas_flickershot.dscr` captures the
   final view. This does not prove that every object stays
   visible: the 2048-polygon hardware limit remains the same on DS and DSi.
-- Skid regression (DEBUG): the same flags with `-DGTASADS_SKIDTEST` write `gtasads_skidtest.txt` after
+- Skid regression (DEBUG): the same flags with `-DSANOPENDREAS_SKIDTEST` write `sanopendreas_skidtest.txt` after
   a normal Greenwood turn and straight driving; both should report `skid=0.00`.
-- Vehicle spawn regression (DEBUG): `-DGTASADS_VEHSPAWNTEST` spawns a car and a bike in front of CJ in four
-  directions, gets in and drives; `gtasads_vehspawn.txt` must show `in=1 moved>0` for the cars (plus the log ring).
+- Vehicle spawn regression (DEBUG): `-DSANOPENDREAS_VEHSPAWNTEST` spawns a car and a bike in front of CJ in four
+  directions, gets in and drives; `sanopendreas_vehspawn.txt` must show `in=1 moved>0` for the cars (plus the log ring).
   Needs `timeout -s INT 270`.
-- Pause-menu regression (DEBUG): `-DGTASADS_MENUAUDTEST` opens the pause menu, scrolls (beeps), records
-  `gtasads_menu.wav` (check with `tools/audwav.mjs`) and `gtasads_menutest.txt` (frame cost, world models ready after
+- Pause-menu regression (DEBUG): `-DSANOPENDREAS_MENUAUDTEST` opens the pause menu, scrolls (beeps), records
+  `sanopendreas_menu.wav` (check with `tools/audwav.mjs`) and `sanopendreas_menutest.txt` (frame cost, world models ready after
   resuming). Needs `timeout -s INT 90`.
-- Debug console layout (DEBUG): `-DGTASADS_DBGUITEST` shows every tab and CHT category and dumps the console text
-  to `gtasads_dbgui.txt` (rows must not be clipped at column 31). Needs `timeout -s INT 70`.
+- Debug console layout (DEBUG): `-DSANOPENDREAS_DBGUITEST` shows every tab and CHT category and dumps the console text
+  to `sanopendreas_dbgui.txt` (rows must not be clipped at column 31). Needs `timeout -s INT 70`.
 - What stopped CJ there? `node tools/colnear.mjs X Y Z [R]` lists the baked collision
   (faces with world n.z, boxes) around a point.
 
@@ -204,7 +204,7 @@ make sync SOURCE="/path/to/GTA San Andreas"       # original install -> game/
 make assets                                       # game/ -> nitrofs/
 build/asset_build --source game --output nitrofs --section models_loose
 build/asset_build --source game --output nitrofs --section world --force
-./build.sh build nds --source game                 # build/nds/gtasads.nds + gtasads/
+./build.sh build nds --source game                 # build/nds/sanopendreas.nds + sanopendreas/
 make -f tools/portable/Makefile web/resources.json # resources.toml -> browser rules
 ```
 Full builds use a section-level native stat cache. Use `--section` while

@@ -1,10 +1,10 @@
 #include "game/hud/radar.h"
-#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_RADAR_CPP)
 #include "backend/radar_row.h"
 #include <stddef.h>
 #endif
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 #include "platform/timing.h"
 #endif
 #include <math.h>
@@ -447,7 +447,7 @@ struct Disc {
 static constexpr Disc disc;
 static_assert(CX >= R && CY >= R && CX + R < subfb::W && CY + R < subfb::H);
 
-#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_RADAR_CPP)
 static_assert(TILES == 12 && offsetof(FullTile, px) == 0 && offsetof(MipTile, px) == 0);
 
 template<int Shift>
@@ -478,7 +478,7 @@ static void drawRow(u16* dst, int count, int U, int V, int dU, int dV) {
 
 #endif
 
-#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+#if defined(SANOPENDREAS_ASMTEST) && defined(SANOPENDREAS_RADAR_BG2)
 // Benchmark only. The visible 192 BG3 rows stop at BG2 bitmap base 6.
 static_assert(subfb::W * subfb::H * 2 == 6 * 0x4000);
 alignas(32) static u16 bitmap[128][128];
@@ -575,7 +575,7 @@ static void drawMap() {
 	const int pxQ = (int)(p.x * 4096.0f), pyQ = (int)(p.y * 4096.0f);
 	u16* fb = subfb::frame(CX - R, CY - R, 2 * R + 1, 2 * R + 1);
 
-#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+#if defined(SANOPENDREAS_ASMTEST) && defined(SANOPENDREAS_RADAR_BG2)
 	affineMap(pxQ, pyQ, kQ, c, s, tileShift, texPerUnit, fb);
 #else
 	// incremental marching: world coords step by (dwx,dwy) per screen pixel.
@@ -588,7 +588,7 @@ static void drawMap() {
 	const int dU = (int)(((s64)dwx * texPerUnit) >> 16);
 	const int dV = (int)(((s64)-dwy * texPerUnit) >> 16);
 
-#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_RADAR_CPP)
 	static_assert(subfb::STRIDE == 256 && offsetof(RadarMarch, row) == 40);
 	const RadarMarch march{pxQ, pyQ, kQ, c, s, int(texPerUnit), dU, dV,
 	                       mip ? (const void*)s_mip : (const void*)s_full, s_sea,
@@ -808,13 +808,13 @@ static void drawPoints(float c, float s) {
 	const int reachI = (int)reach, reach2 = reachI * reachI;
 	const int px = (int)player::g.x, py = (int)player::g.y;
 	const bool all = entryexits::unlocked();
-#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_RADAR_CPP)
 	const int circle[] = {px, py, reachI};
 	const int transform[] = {int(player::g.x * 256), int(player::g.y * 256),
 	                         int(c * k * 65536), int(s * k * 65536)};
 #endif
 	for (int i = 0, n = pointCount(); i < n; i++) {
-#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_RADAR_CPP)
 		if (i < s_pointCount) {
 			i += radarSkipPoints(s_points + i, s_pointCount - i, circle);
 			if (i == n) break;
@@ -827,7 +827,7 @@ static void drawPoints(float c, float s) {
 		if (!shopVisible(p) && !all && !missions::pointAllowed(p.x, p.y)) continue;
 		const subfb::Sprite& icon = s_pointSprites[p.icon];
 		if (!icon.col) continue;
-#if defined(ARM9) && !defined(GTASADS_RADAR_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_RADAR_CPP)
 		const uint64_t uv = radarPoint(transform, p.x, p.y);
 		const int u = int32_t(uv), v = int32_t(uv >> 32);
 #else
@@ -838,16 +838,16 @@ static void drawPoints(float c, float s) {
 	}
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 u32 mapUs, mapDraws;
 #endif
 
 void draw(bool showBlips) {
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	const u32 start = timing::ticks();
 #endif
 	drawMap();
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	mapUs += timing::usSince(start);
 	++mapDraws;
 #endif

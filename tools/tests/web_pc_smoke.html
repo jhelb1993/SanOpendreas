@@ -62,7 +62,7 @@ window.showSaveFilePicker = async () => {
 };
 const nativeFetch = window.fetch.bind(window);
 window.fetch = (url, options) => typeof url === 'string' &&
-    url.includes('api.github.com/repos/sammwyy/gtasands/releases/latest') ?
+    url.includes('api.github.com/repos/jhelb1993/SanOpendreas/releases/latest') ?
     Promise.resolve(new Response(null, {status: 404})) :
     nativeFetch(url === './profiles.json' ? '/web/profiles.json' : url, options);
 await import('/web/installer.mjs');

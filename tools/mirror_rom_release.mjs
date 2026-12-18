@@ -4,14 +4,14 @@ import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const root = resolve(import.meta.dirname, '..');
-const endpoint = 'https://api.github.com/repos/sammwyy/gtasands/releases/latest';
+const endpoint = 'https://api.github.com/repos/jhelb1993/SanOpendreas/releases/latest';
 const maximumROMSize = 16 * 1024 * 1024;
 
 export async function mirrorRelease(release, directory, request = fetch) {
     const output = [];
     for (const asset of release.assets || []) {
         const {name, id, size, digest, browser_download_url: address} = asset;
-        if (!['gtasads.nds', 'gtasads.dsi'].includes(name) ||
+        if (!['sanopendreas.nds', 'sanopendreas.dsi'].includes(name) ||
             !Number.isSafeInteger(id) || id <= 0 ||
             !Number.isSafeInteger(size) || size <= 0 || size > maximumROMSize ||
             !/^sha256:[0-9a-f]{64}$/.test(digest || '')) continue;
@@ -22,7 +22,7 @@ export async function mirrorRelease(release, directory, request = fetch) {
             continue;
         }
         if (url.protocol !== 'https:' || url.hostname !== 'github.com' ||
-            !url.pathname.startsWith('/sammwyy/gtasands/releases/download/'))
+            !url.pathname.startsWith('/jhelb1993/SanOpendreas/releases/download/'))
             continue;
         const path = join(directory, String(id), name);
         const expected = digest.slice(7);

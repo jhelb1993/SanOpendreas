@@ -1,4 +1,4 @@
-const endpoint = 'https://api.github.com/repos/sammwyy/gtasands/releases/latest';
+const endpoint = 'https://api.github.com/repos/jhelb1993/SanOpendreas/releases/latest';
 const maximumROMSize = 16 * 1024 * 1024;
 
 export async function latestRelease(request = fetch) {
@@ -10,12 +10,12 @@ export async function latestRelease(request = fetch) {
     const release = await response.json();
     const assets = {};
     for (const asset of release.assets || []) {
-        if (!['gtasads.nds', 'gtasads.dsi'].includes(asset.name) ||
+        if (!['sanopendreas.nds', 'sanopendreas.dsi'].includes(asset.name) ||
             !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
             asset.size > maximumROMSize) continue;
         const link = new URL(asset.browser_download_url);
         if (link.protocol !== 'https:' || link.hostname !== 'github.com' ||
-            !link.pathname.startsWith('/sammwyy/gtasands/releases/download/')) continue;
+            !link.pathname.startsWith('/jhelb1993/SanOpendreas/releases/download/')) continue;
         const digest = /^sha256:[0-9a-f]{64}$/.test(asset.digest) ?
             asset.digest.slice(7) : null;
         const mirror = Number.isSafeInteger(asset.id) && asset.id > 0 && digest ?

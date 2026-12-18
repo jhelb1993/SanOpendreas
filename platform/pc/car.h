@@ -7,6 +7,13 @@ extern "C" {
 }
 
 namespace pc_car {
+constexpr bool emergencyVehicle(unsigned model) {
+    switch (model) {
+    case 407: case 416: case 427: case 490: case 523: case 528:
+    case 544: case 596: case 597: case 598: case 599: case 601: return true;
+    default: return false;
+    }
+}
 constexpr int Greenwood=492;
 constexpr int Capacity=12,ModelCount=4;
 enum class Stage { Free, Approach, Open, Pull, Enter, Shut, Shuffle, Leave, Close };
@@ -20,12 +27,22 @@ constexpr unsigned Panels[]={WingLF,WingRF,WingLR,WingRR,Glass,Front,Rear};
 struct Car {
     bool exists,occupied,traffic;
     bool heavy,noCollision;
+    scm::CarAccess access{};
+    scm::CarLights lightControl{};
+    bool siren{},alarm{},remoteDriver{},hornHeld{};
+    uint8_t brokenLights{},openWindows{};
+    bool objective{};
+    float alarmTime{};
+    bool alarmHorn() const { return alarm && health && alarmTime>=.375f; }
+    bool signal() const;
+    bool headlights() const;
     float collisionScale() const { return heavy ? .5f : 1.f; }
     // Permanent inward displacement in centimetres, indexed by Damage bit.
     uint8_t dents[13]{};
     uint8_t& dent(unsigned bit) { return dents[__builtin_ctz(bit)]; }
     uint8_t dent(unsigned bit) const { return dents[__builtin_ctz(bit)]; }
     int type,paint;
+    int primaryColor=-1,secondaryColor=-1;
     int driverSkin=-1;
     int health=1000;
     unsigned damaged,missing;
@@ -34,8 +51,11 @@ struct Car {
     unsigned burnTicks,wreckTicks;
     Stage stage;
     int side;
+    unsigned doorSeat;
+    int entryTimeout=-1;
+    unsigned shuffleTicks{};
     float doors[6];
-    float& entryDoor() { return doors[side>0 ? 3 : 2]; }
+    float& entryDoor() { return doors[(doorSeat>=2 ? 4 : 2)+(side>0)]; }
     int flatCount() const { return (burst&1)+((burst>>1)&1)+((burst>>2)&1)+((burst>>3)&1); }
     float lateral,yawRate,power;
     float vertical,pitchRate,rollRate;
@@ -49,7 +69,7 @@ struct Car {
     Ignition ignition=Ignition::Auto;
     bool engineOn() const {
         return health>0 && !mods.engineBroken &&
-               (ignition==Ignition::On || (ignition==Ignition::Auto && (occupied || traffic)));
+               (ignition==Ignition::On || (ignition==Ignition::Auto && (occupied || traffic || remoteDriver)));
     }
     float engineRatio,rawSteer;
     float tyreTemperature=1;
@@ -78,12 +98,25 @@ struct Model {
     float wheel[4][3];
     vehparse_ide_entry ide;
     vehparse_handling_entry handling;
+    float special[21]{};
+    bool bike() const { return ide.type==9 || ide.type==10; }
+    bool boat() const { return ide.type==5; }
+    bool rotor() const { return ide.type==3 || ide.type==7; }
+    bool plane() const { return ide.type==4 || ide.type==8; }
+    bool specialized() const { return bike() || boat() || rotor() || plane(); }
     float rideHeight,wheelbase,seat[3],roofZ;
+    float rearSeat[3];
+    float lamps[2][3]{};
+    bool hasRearSeat;
 };
+void specialStep(Car&,uint32_t held);
 extern Car cars[Capacity];
 extern int selected;
 inline Car& current() { return cars[selected]; }
 const Model& modelFor(int type);
+void streamOnline(original_world&,const int (&models)[Capacity],int priority);
+int onlineType(int id);
+void clearOnlineModels();
 bool loadRoads(original_world& world);
 void clearRoads();
 void trafficStep(bool lowEnd);
@@ -93,6 +126,8 @@ void setDoor(Car& car,int index,float ratio);
 void detachPart(const Car& car,unsigned bit);
 void stepDebris();
 bool burning(const Car& car);
+void lightClock(int hour,float dt);
+bool flashPhase();
 void stepDamage();
 bool reportImpact(Car& victim,const Car* source,bool& visual);
 void resetDamage(int slot);
@@ -116,6 +151,16 @@ void advanceDeath(pc_world_view& view,unsigned ms);
 bool deathBanner();
 void stopScript();
 void separate(float& x,float& y,float z);
+void separateWalker(float& x,float& y,float z,float oldX,float oldY,int deck,bool airborne);
+int deckAt(float x,float y,float top,float& floor);
+int surfCar();
+void clearSurf(int handle);
+void followDeck();
+void deckOffset(int handle,float (&local)[3],float x,float y,float z);
+bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z);
 bool exitCar();
+bool scriptBoard(int car,int place,int timeout,bool warp);
+void scriptLeave();
+void cancelBoard();
 void doorPoint(const Car& car,float (&at)[3]);
 }

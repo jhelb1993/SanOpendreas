@@ -1,5 +1,5 @@
-#ifndef GTASADS_PEDTABLES_H
-#define GTASADS_PEDTABLES_H
+#ifndef SANOPENDREAS_PEDTABLES_H
+#define SANOPENDREAS_PEDTABLES_H
 
 #include <stddef.h>
 #include <stdint.h>

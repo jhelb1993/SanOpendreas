@@ -132,7 +132,7 @@ test('C/WASM SFX banks and lookup match Python pack layouts', {
         assert.equal(length, 4146);
         assert.equal(checksum(packed),
             '61af078b2e574937bd11aa174373fbaac509f1b12207f9e6f6ac930e876ae19b');
-        const work = await mkdtemp(join(tmpdir(), 'gtasads-audio-pack-test-'));
+        const work = await mkdtemp(join(tmpdir(), 'sanopendreas-audio-pack-test-'));
         const argumentsList = [join(work, 'test.dsfx')];
         for (const [bank, bytes] of items) {
             const path = join(work, `${bank}.dsbk`);
@@ -229,7 +229,7 @@ test('OGG metadata, truncation and native decoding agree with ffmpeg', {
     if (built.status !== 0) return t.skip('C compiler unavailable');
     const {default: createModule} = await import('../../web/assets.mjs');
     const module = await createModule();
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-ogg-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-ogg-test-'));
     const source = join(work, 'synthetic.ogg');
     const encode = spawnSync('ffmpeg', ['-nostdin', '-loglevel', 'error',
         '-f', 'lavfi', '-i',
@@ -306,7 +306,7 @@ test('real encrypted audio stream matches Python header and native CLI bytes', {
     const encrypted = original.subarray(offset, offset + size + 0x1f84);
     const wasmSound = Buffer.from(convertStreamNative(module, encrypted, offset,
         {sample_rate: 11025, format: 'adpcm', volume: 1, max_seconds: 0}));
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-stream-cli-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-stream-cli-test-'));
     const input = join(work, 'track.enc'), output = join(work, 'track.dsnd');
     await writeFile(input, encrypted);
     const run = spawnSync(join(root, 'build/audio_stream_cli'),
@@ -530,7 +530,7 @@ test('twenty real sound banks match frozen Python outputs and native CLI', {
         [22, ['d6a25116945a6c2a138f37ace89e790da7efa033b5d79963929471f01d089a85', '1d87337068e38fc90cede313c7a034df07591c7b3f4af33114329d50924a6dcb']],
         [23, ['56ea9901ed87cb50a3e5a5a6bb1a7ca156bcd451a1723baea0f2f43cac5f907f', '7b0967f4c81c62e3c24f3bf7ca356494b3ebc02699361f3cb3ccfb4e534da9d2']]
     ]);
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-real-banks-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-real-banks-test-'));
     let compared = 0;
     for (const [index, {pack, offset, size}] of entries.entries()) {
         if (size < 0x12c4 || size > 150000 || !names[pack]) continue;
@@ -570,7 +570,7 @@ test('audio CLI matches Python when limiting and downsampling PCM sound', {
         targetRate: 11025, volume: 0.8, maxSeconds: 0.25, loop: 3});
     assert.equal(wasmSound.length, 1408);
     assert.equal(checksum(wasmSound), expected);
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-audio-cli-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-audio-cli-test-'));
     const input = join(work, 'sound.pcm'), output = join(work, 'sound.dsnd');
     await writeFile(input, Buffer.from(samples.buffer));
     const run = spawnSync(join(root, 'build/audio_cli'),
@@ -590,7 +590,7 @@ test('native ADPCM CLI and WASM match Python bitstream and seek checkpoints', {
     const module = await createModule();
     const samples = Int16Array.from({length: 25000}, (_, i) =>
         i * 173 % 50000 - 25000);
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-adpcm-cli-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-adpcm-cli-test-'));
     const input = join(work, 'samples.pcm');
     const output = join(work, 'samples.adpcm');
     const seek = join(work, 'seek.bin');

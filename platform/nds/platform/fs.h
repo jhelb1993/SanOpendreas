@@ -7,7 +7,7 @@
 // NitroFS access. Paths are relative to the nitrofs/ root (e.g. "data/gta.dat").
 namespace fs {
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 struct IoProfile {
 	uint32_t reads, bytes, readTicks, seeks, seekTicks;
 	bool active;
@@ -16,7 +16,7 @@ extern IoProfile profile;
 #endif
 bool init();
 bool ready();
-// "nitrofs" (embedded in .nds) | "fat:/gtasads" (loose files on SD) | "none".
+// "nitrofs" (embedded in .nds) | "fat:/sanopendreas" (loose files on SD) | "none".
 const char* backend();
 bool mountStorage();
 int initLookupCache(FILE* stream, uint32_t maxBytes);

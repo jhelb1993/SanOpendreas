@@ -37,9 +37,9 @@ int main(int argc, char **argv) {
     cls.style = CS_OWNDC;
     cls.lpfnWndProc = window_proc;
     cls.hInstance = instance;
-    cls.lpszClassName = "SARewritePC";
+    cls.lpszClassName = "SanOpendreasPC";
     if (!RegisterClassA(&cls)) { pc_world_close(&view); return 1; }
-    HWND window = CreateWindowA(cls.lpszClassName, "SARewrite PC - original world",
+    HWND window = CreateWindowA(cls.lpszClassName, "SanOpendreas PC - original world",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT,
         1280, 720, NULL, NULL, instance, NULL);
     HDC dc = window ? GetDC(window) : NULL;
@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
         if (++frames % 60 == 0) {
             char title[160];
             snprintf(title, sizeof title,
-                     "SARewrite PC %02u:%02u - %.0f %.0f %.0f | %s",
+                     "SanOpendreas PC %02u:%02u - %.0f %.0f %.0f | %s",
                      view.clock.hour, view.clock.minute, view.x, view.y, view.z,
                      pc_game_zone(view.x, view.y) ? pc_game_zone(view.x, view.y) : "San Andreas");
             SetWindowTextA(window, title);

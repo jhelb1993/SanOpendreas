@@ -1,5 +1,5 @@
 #include "platform/fs.h"
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 #include "platform/timing.h"
 #endif
 
@@ -16,19 +16,19 @@
 
 namespace fs {
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 IoProfile profile;
 #endif
 static bool s_ready;
 static bool s_fat;
 
 // When the assets live on the SD card instead of inside the ROM (small .nds +
-// /gtasads/ dir at the card root), this device maps "game:/x" to the real
+// /sanopendreas/ dir at the card root), this device maps "game:/x" to the real
 // path so every fopen() call site stays unchanged. Read-only: the game only
 // reads data. The volume name depends on the environment: libnds mounts the
 // DSi SD as "sd:", a DLDI driver (melonDS, flashcarts) as "fat:" - fs::init
 // picks whichever actually holds our dir.
-static char s_base[64] = "fat:/gtasads";
+static char s_base[64] = "fat:/sanopendreas";
 static int s_files[64];
 
 static void resolve(const char* path, char* out, size_t size) {
@@ -66,7 +66,7 @@ static int gameClose(int fd) {
 }
 static ssize_t gameRead(int fd, void* ptr, size_t len) {
 	const int real = file(fd);
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 	if (profile.active && real >= 0) {
 		const uint32_t start = timing::ticks();
 		const ssize_t result = read(real, ptr, len);
@@ -80,7 +80,7 @@ static ssize_t gameRead(int fd, void* ptr, size_t len) {
 }
 static off_t gameSeek(int fd, off_t pos, int whence) {
 	const int real = file(fd);
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 	if (profile.active && real >= 0) {
 		const uint32_t start = timing::ticks();
 		const off_t result = lseek(real, pos, whence);
@@ -115,7 +115,7 @@ static bool installGameDevice() {
 }
 
 bool init() {
-#ifndef GTASADS_FAT
+#ifndef SANOPENDREAS_FAT
 	// Assets embedded in the .nds (emulator, flashcarts with argv or card reads).
 	s_ready = nitroFSInit(NULL);
 	if (s_ready) {
@@ -132,17 +132,17 @@ bool init() {
 		// pick the volume that really has the dir ("sd:" on a DSi, "fat:" via DLDI)
 		struct stat st;
 		for (const char* vol : { "sd", "fat" }) {
-			snprintf(s_base, sizeof s_base, "%s:/gtasads", vol);
+			snprintf(s_base, sizeof s_base, "%s:/sanopendreas", vol);
 			if (stat(s_base, &st) == 0) break;
 			s_base[0] = 0;
 		}
 		if (!s_base[0]) { // dir not found anywhere: still pick a sane default
-			snprintf(s_base, sizeof s_base, "%s:/gtasads",
+			snprintf(s_base, sizeof s_base, "%s:/sanopendreas",
 			         stat("sd:/", &st) == 0 ? "sd" : "fat");
 		}
 		s_ready = installGameDevice();
 	}
-#if defined(GTASADS_DEBUG) && !defined(GTASADS_NO_FS_PROBE)
+#if defined(SANOPENDREAS_DEBUG) && !defined(SANOPENDREAS_NO_FS_PROBE)
 	if (s_fat) {
 		// boot probe: proves the SD path works when there's no screen to read,
 		// and reports per-file status (readable back on the PC from the real SD)
@@ -153,7 +153,7 @@ bool init() {
 		FILE* f = nullptr;
 		char mpath[64];
 		for (const char* vol : { "sd", "fat" }) {
-			snprintf(mpath, sizeof mpath, "%s:/gtasads_fsok.txt", vol);
+			snprintf(mpath, sizeof mpath, "%s:/sanopendreas_fsok.txt", vol);
 			f = fopen(mpath, "w");
 			if (f) break;
 		}

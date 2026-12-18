@@ -1,0 +1,1962 @@
+#include "session.h"
+#include "build/mp/protocol.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+namespace mp {
+namespace {
+// RakNet 2.52 legacy framing uses MSB-first bits and little-endian integers.
+struct Bits {
+    uint8_t *out;
+    const uint8_t *in;
+    unsigned size, pos = 0;
+    bool ok = true;
+    Bits(uint8_t *p, unsigned n) : out(p), in(p), size(n * 8) {}
+    Bits(const uint8_t *p, unsigned n) : out(nullptr), in(p), size(n * 8) {}
+    unsigned bytes() const { return (pos + 7) / 8; }
+    unsigned bits(unsigned n, unsigned value = 0) {
+        if (!ok || n > size - pos) {
+            ok = false;
+            return 0;
+        }
+        unsigned v = 0;
+        while (n--) {
+            auto mask = 128u >> (pos % 8);
+            if (out && ((value >> n) & 1))
+                out[pos / 8] |= mask;
+            v = v * 2 + !!(in[pos / 8] & mask);
+            pos++;
+        }
+        return v;
+    }
+    unsigned le(unsigned n, unsigned v = 0) {
+        unsigned x = 0;
+        for (unsigned i = 0; i < n; i++)
+            x |= bits(8, v >> (8 * i)) << (8 * i);
+        return x;
+    }
+    unsigned compact(unsigned n, unsigned v = 0) {
+        while (n > 1) {
+            if (!bits(1, (v >> (8 * (n - 1))) == 0))
+                return le(n, v);
+            n--;
+        }
+        return bits(1, v < 16) ? bits(4, v) : bits(8, v);
+    }
+    void string(const char *s) {
+        le(1, strlen(s));
+        while (*s)
+            le(1, *s++);
+    }
+};
+unsigned integer(const uint8_t *p, unsigned n) { return Bits(p, n).le(n); }
+float real(const uint8_t *p) {
+    float f;
+    memcpy(&f, p, 4);
+    return f;
+}
+constexpr unsigned Version = 4057;
+} // namespace
+void Session::fail(const char *why) {
+    if (live())
+        io.close();
+    phase = Phase::Failed;
+    error = why;
+}
+void Session::leave() {
+    world={};
+    controllable=true;
+    preview={};
+    scene.reset();
+    action={};
+    for (auto& l:text3d) l.id=-1;
+    if (live()) {
+        if (phase >= Phase::Joining) {
+            uint8_t bye = 32;
+            message(&bye, 8);
+            if (!live())
+                return;
+        }
+        io.close();
+    }
+    for (auto& peer:peers) peer={};
+    for (auto& level:localSkills) level=999;
+    for (auto& mask:singleOnly) mask=0;
+    for (auto& v:cars) v={};
+    for (auto& f:fragments) f.parts=0;
+    dialog={};
+    selecting=false;
+    focus=-1;
+    for (auto& v:labels) v={};
+    for (auto& v:checkpoints) v={};
+    for (auto& v:pickups) v={};
+    for (auto& s:shots) s={};
+    projectiles=subscribe=false;
+    riding=seat=boarding=boardSeat=0;
+    armour=0;
+    for (auto& item:outstanding) item.size=0;
+    gear=classGear=sentGear={};
+    lastAttacker=-1;
+    gearChanged=resetGear=respawned=throwing=trigger=sight=false;
+    spectating=false;
+    died=aimSent=gearSent=0;
+    money=drunk=sentMoney=sentDrunk=statsTime=0;
+    memset(names,0,sizeof names);
+    lines=0;
+    queued[0]=0;
+    phase = Phase::Idle;
+    length = 0;
+}
+void Session::join(const Config &cfg, uint32_t t) {
+    leave();
+    if (!cfg.valid())
+        return fail("INVALID SETTINGS");
+#ifndef MP_LEGACY
+    (void)t;
+    return fail("NEED OPEN.MP TABLES");
+#else
+    config = cfg;
+    port = atoi(cfg.port);
+    if (!io.open(cfg.ip, port))
+        return fail("NETWORK ERROR");
+    number = cookie = 0;
+    index = classes = id = 0;
+    moved = turned = false;
+    health = 100;
+    spawn = {};
+    error = "";
+    memset(received, 0, sizeof received);
+    phase = Phase::Opening;
+    now = last = ping = started = t;
+    openRequest();
+#endif
+}
+bool Session::wire(const uint8_t *p, unsigned n) {
+#ifdef MP_LEGACY
+    uint8_t encoded[257]{};
+    if (n >= sizeof encoded)
+        return false;
+    for (unsigned i = 0; i < n; i++) {
+        encoded[0] ^= p[i] & 0xaa;
+        encoded[i + 1] = encodeByte[p[i]] ^ ((i & 1) ? (port ^ 0xcc) : 0);
+    }
+    return io.send(encoded, n + 1);
+#else
+    (void)p;
+    (void)n;
+    return false;
+#endif
+}
+void Session::openRequest() {
+    uint8_t packet[] = {24, uint8_t(cookie), uint8_t(cookie >> 8)};
+    sent = now;
+    if (!wire(packet, 3))
+        fail("SEND FAILED");
+}
+void Session::message(const uint8_t *p, unsigned count, bool reliable) {
+    uint8_t data[256]{};
+    Bits b(data, sizeof data);
+    b.bits(1);
+    b.le(2, number);
+    b.bits(4, reliable ? 8 : 6);
+    b.bits(1);
+    b.compact(2, count);
+    unsigned n = (count + 7) / 8;
+    if (n > sizeof data - b.bytes())
+        return fail("MESSAGE TOO LARGE");
+    memcpy(data + b.bytes(), p, n);
+    n += b.bytes();
+    if (!wire(data, n))
+        return fail("SEND FAILED");
+    if (reliable) {
+        // Damage and death can be sent in one simulation step. Retain
+        // earlier unacknowledged frames when advancing the retry slot.
+        if (length) {
+            for (auto& item:outstanding) if (!item.size) {
+                item.attempts=attempts; item.size=length; item.time=sent; item.seq=pending;
+                memcpy(item.data,retry,length);
+                break;
+            }
+        }
+        pending = number;
+        sent = now;
+        attempts=0;
+        length = n;
+        memcpy(retry, data, n);
+    }
+    number++;
+}
+void Session::rpc(unsigned code, const uint8_t *payload, unsigned n) {
+    uint8_t buf[192]{};
+    Bits b(buf, sizeof buf);
+    b.le(1, 20);
+    b.le(1, code);
+    b.compact(4, n * 8);
+    for (unsigned i = 0; i < n; i++)
+        b.le(1, payload[i]);
+    if (!b.ok)
+        return fail("RPC TOO LARGE");
+    message(buf, b.pos);
+}
+void Session::request() {
+    if (phase==Phase::Selecting) preview.position=preview.heading=false;
+    phase = Phase::LoadingClass;
+    started = now;
+    uint8_t data[] = {uint8_t(index), uint8_t(index >> 8)};
+    rpc(128, data, 2);
+}
+void Session::select(int delta) {
+    if (phase != Phase::Selecting || classes < 2)
+        return;
+    index = (index + classes + (delta < 0 ? -1 : 1)) % classes;
+    request();
+}
+void Session::accept() {
+    if (phase != Phase::Selecting)
+        return;
+    if (spectating) {
+        // Send secondary attack through spectator sync until the mode releases us.
+        uint8_t data[19]={212,0,0,0,0,16};
+        memcpy(data+7,&spawn.x,4);
+        memcpy(data+11,&spawn.y,4);
+        memcpy(data+15,&spawn.z,4);
+        message(data,sizeof data*8,false);
+        sync=now;
+        return;
+    }
+    phase = Phase::Spawning;
+    started = now;
+    rpc(129);
+}
+Spawn Remote::sample(uint32_t now) const {
+    float t=fminf(1.f,float(now-time)/50.f);
+    return {from.x+t*(to.x-from.x),from.y+t*(to.y-from.y),from.z+t*(to.z-from.z),
+            from.angle+t*remainderf(to.angle-from.angle,360.f),to.skin};
+}
+Remote* Session::findRemote(unsigned player) {
+    for (auto& peer:peers) if (peer.id>=0 && unsigned(peer.id)==player) return &peer;
+    return nullptr;
+}
+static bool inWorld(float x,float y,float z) {
+    return fabsf(x)<=3200 && fabsf(y)<=3200 && z>=-100 && z<=1500;
+}
+// Server FootSync uses conditional axes, a normalized quaternion and
+// compressed velocity. Never apply a partial snapshot to an actor.
+void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
+    if (phase!=Phase::Playing || n<3) return;
+    Bits b(p+1,n-1);
+    auto* r=findRemote(b.le(2));
+    if (!r || (r->synced && (serial==r->serial || uint16_t(serial-r->serial)>=32768))) return;
+    auto readFloat=[&]() {
+        uint32_t v=b.le(4);
+        float f;
+        memcpy(&f,&v,sizeof f);
+        return f;
+    };
+    int side=b.bits(1) ? int16_t(b.le(2)) : 0;
+    int longitudinal=b.bits(1) ? int16_t(b.le(2)) : 0;
+    unsigned keys=b.le(2);
+    Spawn next{readFloat(),readFloat(),readFloat(),0,r->to.skin};
+    unsigned signs=b.bits(4);
+    auto component=[&](unsigned bit) { return b.le(2)*((signs&bit) ? -1.f : 1.f)/65535.f; };
+    float x=component(4),y=component(2),z=component(1);
+    float w2=1-x*x-y*y-z*z;
+    float w=sqrtf(fmaxf(0,w2))*((signs&8) ? -1.f : 1.f);
+    next.angle=-57.29578f*atan2f(2*(w*z+x*y),1-2*(z*z+y*y));
+    unsigned ha=b.le(1),weapon=b.le(1)&63;
+    unsigned special=b.le(1);
+    float speed=readFloat();
+    if (speed>.00001f) for (int i=0;i<3;i++) b.le(2);
+    Surf surf{};
+    if (b.bits(1)) {
+        surf.vehicle=b.le(2);
+        for (float& f:surf.offset) f=readFloat();
+        // The upper ID range denotes objects, not vehicles.
+        if (!surf.vehicle || surf.vehicle>=2000 || !vehicle(surf.vehicle)) surf={};
+        for (float f:surf.offset) if (!std::isfinite(f) || fabsf(f)>32.f) { surf={}; break; }
+    }
+    unsigned animation=b.bits(1) ? b.le(4)&65535 : 0;
+    if (!b.ok || !inWorld(next.x,next.y,next.z) || w2<-.001f || !(speed>=0 && speed<=100)) return;
+    r->from=r->sample(now);
+    if (hypotf(next.x-r->from.x,next.y-r->from.y)>8 || fabsf(next.z-r->from.z)>4)
+        r->from=next;
+    r->to=next;
+    r->time=now;
+    r->surf=surf;
+    r->speed=speed*50;
+    r->gunTravel=animation>=1160 && animation<=1163 && (side || longitudinal)
+        ? atan2f(-side,-longitudinal) : 0.f;
+    r->health=(ha>>4)==15 ? 100 : (ha>>4)*7;
+    r->armour=(ha&15)==15 ? 100 : (ha&15)*7;
+    r->car=r->seat=0;
+    bool attack=(keys&4)!=0;
+    // Grenades use a single release per fire edge. A held key must never
+    // spawn a second grenade, including when a neutral sync frame is lost.
+    if (weapon!=16 || animation==644 || (!attack && animation!=645 && now-r->strikeTime>300))
+        r->released=false;
+    bool throwEdge=weapon==16 && !r->released && animation!=644 &&
+                   (!r->attacking || r->weapon!=16 || animation==645 || animation==646);
+    bool melee=(weapon==0 || weapon==4) && (!r->attacking || now-r->strikeTime>=600);
+    if (attack && (throwEdge || melee)) {
+        r->contact=true;
+        r->contactWeapon=weapon;
+        r->strikeTime=now;
+        r->release=next;
+        r->releaseAngle=next.angle*.01745329252f;
+        r->releasePitch=0;
+        if (weapon==16) {
+            r->released=true;
+            if (r->hasAim && now-r->aimTime<=100) {
+                r->releaseAngle=r->aimHeading;
+                r->releasePitch=r->pitch;
+            }
+        }
+    }
+    unsigned previousAnimation=r->animation;
+    r->animation=animation;
+    // A new special action can replace a looping ApplyAnimation without
+    // a separate ClearAnimations RPC.
+    if (special!=r->action.special && (special || r->action.holding())) {
+        r->action={};
+        previousAnimation=0;
+    }
+    r->action.special=special;
+    if (r->action.holding() && previousAnimation!=animation) {
+        auto& a=r->action;
+        a={}; a.special=special;
+        const char* name=animationName(animation);
+        if (!strcmp(name,"BAR:DNK_STNDM_LOOP") || !strcmp(name,"BAR:DNK_STNDF_LOOP") ||
+            !strcmp(name,"GANGS:SMKCIG_PRTL")) {
+            strcpy(a.name,name);
+            a.index=animation;
+            a.start=now;
+            a.delta=special==21 ? 700.f : 4.f;
+            a.duration=special==21 ? 2750 : 0;
+        }
+    }
+    r->attacking=attack;
+    r->weapon=weapon;
+    r->aiming=(keys&128)!=0;
+    r->serial=serial;
+    r->synced=true;
+}
+void Session::chatLine(const char* name,const uint8_t* text,unsigned size,unsigned color) {
+    if (!size) return;
+    auto& line=history[lines%History];
+    line.color=color ? color : 0xffffff;
+    unsigned used=name ? snprintf(line.text,sizeof line.text,"%s: ",name) : 0;
+    for (unsigned i=0;i<size && used+1<sizeof line.text;i++) {
+        // The game font has no arbitrary Unicode glyphs. Flatten server
+        // formatting so control bytes never become console commands.
+        if (text[i]=='{' && size-i>=8 && text[i+7]=='}') {
+            unsigned rgb=0,j=1;
+            for (;j<=6;j++) {
+                unsigned c=text[i+j];
+                if (c>='0' && c<='9') rgb=16*rgb+c-'0';
+                else if ((c|32)>='a' && (c|32)<='f') rgb=16*rgb+(c|32)-'a'+10;
+                else break;
+            }
+            if (j==7) {
+                if (!used && rgb) line.color=rgb;
+                i+=7;
+                continue;
+            }
+        }
+        line.text[used++]=text[i]>=32 && text[i]<=126 ? char(text[i]) : '?';
+    }
+    line.text[used]=0;
+    if (used) ++lines;
+}
+void Session::notice(const char* text) {
+    chatLine(nullptr,reinterpret_cast<const uint8_t*>(text),strlen(text),0xffca72);
+}
+bool Session::chat(const char* text) {
+    if (phase!=Phase::Playing || !text) return false;
+    while (*text==' ') ++text;
+    size_t n=strlen(text);
+    if (!n || n>128 || (text[0]=='/' && n<2)) return false;
+    if (queued[0]) { notice("WAIT FOR THE PREVIOUS MESSAGE"); return false; }
+    memcpy(queued,text,n+1);
+    return true;
+}
+void Scene::reset() {
+    for (auto& o:objects) o.id=-1;
+    for (auto& m:materials) m.owner=-1;
+    for (auto& z:zones) z.id=-1;
+    count=0;
+    memset(heads,0,sizeof heads);
+    dirty=true;
+}
+void Scene::Object::sample(uint32_t now) {
+    if (!duration) return;
+    float f=fminf(1,float(now-start)/duration);
+    for (int k=0;k<3;k++) {
+        pos[k]=from[k]+(to[k]-from[k])*f;
+        rot[k]=angles[k]+delta[k]*f;
+    }
+    if (f>=1) duration=0;
+}
+void Scene::advance(uint32_t now) {
+    for (auto& o:objects) if (o.id>=0 && o.duration) {
+        o.sample(now);
+        dirty=true;
+    }
+}
+bool Scene::removed(int model,float x,float y,float z) const {
+    if (!count) return false;
+    for (int bucket:{model&255,256}) for (unsigned i=heads[bucket];i;) {
+        const auto& r=removals[i-1];
+        float dx=x-r.x,dy=y-r.y,dz=z-r.z;
+        if ((r.model==-1 || r.model==model) && dx*dx+dy*dy+dz*dz<=r.r2) return true;
+        i=r.next;
+    }
+    return false;
+}
+static bool materialEntry(Bits& b,Scene::Material& m) {
+    auto& v=m.value;
+    v.kind=b.le(1);
+    m.index=b.le(1);
+    if (m.index>=16) return false;
+    auto name=[&](char* dst) {
+        unsigned len=b.le(1);
+        if (len>=64) return false;
+        for (unsigned i=0;i<len;i++) {
+            unsigned c=b.le(1);
+            if (c<32 || c=='/' || c==92 || c==':') return false;
+            dst[i]=char(c);
+        }
+        return b.ok;
+    };
+    if (v.kind==1) {
+        v.model=b.le(2);
+        if (!name(v.txd) || !name(v.texture)) return false;
+        v.color=b.le(4);
+        return b.ok;
+    }
+#ifdef MP_STRINGS
+    if (v.kind==2) {
+        v.size=b.le(1);
+        if (!name(v.texture)) return false;
+        v.fontSize=b.le(1);
+        v.bold=b.le(1);
+        v.color=b.le(4);
+        v.background=b.le(4);
+        v.align=b.le(1);
+        unsigned count=b.compact(2),node=510,used=0;
+        if (!b.ok || count>b.size-b.pos) return false;
+        while (count--) {
+            node=mpTree[node-256][b.bits(1)];
+            if (node<256) {
+                if (node && node!=13 && used<sizeof v.text-1) v.text[used++]=char(node);
+                node=510;
+            }
+        }
+        return b.ok;
+    }
+#endif
+    return false;
+}
+void Scene::removeAccessories(int player) {
+    for (auto& o:objects) if (o.id>=0 && o.bone && o.parent==player) {
+        for (auto& m:materials) if (m.owner==o.id) m.owner=-1;
+        o.id=-1;
+        dirty=true;
+    }
+}
+bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now) {
+    if (n<2) return false;
+    int id=integer(p,2);
+    if (code==43) {
+        if (n<20 || count>=1024) return true;
+        int model=int32_t(integer(p,4));
+        float x=real(p+4),y=real(p+8),z=real(p+12),r=real(p+16);
+        if (model< -1 || !inWorld(x,y,z) || !(r>=0 && r<=20000)) return true;
+        auto& head=heads[model==-1 ? 256 : model&255];
+        removals[count]={model,x,y,z,r*r,head};
+        head=++count;
+        dirty=true;
+        return true;
+    }
+    if (code==108 || code==120 || code==121 || code==85) {
+        Zone* slot=nullptr;
+        for (auto& v:zones) {
+            if (v.id==id) { slot=&v; break; }
+            if (code==108 && !slot && v.id<0) slot=&v;
+        }
+        if (!slot) return true;
+        if (code==108 && n>=22) {
+            float x=real(p+2),y=real(p+6),u=real(p+10),v=real(p+14);
+            if (fabsf(x)<20000 && fabsf(y)<20000 && fabsf(u)<20000 && fabsf(v)<20000)
+                *slot={id,fminf(x,u),fminf(y,v),fmaxf(x,u),fmaxf(y,v),integer(p+18,4)};
+        } else if (code==120) slot->id=-1;
+        else if (code==85) slot->flashing=false;
+        else if (code==121 && n>=6) { slot->flash=integer(p+2,4); slot->flashing=true; }
+        return true;
+    }
+    if (code==113) {
+        if (n<7 || id>=1000 || integer(p+2,4)>=10) return true;
+        id=65536+10*id+integer(p+2,4);
+    }
+    if (code!=113 && code!=75 && code!=84 && code!=44 && code!=45 && code!=46 && code!=47 && code!=99 && code!=122) return false;
+    Object* slot=nullptr;
+    for (auto& o:objects) {
+        if (o.id==id) { slot=&o; break; }
+        if ((code==44 || code==113) && !slot && o.id<0) slot=&o;
+    }
+    if (!slot) return true;
+    auto vector=[&](unsigned offset,float* dst,bool angle=false) {
+        if (offset+12>n) return false;
+        for (int k=0;k<3;k++) dst[k]=real(p+offset+4*k);
+        if (angle) return fabsf(dst[0])<100000 && fabsf(dst[1])<100000 && fabsf(dst[2])<100000;
+        return inWorld(dst[0],dst[1],dst[2]);
+    };
+    Object o=*slot;
+    o.sample(now);
+    auto clear=[&]() {
+        for (auto& m:materials) if (m.owner==id) m.owner=-1;
+    };
+    auto store=[&](Material& m) {
+        Material* free=nullptr;
+        for (auto& old:materials) {
+            if (old.owner==id && old.index==m.index) { free=&old; break; }
+            if (!free && old.owner<0) free=&old;
+        }
+        m.owner=id;
+        if (free) *free=m;
+    };
+    if (code==113) {
+        Bits b(p+6,n-6);
+        o={};
+        if (b.bits(1)) {
+            o.id=id;
+            o.target=Object::Player;
+            o.parent=integer(p,2);
+            o.model=b.le(4);
+            o.bone=b.le(4);
+            if (o.model<0 || o.model>65535 || o.bone<1 || o.bone>18) return true;
+            for (auto vec:{o.offset,o.rotation,o.scale}) for (int i=0;i<3;i++) {
+                uint32_t bits=b.le(4);
+                memcpy(vec+i,&bits,4);
+                if (!(fabsf(vec[i])<=(vec==o.rotation ? 100000 : 100))) return true;
+            }
+            unsigned colors[]={b.le(4),b.le(4)};
+            if (!b.ok) return true;
+            clear();
+            for (int i=0;i<2;i++) if (colors[i]) {
+                Material m{};
+                m.index=i;
+                m.value.kind=1;
+                m.value.color=colors[i];
+                store(m);
+            }
+        } else clear();
+    } else if (code==84) {
+        Bits b(p+2,n-2);
+        Material m{};
+        if (!materialEntry(b,m)) return true;
+        store(m);
+    } else if (code==75) {
+        if (!vector(4,o.offset) || !vector(16,o.rotation,true)) return true;
+        o.parent=integer(p+2,2);
+        o.target=o.parent==65535 ? Object::None : Object::Player;
+        o.sync=true;
+        o.duration=0;
+    } else if (code==44) {
+        o={};
+        if (n<40 || !vector(6,o.pos) || !vector(18,o.rot,true)) return true;
+        o.id=id;
+        o.model=int32_t(integer(p+2,4));
+        o.distance=real(p+30);
+        if (o.model<0 || o.model>65535 || !std::isfinite(o.distance)) return true;
+        unsigned car=integer(p+35,2),parent=integer(p+37,2),at=39;
+        if (car!=65535 || parent!=65535) {
+            if (n<65 || !vector(39,o.offset) || !vector(51,o.rotation,true)) return true;
+            o.target=car!=65535 ? Object::Vehicle : Object::Parent;
+            o.parent=car!=65535 ? car : parent;
+            o.sync=o.target==Object::Vehicle || p[63];
+            at=64;
+        }
+        unsigned entries=p[at++];
+        if (entries>16) return true;
+        Bits b(p+at,n-at);
+        Material pending[16]{};
+        for (unsigned i=0;i<entries;i++) if (!materialEntry(b,pending[i])) return true;
+        clear();
+        for (unsigned i=0;i<entries;i++) store(pending[i]);
+    } else if (code==47) { clear(); o.id=-1; }
+    else if (code==45) {
+        if (!vector(2,o.pos)) return true;
+        o.duration=0;
+    } else if (code==46) {
+        if (!vector(2,o.rot,true)) return true;
+        for (int k=0;k<3;k++) { o.angles[k]=o.rot[k]; o.delta[k]=0; }
+    } else if (code==122) o.duration=0;
+    else {
+        float rot[3];
+        if (!vector(2,o.from) || !vector(14,o.to) || !vector(30,rot,true)) return true;
+        float speed=real(p+26),length=0;
+        if (!(speed>0 && speed<100000)) return true;
+        for (int k=0;k<3;k++) {
+            float d=o.to[k]-o.from[k];
+            length+=d*d;
+            o.angles[k]=o.rot[k];
+            o.delta[k]=rot[k]==-1000 ? 0 : remainderf(rot[k]-o.rot[k],360);
+        }
+        o.start=now;
+        o.duration=fmaxf(1,1000*sqrtf(length)/speed);
+        o.sample(now);
+    }
+    *slot=o;
+    dirty=true;
+    return true;
+}
+const char* Session::Dialog::line(int index) const {
+    const char* s=body;
+    while (index-->0) {
+        s=strchr(s,'\n');
+        if (!s) return "";
+        ++s;
+    }
+    return s;
+}
+void Session::navigate(int delta) {
+    if (dialog.id>=0) {
+        if (dialog.rows) dialog.row=(dialog.row+dialog.rows+delta)%dialog.rows;
+        return;
+    }
+    if (!selecting) return;
+    if (focus<0 && delta<0) focus=0;
+    for (int i=0;i<96;i++) {
+        focus=(focus+96+delta)%96;
+        if (labels[focus].id>=0 && labels[focus].selectable) return;
+    }
+    focus=-1;
+}
+void Session::respond(bool accept,const char* text) {
+    if (dialog.id>=0) {
+        int item=-1;
+        if (dialog.list() && dialog.rows) {
+            item=dialog.row;
+            text=dialog.line(item+(dialog.style==5));
+        } else if (!dialog.input() || !accept) text="";
+        unsigned n=strcspn(text,"\r\n\t");
+        if (n>128) n=128;
+        uint8_t data[134]={uint8_t(dialog.id),uint8_t(dialog.id>>8),uint8_t(accept),
+                           uint8_t(item),uint8_t(unsigned(item)>>8),uint8_t(n)};
+        memcpy(data+6,text,n);
+        dialog={};
+        rpc(62,data,n+6);
+    } else if (selecting) {
+        if (accept && focus<0) return;
+        unsigned id=accept ? labels[focus].id : 65535;
+        uint8_t data[]={uint8_t(id),uint8_t(id>>8)};
+        rpc(83,data,2);
+        if (!accept) selecting=false;
+    }
+}
+void Session::collect(float x,float y,float z,bool driving) {
+    if (phase!=Phase::Playing || health<=0 || spectating) return;
+    for (auto& v:pickups) if (v.id>=0 && v.type!=1 && (v.type!=14 || driving)) {
+        float dx=x-v.x,dy=y-v.y,dz=z-v.z;
+        bool near=dx*dx+dy*dy+dz*dz<2.25f;
+        if (near && !v.inside) {
+            if (length) continue;
+            uint8_t data[]={uint8_t(v.id),uint8_t(v.id>>8),0,0};
+            rpc(131,data,4);
+        }
+        v.inside=near;
+    }
+}
+#ifdef MP_STRINGS
+template<size_t N> static bool compressedText(Bits& b,char (&dst)[N],unsigned& used) {
+    unsigned count=b.compact(2),node=510;
+    if (!b.ok || count>b.size-b.pos) return false;
+    while (count--) {
+        node=mpTree[node-256][b.bits(1)];
+        if (node<256) {
+            if (used==N-1) return false;
+            if (node && node!='\r') dst[used++]=char(node);
+            node=510;
+        }
+    }
+    dst[used]=0;
+    return true;
+}
+#endif
+
+const char* animationName(unsigned index) {
+#ifdef MP_ANIMATIONS
+    if (index<sizeof mpAnimations/sizeof *mpAnimations) return mpAnimations[index];
+#else
+    (void)index;
+#endif
+    return "";
+}
+
+bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
+    if ((code==36 || code==58) && n>=2) {
+        int key=integer(p,2);
+        Text3D* slot=nullptr;
+        for (auto& l:text3d) {
+            if (l.id==key) { slot=&l; break; }
+            if (!slot && l.id<0) slot=&l;
+        }
+        if (!slot) return true;
+        if (code==58) { slot->id=-1; return true; }
+#ifdef MP_STRINGS
+        if (n<28) return true;
+        Text3D l{};
+        l.id=key; l.rgba=integer(p+2,4);
+        l.x=real(p+6); l.y=real(p+10); l.z=real(p+14); l.range=real(p+18);
+        l.los=p[22]!=0;
+        l.player=integer(p+23,2); l.vehicle=integer(p+25,2);
+        Bits bits(p+27,n-27);
+        unsigned used=0;
+        if (std::isfinite(l.x+l.y+l.z) && l.range>=0 && std::isfinite(l.range) &&
+            compressedText(bits,l.text,used)) *slot=l;
+#endif
+        return true;
+    }
+    if (code==88 && n) {
+        action={};
+        action.special=p[0];
+        if (action.holding()) { gear.selected=0; gearChanged=true; }
+        return true;
+    }
+    if ((code==86 || code==87) && n>=2) {
+        unsigned who=integer(p,2);
+        auto* remote=findRemote(who);
+        if (who!=id && !remote) return true;
+        Action a{};
+        if (code==86) {
+            Bits b(p+2,n-2);
+            unsigned used=0;
+            for (int field=0;field<2;field++) {
+                unsigned len=b.le(1);
+                if (!len || len>(field ? 48u : 27u)) return true;
+                if (field) a.name[used++]=':';
+                while (len--) {
+                    unsigned c=b.le(1);
+                    if (c<32 || c>126 || c=='/' || c==92 || c==':') return true;
+                    a.name[used++]=char(c>='a' && c<='z' ? c-32 : c);
+                }
+            }
+            uint32_t word=b.le(4);
+            memcpy(&a.delta,&word,4);
+            a.loop=b.bits(1); a.lockX=b.bits(1); a.lockY=b.bits(1); a.freeze=b.bits(1);
+            a.duration=b.le(4); a.start=now;
+            if (!b.ok || !std::isfinite(a.delta)) return true;
+            for (unsigned i=1;*animationName(i);i++) if (!strcmp(a.name,animationName(i))) { a.index=i; break; }
+        }
+        if (remote) { remote->action=a; remote->animation=0; }
+        else action=a;
+        return true;
+    }
+    if (code==61 && n>=2) {
+        int id=integer(p,2);
+        if (id>=32768) { ++dialogRevision; dialog={}; return true; }
+#ifdef MP_STRINGS
+        if (n<6 || p[2]>5) return true;
+        Dialog d{};
+        d.id=id; d.style=p[2];
+        unsigned at=3;
+        for (char* s:{d.title,d.yes,d.no}) {
+            if (at>=n) return true;
+            unsigned len=p[at++];
+            if (len>n-at) return true;
+            memcpy(s,p+at,len);
+            at+=len;
+        }
+        Bits b(p+at,n-at);
+        unsigned used=0;
+        if (!compressedText(b,d.body,used)) return true;
+        for (unsigned i=0;i<used;i++) if (!i || d.body[i-1]=='\n') ++d.rows;
+        if (d.style==5 && d.rows) --d.rows;
+        ++dialogRevision;
+        dialog=d;
+#endif
+        return true;
+    }
+    if ((code==134 || code==135 || code==105) && n>=2) {
+        int id=integer(p,2),slot=-1;
+        for (int i=0;i<96;i++) {
+            if (labels[i].id==id) { slot=i; break; }
+            if (code==134 && slot<0 && labels[i].id<0) slot=i;
+        }
+        if (slot<0) return true;
+        auto& l=labels[slot];
+        if (code==135) l={};
+        else {
+            unsigned off=code==134 ? 65 : 2;
+            if (n<off+2) return true;
+            unsigned size=integer(p+off,2);
+            if (size>n-off-2 || size>=sizeof l.text) return true;
+            if (code==134) {
+                float x=real(p+35),y=real(p+39),w=real(p+3),h=real(p+7);
+                float right=real(p+15),bottom=real(p+19);
+                if (!(fabsf(x)<4096 && fabsf(y)<4096 && fabsf(w)<256 && fabsf(h)<256 &&
+                      fabsf(right)<8192 && fabsf(bottom)<8192)) return true;
+                l.id=id; l.x=x; l.y=y; l.w=w; l.h=h;
+                l.right=right; l.bottom=bottom;
+                l.flags=p[2]; l.colour=integer(p+11,4); l.box=integer(p+23,4);
+                l.shadow=p[27]+p[28]; l.style=p[33]; l.selectable=p[34]!=0;
+            }
+            memcpy(l.text,p+off+2,size);
+            l.text[size]=0;
+        }
+        if (selecting && (focus<0 || !labels[focus].selectable)) navigate(1);
+        return true;
+    }
+    if (code==83 && n>=5) {
+        Bits b(p,n);
+        selecting=b.bits(1);
+        highlight=b.le(4)>>8;
+        focus=-1;
+        navigate(1);
+        return true;
+    }
+    if (code==37 || code==39) { checkpoints[code==39]={}; return true; }
+    if (code==107 || code==38) {
+        bool race=code==38;
+        if (n<(race ? 29u : 16u)) return true;
+        p+=race;
+        Marker v{};
+        v.id=race; v.type=race ? p[-1] : 0;
+        v.x=real(p); v.y=real(p+4); v.z=real(p+8);
+        if (race) {
+            v.nextX=real(p+12); v.nextY=real(p+16); v.nextZ=real(p+20);
+            if (!inWorld(v.nextX,v.nextY,v.nextZ)) return true;
+        }
+        v.radius=real(p+(race ? 24 : 12));
+        if (inWorld(v.x,v.y,v.z) && v.radius>0 && v.radius<10000) checkpoints[race]=v;
+        return true;
+    }
+    if ((code==95 || code==63) && n>=4) {
+        unsigned id=integer(p,4);
+        if (id>65535) return true;
+        Marker* slot=nullptr;
+        for (auto& v:pickups) {
+            if (v.id==int(id)) { slot=&v; break; }
+            if (!slot && v.id<0) slot=&v;
+        }
+        if (!slot) return true;
+        if (code==63) *slot={};
+        else if (n>=24 && inWorld(real(p+12),real(p+16),real(p+20)))
+            *slot={int(id),int(integer(p+4,4)),int(integer(p+8,4)),real(p+12),real(p+16),real(p+20)};
+        return true;
+    }
+    return false;
+}
+void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
+    if (code==152 && n>=1) { world.weather=p[0]; return; }
+    if (code==30 && n>=1) { world.ticking=p[0]!=0; return; }
+    if (code==94 || code==29) {
+        if (n>=(code==29 ? 2u : 1u) && p[0]<24 && (code!=29 || p[1]<60)) {
+            world.hour=p[0];
+            world.minute=code==29 ? p[1] : 0;
+            world.timeChanged=true;
+        }
+        return;
+    }
+    if (code==15 && n>=1) { controllable=p[0]!=0; return; }
+    const bool staged=phase==Phase::Joining || phase==Phase::LoadingClass || phase==Phase::Selecting;
+    if ((staged || phase==Phase::Playing) && (code==157 || code==158 || code==162)) {
+        if (code==162) preview.camera=preview.look=false;
+        else if (n>=12 && inWorld(real(p),real(p+4),real(p+8))) {
+            Spawn point{real(p),real(p+4),real(p+8)};
+            if (code==157) { preview.eye=point; preview.camera=true; }
+            else { preview.target=point; preview.look=true; }
+        }
+        return;
+    }
+    if (staged && (code==12 || code==13) && n>=12 && inWorld(real(p),real(p+4),real(p+8))) {
+        preview.actor.x=real(p);
+        preview.actor.y=real(p+4);
+        preview.actor.z=real(p+8);
+        preview.position=true;
+        return;
+    }
+    if (staged && code==19 && n>=4 && std::isfinite(real(p))) {
+        preview.actor.angle=fmodf(real(p),360);
+        preview.heading=true;
+        return;
+    }
+    if (code==18 && n>=4) { money+=integer(p,4); return; }
+    if (code==20) { money=0; return; }
+    if (code==35 && n>=4) {
+        unsigned level=integer(p,4);
+        drunk=level>0x7fffffff ? 0 : level>50000 ? 50000 : level;
+        return;
+    }
+    if (scene.rpc(code,p,n,now)) return;
+    if (interfaceRpc(code,p,n)) return;
+    if (code==148 && n>=4) { hitch(integer(p+2,2),integer(p,2)); return; }
+    if (code==149 && n>=2) { hitch(integer(p,2),0); return; }
+    if (code==71) { riding=seat=boarding=boardSeat=0; return; }
+    if (code==26 || code==154) {
+        if (n<(code==26 ? 5u : 4u)) return;
+        auto* r=findRemote(integer(p,2));
+        const unsigned number=integer(p+2,2);
+        auto* v=vehicle(number);
+        if (!v || !r || r->health<=0) return;
+        if (code==26) {
+            if (r->car || (p[4] && !v->passengers())) return;
+            unsigned place=0;
+            if (p[4]) {
+                for (place=1;place<=v->passengers();place++) {
+                    bool used=riding==number && seat==place;
+                    for (const auto& other:peers)
+                        if (other.car==number && other.seat==place && other.health>0) used=true;
+                    if (!used) break;
+                }
+                if (place>v->passengers()) return;
+            }
+            r->door={number,place,now,false};
+        } else if (r->car==number) {
+            r->door={number,r->seat,now,true};
+            r->car=r->seat=0;
+        } else if (r->door.vehicle==number && !r->door.exiting) r->door={};
+        return;
+    }
+    if (code==24 || code==106 || code==98) {
+        if (n<2) return;
+        auto* v=vehicle(integer(p,2));
+        if (!v) return;
+        if (code==24 && n>=18) {
+            auto param=[&](int index)->int8_t { return p[index]<=1 ? int8_t(p[index]) : -1; };
+            v->engine=param(2);
+            v->lights=param(3);
+            v->alarm=param(4);
+            v->locked=param(5);
+            v->objective=param(8)==1;
+            v->openWindows=0;
+            for (int i=0;i<4;i++) if (param(14+i)==0) v->openWindows|=1u<<i;
+            if (param(9)>=0) { v->siren=param(9)!=0; v->sirenDirty=true; }
+            for (int i=0;i<6;i++) v->hinges[i]=param(i<2 ? 6+i : 8+i);
+            v->paramsDirty=true;
+        } else if (code==106 && n>=12) {
+            v->damage={integer(p+2,4),integer(p+6,4),p[10],p[11]};
+            v->damageDirty=true;
+        } else if (code==98 && n>=3) {
+            v->damage.tyres=p[2];
+            v->damageDirty=true;
+        }
+        return;
+    }
+    if (n>=2 && (code==164 || code==165 || code==159 || code==160 || code==147 || code==70)) {
+        unsigned number=integer(p,2);
+        if (!number || number>=2000) return;
+        Vehicle* v=vehicle(number);
+        if (code==164 && n>=28) {
+            unsigned model=integer(p+2,4);
+            Spawn pos{real(p+6),real(p+10),real(p+14),real(p+18)};
+            float hp=real(p+24);
+            if (model<400 || model>611 || !inWorld(pos.x,pos.y,pos.z) || !std::isfinite(pos.angle+hp)) return;
+            if (!v) for (auto& candidate:cars) if (!candidate.id) { v=&candidate; break; }
+            if (v) {
+                *v={number,model,pos,int(fminf(65535,fmaxf(0,hp))),now,true,p[22],p[23]};
+                // Stream-in puts doors before panels, the opposite of RPC 106.
+                if (n>=39) v->damage={integer(p+33,4),integer(p+29,4),p[37],p[38]};
+                v->sirenCapable=n>=40 && p[39]!=0;
+                v->spawned=v->damageDirty=v->paramsDirty=true;
+            }
+        } else if (v) {
+            if (code==165) {
+                for (auto& cab:cars) if (cab.trailer==number) cab.trailer=0;
+                if (riding==number) riding=seat=0;
+                if (boarding==number) boarding=boardSeat=0;
+                for (auto& r:peers) {
+                    if (r.car==number) r.car=r.seat=0;
+                    if (r.surf.vehicle==number) r.surf={};
+                    if (r.door.vehicle==number) r.door={};
+                }
+                *v={};
+            } else if (code==70 && n>=3 && p[2]<=v->passengers()) {
+                boarding=boardSeat=0;
+                riding=number;
+                action={};
+                seat=p[2];
+            } else if (code==159 && n>=14 && inWorld(real(p+2),real(p+6),real(p+10))) {
+                v->pos={real(p+2),real(p+6),real(p+10),v->pos.angle};
+                v->correction=true;
+            } else if (code==160 && n>=6 && std::isfinite(real(p+2))) {
+                v->pos.angle=real(p+2);
+                v->correction=true;
+            } else if (code==147 && n>=6 && std::isfinite(real(p+2))) {
+                v->hp=int(fminf(65535,fmaxf(0,real(p+2))));
+                v->healthDirty=true;
+                v->correction=true;
+            }
+        }
+        return;
+    }
+    if (code==124 && n>=4) {
+        spectating=integer(p,4)!=0;
+        return;
+    }
+    if (code==34 && n==8) { // SetPlayerSkillLevel
+        unsigned who=integer(p,2), skill=integer(p+2,4), level=integer(p+6,2);
+        if (who==id && skill<11 && level<=1000) localSkills[skill]=level;
+        unsigned bit=twinBit(skill);
+        if (who<1000 && bit && level<=1000) {
+            if (level>=999) singleOnly[who]&=~bit;
+            else singleOnly[who]|=bit;
+        }
+        return;
+    }
+    if (code==21 || (code==22 && n>=8) || (code==67 && n>=4) || (code==145 && n>=3)) {
+        if (code==21) { gear.remove(-1); resetGear=true; }
+        else if (code==22) {
+            unsigned t=integer(p,4),ammo=integer(p+4,4);
+            if (t>46 || !scm::Inventory::supported(t)) return;
+            int prev=gear.selected;
+            gear.give(t,ammo>65535 ? 65535 : int(ammo));
+            if (gear.has(prev) && prev>=22 && t<22) gear.selected=prev;
+        } else if (code==67) {
+            unsigned t=integer(p,4);
+            if (t<=46 && gear.has(t)) gear.selected=t;
+        } else gear.setAmmo(p[0],integer(p+1,2));
+        gearChanged=true;
+        return;
+    }
+    if (code==137 && n>=8 && p[7]<=24 && p[7]<=n-8) {
+        unsigned who=integer(p,2);
+        if (who<1000) {
+            for (unsigned i=0;i<p[7];i++)
+                names[who][i]=p[8+i]>=32 && p[8+i]<127 ? char(p[8+i]) : '?';
+            names[who][p[7]]=0;
+        }
+        return;
+    }
+    if (code==138 && n>=2 && integer(p,2)<1000) {
+        scene.removeAccessories(integer(p,2));
+        names[integer(p,2)][0]=0;
+        singleOnly[integer(p,2)]=0;
+        if (lastAttacker==int(integer(p,2))) lastAttacker=-1;
+    }
+    if (code==93 && n>=8) {
+        unsigned size=integer(p+4,4);
+        // Optional GTG1 side script. Only accept frames on its reserved
+        // server-message channel, never player chat or an arbitrary command.
+        if (size<=n-8 && integer(p,4)==0x47545000) {
+            if (size==17 && !memcmp(p+8,"GT projectiles v1",17)) {
+                subscribe=true;
+                return;
+            }
+            if (projectiles && size>=6 && size<120 && !memcmp(p+8,"@GTG1 ",6)) {
+                char line[120];
+                memcpy(line,p+8,size);
+                line[size]=0;
+                int a[9];
+                char* cursor=line+6;
+                for (int& field:a) {
+                    char* next;
+                    long value=strtol(cursor,&next,10);
+                    if (next==cursor || value < -2000000 || value>2000000) return;
+                    field=int(value);
+                    cursor=next;
+                }
+                if (cursor!=line+size || a[0]<0 || a[0]>=1000 || a[1]<=0 ||
+                    a[2]<0 || a[2]>150 || !inWorld(a[3]*.01f,a[4]*.01f,a[5]*.01f)) return;
+                Projectile* slot=nullptr;
+                for (auto& s:shots) {
+                    if (s.serial==unsigned(a[1]) && s.owner==unsigned(a[0])) {
+                        if (s.tick>=unsigned(a[2])) return;
+                        slot=&s;
+                        break;
+                    }
+                    if (!slot && (!s.serial || now-s.received>3000)) slot=&s;
+                }
+                if (!slot) return;
+                Projectile sample{};
+                sample.owner=a[0]; sample.serial=a[1]; sample.tick=a[2];
+                sample.received=now; sample.dirty=true;
+                for (int i=0;i<3;i++) {
+                    if (abs(a[6+i])>4000) return;
+                    sample.p[i]=a[3+i]*.01f;
+                    sample.v[i]=a[6+i]*.01f;
+                }
+                *slot=sample;
+                return;
+            }
+        }
+        if (size<=n-8) chatLine(nullptr,p+8,size,integer(p,4)>>8);
+        return;
+    }
+    if (code==101 && n>=3 && p[2]<=n-3) {
+        unsigned who=integer(p,2);
+        if (who>=1000) return;
+        char fallback[20];
+        snprintf(fallback,sizeof fallback,"Player %u",who);
+        chatLine(who==id ? config.nick : names[who][0] ? names[who] : fallback,p+3,p[2],0xffffff);
+        return;
+    }
+    if (code==32 && n>=23) {
+        unsigned who=integer(p,2);
+        Spawn data{real(p+7),real(p+11),real(p+15),real(p+19),integer(p+3,4)};
+        if (who==id || who>=1000 || !inWorld(data.x,data.y,data.z) || !std::isfinite(data.angle)) return;
+        auto* r=findRemote(who);
+        if (!r) for (auto& peer:peers) if (peer.id<0) { r=&peer; break; }
+        if (!r) return;
+        *r={};
+        r->id=int(who);
+        r->from=r->to=data;
+        return;
+    }
+    if (code==163 && n>=2) scene.removeAccessories(integer(p,2));
+    if ((code==163 || code==138 || code==166) && n>=2) {
+        if (auto* r=findRemote(integer(p,2))) {
+            if (code==166) { r->door={}; r->health=0; r->car=r->seat=0; r->contact=false; }
+            else *r={};
+        }
+        return;
+    }
+    if (code==153 && n>=8) {
+        unsigned who=integer(p,4);
+        if (id==who) spawn.skin=integer(p+4,4);
+        else if (auto* r=findRemote(who)) r->to.skin=integer(p+4,4);
+        return;
+    }
+    if (code==66 && n>=4 && std::isfinite(real(p)))
+        armour=int(fminf(100,fmaxf(0,real(p))));
+    if (code == 130 && n) {
+        return fail(p[0] == 2 ? "NAME REJECTED" : p[0] == 1 ? "VERSION REJECTED" : "JOIN REJECTED");
+    }
+    if (code == 139 && phase == Phase::Joining && n >= 15) {
+        manualEngineLights=(p[8]&1)!=0;
+        // InitGame: one show-name-tags bit followed by a 32-bit marker
+        // mode. The following hour and weather bytes are unaligned.
+        if (n>=22) {
+            int hour=((p[19]<<1)&255)|(p[20]>>7);
+            if (hour<24) {
+                world.hour=hour;
+                world.minute=0;
+                world.timeChanged=true;
+            }
+            world.weather=((p[20]<<1)&255)|(p[21]>>7);
+        }
+        classes = integer(p + 9, 4);
+        id = integer(p + 13, 2);
+        if (classes > 65535)
+            return fail("INVALID CLASSES");
+        request();
+        return;
+    }
+    if ((code == 128 && phase == Phase::LoadingClass) || code == 68) {
+        if (code == 128) {
+            if (!n || !p[0]) {
+                leave();
+                return fail("CLASS REJECTED");
+            }
+            p++;
+            n--;
+        }
+        if (n < 22)
+            return fail("BAD SPAWN DATA");
+        spawn.skin = integer(p + 1, 4);
+        classGear={};
+        if (n>=46) for (int i=2;i>=0;i--) {
+            unsigned t=integer(p+22+4*i,4), ammo=integer(p+34+4*i,4);
+            if (t<=46 && ammo<=65535) classGear.give(t,ammo);
+        }
+        if (code == 128)
+            phase = Phase::Selecting;
+        p += 6;
+        n = 16; // Position and angle only. The weapon arrays follow.
+        code = 12;
+    }
+    if (code == 129 && n >= 4 && (phase == Phase::Spawning || p[0] == 2)) {
+        if (!p[0]) {
+            phase = Phase::Selecting;
+            return;
+        }
+        sync = now;
+        phase = Phase::Playing;
+        preview={};
+        action={};
+        moved = turned = true;
+        health = 100;
+        armour=0;
+        spectating=false;
+        riding=seat=boarding=boardSeat=0;
+        died=0;
+        lastAttacker=-1;
+        gear=classGear;
+        sentGear={};
+        gearChanged=respawned=true;
+        throwing=trigger=sight=false;
+        rpc(52);
+        return;
+    }
+    if ((code == 12 || code == 13) && n >= 12) {
+        float x = real(p), y = real(p + 4), z = real(p + 8);
+        if (!inWorld(x,y,z))
+            return fail("OUTSIDE WORLD");
+        spawn.x = x;
+        spawn.y = y;
+        spawn.z = z;
+        moved = true;
+        if (n == 16) {
+            p += 12;
+            code = 19;
+            n = 4;
+        }
+    }
+    if (code == 19 && n >= 4 && std::isfinite(real(p))) {
+        spawn.angle = fmodf(real(p), 360);
+        turned = true;
+    }
+    if (code == 14 && n >= 4 && std::isfinite(real(p))) {
+        health = int(fminf(100, fmaxf(0, real(p))));
+        // A game mode can apply fatal bonus damage in OnPlayerTakeDamage.
+        if (!health && phase == Phase::Playing) {
+            if (lastAttacker>=0 && now-hitTime<1200) die(lastAttacker,lastWeapon);
+            else die(65535,255);
+        } else if (health>0) lastAttacker=-1;
+    }
+}
+// Reliable RPCs can span multiple datagrams. Insert out-of-order pieces
+// in index order and never dispatch an incomplete message.
+void Session::fragment(unsigned id,unsigned part,unsigned parts,const uint8_t* data,unsigned size) {
+    if (part>=parts || parts>16 || !size) return;
+    Fragments* f=nullptr;
+    for (auto& item:fragments) {
+        if (now-item.started>5000) item.parts=0;
+        if (item.parts && item.id==id) { f=&item; break; }
+        if (!item.parts) f=&item;
+    }
+    if (!f) return;
+    if (!f->parts) {
+        f->id=id; f->parts=parts; f->started=now;
+        f->used=f->received=0;
+        memset(f->length,0,sizeof f->length);
+    }
+    if (f->parts!=parts || f->length[part] || size>sizeof f->data-f->used) return;
+    unsigned offset=0;
+    for (unsigned i=0;i<part;i++) offset+=f->length[i];
+    memmove(f->data+offset+size,f->data+offset,f->used-offset);
+    memcpy(f->data+offset,data,size);
+    f->length[part]=size;
+    f->used+=size;
+    if (++f->received==parts) {
+        f->parts=0;
+        if (f->data[0]==20) handle(f->data,f->used);
+    }
+}
+void Session::handle(const uint8_t *p, unsigned n) {
+    if (!n)
+        return;
+    switch (p[0]) {
+    case 203:
+        if (n>=34) if (auto* r=findRemote(integer(p+1,2))) {
+            float x=real(p+4),y=real(p+8);
+            float z=real(p+12);
+            if (std::isfinite(x+y) && hypotf(x,y)>.001f && fabsf(z)<=1) {
+                r->aimHeading=atan2f(-x,y);
+                r->pitch=-asinf(z);
+                r->hasAim=true;
+                r->aimTime=now;
+                for (int i=0;i<3;i++) r->aimOrigin[i]=real(p+16+4*i);
+                if (r->contact && r->contactWeapon==16 && now-r->strikeTime<=100) {
+                    r->releasePitch=r->pitch;
+                    r->releaseAngle=r->aimHeading;
+                }
+            }
+        }
+        return;
+    case 31:
+        return fail("SERVER FULL");
+    case 32:
+    case 33:
+        return fail("DISCONNECTED");
+    case 36:
+        return fail("BANNED");
+    case 37:
+        return fail("PASSWORD NEEDED");
+    case 6:
+        if (n >= 5) {
+            uint8_t pong[9] = {9};
+            memcpy(pong + 1, p + 1, 4);
+            memcpy(pong + 5, &now, 4);
+            message(pong, 72, false);
+        }
+        return;
+#ifdef MP_LEGACY
+    case 12:
+        if (phase != Phase::Connecting || n < 3 || p[1] != n - 2 || p[n - 1])
+            return;
+        for (const auto &entry : replies)
+            if (!strcmp(entry.challenge, (const char *)p + 2)) {
+                uint8_t response[42] = {12, 40};
+                memcpy(response + 2, entry.reply, 40);
+                phase = Phase::Authenticating;
+                message(response, 336);
+                return;
+            }
+        return fail("UNKNOWN PROTOCOL");
+    case 34: {
+        if (phase != Phase::Authenticating || n != 13)
+            return;
+        uint8_t incoming[7] = {30};
+        const char *s = config.ip;
+        for (int i = 1; i <= 4; i++) {
+            incoming[i] = atoi(s);
+            if (i < 4)
+                s = strchr(s, '.') + 1;
+        }
+        incoming[5] = port;
+        incoming[6] = port >> 8;
+        phase = Phase::Joining;
+        message(incoming, 56);
+        if (!live())
+            return;
+        uint8_t join[128]{};
+        Bits b(join, sizeof join);
+        b.le(4, Version);
+        b.le(1, 1);
+        b.string(config.nick);
+        b.le(4, integer(p + 9, 4) ^ Version);
+        unsigned identity = 2166136261u;
+        for (const char *c = config.nick; *c; c++)
+            identity = (identity ^ *c) * 16777619u;
+        char key[24];
+        snprintf(key, sizeof key, "%llX", 1001ULL * identity);
+        b.string(key);
+        b.string("SanOpendreas");
+        rpc(25, join, b.bytes());
+        return;
+    }
+#endif
+    case 20: {
+        if (phase < Phase::Joining || n < 3)
+            return;
+        Bits b(p + 2, n - 2);
+        unsigned count = b.compact(4);
+        if (!b.ok || count > b.size - b.pos)
+            return;
+        uint8_t payload[4096]{};
+        unsigned bytes=count/8;
+        if (bytes+(count%8!=0)>sizeof payload) return;
+        for (unsigned i = 0; i < bytes; i++)
+            payload[i] = b.le(1);
+        if (count%8) payload[bytes++]=uint8_t(b.bits(count%8)<<(8-count%8));
+        onRpc(p[1], payload, bytes);
+        return;
+    }
+    }
+}
+void Session::datagram(const uint8_t *p, unsigned n) {
+    if (!live() || !n || n > 1500)
+        return;
+    if (phase == Phase::Opening) {
+        if (p[0] == 26 && n == 3) {
+            cookie = integer(p + 1, 2) ^ 0x6969;
+            openRequest();
+        } else if (p[0] == 25 && n <= 2) {
+            phase = Phase::Connecting;
+            uint8_t req = 11;
+            message(&req, 8);
+        } else if (n <= 2)
+            handle(p, n);
+        return;
+    }
+    Bits b(p, n);
+    if (b.bits(1)) {
+        unsigned ranges = b.compact(2);
+        if (ranges > 256)
+            return;
+        while (ranges--) {
+            bool single = b.bits(1);
+            unsigned lo = b.le(2), hi = single ? lo : b.le(2);
+            if (!b.ok)
+                return;
+            for (auto& item:outstanding)
+                if (item.size && item.seq>=lo && item.seq<=hi) item.size=0;
+            if (pending >= lo && pending <= hi)
+                length = 0;
+        }
+        last = now;
+    }
+    while (live() && b.ok && b.pos + 28 <= b.size) {
+        unsigned num = b.le(2), rel = b.bits(4);
+        if (rel < 6 || rel > 10)
+            return;
+        if (rel == 7 || rel >= 9) {
+            b.bits(5);
+            b.le(2);
+        }
+        bool split = b.bits(1);
+        unsigned group=0,part=0,parts=0;
+        if (split) {
+            group=b.le(2);
+            part=b.compact(4);
+            parts=b.compact(4);
+        }
+        unsigned count = b.compact(2), offset = b.bytes(), bytes = (count + 7) / 8;
+        if (!b.ok || !count || offset + bytes > n)
+            return;
+        last = now;
+        b.pos = (offset + bytes) * 8;
+        if (rel >= 8) {
+            uint8_t ack[4]{};
+            Bits a(ack, sizeof ack);
+            a.bits(1, 1);
+            a.compact(2, 1);
+            a.bits(1, 1);
+            a.le(2, num);
+            if (!wire(ack, a.bytes()))
+                return fail("ACK FAILED");
+            unsigned slot = num % 128;
+            if (received[slot] && seen[slot] == num)
+                continue;
+            received[slot] = true;
+            seen[slot] = num;
+        }
+        if (split) {
+            fragment(group,part,parts,p+offset,bytes);
+            continue;
+        }
+        if (p[offset]==207) footSync(p+offset,bytes,num);
+        else if (p[offset]==209 || p[offset]==210) motionSync(p+offset,bytes,num);
+        else if (p[offset]==200 || p[offset]==211) carSync(p+offset,bytes,num);
+        else if (p[offset]==206) bullet(p+offset,bytes,num);
+        else handle(p + offset, bytes);
+    }
+}
+// Ordinary on-foot firearms. Keep health in whole points like the SCM host.
+static float shotDamage(unsigned weapon) {
+    switch (weapon) {
+    case 22: case 28: case 32: return 8.25f;
+    case 23: return 13.2f;
+    case 24: return 46.2f;
+    case 25: case 26: return 49.5f;
+    case 27: return 39.6f;
+    case 29: return 8.25f;
+    case 30: case 31: return 9.9f;
+    case 33: return 24.75f;
+    case 34: return 41.25f;
+    case 38: return 46.2f;
+    default: return 0;
+    }
+}
+static unsigned bodyPart(float z) { return z>.54f ? 9 : z<-.25f ? 7 : 3; }
+void Session::aim(bool aiming,bool firing,const float* eye,float yaw,float pitch,int clip,bool reload) {
+    if (phase!=Phase::Playing) return;
+    sight=aiming;
+    trigger|=firing;
+    if ((!aiming && !firing) || (!firing && now-aimSent<50)) return;
+    aimSent=now;
+    uint8_t data[32]={203,uint8_t(!riding && gear.selected==34 ? 7 : 53)};
+    float dir[]={sinf(yaw)*cosf(pitch),cosf(yaw)*cosf(pitch),-sinf(pitch)};
+    memcpy(data+2,dir,12);
+    memcpy(data+14,eye,12);
+    memcpy(data+26,dir+2,4);
+    data[30]=uint8_t((reload ? 3 : clip>=2 ? 2 : clip)<<6);
+    message(data,sizeof data*8,false);
+}
+void Session::damage(bool taking,unsigned who,float amount,int weapon,int part) {
+    uint32_t raw;
+    memcpy(&raw,&amount,4);
+    // RPC 115 has a single direction bit before the unaligned values.
+    uint8_t data[20]{};
+    Bits b(data,sizeof data);
+    b.le(1,20); b.le(1,115); b.compact(4,113);
+    b.bits(1,taking); b.le(2,who); b.le(4,raw); b.le(4,weapon); b.le(4,part);
+    message(data,b.pos);
+}
+Vehicle* Session::vehicle(unsigned number) {
+    if (number) for (auto& v:cars) if (v.id==number) return &v;
+    return nullptr;
+}
+// Stock passenger counts. Seat 0 is always the driver.
+unsigned Vehicle::passengers() const {
+    switch (model) {
+    case 431: case 437: return 8;
+    case 449: case 537: case 538: case 569: case 570: case 590: return 5;
+    case 483: return 2;
+    case 400: case 404: case 405: case 409: case 413: case 416: case 418: case 420:
+    case 421: case 426: case 427: case 428: case 438: case 440: case 445: case 458:
+    case 459: case 466: case 467: case 470: case 479: case 482: case 487: case 490:
+    case 492: case 497: case 498: case 507: case 516: case 529: case 540: case 546:
+    case 547: case 550: case 551: case 560: case 561: case 566: case 567: case 579:
+    case 580: case 582: case 585: case 596: case 597: case 598: case 604: case 609: return 3;
+    case 406: case 425: case 430: case 432: case 435: case 441: case 446: case 448:
+    case 450: case 452: case 453: case 454: case 472: case 473: case 476: case 481:
+    case 484: case 485: case 486: case 493: case 509: case 510: case 512: case 513:
+    case 519: case 520: case 530: case 531: case 532: case 539: case 553: case 564:
+    case 568: case 571: case 572: case 574: case 583: case 584: case 591: case 595:
+    case 606: case 607: case 608: case 610: case 611: return 0;
+    default: return 1;
+    }
+}
+bool Session::driven(unsigned number) const {
+    if (!number) return false;
+    if (riding==number && !seat) return true;
+    for (auto& r:peers) if (r.car==number && !r.seat && r.health>0) return true;
+    return false;
+}
+bool Session::hitch(unsigned cab,unsigned trailer) {
+    auto* v=vehicle(cab);
+    if (!v || trailer==cab || trailer>=2000) return false;
+    if (trailer) {
+        for (auto& other:cars)
+            if (other.id==trailer && other.trailer) return false;
+        for (auto& other:cars) {
+            if (other.trailer==trailer || other.trailer==cab) other.trailer=0;
+            if (other.id==trailer) other.loose=false;
+        }
+    }
+    v->trailer=trailer;
+    return true;
+}
+bool Session::switchSeat() {
+    auto* v=vehicle(riding);
+    if (!v || phase!=Phase::Playing || !v->hp) return false;
+    unsigned count=v->passengers()+1;
+    for (unsigned step=1;step<count;step++) {
+        unsigned next=(seat+step)%count;
+        bool taken=false;
+        for (auto& r:peers) if (r.car==riding && r.seat==next && r.health>0) taken=true;
+        if (taken) continue;
+        // A new 211 or 200 reports the change without an exit event.
+        seat=next;
+        sync=now-50;
+        return true;
+    }
+    return false;
+}
+bool Session::canBoard(unsigned number,unsigned place) {
+    auto* v=vehicle(number);
+    if (!v || phase!=Phase::Playing || riding || !v->hp || place>v->passengers()) return false;
+    for (auto& r:peers) if (r.car==number && r.seat==place && r.health>0) return false;
+    return true;
+}
+bool Session::startBoard(unsigned number,unsigned place) {
+    if (boarding || !canBoard(number,place)) return false;
+    // RPC 26 announces an attempt. Keep sending on-foot sync until seated.
+    uint8_t data[]={uint8_t(number),uint8_t(number>>8),uint8_t(place!=0)};
+    rpc(26,data,sizeof data);
+    if (!live()) return false;
+    boarding=number;
+    boardSeat=place;
+    action={};
+    return true;
+}
+bool Session::finishBoard() {
+    const unsigned number=boarding,place=boardSeat;
+    boarding=boardSeat=0;
+    if (!number || !canBoard(number,place)) return false;
+    riding=number;
+    seat=place;
+    return true;
+}
+void Session::exitCar() {
+    if (!riding) return;
+    uint8_t data[]={uint8_t(riding),uint8_t(riding>>8)};
+    riding=seat=boarding=boardSeat=0;
+    trigger=sight=false;
+    rpc(154,data,sizeof data);
+}
+static void writeRotation(Bits& b,const Spawn& pos) {
+    auto put=[&](float x) { uint32_t word; memcpy(&word,&x,4); b.le(4,word); };
+    {
+        float half=-pos.angle*.00872664626f;
+        // Rz(-heading) Rx(pitch) Ry(roll), WXYZ on the wire.
+        float a=cosf(half),b=sinf(half),c=cosf(pos.pitch*.5f),d=sinf(pos.pitch*.5f);
+        float e=cosf(pos.roll*.5f),f=sinf(pos.roll*.5f);
+        put(a*c*e-b*d*f); put(a*d*e-b*c*f);
+        put(a*c*f+b*d*e); put(b*c*e+a*d*f);
+    }
+}
+void Session::reportDamage(const VehicleDamage& damage) {
+    auto* v=vehicle(riding);
+    if (!v || seat || phase!=Phase::Playing || v->damageDirty || v->damage==damage) return;
+    uint8_t bytes[12]{};
+    Bits b(bytes,sizeof bytes);
+    b.le(2,riding); b.le(4,damage.panels); b.le(4,damage.doors);
+    b.le(1,damage.lights); b.le(1,damage.tyres);
+    v->damage=damage;
+    rpc(106,bytes,sizeof bytes);
+}
+void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,int keys) {
+    auto* v=vehicle(riding);
+    if (!v || phase!=Phase::Playing || !inWorld(pos.x,pos.y,pos.z)) return;
+    if (!seat) { v->pos=pos; v->hp=hp; }
+    if (now-sync<50) return;
+    sync=now;
+    uint8_t data[64]={uint8_t(seat ? 211 : 200)};
+    Bits b(data,sizeof data);
+    b.le(1,data[0]); b.le(2,riding);
+    // Passenger sync stores drive-by in bit 6 of the seat byte.
+    // Keep the on-foot selection intact while slot 4 is in use.
+    const int weapon=(sight || trigger) ? gear.at(4) : 0;
+    if (weapon && trigger) keys|=4;
+    trigger=false;
+    if (seat) {
+        b.le(1,seat | (weapon ? 64 : 0)); b.le(1,weapon);
+        b.le(1,health); b.le(1,armour);
+    }
+    b.le(2,steering); b.le(2,0); b.le(2,keys);
+    if (!seat) writeRotation(b,pos);
+    auto put=[&](float x) { uint32_t word; memcpy(&word,&x,4); b.le(4,word); };
+    put(pos.x); put(pos.y); put(pos.z);
+    if (!seat) {
+        for (int i=0;i<3;i++) put(velocity[i]/50);
+        put(float(hp));
+        b.le(1,health); b.le(1,armour); b.le(1,weapon);
+        b.le(1,v->siren); b.le(1,0); b.le(2,v->trailer); b.le(4,0);
+    }
+    if (b.ok) message(data,b.pos,false);
+    if (live()) sendGear();
+}
+// Empty vehicles send right and forward axes. Trailers use WXYZ like drivers.
+void Session::motion(unsigned number,const Spawn& pos,const float* velocity,const float* turn,
+                     int hp,bool trailer,bool final) {
+    auto* v=vehicle(number);
+    if (!v || phase!=Phase::Playing || driven(number) || !inWorld(pos.x,pos.y,pos.z) ||
+        !std::isfinite(pos.angle+pos.pitch+pos.roll)) return;
+    auto* cab=vehicle(riding);
+    if (trailer && (!cab || seat || cab->trailer!=number)) return;
+    if (!trailer) {
+        if (seat && riding!=number) return;
+        for (auto& other:cars) if (other.trailer==number) return;
+    }
+    for (int i=0;i<3;i++) if (!std::isfinite(velocity[i]+turn[i])) return;
+    v->pos=pos;
+    v->loose=false;
+    v->hp=hp;
+    if (!final && now-v->sentMotion<50) return;
+    v->sentMotion=now;
+    uint8_t data[68]{};
+    Bits b(data,sizeof data);
+    b.le(1,trailer ? 210 : 209);
+    b.le(2,number);
+    auto put=[&](float x) { uint32_t word; memcpy(&word,&x,4); b.le(4,word); };
+    if (!trailer) {
+        b.le(1,riding==number ? seat : 0);
+        float h=pos.angle*.01745329252f,c=cosf(h),s=sinf(h);
+        float p=sinf(pos.pitch),q=cosf(pos.pitch),r=sinf(pos.roll),t=cosf(pos.roll);
+        put(c*t-s*p*r); put(s*t+c*p*r); put(-q*r);
+        put(-s*q); put(c*q); put(p);
+    }
+    put(pos.x); put(pos.y); put(pos.z);
+    if (trailer) writeRotation(b,pos);
+    for (int i=0;i<3;i++) put(velocity[i]/50);
+    for (int i=0;i<3;i++) put(fminf(1,fmaxf(-1,turn[i]/50)));
+    if (!trailer) put(float(hp));
+    if (b.ok) message(data,b.pos,false);
+}
+void Session::motionSync(const uint8_t* p,unsigned n,uint16_t serial) {
+    bool trailer=*p==210;
+    if (phase!=Phase::Playing || n!=(trailer ? 57u : 70u)) return;
+    unsigned who=integer(p+1,2);
+    auto* r=findRemote(who);
+    auto* v=vehicle(integer(p+3,2));
+    if (!r || !v || driven(v->id) || (v->receivedMotion && v->source==who &&
+        uint16_t(serial-v->serial-1)>=32767)) return;
+    unsigned at=5;
+    auto get=[&]() { float f=real(p+at); at+=4; return f; };
+    Spawn pos{};
+    auto position=[&]() { pos.x=get(); pos.y=get(); pos.z=get(); };
+    if (trailer) {
+        auto* cab=vehicle(r->car);
+        if (!cab || r->seat || cab->trailer!=v->id) return;
+        position();
+        float w=get(),x=get(),y=get(),z=get();
+        if (!(fabsf(w*w+x*x+y*y+z*z-1)<.02f)) return;
+        pos.angle=-57.29578f*atan2f(2*(w*z-x*y),1-2*(z*z+x*x));
+        pos.pitch=asinf(fminf(1,fmaxf(-1,2*(w*x+y*z))));
+        pos.roll=atan2f(2*(w*y-x*z),1-2*(x*x+y*y));
+    } else {
+        for (auto& cab:cars) if (cab.trailer==v->id) return;
+        unsigned place=p[at++];
+        if (place && (r->car!=v->id || place!=r->seat)) return;
+        float x=get(),y=get(),z=get(),u=get(),a=get(),b=get();
+        if (!(fabsf(x*x+y*y+z*z-1)<.03f && fabsf(u*u+a*a+b*b-1)<.03f &&
+              fabsf(x*u+y*a+z*b)<.03f)) return;
+        pos.angle=atan2f(-u,a)*57.29578f;
+        pos.pitch=asinf(fminf(1,fmaxf(-1,b)));
+        pos.roll=atan2f(-z,x*a-y*u);
+        position();
+    }
+    if (!inWorld(pos.x,pos.y,pos.z)) return;
+    float speed[3],turn[3];
+    for (float& f:speed) { f=get()*50; if (!(fabsf(f)<=500)) return; }
+    for (float& f:turn) { f=get()*50; if (!(fabsf(f)<=100)) return; }
+    float hp=trailer ? float(v->hp) : get();
+    if (!(hp>=0 && hp<=65535)) return;
+    v->pos=pos; v->hp=int(hp); v->updated=now;
+    v->source=who; v->serial=serial; v->receivedMotion=true; v->loose=true;
+    memcpy(v->velocity,speed,sizeof speed);
+    memcpy(v->angular,turn,sizeof turn);
+}
+void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
+    if (phase!=Phase::Playing || n<5) return;
+    Bits b(p+1,n-1);
+    auto* r=findRemote(b.le(2));
+    auto* v=vehicle(b.le(2));
+    if (!r || !v || (r->synced && uint16_t(serial-r->serial-1)>=32767)) return;
+    Spawn pos=v->pos;
+    pos.skin=r->to.skin;
+    unsigned place=0,hp,shield,weapon,keys;
+    bool driveBy=false;
+    float speed=0;
+    auto get=[&]() { uint32_t word=b.le(4); float f; memcpy(&f,&word,4); return f; };
+    if (*p==211) {
+        const unsigned flags=b.le(1);
+        driveBy=(flags&64)!=0;
+        place=flags&63;
+        if (!place || place>v->passengers()) return;
+        weapon=b.le(1)&63;
+        hp=b.le(1); shield=b.le(1);
+        b.le(4); keys=b.le(2);
+        pos.x=get(); pos.y=get(); pos.z=get();
+        if (!b.ok || !inWorld(pos.x,pos.y,pos.z)) return;
+    } else {
+        b.le(4); keys=b.le(2);
+        driveBy=(keys&(256|64|4))!=0;
+        unsigned signs=b.bits(4);
+        auto component=[&](unsigned bit) { return b.le(2)*((signs&bit) ? -1.f : 1.f)/65535.f; };
+        float x=component(4),y=component(2),z=component(1);
+        float w2=1-x*x-y*y-z*z;
+        if (w2<-.001f) return;
+        float w=sqrtf(fmaxf(0,w2))*((signs&8) ? -1.f : 1.f);
+        pos.angle=-57.29578f*atan2f(2*(w*z-x*y),1-2*(z*z+x*x));
+        pos.pitch=asinf(fminf(1,fmaxf(-1,2*(w*x+y*z))));
+        pos.roll=atan2f(2*(w*y-x*z),1-2*(x*x+y*y));
+        pos.x=get(); pos.y=get(); pos.z=get();
+        speed=get();
+        float velocity[3]{};
+        if (speed>.00001f) for (float& axis:velocity) axis=(b.le(2)/32767.5f-1)*speed*50;
+        int body=b.le(2);
+        unsigned pair=b.le(1);
+        hp=(pair>>4)==15 ? 100 : (pair>>4)*7;
+        shield=(pair&15)==15 ? 100 : (pair&15)*7;
+        weapon=b.le(1)&63;
+        bool siren=b.bits(1)!=0;
+        b.bits(1);
+        if (b.bits(1)) b.le(4);
+        unsigned trailer=b.bits(1) ? b.le(2) : 0;
+        if (!b.ok || !inWorld(pos.x,pos.y,pos.z) || !(speed>=0 && speed<=100)) return;
+        if (riding!=v->id || seat) {
+            v->siren=siren;
+            v->sirenDirty=true;
+            hitch(v->id,trailer);
+            v->loose=false;
+            v->pos=pos; v->hp=body; v->updated=now;
+            memcpy(v->velocity,velocity,sizeof velocity);
+        }
+    }
+    r->from=r->to=pos;
+    r->action={}; r->animation=0;
+    r->door={};
+    r->surf={};
+    r->car=v->id; r->seat=place;
+    r->speed=speed*50; r->health=hp; r->armour=shield; r->weapon=weapon;
+    r->time=now; r->synced=true; r->serial=serial;
+    r->aiming=driveBy && (weapon==28 || weapon==29 || weapon==32);
+    r->attacking=r->aiming && (keys&4);
+    r->contact=false;
+}
+void Session::die(unsigned killer,int weapon) {
+    riding=seat=boarding=boardSeat=0;
+    health=0;
+    died=now ? now : 1;
+    started=now;
+    phase=Phase::Selecting;
+    uint8_t death[]={uint8_t(weapon),uint8_t(killer),uint8_t(killer>>8)};
+    rpc(53,death,sizeof death);
+}
+void Session::shoot(int target,int weapon,const float* origin,const float* hit) {
+    if (phase!=Phase::Playing || !shotDamage(weapon) || (riding ? gear.at(4) : gear.selected)!=weapon) return;
+    auto* victim=target<0 ? nullptr : findRemote(target);
+    uint8_t data[41]={206,0,255,255};
+    memcpy(data+4,origin,12);
+    memcpy(data+16,hit,12);
+    float offset[3]{};
+    if (victim && victim->health>0) {
+        Spawn pos=victim->sample(now);
+        data[1]=1;
+        data[2]=uint8_t(target); data[3]=uint8_t(target>>8);
+        offset[0]=hit[0]-pos.x; offset[1]=hit[1]-pos.y; offset[2]=hit[2]-pos.z;
+        memcpy(data+28,offset,12);
+    }
+    data[40]=weapon;
+    message(data,sizeof data*8,false);
+    if (live() && data[1]) damage(false,target,shotDamage(weapon),weapon,bodyPart(offset[2]));
+}
+void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
+    if (phase!=Phase::Playing || n<43) return;
+    auto* r=findRemote(integer(p+1,2));
+    int weapon=p[42];
+    float amount=shotDamage(weapon);
+    if (!r || !amount || (r->shotSeen && uint16_t(serial-r->lastBullet-1)>=32767)) return;
+    float x=real(p+6),y=real(p+10),z=real(p+14);
+    float tx=real(p+18),ty=real(p+22),tz=real(p+26);
+    if (!inWorld(x,y,z) || !inWorld(tx,ty,tz) || hypotf(x-r->to.x,y-r->to.y)>12 ||
+        fabsf(z-r->to.z)>12 || hypotf(x-tx,y-ty)>350 || fabsf(tz-z)>350) return;
+    r->lastBullet=serial;
+    r->shotSeen=true;
+    r->shotTime=now;
+    r->fired=true;
+    r->weapon=weapon;
+    r->aimHeading=atan2f(x-tx,ty-y);
+    r->pitch=atan2f(z-tz,hypotf(tx-x,ty-y));
+    r->aimTime=now;
+    if (p[3]!=1 || integer(p+4,2)!=id || health<=0) return;
+    float ox=real(p+30),oy=real(p+34),oz=real(p+38);
+    if (!(hypotf(ox,oy)<2 && fabsf(oz)<2)) return;
+    impact(r->id,id,weapon,amount,bodyPart(oz));
+}
+void Session::impact(int attacker,int target,int weapon,float amount,int part) {
+    if (phase!=Phase::Playing || !(amount>0 && amount<=200)) return;
+    if (target!=int(id)) {
+        if (attacker==int(id) && target>=0 && findRemote(target)) damage(false,target,amount,weapon,part);
+        return;
+    }
+    if (health<=0 || (attacker!=int(id) && !findRemote(attacker))) return;
+    if (attacker==int(id)) attacker=65535;
+    lastAttacker=attacker;
+    lastWeapon=weapon;
+    hitTime=now;
+    damage(true,attacker,amount,weapon,part);
+    if (!live()) return;
+    int points=int(lroundf(amount));
+    if (weapon==53 || weapon==54) health-=points; // Drowning and falls bypass body armour.
+    else if (applyHit) applyHit(health,armour,points);
+    else {
+        int absorbed=points<armour ? points : armour;
+        armour-=absorbed;
+        health-=points-absorbed;
+    }
+    if (health<=0) die(attacker,weapon);
+}
+// PlayerFootSync (207), client-to-server layout. The wire has an actor
+// centre, WXYZ quaternion and velocity in units per 50 Hz simulation tick.
+void Session::onFoot(float x, float y, float z, float angle, float speed,unsigned animation,float travelOffset,Surf surf) {
+    if (riding || phase != Phase::Playing || now - sync < 50 || !std::isfinite(x + y + z + angle + speed + travelOffset))
+        return;
+    sync = now;
+    uint8_t packet[69] = {207};
+    const float position[] = {x, y, z + .9f};
+    const float rotation[] = {cosf(-angle * .5f), 0, 0, sinf(-angle * .5f)};
+    const float travel=angle+travelOffset;
+    const float velocity[] = {-sinf(travel) * speed / 50, cosf(travel) * speed / 50, 0};
+    if (((animation>=1158 && animation<=1163) || animation==1069 || animation==1070) && speed>.01f) {
+        int16_t axes[]={int16_t(lroundf(-128*sinf(travelOffset))),int16_t(lroundf(-128*cosf(travelOffset)))};
+        memcpy(packet+1,axes,sizeof axes);
+    }
+    memcpy(packet + 7, position, sizeof position);
+    memcpy(packet + 19, rotation, sizeof rotation);
+    if (gear.selected!=16 || now-throwTime>=150) throwing=false;
+    packet[5]=(sight ? 128 : 0) | (trigger || throwing ? 4 : 0);
+    packet[65]=uint8_t(animation);
+    packet[66]=uint8_t(animation>>8);
+    if (animation) packet[67]=4;
+    packet[37]=action.holding() ? 0 : gear.selected;
+    // SPECIAL_ACTION_DUCK and the standard on-foot key mask.
+    bool duck=animation==1274 || animation==1216 || animation==1158 || animation==1159 || animation==1069 || animation==1070;
+    packet[38]=uint8_t(action.special ? action.special : duck ? 1 : 0);
+    if (animation==1246) packet[5]|=8;
+    if (animation==1197 || animation==1198) packet[5]|=32;
+    if (animation==1266 || animation==1216) packet[6]|=4;
+    trigger=false;
+    packet[35] = health;
+    packet[36] = armour;
+    memcpy(packet + 39, velocity, sizeof velocity);
+    if (surf.vehicle && vehicle(surf.vehicle)) {
+        memcpy(packet+51,surf.offset,sizeof surf.offset);
+        packet[63]=uint8_t(surf.vehicle);
+        packet[64]=uint8_t(surf.vehicle>>8);
+    }
+    message(packet, sizeof packet * 8, false);
+    if (!live()) return;
+    sendGear();
+}
+void Session::sendGear() {
+    // PlayerWeaponsUpdate. Repeat the complete loadout every second.
+    bool full=now-gearSent>=1000;
+    uint8_t slots[5+4*scm::Inventory::Slots]={204,255,255,255,255};
+    unsigned used=5;
+    for (int i=0;i<scm::Inventory::Slots;i++) {
+        int t=gear.at(i), ammo=gear.ammo(t);
+        if (!full && sentGear.at(i)==t && sentGear.ammo(t)==ammo) continue;
+        if (!t && !sentGear.at(i)) continue;
+        slots[used++]=i; slots[used++]=t;
+        slots[used++]=uint8_t(ammo); slots[used++]=uint8_t(ammo>>8);
+    }
+    if (used>5) message(slots,used*8,false);
+    sentGear=gear;
+    if (full) gearSent=now;
+}
+void Session::update(uint32_t t) {
+    // The legacy client loses one point per processed frame.
+    if (phase==Phase::Playing && drunk && t!=now) --drunk;
+    scene.advance(t);
+    now = t;
+    uint8_t buf[1500];
+    for (int i = 0; i < 32 && live(); i++) {
+        int n = io.receive(buf, sizeof buf);
+        if (n < 0)
+            return fail("NETWORK ERROR");
+        if (!n)
+            break;
+        datagram(buf, n);
+    }
+    if (!live())
+        return;
+    if (now - last > 10000 ||
+        ((phase != Phase::Selecting && phase != Phase::Playing) && now - started > 10000)) {
+        leave();
+        return fail("SESSION TIMEOUT");
+    }
+    if (phase == Phase::Opening && now - sent >= 1000)
+        openRequest();
+    else if (length && now - sent >= 600) {
+        sent = now;
+        if (++attempts>16 || !wire(retry, length))
+            return fail("SEND FAILED");
+    }
+    for (auto& item:outstanding) if (item.size && now-item.time>=600) {
+        if (++item.attempts>16 || !wire(item.data,item.size)) return fail("SEND FAILED");
+        item.time=now;
+    }
+    if (phase==Phase::Playing && now-statsTime>=100 && (sentDrunk!=drunk || sentMoney!=money)) {
+        uint8_t stats[9]={205};
+        for (int i=0;i<4;i++) {
+            stats[1+i]=uint8_t(money>>(8*i));
+            stats[5+i]=uint8_t(drunk>>(8*i));
+        }
+        message(stats,sizeof stats*8,false);
+        statsTime=now; sentDrunk=drunk; sentMoney=money;
+    }
+    if (phase==Phase::Selecting && died && now-died>=3000 && now-sync>=200) {
+        if (!spectating) died=0;
+        accept();
+    }
+    // Never replace the retransmission buffer of a pending spawn or chat.
+    if (phase==Phase::Playing && subscribe && !length && !queued[0]) {
+        projectiles=chat("/gtprojectiles");
+        subscribe=false;
+    }
+    if (phase==Phase::Playing && !length && queued[0]) {
+        uint8_t payload[132]{};
+        unsigned n=strlen(queued);
+        bool command=queued[0]=='/';
+        unsigned prefix=command ? 4 : 1;
+        payload[0]=uint8_t(n);
+        memcpy(payload+prefix,queued,n);
+        queued[0]=0;
+        rpc(command ? 50 : 101,payload,n+prefix);
+    }
+    if (phase!=Phase::Playing) queued[0]=0;
+    if (live() && phase >= Phase::Joining && now - ping >= 2000) {
+        ping = now;
+        uint8_t data[5] = {6};
+        memcpy(data + 1, &now, 4);
+        message(data, 40, false);
+    }
+}
+} // namespace mp

@@ -1,5 +1,5 @@
-#ifndef GTASADS_OGG_INFO_H
-#define GTASADS_OGG_INFO_H
+#ifndef SANOPENDREAS_OGG_INFO_H
+#define SANOPENDREAS_OGG_INFO_H
 
 #include <stddef.h>
 #include <stdint.h>

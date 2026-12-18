@@ -26,8 +26,8 @@ export function resampleHeader() {
     const window = Array.from({length: taps}, (_, i) =>
         nearestEven((0.42 - 0.5 * Math.cos(2 * Math.PI * i / (taps - 1)) +
                      0.08 * Math.cos(4 * Math.PI * i / (taps - 1))) * scale));
-    return '#ifndef GTASADS_RESAMPLE_COEFFS_H\n' +
-        '#define GTASADS_RESAMPLE_COEFFS_H\n' +
+    return '#ifndef SANOPENDREAS_RESAMPLE_COEFFS_H\n' +
+        '#define SANOPENDREAS_RESAMPLE_COEFFS_H\n' +
         '#include <stdint.h>\n' +
         table('gt_sine', sine) + table('gt_window', window) + '#endif\n';
 }

@@ -1,5 +1,5 @@
-#ifndef GTASADS_SHA256_H
-#define GTASADS_SHA256_H
+#ifndef SANOPENDREAS_SHA256_H
+#define SANOPENDREAS_SHA256_H
 
 #include <stddef.h>
 #include <stdint.h>

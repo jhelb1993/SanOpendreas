@@ -85,7 +85,7 @@ test('synthetic DVID packs match reference layout in both native C and WASM', {
     if (native.status !== 0) return t.skip('C compiler unavailable');
     const {default: createModule} = await import('../../web/assets.mjs');
     const module = await createModule();
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-dvid-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-dvid-test-'));
     const palette = Buffer.from({length: 768}, (_, i) => i & 255);
     const pixels = 256 * 256;
     const frames = Buffer.concat([Buffer.alloc(pixels, 0), Buffer.alloc(1024, 255),
@@ -121,7 +121,7 @@ test('synthetic DVID packs match reference layout in both native C and WASM', {
 test('intro conversion cache preserves output bytes and timestamp', {
     skip: !wasm || spawnSync('ffmpeg', ['-version']).status !== 0
 }, async () => {
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-intro-cache-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-intro-cache-test-'));
     const source = join(work, 'game'), output = join(work, 'output');
     await mkdir(join(source, 'movies'), {recursive: true});
     const movie = join(source, 'movies/Logo.mpg');
@@ -161,7 +161,7 @@ test('real logo video is a playable DVID and matches the native MPEG CLI', {
     [1, 256, 256, 10, actual.frames, 22050]);
     assert.ok(blob.length > actual.frames * 256 * 256);
     assert.ok(blob.subarray(24, 536).filter(value => value !== 0).length > 100);
-    const output = join(await mkdtemp(join(tmpdir(), 'gtasads-movie-cli-test-')),
+    const output = join(await mkdtemp(join(tmpdir(), 'sanopendreas-movie-cli-test-')),
         'logo.dvid');
     const run = spawnSync(join(root, 'build/mpeg_movie_cli'),
         [source, output], {encoding: 'utf8'});

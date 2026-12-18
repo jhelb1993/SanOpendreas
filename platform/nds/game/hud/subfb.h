@@ -25,7 +25,7 @@ u16* frame(int x, int y, int w, int h);
 // Call once per frame inside vblank: flushes + DMAs the backbuffer into the
 // VRAM C bitmap (~0.6ms). The CPU never touches VRAM -> zero tearing.
 void present();
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 struct UploadStats { u32 count, bytes, ticks, overruns; };
 extern UploadStats uploads;
 #endif

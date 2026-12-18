@@ -40,7 +40,7 @@ void setMasterVolume(unsigned v);   // mixer 0..127
 // capture holds 1 and 3, the capture units' timer channels)
 uint32_t sfxMask();
 
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 // Headless listening test: the two capture units record the left / right
 // mixer output (PCM16 at `hz`) into RAM; captureSave writes a stereo WAV.
 // Reserves channels 1 and 3 from the sound manager while it runs.

@@ -1,25 +1,58 @@
 #pragma once
+#include "game/scm_inventory.h"
 #include "game/anim.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
 #include "tools/portable/pedparse.h"
 }
 
+namespace scm { struct Combat; struct AimOrder; }
 namespace pc_ped {
 constexpr int Civilians=32, GangCount=8, GangSkins=3;
 constexpr int Models=Civilians+GangCount*GangSkins+1, Capacity=15;
-enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, MotionCount };
+enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, MotionCount };
 struct State {
     int model;
     float x,y,z,heading,speed;
     Motion motion;
     int health=100, cash=0, armour=0, maxHealth=0;
     uint16_t rules=0;
+    scm::Inventory weapons{};
+    bool fired=false, aiming=false;
+    float aimPitch=0;
+    float seatYaw=0;
+    int shotAge=-1;
+    int gunType=0, rounds=0, delay=0;
+    int car=0,seat=-1;
+    bool duck=false;
+    unsigned special=0;
+    const anim::Local* prior=nullptr;
+    int priorWeight=0;
+    float gunTravel=0;
+    float aimBlend=0; // Visual only, independent of the network firing flags.
 };
 const State* lookup(int handle);
+State* scriptActor(int handle);
 void tick(bool lowEnd);
 int actorType(int handle);
-void alertGang(int handle);
+void forget(int handle);
+scm::Combat* combatRules(int actor);
+void duck(int actor,bool on);
+void order(int actor,int op,const scm::AimOrder& aim);
+bool ordered(int actor,int op);
+void cancel(int actor);
+bool reserved(int car,int seat,int except=0);
+void leaveSeat(int actor);
+void shuffle(int actor,int seat);
+void enterPassenger(int actor,int car,int timeout,int seat);
+void board(int actor,int car,int seat);
+int occupant(int car,int seat);
+void dismount(int actor);
+void drawPassengers(int car,const unsigned char light[3]);
+void clearPassengers(int car);
+void alertGang(int handle,int enemy=1);
+void changeAttitude(int handle,int value,int to,bool clear);
+void attack(int handle,int enemy,bool passive=false);
 int target(float heading,float range);
 void strike(float heading,int damage);
 void addArmour(int handle,int amount);
@@ -30,15 +63,32 @@ void setHealth(int handle,int hp);
 void setRules(int handle,uint16_t mask,uint16_t bits);
 void setMaxHealth(int handle,int hp);
 void respond(int handle,bool fight,int milliseconds);
-void scriptHit(int handle,int damage,bool retaliate);
+void scriptHit(int handle,int damage,bool retaliate,int weapon=0,int attacker=1);
 void playerHit();
 int chooseSkin();
+int loadedSkin(unsigned model);
+#if defined(__3DS__)
+constexpr int ExtraSkins=8;
+#elif defined(__vita__)
+constexpr int ExtraSkins=16;
+#else
+constexpr int ExtraSkins=33;
+#endif
+constexpr int PlayerSkin=Models+ExtraSkins;
+void requestSkins(original_world& world,const unsigned* models,unsigned count);
+void clearSkins();
+bool femaleSkin(unsigned model);
+int networkSkin(unsigned model,unsigned id);
+void releaseModel(int slot);
+void snapshot(int slot,anim::Player& pose,anim::Local* out);
+bool bindAnimation(int slot,anim::Player& pose,anim::Clip clip);
 bool drawDriver(int id,const unsigned char light[3]);
 void pullDriver(int id,float x,float y,float z,float heading);
 void seated(int slot,const unsigned char light[3]);
 void separate(float& x,float& y,float z);
 bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def);
 void releaseModels();
+float strideRate(const anim::Player& pose);
 void animate(int slot,Motion motion,anim::Player& playback,bool restart);
 void render(int slot,const State& state,anim::Player& playback,const unsigned char light[3]);
 }

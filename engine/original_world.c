@@ -20,7 +20,8 @@ static int append(void **items, size_t *used, size_t unit, const void *src, size
     return 1;
 }
 
-static int load_archive(original_world *world, unsigned pack) {
+int original_world_load_archive(original_world *world, unsigned pack) {
+    if (!world || pack >= 2 || world->archives[pack]) return 0;
     uint8_t head[8];
     if (!gamefiles_read_range(&world->files, pack, 0, 0, sizeof head, head)) return 0;
     size_t length;
@@ -155,8 +156,9 @@ int original_world_open(original_world *world, const char *directory) {
     if (!world) return 0;
     memset(world, 0, sizeof *world);
     if (!gamefiles_init(&world->files, directory) ||
+        !gamefiles_check_sa10(&world->files, SA10_FULL) ||
         !gamefiles_init_archives(&world->files) ||
-        !load_archive(world, 0) || !load_archive(world, 1)) goto fail;
+        !original_world_load_archive(world, 0) || !original_world_load_archive(world, 1)) goto fail;
     uint8_t *data;
     size_t length;
     if (!gamefiles_read_file(&world->files, "data/gta.dat", &data, &length)) goto fail;

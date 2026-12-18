@@ -1,5 +1,5 @@
-#ifndef GTASADS_IMG_H
-#define GTASADS_IMG_H
+#ifndef SANOPENDREAS_IMG_H
+#define SANOPENDREAS_IMG_H
 
 #include <stddef.h>
 #include <stdint.h>

@@ -1,8 +1,9 @@
+#include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
 #include "platform/pc/radar.h"
 #include "platform/pc/pedestrians.h"
 #include "audio/aepedaudio.h"
-#include "platform/pc/car.h"
+#include "platform/pc/vehicle_pose.h"
 #include "game/collision.h"
 #include "game/player.h"
 #include "platform/pc/population.h"
@@ -14,6 +15,7 @@
 extern "C" {
 #include "tools/portable/pedpath.h"
 }
+#include <GL/gl.h>
 #include <chrono>
 #include <math.h>
 #include <stdio.h>
@@ -37,11 +39,27 @@ struct Ped {
     Node *from,*to;
     int type,partner,timer,cooldown,response,combatTicks,swingDelay;
     bool fightsBack;
-    int gang=-1,scanDelay=0;
+    int gang=-1,scanDelay=0,enemy=0;
+    bool passive=false,riding=false,firstBurst=false;
+    scm::Attitudes attitudes{};
+    scm::Combat combat{};
+    scm::AimOrder aim{};
+    int command=0,remaining=0;
+    bool duck=false;
+    struct Cover {
+        int car,phase,time;
+        float x,y,peekX,peekY;
+    } cover{};
+    int search=0;
+    struct Entry { int car,seat,frame; } entry{};
     float escapeX,escapeY;
     anim::Player player;
 } people[Capacity];
 pedparse_ide_entry defs[Models];
+// Only retain the IDE fields needed for a later network stream-in.
+struct SkinDef { char model[32],txd[32],type[32]; } skins[312];
+unsigned onlineModels[ExtraSkins];
+bool unavailable[312];
 int job,types[Models],loaded;
 int temper[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
 unsigned lastUse[Models],serial,groupSeed;
@@ -64,6 +82,24 @@ void definitions(original_world& world,bool lowEnd) {
     if (!gamefiles_read_file(&world.files,"data/peds.ide",&data,&bytes)) return;
     pedparse_ide_entry* entries=nullptr;
     pedparse_ide((char*)data,bytes,&entries,&n);
+    memset(skins,0,sizeof skins);
+    memset(unavailable,0,sizeof unavailable);
+    for (size_t i=0;i<n;i++) if (unsigned(entries[i].id)<312) {
+        auto& s=skins[entries[i].id];
+        memcpy(s.model,entries[i].model,31);
+        memcpy(s.txd,entries[i].txd,31);
+        memcpy(s.type,entries[i].type,31);
+    }
+    static constexpr struct { int id; const char* name; } aliases[]={
+#include "src/multiplayer/skins.inc"
+    };
+    for (auto& alias:aliases) {
+        auto& s=skins[alias.id];
+        strcpy(s.model,alias.name);
+        strcpy(s.txd,alias.name);
+        if (alias.id>=300 && alias.id<=302) strcpy(s.txd,skins[alias.id-20].txd);
+        if (alias.id>=306 && alias.id<=309) strcpy(s.type,"CIVFEMALE");
+    }
     free(data);
     mem::Scratch scratch;
     auto* names=(pedparse_named_model*)scratch.alloc(n*sizeof(pedparse_named_model));
@@ -247,6 +283,17 @@ int gangSkin(int gang) {
     return best;
 }
 
+// CGangs::GetRandomWeapon. Keep the DS spawn odds and gang order.
+void armGang(State& s,int gang) {
+    if (pick(3)) return;
+    static constexpr int defaults[GangCount][2]={
+        {22,28},{22,0},{22,0},{0,0},{22,28},{24,0},{22,30},{22,28}
+    };
+    const auto& gear=pc_scm::rules().gangGear[gang];
+    int t=gear.custom ? gear.types[pick(3)] : defaults[gang][pick(2)];
+    if (t) s.weapons.give(t,int(fmaxf(6,pc_weapons::magazine(t))));
+}
+
 void spawn(int slot,int mate,int gang) {
     auto& player=player::g;
     Node *from=nullptr,*to=nullptr;
@@ -281,11 +328,28 @@ void spawn(int slot,int mate,int gang) {
         p.from=j ? to : from; p.to=j ? from : to;
         p.state={defs[p.type].id,from->x-j*1.35f*sinf(heading),from->y+j*1.35f*cosf(heading),
                  from->z,heading+j*3.14159265f,0,mate>=0 ? Chat : Walk};
+        if (gang>=0) armGang(p.state,gang);
         scriptWallet(int(&p-people)+2,5+int((temperSeed>>16)%46));
         ground(p.state,from->z);
         if (mate>=0) p.timer=300;
         animate(p.type,p.state.motion,p.player,true);
         anim::advance(p.player,pick(45));
+    }
+    // Allocate at most one ambient gunner out of the existing population.
+    // Never move an already visible pedestrian or commandeer a cop car.
+    auto& rider=people[slot];
+    if (gang<0 || ticks<180 || !rider.state.weapons.ammo(rider.state.weapons.selected) ||
+        pc_scm::rules().war.gangsOnly() || pick(3)) return;
+    for (auto& p:people) if (p.riding) return;
+    for (auto& c:pc_car::cars) {
+        if (!c.exists || !c.traffic || c.occupied || c.type==pc_police::Cruiser ||
+            c.stage!=pc_car::Stage::Free || c.health<400 || fabsf(c.speed)<2) continue;
+        int car=int(&c-pc_car::cars)+1;
+        float d=distance(c.x,c.y);
+        if (d<25 || d>65 || occupant(car,0) || !pc_police::offCamera(c.x,c.y,c.z+1,3)) continue;
+        board(slot+2,car,0);
+        rider.riding=rider.state.car==car;
+        break;
     }
 }
 
@@ -297,61 +361,379 @@ bool clearPath(const State& s) {
     return !col::castSegment(a,b,hit);
 }
 
+int attitude(const Ped& p,int type) {
+    int local=p.attitudes.get(type);
+    if (local!=scm::Attitudes::Inherit) return local;
+    return pc_scm::runtime().relationships().get(actorType(int(&p-people)+2),type);
+}
+
+bool opponent(int h,float& x,float& y,float& z) {
+    if (h==1) {
+        const auto& cj=player::g;
+        if (pc_scm::rules().ignoresPlayer(false) || cj.health<=0 ||
+            pc_car::current().occupied || player::isSwimming()) return false;
+        x=cj.x; y=cj.y; z=cj.z;
+    } else {
+        auto* other=lookup(h);
+        if (!other || !other->health || other->motion==Seated ||
+            other->motion==Pulled || other->motion==Rise) return false;
+        x=other->x; y=other->y; z=other->z;
+    }
+    return true;
+}
+bool visible(const State& s,float x,float y,float z) {
+    float a[]={s.x,s.y,s.z+1},b[]={x,y,z+1};
+    col::Hit hit;
+    return fabsf(s.z-z)<1.5f && !col::castSegment(a,b,hit);
+}
+
+// CEventAcquaintancePedHate. Stagger scans across the pool. Dislike
+// alone never starts combat, even in territory owned by a rival gang.
+void scan(Ped& p) {
+    int h=int(&p-people)+2;
+    if (p.scanDelay) { --p.scanDelay; return; }
+    if ((ticks+unsigned(h-2))%30) return;
+    int best=0;
+    float range=p.riding ? 20 : 14;
+    const auto& s=p.state;
+    for (int id=1;id<=Capacity+1;++id) {
+        if (id==h) continue;
+        int type=actorType(id);
+        if (type<0 || attitude(p,type)!=scm::Attitudes::Hate) continue;
+        float x,y,z;
+        if (!opponent(id,x,y,z)) continue;
+        float d=hypotf(x-s.x,y-s.y);
+        if (d>=range || !visible(s,x,y,z)) continue;
+        best=id; range=d;
+    }
+    if (!best) return;
+    p.scanDelay=300+pick(300);
+    if (best==1 && p.attitudes.get(0)==scm::Attitudes::Inherit && pick(7)>=2) return;
+    attack(h,best,true);
+}
+
+// Only reserve cover on the far side of a stationary car. The centre
+// must actually block a low shot and the exit must offer a clear shot.
+void findCover(Ped& p,float x,float y,float z) {
+    auto& s=p.state;
+    int h=int(&p-people)+2;
+    float best=6.f;
+    for (int i=0;i<pc_car::Capacity;i++) {
+        auto& c=pc_car::cars[i];
+        if (!c.exists || c.noCollision || c.health<300 || fabsf(c.speed)>.3f ||
+            !(c.rules&scm::EntityRules::ProvidesCover) || hypotf(c.x-s.x,c.y-s.y)>8) continue;
+        float si=sinf(c.heading),co=cosf(c.heading);
+        float side=(c.x-x)*co+(c.y-y)*si>0 ? 1.46f : -1.46f;
+        if (((s.x-c.x)*co+(s.y-c.y)*si)*side<0) continue;
+        for (int sign=-1;sign<=1;sign+=2) {
+            float cx=c.x+side*co-sign*.85f*si,cy=c.y+side*si+sign*.85f*co;
+            float cost=hypotf(cx-s.x,cy-s.y);
+            if (cost>=best) continue;
+            bool taken=false;
+            for (auto& q:people) if (q.cover.car==i+1 && hypotf(q.cover.x-cx,q.cover.y-cy)<1.f) taken=true;
+            col::Hit ground;
+            if (taken || !col::groundAt(cx,cy,s.z+.8f,s.z-.8f,ground) ||
+                !pc_weapons::shielded(cx,cy,ground.z+.65f,x,y,z+1,i+1,h)) continue;
+            for (float step=2.55f;step<5;step+=.55f) {
+                float px=cx-sign*(step+.28f)*si,py=cy+sign*(step+.28f)*co;
+                if (!col::groundAt(px,py,s.z+.8f,s.z-.8f,ground) ||
+                    pc_weapons::shielded(cx-sign*step*si,cy+sign*step*co,ground.z+1.15f,x,y,z+1,i+1,h)) continue;
+                best=cost;
+                p.cover={i+1,1,100,cx,cy,px,py};
+                break;
+            }
+        }
+    }
+}
+// Probe nearby wall ends only when the target is behind static geometry.
+// A negative cover handle denotes a wall, never a vehicle slot.
+bool blocked(float x,float y,float z,float tx,float ty,float tz,col::Hit& hit) {
+    float from[]={x,y,z},to[]={tx,ty,tz};
+    return col::castSegment(from,to,hit);
+}
+void wallCover(Ped& p,float x,float y,float z) {
+    auto& s=p.state;
+    col::Hit wall,hit;
+    if (!blocked(s.x,s.y,s.z+.65f,x,y,z+1,wall) || fabsf(wall.nz)>.3f ||
+        hypotf(wall.x-s.x,wall.y-s.y)>4) return;
+    float sign=(s.x-wall.x)*wall.nx+(s.y-wall.y)*wall.ny<0 ? -1.f : 1.f;
+    float cx=wall.x+.7f*sign*wall.nx,cy=wall.y+.7f*sign*wall.ny;
+    if (!col::groundAt(cx,cy,s.z+.6f,s.z-.6f,hit) ||
+        blocked(s.x,s.y,s.z+.75f,cx,cy,s.z+.75f,hit)) return;
+    for (auto& q:people) if (q.cover.car && hypotf(q.cover.x-cx,q.cover.y-cy)<1) return;
+    for (float d=1;d<=5;d+=.75f) for (int side=-1;side<=1;side+=2) {
+        float px=cx+side*d*wall.ny,py=cy-side*d*wall.nx;
+        if (col::groundAt(px,py,s.z+.6f,s.z-.6f,hit) && hit.nz>.6f &&
+            !blocked(cx,cy,s.z+.75f,px,py,s.z+.75f,hit) &&
+            !blocked(px,py,s.z+1.15f,x,y,z+1,hit)) {
+            p.cover={-1,1,100,cx,cy,px,py};
+            return;
+        }
+    }
+}
+bool moveTo(State& s,float x,float y) {
+    float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
+    if (d<.18f) return true;
+    s.heading=atan2f(-dx,dy);
+    s.motion=Run;
+    s.speed=4.25f;
+    x=s.x+dx*s.speed/(60*d); y=s.y+dy*s.speed/(60*d);
+    pc_car::separate(x,y,s.z);
+    col::pushSphere(x,y,s.z+.75f,col::PED_RADIUS);
+    col::Hit hit;
+    if (col::groundAt(x,y,s.z+.5f,s.z-.9f,hit) && hit.nz>.6f) {
+        s.x=x; s.y=y; s.z=hit.z;
+    }
+    return false;
+}
+bool takeCover(Ped& p,float x,float y,float z,float distance) {
+    auto& s=p.state;
+    auto& c=p.cover;
+    if (p.combat.noDuck || distance<5 || !s.weapons.ammo(s.weapons.selected) ||
+        !pc_weapons::magazine(s.weapons.selected)) { c={}; return false; }
+    if (p.search) --p.search;
+    if (!c.car && !p.search) { p.search=90; findCover(p,x,y,z); if (!c.car) wallCover(p,x,y,z); }
+    if (!c.car) return false;
+    bool valid;
+    if (c.car>0) {
+        auto& car=pc_car::cars[c.car-1];
+        valid=car.exists && car.health>=300 && fabsf(car.speed)<=.3f && !car.noCollision &&
+            (car.rules&scm::EntityRules::ProvidesCover);
+    } else {
+        col::Hit hit;
+        valid=c.time%12 || blocked(c.x,c.y,s.z+.65f,x,y,z+1,hit);
+    }
+    if (!valid || --c.time<=0) {
+        c={}; return false;
+    }
+    if (c.phase==1 && moveTo(s,c.x,c.y)) {
+        // Stagger the exposure of allies sharing a target.
+        int delay=24;
+        for (auto& q:people) if (&q!=&p && q.enemy==p.enemy && q.gang==p.gang && q.cover.phase==2)
+            delay=q.cover.time+26;
+        c.phase=2; c.time=delay;
+    }
+    if (c.phase==2) {
+        s.duck=true; s.motion=Crouch; s.speed=0;
+        if (s.delay>1) --s.delay;
+        if (c.time==1) { c.phase=3; c.time=85; }
+    } else if (c.phase==3 && moveTo(s,c.peekX,c.peekY)) {
+        c.phase=4; c.time=150;
+    }
+    if (c.phase==4) {
+        s.motion=Idle; s.speed=0;
+        int ammo=s.weapons.ammo(s.weapons.selected);
+        if (!pc_weapons::engage(s,int(&p-people)+2,distance,p.enemy)) { c={}; return false; }
+        if (c.time==1 || (s.weapons.ammo(s.weapons.selected)<ammo && s.delay>30)) { c.phase=1; c.time=95; }
+    }
+    return true;
+}
+
 // TASK_KILL_CHAR_ON_FOOT stays active between swings. Losing sight or
 // stepping outside punch range does not immediately restore the path task.
 bool fight(Ped& p) {
     auto& s=p.state;
-    const auto& cj=player::g;
-    float dx=cj.x-s.x,dy=cj.y-s.y,d=hypotf(dx,dy);
-    if (!p.combatTicks || pc_scm::rules().ignoresPlayer(false) || cj.health<=0 || pc_car::current().occupied ||
-        player::isSwimming() || d>25 || fabsf(cj.z-s.z)>3) {
+    float x,y,z;
+    if (!p.combatTicks || !opponent(p.enemy,x,y,z) ||
+        (p.passive && attitude(p,actorType(p.enemy))!=scm::Attitudes::Hate) ||
+        hypotf(x-s.x,y-s.y)>25 || fabsf(z-s.z)>3) {
         p.response=0;
+        p.cover={};
         p.timer=0;
         return false;
     }
+    float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
     --p.combatTicks;
     if (p.swingDelay) --p.swingDelay;
     s.heading=atan2f(-dx,dy);
     Motion before=s.motion;
-    if (d<1.65f && clearPath(s)) {
+    if (takeCover(p,x,y,z,d)) {
+        animate(p.type,s.motion,p.player,before!=s.motion);
+        return true;
+    }
+    if (pc_weapons::engage(s,int(&p-people)+2,d,p.enemy)) {
+        s.motion=s.duck ? Crouch : Idle;
+    } else if (d<1.65f && visible(s,x,y,z)) {
         s.speed=0;
-        if (!p.swingDelay && !pc_vehicle_busy()) {
+        if (!p.swingDelay && (p.enemy!=1 || !pc_vehicle_busy())) {
             s.motion=Counter;
             p.timer=19;
             p.swingDelay=52;
             p.combatTicks=12*60;
         } else s.motion=Idle;
     } else {
-        s.motion=Run;
-        s.speed=4.25f;
-        float step=s.speed/60.f/fmaxf(.01f,d);
-        float x=s.x+dx*step,y=s.y+dy*step;
-        pc_car::separate(x,y,s.z);
-        col::pushSphere(x,y,s.z+.75f,col::PED_RADIUS);
-        col::Hit hit;
-        if (col::groundAt(x,y,s.z+.5f,s.z-.9f,hit) && hit.nz>.6f) {
-            s.x=x; s.y=y; s.z=hit.z;
+        // Step out of an ally's line instead of queuing behind them.
+        if (d>4 && s.weapons.ammo(s.weapons.selected)) {
+            for (auto& q:people) if (&q!=&p && q.state.aiming && q.enemy==p.enemy && q.gang==p.gang) {
+                float side=&p<&q ? 3.f : -3.f;
+                x+=side*dy/d; y-=side*dx/d;
+                break;
+            }
         }
+        moveTo(s,x,y);
     }
     animate(p.type,s.motion,p.player,before!=s.motion);
     return true;
 }
 
+void seatPosition(const pc_car::Car& car,int seat,float& x,float& y,float& z) {
+    float at[3];
+    pc_car::seatPoint(pc_car::modelFor(car.type),seat+1,at);
+    x=at[0]; y=at[1]; z=at[2];
+}
+void followSeat(State& s) {
+    const auto& car=pc_car::cars[s.car-1];
+    float x,y,z;
+    seatPosition(car,s.seat,x,y,z);
+    s.x=car.x+x*cosf(car.heading)-y*sinf(car.heading);
+    s.y=car.y+x*sinf(car.heading)+y*cosf(car.heading);
+    s.z=car.z+z;
+    s.heading=car.heading;
+}
+static int targetCar(int enemy) {
+    if (enemy==1) return pc_car::current().occupied && player::g.health>0 &&
+        !pc_scm::rules().ignoresPlayer(false) ? pc_car::selected+1 : 0;
+    auto* target=lookup(enemy);
+    return target && target->health ? target->car : 0;
+}
+
+int entryDoor(int seat) { return seat+3; }
+bool approachDoor(Ped& p) {
+    auto& e=p.entry;
+    auto& c=pc_car::cars[e.car-1];
+    auto& s=p.state;
+    const int actor=int(&p-people)+2;
+    if (p.command==0x0676) {
+        if (!s.car || reserved(e.car,e.seat,actor)) return false;
+        s.motion=Shuffle;
+        animate(p.type,Shuffle,p.player,++e.frame==1);
+        if (e.frame>=36) board(actor,e.car,e.seat);
+        return true;
+    }
+    const bool leaving=p.command==0x05CD;
+    if (!c.exists || !c.health || (!leaving && (!c.access.canEnter(false) || reserved(e.car,e.seat,actor))) || p.remaining==0 ||
+        (e.frame && pc_car::magnitude(c)>1)) return false;
+    if (p.remaining>0) --p.remaining;
+    float x,y,z;
+    seatPosition(c,e.seat,x,y,z);
+    float side=(e.seat==-1 || e.seat==1) ? -1.f : 1.f;
+    float dx=c.x+side*1.65f*cosf(c.heading)-y*sinf(c.heading);
+    float dy=c.y+side*1.65f*sinf(c.heading)+y*cosf(c.heading);
+    Motion before=s.motion;
+    // Route around the collision rectangle before approaching the opposite door.
+    if (!leaving && !e.frame) {
+        float sn=sinf(c.heading),cs=cosf(c.heading);
+        float lateral=(s.x-c.x)*cs+(s.y-c.y)*sn;
+        float front=(s.y-c.y)*cs-(s.x-c.x)*sn;
+        if (lateral*side<1.36f) {
+            float cross=fabsf(front)>3.15f ? side*1.65f : -side*1.65f;
+            float end=copysignf(3.4f,front);
+            dx=c.x+cross*cs-end*sn;
+            dy=c.y+cross*sn+end*cs;
+        }
+    }
+    if (!leaving && !e.frame && (!moveTo(s,dx,dy) || pc_car::magnitude(c)>1)) {
+        animate(p.type,s.motion,p.player,before!=s.motion);
+        return true;
+    }
+    ++e.frame;
+    s.heading=c.heading;
+    s.speed=0;
+    float t=fminf(1.f,fmaxf(0.f,(e.frame-12)/36.f));
+    if (leaving) s.motion=side<0 ? ExitLeft : ExitRight;
+    else {
+        s.x=dx+(x-side*1.65f)*t*cosf(c.heading);
+        s.y=dy+(x-side*1.65f)*t*sinf(c.heading);
+        s.motion=side<0 ? EnterLeft : EnterRight;
+    }
+    animate(p.type,s.motion,p.player,before!=s.motion);
+    pc_car::setDoor(c,entryDoor(e.seat),fminf(1.f,fminf(e.frame,60-e.frame)/12.f));
+    if (e.frame>=60) {
+        if (leaving) dismount(actor);
+        else board(actor,e.car,e.seat<0 ? -2 : e.seat);
+    }
+    return true;
+}
+// CTaskSimpleGangDriveBy direction selection in vehicle coordinates.
+bool firingArc(Ped& p,float x,float y) {
+    const auto& c=pc_car::cars[p.state.car-1];
+    const auto& q=p.aim;
+    float dx=x-c.x,dy=y-c.y;
+    float side=dx*cosf(c.heading)+dy*sinf(c.heading);
+    float forward=dy*cosf(c.heading)-dx*sinf(c.heading);
+    bool lateral=fabsf(side)>=fabsf(forward);
+    switch (q.driveStyle) {
+        case 0: return lateral && side<0;
+        case 1: return lateral && side>0;
+        case 2: case 3: return lateral && (!p.firstBurst || (side>0)==(q.driveStyle==3));
+        case 4: return lateral && (side>0)==q.rightSeat;
+        case 5: return !lateral && forward>0;
+        case 6: return !lateral && forward<0;
+        case 7: return !lateral;
+        default: return true;
+    }
+}
+bool runOrder(Ped& p) {
+    if (p.entry.car) return approachDoor(p);
+    auto& s=p.state;
+    auto& q=p.aim;
+    int h=int(&p-people)+2;
+    if (!p.remaining || (q.fire && !s.weapons.ammo(s.weapons.selected))) return false;
+    if (p.remaining>0) --p.remaining;
+    float x=q.point[0],y=q.point[1],z=q.point[2];
+    int target=q.actor,car=q.car;
+    if (target && !car) car=targetCar(target);
+    if (car) {
+        if (car==s.car || car<1 || car>pc_car::Capacity) return false;
+        const auto& c=pc_car::cars[car-1];
+        if (!c.exists || !c.health) return false;
+        x=c.x; y=c.y; z=c.z; target=-car;
+    } else if (target) {
+        if (!opponent(target,x,y,z)) return false;
+        auto* other=lookup(target);
+        z+=other && other->duck ? .65f : 1.f;
+    }
+    float d=hypotf(x-s.x,y-s.y);
+    Motion before=s.motion;
+    if (!s.car && !pc_scm::mountedCar(h) && (p.command==0x0634 || p.command==0x07A5 || p.command==0x0672) && d>12.f) {
+        moveTo(s,x,y);
+    } else {
+        s.duck=!s.car && !p.combat.noDuck && (p.duck || p.command==0x0634);
+        s.motion=s.car ? Seated : s.duck ? Crouch : Idle;
+        s.speed=0;
+        if (!s.car || ((q.radius<=0 || d<=q.radius || p.combat.ignoreRange) && firingArc(p,x,y))) {
+            pc_weapons::shootAt(s,h,target,x,y,z,q.fire,q.mode);
+            if (s.fired) p.firstBurst=false;
+        }
+    }
+    animate(p.type,s.motion,p.player,before!=s.motion);
+    return true;
+}
 void advance(Ped& p) {
     auto& s=p.state;
+    s.aiming=false;
+    s.duck=p.duck && !p.combat.noDuck && !s.car;
+    if (s.car) {
+        auto& car=pc_car::cars[s.car-1];
+        if (!car.exists || !car.health || (p.riding && !car.traffic)) {
+            dismount(int(&p-people)+2);
+            return;
+        }
+        followSeat(s);
+    }
     if (s.motion==Down) {
         anim::advance(p.player,1);
         ++p.timer;
         return;
     }
     if (s.motion==Hurt || s.motion==Counter) {
-        const auto& cj=player::g;
-        bool close=!pc_scm::rules().ignoresPlayer(false) && cj.health>0 && !pc_car::current().occupied && !pc_vehicle_busy() &&
-                   !player::isSwimming() && distance(s.x,s.y)<1.65f && clearPath(s);
+        float x,y,z;
         anim::advance(p.player,1);
-        if (s.motion==Counter && p.timer==10 && close &&
-            (s.x-cj.x)*sinf(s.heading)+(cj.y-s.y)*cosf(s.heading)>0)
-            scriptHit(1,8,false);
+        if (s.motion==Counter && p.timer==10 && p.response<0 && opponent(p.enemy,x,y,z) &&
+            (p.enemy!=1 || !pc_vehicle_busy()) && hypotf(x-s.x,y-s.y)<1.65f &&
+            (!p.passive || attitude(p,actorType(p.enemy))==scm::Attitudes::Hate) &&
+            (s.x-x)*sinf(s.heading)+(y-s.y)*cosf(s.heading)>0 && visible(s,x,y,z))
+            scriptHit(p.enemy,8,true,0,int(&p-people)+2);
         if (--p.timer>0) return;
         if (p.response<0 && fight(p)) return;
         p.escapeX=sinf(s.heading);
@@ -377,21 +759,26 @@ void advance(Ped& p) {
         animate(p.type,s.motion,p.player,true);
         return;
     }
-    if (p.gang>=0 && !p.response) {
-        if (p.scanDelay) --p.scanDelay;
-        else if ((ticks+unsigned(&p-people))%30==0 && !pc_scm::rules().ignoresPlayer(false) &&
-                 pc_scm::runtime().relationships().get(7+p.gang,0)==scm::Attitudes::Hate &&
-                 !pc_car::current().occupied && player::g.health>0 && distance(s.x,s.y)<12 && clearPath(s)) {
-            p.scanDelay=300+pick(300);
-            if (pick(7)<2) {
-                int h=int(&p-people)+2;
-                respond(h,true,0);
-                alertGang(h);
-            }
-        }
+    if (p.riding && !p.command && s.weapons.ammo(s.weapons.selected)) scan(p);
+    if (p.command) {
+        if (runOrder(p)) return;
+        cancel(int(&p-people)+2);
     }
+    if (pc_scm::mountedCar(int(&p-people)+2)) {
+        s.speed=0;
+        animate(p.type,Idle,p.player,s.motion!=Idle);
+        s.motion=Idle;
+        return;
+    }
+    if (s.car) { animate(p.type,Seated,p.player,false); return; }
+    if (!p.response) scan(p);
     if (p.response<0 && fight(p)) return;
     Motion before=s.motion;
+    if (s.duck) {
+        s.speed=0; s.motion=Crouch;
+        animate(p.type,Crouch,p.player,before!=Crouch);
+        return;
+    }
     if (p.cooldown) --p.cooldown;
     // Step away from the projected lane of an approaching vehicle.
     for (auto& c:pc_car::cars) {
@@ -408,7 +795,7 @@ void advance(Ped& p) {
     }
     if (p.partner>=0 && (!p.timer || distance(s.x,s.y)<1.5f)) stopPair(p);
     if (p.timer) --p.timer;
-    if (!p.timer) s.motion=Walk;
+    if (!p.timer) { s.motion=Walk; p.response=0; }
     else if (p.partner>=0) {
         // Alternate speaker and listener while both face their partner.
         bool first=&p<&people[p.partner];
@@ -475,9 +862,72 @@ void meet() {
 
 void draw(const unsigned char light[3]) {
     drawCash();
+    pc_weapons::drawDrops();
     pc_police::draw(light);
-    for (auto& p:people) if (p.state.model) render(p.type,p.state,p.player,light);
+    for (auto& p:people) if (p.state.model && !p.state.car) render(p.type,p.state,p.player,light);
 }
+}
+
+int loadedSkin(unsigned model) {
+    for (int i=0;i<loaded;i++) if (unsigned(defs[types[i]].id)==model) return types[i];
+    for (int g=0;g<GangCount;g++) for (int i=0;i<gangLoaded[g];i++) {
+        int slot=gangTypes[g][i];
+        if (unsigned(defs[slot].id)==model) return slot;
+    }
+    if (pc_police::ready && model==pc_police::Model) return pc_police::Skin;
+    return -1;
+}
+void clearSkins() {
+    for (int i=0;i<ExtraSkins;i++) if (onlineModels[i]) {
+        releaseModel(Models+i);
+        onlineModels[i]=0;
+    }
+}
+void requestSkins(original_world& world,const unsigned* models,unsigned count) {
+    // Local skin first, then the closest distinct nonresident skins.
+    unsigned wanted[ExtraSkins]{},n=0;
+    for (unsigned i=0;i<count && n<ExtraSkins;i++) {
+        unsigned id=models[i];
+        if (!id || id>=312 || unavailable[id] || !*skins[id].model || loadedSkin(id)>=0) continue;
+        unsigned j=0;
+        while (j<n && wanted[j]!=id) ++j;
+        if (j==n) wanted[n++]=id;
+    }
+    int free=-1;
+    for (int i=0;i<ExtraSkins;i++) {
+        if (!onlineModels[i]) { free=i; continue; }
+        unsigned j=0;
+        while (j<n && wanted[j]!=onlineModels[i]) ++j;
+        if (j<n) wanted[j]=0;
+        else if (free<0) free=i;
+    }
+    if (free<0) return;
+    for (unsigned id:wanted) if (id) {
+        int slot=Models+free;
+        if (onlineModels[free]) releaseModel(slot);
+        pedparse_ide_entry entry{};
+        entry.id=id;
+        memcpy(entry.model,skins[id].model,32);
+        memcpy(entry.txd,skins[id].txd,32);
+        memcpy(entry.type,skins[id].type,32);
+        if (loadModel(world,slot,entry)) onlineModels[free]=id;
+        else { releaseModel(slot); onlineModels[free]=0; unavailable[id]=true; }
+        break;
+    }
+}
+bool femaleSkin(unsigned model) {
+    return model<312 && !strcmp(skins[model].type,"CIVFEMALE");
+}
+int networkSkin(unsigned model,unsigned id) {
+    if (!model) return PlayerSkin;
+    for (int i=0;i<ExtraSkins;i++) if (onlineModels[i]==model) return Models+i;
+    int slot=loadedSkin(model);
+    if (slot>=0) return slot;
+    if (model>=300 && model<=311) {
+        // Extra SA-MP skins are optional. Prefer an available local officer.
+        if (pc_police::ready && (model<308 || model>=310)) return pc_police::Skin;
+    }
+    return !loaded ? -1 : types[id%loaded];
 }
 
 int chooseSkin() {
@@ -525,6 +975,169 @@ bool drawDriver(int id,const unsigned char light[3]) {
     return true;
 }
 
+static Ped* resident(int h) {
+    return h>=2 && h<=Capacity+1 && people[h-2].state.model ? &people[h-2] : nullptr;
+}
+scm::Combat* combatRules(int h) {
+    auto* p=resident(h);
+    return p ? &p->combat : nullptr;
+}
+void duck(int h,bool on) {
+    if (auto* p=resident(h)) {
+        p->duck=p->state.duck=on && !p->combat.noDuck && !p->state.car;
+        if (!on) p->cover={};
+    }
+}
+void cancel(int h) {
+    if (auto* p=resident(h)) {
+        if (p->entry.car && p->state.car) {
+            p->state.motion=Seated;
+            animate(p->type,Seated,p->player,true);
+        }
+        if (p->entry.frame && p->command!=0x0676) pc_car::setDoor(pc_car::cars[p->entry.car-1],entryDoor(p->entry.seat),0);
+        p->entry={};
+        p->aim={};
+        p->command=p->remaining=p->enemy=p->response=p->combatTicks=0;
+        p->state.aiming=false;
+        p->state.duck=p->duck;
+        p->cover={};
+    }
+}
+void order(int h,int op,const scm::AimOrder& q) {
+    auto* p=resident(h);
+    if (!p || !p->state.health || q.actor==h || (op==0x0713)!=(p->state.car!=0)) return;
+    if (op!=0x0713 && op!=0x074D && op!=0x0635 && op!=0x0668 &&
+        op!=0x0634 && op!=0x07A5 && op!=0x0672 && op!=0x0667) return;
+    stopPair(*p);
+    cancel(h);
+    p->command=op;
+    p->aim=q;
+    p->firstBurst=true;
+    p->remaining=q.ms<0 ? -1 : int((int64_t(q.ms)*60+999)/1000);
+}
+bool ordered(int h,int op) {
+    auto* p=resident(h);
+    return p && p->command==op;
+}
+int occupant(int car,int seat) {
+    if (car<=0) return 0;
+    for (auto& p:people) if (p.state.car==car && p.state.seat==seat) return int(&p-people)+2;
+    return 0;
+}
+// SCM seat -1 means "any passenger" on input. Internally -1 is the driver.
+bool reserved(int car,int seat,int except) {
+    if (car<1 || car>pc_car::Capacity || seat< -1 || seat>=3) return true;
+    auto& c=pc_car::cars[car-1];
+    if (!c.exists || !c.health) return true;
+    if (seat<0 && (pc_police::driver(car) || c.traffic)) return true;
+    if (except!=1 && (c.occupied || c.stage!=pc_car::Stage::Free) && int(c.doorSeat)==seat+1) return true;
+    if (except!=1 && c.shuffleTicks && int(c.doorSeat)==seat) return true;
+    for (auto& q:people) if (int(&q-people)+2!=except &&
+        ((q.state.car==car && q.state.seat==seat) || (q.entry.car==car && q.entry.seat==seat))) return true;
+    return false;
+}
+void leaveSeat(int h) {
+    auto* p=resident(h);
+    if (!p || !p->state.car) return;
+    cancel(h);
+    p->entry={p->state.car,p->state.seat,0};
+    p->command=0x05CD;
+    p->remaining=-1;
+}
+void shuffle(int h,int seat) {
+    auto* p=resident(h);
+    if (!p || !p->state.car || reserved(p->state.car,seat,h)) return;
+    cancel(h);
+    p->entry={p->state.car,seat,0};
+    p->command=0x0676;
+    p->remaining=-1;
+}
+void enterPassenger(int h,int car,int timeout,int seat) {
+    auto* p=resident(h);
+    if (!p || !p->state.health || p->state.car || car<1 || car>pc_car::Capacity || seat>=3) return;
+    if (seat< -2) return;
+    for (int i=seat==-2 ? -1 : 0;i<(seat==-2 ? 0 : 3);i++) {
+        if ((seat>=0 && seat!=i) || reserved(car,i,h)) continue;
+        stopPair(*p);
+        cancel(h);
+        p->entry={car,i,0};
+        p->command=i<0 ? 0x05CB : 0x05CA;
+        p->remaining=timeout<0 ? -1 : int((int64_t(timeout)*60+999)/1000);
+        return;
+    }
+}
+void board(int h,int car,int seat) {
+    auto* p=resident(h);
+    if (!p || !p->state.health || car<1 || car>pc_car::Capacity || seat>=3) return;
+    auto& c=pc_car::cars[car-1];
+    if (!c.exists || !c.health) return;
+    if (seat==-1) {
+        for (int i=0;i<3;i++) if (!reserved(car,i,h)) { seat=i; break; }
+        if (seat<0) return;
+    } else if (seat==-2) seat=-1;
+    if (reserved(car,seat,h)) return;
+    stopPair(*p);
+    cancel(h);
+    auto& s=p->state;
+    p->riding=false;
+    s.car=car; s.seat=seat; s.motion=Seated;
+    s.duck=p->duck=false;
+    followSeat(s);
+    animate(p->type,Seated,p->player,true);
+}
+void dismount(int h) {
+    auto* p=resident(h);
+    if (!p || !p->state.car) return;
+    auto& s=p->state;
+    auto& c=pc_car::cars[s.car-1];
+    if (c.exists) {
+        float side=(s.seat==-1 || s.seat==1) ? -1.6f : 1.6f;
+        s.x=c.x+side*cosf(c.heading); s.y=c.y+side*sinf(c.heading);
+        ground(s,c.z);
+    }
+    p->riding=false;
+    s.car=0; s.seat=-1;
+    cancel(h);
+    s.motion=Idle; p->timer=15;
+    animate(p->type,Idle,p->player,true);
+}
+void clearPassengers(int car) {
+    for (int i=-1;i<3;i++) if (int h=occupant(car,i)) dismount(h);
+    for (auto& p:people) {
+        if (p.cover.car==car) p.cover={};
+        if (p.entry.car==car || (p.command && p.aim.car==car)) cancel(int(&p-people)+2);
+    }
+}
+void drawPassengers(int car,const unsigned char light[3]) {
+    for (auto& p:people) if (p.state.car==car) {
+        auto& c=pc_car::cars[car-1];
+        float x,y,z;
+        seatPosition(c,p.state.seat,x,y,z);
+        if (p.command==0x0676) x*=1-p.entry.frame/18.f;
+        if (p.command==0x05CD) {
+            const float side=x<0 ? -1.f : 1.f;
+            x+=(side*1.6f-x)*fminf(1,fmaxf(0,(p.entry.frame-12)/36.f));
+        }
+        glPushMatrix();
+        glTranslatef(x,y,z);
+        if (p.state.aiming) glRotatef((p.state.heading-c.heading)*57.29578f,0,0,1);
+        render(p.type,p.state,p.player,light);
+        glPopMatrix();
+    }
+}
+void forget(int h) {
+    pc_scm::releaseActor(h);
+    cancel(h);
+    for (auto& p:people) if (p.command && !p.entry.car && p.aim.actor==h) cancel(int(&p-people)+2);
+    for (auto& p:people) if (p.enemy==h) {
+        p.enemy=0;
+        p.combatTicks=0;
+        p.state.aiming=false;
+    }
+    pc_scm::runtime().damage.remove(scm::Parent::Char,h);
+    pc_radar::forgetChar(h);
+}
+
 void pullDriver(int id,float x,float y,float z,float heading) {
     if (!loaded) return;
     // Return the driver to the nearest usable footpath after recovery.
@@ -548,7 +1161,7 @@ void pullDriver(int id,float x,float y,float z,float heading) {
     }
     if (!slot) return;
     if (slot->state.model) {
-        pc_radar::forgetChar(int(slot-people)+2);
+        forget(int(slot-people)+2);
         stopPair(*slot);
     }
     auto& p=*slot;
@@ -572,6 +1185,7 @@ static State* findState(int h) {
 }
 
 const State* lookup(int h) { return findState(h); }
+State* scriptActor(int h) { return findState(h); }
 
 int actorType(int h) {
     if (h==1) return 0;
@@ -581,15 +1195,57 @@ int actorType(int h) {
     return p.gang>=0 ? 7+p.gang : !strcmp(defs[p.type].type,"CIVFEMALE") ? 5 : 4;
 }
 
-void alertGang(int h) {
-    if (h<2 || h>Capacity+1 || pc_scm::rules().ignoresPlayer(false)) return;
+void changeAttitude(int h,int value,int to,bool clear) {
+    if (h<2 || h>Capacity+1 || !lookup(h)) return;
+    auto& p=people[h-2];
+    if (pc_scm::runtime().relationships().changeActor(p.attitudes,actorType(h),to,value,clear))
+        p.scanDelay=0;
+}
+
+void attack(int h,int enemy,bool passive) {
+    if (h==enemy || h<2 || h>Capacity+1 || !lookup(h) || !lookup(h)->health) return;
+    float x,y,z;
+    int car=targetCar(enemy);
+    if (!car && !opponent(enemy,x,y,z)) return;
+    auto& p=people[h-2];
+    if (p.state.car || car) {
+        if ((car && car==p.state.car) || !p.state.weapons.ammo(p.state.weapons.selected)) return;
+        scm::AimOrder q{};
+        q.actor=enemy;
+        q.ms=p.state.car ? 3000 : 5000;
+        q.fire=true;
+        q.radius=20;
+        q.mode=55;
+        q.driveStyle=8;
+        q.rightSeat=p.state.seat!=1;
+        order(h,p.state.car ? 0x0713 : 0x0672,q);
+        return;
+    }
+    stopPair(p);
+    cancel(h);
+    p.cover={};
+    p.search=0;
+    p.enemy=enemy;
+    p.passive=passive;
+    p.response=-1;
+    p.combatTicks=12*60;
+    p.swingDelay=0;
+}
+
+void alertGang(int h,int enemy) {
+    if (h<2 || h>Capacity+1) return;
     auto& victim=people[h-2];
-    if (victim.gang<0) return;
+    float x,y,z;
+    if (victim.gang<0 || actorType(enemy)==7+victim.gang) return;
+    if (int car=targetCar(enemy)) {
+        const auto& c=pc_car::cars[car-1];
+        x=c.x; y=c.y; z=c.z;
+    } else if (!opponent(enemy,x,y,z)) return;
     for (auto& ally:people) {
-        if (&ally==&victim || ally.gang!=victim.gang || !ally.state.health || ally.response) continue;
+        if (&ally==&victim || ally.gang!=victim.gang || !ally.state.health || ally.response || ally.command) continue;
         auto& s=ally.state;
-        if (hypotf(s.x-victim.state.x,s.y-victim.state.y)>12 || !clearPath(s)) continue;
-        respond(int(&ally-people)+2,true,0);
+        if (hypotf(s.x-victim.state.x,s.y-victim.state.y)>12 || !visible(s,x,y,z)) continue;
+        attack(int(&ally-people)+2,enemy);
     }
 }
 
@@ -598,7 +1254,7 @@ int target(float heading,float range) {
     const float fx=-sinf(heading),fy=cosf(heading);
     for (int i=0;i<Capacity+pc_police::Capacity;i++) {
         const auto& s=i>=Capacity ? pc_police::patrols[i-Capacity].cop : people[i].state;
-        if (!s.model || !s.health || s.motion==Seated || s.motion==Pulled || s.motion==Rise) continue;
+        if (!s.model || !s.health || (s.rules&scm::EntityRules::NoTarget) || s.motion==Seated || s.motion==Pulled || s.motion==Rise) continue;
         float dx=s.x-player::g.x,dy=s.y-player::g.y,d=hypotf(dx,dy);
         if (d>=range || dx*fx+dy*fy<.6f*d || !clearPath(s)) continue;
         best=i+2;
@@ -638,6 +1294,8 @@ void setMaxHealth(int h,int hp) {
 void setHealth(int h,int hp) {
     auto* state=findState(h);
     if (!state) return;
+    if (hp<state->health && state->car) dismount(h);
+    if (hp<=0 && state->health>0) pc_weapons::drop(*state);
     if (state->maxHealth && hp>state->maxHealth) hp=state->maxHealth;
     if (auto* patrol=pc_police::officer(h)) {
         if (hp>=state->health && state->health) state->health=hp;
@@ -656,6 +1314,8 @@ void setHealth(int h,int hp) {
     if (!s.health) s.cash=0;
     s.heading=atan2f(s.x-player::g.x,player::g.y-s.y);
     s.speed=0;
+    p.cover={}; s.duck=s.aiming=false;
+    if (!s.health || p.entry.car) cancel(h);
     s.motion=s.health ? Hurt : Down;
     p.timer=s.health ? 17 : 0;
     p.response=0;
@@ -663,20 +1323,22 @@ void setHealth(int h,int hp) {
 }
 
 void respond(int h,bool fight,int ms) {
+    if (fight) return attack(h,1);
     if (pc_police::officer(h)) return;
     auto* state=lookup(h);
     if (!state || !state->health) return;
     auto& p=people[h-2];
     stopPair(p);
-    p.response=fight ? -1 : int(fminf(600,ms*.06f));
-    p.combatTicks=fight ? 12*60 : 0;
+    cancel(h);
+    p.response=int(fminf(600,ms*.06f));
+    p.combatTicks=0;
     p.swingDelay=0;
 }
 
 void separate(float& x,float& y,float z) {
     for (auto& p:people) {
         auto& s=p.state;
-        if (!s.model || !s.health || s.motion==Pulled || fabsf(s.z-z)>1.5f) continue;
+        if (!s.model || !s.health || s.car || s.motion==Pulled || fabsf(s.z-z)>1.5f) continue;
         float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
         if (d>0 && d<.65f) { x=s.x+dx*.65f/d; y=s.y+dy*.65f/d; }
     }
@@ -690,7 +1352,7 @@ void tick(bool lowEnd) {
         if (p.state.model) {
             float d=distance(p.state.x,p.state.y);
             if ((!p.state.health && p.timer>=600) || d>90 || (count>=limit && d>16)) {
-                pc_radar::forgetChar(i+2);
+                forget(i+2);
                 stopPair(p);
                 p={};
             }

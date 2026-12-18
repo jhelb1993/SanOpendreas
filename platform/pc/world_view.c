@@ -1,9 +1,14 @@
+#include "platform/pc/online_world.h"
 #include "platform/pc/world_view.h"
 #include "platform/pc/game_state_bridge.h"
 #include "engine/world_memory.h"
 #ifndef _WIN32
 #include "platform/pc/assets/lowend.h"
 #include "platform/pc/hud.h"
+#include "platform/pc/multiplayer.h"
+#include "platform/pc/mp_projection.h"
+#include "platform/pc/atmosphere.h"
+#include "platform/pc/gameplay.h"
 void pc_draw_signal(int id,const float* matrix);
 int pc_prop_pose(const ipl_instance* in,float* pose);
 #endif
@@ -40,6 +45,9 @@ int pc_world_open(pc_world_view *view, const char *source) {
         parent->switch_distance = fmaxf(parent->switch_distance, fmaxf(110.f, object->draw_distance));
     }
     pc_water_open(&view->world.files);
+#ifndef _WIN32
+    pc_sky_open(&view->world.files);
+#endif
     pc_world_set_low_end(view, 0);
     view->x = 2495.0f;
     view->y = -1664.0f;
@@ -73,7 +81,7 @@ void pc_world_set_low_end(pc_world_view *view, int enabled) {
 #ifndef _WIN32
         // Keep the stream open for already initialized collision records.
         if (enabled && !view->packed) {
-            const char *path=getenv("GTASADS_PC_PACK");
+            const char *path=getenv("SANOPENDREAS_PC_PACK");
             view->packed=pc_pack_open(&view->world.files,path ? path : PC_PACK_PATH);
             fprintf(stderr,"Low-End assets: %s\n",view->packed ? "packed" : "original fallback");
         }
@@ -89,6 +97,7 @@ void pc_world_set_low_end(pc_world_view *view, int enabled) {
 void pc_world_close(pc_world_view *view) {
     trim_cache(view, 0, 0);
 #ifndef _WIN32
+    pc_sky_close();
     pc_pack_close();
 #endif
     pc_water_close();
@@ -97,23 +106,7 @@ void pc_world_close(pc_world_view *view) {
     original_world_close(&view->world);
 }
 
-void pc_world_move(pc_world_view *view, float world_x, float world_y, float turn,
-                   float look, float vertical, float dt) {
-    if (dt > 0.1f) dt = 0.1f;
-    view->yaw += turn * dt;
-    view->pitch += look * dt;
-    if (view->pitch > 1.45f) view->pitch = 1.45f;
-    if (view->pitch < -1.45f) view->pitch = -1.45f;
-    view->x += world_x * dt;
-    view->y += world_y * dt;
-    view->z += vertical * dt;
-    if (view->z < 1.0f) view->z = 1.0f;
-    view->clock_fraction += dt;
-    while (view->clock_fraction >= 1.0f) {
-        view->clock_fraction -= 1.0f;
-        sa_clock_next_minute(&view->clock);
-    }
-}
+
 
 #ifndef _WIN32
 static int valid_mesh(const uint8_t *p, size_t bytes) {
@@ -128,7 +121,7 @@ static int valid_mesh(const uint8_t *p, size_t bytes) {
             if ((size_t)(end-p)<sizeof(pc_batch)) return 0;
             const pc_batch *b=(const pc_batch *)p;
             p+=sizeof *b;
-            if (b->texture[127] || b->count%3 || b->count>(size_t)(end-p)/2) return 0;
+            if (b->texture[sizeof b->texture-1] || b->count%3 || b->count>(size_t)(end-p)/2) return 0;
             const uint16_t *indices=(const uint16_t *)p;
             for (unsigned i=0;i<b->count;i++) if (indices[i]>=g->vertices) return 0;
             size_t span=(b->count*2+3)&~3u;
@@ -263,8 +256,15 @@ static void instance_matrix(const ipl_instance *instance, GLfloat m[16]) {
 }
 
 #ifndef _WIN32
+static unsigned replacement(pc_world_view* view,const mp_material* mat,unsigned fallback) {
+    if (!mat) return fallback;
+    if (mat->kind==2) return mp_text_texture(mat);
+    if (mat->model==65535 || !*mat->texture) return fallback;
+    unsigned id=texture_for(view,mat->txd,mat->texture);
+    return id ? id : fallback;
+}
 static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
-                        const ide_object *object, const uint8_t light[3]) {
+                        const ide_object *object, const uint8_t light[3],const mp_placement* online) {
     const uint8_t *p=slot->packed, *end=p+slot->packed_size;
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -278,11 +278,15 @@ static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
             const pc_batch *b=(const pc_batch *)p;
             p+=sizeof *b;
             unsigned texture=*b->texture ? texture_for(view,object->txd,b->texture) : 0;
+            const mp_material* mat=online && b->material<16 ? online->materials[b->material] : NULL;
+            texture=replacement(view,mat,texture);
+            uint8_t rgba[4];
+            const uint8_t* c=mp_tint(mat,b->color,rgba);
             if (texture) {
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D,texture);
             } else glDisable(GL_TEXTURE_2D);
-            glColor3ub(b->color[0]*light[0]/255,b->color[1]*light[1]/255,b->color[2]*light[2]/255);
+            glColor4ub(c[0]*light[0]/255,c[1]*light[1]/255,c[2]*light[2]/255,mat && mat->color ? c[3] : 255);
             glDrawElements(GL_TRIANGLES,b->count,GL_UNSIGNED_SHORT,p);
             p+=(b->count*2+3)&~3u;
         }
@@ -293,7 +297,7 @@ static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
 #endif
 
 static void draw_model(pc_world_view *view, const dff_model *model,
-                       const ide_object *object, const uint8_t light[3]) {
+                       const ide_object *object, const uint8_t light[3],const mp_placement* online) {
     for (uint32_t g = 0; g < model->geometry_count; g++) {
         const dff_geometry *geometry = &model->geometries[g];
         if (!geometry->vertices || !geometry->triangles) continue;
@@ -304,8 +308,13 @@ static void draw_model(pc_world_view *view, const dff_model *model,
                 const dff_material *material = &geometry->materials[m];
                 if (*material->texture && geometry->uvs)
                     texture = texture_for(view, object->txd, material->texture);
-                glColor3ub(material->rgba[0] * light[0] / 255, material->rgba[1] * light[1] / 255,
-                           material->rgba[2] * light[2] / 255);
+                const mp_material* mat=online && m<16 ? online->materials[m] : NULL;
+#ifndef _WIN32
+                texture=replacement(view,mat,texture);
+#endif
+                uint8_t rgba[4];
+                const uint8_t* c=mp_tint(mat,material->rgba,rgba);
+                glColor4ub(c[0]*light[0]/255,c[1]*light[1]/255,c[2]*light[2]/255,mat && mat->color ? c[3] : 255);
             } else {
                 unsigned tint = (unsigned)object->id * 2654435761u;
                 glColor3ub((GLubyte)(130 + (tint & 31)),
@@ -337,48 +346,28 @@ static void draw_model(pc_world_view *view, const dff_model *model,
     }
 }
 
-void pc_world_draw(pc_world_view *view, int width, int height) {
-    if (width < 1 || height < 1) return;
-    glViewport(0, 0, width, height);
-    pc_environment env;
-    pc_environment_update(&view->clock, view->clock_fraction, view->x, view->y, view->z,
-                          view->view_range, &env);
-    const GLfloat fog[4] = {env.horizon[0]/255.f, env.horizon[1]/255.f, env.horizon[2]/255.f, 1};
-    glClearColor(fog[0], fog[1], fog[2], 1);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    glDisable(GL_TEXTURE_2D);
-    glDisable(GL_DEPTH_TEST);
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    const float horizon = fmaxf(-2.f, tanf(view->pitch) / .7f);
-    glBegin(GL_QUADS);
-    glColor3ubv(env.horizon);
-    glVertex2f(-1,horizon); glVertex2f(1,horizon);
-    glColor3ubv(env.top);
-    glVertex2f(1,horizon+1); glVertex2f(-1,horizon+1);
-    glVertex2f(-1,horizon+1); glVertex2f(1,horizon+1);
-    glVertex2f(1,horizon+3); glVertex2f(-1,horizon+3);
-    glEnd();
-    glEnable(GL_DEPTH_TEST);
-    glEnable(GL_FOG);
-    glFogi(GL_FOG_MODE, GL_LINEAR);
-    glFogf(GL_FOG_START, env.fog_start);
-    glFogf(GL_FOG_END, env.fog_end);
-    glFogfv(GL_FOG_COLOR, fog);
-    glMatrixMode(GL_PROJECTION);
-    glLoadIdentity();
-    const double aspect = (double)width / height;
-    view->aspect = (float)aspect;
-    glFrustum(-0.07 * aspect, 0.07 * aspect, -0.07, 0.07, 0.1, view->view_range + 50.0);
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    glRotatef(view->pitch * (180.0f / PC_PI), 1, 0, 0);
-    glRotatef(view->yaw * (180.0f / PC_PI), 0, 1, 0);
-    glTranslatef(-view->x, -view->z, view->y);
-    view->frame++;
-    view->mesh_reads = 0;
+static void draw_map(pc_world_view *view, const unsigned char light[3]) {
+#ifndef _WIN32
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, .45f);
+    int count=0;
+    const mp_placement* objects=mp_placements(&count);
+    for (int i=0;i<count;i++) {
+        const mp_placement* p=objects+i;
+        const float* m=p->matrix;
+        float x=m[12]-view->x,y=-m[14]-view->y,z=m[13]-view->z;
+        float range=fminf(view->view_range,p->distance);
+        if (x*x+y*y+z*z>range*range) continue;
+        const ide_object *obj=original_world_model(&view->world,p->model);
+        pc_model_slot* slot=obj ? mesh_for(view,obj) : NULL;
+        if (!slot) continue;
+        glPushMatrix();
+        glMultMatrixf(m);
+        if (slot->packed) draw_packed(view,slot,obj,light,p);
+        else draw_model(view,&slot->mesh,obj,light,p);
+        glPopMatrix();
+    }
+#endif
     // Resolve detailed meshes before their parent. Cache entries touched
     // this frame cannot be evicted until the following frame.
     for (size_t i = 0; i < view->world.instance_count; ++i) {
@@ -404,6 +393,13 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
             const float d2 = dx * dx + dy * dy;
             if (d2 > view->view_range * view->view_range || (pass < 2 && (d2 >= 110.f * 110.f) != pass)) continue;
             if (parent && parent->object && d2 > parent->switch_distance * parent->switch_distance) continue;
+#ifndef _WIN32
+            const double* pos=instance->transform;
+            if (mp_removed(instance->model,pos[0],pos[1],pos[2])) {
+                if (parent) parent->covered=1;
+                continue;
+            }
+#endif
             item->slot = mesh_for(view, object);
             if (parent) {
                 if (item->slot) parent->covered = 1;
@@ -435,10 +431,10 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
 #endif
         glMultMatrixf(m);
 #ifndef _WIN32
-        if (item->slot->packed) draw_packed(view,item->slot,item->object,env.light);
+        if (item->slot->packed) draw_packed(view,item->slot,item->object,light,NULL);
         else
 #endif
-        draw_model(view, &item->slot->mesh, item->object, env.light);
+        draw_model(view, &item->slot->mesh, item->object, light,NULL);
 #ifndef _WIN32
         if (!fallen && instance->model>=1283 && instance->model<=1352)
             pc_draw_signal(instance->model,m);
@@ -446,13 +442,85 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
         glPopMatrix();
     }
     glDisable(GL_ALPHA_TEST);
-    if (view->draw_vehicle) view->draw_vehicle(env.light);
-    if (view->draw_peds) view->draw_peds(env.light);
-    if (view->draw_actor) view->draw_actor(env.light);
+}
+
+void pc_world_draw(pc_world_view *view, int width, int height) {
+    if (width < 1 || height < 1) return;
+    glViewport(0, 0, width, height);
+    int connecting=0;
+#ifndef _WIN32
+    mp_camera saved;
+    connecting=mp_connect_view(view,&saved);
+    const int fixed=!connecting && mp_fixed_view(view,&saved);
+#endif
+    pc_environment env;
+    pc_environment_update(&view->clock, view->clock_fraction, view->x, view->y, view->z,
+                          view->view_range, &env);
+    const GLfloat fog[4] = {env.horizon[0]/255.f, env.horizon[1]/255.f, env.horizon[2]/255.f, 1};
+    glClearColor(fog[0], fog[1], fog[2], 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_DEPTH_TEST);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    float halfHeight=.7f;
+#ifndef _WIN32
+    if (fixed) halfHeight=MP_FIXED_HALF_HEIGHT;
+    else halfHeight/=pc_weapon_zoom();
+#endif
+    float yaw=view->yaw,pitch=view->pitch;
+#ifndef _WIN32
+    if (!fixed) mp_camera_sway(&yaw,&pitch);
+#endif
+    const float horizon = fmaxf(-2.f, tanf(pitch) / halfHeight);
+    glBegin(GL_QUADS);
+    glColor3ubv(env.horizon);
+    glVertex2f(-1,horizon); glVertex2f(1,horizon);
+    glColor3ubv(env.top);
+    glVertex2f(1,horizon+1); glVertex2f(-1,horizon+1);
+    glVertex2f(-1,horizon+1); glVertex2f(1,horizon+1);
+    glVertex2f(1,horizon+3); glVertex2f(-1,horizon+3);
+    glEnd();
+#ifndef _WIN32
+    pc_sky_draw(yaw,pitch,halfHeight,(float)width/height,view->low_end);
+#endif
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_FOG);
+    glFogi(GL_FOG_MODE, GL_LINEAR);
+    glFogf(GL_FOG_START, env.fog_start);
+    glFogf(GL_FOG_END, env.fog_end);
+    glFogfv(GL_FOG_COLOR, fog);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    const double aspect = (double)width / height;
+    view->aspect = (float)aspect;
+    const double top=.1*halfHeight;
+    glFrustum(-top * aspect, top * aspect, -top, top, 0.1, view->view_range + 50.0);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glRotatef(pitch * (180.0f / PC_PI), 1, 0, 0);
+    glRotatef(yaw * (180.0f / PC_PI), 0, 1, 0);
+    glTranslatef(-view->x, -view->z, view->y);
+    view->frame++;
+    view->mesh_reads = 0;
+    if (view->draw_map) view->draw_map(env.light);
+    else draw_map(view,env.light);
+    if (!connecting) {
+        if (view->draw_vehicle) view->draw_vehicle(env.light);
+        if (view->draw_peds) view->draw_peds(env.light);
+        if (view->draw_actor) view->draw_actor(env.light);
+    }
     pc_water_draw(view);
 #ifndef _WIN32
-    if (view->draw_vehicle) pc_draw_world_blips(view);
+    if (connecting) mp_draw_class(env.light);
+    else if (view->draw_vehicle) pc_draw_world_blips(view);
+    if (connecting || fixed) mp_restore_view(view,&saved);
 #endif
     glDisable(GL_FOG);
     glDisable(GL_DEPTH_TEST);
+#ifndef _WIN32
+    pc_weather_overlay(yaw,(float)width/height,view->low_end);
+#endif
 }

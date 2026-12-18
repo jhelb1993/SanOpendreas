@@ -5,10 +5,15 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import test from 'node:test';
 import {packageOriginal} from '../../web/package_original.mjs';
-import {requiredFiles} from '../../web/folder.mjs';
+import {checkGameVersion, requiredFiles} from '../../web/folder.mjs';
 import {ZipWriter} from '../../web/zip.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
+const scripts = [['data/script/main.scm', 3079599], ['data/script/script.img', 581632]];
+async function addScripts(game) {
+    await mkdir(join(game, 'data/script'), {recursive: true});
+    for (const [path, size] of scripts) await writeFile(join(game, path), Buffer.alloc(size));
+}
 
 test('native target profiles match the browser selector', async t => {
     const build = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile', 'build/harness'],
@@ -18,7 +23,7 @@ test('native target profiles match the browser selector', async t => {
     const list = spawnSync(join(root, 'build/harness'), ['list'],
         {cwd: root, encoding: 'utf8'});
     assert.equal(list.status, 0, list.stderr);
-    assert.match(list.stdout, /linux: platform=pc variant=linux artifact=gtasa assets=original/);
+    assert.match(list.stdout, /linux: platform=pc variant=linux artifact=sanopendreas assets=original/);
     const generated = join(await mkdtemp(join(tmpdir(), 'profiles-')), 'profiles.json');
     const run = spawnSync(join(root, 'build/harness'), ['export-web', generated],
         {cwd: root, encoding: 'utf8'});
@@ -56,12 +61,12 @@ test('future console profile is recognized but not exposed before its backend ex
     await mkdir(join(temp, 'profiles'));
     await writeFile(join(temp, 'profiles/targets.txt'), 'psp\n');
     await writeFile(join(temp, 'profiles/psp.conf'),
-        'platform=psp\nvariant=psp\nartifact=gtasa.pbp\nassets=convert\n' +
+        'platform=psp\nvariant=psp\nartifact=sanopendreas.pbp\nassets=convert\n' +
         'asset_rules=profiles/psp_assets.toml\npackage=none\n');
     const list = spawnSync(join(root, 'build/harness'), ['list'],
         {cwd: temp, encoding: 'utf8'});
     assert.equal(list.status, 0, list.stderr);
-    assert.match(list.stdout, /psp: platform=psp variant=psp artifact=gtasa.pbp/);
+    assert.match(list.stdout, /psp: platform=psp variant=psp artifact=sanopendreas.pbp/);
     const artifact = spawnSync(join(root, 'build/harness'), ['build', 'psp'],
         {cwd: temp, encoding: 'utf8'});
     assert.notEqual(artifact.status, 0);
@@ -79,6 +84,7 @@ test('DS build passes isolated asset and ROM paths to Make', async t => {
     const game = join(temp, 'original game');
     await mkdir(join(game, 'models'), {recursive: true});
     await writeFile(join(game, 'models/gta3.img'), 'test');
+    await addScripts(game);
     const bin = join(temp, 'bin');
     await mkdir(bin);
     const mock = join(bin, 'make');
@@ -93,10 +99,10 @@ test('DS build passes isolated asset and ROM paths to Make', async t => {
     }
     const calls = (await readFile(log, 'utf8')).trim().split('\n');
     assert.deepEqual(calls, [
-        `SOURCE=${game} ASSET_OUT=build/nds/gtasads assets`,
-        'ASSETS=0 ROM_OUT=build/nds/gtasads.nds build-sd-ds',
-        `SOURCE=${game} ASSET_OUT=build/dsi/gtasads assets`,
-        'ASSETS=0 ROM_OUT=build/dsi/gtasads.dsi build-sd-dsi'
+        `SOURCE=${game} ASSET_OUT=build/nds/sanopendreas assets`,
+        'ASSETS=0 ROM_OUT=build/nds/sanopendreas.nds build-sd-ds',
+        `SOURCE=${game} ASSET_OUT=build/dsi/sanopendreas assets`,
+        'ASSETS=0 ROM_OUT=build/dsi/sanopendreas.dsi build-sd-dsi'
     ]);
 });
 
@@ -104,6 +110,7 @@ test('PC builds invoke the native backends without copying game assets', async t
     if (process.platform === 'win32') return t.skip('POSIX Make shim');
     const temp = await mkdtemp(join(tmpdir(), 'pc-build-layout-'));
     const game = join(temp, 'original game');
+    await addScripts(game);
     for (const path of ['models/gta3.img', 'models/gta_int.img',
         'anim/anim.img', 'data/gta.dat', 'text/american.gxt']) {
         const full = join(game, path);
@@ -132,11 +139,31 @@ test('PC builds invoke the native backends without copying game assets', async t
         `-j4 -f platform/pc/Makefile ${target}\n`).join('') + convert);
 });
 
+test('only the PC 1.0 script layout passes browser and native preflight', async () => {
+    const game = await mkdtemp(join(tmpdir(), 'sa-layout-'));
+    const files = new Map(scripts.map(([name, size]) => [name, {size}]));
+    checkGameVersion(files);
+    await mkdir(join(game, 'models'));
+    await writeFile(join(game, 'models/gta3.img'), 'fixture');
+    for (const [name, size] of scripts) {
+        await addScripts(game);
+        files.set(name, {size: size + 1});
+        assert.throws(() => checkGameVersion(files), /PC 1\.0/);
+        files.set(name, {size});
+        await writeFile(join(game, name), 'wrong layout');
+        const run = spawnSync(join(root, 'build/harness'), ['assets', 'nds', '--source', game],
+            {cwd: root, encoding: 'utf8'});
+        assert.equal(run.status, 1);
+        assert.match(run.stderr, /PC 1\.0/);
+    }
+});
+
 test('PC packaging keeps original bytes and produces a readable ZIP64 archive', async t => {
     const files = [];
     for (const path of requiredFiles) {
         files.push({path, file: new Blob([path])});
     }
+    for (const [path, size] of scripts) files.push({path, file: new Blob([Buffer.alloc(size)])});
     const sink = [];
     await packageOriginal({target: 'linux', files, destination: {
         write: async bytes => sink.push(Buffer.from(bytes)), close: async () => {}

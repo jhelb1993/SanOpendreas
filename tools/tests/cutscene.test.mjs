@@ -32,7 +32,7 @@ function archive(entries) {
 test('sync extracts selected entries from case-insensitive cutscene IMGs', {
     skip: !wasm
 }, async () => {
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-cutscene-sync-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-cutscene-sync-test-'));
     const source = join(work, 'source'), output = join(work, 'game');
     await mkdir(join(source, 'ANIM'), {recursive: true});
     await mkdir(join(source, 'MODELS'), {recursive: true});

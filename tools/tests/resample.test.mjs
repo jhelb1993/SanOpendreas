@@ -37,7 +37,7 @@ function convert(module, samples, source, target) {
 test('native and WASM resamplers agree across rates and boundaries', {
     skip: !existsSync(join(root, 'web/assets.mjs'))
 }, async t => {
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-resample-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-resample-test-'));
     const native = join(work, 'resample');
     const compile = spawnSync('cc', ['-std=c11', '-O2', '-Wall',
         '-Wextra', '-Werror', join(root, 'tools/tests/portable_resample_cli.c'),

@@ -389,7 +389,7 @@ void init() {
 	const int loadIdx = s_pendingLoadSlot >= 1 && s_pendingLoadSlot <= save::MAX_SLOTS ? s_pendingLoadSlot : 0;
 	s_pendingLoadSlot = -1;
 	const save::ReadStatus status = save::read(progress, loadIdx);
-#if defined(GTASADS_QUICKTEST) && !defined(GTASADS_SCMLOADTEST)
+#if defined(SANOPENDREAS_QUICKTEST) && !defined(SANOPENDREAS_SCMLOADTEST)
 	const bool applyPos = false;
 #else
 	const bool applyPos = true;
@@ -407,12 +407,12 @@ void init() {
 		s_newGame = true;
 		scm_host::vm().restoreStyles(0,0,0);
 		player::g.money = 350;
-#ifndef GTASADS_QUICKTEST
+#ifndef SANOPENDREAS_QUICKTEST
 		player::teleport(2239.367f, -1261.939f, 23.9f, 4.76f);
 		player::setClock(6, 30);
 #endif
 	}
-#if defined(GTASADS_DEBUG) && (defined(GTASADS_CUTSKIPTEST) || defined(GTASADS_CUTTEST))
+#if defined(SANOPENDREAS_DEBUG) && (defined(SANOPENDREAS_CUTSKIPTEST) || defined(SANOPENDREAS_CUTTEST))
 	s_newGame = true;
 	player::teleport(2239.367f, -1261.939f, 23.9f, 4.76f);
 #endif

@@ -1,5 +1,5 @@
-#ifndef SAREWRITE_ORIGINAL_WORLD_H
-#define SAREWRITE_ORIGINAL_WORLD_H
+#ifndef SANOPENDREAS_ORIGINAL_WORLD_H
+#define SANOPENDREAS_ORIGINAL_WORLD_H
 
 #include "tools/portable/dff_mesh.h"
 #include "tools/portable/gamefiles.h"
@@ -29,6 +29,7 @@ typedef struct {
     size_t archive_count[2];
 } original_world;
 
+int original_world_load_archive(original_world *world, unsigned pack);
 int original_world_open(original_world *world, const char *directory);
 void original_world_close(original_world *world);
 const ide_object *original_world_model(const original_world *world, int32_t id);

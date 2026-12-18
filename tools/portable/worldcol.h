@@ -1,5 +1,5 @@
-#ifndef GTASADS_WORLDCOL_H
-#define GTASADS_WORLDCOL_H
+#ifndef SANOPENDREAS_WORLDCOL_H
+#define SANOPENDREAS_WORLDCOL_H
 
 #include <stddef.h>
 #include <stdint.h>

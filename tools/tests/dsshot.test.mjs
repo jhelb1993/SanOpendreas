@@ -7,7 +7,7 @@ import {inflateSync} from 'node:zlib';
 import {convertShot} from '../dsshot.mjs';
 
 test('DS screenshot converter preserves RGB15 and nearest-neighbor scaling', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'gtasads-dsshot-test-'));
+    const directory = await mkdtemp(join(tmpdir(), 'sanopendreas-dsshot-test-'));
     const source = join(directory, 'shot.dscr'), destination = join(directory, 'shot.png');
     const capture = Buffer.alloc(12);
     capture.write('DSCR');

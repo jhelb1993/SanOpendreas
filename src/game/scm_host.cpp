@@ -171,7 +171,7 @@ struct PoliceFlight {
 	scm::Searchlights::Light beam{};
 };
 static PoliceFlight s_air;
-#ifdef GTASADS_POLICEFLIGHTTEST
+#ifdef SANOPENDREAS_POLICEFLIGHTTEST
 int debugPoliceFlight(bool& light) {
 	light=s_air.beam.handle!=0;
 	return s_air.id;
@@ -5395,7 +5395,7 @@ public:
 	void clearScriptBanner() override { chud::clearScriptReward(); }
 	bool subtitlesOn() override { return FrontEndMenuManager.m_bShowSubtitles; }
 	int conversationAnswer() override {
-#ifdef GTASADS_SCMCHATTEST
+#ifdef SANOPENDREAS_SCMCHATTEST
 		static int frames;
 		if (++frames == 40) return scm::Conversation::hit(64, 125);
 #endif
@@ -5812,7 +5812,7 @@ void shutdown() {
 	s_vm.shutdown();
 }
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMEVENTTEST)
 unsigned debugDetention() {
 	const auto& g=player::g;
 	const int c=s_host.createChar(6,-1,g.x,g.y+1,g.z);
@@ -6010,7 +6010,7 @@ void addTrafficPassenger(int id,unsigned roll) {
 	p.gx=v->pos[0]; p.gy=v->pos[1];
 }
 
-#ifdef GTASADS_SCMSEATTEST
+#ifdef SANOPENDREAS_SCMSEATTEST
 void seatTest(unsigned frame) {
 	static int car,bike,checks,a,b,driver,cap,state,seats,started,guest,guestPed=-1;
 	if (frame==30) {
@@ -6972,14 +6972,14 @@ int taxiCustomer() {
 }
 
 scm::Host& host() { return s_host; }
-#ifdef GTASADS_SCMCHATTEST
+#ifdef SANOPENDREAS_SCMCHATTEST
 int activeSpeechBank() {
 	if (!s_host.voicePlaying(0)) return 0;
 	const auto* s = s_host.voices[0];
 	return s->started && s->channel >= 0 ? s->p.bank : 0;
 }
 #endif
-#ifdef GTASADS_RYDERTEST
+#ifdef SANOPENDREAS_RYDERTEST
 void passengerTrace(int handle, char* buf, int n) {
 	buf[0] = 0;
 	if (handle < 100 || !s_host.doesCharExist(handle)) return;

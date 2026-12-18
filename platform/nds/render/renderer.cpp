@@ -2,7 +2,7 @@
 
 #include <nds.h>
 #include <math.h>
-#ifdef GTASADS_SCMCAMTEST
+#ifdef SANOPENDREAS_SCMCAMTEST
 #include <stdio.h>
 #include "mem/mem.h"
 #endif
@@ -106,7 +106,7 @@ void init() {
 	glPolyFmt(POLY_ALPHA(31) | POLY_CULL_BACK);
 }
 
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 u32 skyUs, playerUs, reserveUs;
 #endif
 
@@ -257,10 +257,10 @@ void draw() {
 	if (inCutscene || sniperZoom) sight.tanX=tanHalfX=tanf(fovY*(3.14159265f/360.f))*(4.f/3.f);
 	if (rollDeg) trig::sincos(rollDeg*(3.14159265f/180.f),sight.sr,sight.cr);
 	const sky::View view{ angles, sight.eye[0], sight.eye[1], sight.eye[2], yaw, pitch };
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	const u32 skyStart = timing::ticks();
 #endif
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCAMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCAMTEST)
 	static int previous = 0;
 	const int phase = !scripted ? 0 : camera.remaining ? 4 : !camera.move.running() ? 3 :
 	                  camera.move.elapsed >= 600 ? 2 : 1;
@@ -273,7 +273,7 @@ void draw() {
 	}
 #endif
 	sky::draw(view, inCutscene || scripted, rules.nearClip);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	skyUs = timing::usSince(skyStart);
 #endif
 	const bool customProj = rules.nearClip != video::NEAR_PLANE || fovY != video::FOV_Y;
@@ -311,7 +311,7 @@ void draw() {
 	cameraTranslation(translation, -elx, -eyeH, ely);
 	glTranslatef32(translation[0], translation[1], translation[2]);
 
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	const u32 playerStart = timing::ticks();
 #endif
 	s32 attached[12];
@@ -319,7 +319,7 @@ void draw() {
 	else if (!rules.processWorld || rules.playerRemoved || rules.hidePlayer || photo || sniperZoom || player::hiddenInVehicle() || (!scripted && player::vehicleId() < 0 && dist < (world::area() ? 1.35f : 0.45f))) {}
 	else if (player::attachedMatrix(px, py, vz, attached)) cj::drawBasis(attached);
 	else cj::draw(0.0f, 0.0f, player::g.z - vz, player::g.heading);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	playerUs = timing::usSince(playerStart);
 #endif
 	// vehicles right after CJ (their own light0: the sun), then the map's budget
@@ -334,12 +334,12 @@ void draw() {
 		const u16 worldLight=RGB15(s_lr >> 3, s_lg >> 3, s_lb >> 3);
 		glLight(0, worldLight, 0, floattov10(-0.99f), 0);
 		const peds::View pedView = { px, py, vz, px + elx, py + ely, vz + eyeH, yaw, pitch };
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 		const u32 reserveStart = timing::ticks();
 #endif
 		peds::Visible visible;
 		const int pedReserve = peds::reservePolys(pedView, visible);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 		reserveUs = timing::usSince(reserveStart);
 #endif
 		if (world::area() == 2 && dbg::opts.world) drawBarberMirror(px, py, vz);

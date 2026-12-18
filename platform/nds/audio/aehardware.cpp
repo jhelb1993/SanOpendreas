@@ -4,7 +4,7 @@
 
 #include "assets/ds_formats.h"
 #include "platform/timing.h"
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 #include <stdio.h>
 #include <string.h>
 
@@ -110,7 +110,7 @@ uint32_t activeMask() {
 void setMasterVolume(unsigned v) { soundSetMasterVolume(v > 127 ? 127 : v); }
 uint32_t sfxMask() { return s_sfxMask; }
 
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 static int16_t* s_cap[2];
 static uint32_t s_capSamples, s_capHz, s_capEndVbl;
 static int16_t s_silence[16] __attribute__((aligned(4)));

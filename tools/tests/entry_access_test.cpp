@@ -1,4 +1,4 @@
-// g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -I. -Isrc tools/tests/entry_access_test.cpp src/game/entryexits.cpp -o /tmp/gtasands-entry-test
+// g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -I. -Isrc tools/tests/entry_access_test.cpp src/game/entryexits.cpp -o /tmp/sanopendreas-entry-test
 #include "game/entryexits.h"
 #include "game/player.h"
 #include "game/scm_rules.h"

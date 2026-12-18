@@ -10,15 +10,23 @@
 #include "audio/aepedaudio.h"
 #include "engine/input_bits.h"
 #include "game/player.h"
+#ifdef __3DS__
+#include <3ds.h>
+#else
 #include <SDL.h>
+#endif
 #include <initializer_list>
 #include <math.h>
 
 namespace {
-SDL_AudioDeviceID device;
 float height;
-bool muted;
 audio::Stats counters;
+#ifdef __3DS__
+bool device;
+}
+#else
+SDL_AudioDeviceID device;
+bool muted;
 struct Voice {
     const aehw::Sample* sample;
     double position,step;
@@ -77,6 +85,8 @@ uint32_t activeMask() {
 }
 }
 
+#endif
+
 namespace audio {
 bool enabled() { return device!=0; }
 float listenerZ() { return height; }
@@ -85,13 +95,21 @@ Stats& stats() { return counters; }
 
 extern "C" void pc_sound_level(int level) {
     if (!device) return;
+#ifdef __3DS__
+    ndspSetMasterVol(level?1.f:0.f);
+#else
     Lock guard;
     muted=level==0;
+#endif
     aesound::setEffectsVolume(level);
 }
 
 extern "C" void pc_sound_pause(int paused) {
+#ifdef __3DS__
+    if(device)for(int i=0;i<aehw::SFX_CHANNELS;i++)ndspChnSetPaused(i,paused);
+#else
     if (device) SDL_PauseAudioDevice(device,paused);
+#endif
 }
 
 namespace pc_audio {
@@ -116,7 +134,13 @@ bool loadStep() {
     if (!initialized) {
         initialized=true;
         aebank::init();
-        if (!aebank::available() || SDL_InitSubSystem(SDL_INIT_AUDIO)) return true;
+        if (!aebank::available()) return true;
+#ifdef __3DS__
+        if(R_FAILED(ndspInit()))return true;
+        device=true;
+        ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+#else
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return true;
         SDL_AudioSpec spec{};
         spec.freq=48000;
         spec.format=AUDIO_F32SYS;
@@ -126,6 +150,7 @@ bool loadStep() {
         device=SDL_OpenAudioDevice(nullptr,0,&spec,nullptr,0);
         if (!device) { SDL_QuitSubSystem(SDL_INIT_AUDIO); return true; }
         muted=false;
+#endif
         aesound::init();
         ae::loadEventVolumes();
         aeped::loadSurfaceAudio();
@@ -139,7 +164,7 @@ bool loadStep() {
         aebank::requestBank(ae::BANK_GENRL_SWIMMING,true);
         aebank::requestBank(74,true);
         aebank::requestBank(52,true);
-        SDL_PauseAudioDevice(device,0);
+        pc_sound_pause(0);
         return false;
     }
     if (!device) return true;
@@ -152,10 +177,16 @@ void close() {
         aeweather::reset();
         for (auto& b:binding) { aeveh::destroy(b.handle); b={}; }
         aesound::cancelAll();
+#ifdef __3DS__
+        for(int i=0;i<aehw::SFX_CHANNELS;i++)aehw::stop(i);
+        ndspExit();
+        device=false;
+#else
         SDL_CloseAudioDevice(device);
         device=0;
         for (auto& v:voices) v={};
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
+#endif
     }
     aebank::releaseSamples();
     initialized=false;
@@ -187,7 +218,7 @@ void update(const pc_world_view& view,unsigned held) {
             if (chosen[i] || !car.exists) continue;
             const float dx=car.x-view.x,dy=car.y-view.y;
             if (car.occupied) { best=i; break; }
-            if (!car.traffic && !car.engineOn() && !car.wreckTicks && !burning(car) && car.stage==Stage::Free) continue;
+            if (!car.traffic && !car.engineOn() && !car.signal() && !car.alarm && !car.wreckTicks && !burning(car) && car.stage==Stage::Free) continue;
             if (dx*dx+dy*dy<limit) { best=i; limit=dx*dx+dy*dy; }
         }
         if (best<0) break;
@@ -211,8 +242,9 @@ void update(const pc_world_view& view,unsigned held) {
         a.engineOn=car.engineOn();
         a.wrecked=!car.health;
         a.onFire=burning(car);
-        a.horn=a.player && (held&SA_INPUT_HORN);
-        a.siren=!a.player && car.mission==2 && pc_police::driver(i+1);
+        a.horn=!car.alarm && a.player && (held&SA_INPUT_HORN);
+        a.alarmHorn=car.alarmHorn();
+        a.siren=car.signal();
         a.skid=a.player ? tyres::volume()*3 : 0;
         a.surface=car.surface[2];
         aeveh::update(bind(i),a);

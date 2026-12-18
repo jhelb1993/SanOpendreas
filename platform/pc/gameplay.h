@@ -13,13 +13,19 @@ void pc_actor_close(void);
 int pc_peds_step(pc_world_view *view);
 void pc_peds_close(pc_world_view *view);
 void pc_actor_draw(const unsigned char light[3]);
-enum pc_motion { PC_IDLE, PC_WALK, PC_RUN, PC_SPRINT, PC_JUMP,
-                 PC_TREAD, PC_BREAST, PC_CRAWL, PC_SEATED,
+enum pc_motion { PC_IDLE, PC_WALK, PC_RUN, PC_SPRINT, PC_JUMP, PC_LAUNCH, PC_LAND,
+                 PC_DUCK, PC_SNEAK, PC_DUCK_FWD, PC_DUCK_BACK, PC_GUN_BACK, PC_GUN_FWD, PC_GUN_LEFT, PC_GUN_RIGHT, PC_ROLL_LEFT, PC_ROLL_RIGHT,
+                 PC_PULL_UP, PC_STAND_UP, PC_REACH, PC_VAULT, PC_CLIMB_FINISH,
+                 PC_FALL, PC_PLANT, PC_COLLAPSE, PC_KNOCKDOWN, PC_GETUP,
+                 PC_TREAD, PC_BREAST, PC_CRAWL, PC_DIVE, PC_UNDER, PC_GLIDE, PC_SEATED,
                  PC_OPEN_L, PC_OPEN_R, PC_PULL, PC_ENTER_L, PC_ENTER_R,
                  PC_SHUT_L, PC_SHUT_R, PC_SHUFFLE, PC_EXIT_L, PC_EXIT_R,
                  PC_CLOSE_L, PC_CLOSE_R, PC_FIGHT, PC_PUNCH1, PC_PUNCH2, PC_PUNCH3,
-                 PC_HURT, PC_DOWN, PC_MOTION_COUNT };
+                 PC_HURT, PC_DOWN, PC_KNIFE_IDLE, PC_KNIFE1, PC_KNIFE2, PC_KNIFE3,
+                 PC_WINDUP, PC_THROW, PC_MOTION_COUNT };
+int pc_actor_motion(void);
 float pc_actor_phase(void);
+float pc_actor_query(int op,const char* name);
 void pc_actor_tick(int movement, float seconds);
 typedef struct {
     int handle, model, occupied_handle;
@@ -33,6 +39,11 @@ int pc_vehicle_step(pc_world_view *view);
 void pc_vehicle_close(pc_world_view *view);
 void pc_sound_level(int level);
 void pc_sound_pause(int paused);
+void pc_weapon_cycle(int direction);
+void pc_weapon_reload(void);
+void pc_weapon_toggle(void);
+int pc_weapon_yolo(void);
+float pc_weapon_zoom(void);
 int pc_vehicle_near(void);
 int pc_vehicle_busy(void);
 void pc_play_move(pc_world_view *view, const pc_actions *input, uint32_t buttons, float turn, float look, float dt);

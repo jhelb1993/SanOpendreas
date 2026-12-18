@@ -612,7 +612,7 @@ bool Vm::indexEventBatch(int batch, uint8_t* buf, size_t size) {
 	const int first = per*(batch-(stunt ? 1 : 4));
 	const int left = (stunt ? 70 : 209)-first;
 	const int count = left > per ? per : left;
-	if (!readBytes((stunt ? 206794 : 220754)+first*stride,buf,count*stride)) return false;
+	if (!readBytes((stunt ? 206815 : 220755)+first*stride,buf,count*stride)) return false;
 	for (int i = 0; i < count; ++i) {
 		const auto* p = buf+i*stride;
 		if (le16(p)!=(stunt ? 0x814 : 0x4f8) || (stunt ? p[77]!=5 : p[2]!=4)) return false;
@@ -648,7 +648,7 @@ bool Vm::indexPickups(uint8_t* buf, size_t size) {
 	auto valid = [](const Pickups::Point& p) {
 		return fabsf(p.x) <= 4000 && fabsf(p.y) <= 4000 && fabsf(p.z) <= 2000;
 	};
-	if (!readBytes(240464, buf, 3000)) return false;
+	if (!readBytes(240465, buf, 3000)) return false;
 	for (int i = 0; i < 150; ++i) {
 		const auto* p = buf + 20*i;
 		const int set = i / 50;
@@ -659,7 +659,7 @@ bool Vm::indexPickups(uint8_t* buf, size_t size) {
 		point = {number(p+3), number(p+8), number(p+13), (Pickups::Kind)(Pickups::Horseshoe+set), false, false, 0};
 		if (!valid(point)) return false;
 	}
-	if (!readBytes(194903, buf, 3500)) return false;
+	if (!readBytes(194924, buf, 3500)) return false;
 	int cursor = 0;
 	for (int i = 0; i < 32; ++i) {
 		const int x = 0x17d0 + 4*i;
@@ -3196,7 +3196,7 @@ void Vm::enterBarber(int branch) {
 	uint32_t hash=2166136261u;
 	if (code.size>=1858)
 		for (unsigned i=0;i<1858;++i) hash=(hash^code.data[i])*16777619u;
-	if (hash==0x6a7107f4u)
+	if (hash==0x31574801u) // PC 1.0 BARB, including SCRIPT_NAME padding
 		m_barber.thread=allocateThread(0,0,"barb",false,slot,(39220-38916)/4+1);
 	if (m_barber.thread<0) { unloadStreamedScript(Thread::Barber); return; }
 	auto& t=m_threads[m_barber.thread];
@@ -4858,13 +4858,13 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			uint32_t ops = 0;
 			bool traced=false;
 			while (t.active && !t.faulted && ops < maxOpsPerThread) {
-#if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_RYDERTEST)
 				const uint32_t before = t.ip - t.baseIp;
 #endif
 				const int r = stepThread(t,traced);
-#if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_RYDERTEST)
 				if (t.baseIp == missionOffset(12) && before < 13667 && t.ip - t.baseIp == 13667) {
-					if (FILE* out = fopen("fat:/gtasads_ryder.txt", "a")) {
+					if (FILE* out = fopen("fat:/sanopendreas_ryder.txt", "a")) {
 						fprintf(out, "branch +%lu -> +%lu condition=%d\n",
 						        (unsigned long)before, (unsigned long)(t.ip - t.baseIp), t.condResult);
 						fclose(out);
@@ -6237,9 +6237,14 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, op == 0x06A7 ? 9 : 8);
 		if (t.faulted) return 2;
 		const float offset[] = {m_params[2].f, m_params[3].f, m_params[4].f};
-		if (m_host && m_host->attachChar(m_params[0].i, op == 0x04F4 ? Parent::Object : Parent::Car,
-		                                m_params[1].i, offset, m_params[5].i, m_params[6].f))
-			cancelRun(m_params[0].i);
+		const int actor=m_params[0].i;
+		const float pitch=op==0x06A7 ? m_params[7].f : 90.f;
+		if (m_host && isfinite(pitch) && !m_host->charInAnyCar(actor) &&
+		    m_host->attachChar(actor, op == 0x04F4 ? Parent::Object : Parent::Car,
+		                       m_params[1].i, offset, m_params[5].i, m_params[6].f)) {
+			cancelRun(actor);
+			if (op!=0x04F4) m_host->armMount(actor,m_params[op==0x06A7 ? 8 : 7].i,pitch);
+		}
 		return 0;
 	}
 	case 0x0465: // DETACH_CHAR_FROM_CAR
@@ -8026,6 +8031,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		float x,y,z;
 		const FireRegion box{m_params[1].f,m_params[2].f,0,m_params[3].f,m_params[4].f,0,false};
 		const int h=m_params[0].i;
+		if (m_host && m_params[5].i) {
+			m_host->drawAreaCorner(box.x,box.y);
+			m_host->drawAreaCorner(box.x,box.b);
+			m_host->drawAreaCorner(box.a,box.y);
+			m_host->drawAreaCorner(box.a,box.b);
+		}
 		updateCompareFlag(t,m_host && m_host->shooting(h) && m_host->getCharPos(h,x,y,z) && box.contains(x,y,0));
 		return 0;
 	}
@@ -8273,6 +8284,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			for (int i=0;i<3;++i) q.point[i]=a[3+i].f;
 			q.radius=a[6].f;
 			q.mode=a[9].i;
+            q.driveStyle=unsigned(a[7].i)<=8 ? a[7].i : 8;
+            q.rightSeat=a[8].i!=0;
 		} else if (op==0x0672) q.car=a[1].i;
 		else {
 			q.actor=a[1].i;
@@ -12494,7 +12507,7 @@ bool Vm::gymReward(GymSet set, int branch) {
 	uint8_t code[33];
 	unsigned size=0, steps=0;
 	if (set==GymSet::Lesson) {
-		static constexpr uint32_t offsets[]={2756451,2762198,2767739};
+		static constexpr uint32_t offsets[]={2756306,2762053,2767594};
 		const uint8_t give[]={0xfe,7,2,12,0,4,uint8_t(4+branch),4,6};
 		size=sizeof give;
 		if (!readBytes(offsets[branch-1],code,size) || memcmp(code,give,size)) return false;

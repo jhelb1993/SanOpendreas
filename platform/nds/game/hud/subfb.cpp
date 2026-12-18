@@ -2,7 +2,7 @@
 
 #include <string.h>
 #include "backend/hud_pixels.h"
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 #include "platform/timing.h"
 #endif
 
@@ -51,7 +51,7 @@ u16* frame(int x, int y, int w, int h) {
 	return s_buf;
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 UploadStats uploads;
 #endif
 
@@ -59,14 +59,14 @@ static inline void upload(int offset, int pixels) {
 	const u32 bytes = pixels * sizeof(u16);
 	DC_FlushRange(s_buf + offset, bytes);
 	dmaCopy(s_buf + offset, s_vram + offset, bytes);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	uploads.bytes += bytes;
 #endif
 }
 
 void present() {
 	if (!s_full && !s_dirty) return;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	const u32 start = timing::ticks();
 #endif
 	if (s_full) {
@@ -89,7 +89,7 @@ void present() {
 	}
 	memset(s_bands, 0, sizeof s_bands);
 	s_full = s_dirty = false;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	uploads.ticks += timing::ticks() - start;
 	++uploads.count;
 	if (REG_VCOUNT < 192) ++uploads.overruns;

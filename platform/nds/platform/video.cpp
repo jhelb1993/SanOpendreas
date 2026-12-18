@@ -3,7 +3,7 @@
 #include "platform/fs.h"
 #include <errno.h>
 #include <sys/stat.h>
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 #include "platform/timing.h"
 #endif
 
@@ -92,7 +92,7 @@ static void applyEnv() {
 	glEnable(GL_FOG);
 }
 
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 static char s_capPath[64];
 static int s_capState;   // 0 idle, 1 requested, 2 capturing
 
@@ -121,7 +121,7 @@ static void stepCapture() {
 }
 #endif
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 u32 waitTicks, presentTicks, presentVBlanks;
 #endif
 
@@ -129,7 +129,7 @@ u32 waitTicks, presentTicks, presentVBlanks;
 // borrowing bank D so a missing writable volume costs no capture frames.
 static void savePhoto() {
 	if (REG_DISPCAPCNT & DCAP_ENABLE) return;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	if (s_capState) return;
 #endif
 	if (!fs::mountStorage()) return;
@@ -139,7 +139,7 @@ static void savePhoto() {
 	const char* volumes[]={"sd","fat"};
 	for (const char* volume : volumes) {
 		while (next<1000) {
-			snprintf(path,sizeof path,"%s:/gtasads_photo%03u.dscr",volume,next);
+			snprintf(path,sizeof path,"%s:/sanopendreas_photo%03u.dscr",volume,next);
 			struct stat st;
 			if (stat(path,&st)==0) { ++next; continue; }
 			if (errno==ENOENT) file=fopen(path,"wb");
@@ -179,7 +179,7 @@ static void savePhoto() {
 }
 
 bool canRepeatFrame() {
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	if (s_capState) return false;
 #endif
 	return !s_photoRequested && !s_photoFrame;
@@ -187,11 +187,11 @@ bool canRepeatFrame() {
 
 void endFrame() {
 	glFlush(s_manualSort ? GL_TRANS_MANUALSORT : 0);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	const u32 waitStart = timing::ticks();
 #endif
 	swiWaitForVBlank();
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	presentTicks = timing::ticks();
 	presentVBlanks = timing::vblanks();
 	waitTicks = presentTicks - waitStart;
@@ -201,7 +201,7 @@ void endFrame() {
 		s_appliedBrightness = s_brightness;
 	}
 	applyEnv();   // ~20 scanlines before the engine starts rendering the new frame
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	if (s_capState) stepCapture();
 #endif
 	if (s_photoFrame) savePhoto();

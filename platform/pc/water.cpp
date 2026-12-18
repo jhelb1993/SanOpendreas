@@ -38,9 +38,11 @@ void makeRipples() {
     glBindTexture(GL_TEXTURE_2D,ripples);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+#ifndef __vita__
     GLint alignment;
     glGetIntegerv(GL_UNPACK_ALIGNMENT,&alignment);
     glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+#endif
     for (int n=side,level=0;n;n/=2,level++) {
         glTexImage2D(GL_TEXTURE_2D,level,GL_LUMINANCE,n,n,0,GL_LUMINANCE,GL_UNSIGNED_BYTE,tile);
         for (int y=0;y<n/2;y++) for (int x=0;x<n/2;x++) {
@@ -48,7 +50,9 @@ void makeRipples() {
             tile[y*(n/2)+x]=(a[0]+a[1]+a[n]+a[n+1]+2)/4;
         }
     }
+#ifndef __vita__
     glPixelStorei(GL_UNPACK_ALIGNMENT,alignment);
+#endif
 }
 }
 

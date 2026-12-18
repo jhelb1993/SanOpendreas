@@ -35,3 +35,25 @@ assets sync radio-sync radio-assets package-sd:
 else
 include Makefile.blocksds
 endif
+
+.PHONY: vita vita-test vita-world-test
+vita vita-test vita-world-test:
+	$(MAKE) -f platform/vita/Makefile $@
+
+.PHONY: vita-assets
+vita-assets:
+	$(MAKE) -f platform/pc/Makefile vita-assets
+
+.PHONY: multiplayer-test
+multiplayer-test: build/multiplayer-test
+	$<
+
+build/multiplayer-test: build/mp/protocol.h src/multiplayer/session.cpp src/multiplayer/session.h tools/tests/multiplayer.cpp src/multiplayer/client.cpp src/multiplayer/client.h platform/pc/udp.cpp
+	@mkdir -p build
+	$(HOST_CXX_MP) -std=c++17 -Wall -Wextra -Werror -I. $(filter %.cpp,$^) -o $@
+HOST_CXX_MP ?= c++
+include tools/omp.mk
+
+.PHONY: 3ds 3ds-test 3ds-benchmark 3ds-assets 3ds-stage 3ds-run
+3ds 3ds-test 3ds-benchmark 3ds-assets 3ds-stage 3ds-run:
+	$(MAKE) -f platform/3ds/Makefile $@

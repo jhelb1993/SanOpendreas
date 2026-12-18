@@ -1,5 +1,5 @@
-#ifndef GTASADS_DFF_MESH_H
-#define GTASADS_DFF_MESH_H
+#ifndef SANOPENDREAS_DFF_MESH_H
+#define SANOPENDREAS_DFF_MESH_H
 
 #include <stddef.h>
 #include <stdint.h>

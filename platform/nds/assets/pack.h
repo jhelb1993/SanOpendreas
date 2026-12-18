@@ -35,7 +35,7 @@ public:
 	void* load(const ds::PackEntry& e, mem::Tag tag) const;
 	// Raw read at an absolute file offset (partial entry reads).
 	bool read(uint32_t offset, void* dst, uint32_t size) const;
-#if defined(GTASADS_DEBUG) && defined(ARM9)
+#if defined(SANOPENDREAS_DEBUG) && defined(ARM9)
 	uint32_t lastSeekUs() const { return m_lastSeekUs; }
 	uint32_t lastDataUs() const { return m_lastDataUs; }
 #endif
@@ -45,7 +45,7 @@ private:
 	const ds::PackEntry* page(uint32_t p) const;
 
 	FILE* m_file = nullptr;
-#if defined(GTASADS_DEBUG) && defined(ARM9)
+#if defined(SANOPENDREAS_DEBUG) && defined(ARM9)
 	mutable uint32_t m_lastSeekUs = 0, m_lastDataUs = 0;
 #endif
 	uint32_t m_count = 0;

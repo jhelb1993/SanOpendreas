@@ -120,7 +120,7 @@ test('native IFP CLI equals Python and the browser WASM clip', {
     const expected = await convert(data, {keep_every: 2});
     assert.equal(checksum(expected),
         'f32e70ec3d9793c1984783a5c2e068bbd5076f0ada32e1b76c2a7b715021fdcd');
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-ifp-cli-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-ifp-cli-test-'));
     const input = join(work, 'sample.ifp');
     const output = join(work, 'sample.danm');
     await writeFile(input, data);

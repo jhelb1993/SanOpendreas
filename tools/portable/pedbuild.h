@@ -1,5 +1,5 @@
-#ifndef GTASADS_PEDBUILD_H
-#define GTASADS_PEDBUILD_H
+#ifndef SANOPENDREAS_PEDBUILD_H
+#define SANOPENDREAS_PEDBUILD_H
 
 #include <stddef.h>
 #include <stdint.h>

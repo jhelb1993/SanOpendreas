@@ -1,4 +1,4 @@
-// g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -DGL_TEXTURE_TYPE_ENUM=int -Itools/hosthud -I. -Isrc -Iplatform/nds tools/tests/scm_load_test.cpp src/game/{missions,scm_vm}.cpp platform/nds/platform/scripts.cpp -o /tmp/gtasands-load-test
+// g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -DGL_TEXTURE_TYPE_ENUM=int -Itools/hosthud -I. -Isrc -Iplatform/nds tools/tests/scm_load_test.cpp src/game/{missions,scm_vm}.cpp platform/nds/platform/scripts.cpp -o /tmp/sanopendreas-load-test
 // Run from the repo root. The test creates isolated game: and fat: paths.
 #include "game/missions.h"
 #include "game/collision.h"
@@ -191,7 +191,11 @@ int area() { return current; }
 namespace entryexits {
 static int shop;
 static const char* outside="";
-int playerEntry() { return 0; }
+static int entry;
+int playerEntry() { return entry; }
+void setPlayerEntry(int index) { entry=index; }
+int nearest(float,float,float) { return -1; }
+bool usableOnFoot(int index) { return index>=0; }
 bool busy() { return false; }
 void describe(int, char name[8], float[4]) { memcpy(name,outside,strlen(outside)+1); }
 void setMissionEntrance(const char* name, float, float) {
@@ -211,6 +215,7 @@ static Vehicle bike;
 void remove(int) { bike.status = STATUS_FREE; }
 int spawn(int, float, float, float, float, int, const char*) { bike.status = STATUS_PHYSICS; return 1; }
 Vehicle* get(int id) { return id == 1 && bike.status ? &bike : nullptr; }
+bool placed(int id) { return get(id)!=nullptr; }
 }
 namespace vehdata {
 bool ready() { return true; }
@@ -223,7 +228,7 @@ bool groundAt(float,float,float,float,Hit& hit,int) { hit={}; return true; }
 void resetScene() {}
 bool preloadAreaStep(float, float, float) { return true; }
 }
-namespace cutscene { void triggerChain(const char*, const char*) {} }
+namespace cutscene { bool enabled() { return true; } void triggerChain(const char*, const char*) {} }
 namespace chud { void clearBanner() {} void showBanner(BannerKind, const char*, const char*, int, int, uint32_t) {} }
 namespace aestream { bool play(uint32_t, float, bool, bool) { return true; } }
 namespace sfx { void select_() {} void error() {} }
@@ -466,7 +471,9 @@ static void testGyms() {
 	const char* archive="game:/data/script/script.img";
 	assert(std::filesystem::copy_file(archive,"changed.img"));
 	FILE* changed=fopen("changed.img","r+b");
-	assert(changed && !fseek(changed,150*2048+6092,SEEK_SET));
+	// PC 1.0 gymdumb.scm starts at sector 153. Corrupt the stat-loss opcode.
+	assert(changed && !fseek(changed,153*2048+6092,SEEK_SET));
+	assert(fgetc(changed)==0x26 && !fseek(changed,-1,SEEK_CUR));
 	assert(fputc(0,changed)==0);
 	fclose(changed);
 	assert(vm.openScriptImg("changed.img"));
@@ -691,11 +698,11 @@ int main(int argc, char** argv) {
 	testFitness();
 	namespace fs = std::filesystem;
 	auto root = fs::current_path();
-	char temp[] = "/tmp/gtasands-load-XXXXXX";
+	char temp[] = "/tmp/sanopendreas-load-XXXXXX";
 	if (!mkdtemp(temp)) return 1;
 	fs::current_path(temp);
 	fs::create_directory("fat:");
-	fs::create_directory_symlink(root / "nitrofs", "game:");
+	fs::create_directory_symlink(root / "game", "game:");
 	auto& vm = scm_host::vm();
 	assert(vm.openFile("game:/data/script/main.scm"));
 	assert(vm.openScriptImg("game:/data/script/script.img"));

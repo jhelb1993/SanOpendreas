@@ -1,5 +1,5 @@
-#ifndef GTASADS_IPL_H
-#define GTASADS_IPL_H
+#ifndef SANOPENDREAS_IPL_H
+#define SANOPENDREAS_IPL_H
 
 #include <stddef.h>
 #include <stdint.h>

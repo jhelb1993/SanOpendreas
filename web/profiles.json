@@ -1,9 +1,9 @@
 {
-  "nds": {"platform": "nds", "variant": "ds", "artifact": "gtasads.nds", "assets": "convert", "package": "sd"},
-  "dsi": {"platform": "nds", "variant": "dsi", "artifact": "gtasads.dsi", "assets": "convert", "package": "sd"},
-  "linux": {"platform": "pc", "variant": "linux", "artifact": "gtasa", "assets": "original", "package": "original"},
-  "linux-x86-lowend": {"platform": "pc", "variant": "linux-x86-lowend", "artifact": "gtasa", "assets": "lowend", "package": "original"},
-  "linux-aarch64-rpi": {"platform": "pc", "variant": "linux-aarch64-rpi", "artifact": "gtasa", "assets": "lowend", "package": "original"},
-  "openbsd": {"platform": "pc", "variant": "openbsd", "artifact": "gtasa", "assets": "original", "package": "original"},
-  "windows": {"platform": "pc", "variant": "windows", "artifact": "gtasa.exe", "assets": "original", "package": "original"}
+  "nds": {"platform": "nds", "variant": "ds", "artifact": "sanopendreas.nds", "assets": "convert", "package": "sd"},
+  "dsi": {"platform": "nds", "variant": "dsi", "artifact": "sanopendreas.dsi", "assets": "convert", "package": "sd"},
+  "linux": {"platform": "pc", "variant": "linux", "artifact": "sanopendreas", "assets": "original", "package": "original"},
+  "linux-x86-lowend": {"platform": "pc", "variant": "linux-x86-lowend", "artifact": "sanopendreas", "assets": "lowend", "package": "original"},
+  "linux-aarch64-rpi": {"platform": "pc", "variant": "linux-aarch64-rpi", "artifact": "sanopendreas", "assets": "lowend", "package": "original"},
+  "openbsd": {"platform": "pc", "variant": "openbsd", "artifact": "sanopendreas", "assets": "original", "package": "original"},
+  "windows": {"platform": "pc", "variant": "windows", "artifact": "sanopendreas.exe", "assets": "original", "package": "original"}
 }

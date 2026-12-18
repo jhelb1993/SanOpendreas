@@ -1,5 +1,5 @@
-#ifndef GTASADS_DVID_H
-#define GTASADS_DVID_H
+#ifndef SANOPENDREAS_DVID_H
+#define SANOPENDREAS_DVID_H
 
 #include <stddef.h>
 #include <stdint.h>

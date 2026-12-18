@@ -1,4 +1,7 @@
 #include "platform/pc/police.h"
+#ifdef __3DS__
+#include "platform/3ds/pack.h"
+#endif
 #include "platform/pc/population.h"
 #include "platform/pc/car.h"
 #include "game/player.h"
@@ -50,6 +53,21 @@ const Head* head(int id) {
 
 // Mark junctions once per loaded area, without retaining a second IPL index.
 void signals(Area& area,const original_world& world) {
+#ifdef __3DS__
+    (void)world;
+    unsigned count;
+    const auto *places=vita::worldPlaces(count);
+    for (unsigned i=0;i<count;++i) {
+        const auto& in=places[i];
+        if (in.model<1283 || in.model>1352) continue;
+        const auto* h=head(in.model);
+        if (!h) continue;
+        // Packed transforms use (east,up,-north), including the basis.
+        const auto* m=in.matrix;
+        if (m[12]<area.left-32 || m[12]>area.right+32 ||
+            -m[14]<area.bottom-32 || -m[14]>area.top+32) continue;
+        float x=m[12]+h->x*m[0]-h->y*m[8], y=-m[14]-h->x*m[2]+h->y*m[10], z=m[13]+h->z;
+#else
     for (size_t i=0;i<world.instance_count;i++) {
         const auto& in=world.instances[i];
         const auto* t=in.transform;
@@ -60,6 +78,7 @@ void signals(Area& area,const original_world& world) {
         double m[9];
         ipl_rotation(t[3],t[4],t[5],t[6],m);
         float x=t[0]+h->x*m[0]+h->y*m[3],y=t[1]+h->x*m[1]+h->y*m[4],z=t[2]+h->z;
+#endif
         for (unsigned j=0;j<area.count;j++) {
             auto& p=area.nodes[j].p;
             if (p.numLinks<3 || p.flags) continue;
@@ -149,6 +168,7 @@ void spawn(int slot) {
             if (!clear) continue;
             c.heading=atan2f(a.p.x-b->p.x,b->p.y-a.p.y);
             c.exists=c.traffic=true;
+            c.rules|=scm::EntityRules::ProvidesCover;
             c.speed=4;
             c.paint=1+randomIndex(4);
             c.driverSkin=pc_ped::chooseSkin();
@@ -294,6 +314,11 @@ void trafficStep(bool lowEnd) {
         if (!i) continue;
         if (pc_police::driver(i+1)) { advance(i,distance2(c.x,c.y)); continue; }
         if (c.stage!=Stage::Free) { if (c.traffic) ++count; continue; }
+        if (c.occupied && c.traffic && c.doorSeat) {
+            advance(i,0);
+            ++count;
+            continue;
+        }
         if (c.exists && !c.occupied) {
             float r=distance2(c.x,c.y);
             if (c.traffic) {

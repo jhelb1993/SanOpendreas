@@ -1,4 +1,4 @@
-"""Summarize one or more gtasads_drive.csv files from DS ASMTEST runs."""
+"""Summarize one or more sanopendreas_drive.csv files from DS ASMTEST runs."""
 import argparse
 import csv
 import math

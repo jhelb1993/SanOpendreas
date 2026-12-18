@@ -56,7 +56,7 @@ float distForDepth15(int depth, float N);
 // vblank; callers keep the rest for the next one.
 bool textureUploadWindow();
 
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 // Headless screenshot: the next displayed 3D frame is captured into VRAM D
 // (borrowed from the texture allocator: whatever texture lives in D is
 // garbage afterwards, so this is for test runs) and written as a raw dump:

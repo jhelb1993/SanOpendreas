@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
 from unicorn import arm_const as arm
 
-elf = Path(sys.argv[1] if len(sys.argv) > 1 else "build/tmp/ds-rom/gtasads.elf")
+elf = Path(sys.argv[1] if len(sys.argv) > 1 else "build/tmp/ds-rom/sanopendreas.elf")
 prefix = Path(os.getenv("WONDERFUL_TOOLCHAIN", "/opt/wonderful")) / "toolchain/gcc-arm-none-eabi/bin"
 cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
 cpu.ctl_set_cpu_model(arm.UC_CPU_ARM_946)

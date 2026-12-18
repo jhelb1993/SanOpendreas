@@ -1,0 +1,51 @@
+#include "src/multiplayer/client.h"
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace mp {
+namespace {
+class Socket final : public Transport {
+    int fd = -1;
+
+  public:
+    bool open(const char *ip, uint16_t port) override {
+        close();
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_port = htons(port);
+        if (inet_pton(AF_INET, ip, &peer.sin_addr) != 1)
+            return false;
+        fd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (fd < 0)
+            return false;
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
+            ::connect(fd, reinterpret_cast<sockaddr *>(&peer), sizeof peer) < 0) {
+            close();
+            return false;
+        }
+        return true;
+    }
+    bool send(const uint8_t *bytes, unsigned length) override {
+        return ::send(fd, bytes, length, 0) == ssize_t(length);
+    }
+    int receive(uint8_t *bytes, unsigned capacity) override {
+        int n = ::recv(fd, bytes, capacity, 0);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+            return 0;
+        return n;
+    }
+    void close() override {
+        if (fd >= 0)
+            ::close(fd);
+        fd = -1;
+    }
+};
+} // namespace
+Transport &udp() {
+    static Socket backend;
+    return backend;
+}
+} // namespace mp

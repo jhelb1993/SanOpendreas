@@ -1,5 +1,5 @@
-#ifndef GTASADS_ASSET_JSON_H
-#define GTASADS_ASSET_JSON_H
+#ifndef SANOPENDREAS_ASSET_JSON_H
+#define SANOPENDREAS_ASSET_JSON_H
 
 #include <stddef.h>
 

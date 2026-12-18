@@ -1,5 +1,5 @@
-#ifndef GTASADS_PEDPATH_H
-#define GTASADS_PEDPATH_H
+#ifndef SANOPENDREAS_PEDPATH_H
+#define SANOPENDREAS_PEDPATH_H
 
 #include <stddef.h>
 #include <stdint.h>

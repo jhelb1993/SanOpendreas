@@ -1,5 +1,5 @@
-#ifndef GTASADS_VEHPACK_H
-#define GTASADS_VEHPACK_H
+#ifndef SANOPENDREAS_VEHPACK_H
+#define SANOPENDREAS_VEHPACK_H
 
 #include <stddef.h>
 #include <stdint.h>

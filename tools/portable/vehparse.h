@@ -1,5 +1,5 @@
-#ifndef GTASADS_VEHPARSE_H
-#define GTASADS_VEHPARSE_H
+#ifndef SANOPENDREAS_VEHPARSE_H
+#define SANOPENDREAS_VEHPARSE_H
 
 #include <stddef.h>
 #include <stdint.h>

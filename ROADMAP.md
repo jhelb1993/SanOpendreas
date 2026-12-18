@@ -1,4 +1,4 @@
-# Technical Roadmap — GTA San Andreas for Nintendo DS
+# SanOpendreas — Nintendo DS Technical Roadmap
 
 ## Purpose and scope
 

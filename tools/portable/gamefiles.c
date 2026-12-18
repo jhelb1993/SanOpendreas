@@ -61,6 +61,25 @@ int gamefiles_init(gamefiles *files, const char *root) {
     return 1;
 }
 
+int gamefiles_check_sa10(const gamefiles *files, enum sa10_source source) {
+    const char *paths[] = {"data/script/main.scm", "data/script/script.img"};
+    const long sizes[] = {SA10_MAIN_BYTES, SA10_SCRIPT_BYTES};
+    for (int i = 0; i < 2; ++i) {
+        char path[PATH_MAX];
+        int found = gamefiles_resolve(files, paths[i], path);
+        // Standalone conversion jobs can operate on a subset. CTR omits script.img.
+        if (!found && (source == SA10_SECTION || (source == SA10_CTR && i == 1))) continue;
+        FILE *stream = found ? fopen(path, "rb") : NULL;
+        long size = stream && !fseek(stream, 0, SEEK_END) ? ftell(stream) : -1;
+        if (stream) fclose(stream);
+        if (size != sizes[i]) {
+            fprintf(stderr, SA10_ERROR " (%s, expected %ld bytes, got %ld)\n", paths[i], sizes[i], size);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int gamefiles_init_archives(gamefiles *files) {
     return gamefiles_resolve(files, "models/gta3.img", files->archives[0]) &&
            gamefiles_resolve(files, "models/gta_int.img", files->archives[1]);

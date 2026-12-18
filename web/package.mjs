@@ -24,12 +24,12 @@ export async function packageConverted({variant, rom, files, destination,
             throw new Error(`Missing converted assets: ${missing.join(', ')}`);
         const archive = new ZipWriter(destination);
         const total = paths.size + 1;
-        await archive.add(`gtasads.${variant}`, rom);
+        await archive.add(`sanopendreas.${variant}`, rom);
         progress(`ZIP: 1/${total} files…`);
         let written = 1;
         for (const {path, file} of [...paths.values()].sort((a, b) =>
             a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) {
-            await archive.add(`gtasads/${path}`, file);
+            await archive.add(`sanopendreas/${path}`, file);
             if (++written < total) progress(`ZIP: ${written}/${total} files…`);
         }
         await archive.close();

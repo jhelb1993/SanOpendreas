@@ -62,8 +62,8 @@ export async function prepare(mode, storage, env = process.env) {
     if (!['ds', 'dsi'].includes(mode) || !['sd', 'rom'].includes(storage))
         throw new Error('Usage: node tools/run.mjs ds|dsi rom|sd [EMULATOR]');
     const extension = mode === 'dsi' ? 'dsi' : 'nds';
-    let rom = resolve(env.GTASADS_ROM || join(root, 'build',
-        `${storage === 'rom' ? 'fat-' : ''}gtasads.${extension}`));
+    let rom = resolve(env.SANOPENDREAS_ROM || join(root, 'build',
+        `${storage === 'rom' ? 'fat-' : ''}sanopendreas.${extension}`));
     const config = resolve(env.MELONDS_CONFIG || join(homedir(), '.config/melonDS/melonDS.toml'));
     let settings = await readFile(config, 'utf8').catch(error => {
         if (error.code !== 'ENOENT') throw error;
@@ -101,7 +101,7 @@ export async function prepare(mode, storage, env = process.env) {
         dsFirmwareSource = join(firmware, 'dsfirmware.bin');
     }
     const profile = join(root, 'build/emulator',
-        `${mode}-${storage}${env.GTASADS_PROFILE || ''}`);
+        `${mode}-${storage}${env.SANOPENDREAS_PROFILE || ''}`);
     await mkdir(join(profile, 'melonDS'), {recursive: true});
     if (nandSource) {
         const nand = join(profile, 'nand.bin');
@@ -121,8 +121,8 @@ export async function prepare(mode, storage, env = process.env) {
     const sdRoot = join(profile, 'sd-root');
     if (mode === 'dsi') await mkdir(sdRoot, {recursive: true});
     if (storage === 'sd')
-        await stageAssets(resolve(env.GTASADS_ASSET_SOURCE ||
-            join(root, 'build/gtasads')), join(sdRoot, 'gtasads'));
+        await stageAssets(resolve(env.SANOPENDREAS_ASSET_SOURCE ||
+            join(root, 'build/sanopendreas')), join(sdRoot, 'sanopendreas'));
     settings = setValue(settings, 'Emu', 'ConsoleType', mode === 'dsi' ? '1' : '0');
     settings = setValue(settings, 'Emu', 'ExternalBIOSEnable',
         externalDS.every(Boolean) ? 'true' : 'false');
@@ -136,7 +136,7 @@ export async function prepare(mode, storage, env = process.env) {
     settings = setValue(settings, 'DSi.SD', 'ImagePath', JSON.stringify(join(profile, 'dsisd.bin')));
     await writeFile(join(profile, 'melonDS/melonDS.toml'), settings);
     if (mode === 'dsi') {
-        const alias = join(profile, 'gtasads.nds');
+        const alias = join(profile, 'sanopendreas.nds');
         const existing = await lstat(alias).catch(error => {
             if (error.code !== 'ENOENT') throw error;
             return null;

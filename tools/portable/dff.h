@@ -1,5 +1,5 @@
-#ifndef GTASADS_DFF_H
-#define GTASADS_DFF_H
+#ifndef SANOPENDREAS_DFF_H
+#define SANOPENDREAS_DFF_H
 
 #include <stddef.h>
 #include <stdint.h>

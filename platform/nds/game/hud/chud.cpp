@@ -411,7 +411,7 @@ void invalidate() {
 	if (s_ok) subfb::clear(c_bg);
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 u32 statsUs, missionUs;
 #endif
 
@@ -437,7 +437,7 @@ static void drawStats(int hidden) {
 		s_missionBox.valid = false;
 	}
 	if (clockDirty || moneyDirty || statsDirty) {
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		const u32 start = timing::ticks();
 #endif
 		if (clockDirty && hidden!=Flash::Clock) drawClock();
@@ -446,7 +446,7 @@ static void drawStats(int hidden) {
 			const int y=drawBars(hidden);
 			if (hidden!=Flash::Wanted) drawWanted(y);
 		}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		statsUs = timing::usSince(start);
 #endif
 	}
@@ -604,7 +604,7 @@ void draw(bool showRadar, bool showZones) {
 	const auto& visibility=scm_host::vm().visibility();
 	const int hidden=visibility.hidden();
 	const int opacity=visibility.subtitlesBeforeFade ? 255*(31-scm_host::vm().fade().alpha)/31 : 255;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	statsUs = missionUs = 0;
 #endif
 	if (cutscene::active()) {
@@ -773,7 +773,7 @@ void draw(bool showRadar, bool showZones) {
 	hadFormatted = formatted;
 	const bool missionDirty = dirty(s_missionBox, sig);
 	if (missionDirty && !showChat) {
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		const u32 start = timing::ticks();
 #endif
 		const GxtChar* title = (const GxtChar*)(side ? sideTitle : missions::title());
@@ -791,7 +791,7 @@ void draw(bool showRadar, bool showZones) {
 		               titleScale, 0.7f, c_gold, hudfont::LEFT, 1, c_black);
 		hudfont::print(hudfont::STYLE_GOTHIC, x, 133, instruction,
 		               instructionScale, 0.65f, c_lightGray, hudfont::LEFT, 1, c_black, scmLine ? opacity : 255);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		missionUs = timing::usSince(start);
 #endif
 	}

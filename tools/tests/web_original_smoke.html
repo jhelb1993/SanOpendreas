@@ -110,7 +110,7 @@ const directory = node => ({
 window.showDirectoryPicker = async () => directory(tree);
 const originalFetch = window.fetch.bind(window);
 window.fetch = (url, options) => typeof url === 'string' &&
-    url.includes('api.github.com/repos/sammwyy/gtasands/releases/latest') ?
+    url.includes('api.github.com/repos/jhelb1993/SanOpendreas/releases/latest') ?
     Promise.resolve(new Response(null, {status: 404})) :
     originalFetch(url === './resources.json' ? '/web/resources.json' :
         url === './profiles.json' ? '/web/profiles.json' : url, options);
@@ -168,7 +168,7 @@ try {
     if (!document.querySelector('#manual-options').open)
         throw new Error('Manual options were not shown.');
     const transfer = new DataTransfer();
-    transfer.items.add(new File([Uint8Array.of(1, 2, 3)], 'gtasads.nds'));
+    transfer.items.add(new File([Uint8Array.of(1, 2, 3)], 'sanopendreas.nds'));
     document.querySelector('#rom').files = transfer.files;
     document.querySelector('#rom').dispatchEvent(new Event('change'));
     document.querySelector('#export').click();
@@ -178,12 +178,12 @@ try {
         throw new Error(document.querySelector('#package-status').textContent);
     if (window.__zipResult.error)
         throw new Error(document.querySelector('#package-status').textContent);
-    const required = ['gtasads.nds', 'gtasads/data/world.dwld',
-        'gtasads/data/peds.dped', 'gtasads/data/vehicles.dveh',
-        'gtasads/data/entry_exits.denx', 'gtasads/data/map_points.dpoi',
-        'gtasads/models/gta3.dspk', 'gtasads/models/gta_int.dspk',
-        'gtasads/models/radar.dsrt', 'gtasads/audio/sfx/banks.dsbl',
-        'gtasads/movies/logo.dvid', 'gtasads/movies/gtatitles.dvid'];
+    const required = ['sanopendreas.nds', 'sanopendreas/data/world.dwld',
+        'sanopendreas/data/peds.dped', 'sanopendreas/data/vehicles.dveh',
+        'sanopendreas/data/entry_exits.denx', 'sanopendreas/data/map_points.dpoi',
+        'sanopendreas/models/gta3.dspk', 'sanopendreas/models/gta_int.dspk',
+        'sanopendreas/models/radar.dsrt', 'sanopendreas/audio/sfx/banks.dsbl',
+        'sanopendreas/movies/logo.dvid', 'sanopendreas/movies/gtatitles.dvid'];
     if (!required.every(name => window.__zipResult.names.includes(name)))
         throw new Error('The ZIP is missing required sections.');
     if (document.querySelector('#progress-panel').hidden ||

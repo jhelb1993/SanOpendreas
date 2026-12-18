@@ -1,0 +1,149 @@
+# Nintendo 3DS free roam
+
+Build from the repository root with devkitARM, libctru, Citro3D, picasso,
+3dsxtools, Python 3.8+, a host C++17 compiler, host zlib and 3ds-zlib.
+Alternatively set ZLIB_ARCHIVE to a local zlib source tarball for the target.
+
+Staging reads GTA San Andreas PC 1.0 from SOURCE (default game) and
+builds collision data under build/3ds/collision. An explicit DS_DATA can
+supply a matching data/world.dwld. Generate build/vita/world.vw (WORLD)
+with `make -j4 vita-assets` from the same installation before staging.
+No Vita runtime is needed.
+
+| Command | Result |
+| --- | --- |
+| `make -j4 3ds` | Build build/3ds/sanopendreas.3dsx |
+| `make -j4 3ds-assets` | Convert the world to build/3ds/world-64.ctr |
+| `make -j4 3ds-test` | Test the frustum and unpack the executable with 3dsxdump |
+| `make -j4 3ds-stage` | Prepare build/3ds/sd/ for copying to the SD root |
+| `make -j4 3ds-stage CTR_TEX=128` | Stage the higher resolution world |
+| `make -j4 3ds-run` | Launch Azahar with an isolated profile under build/3ds/azahar |
+
+Regenerate older CTR1 files for the CTR2 multiplayer model catalog.
+Both profiles install the selected file as /3ds/sanopendreas/world.ctr.
+The old world.vw on the 3DS SD card is unused. Keep the host copy for
+conversion. Only world textures change resolution. The converter filters
+with alpha-weighted RGB, shares identical payloads and writes GPU-ready
+RGBA4 tiles. Mesh data stays at full resolution. HUD, actors and vehicles
+use the same staged game assets in both profiles.
+
+Set AZAHAR to the emulator executable if it is outside PATH. On Linux the
+launcher defaults to Mesa software OpenGL for older Intel GPUs. Set
+LIBGL_ALWAYS_SOFTWARE=0 to try hardware rendering. Audio requires NDSP.
+
+## Rendering and benchmarking
+
+NPC poses update every frame through 22 m, every second frame through
+45 m and every third frame beyond that when the same actor still owns
+the mesh. The NPC and car shadow cutoffs are 28 m and 42 m. These limits
+affect drawing only. The simulation and the SCM clock keep running.
+
+The lower screen shows FPS, CPU time for simulation and command generation
+(excluding ctr::begin and FrameEnd), and Citro3D drawing time. These
+measurements can overlap. An emulator may report constant GPU timings.
+
+Run `make -j4 3ds-benchmark` and launch build/3ds/sanopendreas-benchmark.3dsx
+with the same SD files as the regular executable. Leave the Circle Pad
+centered. The test uses 1/30 second simulation steps, warms up for 40
+frames, holds the camera for 60 and pans right for 80. It replaces
+/3ds/sanopendreas/benchmark.txt on SD. Compare rows 100 and 180.
+
+The initial culling comparison predates indexed rendering. One Azahar run per build with Mesa software rendering, three llvmpipe
+threads and CTR_TEX=64 yielded the following results. Hardware performance
+has not been measured.
+
+| Grove Street | Before FPS | After FPS | Before CPU ms | After CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed view | 6.62 | 9.54 | 144.23 | 99.26 |
+| Pan right | 6.27 | 12.73 | 151.71 | 69.00 |
+
+### Indexed rendering
+
+The 3DS caches static vehicle vertices and material indices during loading.
+Actors reuse index buffers and share one vertex per mesh vertex within
+each instance. At distances over 48 m, intact parked and traffic vehicles
+can use the DFF chassis_vlo. The player vehicle, entry and exit animations,
+open doors, damaged panels, burst tyres and burning cars keep full geometry.
+
+A fresh comparison with the same benchmark and settings measured the
+following in guest time. Both builds already include frustum culling.
+
+| Grove Street | Before FPS | Indexed FPS | Before CPU ms | Indexed CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed view | 8.67 | 50.56 | 99.62 | 15.23 |
+| Pan right | 12.80 | 38.92 | 69.09 | 19.00 |
+
+The host observed 60 frames in 2.43 s and 80 frames in 3.18 s for
+the indexed build, approximately 25 game frames per wall-clock second
+in both phases. Host timings use the benchmark file update times.
+Azahar reported 0.25 ms GPU time throughout. These figures do not
+predict real console performance.
+
+## Startup
+
+Use the D-pad to navigate, A to confirm or skip and B to go back.
+Start Game offers Story Mode (regular free roam) and YOLO Mode
+(armed free roam). Quit Game exits. Update the staged game directory
+alongside the executable. The intro and menu use `movies/Logo.mpg`,
+`models/txd/LOADSCS.txd` and `models/fronten2.txd`.
+
+## Controls
+
+Hold R on foot to lock on to a visible target in the aim cone.
+
+Circle Pad moves, D-pad looks around, L walks, B sprints, Y jumps,
+R aims and A attacks. X enters or exits a vehicle. Use B for gas, A
+for braking, Y for the handbrake and L + R for the horn. Hold R and press A to fire a carried SMG while driving. L plus D-pad Up
+or Down controls airborne pitch with the throttle released. Touch
+switches to the free camera offline. L and R adjust flight altitude.
+
+On foot offline, use L with D-pad Left or Right to cycle weapons and
+L with Up to reload. R aims and A fires. Press START and then A on foot
+to toggle the YOLO loadout. Refresh the staged SD game directory when
+upgrading so both gta3.img and anim.img include the firearm assets.
+
+START opens Performance Settings offline and pauses the simulation.
+Left and Right change the view range from 90 to 240 m in 30 m steps.
+Up and Down adjust effects volume. Y toggles mute. The panel shows N/A
+when the audio device is unavailable. START or B resumes and X exits
+from this menu. Settings last for the session. START exits directly
+during loading, in multiplayer and when the game data is unavailable.
+
+Offline, Select opens or closes multiplayer. Use the D-pad to navigate, A
+to confirm, B to go back and Y to delete. The default is Player at
+127.0.0.1 port 7777. On hardware put the server LAN IPv4 address, port
+and nickname on separate lines in /3ds/sanopendreas/multiplayer.cfg on SD.
+The Azahar SD root is build/3ds/azahar/data/azahar-emu/sdmc/.
+
+Legacy join requires the shared open.mp build tables from
+../open.mp/lib/RakNet/SAMPRakNet.cpp (override OMP_RAKNET).
+Without them only server queries are available. Choose **SA:MP** from the main menu to edit the
+server, check its status or join. Back returns to the main menu before
+joining. Up to 32 remote players can appear on foot. Skins load on demand.
+When holding a drink or cigarette, use A to use it and X to drop it.
+Close the test menu before using the item. Repeated use requires 3.5 seconds.
+Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
+Run 3ds-stage again to include the filtered archive and prop models. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
+aim, hit reports, armour, death and respawn. Nearby players in view have
+name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
+grenades when available and use attack. Interact enters or exits a car.
+Hold aim while interacting to request a passenger seat. The twelve
+vehicle slots stream original meshes, textures and colours by model ID.
+A fallback car may appear while loading. Bikes, boats and aircraft still
+use generic driving physics. Knife combos and throws use the original
+animation clips. Grenades use a fixed 60 Hz simulation on each client.
+Network delay and differences in local map collision can affect impacts.
+Refresh the SD data with `make -j4 -f platform/3ds/Makefile 3ds-stage`.
+Copy the updated game folder as well as the executable. The old archive
+omits the two animation blocks and most vehicle models.
+
+Press Select online to open the lower-screen touch keyboard. Tap SEND or press A to send, Y to delete, B or Select to cancel. Start disconnects.
+Messages and slash commands accept up to 128 ASCII characters.
+Chat lines stay visible until newer messages push them off the screen.
+
+The port uses the PC free-roam SCM bridge. Traffic observes the shared
+junction phases. Loose crates move and poles fall when hit hard enough.
+Fallen objects return after at least 20 simulation seconds once the player
+is at least 110 m away. The exterior grid uses the staged DWLD data.
+Full story playback and general SCM-created object collisions are pending
+across the three free-roam ports.

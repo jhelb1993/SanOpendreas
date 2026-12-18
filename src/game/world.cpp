@@ -21,7 +21,7 @@
 #include "assets/ds_formats.h"
 #include "assets/model.h"
 #include "backend/world_math.h"
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 #include "backend/skin_build.h"
 #endif
 #include "assets/texture.h"
@@ -503,7 +503,7 @@ void syncObjects() {
 	}
 }
 
-#ifdef GTASADS_SCMOBJECTTEST
+#ifdef SANOPENDREAS_SCMOBJECTTEST
 bool objectReady(int h) {
 	if (!scm_host::host().objects.get(h) || !s_props[h-1].visible) return false;
 	const int slot = s_models[s_props[h-1].in.model].slotIndex();
@@ -564,7 +564,7 @@ bool detailVisible(int model) {
 // Textures (CTxdStore-lite): one entry per (txd, texture name), refcounted by
 // the models that use it, LRU-evicted once unreferenced.
 // ----------------------------------------------------------------------------
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 u32 textureHits, textureReuses, textureEvictions, textureRetries, textureFailures;
 u32 textureUploadTotal, textureUploadPeak;
 #endif
@@ -582,7 +582,7 @@ static void releaseStaging(TexEntry& t) {
 	t.staging = nullptr;
 }
 static constexpr u32 STAGE_BYTES = 32 * 1024;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 bool textureStateValid() {
 	u32 staged = 0, vram = 0;
 	for (unsigned i = 0; i < WORLD_TEX_ENTRIES; ++i) {
@@ -604,7 +604,7 @@ static void freeTex(TexEntry& t) {
 	if (t.state == TEX_STAGED) {
 		releaseStaging(t);
 	} else if (t.state == TEX_READY) {
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 		++textureEvictions;
 #endif
 		s_texVram -= t.t->vramBytes;
@@ -686,7 +686,7 @@ static uint16_t requestTex(int txd, const char* name, uint32_t h) {
 	for (int t = txd, depth = 0; t >= 0 && t < s_hdr.numTxds && depth < 4; t = s_txds[t].parent, depth++) {
 		const int cached = worldTextureIndex(s_tex, WORLD_TEX_ENTRIES, t, h);
 		if (cached >= 0) {
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 			++textureHits;
 			textureReuses += !s_tex[cached].refs;
 #endif
@@ -716,12 +716,12 @@ static uint16_t requestTex(int txd, const char* name, uint32_t h) {
 
 void vblank() {
 	if (!s_tex || !s_stageBytes) {
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		s_stats.uploadUs = 0;
 #endif
 		return;
 	}
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	const u32 uploadT0 = timing::ticks();
 #endif
 	u32 spent = 0;
@@ -748,7 +748,7 @@ void vblank() {
 			if (v < 0) break;
 			freeTex(s_tex[v]);
 			if (!video::textureUploadWindow()) break;
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 			++textureRetries;
 #endif
 			t = tex::load(h, tex::GROUP_WORLD);
@@ -765,7 +765,7 @@ void vblank() {
 		spent += bytes;
 		s_stats.uploads++;
 		if (!t) {
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 			++textureFailures;
 #endif
 			te.state = TEX_FAILED;
@@ -784,9 +784,9 @@ void vblank() {
 		te.pal = pal < 0 ? 0 : (uint32_t)pal;
 	}
 	if (spent) glBindTexture(0, 0);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	s_stats.uploadUs = timing::usSince(uploadT0);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	textureUploadTotal += s_stats.uploadUs;
 	textureUploadPeak = std::max(textureUploadPeak, s_stats.uploadUs);
 #endif
@@ -925,7 +925,7 @@ static bool readGx(u32 offset, void* dst, u32 bytes) {
 }
 
 static void rejectGx(Slot& s) {
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	++s_stats.bakedRejected;
 #endif
 	gxBytes = 0;
@@ -989,7 +989,7 @@ void requestScene(float x, float y, float heading) {
 	const float rad = heading * 0.01745329252f;
 	sceneHint = { x - 32.f * sinf(rad), y + 32.f * cosf(rad), 24 };
 }
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 bool disablePrediction;
 bool legacyLod;
 // Keep the actual LOD instances so coverage is measured after polygon culling.
@@ -1079,7 +1079,7 @@ static bool startLoad(uint16_t model, int32_t priority) {
 	s.read = {source.offset, source.size, 0, source.txd, source.interior};
 	if (hit) {
 		s.read.done = ahead.bytes;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		++s_stats.predictedUsed;
 		s_stats.predictedReady += ahead.bytes == source.size;
 		s_stats.predictedBytes += ahead.bytes;
@@ -1208,7 +1208,7 @@ static inline void scaleUV(const int16_t uv[2], s32 scaleU, s32 scaleV, s32& u, 
 	v = ((int64_t)uv[1] * scaleV) >> 16;
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 static inline s32 posAt(const mdl::Geometry& g, int v, int k) {
 	const int pe = g.h->posExp;
 	return g.h->offset[k] + (pe >= 0 ? (s32)g.pos[v][k] * (1 << pe) : (s32)g.pos[v][k] >> -pe);
@@ -1256,7 +1256,7 @@ static inline void atomicPos(const mdl::Geometry& g, int v, const s32 mat[12], b
 	worldPosition(g.pos[v], g.h, mat, out, translate);
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 static __attribute__((noinline)) void referenceFrameMatrix(const mdl::Model& m, int frame, s32 out[12]) {
 	for (int k = 0; k < 12; k++) out[k] = k < 9 && k % 4 == 0 ? 4096 : 0;
 	for (int depth = 0; frame >= 0 && frame < m.numFrames && depth < m.numFrames; depth++) {
@@ -1561,7 +1561,7 @@ enum class Build { Pending, Done, Failed };
 
 static Build failCompile(Slot& s, int reason, u32 bytes) {
 	s.failure = {reason == 2 ? UINT_MAX : bytes, true};
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	s_stats.compileFailModel = s.model;
 	s_stats.compileFailReason = reason;
 	s_stats.compileFailBytes = bytes;
@@ -1696,7 +1696,7 @@ static bool flushChunk(Slot& s) {
 	return true;
 }
 
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 uint32_t storePeak, storeCalls, storeYields, storeOverrun, storeFailures;
 #endif
 static Build commitList(Slot& s, u32 start, u32 budget) {
@@ -1746,12 +1746,12 @@ static Build commitList(Slot& s, u32 start, u32 budget) {
 }
 
 static __attribute__((noinline)) Build storeList(Slot& s, u32 start, u32 budget) {
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	const u32 before = timing::ticks();
 	const u32 spent = timing::usSince(start);
 #endif
 	const Build result = commitList(s, start, budget);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	const u32 elapsed = timing::usSince(before);
 	storePeak = std::max(storePeak, elapsed);
 	++storeCalls;
@@ -1904,7 +1904,7 @@ static ITCM_CODE Build compile(Slot& s, u32 start, u32 budget) {
 	return storeList(s, start, budget);
 }
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 uint32_t slowestCompileUs, slowestModel, compileCount, compileFailures, compileSlices;
 #endif
 
@@ -1913,7 +1913,7 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 	if (job.owner && job.owner != &s) return false;
 	if (worldTexturePending(s_tex, s.tex, s.numTex, TEX_STAGED) >= 0) return false;
 	job.owner = &s;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	const u32 compileT0 = timing::ticks();
 #endif
 	if (s.baked && !job.words && !prepareGx(s)) {
@@ -1922,10 +1922,10 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 		return false;
 	}
 	const Build result = job.words ? storeList(s, start, budget) : compile(s, start, budget);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	const u32 elapsed = timing::usSince(compileT0);
 	s_stats.compileUs += elapsed;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	++compileSlices;
 	if (result != Build::Pending) ++compileCount;
 	if (result == Build::Failed) ++compileFailures;
@@ -1946,7 +1946,7 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 		s.state = SLOT_FAILED;
 		return false;
 	}
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	if (s.baked) ++s_stats.bakedLists;
 #endif
 	s.state = SLOT_READY;
@@ -1958,11 +1958,11 @@ static bool finishLoad(Slot& s, u32 start, u32 budget) {
 // ----------------------------------------------------------------------------
 // Cached candidates contain pointers into the current sector window.
 static bool s_viewValid;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 uint32_t cacheInvalidations;
 #endif
 static void invalidateGeometry() {
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	if (s_viewValid) ++cacheInvalidations;
 #endif
 	s_viewValid = false;
@@ -1977,7 +1977,7 @@ static void freeSector(Sector& sc) {
 // CIplStore. Mark even sectors with zero active placements, otherwise
 // requesting an IPL in an already resident cell would leave it invisible.
 static uint8_t s_iplActive, s_iplWanted, s_iplDeferred;
-#ifdef GTASADS_SCMIPLTEST
+#ifdef SANOPENDREAS_SCMIPLTEST
 int debugIplCount(int mask) {
 	int count=0;
 	for (const auto& sc : s_sectors)
@@ -2046,7 +2046,7 @@ static void launch(roadprops::Fallen& f,const col::Near& n,const roadprops::Impa
 	b.spin=240+speed/4;
 }
 
-#ifdef GTASADS_PROPTEST
+#ifdef SANOPENDREAS_PROPTEST
 bool loosePropMoved() {
 	for (unsigned i=0;i<s_fallenCount;++i) if (s_fallen[i].motion) {
 		const auto& b=s_looseProps[s_fallen[i].motion-1];
@@ -2672,7 +2672,7 @@ static inline bool inFrustum(const Cam& c, int32_t dx, int32_t dy, int32_t dz, i
 	return iabs(y) <= ((z * c.tanY) >> 12) + ((rad * c.secY) >> 12);
 }
 
-#if defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_ASMTEST)
 void frustumTest(FILE* out) {
 	Cam c{};
 	c.f[1] = c.r[0] = c.u[2] = 4096;
@@ -2806,7 +2806,7 @@ static inline __attribute__((always_inline)) HiddenCounts scanGeometry(const Cam
 	return counts;
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 uint32_t cacheHits, cacheMisses, cacheChecks, cacheErrors;
 
 static void checkCache(const Cam& c, uint8_t hidden) {
@@ -2866,10 +2866,10 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 	s_numVis = 0;
 	s_numGround = 0;
 	s_numWant = 0;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.missing = s_stats.missingNear = 0;
 #endif
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	probeCount = 0;
 #endif
 	const Motion motion{c.eye[0], c.eye[1], leadDx, leadDy, leadDx * leadDx + leadDy * leadDy};
@@ -2885,7 +2885,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		// Match LODs through the HD name, including abbreviated LOD names.
 		const uint16_t base = (in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels ?
 		                      in.linkedModel : in.model;
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 		if (inView && c.frustum && (in.lodSwitch & 0x8000) && in.linkedModel < s_hdr.numModels) {
 			if (probeCount < WORLD_VISIBLE_MAX) lodProbe[probeCount++] = &in;
 			else ++lodOverflow;
@@ -2911,7 +2911,7 @@ static inline __attribute__((always_inline)) void scanPass(const Cam& c, uint8_t
 		}
 		const int32_t d = visD2 > INT_MAX ? c.view + visRad : (int32_t)sqrt32((uint32_t)visD2);
 		const int32_t near = d - visRad > 0 ? d - visRad : 0;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		if (si == NONE || s_slots[si].state != SLOT_READY) {
 			++s_stats.missing;
 			if (near < 64 * 16) ++s_stats.missingNear;
@@ -3018,7 +3018,7 @@ static inline void rememberView(const Cam& c, uint8_t hidden) {
 static void scan(const Cam& c) {
 	const uint8_t hidden = detailFilter();
 	const bool repeat = sameView(c, hidden);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	const bool hit = repeat && s_cached >= 0 && s_cached <= WORLD_VISIBLE_MAX;
 #endif
 	if (!repeat) {
@@ -3026,10 +3026,10 @@ static void scan(const Cam& c) {
 	} else if (s_cached < 0) {
 		buildCache(c, hidden);
 	}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	if (hit) {
 		++cacheHits;
-#ifdef GTASADS_CACHECHECK
+#ifdef SANOPENDREAS_CACHECHECK
 		checkCache(c, hidden);
 #endif
 	} else ++cacheMisses;
@@ -3038,7 +3038,7 @@ static void scan(const Cam& c) {
 	else scanMoving(c, hidden);
 }
 
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 // After the last timing window, exercise key changes without moving the player.
 void cacheTest(FILE* out) {
 	// Sector streaming may invalidate the last scan during a drive.
@@ -3130,7 +3130,7 @@ static void predictModel(int dx, int dy, u32 start, u32 budget) {
 	auto* data = (uint8_t*)mem::reserveScratchTail(src.size);
 	if (!data) return;
 	ahead = {src, data, s_frame, 0, dx, dy, model};
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	++s_stats.predicted;
 #endif
 }
@@ -3149,11 +3149,11 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 	for (int n = 0; n < 2 && timing::usSince(t0) < budgetUs; n++) {
 		const int parse = worldParseSlot(s_slots, WORLD_MODEL_SLOTS);
 		if (parse < 0) break;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		const u32 parseT0 = timing::ticks();
 #endif
 		finishRead(s_slots[parse]);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		s_stats.modelParseUs += timing::usSince(parseT0);
 #endif
 		worked = true;
@@ -3165,13 +3165,13 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		const u32 left = s.read.size - s.read.done;
 		const u32 bytes = left < MODEL_READ_BYTES ? left : MODEL_READ_BYTES;
 		Pack& pack = s.read.interior ? streaming::g_interiors : streaming::g_models;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		const u32 readT0 = timing::ticks();
 #endif
 		const u32 offset = s.read.offset + s.read.done;
 		auto* dst = (uint8_t*)s.blob + s.read.done;
 		const bool readOk = s.baked ? readGx(offset, dst, bytes) : pack.read(offset, dst, bytes);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		s_stats.modelReadUs += timing::usSince(readT0);
 		if (!s.baked) {
 			s_stats.modelSeekUs += pack.lastSeekUs();
@@ -3188,11 +3188,11 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		s.read.done += bytes;
 		worked = true;
 		if (s.read.done == s.read.size && timing::usSince(t0) < budgetUs) {
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 			const u32 parseT0 = timing::ticks();
 #endif
 			finishRead(s);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 			s_stats.modelParseUs += timing::usSince(parseT0);
 #endif
 		}
@@ -3203,14 +3203,14 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		if (best < 0) break;
 		TexEntry& t = s_tex[best];
 		if (s_stageBytes && t.size > STAGE_BYTES - s_stageBytes) break;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		const u32 readT0 = timing::ticks();
 #endif
 		void* buf = streamAlloc(t.size, mem::TAG_TEXTURE);
 		if (!buf) break;
 		Pack& pack = s_txds[t.txd].pad ? streaming::g_interiors : streaming::g_models;
 		const bool readOk = pack.read(t.offset, buf, t.size);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		s_stats.texReadUs += timing::usSince(readT0);
 		s_stats.texSeekUs += pack.lastSeekUs();
 		s_stats.texDataUs += pack.lastDataUs();
@@ -3242,11 +3242,11 @@ static void stream(u32 budgetUs, int maxStarts, int dx = 0, int dy = 0) {
 		addWant(pin-1, -128*16);
 	for (int i = 0; i < s_numWant && maxStarts > 0 && pendingLoads < (s_area == 14 ? 1 : MAX_LOADING) && timing::usSince(t0) < budgetUs; i++) {
 		if (s_models[s_want[i].model].slotIndex() != NONE) continue;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		const u32 startT0 = timing::ticks();
 #endif
 		const bool started = startLoad(s_want[i].model, s_want[i].key);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 		s_stats.startUs += timing::usSince(startT0);
 #endif
 		if (!started) continue;
@@ -3415,8 +3415,8 @@ bool update(float x, float y, float leadX, float leadY, bool automatic) {
 			if (s.state != SLOT_FREE && (s_models[s.model].detail & hidden)) freeSlot(s);
 		}
 	}
-#ifdef GTASADS_DEBUG
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_DEBUG
+#ifdef SANOPENDREAS_ASMTEST
 	slowestCompileUs = compileCount = compileFailures = compileSlices = 0;
 	slowestModel = NONE;
 #endif
@@ -3433,7 +3433,7 @@ bool update(float x, float y, float leadX, float leadY, bool automatic) {
 	else if (entityCollision.search.ticks && (!collisionRequest.ticks || (s_frame & 1)))
 		serviceRequest(entityCollision.search);
 	else if (collisionRequest.ticks) serviceRequest(collisionRequest);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	s_stats.sectorUs = timing::usSince(sectorT0);
 #endif
 	// Driving allows one new model per update to bound heap pressure.
@@ -3448,7 +3448,7 @@ bool update(float x, float y, float leadX, float leadY, bool automatic) {
 	leadDx = (int)(leadX * 16);
 	leadDy = (int)(leadY * 16);
 	if (!automatic || leadDx * leadDx + leadDy * leadDy < 16 * 16 || s_area || (!fastDrive && !scripted)) leadDx = leadDy = 0;
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	if (disablePrediction) leadDx = leadDy = 0;
 #endif
 	u32 budget = UPDATE_US;
@@ -3485,11 +3485,11 @@ bool update(float x, float y, float leadX, float leadY, bool automatic) {
 
 // After the HUD, only resume an existing GX job. Never issue a file
 // read here. Leave time for the final allocation/copy and glFlush.
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 uint32_t extraUs, extraDone, extraFailed;
 #endif
 void finishFrame() {
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	extraUs = extraDone = extraFailed = 0;
 #endif
 	if (!job.owner) return;
@@ -3498,13 +3498,13 @@ void finishFrame() {
 	if (line >= 136) return;
 	const u32 budget = std::min<u32>((144 - line) * 63, UPDATE_US);
 	const u32 start = timing::ticks();
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	const u32 done = compileCount, failed = compileFailures;
 #endif
 	finishLoad(*job.owner, start, budget);
 	const u32 elapsed = timing::usSince(start);
 	s_stats.updateUs += elapsed;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	extraUs = elapsed;
 	extraDone = compileCount - done;
 	extraFailed = compileFailures - failed;
@@ -3824,7 +3824,7 @@ static void clearView(const SceneSearch* keep) {
 // Cover missing road sections with the actual walkable COL triangles.
 // No plane beneath the map: bridges retain their slope and height, and
 // holes in the collision mesh remain open. Never overlay a ready LOD.
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 uint32_t patchFrames;
 #endif
 static int drawGround(int32_t ox, int32_t oy, int32_t oz, int budget) {
@@ -3868,7 +3868,7 @@ static int drawGround(int32_t ox, int32_t oy, int32_t oz, int budget) {
 		});
 		if (started) glEnd();
 	}
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	patchFrames += faces != 0;
 #endif
 	return faces;
@@ -3980,7 +3980,7 @@ void draw(const DrawView& v) {
 	GFX_TEX_FORMAT = 0;
 	GFX_PAL_FORMAT = 0;
 	glBindTexture(0, 0);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 	for (int i = 0; i < probeCount; ++i) {
 		const Inst& in = *lodProbe[i];
 		const auto ready = [](uint16_t model) {

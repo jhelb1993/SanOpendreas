@@ -1,5 +1,5 @@
-#ifndef GTASADS_TEXTURE_H
-#define GTASADS_TEXTURE_H
+#ifndef SANOPENDREAS_TEXTURE_H
+#define SANOPENDREAS_TEXTURE_H
 
 #include "dtex.h"
 

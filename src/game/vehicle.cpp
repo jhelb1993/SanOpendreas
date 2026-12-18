@@ -29,7 +29,7 @@
 #include "game/missions.h"
 #include "game/vigilante.h"
 #include "game/peds.h"
-#if defined(GTASADS_DEBUG) && defined(GTASADS_TRAFFICTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_TRAFFICTEST)
 namespace peds { int debugImpact(const veh::Vehicle&); }
 #endif
 #include "game/peddata.h"
@@ -2213,11 +2213,11 @@ void step() {
 					c.roadPose = false;
 				}
 			}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 			const u32 start = timing::ticks();
 #endif
 			driveTraffic(c, physics);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 			s_stats.trafficTicks += timing::ticks() - start;
 			++s_stats.trafficCalls;
 			s_stats.trafficPhysics += physics;
@@ -2237,7 +2237,7 @@ void step() {
 		physStep(c);
 		++awake;
 	}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	const u32 pairStart = timing::ticks();
 #endif
 	// physStep already consumed world impacts. Keep just the strongest
@@ -2270,7 +2270,7 @@ void step() {
 		vehicleDamage(c, hitBy[i] - 1);
 		c.impactJ = 0;
 	}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.totalPairUs += timing::usSince(pairStart);
 #endif
 	// debris (CObject flying panels): gravity, tumble, bounce on the ground
@@ -2304,7 +2304,7 @@ void step() {
 	s_stats.awake = awake;
 	s_stats.stepUs = timing::usSince(t0);
 	s_stats.queryUs = timerTicks2usec(g_colTicks);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	++s_stats.steps;
 	s_stats.totalStepUs += s_stats.stepUs;
 	s_stats.totalQueryUs += s_stats.queryUs;
@@ -2876,7 +2876,7 @@ static void serviceRoadblocks() {
 		nextBarrier=s_trafficFrame+600;
 }
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_TRAFFICTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_TRAFFICTEST)
 void trafficTest(unsigned frame) {
 	if (frame==1) cutscene::stop();
 	if (frame==30) player::teleport(2520.f,-1729.f,14.f,0.f);
@@ -2978,7 +2978,7 @@ void trafficTest(unsigned frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSERVICETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSERVICETEST)
 void serviceTest(unsigned frame) {
 	const auto& g=player::g;
 	auto& rules=const_cast<scm::WorldRules&>(scm_host::rules());

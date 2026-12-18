@@ -1,5 +1,5 @@
 // g++ -std=c++17 -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections -Itools/hosthud -Iplatform/nds -I. -Isrc tools/tests/radar_affine_test.cpp platform/nds/game/hud/subfb.cpp -o /tmp/radar-affine
-// /tmp/radar-affine build/gtasads/models/radar.dsrt
+// /tmp/radar-affine build/sanopendreas/models/radar.dsrt
 // Include the renderer to use its actual disc, mip selection and Q12 rasterizer.
 #include "game/hud/radar.cpp"
 #include <cstdlib>

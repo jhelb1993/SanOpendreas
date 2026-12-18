@@ -1,5 +1,5 @@
-#ifndef SAREWRITE_GAME_CLOCK_H
-#define SAREWRITE_GAME_CLOCK_H
+#ifndef SANOPENDREAS_GAME_CLOCK_H
+#define SANOPENDREAS_GAME_CLOCK_H
 
 #include <stdint.h>
 

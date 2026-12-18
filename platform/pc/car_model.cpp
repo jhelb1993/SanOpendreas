@@ -1,13 +1,22 @@
+#include "platform/pc/vehicle_pose.h"
 #include "platform/pc/police.h"
+#include "platform/pc/scm.h"
 #include "platform/pc/car.h"
+#include "platform/pc/multiplayer.h"
 #include "platform/pc/tyre_effects.h"
 #include "platform/pc/pedestrians.h"
 #include "game/player.h"
+#include "game/timecycle.h"
+#include "game/collision.h"
 #include "mem/mem.h"
 extern "C" {
 #include "tools/portable/txd.h"
 }
 #include <GL/gl.h>
+#ifdef __3DS__
+#include "platform/3ds/visibility.h"
+#include "platform/3ds/indexed.h"
+#endif
 #include <math.h>
 #include <initializer_list>
 #include <stdio.h>
@@ -29,8 +38,72 @@ struct Fragment {
 Fragment pieces[12]{};
 unsigned nextPiece;
 
+uint8_t palette[256][3];
+int colorCount;
+
+// Approximate the vehicle environment map with the sky and horizon.
+// All directions are in eye space, including for moving door atomics.
+struct FinishLight {
+    float up[3],sun[3],sky[3],day;
+    void begin() {
+        GLfloat view[16];
+        glGetFloatv(GL_MODELVIEW_MATRIX,view);
+        const auto* s=timecycle::vectorToSun();
+        const auto& c=timecycle::current();
+        day=timecycle::loaded() ? 1.f-timecycle::dayNightBalance() : 1.f;
+        const unsigned char horizon[]={c.skyBotR,c.skyBotG,c.skyBotB};
+        for (int i=0;i<3;i++) {
+            up[i]=view[4+i];
+            sun[i]=view[i]*s[0]+view[4+i]*s[2]-view[8+i]*s[1];
+            sky[i]=.12f+day*.58f+horizon[i]*(.30f/255);
+        }
+    }
+} finish;
+
+struct SurfaceLight {
+    float up[3],sun[3],eye[3],eyeHeight;
+    void transform() {
+        GLfloat m[16];
+        glGetFloatv(GL_MODELVIEW_MATRIX,m);
+        float inv=-1.f/sqrtf(.0001f+m[12]*m[12]+m[13]*m[13]+m[14]*m[14]);
+        float v[]={m[12]*inv,m[13]*inv,m[14]*inv};
+        eyeHeight=0;
+        for (int i=0;i<3;i++) {
+            eyeHeight+=v[i]*finish.up[i];
+            const float* a=m+4*i;
+            up[i]=a[0]*finish.up[0]+a[1]*finish.up[1]+a[2]*finish.up[2];
+            sun[i]=a[0]*finish.sun[0]+a[1]*finish.sun[1]+a[2]*finish.sun[2];
+            eye[i]=a[0]*v[0]+a[1]*v[1]+a[2]*v[2];
+        }
+    }
+    struct Shading { float diffuse,shine; };
+    Shading sample(const double* n) const {
+        const float x=n[0],y=n[1],z=n[2];
+        auto dot=[&](const float* a) { return x*a[0]+y*a[1]+z*a[2]; };
+        float vertical=dot(up);
+        float reflected=2*dot(eye)*vertical-eyeHeight;
+        float band=fmaxf(0.f,1.f-fabsf(reflected-.48f)*2.15f);
+        return {.70f+.16f*vertical+.18f*finish.day*fmaxf(0,dot(sun)),
+                .034f+.28f*band*band+.07f*fmaxf(0,reflected)};
+    }
+    static void color(Shading shade,const unsigned char* rgb,const unsigned char* light,float alpha,bool pane) {
+        auto channel=[&](int i) {
+            if (pane) return (.09f+shade.shine*.85f)*finish.sky[i];
+            return rgb[i]*light[i]*(shade.diffuse/65025.f)+shade.shine*finish.sky[i];
+        };
+        glColor4f(channel(0),channel(1),channel(2),alpha);
+    }
+};
 struct RenderModel {
+bool road=false;
+int primaryIndex=-1,secondaryIndex=-1;
 Model model{};
+#ifdef __3DS__
+float drawRadius=4.f;
+int lodAtomic=-1;
+ctr::IndexedMesh* indexed=nullptr;
+unsigned compiled=0;
+#endif
 int paint;
 dff_model mesh;
 int stage,wheel=-1;
@@ -57,6 +130,34 @@ bool readDefinitions(original_world& world,int id) {
     if (vehparse_handling((char*)data,length,&entries,&count))
         for (size_t i=0;i<count;i++)
             if (!strcasecmp(entries[i].name,model.ide.handling)) model.handling=entries[i];
+    // cHandlingDataMgr::LoadHandlingData, class rows share the IDE handling key.
+    if (model.specialized()) {
+        char tag=model.bike() ? '!' : model.boat() ? '%' : '$';
+        const char* end=(char*)data+length;
+        for (const char* row=(char*)data;row<end;) {
+            const char* next=(const char*)memchr(row,'\n',end-row);
+            if (!next) next=end;
+            if (*row==tag && next-row<512) {
+                char line[512],name[128];
+                memcpy(line,row,next-row);
+                line[next-row]=0;
+                int start=0;
+                if (sscanf(line+1,"%127s%n",name,&start)==1 && !strcasecmp(name,model.ide.handling)) {
+                    char* cursor=line+1+start;
+                    for (auto& field:model.special) {
+                        char* after;
+                        float value=strtof(cursor,&after);
+                        if (after==cursor || !isfinite(value)) break;
+                        field=value;
+                        cursor=after;
+                    }
+                    break;
+                }
+            }
+            if (next==end) break;
+            row=next+1;
+        }
+    }
     free(entries);
     free(data);
     auto& h=model.handling;
@@ -75,8 +176,9 @@ bool readDefinitions(original_world& world,int id) {
         down=prev+.42f*(end-prev);
         prev=end;
     }
-    return h.mass>0 && h.turn_mass>0 && top>0 && h.max_flat>0 && h.engine_accel>0 && h.brake_decel>0 &&
+    road=h.mass>0 && h.turn_mass>0 && top>0 && h.max_flat>0 && h.engine_accel>0 && h.brake_decel>0 &&
            h.steering_lock>0 && model.ide.wheel_front>.1;
+    return true;
 }
 
 bool readModel(original_world& world) {
@@ -91,6 +193,10 @@ bool readModel(original_world& world) {
     }
     for (unsigned i=0;i<model.body.count;i++) {
         const auto& sphere=model.body.spheres[i];
+#ifdef __3DS__
+        // Allow extra space for open doors and the projected footprint.
+        drawRadius=fmaxf(drawRadius,sqrtf(sphere.x*sphere.x+sphere.y*sphere.y+sphere.z*sphere.z)+sphere.r+1.f);
+#endif
         model.roofZ=fmaxf(model.roofZ,sphere.z+sphere.r);
     }
     const char* names[]={"wheel_lf_dummy","wheel_rf_dummy","wheel_lb_dummy","wheel_rb_dummy"};
@@ -112,14 +218,19 @@ bool readModel(original_world& world) {
             if (k<6 && strstr(f.name,"_dummy")) part.hinge=k;
             break;
         }
-        if (!strcmp(f.name,"ped_frontseat")) {
-            auto& seat=model.seat;
+        for (int end=0;end<2;end++) if (!strcmp(f.name,end ? "taillights" : "headlights"))
+            for (int k=0;k<3;k++) model.lamps[end][k]=f.pos[k];
+        bool rear=!strcmp(f.name,"ped_backseat");
+        if (rear || !strcmp(f.name,"ped_frontseat")) {
+            if (rear) model.hasRearSeat=true;
+            auto& seat=rear ? model.rearSeat : model.seat;
             seat[0]=-fabs(f.pos[0]); seat[1]=f.pos[1]; seat[2]=f.pos[2];
         }
         for (int j=0;j<4;j++) if (!strcmp(f.name,names[j])) dummies[j]=i;
     }
-    for (int id:dummies) if (id<0) return false;
+    for (int id:dummies) if (id<0) road=false;
     for (int i=0;i<4;i++) {
+        if (dummies[i]<0) continue;
         const auto& pos=mesh.frames[dummies[i]].pos;
         model.wheel[i][0]=pos[0];
         model.wheel[i][1]=pos[1];
@@ -127,14 +238,20 @@ bool readModel(original_world& world) {
     }
     // CAutomobile::SetupSuspensionLines / CalculateHeightAboveRoad.
     const auto& spring=model.handling.suspension;
-    if (!(spring[0]>.25 && spring[3]>spring[4])) return false;
-    const float rest=spring[4]+(spring[3]-spring[4])*.25/spring[0];
-    model.rideHeight=model.ide.wheel_front*.5f-model.wheel[0][2]-rest;
-    model.wheelbase=mesh.frames[dummies[0]].pos[1]-mesh.frames[dummies[2]].pos[1];
+    if (!(spring[0]>.25 && spring[3]>spring[4])) road=false;
+    if (road) {
+        const float rest=spring[4]+(spring[3]-spring[4])*.25/spring[0];
+        model.rideHeight=model.ide.wheel_front*.5f-model.wheel[0][2]-rest;
+        model.wheelbase=mesh.frames[dummies[0]].pos[1]-mesh.frames[dummies[2]].pos[1];
+    }
     for (unsigned i=0;i<mesh.atomic_count;i++) {
         const auto& a=mesh.atomics[i];
         if (a.frame>=mesh.frame_count || a.geometry>=mesh.geometry_count) return false;
         if (!strcmp(mesh.frames[a.frame].name,"wheel")) wheel=a.geometry;
+#ifdef __3DS__
+        if (parts[a.frame].lod && mesh.geometries[a.geometry].triangle_count)
+            lodAtomic=int(i);
+#endif
         const auto& g=mesh.geometries[a.geometry];
         for (unsigned j=0;j<g.material_count;j++) {
             const char* name=g.materials[j].texture;
@@ -145,7 +262,22 @@ bool readModel(original_world& world) {
         }
     }
     gamefiles_read_file(&world.files,"models/generic/vehicle.txd",&generic,&genericSize);
-    if (model.wheelbase<=1 || wheel<0) return false;
+    if (model.bike()) {
+        model.wheelbase=1.4f;
+        model.rideHeight=.55f;
+        for (unsigned i=0;i<mesh.frame_count;i++) {
+            auto& f=mesh.frames[i];
+            if (!strcmp(f.name,"wheel_front"))
+                model.rideHeight=fmaxf(.32f,model.ide.wheel_front*.5f-f.pos[2]);
+        }
+    } else if (model.rotor() || model.plane()) model.rideHeight=1.2f;
+    if (model.wheelbase<=1 || wheel<0) road=false;
+    if (!road) {
+        // Non-automobiles keep their own hierarchy, including bike forks,
+        // propellers and landing gear. The road solver needs four wheels.
+        wheel=-1;
+        return mesh.atomic_count!=0;
+    }
     // Like vehiclemodel.cpp, normalize the actual DFF tyre to the IDE
     // diameter. A 70 cm tyre may already measure 70 cm in mesh space.
     const auto& tyre=mesh.geometries[wheel];
@@ -182,23 +314,69 @@ void loadTexture(original_world& world,Texture& t) {
 
 void geometry(const dff_geometry& g,const unsigned char* light,bool glass) {
     if (!g.vertices || !g.triangles) return;
-    for (unsigned m=0;m<g.material_count;m++) {
+    unsigned batches=g.material_count;
+    SurfaceLight surface{};
+    bool transformed=false;
+#ifdef __3DS__
+    const auto* cache=indexed ? indexed+(&g-mesh.geometries) : nullptr;
+    bool bound=false;
+    if (cache && cache->fixed) batches=cache->count;
+#endif
+    for (unsigned batch=0;batch<batches;batch++) {
+        unsigned m=batch;
+#ifdef __3DS__
+        if (cache && cache->fixed) m=cache->batches[batch].material;
+#endif
         const auto& mat=g.materials[m];
         const auto* c=mat.rgba;
         // The cracked windscreen stores coverage in its texture, even
         // when the material itself is nearly opaque.
         if ((c[3]<240 || !strcasecmp(mat.texture,"vehicleshatter128"))!=glass) continue;
+        const bool mainPaint=c[0]==60 && c[1]==255 && !c[2];
+        const bool trimPaint=c[0]==255 && !c[1] && c[2]==175;
+        const bool painted=mainPaint || trimPaint;
+        const bool pane=glass && c[3]<240 && !strcasecmp(mat.texture,"vehiclegeneric256");
+        const bool reflective=g.normals && (painted || pane);
+        if (reflective && !transformed) {
+            surface.transform();
+            transformed=true;
+        }
+        // vehiclegrunge256 is the dirt layer. The base paint is clean.
         GLuint id=0;
-        if (g.uvs && *mat.texture)
+        if (g.uvs && *mat.texture && !(reflective && pane) && !(painted && !strcasecmp(mat.texture,"vehiclegrunge256")))
             for (unsigned k=0;k<textureCount;k++)
                 if (!strcmp(textures[k].name,mat.texture)) { id=textures[k].id; break; }
         if (id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,id); }
         else glDisable(GL_TEXTURE_2D);
         // CVehicleModelInfo primary and secondary paint placeholders.
         static const unsigned char primary[][3]={{46,109,78},{150,49,38},{195,182,141},{52,83,133},{90,95,102},{15,17,19}},secondary[]={201,208,185};
-        const auto* rgb=c[0]==60 && c[1]==255 && !c[2] ? primary[paint] :
-                        c[0]==255 && !c[1] && c[2]==175 ? secondary : c;
+        const auto* rgb=mainPaint ? (unsigned(primaryIndex)<unsigned(colorCount) ? palette[primaryIndex] : primary[paint]) :
+                        trimPaint ? (unsigned(secondaryIndex)<unsigned(colorCount) ? palette[secondaryIndex] : secondary) : c;
         glColor4ub(rgb[0]*light[0]/255,rgb[1]*light[1]/255,rgb[2]*light[2]/255,c[3]);
+#ifdef __3DS__
+        if (cache && cache->fixed) {
+            const auto& b=cache->batches[batch];
+            if (reflective) {
+                // PICA uses one material colour. Average across the batch
+                // so a single triangle cannot flash the entire chassis.
+                SurfaceLight::Shading mean{};
+                const unsigned count=b.count<8 ? b.count : 8;
+                for (unsigned j=0;j<count;j++) {
+                    unsigned v=cache->indices[b.first+j*b.count/count];
+                    auto value=surface.sample(g.normals+3*v);
+                    mean.diffuse+=value.diffuse/count;
+                    mean.shine+=value.shine/count;
+                }
+                surface.color(mean,rgb,light,c[3]/255.f,pane);
+            } else if (g.normals)
+                glColor4f(rgb[0]*light[0]*b.shade/65025.f,rgb[1]*light[1]*b.shade/65025.f,
+                          rgb[2]*light[2]*b.shade/65025.f,c[3]/255.f);
+            if (!bound && !ctr::beginIndexed(cache->fixed)) return;
+            bound=true;
+            ctr::drawIndexed(cache->indices+b.first,b.count);
+            continue;
+        }
+#endif
         glBegin(GL_TRIANGLES);
         for (unsigned t=0;t<g.triangle_count;t++) {
             const auto* idx=g.triangles+4*t;
@@ -206,7 +384,9 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass) {
             for (int j=0;j<3;j++) {
                 if (id) glTexCoord2dv(g.uvs+2*idx[j]);
                 const auto* v=g.vertices+3*idx[j];
-                if (g.normals) {
+                if (reflective) {
+                    surface.color(surface.sample(g.normals+3*idx[j]),rgb,light,c[3]/255.f,pane);
+                } else if (g.normals) {
                     const double* n=g.normals+3*idx[j];
                     float shade=.78f+.18f*n[2]-.1f*n[0]+.08f*n[1];
                     glColor4f(rgb[0]*light[0]*shade/65025.f,rgb[1]*light[1]*shade/65025.f,
@@ -219,13 +399,15 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass) {
     }
 }
 
-bool applyFrame(int index,const Car& car,unsigned isolated=0) {
+bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool glass=false) {
     int chain[32],n=0;
     bool matched=!isolated;
     unsigned component=0;
     for (int i=index;i>=0;i=mesh.frames[i].parent) {
         const auto& part=parts[i];
-        if (n==32 || part.lod || (part.bit&car.missing)) return false;
+        if (n==32 || (part.lod && !low) || (part.bit&car.missing)) return false;
+        // Door glass can be a child of the hinge or share the door atomic.
+        if (glass && part.hinge>=2 && (car.openWindows&(1u<<(part.hinge-2)))) return false;
         if (part.bit==isolated) matched=true;
         if (!component && part.bit) component=part.bit;
         if (part.damaged ? !(part.bit&car.damaged) : part.intact && (part.bit&car.damaged)) return false;
@@ -261,6 +443,17 @@ int load(original_world& world,int id) {
     if (stage==0) { if (!readDefinitions(world,id)) return -1; ++stage; return 0; }
     if (stage==1) { if (!readModel(world)) return -1; ++stage; return 0; }
     if (loaded<textureCount) { loadTexture(world,textures[loaded++]); return 0; }
+#ifdef __3DS__
+    if (!compiled && mesh.geometry_count) {
+        indexed=static_cast<ctr::IndexedMesh*>(mem::alloc(sizeof(*indexed)*mesh.geometry_count,mem::TAG_WORLD));
+        if (indexed) memset(indexed,0,sizeof(*indexed)*mesh.geometry_count);
+    }
+    if (indexed && compiled<mesh.geometry_count) {
+        indexed[compiled].build(mesh.geometries[compiled],false);
+        ++compiled;
+        return 0;
+    }
+#endif
     free(generic); generic=nullptr;
     return 1;
 }
@@ -292,33 +485,138 @@ void driver() {
     section(.66f,.07f,.11f,.12f);
 }
 
+// CVehicle::DoHeadLightEffect. Fit a fading strip to nearby collision
+// surfaces. Stop at missing ground, abrupt drops and solid obstacles.
+void projectLights(const Car& car) const {
+    // Sample the two bright lobes more densely than the fading tail.
+    // A wall clips the profile instead of compressing it against the bumper.
+    static constexpr float distance[]={1.24f,2.35f,3.6f,5.5f,8.f,12.f};
+    static constexpr float opacity[]={0,.33f,.35f,.17f,.055f,0};
+    constexpr float range=distance[5];
+    const float* lamp=model.lamps[0];
+    if (!lamp[1] || !col::inWindow(car.x,car.y) || fabsf(car.roll)>1.1f) return;
+    const float s=sinf(car.heading),c=cosf(car.heading);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glDepthMask(GL_FALSE);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE);
+    for (int side:{-1,1}) {
+        if ((side>0 && fabsf(lamp[0])<.05f) || (car.brokenLights&(side<0 ? 1 : 4))) continue;
+        const float off=side*fabsf(lamp[0]);
+        float origin[]={car.x+c*off-s*lamp[1],car.y+s*off+c*lamp[1],car.z+lamp[2]};
+        float end[]={origin[0]-s*range,origin[1]+c*range,origin[2]+range*sinf(car.pitch)};
+        col::Hit hit;
+        const float reach=col::castSegment(origin,end,hit) ? range*hit.t : range;
+        if (reach<=distance[0]) continue;
+        struct Row { float x,y,z,r,dz,alpha; } rows[6];
+        int n=0;
+        float z=car.z-model.rideHeight;
+        for (int i=0;i<6;i++) {
+            const float d=fminf(distance[i],reach);
+            float x=origin[0]-s*d,y=origin[1]+c*d;
+            if (!col::groundAt(x,y,z+1.f,z-1.3f,hit) || hit.nz<.7f) break;
+            z=hit.z;
+            float r=.37f+fminf(d,5.5f)*.29f;
+            float alpha=opacity[i];
+            if (d<distance[i] && i) {
+                float t=(d-distance[i-1])/(distance[i]-distance[i-1]);
+                alpha=opacity[i-1]+t*(alpha-opacity[i-1]);
+            }
+            rows[n++]={x,y,z+.04f,r,-r*(c*hit.nx+s*hit.ny)/hit.nz,alpha};
+            if (d>=reach) break;
+        }
+        if (n<2) continue;
+        glBegin(GL_TRIANGLES);
+        auto vertex=[&](const Row& row,int edge) {
+            glColor4f(1,.92f,.68f,edge ? 0 : row.alpha);
+            glVertex3f(row.x+c*row.r*edge,row.z+row.dz*edge,-row.y-s*row.r*edge);
+        };
+        for (int i=1;i<n;i++) for (int j=-1;j<1;j++) {
+            vertex(rows[i-1],j); vertex(rows[i-1],j+1); vertex(rows[i],j);
+            vertex(rows[i],j); vertex(rows[i-1],j+1); vertex(rows[i],j+1);
+        }
+        glEnd();
+    }
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+}
+
+// CShadows::StoreShadowForVehicle. Parked network cars have no local
+// suspension contacts. Project onto the road independently of physics.
+void drawShadow(const Car& car) const {
+    col::Hit hit;
+    if (!col::groundAt(car.x,car.y,car.z+.1f,car.z-model.rideHeight-1.8f,hit) || hit.nz<.65f) return;
+    float lift=fmaxf(0,car.z-model.rideHeight-hit.z);
+    float width=road ? fabsf(model.wheel[0][0])+model.ide.wheel_front*.48f : model.bike() ? .42f : 1.35f;
+    float length=road ? model.wheelbase*.5f+.98f : model.bike() ? 1.15f : 2.7f;
+    float forward=road ? .5f*(model.wheel[0][1]+model.wheel[2][1]) : 0;
+    float s=sinf(car.heading),c=cosf(car.heading);
+    const float* sun=timecycle::vectorToSun();
+    float offset=(.42f+lift)*finish.day;
+    float opacity=(.36f+.26f*finish.day)*(1-lift/1.8f);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    auto vertex=[&](float x,float y) {
+        float dx=c*x-s*y-sun[0]*offset,dy=s*x+c*y-sun[1]*offset;
+        float z=hit.z+.028f-(hit.nx*dx+hit.ny*dy)/hit.nz;
+        glVertex3f(car.x+dx,z,-car.y-dy);
+    };
+    static constexpr float outline[][2]={{1,0},{.96f,.72f},{.78f,.95f},{0,1},{-.78f,.95f},
+        {-.96f,.72f},{-1,0},{-.96f,-.72f},{-.78f,-.95f},{0,-1},{.78f,-.95f},{.96f,-.72f},{1,0}};
+    glBegin(GL_TRIANGLE_FAN);
+    glColor4f(0,0,0,opacity);
+    vertex(0,forward);
+    for (auto& p:outline) vertex(width*p[0]*.79f,forward+length*p[1]*.83f);
+    glEnd();
+    glBegin(GL_QUAD_STRIP);
+    for (auto& p:outline) {
+        glColor4f(0,0,0,opacity);
+        vertex(width*p[0]*.79f,forward+length*p[1]*.83f);
+#ifdef __3DS__
+        // The PICA compatibility path uses one colour per draw.
+        glColor4f(0,0,0,opacity*.4f);
+#else
+        glColor4f(0,0,0,0);
+#endif
+        vertex(width*p[0]*1.19f,forward+length*p[1]*1.12f);
+    }
+    glEnd();
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+}
+
 void draw(const Car& car,const unsigned char light[3]) {
+    bool low=false;
+    bool shadow=car.contacts || (car.traffic && !car.coast && !car.vertical) || mp_playing();
+#ifdef __3DS__
+    const float d2=ctr::frustum.distanceSquared(car.x,car.y,car.z,drawRadius);
+    if (d2<0 && !car.occupied) return;
+    shadow=shadow && d2<42*42;
+    // The original chassis_vlo already contains wheel silhouettes.
+    low=lodAtomic>=0 && d2>48*48 && !car.occupied && car.stage==Stage::Free &&
+        !car.openWindows && !car.damaged && !car.missing && !car.burst && !car.wreckTicks && !burning(car);
+    if (low) for (float door:car.doors) if (door>0) low=false;
+#endif
+    if (shadow) drawShadow(car);
+    if (!low && car.headlights()) projectLights(car);
     paint=car.paint;
+    primaryIndex=car.primaryColor; secondaryIndex=car.secondaryColor;
     glPushMatrix();
     glTranslatef(car.x,car.z,-car.y);
     glRotatef(car.heading*57.29578f,0,1,0);
     glRotatef(-90,1,0,0);
     glRotatef(car.pitch*57.29578f,1,0,0);
     glRotatef(car.roll*57.29578f,0,1,0);
-    if (car.contacts || (car.traffic && !car.coast && !car.vertical)) {
-        // A soft footprint follows the plane fitted to the four wheel contacts.
-        glDisable(GL_TEXTURE_2D);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-        glDepthMask(GL_FALSE);
-        glBegin(GL_TRIANGLE_FAN);
-        glColor4f(0,0,0,.68f);
-        glVertex3f(0,0,.035f-model.rideHeight);
-        glColor4f(0,0,0,0);
-        for (int i=0;i<=24;i++) {
-            float angle=i*(6.2831853f/24);
-            glVertex3f(1.75f*cosf(angle),3.65f*sinf(angle),.035f-model.rideHeight);
-        }
-        glEnd();
-        glDepthMask(GL_TRUE);
-        glDisable(GL_BLEND);
-    }
-    for (int i=0;i<4;i++) {
+#ifndef __3DS__
+    // Cut out the transparent parts of opaque decals such as door handles.
+    // PICA already applies this test to non-blended materials.
+    glEnable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER,.35f);
+#endif
+    for (int i=0;road && !low && i<4;i++) {
         glPushMatrix();
         glTranslatef(0,0,car.travel[i]);
         applyFrame(dummies[i],car);
@@ -339,6 +637,9 @@ void draw(const Car& car,const unsigned char light[3]) {
     }
     for (int pass=0;pass<2;pass++) {
         if (pass) {
+#ifndef __3DS__
+            glDisable(GL_ALPHA_TEST);
+#endif
             bool local=car.stage!=Stage::Free && car.stage!=Stage::Approach;
             if (local) {
                 float at[3];
@@ -348,29 +649,45 @@ void draw(const Car& car,const unsigned char light[3]) {
                 pc_actor_draw(light);
                 glPopMatrix();
             }
-            if ((!local && car.occupied) || car.traffic) {
+            if (!low && mp_playing()) mp_game::seats(int(&car-cars),model.seat,light);
+            else if (!low && !local && car.occupied) {
+                float at[3];
+                seatPoint(model,car.doorSeat,at);
+                if (car.shuffleTicks) at[0]*=car.shuffleTicks/18.f-1;
+                glPushMatrix();
+                glTranslatef(at[0],at[1],at[2]);
+                pc_actor_draw(light);
+                glPopMatrix();
+            }
+            if (!low && !mp_playing() && car.traffic) {
                 const auto& seat=model.seat;
                 glPushMatrix();
                 glTranslatef(seat[0],seat[1],seat[2]);
-                if (car.occupied) pc_actor_draw(light);
-                else if (hypotf(car.x-player::g.x,car.y-player::g.y)>22 ||
+                if (hypotf(car.x-player::g.x,car.y-player::g.y)>22 ||
                          !pc_ped::drawDriver(int(&car-cars),light)) driver();
                 glPopMatrix();
             }
+            if (!low && !mp_playing()) pc_ped::drawPassengers(int(&car-cars)+1,light);
             glEnable(GL_BLEND);
             glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             glDepthMask(GL_FALSE);
         }
         for (unsigned i=0;i<mesh.atomic_count;i++) {
             const auto& a=mesh.atomics[i];
+#ifdef __3DS__
+            if (low && int(i)!=lodAtomic) continue;
+#endif
             if (int(a.geometry)==wheel) continue;
             glPushMatrix();
-            if (applyFrame(a.frame,car)) geometry(mesh.geometries[a.geometry],light,pass!=0);
+            if (applyFrame(a.frame,car,0,low,pass!=0)) geometry(mesh.geometries[a.geometry],light,pass!=0);
             glPopMatrix();
         }
     }
     glDisable(GL_TEXTURE_2D);
-    if (burning(car)) {
+    const bool lit=car.headlights();
+    const bool emergency=car.signal() && !pc_scm::rules().vehicleBlackout;
+    const bool fire=burning(car);
+    if (lit || emergency || fire) {
         // Camera-facing, soft-edged puffs. Use eye-space offsets so the
         // flames stay upright as the vehicle pitches and rolls.
         GLfloat m[16];
@@ -388,20 +705,38 @@ void draw(const Car& car,const unsigned char light[3]) {
             for (int j=0;j<=10;j++) glVertex3f(u+r*cosf(j*.628319f),v+h*sinf(j*.628319f),w);
             glEnd();
         };
-        float t=(car.wreckTicks ? 1500-car.wreckTicks : car.burnTicks)/60.f;
-        float engine=model.wheelbase*.5f;
-        for (int i=0;i<10;i++) {
-            float f=fmodf(t*.76f+i*.1f,1.f);
-            puff(.23f*sinf(i*8.f+t*2),engine-car.speed*f*.12f,.74f+2.6f*f,
-                 .58f+f,.65f+f,.13f,.12f,.11f,.52f*(1-f));
+        if (lit) for (int end=0;end<2;end++) {
+            const float* pos=model.lamps[end];
+            if (!pos[1]) continue;
+            for (int side:{-1,1}) {
+                if (side>0 && fabsf(pos[0])<.05f) continue;
+                if (car.brokenLights & (end ? 64 : side<0 ? 1 : 4)) continue;
+                const float x=side*fabsf(pos[0]),y=pos[1]+(end ? -.05f : .05f);
+                puff(x,y,pos[2],.20f,.115f,1,end ? .08f : .95f,end ? .04f : .72f,.65f);
+                puff(x,y,pos[2],.115f,.065f,1,end ? .16f : 1.f,end ? .08f : .9f,1);
+            }
         }
-        glBlendFunc(GL_SRC_ALPHA,GL_ONE);
-        for (int i=0;i<28;i++) {
-            float f=fmodf(t*1.8f+i*.382f,1.f);
-            float x=.53f*sinf(i*5.f+t*2.f)*(1-.55f*f);
-            float y=engine+.27f*cosf(i*8.f)-car.speed*f*.035f;
-            puff(x,y,.45f+f*(.8f+.25f*sinf(i+t*4)),.38f-.23f*f,.46f-.18f*f,
-                 1,.58f-.41f*f,.04f,.83f*(1-f*f));
+        // Server-enabled sirens on civilian models have no roof light bar.
+        if (emergency && (!mp_playing() || emergencyVehicle(model.ide.id))) {
+            const bool red=flashPhase();
+            puff(red ? -.38f : .38f,0,model.roofZ+.04f,.28f,.16f,red ? 1.f : .12f,.2f,red ? .06f : 1.f,1);
+        }
+        if (fire) {
+            float t=(car.wreckTicks ? 1500-car.wreckTicks : car.burnTicks)/60.f;
+            float engine=model.wheelbase*.5f;
+            for (int i=0;i<10;i++) {
+                float f=fmodf(t*.76f+i*.1f,1.f);
+                puff(.23f*sinf(i*8.f+t*2),engine-car.speed*f*.12f,.74f+2.6f*f,
+                     .58f+f,.65f+f,.13f,.12f,.11f,.52f*(1-f));
+            }
+            glBlendFunc(GL_SRC_ALPHA,GL_ONE);
+            for (int i=0;i<28;i++) {
+                float f=fmodf(t*1.8f+i*.382f,1.f);
+                float x=.53f*sinf(i*5.f+t*2.f)*(1-.55f*f);
+                float y=engine+.27f*cosf(i*8.f)-car.speed*f*.035f;
+                puff(x,y,.45f+f*(.8f+.25f*sinf(i+t*4)),.38f-.23f*f,.46f-.18f*f,
+                     1,.58f-.41f*f,.04f,.83f*(1-f*f));
+            }
         }
         glPopMatrix();
         glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
@@ -433,7 +768,7 @@ void fragment(const Fragment& piece,const unsigned char* light) {
         for (unsigned i=0;i<mesh.atomic_count;i++) {
             const auto& a=mesh.atomics[i];
             glPushMatrix();
-            if (applyFrame(a.frame,car,piece.bit)) geometry(mesh.geometries[a.geometry],light,pass!=0);
+            if (applyFrame(a.frame,car,piece.bit,false,pass!=0)) geometry(mesh.geometries[a.geometry],light,pass!=0);
             glPopMatrix();
         }
     }
@@ -443,13 +778,18 @@ void fragment(const Fragment& piece,const unsigned char* light) {
 }
 
 void unload() {
+#ifdef __3DS__
+    for (unsigned i=0;i<compiled;++i) indexed[i].release();
+    mem::free(indexed); indexed=nullptr; compiled=0; lodAtomic=-1; drawRadius=4.f;
+#endif
     mem::free(parts); parts=nullptr;
     free(generic); generic=nullptr; genericSize=0;
     for (auto& t:textures) { if (t.id) glDeleteTextures(1,&t.id); t={}; }
     dff_free_model(&mesh);
-    mesh={}; model={}; stage=loaded=textureCount=0; wheel=-1;
+    mesh={}; model={}; road=false; stage=loaded=textureCount=0; wheel=-1;
 }
-} assets[ModelCount];
+} assets[ModelCount+Capacity];
+int requests[Capacity],states[Capacity];
 int loading;
 bool surfacesLoaded;
 struct Surface { float dry,wet; int skid,group; };
@@ -493,17 +833,86 @@ float sandSink(uint8_t surface,float radius,float speed,float wet,unsigned flags
     return radius*depth*fmaxf(.4f,1-.7f*(fabsf(speed)/15+wet));
 }
 
-const Model& modelFor(int type) { return assets[type].model; }
+const Model& modelFor(int type) {
+    return (assets[type].road || assets[type].model.specialized()) ? assets[type].model : assets[0].model;
+}
+
+// Stream one loader stage at a time and share each model between all
+// vehicles using it. The resident traffic models keep their stable IDs.
+void clearOnlineModels() {
+    for (int i=0;i<Capacity;i++) {
+        if (requests[i]) assets[ModelCount+i].unload();
+        requests[i]=states[i]=0;
+    }
+    for (auto& p:pieces) if (p.source.type>=ModelCount) p={};
+}
+int onlineType(int id) {
+    for (int j=0;j<ModelCount;j++) if (assets[j].model.ide.id==id) return j;
+    for (int j=0;j<Capacity;j++) if (requests[j]==id && states[j]>0) return ModelCount+j;
+    return 0;
+}
+void streamOnline(original_world& world,const int (&models)[Capacity],int priority) {
+    for (int j=0;j<Capacity;j++) if (requests[j]) {
+        bool referenced=false;
+        for (int id:models) if (id==requests[j]) referenced=true;
+        if (!referenced) {
+            for (auto& p:pieces) if (p.source.type==ModelCount+j) p={};
+            assets[ModelCount+j].unload();
+            requests[j]=states[j]=0;
+        }
+    }
+    for (int k=-1;k<Capacity;k++) {
+        int i=k<0 ? priority : k;
+        if (i<0 || !models[i]) continue;
+        int id=models[i];
+        if (assets[onlineType(id)].model.ide.id==id) continue;
+        int slot=-1;
+        for (int j=0;j<Capacity;j++) {
+            if (requests[j]==id) { slot=j; break; }
+            if (!requests[j]) slot=j;
+        }
+        if (slot<0 || states[slot]<0) continue;
+        requests[slot]=id;
+        auto& asset=assets[ModelCount+slot];
+        states[slot]=asset.load(world,id);
+        if (states[slot]<0) {
+            fprintf(stderr,"Unable to load online vehicle model %d\n",id);
+            asset.unload();
+        }
+        break;
+    }
+}
+
 
 int load(original_world& world) {
     constexpr int ids[ModelCount]={Greenwood,426,401,pc_police::Vehicle};
     if (!surfacesLoaded) {
         loadSurfaces(world);
+        colorCount=0;
+        uint8_t* data=nullptr;
+        size_t size=0;
+        if (gamefiles_read_file(&world.files,"data/carcols.dat",&data,&size)) {
+            for (size_t pos=0;pos<size && colorCount<256;) {
+                char line[96]{};
+                size_t start=pos;
+                while (pos<size && data[pos]!='\n') ++pos;
+                if (pos-start<sizeof line) memcpy(line,data+start,pos-start);
+                ++pos;
+                if (!strncmp(line,"end",3)) break;
+                unsigned r,g,b;
+                if (sscanf(line,"%u , %u , %u",&r,&g,&b)==3) {
+                    auto& rgb=palette[colorCount++];
+                    rgb[0]=r; rgb[1]=g; rgb[2]=b;
+                }
+            }
+            free(data);
+        }
         surfacesLoaded=true;
         return 0;
     }
     if (loading==ModelCount) return loadRoads(world) ? 1 : 0;
     int result=assets[loading].load(world,ids[loading]);
+    if (result>0 && !assets[loading].road) result=-1;
     if (result<0) {
         if (!loading) return -1;
         assets[loading].unload();
@@ -522,12 +931,14 @@ void stepDebris() {
 }
 
 void draw(const unsigned char light[3]) {
+    finish.begin();
     for (const auto& car:cars) if (car.exists) assets[car.type].draw(car,light);
     for (const auto& piece:pieces) if (piece.bit) assets[piece.source.type].fragment(piece,light);
     tyres::draw();
 }
 
 void unload() {
+    clearOnlineModels();
     for (auto& piece:pieces) piece={};
     for (auto& asset:assets) asset.unload();
     loading=0;

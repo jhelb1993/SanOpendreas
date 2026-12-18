@@ -1,3 +1,4 @@
+#include "platform/pc/online_world.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
 #include "tools/portable/worldcol.h"
@@ -6,7 +7,7 @@ extern "C" {
 #include "game/collision.h"
 #include "game/collision_types.h"
 #include "game/player.h"
-#include "game/road_props.h"
+#include "platform/pc/roadside.h"
 #include "game/scm_host.h"
 #include "game/world.h"
 #include "mem/mem.h"
@@ -24,14 +25,6 @@ struct Record {
 	col::ModelIndex info;
 	int next;
 };
-struct Debris {
-    world::Instance* placement;
-    int id,age;
-    float x,y,distance,pivot,side;
-    bool loose;
-};
-static Debris debris[64];
-static int debrisCount;
 static original_world* source;
 static Record* records;
 static int heads[4096];
@@ -162,7 +155,7 @@ extern "C" int pc_collision_step(original_world* data) {
 extern "C" void pc_collision_close() {
 	if (!source) return;
 	col::shutdown();
-    debrisCount=0;
+    roadside::debrisCount=0;
 	for (size_t i=0;i<source->model_count;++i) mem::free(records[i].data);
 	mem::free(records);
 	mem::free(placements);
@@ -195,7 +188,7 @@ namespace world {
 int numModels() { return source ? int(source->model_count) : 0; }
 const Stats& stats() { return ::stats; }
 int sectors(SectorView* out,int capacity) {
-	int count=0;
+	int count=mp_game::objectSector(out,capacity);
 	const int cx=cell(player::g.x),cy=cell(player::g.y);
 	for (int y=cy-5;y<=cy+5;++y) for (int x=cx-5;x<=cx+5;++x) {
 		if (unsigned(x)>=Grid || unsigned(y)>=Grid || count>=capacity) continue;
@@ -214,31 +207,21 @@ bool entityCollisionModel(uint16_t) { return false; }
 bool releaseRam(uint32_t,bool,bool) { return false; }
 uint8_t detailFilter() { return 0; }
 bool detailVisible(int) { return true; }
-bool collisionEnabled(const Instance& in) { return in.area==0; }
+bool collisionEnabled(const Instance& in) { return in.ipl==65535 || (in.area==0 && !mp_removed(source->models[in.model].id,
+        in.pos[0]/4096.f,in.pos[1]/4096.f,in.pos[2]/4096.f)); }
 bool uproot(const col::Near& n,roadprops::Impact& hit,int dx,int dy,int dz) {
-    if (!source || n.model>=source->model_count || (!dx && !dy) || debrisCount==64) return false;
+    if (!source || n.model>=source->model_count) return false;
     const auto& obj=source->models[n.model];
     const int id=obj.id;
-    // Additional standalone objects from generic/dynamic2.ide.
-    bool crate=(id>=1355 && id<=1357) || id==1421 || id==1431 || id==1438 ||
-               id==1440 || id==1441 || (id>=1448 && id<=1450) || id==1558;
-    int limit=crate ? 100 : roadprops::limit(obj.name);
-    if (!limit || !hit.breaks(limit,dx,dy,int(sqrtf(float(dx*dx+dy*dy+dz*dz))))) return false;
+    int limit=roadside::crate(id) ? 100 : roadprops::limit(obj.name);
+    if (!roadside::breaks(hit,limit,dx,dy,dz)) return false;
     int x=cell(n.pos[0]/4096.),y=cell(n.pos[1]/4096.);
     if (unsigned(x)>=Grid || unsigned(y)>=Grid) return false;
     auto& bucket=buckets[y*Grid+x];
     for (int i=0;i<bucket.count;i++) {
         auto& in=placements[bucket.start+i];
         if (in.model!=n.model || memcmp(in.pos,n.pos,sizeof n.pos)) continue;
-        if (in.area) return true;
-        float speed=hypotf(hit.vx,hit.vy);
-        if (!speed) return false;
-        in.area=1; // Retire just this exterior placement from subsequent gathers.
-        auto& item=debris[debrisCount++];
-        item={&in,id,0,hit.vx/speed,hit.vy/speed,fminf(5,speed*.003f),
-              (n.pos[2]/32.f-n.lo[2])/128.f,hit.vy*dx>hit.vx*dy ? 1.f : -1.f,limit==100};
-        if (hit.resistance<limit) hit.resistance=limit;
-        return true;
+        return roadside::retire(in,id,limit,n,hit,dx,dy);
     }
     return false;
 }
@@ -252,35 +235,15 @@ bool objectContact(int,int,float,int,int) { return false; }
 }
 
 namespace pc_car {
-void stepProps() {
-    for (int i=debrisCount-1;i>=0;i--) {
-        auto& d=debris[i];
-        const auto* p=d.placement->pos;
-        if (++d.age<60*20 || hypotf(p[0]/4096.f-player::g.x,p[1]/4096.f-player::g.y)<110) continue;
-        d.placement->area=0;
-        d=debris[--debrisCount];
-    }
-}
+void stepProps() { roadside::step(player::g.x,player::g.y); }
 }
 
 extern "C" int pc_prop_pose(const ipl_instance* in,float* pose) {
-    for (int i=0;i<debrisCount;i++) {
-        const auto& d=debris[i];
-        if (in->model!=d.id) continue;
-        auto* p=d.placement->pos;
-        if (lround(in->transform[0]*4096)!=p[0] || lround(in->transform[1]*4096)!=p[1] ||
-            lround(in->transform[2]*4096)!=p[2]) continue;
-        float t=fminf(1,d.age/48.f);
-        float travel=d.loose ? d.distance*t*(2-t) : 0;
-        // Deflect loose objects away from the centre of the bonnet.
-        float side=d.loose ? fminf(2,travel*.65f)*d.side : 0;
-        pose[0]=d.x*travel-d.y*side;
-        pose[1]=d.y*travel+d.x*side;
-        pose[2]=d.loose ? 3*t*(1-t) : 0;
-        pose[3]=d.loose ? 360*t : 90*t*t;
-        pose[4]=-d.y; pose[5]=-d.x;
-        pose[6]=d.loose ? 0 : d.pivot;
-        return 1;
-    }
-    return 0;
+    const auto* t=in->transform;
+    return roadside::pose(in->model,t[0],t[1],t[2],pose);
+}
+
+int mp_game::collisionModel(int id) {
+    const auto* model=source ? original_world_model(source,id) : nullptr;
+    return model ? int(model-source->models) : -1;
 }

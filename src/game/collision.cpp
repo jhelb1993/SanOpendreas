@@ -937,7 +937,7 @@ static void step(float x, float y, float z, u32 budgetUs, bool drivingWindow = f
 
 void update(float x, float y, float z) {
 	if (!s_index) return;
-#if defined(ARM9) && !defined(GTASADS_DSI)
+#if defined(ARM9) && !defined(SANOPENDREAS_DSI)
 	step(x, y, z, UPDATE_US, player::driving());
 #else
 	step(x, y, z, UPDATE_US);

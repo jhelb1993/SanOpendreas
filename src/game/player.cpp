@@ -303,7 +303,7 @@ void setCutsceneAnchor(float x, float y, float z) {
 	g.z = z;
 	s_viewZ = z;
 }
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 void debugSetView(float yaw, float pitch) {
 	g.heading = s_camYaw = wrap(yaw);
 	s_camPitch = pitch;

@@ -13,31 +13,31 @@ OUT := build/tmp/$(MODE)-$(STORAGE)
 SPECS := $(BLOCKSDS)/sys/crts/$(if $(filter dsi,$(MODE)),dsi,ds)_arm9.specs
 FLAGS := -marm -mcpu=arm946e-s+nofp -ffunction-sections -fdata-sections -DARM9 -I. -Isrc -Iplatform/nds -isystem $(BLOCKSDS)/libs/libnds/include -specs=$(SPECS)
 ifeq ($(MODE),dsi)
-FLAGS += -DGTASADS_DSI
+FLAGS += -DSANOPENDREAS_DSI
 endif
 ifeq ($(STORAGE),sd)
-FLAGS += -DGTASADS_FAT
+FLAGS += -DSANOPENDREAS_FAT
 endif
 ifeq ($(DEBUG),1)
 OPT ?= -Og
-FLAGS += -DGTASADS_DEBUG
+FLAGS += -DSANOPENDREAS_DEBUG
 else
 OPT ?= -O2
 endif
 FLAGS += $(OPT)
 ifeq ($(QUICKTEST),1)
-FLAGS += -DGTASADS_QUICKTEST
+FLAGS += -DSANOPENDREAS_QUICKTEST
 endif
 ifeq ($(CUTSKIPTEST),1)
-FLAGS += -DGTASADS_CUTSKIPTEST
+FLAGS += -DSANOPENDREAS_CUTSKIPTEST
 endif
 rwildcard = $(foreach d,$(wildcard $(1:=/*)),$(call rwildcard,$d,$2) $(filter $(subst *,%,$2),$d))
 SOURCES := $(call rwildcard,src,*.cpp) $(call rwildcard,platform/nds,*.cpp)
 OBJECTS := $(patsubst %.cpp,$(OUT)/%.o,$(SOURCES))
 OBJECTS += $(patsubst %.S,$(OUT)/%.o,$(wildcard platform/nds/backend/*.S))
 NITRO_FILES := $(if $(filter rom,$(STORAGE)),$(call rwildcard,nitrofs,*))
-ELF := $(OUT)/gtasads.elf
-ROM := $(if $(ROM_OUT),$(ROM_OUT),build/$(if $(filter rom,$(STORAGE)),fat-,)gtasads.$(if $(filter dsi,$(MODE)),dsi,nds))
+ELF := $(OUT)/sanopendreas.elf
+ROM := $(if $(ROM_OUT),$(ROM_OUT),build/$(if $(filter rom,$(STORAGE)),fat-,)sanopendreas.$(if $(filter dsi,$(MODE)),dsi,nds))
 SOURCE ?= game
 ASSET_OUT ?= nitrofs
 HOST_EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
@@ -108,12 +108,12 @@ radio-sync:
 	build/asset_build$(HOST_EXE) sync --source "$(SOURCE)" --output game --section radio_streams
 radio-assets:
 	@$(MAKE) -f tools/portable/Makefile web/resources.json build/asset_build$(HOST_EXE)
-	build/asset_build$(HOST_EXE) --source game --output build/radio/gtasads --section radio_streams
+	build/asset_build$(HOST_EXE) --source game --output build/radio/sanopendreas --section radio_streams
 package-sd:
 	@echo 'CLI builds produce ROM + assets directories; ZIP export is available in the browser only.' >&2; exit 2
 stage-sd: nitrofs/.stamp
-	@mkdir -p build/gtasads
-	@cp -au nitrofs/. build/gtasads/
+	@mkdir -p build/sanopendreas
+	@cp -au nitrofs/. build/sanopendreas/
 sdcard: build-sd-ds build-sd-dsi stage-sd
 sd: sdcard
 dldi: build-sd-ds build-sd-dsi
@@ -151,10 +151,10 @@ $(OUT)/platform/nds/%.o: platform/nds/%.S $(OUT)/.optsig
 	@mkdir -p $(dir $@)
 	$(CXX) $(FLAGS) -c $< -o $@
 $(ELF): $(OBJECTS)
-	$(CXX) $(OBJECTS) -marm -mcpu=arm946e-s+nofp -specs=$(SPECS) -L$(BLOCKSDS)/libs/libnds/lib -Wl,-Map,$(OUT)/gtasads.map -Wl,-u,gettimeofday -Wl,--start-group -lnds9 -lstdc++ -lc -lm -Wl,--end-group -o $@
+	$(CXX) $(OBJECTS) -marm -mcpu=arm946e-s+nofp -specs=$(SPECS) -L$(BLOCKSDS)/libs/libnds/lib -Wl,-Map,$(OUT)/sanopendreas.map -Wl,-u,gettimeofday -Wl,--start-group -lnds9 -lstdc++ -lc -lm -Wl,--end-group -o $@
 $(ROM): $(ELF) icon.bmp $(if $(filter rom,$(STORAGE)),nitrofs/.stamp $(NITRO_FILES))
 	@mkdir -p $(dir $@)
-	$(BLOCKSDS)/tools/ndstool/ndstool -c $@ -9 $< -7 $(BLOCKSDS)/sys/arm7/main_core/arm7_minimal.elf -b icon.bmp "GTA: San Andreas DS;Port by Sammwy" $(if $(filter rom,$(STORAGE)),-d nitrofs)
+	$(BLOCKSDS)/tools/ndstool/ndstool -c $@ -9 $< -7 $(BLOCKSDS)/sys/arm7/main_core/arm7_minimal.elf -b icon.bmp "SanOpendreas;Port by Sammwy" $(if $(filter rom,$(STORAGE)),-d nitrofs)
 ifeq ($(STORAGE),sd)
 	$(BLOCKSDS)/tools/dlditool/dlditool $(DLDI) $@
 endif

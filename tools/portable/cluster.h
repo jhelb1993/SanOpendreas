@@ -1,5 +1,5 @@
-#ifndef GTASADS_CLUSTER_H
-#define GTASADS_CLUSTER_H
+#ifndef SANOPENDREAS_CLUSTER_H
+#define SANOPENDREAS_CLUSTER_H
 
 #include <stddef.h>
 #include <stdint.h>

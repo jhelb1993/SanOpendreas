@@ -1,5 +1,5 @@
-#ifndef GTASADS_AUDIO_STREAM_H
-#define GTASADS_AUDIO_STREAM_H
+#ifndef SANOPENDREAS_AUDIO_STREAM_H
+#define SANOPENDREAS_AUDIO_STREAM_H
 
 #include <stddef.h>
 #include <stdint.h>

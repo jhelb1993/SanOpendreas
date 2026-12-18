@@ -1,4 +1,7 @@
+#include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
+#include "platform/pc/online_world.h"
+#include "platform/pc/multiplayer.h"
 #include "platform/pc/radar.h"
 extern "C" {
 #include "platform/pc/hud.h"
@@ -19,6 +22,33 @@ namespace {
 constexpr int Side=12,Tile=128,Size=Side*Tile;
 constexpr float Tau=6.283185307f;
 GLuint map,font;
+// Measure ink in the decoded atlas once. Some installations use replacement
+// fonts whose bearings differ from the original fonts.dat table.
+struct Glyph { float left=0,width=1; } glyphs[128];
+int glyphIndex(unsigned ch) { return ch>='0' && ch<='9' ? 144+ch-'0' : ch-32; }
+uint8_t fontMask[256][256];
+struct Sign { GLuint id; mp_material style; unsigned age; } signs[16];
+unsigned signAge;
+void measureFont(const uint8_t* rgba,int w,int h) {
+    for (int y=0;y<256;y++) for (int x=0;x<256;x++)
+        fontMask[y][x]=rgba[4*((y*h/256)*w+x*w/256)+3];
+    for (int ch=33;ch<=126;ch++) {
+        int index=glyphIndex(ch),x0=(index%16)*w/16,y0=(index/16)*20*h/256;
+        int left=w,right=-1;
+        for (int y=0;y<19*h/256;y++) for (int x=0;x<15*w/256;x++) {
+            if (rgba[4*((y0+y)*w+x0+x)+3]<64) continue;
+            if (x<left) left=x;
+            if (x>right) right=x;
+        }
+        if (left<=right) glyphs[ch]={left*256.f/(15*w),(right-left+1)*256.f/(15*w)};
+    }
+}
+float advanceChar(unsigned ch,float size) {
+    if (ch==' ') return .38f*size;
+    if (ch=='.') return .32f*size;
+    if (ch=='_') return .78f*size;
+    return (glyphs[ch].width+.105f)*size;
+}
 // eRadarSprite indexes. The dictionary uses the original spelling of hostpital.
 constexpr const char* iconNames[]={
     "", "", "centre", "", "north", "airYard", "ammugun", "barbers",
@@ -69,18 +99,26 @@ void loadIcon() {
     dictionary=nullptr;
 }
 
-void loadFont(original_world& world) {
+void loadFont(gamefiles& files) {
     uint8_t* data=nullptr;
     size_t length=0;
-    if (!gamefiles_read_file(&world.files,"models/fonts.txd",&data,&length)) return;
+    if (!gamefiles_read_file(&files,"models/fonts.txd",&data,&length)) return;
     txd_texture t{};
     for (int i=0;txd_get(data,length,i,&t);i++) {
         if (strcasecmp(t.name,"font1")) continue;
         uint8_t* pixels=nullptr;
         uint16_t w,h;
         if (!txd_decode(&t,0,&pixels,&w,&h)) break;
+        measureFont(pixels,w,h);
         bindNew(font);
+#ifdef __vita__
+        // Preserve the glyph mask when the driver ignores GL_ALPHA as an internal format.
+        for (size_t j=0;j<size_t(w)*h;++j)
+            pixels[4*j]=pixels[4*j+1]=pixels[4*j+2]=255;
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+#else
         glTexImage2D(GL_TEXTURE_2D,0,GL_ALPHA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+#endif
         free(pixels);
         break;
     }
@@ -170,6 +208,13 @@ void markers(const original_world& world,float c,float s,float radius) {
             glRectf(x-size,y-size,x+size,y+size);
         }
     };
+    if (mp_playing()) {
+        float x,y;
+        mp_game::drawZones(c,s,radius,range);
+        if (mp_game::checkpoint(false,x,y)) draw(x,y,IconCount,6,false,{255,44,36,255});
+        if (mp_game::checkpoint(true,x,y)) draw(x,y,IconCount,6,false,{255,186,36,255});
+        return;
+    }
     for (size_t i=0;i<world.landmark_count;i++) {
         const auto& l=world.landmarks[i];
         draw(l.x,l.y,l.sprite,6,true,scm::hudColour(4));
@@ -211,7 +256,7 @@ void radar(const pc_world_view& view,float dt) {
     for (int i=0;i<=96;i++) point(cosf(i*Tau/96),sinf(i*Tau/96));
     glEnd();
     glDisable(GL_TEXTURE_2D);
-    if (pc_radar::visibility().hidden()!=scm::HudVisibility::Blip) markers(view.world,c,s,R);
+    if (mp_playing() || pc_radar::visibility().hidden()!=scm::HudVisibility::Blip) markers(view.world,c,s,R);
     glPushMatrix();
     glTranslatef(-s*(R-5),-c*(R-5),0);
     glColor3ub(10,12,14);
@@ -328,9 +373,17 @@ void stats(const pc_world_view& view,float right) {
         glColor3ub(225,229,232);
         glRectf(right-204,145,right-204+201*fminf(1,p.armour/p.maxArmour),159);
     }
+    const bool breathing=p.maxBreath>0 && p.breath<p.maxBreath;
+    if (breathing) {
+        const int y=armoured ? 167 : 142;
+        glColor3ub(8,9,10);
+        glRectf(right-207,y,right,y+20);
+        glColor3ub(58,177,226);
+        glRectf(right-204,y+3,right-204+201*fmaxf(0,p.breath)/p.maxBreath,y+17);
+    }
     if (hidden==Flash::Wanted) return;
     for (int i=0;i<p.wantedLevel;i++) {
-        const float x=right-16-34*i,y=armoured ? 185 : 160;
+        const float x=right-16-34*i,y=(armoured ? 185 : 160)+(breathing ? 25 : 0);
         for (int layer=0;layer<2;layer++) {
             if (layer) glColor3ub(255,191,50);
             else glColor3ub(10,10,10);
@@ -346,10 +399,12 @@ void stats(const pc_world_view& view,float right) {
 }
 }
 
+bool pc_menu_font(gamefiles& files) { if (!font) loadFont(files); return font!=0; }
+
 extern "C" int pc_hud_step(pc_world_view* view) {
     auto& world=view->world;
     if (!job) {
-        loadFont(world);
+        if (!font) loadFont(world.files);
         gamefiles_read_file(&world.files,"models/hud.txd",&dictionary,&dictionarySize);
         if (!font) fprintf(stderr,"HUD font1 unavailable\n");
         for (size_t i=0;i<world.archive_count[0];i++) {
@@ -400,8 +455,47 @@ extern "C" void pc_draw_world_blips(const pc_world_view* view) {
     if (drawing) glPopAttrib();
 }
 
+// Fixed advance keeps the editor cursor aligned with IP and nickname characters.
+float pc_text_width(const char* s,float size,unsigned limit) {
+    float w=0;
+    for (;limit && *s;++s,--limit) w+=advanceChar(*s>=32 && *s<=126 ? *s : '?',size);
+    return w;
+}
+void pc_menu_text(const char *s,float x,float y,float size,unsigned rgb) {
+    if (!font) return;
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D,font);
+    glColor4ub(rgb>>16,(rgb>>8)&255,rgb&255,255);
+    glBegin(GL_QUADS);
+    float pen=x;
+    for(;*s;s++) {
+        unsigned ch=*s>=32 && *s<=126 ? *s : '?';
+        x=pen;
+        pen+=advanceChar(ch,size);
+        if(ch==' ') continue;
+        if (*s=='.' || *s=='_') {
+            glEnd();
+            glDisable(GL_TEXTURE_2D);
+            glRectf(x,y+size*1.12f,pen-size*.1f,y+size*1.32f);
+            glEnable(GL_TEXTURE_2D);
+            glBegin(GL_QUADS);
+            continue;
+        }
+        int glyph=glyphIndex(ch);
+        x-=glyphs[ch].left*size;
+        float u=(glyph%16)*16/256.f,v=(glyph/16)*20/256.f;
+        float r=u+15/256.f,b=v+19/256.f;
+        glTexCoord2f(u,v); glVertex2f(x,y);
+        glTexCoord2f(r,v); glVertex2f(x+size,y);
+        glTexCoord2f(r,b); glVertex2f(x+size,y+size*1.55f);
+        glTexCoord2f(u,b); glVertex2f(x,y+size*1.55f);
+    }
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+}
+
 extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float dt) {
-    if (width<=0 || height<=0 || job<=Side*Side) return;
+    if (width<=0 || height<=0 || (job<=Side*Side && !mp_connecting())) return;
     float scale=fminf(height/720.f,width/960.f);
     glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT|GL_TEXTURE_BIT|GL_TRANSFORM_BIT);
     glDisable(GL_DEPTH_TEST);
@@ -416,21 +510,105 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
-    glTranslatef(0,height/scale-720,0);
-    const auto& visible=pc_radar::visibility();
-    if (visible.radar && visible.hidden()!=scm::HudVisibility::Radar) radar(*view,dt);
-    if (visible.hud) names(width/scale-40,dt);
-    glLoadIdentity();
-    if (visible.hud) stats(*view,width/scale-40);
-    if (pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
-    else if (pc_police::banner()) digits("BUSTED",width/scale*.5f+132,height/scale*.43f,44,77,121,175,226);
+    if (!mp_visible()) {
+        glTranslatef(0,height/scale-720,0);
+        const auto& visible=pc_radar::visibility();
+        if (visible.radar && visible.hidden()!=scm::HudVisibility::Radar) radar(*view,dt);
+        if (visible.hud) names(width/scale-40,dt);
+        glLoadIdentity();
+        if (visible.hud) stats(*view,width/scale-40);
+        if (visible.hud && player::g.health>0 && (!pc_car::current().occupied || pc_weapons::driving()) && !pc_vehicle_busy()) {
+            if (pc_weapons::armed() || pc_weapon_yolo() || (mp_playing() && player::g.weaponType)) {
+                const float x=width/scale-478;
+                glDisable(GL_TEXTURE_2D);
+                glColor4ub(9,12,18,190);
+                glRectf(x-12,27,x+204,109);
+                pc_menu_text(pc_weapons::name(),x,35,17,0xffffff);
+                const auto& w=player::g.weapon;
+                char ammo[32];
+                snprintf(ammo,sizeof ammo,"%d / %d",w.clip,w.total-w.clip);
+                if (pc_weapons::armed() || (mp_playing() && player::g.weaponType==16))
+                    pc_menu_text(!w.total ? "EMPTY" : pc_weapons::reloading() ? "RELOAD" : ammo,x,72,16,0xffca72);
+                if (pc_weapon_yolo()) pc_menu_text("YOLO",x+144,37,12,0x6defbe);
+            }
+            if (pc_weapons::aiming()) {
+                glDisable(GL_TEXTURE_2D);
+                float offsetY;
+                const float x=width/scale*.5f+pc_weapons::reticleOffset(*view,height/scale,&offsetY);
+                const float y=height/scale*.5f+offsetY;
+                for (int pass=0;pass<2;++pass) {
+                    int r=2-pass;
+                    if (pass) glColor3ub(255,255,255);
+                    else glColor3ub(0,0,0);
+                    for (int s=-1;s<=1;s+=2) {
+                        glRectf(x-r,y+s*5,x+r,y+s*13);
+                        glRectf(x+s*5,y-r,x+s*13,y+r);
+                    }
+                }
+            }
+        }
+        if (pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
+        else if (pc_police::banner()) digits("BUSTED",width/scale*.5f+132,height/scale*.43f,44,77,121,175,226);
+    }
+    mp_draw(width/scale,height/scale);
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
     glPopMatrix();
     glPopAttrib();
 }
 
+// Rasterize from the same atlas on GL, VitaGL and PICA. No platform font paths.
+unsigned mp_text_texture(const mp_material* m) {
+    if (!font) return 0;
+    ++signAge;
+    Sign* slot=signs;
+    for (auto& s:signs) {
+        if (s.id && !memcmp(&s.style,m,sizeof *m)) { s.age=signAge; return s.id; }
+        if (s.age<slot->age) slot=&s;
+    }
+    static uint32_t pixels[256*256];
+    static const int sizes[][2]={{64,32},{64,32},{64,64},{128,32},{128,64},{128,128},
+        {256,32},{256,64},{256,128},{256,256},{512,64},{512,128},{512,256},{512,512},{1024,512}};
+    int index=m->size/10;
+    if (index<1 || index>14) index=8;
+    int scale=(sizes[index][0]+255)/256;
+    int w=sizes[index][0]/scale,h=sizes[index][1]/scale;
+    auto swapRB=[](uint32_t c) { return (c&0xff00ff00u)|((c&255)<<16)|((c>>16)&255); };
+    for (int i=0;i<w*h;i++) pixels[i]=swapRB(m->background);
+    int height=(m->fontSize+scale-1)/scale;
+    if (height<5) height=5;
+    int step=height*3/5;
+    int y=0;
+    for (const char* p=m->text;*p && y<h;y+=height) {
+        int width=strcspn(p,"\n")*step;
+        int x=m->align==1 ? (w-width)/2 : m->align==2 ? w-width : 0;
+        for (;*p && *p!=10;p++,x+=step) {
+            unsigned ch=(unsigned char)*p;
+            if (ch<33 || ch>126 || x>=w || x+step<=0) continue;
+            int g=glyphIndex(ch),left=g%16*16,top=g/16*20;
+            for (int j=0;j<height && j+y<h;j++) for (int i=0;i<step;i++) {
+                if (x+i<0 || x+i>=w || fontMask[top+j*19/height][left+i*15/step]<80) continue;
+                pixels[(y+j)*w+x+i]=swapRB(m->color);
+                if (m->bold && x+i+1<w) pixels[(y+j)*w+x+i+1]=swapRB(m->color);
+            }
+        }
+        if (*p) p++;
+    }
+    slot->style=*m;
+    slot->age=signAge;
+    if (slot->id) glDeleteTextures(1,&slot->id);
+    bindNew(slot->id);
+#ifndef __3DS__
+    // Many DFF faces use UVs in the second tile. PICA already uses GPU_REPEAT.
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+#endif
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    return slot->id;
+}
+
 extern "C" void pc_hud_close() {
+    for (auto& s:signs) { if (s.id) glDeleteTextures(1,&s.id); s={}; }
     zone={}; vehicle={};
     free(dictionary);
     dictionary=nullptr;

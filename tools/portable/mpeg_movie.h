@@ -1,5 +1,5 @@
-#ifndef GTASADS_MPEG_MOVIE_H
-#define GTASADS_MPEG_MOVIE_H
+#ifndef SANOPENDREAS_MPEG_MOVIE_H
+#define SANOPENDREAS_MPEG_MOVIE_H
 
 #include <stddef.h>
 #include <stdint.h>

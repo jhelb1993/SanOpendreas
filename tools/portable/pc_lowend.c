@@ -103,11 +103,12 @@ static void mesh(const ide_object *obj) {
                 batch->count+=3;
             }
             if (!batch->count) continue;
+            batch->material=m;
             if (g->material_count) {
                 const dff_material *mat=g->materials+m;
                 memcpy(batch->color,mat->rgba,4);
                 if (g->uvs && *mat->texture) {
-                    memcpy(batch->texture,mat->texture,sizeof batch->texture);
+                    memcpy(batch->texture,mat->texture,sizeof batch->texture-1);
                     texture(obj->txd,batch->texture);
                 }
             } else {
@@ -186,6 +187,8 @@ int main(int argc,char **argv) {
         const ide_object *obj=original_world_model(&world,in->model);
         if (obj) mesh(obj);
     }
+    // Include script-only and interior models even without an exterior IPL.
+    for (size_t i=0;i<world.model_count;i++) mesh(world.models+i);
     if (!totals[PC_MESH] || !totals[PC_TEXTURE]) fail("no drawable world");
     qsort(directory,count,sizeof *directory,order);
     h.count=count;

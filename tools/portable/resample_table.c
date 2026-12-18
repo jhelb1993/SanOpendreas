@@ -38,8 +38,8 @@ int main(int argc, char **argv) {
     }
     FILE *file = fopen(output, "wb");
     if (!file) { perror(output); return 1; }
-    int ok = fputs("#ifndef GTASADS_RESAMPLE_COEFFS_H\n"
-                   "#define GTASADS_RESAMPLE_COEFFS_H\n"
+    int ok = fputs("#ifndef SANOPENDREAS_RESAMPLE_COEFFS_H\n"
+                   "#define SANOPENDREAS_RESAMPLE_COEFFS_H\n"
                    "#include <stdint.h>\n", file) != EOF &&
         table(file, "gt_sine", 8193, 0) &&
         table(file, "gt_window", 48, 1) &&

@@ -128,7 +128,7 @@ test('bounded real ped paths and population reproduce Python DPED and native CLI
         assert.equal(result.nodes, 1602);
         assert.equal(result.data.length, 83574);
         const path = join(await mkdtemp(join(tmpdir(),
-            'gtasads-bounded-peds-')), 'peds.dped');
+            'sanopendreas-bounded-peds-')), 'peds.dped');
         const native = spawnSync(join(root, 'build/pedbuild_cli'), [
             game, path, '2150', '-1950', '2850', '-1400'
         ], {encoding: 'utf8'});

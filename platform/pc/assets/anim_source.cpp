@@ -132,7 +132,7 @@ static Reader* packedFile(const pc_pack_entry* entry, Directory& out) {
 		entries[i]={sa_hash::fnv1a((const char*)dir),i,bytes};
 	}
 	out={sa_hash::fnv1a((const char*)data+8),count,entries};
-	fprintf(stderr,"Packed animations: %u clips\n",count);
+	fprintf(stderr,"Packed animations: %u clips\n",unsigned(count));
 	return reader;
 invalid:
 	mem::free(entries);

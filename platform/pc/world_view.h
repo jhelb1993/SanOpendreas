@@ -1,5 +1,5 @@
-#ifndef SAREWRITE_PC_WORLD_VIEW_H
-#define SAREWRITE_PC_WORLD_VIEW_H
+#ifndef SANOPENDREAS_PC_WORLD_VIEW_H
+#define SANOPENDREAS_PC_WORLD_VIEW_H
 
 #include "engine/original_world.h"
 #include "engine/clock.h"
@@ -26,6 +26,7 @@ typedef struct {
 typedef struct {
     original_world world;
     struct pc_placement *placements;
+    void (*draw_map)(const unsigned char light[3]);
     void (*draw_vehicle)(const unsigned char light[3]);
     void (*draw_peds)(const unsigned char light[3]);
     void (*draw_actor)(const unsigned char light[3]);
@@ -36,7 +37,7 @@ typedef struct {
     unsigned frame, mesh_reads;
     unsigned model_limit, texture_limit, read_limit;
     float view_range;
-    int low_end, packed;
+    int low_end, packed, clock_paused;
     sa_clock clock;
     float clock_fraction;
     float x, y, z;
@@ -49,8 +50,24 @@ void pc_water_close(void);
 int pc_world_open(pc_world_view *view, const char *source);
 void pc_world_set_low_end(pc_world_view *view, int enabled);
 void pc_world_close(pc_world_view *view);
-void pc_world_move(pc_world_view *view, float world_x, float world_y, float turn,
-                   float look, float vertical, float dt);
+static inline void pc_world_move(pc_world_view *view, float world_x, float world_y, float turn,
+                   float look, float vertical, float dt) {
+    if (dt > 0.1f) dt = 0.1f;
+    view->yaw += turn * dt;
+    view->pitch += look * dt;
+    if (view->pitch > 1.45f) view->pitch = 1.45f;
+    if (view->pitch < -1.45f) view->pitch = -1.45f;
+    view->x += world_x * dt;
+    view->y += world_y * dt;
+    view->z += vertical * dt;
+    if (view->z < 1.0f) view->z = 1.0f;
+    if (view->clock_paused) return;
+    view->clock_fraction += dt;
+    while (view->clock_fraction >= 1.0f) {
+        view->clock_fraction -= 1.0f;
+        sa_clock_next_minute(&view->clock);
+    }
+}
 void pc_world_draw(pc_world_view *view, int width, int height);
 
 #endif

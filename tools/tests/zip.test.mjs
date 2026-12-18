@@ -48,9 +48,9 @@ test('packageConverted produces the SD layout and ignores build stamps', async (
     await packageConverted({variant: 'nds', rom: Uint8Array.of(1, 2, 3),
         files, destination: sink, progress: message => progress.push(message)});
     const archive = entries(sink.chunks);
-    assert.deepEqual([...archive.get('gtasads.nds')], [1, 2, 3]);
-    assert.equal(archive.get('gtasads/data/world.dwld').toString(), 'data/world.dwld');
-    assert.ok(!archive.has('gtasads/.stamp'));
+    assert.deepEqual([...archive.get('sanopendreas.nds')], [1, 2, 3]);
+    assert.equal(archive.get('sanopendreas/data/world.dwld').toString(), 'data/world.dwld');
+    assert.ok(!archive.has('sanopendreas/.stamp'));
     assert.equal(archive.size, 7);
     assert.deepEqual(progress, Array.from({length: 7}, (_, i) =>
         `ZIP: ${i + 1}/7 files…`));
@@ -58,20 +58,20 @@ test('packageConverted produces the SD layout and ignores build stamps', async (
 
 test('ZipWriter streams data, preserves UTF-8 and rejects unsafe names', async () => {
     const sink = destination(), writer = new ZipWriter(sink);
-    await writer.add('gtasads.dsi', Buffer.from('DSI'));
-    await writer.add('gtasads/data/assets.dspk', (async function* () {
+    await writer.add('sanopendreas.dsi', Buffer.from('DSI'));
+    await writer.add('sanopendreas/data/assets.dspk', (async function* () {
         yield Uint8Array.of(0, 1, 2);
         yield Uint8Array.of(3, 4, 255);
     })());
-    await writer.add('gtasads/data/á.dat', new Uint8Array());
-    for (const name of ['../source.img', '/absolute', 'gtasads/../bad',
-                        'gtasads/data/assets.dspk'])
+    await writer.add('sanopendreas/data/á.dat', new Uint8Array());
+    for (const name of ['../source.img', '/absolute', 'sanopendreas/../bad',
+                        'sanopendreas/data/assets.dspk'])
         await assert.rejects(writer.add(name, new Uint8Array()), /Invalid or duplicate/);
     await writer.close();
     const archive = entries(sink.chunks);
     assert.deepEqual([...archive], [
-        ['gtasads.dsi', Buffer.from('DSI')],
-        ['gtasads/data/assets.dspk', Buffer.from([0, 1, 2, 3, 4, 255])],
-        ['gtasads/data/á.dat', Buffer.alloc(0)]
+        ['sanopendreas.dsi', Buffer.from('DSI')],
+        ['sanopendreas/data/assets.dspk', Buffer.from([0, 1, 2, 3, 4, 255])],
+        ['sanopendreas/data/á.dat', Buffer.alloc(0)]
     ]);
 });

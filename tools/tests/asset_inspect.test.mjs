@@ -67,7 +67,7 @@ test('native CLI lists IMG rules and inspects archive, model, TXD, COL and IFP',
 test('native TXD PNG previews retain Python RGBA for original and DS pixels', {
     skip: !wasm || !existsSync(join(root, 'game/models/hud.txd'))
 }, async () => {
-    const output = join(await mkdtemp(join(tmpdir(), 'gtasads-asset-preview-')),
+    const output = join(await mkdtemp(join(tmpdir(), 'sanopendreas-asset-preview-')),
         'images');
     const text = invoke(['preview', 'models/hud.txd', 'radardisc',
         '--section', 'models_loose', '--output', output]);

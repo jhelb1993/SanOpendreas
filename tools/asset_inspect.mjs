@@ -199,7 +199,7 @@ async function preview(module, planner, options, name, bytes) {
         'build/txd_cli'], {cwd: root, encoding: 'utf8'});
     if (built.status !== 0) throw new Error(built.stderr || 'C compiler unavailable.');
     const converted = Buffer.from(convertTexture(module, bytes, params, overrides));
-    const temporary = await mkdtemp(join(tmpdir(), 'gtasads-preview-'));
+    const temporary = await mkdtemp(join(tmpdir(), 'sanopendreas-preview-'));
     const input = join(temporary, 'source.txd');
     const created = [];
     try {

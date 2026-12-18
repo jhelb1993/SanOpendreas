@@ -1,5 +1,5 @@
-#ifndef GTASADS_DMDL_H
-#define GTASADS_DMDL_H
+#ifndef SANOPENDREAS_DMDL_H
+#define SANOPENDREAS_DMDL_H
 
 #include <stddef.h>
 #include <stdint.h>

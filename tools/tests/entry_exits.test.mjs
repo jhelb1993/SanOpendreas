@@ -13,7 +13,7 @@ const wasm = existsSync(join(root, 'web/assets.mjs'));
 const checksum = bytes => createHash('sha256').update(bytes).digest('hex');
 
 async function game(files) {
-    const directory = await mkdtemp(join(tmpdir(), 'gtasads-entrances-'));
+    const directory = await mkdtemp(join(tmpdir(), 'sanopendreas-entrances-'));
     const source = join(directory, 'source'), output = join(directory, 'nitrofs');
     for (const [name, contents] of Object.entries(files)) {
         const path = join(source, name);

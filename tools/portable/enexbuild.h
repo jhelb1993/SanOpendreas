@@ -1,5 +1,5 @@
-#ifndef GTASADS_ENEXBUILD_H
-#define GTASADS_ENEXBUILD_H
+#ifndef SANOPENDREAS_ENEXBUILD_H
+#define SANOPENDREAS_ENEXBUILD_H
 
 #include <stddef.h>
 #include <stdint.h>

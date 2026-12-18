@@ -3261,7 +3261,7 @@ void update(int dt) {
 		separate();
 		return;
 	}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.modelUs = timing::usSince(t0);
 	const u32 populationStart = timing::ticks();
 #endif
@@ -3284,7 +3284,7 @@ void update(int dt) {
 			}
 			manage(*p);
 		}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.populationUs = timing::usSince(populationStart);
 	const u32 spawnStart = timing::ticks();
 #endif
@@ -3293,7 +3293,7 @@ void update(int dt) {
 			if (retireWalker()) countPeds();
 		} else addToPopulation(false);
 	}
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.spawnUs = timing::usSince(spawnStart);
 #endif
 
@@ -3395,7 +3395,7 @@ int reservePolys(const View& v, Visible& visible) {
 	s_stats.drawn = s_stats.drivers = s_stats.passengers = 0;
 	s_stats.posed = s_stats.polys = 0;
 	s_stats.drawUs = s_stats.poseUs = 0;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.inView = s_stats.readyInView = 0;
 #endif
 	if (!s_pool.capacity()) return 0;
@@ -3408,7 +3408,7 @@ int reservePolys(const View& v, Visible& visible) {
 		const float dx = p->x - v.eyeX, dy = p->y - v.eyeY, dz = p->z - v.eyeZ;
 		const float d2 = dx * dx + dy * dy + dz * dz;
 		if (d2 > DRAW_DIST * DRAW_DIST) continue;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 		++s_stats.inView;
 #endif
 		if (!pedmodel::ready(p->model)) continue;
@@ -3432,7 +3432,7 @@ int reservePolys(const View& v, Visible& visible) {
 	return reserve < 320 ? reserve : 320;
 }
 
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 unsigned draggedDraws;
 #endif
 void draw(const View& v, const Visible& visible) {
@@ -3531,7 +3531,7 @@ void draw(const View& v, const Visible& visible) {
 		}
 		MATRIX_STORE = pedmodel::SLOT_ENTITY;
 		pedmodel::draw(m, p.world, p.actorState ? p.actorState->opacity() : 31);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 		if (p.dragged && pedanim::playing(p.anim, p.clip) && !pedanim::ended(p.anim, p.clip)) ++draggedDraws;
 #endif
 		// 3D held weapon in armed NPC/cop/gang right hand (BONE_R_HAND = 24)
@@ -3553,7 +3553,7 @@ void draw(const View& v, const Visible& visible) {
 	}
 	MATRIX_RESTORE = pedmodel::SLOT_VIEW;
 	pedmodel::endDraw();
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	s_stats.readyInView = (uint16_t)n;
 #endif
 	s_stats.drawn = (uint16_t)drawn;
@@ -4494,7 +4494,7 @@ bool gangOpposition(int gang,float,float) {
 	return members>0;
 }
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTURFTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTURFTEST)
 int debugWave() {
 	int n=0;
 	for (int i=0;i<MAX;++i) if (auto* p=pedAt(i); p && p->waveMember) ++n;
@@ -4545,7 +4545,7 @@ int spawnNear(float x, float y, float z, int modelId) {
 	return indexOf(*p);
 }
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_TRAFFICTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_TRAFFICTEST)
 int debugImpact(const veh::Vehicle& v) {
 	for (int i=0;i<MAX;++i) {
 		auto* p=pedAt(i);
@@ -4577,7 +4577,7 @@ int debugImpact(const veh::Vehicle& v) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMEVENTTEST)
 unsigned debugCrime() {
 	const auto& g=player::g;
 	auto& policy=const_cast<scm::WorldRules&>(scm_host::rules());
@@ -4649,7 +4649,7 @@ unsigned debugCrime() {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPAIRTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPAIRTEST)
 unsigned debugFriends(int stealth) {
 	const auto& g=player::g;
 	Ped* victim=pedAt(spawnNear(g.x,g.y,g.z,-1));

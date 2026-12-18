@@ -1,3 +1,9 @@
+#include "platform/pc/vehicle_pose.h"
+#include "platform/pc/climb.h"
+#include "platform/pc/weapons.h"
+#include "platform/pc/multiplayer.h"
+#include "platform/pc/scm.h"
+#include "game/scm_rules.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
 #include "tools/portable/txd.h"
@@ -11,6 +17,10 @@ extern "C" {
 #include "mem/mem.h"
 #include "src/platform/files.h"
 #include <GL/gl.h>
+#ifdef __3DS__
+#include "platform/3ds/visibility.h"
+#include "platform/3ds/indexed.h"
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +29,9 @@ extern "C" {
 namespace {
 constexpr int N=anim::MAX_NODES;
 struct Part {
+#ifdef __3DS__
+    ctr::IndexedMesh indexed;
+#endif
 	dff_model model;
 	const dff_geometry* mesh;
 	s32 inverse[N*12];
@@ -47,7 +60,7 @@ static anim::Player playback,previous;
 static float blendTime,swimLift;
 constexpr float Transition=.14f;
 static animstore::Clip* clips[PC_MOTION_COUNT];
-static int swimBlock=-1;
+static int swimBlock=-1,knifeBlock=-1,grenadeBlock=-1;
 
 bool openArchive() {
 	archive=files::open("game:/models/player.img","rb");
@@ -147,7 +160,10 @@ bool preparePart(Part& p) {
 	for (unsigned j=0;j<g.skin->num_bones*12;++j)
 		p.inverse[j]=lround(g.skin->inv_matrices[j/3*4+j%3]*4096);
 	p.vertices=(float*)mem::alloc(sizeof(float)*3*g.vertex_count,mem::TAG_MODEL);
-	return p.vertices!=nullptr;
+#ifdef __3DS__
+    if (p.vertices) p.indexed.build(g,true);
+#endif
+    return p.vertices!=nullptr;
 }
 
 bool loadPart(int i) {
@@ -223,8 +239,11 @@ void skinPart(const Part& part,const anim::Skeleton& skeleton,const s32* world) 
 
 void drawPart(const Part& part,GLuint texture,const anim::Skeleton& skeleton,const s32* world,
               const GLuint* materials=nullptr) {
-	skinPart(part,skeleton,world);
+	if (world) skinPart(part,skeleton,world);
 	const auto& g=*part.mesh;
+#ifdef __3DS__
+    if (ctr::drawSkinned(part.indexed,g,part.vertices,texture,materials)) return;
+#endif
 	glBindTexture(GL_TEXTURE_2D,texture);
 	glBegin(GL_TRIANGLES);
 	for (unsigned i=0;i<g.triangle_count;++i) {
@@ -246,6 +265,44 @@ void drawPart(const Part& part,GLuint texture,const anim::Skeleton& skeleton,con
 }
 }
 
+namespace {
+// Optional vehicle groups from the existing anim.img. Load one group per job.
+struct RideGroup {
+    const char* file;
+    const char* names[6]; // mount L/R, dismount L/R, driver, passenger
+    animstore::Clip* clip[6]{};
+};
+RideGroup rides[]={
+    {"bikes.ifp",{"BIKEs_jumponL","BIKEs_jumponR","BIKEs_getoffLHS","BIKEs_getoffRHS","BIKEs_Ride","BIKEs_passenger"}},
+    {"bmx.ifp",{"BMX_jumponL","BMX_jumponR","BMX_getoffLHS","BMX_getoffRHS","BMX_Ride"}},
+    {"vortex.ifp",{"CAR_jumpin_LHS","CAR_jumpin_RHS","VORTEX_getout_LHS","VORTEX_getout_RHS"}},
+    {"rustler.ifp",{"Plane_getin","Plane_getin","Plane_getout","Plane_getout"}},
+    {"shamal.ifp",{"SHAMAL_getin_LHS","SHAMAL_getin_LHS","SHAMAL_getout_LHS","SHAMAL_getout_LHS"}},
+    {"nevada.ifp",{"NEVADA_getin","NEVADA_getin","NEVADA_getout","NEVADA_getout"}},
+    {nullptr,{nullptr,nullptr,nullptr,nullptr,"Drive_boat"}}
+};
+constexpr int RideCount=sizeof rides/sizeof *rides;
+}
+anim::Clip pc_car::vehicleClip(const Model& m,int motion,unsigned seat) {
+    int index=motion==PC_ENTER_L ? 0 : motion==PC_ENTER_R ? 1 : motion==PC_EXIT_L ? 2 :
+              motion==PC_EXIT_R ? 3 : motion==PC_SEATED ? (seat ? 5 : 4) : -1;
+    if (index>=0 && m.specialized()) {
+        int group=m.bike() ? (m.ide.type==10 ? 1 : 0) : m.boat() ? (index>=4 ? 6 : 2) :
+            m.rotor() ? -1 : !strcasecmp(m.ide.anims,"shamal") ? 4 : !strcasecmp(m.ide.anims,"nevada") ? 5 : 3;
+        if (group>=0 && rides[group].clip[index]) return animstore::entry(rides[group].clip[index]);
+    }
+    return animstore::entry(clips[motion]);
+}
+
+static const char* const pedNames[]={"IDLE_stance","WALK_player","run_player","sprint_civi","jump_glide",
+                             "jump_launch","jump_land","WEAPON_crouch","PLAYER_sneak",
+                             "GUNCROUCHFWD","GUNCROUCHBWD",
+                             "GunMove_BWD","GunMove_FWD","GunMove_L","GunMove_R",
+                             "Crouch_Roll_L","Crouch_Roll_R","CLIMB_Pull","CLIMB_Stand",
+                             "CLIMB_Jump","CLIMB_Jump_B","CLIMB_Stand_Finish",
+                             "FALL_fall","FALL_land","FALL_collapse","KO_skid_back","getup"};
+static float cycleSpeed(anim::Clip clip,int duration);
+static float gunSpeeds[PC_GUN_RIGHT-PC_DUCK_FWD+1];
 extern "C" int pc_actor_step() {
 	if (!job && !openArchive()) return -1;
 	if (job<5) {
@@ -258,17 +315,23 @@ extern "C" int pc_actor_step() {
 		img_free(entries); entries=nullptr;
 		if (block<0) block=animstore::openFile("game:/anim/ped.ifp");
 		if (block<0) return -1;
-		const char* names[]={"IDLE_stance","WALK_player","run_player","sprint_civi","jump_glide"};
-		for (int i=0;i<5;++i) {
-			clips[i]=animstore::acquire(block,names[i]);
-			if (!clips[i]) { fprintf(stderr,"Missing clip %s\n",names[i]); return -1; }
+        static_assert(sizeof pedNames/sizeof *pedNames==PC_TREAD);
+        for (int i=0;i<PC_TREAD;++i) {
+			clips[i]=animstore::acquire(block,pedNames[i]);
+			if (!clips[i]) { fprintf(stderr,"Missing clip %s\n",pedNames[i]); return -1; }
 		}
+        for (int i=PC_DUCK_FWD;i<=PC_GUN_RIGHT;i++) {
+            auto clip=animstore::entry(clips[i]);
+            gunSpeeds[i-PC_DUCK_FWD]=cycleSpeed(clip,anim::objectDuration(clip));
+        }
 		++job;
 		return 0;
 	}
 	if (job==6) {
 		if (swimBlock<0) swimBlock=animstore::openArchive("swim.ifp");
-		const char* names[]={"Swim_Tread","Swim_Breast","SWIM_crawl"};
+		const char* names[]={"Swim_Tread","Swim_Breast","SWIM_crawl",
+                             "Swim_Dive_Under","Swim_Under","Swim_Glide"};
+        static_assert(sizeof names/sizeof *names==PC_SEATED-PC_TREAD);
 		for (int i=PC_TREAD;i<PC_SEATED;i++) {
 			if (swimBlock>=0) clips[i]=animstore::acquire(swimBlock,names[i-PC_TREAD]);
 		}
@@ -281,14 +344,32 @@ extern "C" int pc_actor_step() {
 		"CAR_open_LHS","CAR_open_RHS","CAR_pullout_LHS","CAR_getin_LHS","CAR_getin_RHS",
 		"CAR_closedoor_LHS","CAR_closedoor_RHS","CAR_shuffle_RHS","CAR_getout_LHS",
 		"CAR_getout_RHS","CAR_close_LHS","CAR_close_RHS",
-		"FIGHTIDLE","FightA_1","FightA_2","FightA_3","HIT_front","KO_skid_back"
+		"FIGHTIDLE","FightA_1","FightA_2","FightA_3","HIT_front","KO_skid_back",
+        "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw"
 	};
 	static_assert(sizeof names/sizeof *names==PC_MOTION_COUNT-PC_OPEN_L);
 	if (job<7+PC_MOTION_COUNT-PC_OPEN_L) {
 		int i=job++-7;
-		clips[PC_OPEN_L+i]=animstore::acquire(block,names[i]);
+		int motion=PC_OPEN_L+i;
+        int archive=block;
+        if (motion>=PC_KNIFE_IDLE) {
+            bool grenade=motion>=PC_WINDUP;
+            int& index=grenade ? grenadeBlock : knifeBlock;
+            if (index<0) index=animstore::openArchive(grenade ? "grenade.ifp" : "knife.ifp");
+            archive=index;
+        }
+        if (archive>=0) clips[motion]=animstore::acquire(archive,names[i]);
+        if (!clips[motion] && motion>=PC_KNIFE_IDLE) fprintf(stderr,"Missing animation %s\n",names[i]);
 		return 0;
 	}
+    constexpr int firstRide=7+PC_MOTION_COUNT-PC_OPEN_L;
+    if (job<firstRide+RideCount) {
+        auto& group=rides[job++-firstRide];
+        const int source=group.file ? animstore::openArchive(group.file) : block;
+        if (source>=0) for (int i=0;i<6;i++) if (group.names[i])
+            group.clip[i]=animstore::acquire(source,group.names[i]);
+        return 0;
+    }
 	if (current<0) {
 		pc_actor_tick(PC_IDLE,0);
 		fprintf(stderr,"Player: %u bones, 5 parts, lift %.2f\n",skeleton.numBones,lift);
@@ -296,10 +377,51 @@ extern "C" int pc_actor_step() {
 	return current>=0 ? 1 : -1;
 }
 
+extern "C" int pc_actor_motion() { return current; }
 extern "C" float pc_actor_phase() {
 	return playback.duration ? float(playback.time)/playback.duration : 0;
 }
 
+// Read the actual PED playback cursor for native locomotion (0611/0613/061A).
+extern "C" float pc_actor_query(int op,const char* name) {
+    if (!name || current<0 || current>=PC_TREAD || strcasecmp(pedNames[current],name)) return 0;
+    if (op==0x0611) return 1;
+    if (op==0x0613) return pc_actor_phase();
+    if (op==0x061a) return playback.duration*1000.f/60;
+    return 0;
+}
+
+// CPlayerPed::SetRealMoveAnim keeps the same foot phase across gait changes.
+// Convert the IFP root displacement per cycle to seconds per metre.
+static float cycleSpeed(anim::Clip clip,int duration) {
+    s32 a[3],b[3],q[4];
+    if (!duration || !anim::clipRootStart(clip,a) || !anim::clipRootPose(clip,duration,b,q)) return 0;
+    float metres=hypotf(float(b[0]-a[0]),float(b[1]-a[1]))/4096.f;
+    return metres>.1f ? 60.f*metres/duration : 0;
+}
+float pc_ped::strideRate(const anim::Player& pose) {
+    float speed=cycleSpeed(pose.clip,pose.duration);
+    return speed>0 ? 1.f/speed : 0;
+}
+float pc_weapons::gunStrideSpeed(int motion) {
+    if (motion<PC_DUCK_FWD || motion>PC_GUN_RIGHT || !clips[motion]) return 0;
+    return gunSpeeds[motion-PC_DUCK_FWD];
+}
+// Crouch rolls are one-shot clips. Apply the authored XY delta to the
+// collision body, leaving vertical translation to the animated root.
+bool pc_weapons::rollDelta(int motion,int frame,float& side,float& forward) {
+    if ((motion!=PC_ROLL_LEFT && motion!=PC_ROLL_RIGHT) || !clips[motion]) return false;
+    auto clip=animstore::entry(clips[motion]);
+    s32 a[3],b[3],q[4];
+    if (frame>=anim::objectDuration(clip) || !anim::clipRootPose(clip,frame,a,q) ||
+        !anim::clipRootPose(clip,frame+1,b,q)) return false;
+    side=(b[0]-a[0])/4096.f;
+    forward=(b[1]-a[1])/4096.f;
+    return true;
+}
+static anim::Player alternatePose;
+static int alternateSlot=-1, alternateMovement=-1;
+static pc_ped::Motion alternateMotion;
 extern "C" void pc_actor_tick(int movement,float seconds) {
 	if (unsigned(movement)>=PC_MOTION_COUNT) return;
 	if (!clips[movement] && movement>=PC_FIGHT) movement=PC_IDLE;
@@ -309,39 +431,427 @@ extern "C" void pc_actor_tick(int movement,float seconds) {
 		return;
 	}
 	if (!clips[movement]) movement=clips[PC_TREAD] ? PC_TREAD : PC_IDLE;
-	if (movement!=current) {
+    auto clip=animstore::entry(clips[movement]);
+    if (movement>=PC_SEATED && movement<=PC_CLOSE_R && mp_playing()) {
+        const auto& c=pc_car::current();
+        clip=pc_car::vehicleClip(pc_car::modelFor(c.type),movement,
+            movement==PC_SEATED ? mp_game::seat() : c.doorSeat);
+    }
+    static float stride=0;
+    const bool gait=(movement>=PC_DUCK_FWD && movement<=PC_GUN_RIGHT) || (mp_playing() && movement>=PC_WALK && movement<=PC_SPRINT);
+    if (movement!=current || playback.clip.data!=clip.data) {
+        const float phase=gait && ((current>=PC_WALK && current<=PC_SPRINT) || (current>=PC_DUCK_FWD && current<=PC_GUN_RIGHT)) ? pc_actor_phase() : 0;
 		previous=playback;
 		blendTime=current<0 || current>=PC_SEATED || movement>=PC_SEATED ? 0.f : Transition;
 		if (current==PC_IDLE && (movement==PC_RUN || movement==PC_SPRINT)) blendTime=.05f;
-		if (!anim::play(playback,&skeleton,animstore::entry(clips[movement]))) return;
+		if (!anim::play(playback,&skeleton,clip)) return;
 		playback.extractRoot=movement<PC_OPEN_L || movement>=PC_FIGHT;
-		playback.loop=movement<PC_OPEN_L || movement==PC_FIGHT;
+		playback.loop=(movement<PC_OPEN_L && movement!=PC_LAUNCH && movement!=PC_LAND && movement!=PC_DIVE &&
+                       movement!=PC_ROLL_LEFT && movement!=PC_ROLL_RIGHT &&
+                       (movement<PC_PLANT || movement>PC_GETUP) &&
+                       (movement<PC_PULL_UP || movement>PC_CLIMB_FINISH)) || movement==PC_FIGHT || movement==PC_KNIFE_IDLE;
+        stride=gait ? pc_ped::strideRate(playback) : 0;
+        if (phase>0) anim::setTime(playback,int(phase*playback.duration));
 		current=movement;
 		ticks=0;
 	}
 	// Keep the mouth above the surface as the body rotates into a stroke.
 	const float target=movement==PC_CRAWL || movement==PC_BREAST ? .22f : 0.f;
 	swimLift+=(target-swimLift)*fminf(1.f,seconds*16.f);
-	ticks+=60*seconds;
+	const float maxRate=movement==PC_DUCK_FWD || movement==PC_DUCK_BACK ? 1.f : 1.6f;
+    ticks+=60*seconds*(gait && stride>0 ? fminf(maxRate,player::g.speed*stride) : 1.f);
 	anim::advance(playback,int(ticks));
 	if (blendTime>0) {
 		anim::advance(previous,int(ticks));
 		blendTime=fmaxf(0,blendTime-seconds);
 	}
-	ticks-=int(ticks);
+	// 09C7 reuses resident skins without loading from disk in the frame loop.
+    int model=mp_playing() ? 0 : pc_scm::rules().playerModel;
+    int slot=model && movement<PC_SEATED ? pc_ped::loadedSkin(model) : -1;
+    if (slot>=0) {
+        auto m=movement==PC_IDLE ? pc_ped::Idle : movement==PC_WALK ? pc_ped::Walk : pc_ped::Run;
+        if (movement>=PC_SPRINT && (slot!=alternateSlot || movement!=alternateMovement)) {
+            if (pc_ped::bindAnimation(slot,alternatePose,playback.clip)) {
+                alternatePose.extractRoot=true;
+                anim::setTime(alternatePose,playback.time);
+            } else slot=-1;
+        } else if (slot!=alternateSlot || movement!=alternateMovement)
+            pc_ped::animate(slot,m,alternatePose,true);
+        else anim::advance(alternatePose,int(ticks));
+        alternateMotion=m;
+    }
+    alternateSlot=slot;
+    alternateMovement=movement;
+    ticks-=int(ticks);
+}
+
+// The climb controller already moves the feet to the ledge in world space.
+// Discard the second vertical displacement baked into the pull, stand and vault clips.
+static void sampleBody(const anim::Skeleton* rig,anim::Player& pose,anim::Local* out) {
+    anim::sampleLocal(rig,pose,out);
+    if (pose.rootNode>=0 && pose.clip &&
+        (pose.clip.data==animstore::entry(clips[PC_PULL_UP]).data || pose.clip.data==animstore::entry(clips[PC_STAND_UP]).data ||
+         pose.clip.data==animstore::entry(clips[PC_VAULT]).data))
+        out[pose.rootNode].t[2]=rig->bonePos[pose.rootNode*3+2];
+}
+
+// Sample the other movement axis at the same foot phase. Keep the
+// upper-body weapon overlay independent of the direction of travel.
+static void diagonal(const anim::Skeleton& rig,const anim::Player& pose,anim::Local* out,float travel) {
+    if (!travel || !pose.duration) return;
+    float x=-sinf(travel),y=cosf(travel);
+    if (fabsf(x)<.01f || fabsf(y)<.01f) return;
+    int horizontal=x<0 ? PC_GUN_LEFT : PC_GUN_RIGHT;
+    int longitudinal=y<0 ? PC_GUN_BACK : PC_GUN_FWD;
+    if (!clips[horizontal] || !clips[longitudinal]) return;
+    auto side=animstore::entry(clips[horizontal]),front=animstore::entry(clips[longitudinal]);
+    bool strafe=pose.clip.data==side.data;
+    if (!strafe && pose.clip.data!=front.data) return;
+    // Recover the input weights from the velocity and per-clip stride.
+    float sx=pc_weapons::gunStrideSpeed(horizontal),sy=pc_weapons::gunStrideSpeed(longitudinal);
+    if (sx<=0 || sy<=0) return;
+    x=fabsf(x)/sx;
+    y=fabsf(y)/sy;
+    int weight=lroundf(4096*(strafe ? y : x)/(x+y));
+    anim::Player other{};
+    if (!anim::play(other,&rig,strafe ? front : side)) return;
+    anim::setTime(other,(pose.time*other.duration+pose.duration/2)/pose.duration);
+    anim::overlayRotations(&rig,other,&out,1,weight);
+    s32 root[3];
+    if (pose.rootNode>=0 && anim::rootTranslation(other,&rig,other.time,root)) {
+        auto& z=out[pose.rootNode].t[2];
+        z+=((root[2]-z)*weight)>>12;
+    }
+}
+
+// Rotate an entire subtree by the shortest arc from a to b.
+static void rotateJoint(const anim::Skeleton& rig,s32* world,int joint,const float* a,const float* b,float weight=1) {
+    auto* origin=world+12*joint+9;
+    float aa=0,bb=0,ab=0;
+    for (int k=0;k<3;k++) {
+        aa+=a[k]*a[k]; bb+=b[k]*b[k]; ab+=a[k]*b[k];
+    }
+    float norm=sqrtf(aa*bb);
+    if (norm<1 || norm+ab<1) return;
+    float axis[3];
+    for (int k=0;k<3;k++) {
+        int i=(k+1)%3,j=(k+2)%3;
+        axis[k]=(a[i]*b[j]-a[j]*b[i])/norm;
+    }
+    // Scale the angle, not the bone vectors, to preserve limb length.
+    if (weight<1) {
+        const float sine=sqrtf(axis[0]*axis[0]+axis[1]*axis[1]+axis[2]*axis[2]);
+        if (sine<.00001f) return;
+        const float angle=atan2f(sine,ab/norm)*weight;
+        const float scale=sinf(angle)/sine;
+        for (float& v:axis) v*=scale;
+        ab=norm*cosf(angle);
+    }
+    for (int n=joint;n<rig.numBones;n++) {
+        int p=n;
+        while (p>joint) p=rig.nodes[p].parent;
+        if (p!=joint) continue;
+        for (int row=0;row<4;row++) {
+            auto* v=world+12*n+row*3;
+            float r[3],dot=0;
+            for (int k=0;k<3;k++) {
+                r[k]=v[k]-(row==3 ? origin[k] : 0);
+                dot+=r[k]*axis[k];
+            }
+            for (int k=0;k<3;k++) {
+                int i=(k+1)%3,j=(k+2)%3;
+                v[k]=lroundf(r[k]*ab/norm+axis[i]*r[j]-axis[j]*r[i]+
+                    axis[k]*dot*norm/(norm+ab))+(row==3 ? origin[k] : 0);
+            }
+        }
+    }
+}
+
+static void pointJoint(const anim::Skeleton& rig,s32* world,int joint,int end,const float* target,float weight=1) {
+    const auto* origin=world+12*joint+9;
+    float a[3],b[3];
+    for (int k=0;k<3;k++) {
+        a[k]=world[12*end+9+k]-origin[k];
+        b[k]=target[k]-origin[k];
+    }
+    rotateJoint(rig,world,joint,a,b,weight);
+}
+
+static void reachWrist(const anim::Skeleton& rig,s32* world,int hand,const float* target,int iterations) {
+    const auto* wrist=world+12*hand+9;
+    for (int step=0;step<iterations;step++) {
+        if (step && fabsf(wrist[0]-target[0])+fabsf(wrist[1]-target[1])+fabsf(wrist[2]-target[2])<8) break;
+        int joint=rig.nodes[hand].parent;
+        if (joint>=0 && (step&1)) joint=rig.nodes[joint].parent;
+        if (joint<0) break;
+        pointJoint(rig,world,joint,hand,target);
+    }
+}
+
+// Solve the two-link triangle in the animated bend plane. Let the
+// clavicle follow an otherwise unreachable grip by up to 9 cm.
+static void solveLimb(const anim::Skeleton& rig,s32* world,int end,const float* target,const float* pole=nullptr,float weight=1) {
+    const int middle=rig.nodes[end].parent;
+    if (middle<0) return;
+    const int start=rig.nodes[middle].parent;
+    if (start<0) return;
+    const int collar=rig.nodes[start].parent;
+    const auto* base=world+start*12+9;
+    const auto* mid=world+middle*12+9;
+    const auto* tip=world+end*12+9;
+    float upper2=0,lower2=0,dist2=0;
+    for (int i=0;i<3;i++) {
+        const float a=mid[i]-base[i],b=tip[i]-mid[i],d=target[i]-base[i];
+        upper2+=a*a; lower2+=b*b; dist2+=d*d;
+    }
+    const float reach=sqrtf(upper2)+sqrtf(lower2),dist=sqrtf(dist2);
+    if (reach<10 || dist<1) return;
+    if (collar>=0 && dist>reach && (rig.nodes[collar].boneId==21 || rig.nodes[collar].boneId==31)) {
+        float goal[3];
+        const float follow=fminf(369.f,dist-reach)/dist;
+        for (int i=0;i<3;i++) goal[i]=base[i]+follow*(target[i]-base[i]);
+        pointJoint(rig,world,collar,start,goal,weight);
+    }
+    float axis[3],bend[3],proj=0,len2=0;
+    for (int i=0;i<3;i++) {
+        axis[i]=target[i]-base[i];
+        len2+=axis[i]*axis[i];
+        bend[i]=pole ? pole[i]*4096 : mid[i]-base[i];
+        proj+=bend[i]*axis[i];
+    }
+    if (len2<1) return;
+    float bend2=0;
+    for (int i=0;i<3;i++) {
+        bend[i]-=axis[i]*proj/len2;
+        bend2+=bend[i]*bend[i];
+    }
+    const float d=fminf(reach,sqrtf(len2));
+    const float along=(upper2-lower2+d*d)/(2*d);
+    const float scale=sqrtf(fmaxf(0,upper2-along*along)/fmaxf(1,bend2));
+    float goal[3];
+    for (int i=0;i<3;i++) goal[i]=base[i]+axis[i]*along/sqrtf(len2)+bend[i]*scale;
+    pointJoint(rig,world,start,middle,goal,weight);
+    pointJoint(rig,world,middle,end,target,weight);
+}
+
+// CPedIK::PointGunInDirection. Keep the IFP torso, with elbows below and outside the grip.
+// Align the weapon's local X axis with the shot and keep the support hand
+// on the fore-end of two-handed weapons.
+static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,int age,bool twin,float weight,float seatYaw=0) {
+    if (weight<=0 || !pc_weapons::magazine(weapon)) return;
+    int right=-1,left=-1,chest=-1,neck=-1,head=-1,spine=-1;
+    for (int i=0;i<rig.numBones;i++) {
+        if (rig.nodes[i].boneId==2) spine=i;
+        if (rig.nodes[i].boneId==3) chest=i;
+        if (rig.nodes[i].boneId==4) neck=i;
+        if (rig.nodes[i].boneId==5) head=i;
+        if (rig.nodes[i].boneId==24) right=i;
+        if (rig.nodes[i].boneId==34) left=i;
+    }
+    if (right<0) return;
+    float kick=age>=0 && age<10 ? sinf((age+1)*.2856f) : 0;
+    pitch=fminf(1.25f,fmaxf(-1.25f,pitch-.09f*kick));
+    const float dir[]={0,cosf(pitch),-sinf(pitch)};
+    bool both=weapon==25 || weapon==27 || weapon==29 || (weapon>=30 && weapon<=34 && weapon!=32);
+    // CTaskSimpleUseGun::AimGun uses arm IK for sidearms and directs
+    // the upper torso for long guns. Keep the head over the neck while
+    // looking down the sights, independently of the idle head tilt.
+    const float look=fminf(.85f,fmaxf(-.85f,pitch+.09f*kick));
+    const float upAxis[]={0,0,4096};
+    if (both && chest>=0) {
+        const float lean[]={0,sinf(look*.55f),cosf(look*.55f)};
+        rotateJoint(rig,world,chest,upAxis,lean,weight);
+    }
+    if (neck>=0 && head>=0) {
+        float upright[3];
+        for (int k=0;k<3;k++) upright[k]=world[head*12+9+k]-world[neck*12+9+k];
+        const float gaze[]={0,sinf(look*.65f),cosf(look*.65f)};
+        rotateJoint(rig,world,neck,upright,gaze,weight);
+    }
+    auto pointArm=[&](int wrist,float sign) {
+        int elbow=rig.nodes[wrist].parent;
+        int shoulder=elbow<0 ? -1 : rig.nodes[elbow].parent;
+        if (shoulder<0) return;
+        auto* base=world+12*shoulder+9;
+        // Keep a pistol in line with the firing shoulder. Pull long guns
+        // inward so the other hand can still reach the fore-end.
+        const float reach=(both ? .29f : .565f)-.035f*kick;
+        const float rise=both ? .04f : .085f;
+        float target[]={both ? base[0]*.65f : base[0]+sign*.045f*4096,
+                        base[1]+4096*(reach*dir[1]-rise*dir[2]),
+                        base[2]+4096*(reach*dir[2]+rise*dir[1])};
+        const float outward[]={both ? .55f : sign*.85f,dir[2],-dir[1]};
+        solveLimb(rig,world,wrist,target,outward,weight);
+        auto* hand=world+12*wrist;
+        float barrel[]={float(hand[0]),float(hand[1]),float(hand[2])};
+        rotateJoint(rig,world,wrist,barrel,dir,weight);
+        // The weapon DFF uses +X along the barrel and +Z toward the sights.
+        // Resolve roll as well, including an upside-down hand during blends.
+        // Rotate around the current barrel while the arm is still rising.
+        const float dot=sign*(hand[2]*dir[1]-hand[1]*dir[2])/(4096.f*4096.f);
+        const float up[]={-dot*hand[0],-sign*dir[2]-dot*hand[1],sign*dir[1]-dot*hand[2]};
+        const float top[]={float(hand[6]),float(hand[7]),float(hand[8])};
+        if (top[1]*up[1]+top[2]*up[2]<-4000) {
+            const float side[]={4096,0,0};
+            rotateJoint(rig,world,wrist,top,side,weight);
+            rotateJoint(rig,world,wrist,side,up,weight);
+        } else rotateJoint(rig,world,wrist,top,up,weight);
+    };
+    pointArm(right,1);
+    if (twin && left>=0) pointArm(left,-1);
+    auto* hand=world+12*right;
+    if (both && left>=0) {
+        float grip[]={hand[9]-160.f,hand[10]+1100*dir[1],hand[11]+1100*dir[2]-130};
+        const float support[]={-.45f,dir[2],-dir[1]};
+        solveLimb(rig,world,left,grip,support,weight);
+    }
+    // Keep hips in the seat. Share the turn between spine, chest and arms.
+    if (seatYaw && spine>=0 && chest>=0) {
+        const float turn=fminf(1.65f,fmaxf(-1.65f,seatYaw))*weight;
+        auto swivel=[&](int joint,float angle) {
+            const float forward[]={0,4096,0},to[]={-sinf(angle),cosf(angle),0};
+            rotateJoint(rig,world,joint,forward,to);
+        };
+        swivel(spine,.45f*turn);
+        swivel(chest,.55f*turn);
+        const float extra=seatYaw*weight-turn;
+        if (extra) {
+            auto arm=[&](int hand) {
+                int elbow=rig.nodes[hand].parent;
+                if (elbow>=0 && rig.nodes[elbow].parent>=0)
+                    swivel(rig.nodes[elbow].parent,extra);
+            };
+            arm(right);
+            if (both && left>=0) arm(left);
+        }
+    }
+}
+static float driveYaw() {
+    return remainderf(-pc_weapons::shotYaw()-pc_car::current().heading,6.2831853f);
+}
+
+static void plantHands(const anim::Skeleton& rig,s32* world,float height) {
+    const auto& p=player::g;
+    const float c=cosf(p.heading),s=sinf(p.heading);
+    for (int side=0;side<2;side++) {
+        player::Grip grip;
+        const float w=player::climbGrip(side,grip);
+        if (w<=0) continue;
+        int hand=0;
+        while (hand<rig.numBones && rig.nodes[hand].boneId!=(side ? 34 : 24)) ++hand;
+        if (hand==rig.numBones) continue;
+        const float x=grip.x-p.x,y=grip.y-p.y;
+        float target[]={(x*c+y*s)*4096,(y*c-x*s)*4096,(grip.z-p.z-height)*4096};
+        const auto* wrist=world+12*hand+9;
+        for (int k=0;k<3;k++) target[k]=wrist[k]+w*(target[k]-wrist[k]);
+        solveLimb(rig,world,hand,target);
+    }
+}
+
+// CPedIK slope adjustment. Keep the animated stride and move only the
+// supporting legs to their own COL surfaces. Never move the physics body.
+static void plantFeet(const anim::Skeleton& rig,s32* world,float height) {
+    if (player::isDown() || player::inAir() || player::isSwimming() || player::isClimbing() ||
+        !((current>=PC_IDLE && current<=PC_SPRINT) || (current>=PC_DUCK && current<=PC_GUN_RIGHT)
+          || current==PC_PLANT || current==PC_LAND || current==PC_FIGHT)) return;
+    const auto& p=player::g;
+    const float c=cosf(p.heading),s=sinf(p.heading);
+    struct Support { int bone; float dz,normal[3]; } feet[2]{};
+    int count=0;
+    float pelvis=0;
+    bool adjust=false;
+    for (int n=0;n<rig.numBones && count<2;n++) {
+        if (rig.nodes[n].boneId!=43 && rig.nodes[n].boneId!=53) continue;
+        const auto* ankle=world+n*12+9;
+        const float x=ankle[0]/4096.f,y=ankle[1]/4096.f;
+        const float weight=fminf(1,(.32f-height-ankle[2]/4096.f)/.15f);
+        if (weight<=0) continue;
+        col::Hit floor{};
+        if (!col::groundAt(p.x+c*x-s*y,p.y+s*x+c*y,p.z+.34f,p.z-.32f,floor) || floor.nz<.65f) continue;
+        const float dz=(floor.z-p.z)*weight;
+        if (fabsf(dz)>=.008f || floor.nz<=.9998f) adjust=true;
+        feet[count++]={n,dz,{(c*floor.nx+s*floor.ny)*weight,
+            (c*floor.ny-s*floor.nx)*weight,1+(floor.nz-1)*weight}};
+        pelvis=fminf(pelvis,fmaxf(-.14f,dz));
+    }
+    if (!adjust) return;
+    const int drop=lroundf(pelvis*4096);
+    for (int n=0;n<rig.numBones;n++) world[n*12+11]+=drop;
+    for (int i=0;i<count;i++) {
+        const auto& foot=feet[i];
+        const auto* ankle=world+foot.bone*12+9;
+        const float goal[]={float(ankle[0]),float(ankle[1]),ankle[2]+4096*foot.dz-drop};
+        const float up[]={0,0,1};
+        // Undo knee-induced foot pitch before applying the ground normal.
+        int toe=foot.bone+1;
+        while (toe<rig.numBones && rig.nodes[toe].parent!=foot.bone) ++toe;
+        float direction[3]{};
+        if (toe<rig.numBones) for (int k=0;k<3;k++) direction[k]=world[toe*12+9+k]-ankle[k];
+        solveLimb(rig,world,foot.bone,goal);
+        if (toe<rig.numBones) {
+            for (int k=0;k<3;k++) direction[k]+=ankle[k];
+            pointJoint(rig,world,foot.bone,toe,direction);
+        }
+        rotateJoint(rig,world,foot.bone,up,foot.normal);
+    }
 }
 
 extern "C" void pc_actor_draw(const unsigned char light[3]) {
+    // Door clips are relative to the vehicle. Bind the same root motion
+    // to the selected network skin without applying its world pose twice.
+    if (mp_playing() && current>=PC_SEATED && current<=PC_CLOSE_R) {
+        if (mp_game::localSkin()) {
+            int slot=pc_ped::networkSkin(mp_game::localSkin(),0);
+            anim::Player door{};
+            if (slot>=0 && pc_ped::bindAnimation(slot,door,playback.clip)) {
+                door.extractRoot=false;
+                door.loop=playback.loop;
+                anim::setTime(door,playback.time);
+                pc_ped::State seated{};
+                seated.motion=pc_ped::Seated;
+                if (current==PC_SEATED && pc_weapons::driving()) {
+                    seated.weapons.selected=player::g.weaponType;
+                    seated.aiming=pc_weapons::aiming();
+                    seated.aimBlend=pc_weapons::aimBlend();
+                    seated.aimPitch=pc_weapons::shotPitch();
+                    seated.seatYaw=driveYaw();
+                }
+                pc_ped::render(slot,seated,door,light);
+                return;
+            }
+        }
+    } else if (mp_draw_local(light)) return;
+    if (alternateSlot>=0 && !mp_playing() && !pc_weapons::armed()) {
+        const auto& p=player::g;
+        pc_ped::State s{pc_scm::rules().playerModel,p.x,p.y,p.z,p.heading,p.speed,alternateMotion};
+        pc_ped::render(alternateSlot,s,alternatePose,light);
+        return;
+    }
+	if (pc_weapon_zoom()>1.f) return;
 	if (current<0) return;
 	anim::Local locals[N],prior[N];
 	const anim::Local* poses[]={locals,prior};
 	const s32 oldWeight=lroundf(4096.f*blendTime/Transition);
 	const s32 weights[]={4096-oldWeight,oldWeight};
 	s32 world[N*12];
-	anim::sampleLocal(&skeleton,playback,locals);
-	if (oldWeight) anim::sampleLocal(&skeleton,previous,prior);
+	sampleBody(&skeleton,playback,locals);
+    if (current>=PC_GUN_BACK && current<=PC_GUN_RIGHT) {
+        diagonal(skeleton,playback,locals,pc_weapons::travelOffset());
+    }
+	if (oldWeight) sampleBody(&skeleton,previous,prior);
+	const bool climbing=player::isClimbing();
+	const bool gun=!climbing && !player::isDown() && ((mp_playing() && ((current>=PC_PUNCH1 && current<=PC_PUNCH3) || current>=PC_KNIFE_IDLE)) || current<PC_TREAD || current==PC_FIGHT || (current==PC_SEATED && pc_weapons::driving()));
+	anim::Local* layers[]={locals,prior};
+	if (gun) pc_weapons::pose(skeleton,layers,oldWeight ? 2 : 1);
 	anim::blendWorld(&skeleton,poses,weights,oldWeight ? 2 : 1,world);
-	anim::shoulderBoneRotation(world,shoulders);
+	if (climbing) plantHands(skeleton,world,lift+swimLift);
+    else plantFeet(skeleton,world,lift+swimLift);
+    if (gun && pc_weapons::aimBlend()>0 && !pc_weapons::reloading())
+        aimArms(skeleton,world,player::g.weaponType,pc_weapons::shotPitch(),pc_weapons::shotAge(),
+                current!=PC_SEATED && pc_weapons::twin(player::g.weaponType),pc_weapons::aimBlend(),
+                current==PC_SEATED ? driveYaw() : 0.f);
+    anim::shoulderBoneRotation(world,shoulders);
+    if (mp_playing()) mp_game::captureBones(nullptr,skeleton,world,lift+swimLift);
 	const auto& p=player::g;
 	if (current<PC_TREAD || current>=PC_FIGHT) drawShadow(p);
 	glPushMatrix();
@@ -353,15 +863,26 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
 	glColor3ubv(light);
 	glEnable(GL_TEXTURE_2D);
 	for (int i=0;i<5;++i) drawPart(parts[i],textures[i==2 ? 0 : i],skeleton,world);
+	if (gun && (current!=PC_THROW || playback.time<12)) pc_weapons::hand(skeleton,world);
 	glPopMatrix();
 }
 
 extern "C" void pc_actor_close() {
+    alternateSlot=-1;
 	if (archive) fclose(archive);
 	img_free(entries);
 	archive=nullptr; entries=nullptr;
+    for (auto& group:rides) for (auto& clip:group.clip) {
+        if (clip) animstore::release(clip);
+        clip=nullptr;
+    }
 	for (auto& c:clips) { if (c) animstore::release(c); c=nullptr; }
-	for (auto& p:parts) { mem::free(p.vertices); dff_free_model(&p.model); p={}; }
+	for (auto& p:parts) {
+#ifdef __3DS__
+        p.indexed.release();
+#endif
+        mem::free(p.vertices); dff_free_model(&p.model); p={};
+    }
 	glDeleteTextures(5,textures);
 	memset(textures,0,sizeof textures);
 	mem::free(skeleton.bindQ);
@@ -377,10 +898,17 @@ struct Civilian {
 	s32 local[N*12],positions[N*3];
 	GLuint materials[16];
 	float height;
-	animstore::Clip* motions[MotionCount];
+	animstore::Clip* motions[BladeIdle];
 	anim::Player driver;
+#ifdef __3DS__
+    // Part::vertices belongs to the model, so another actor using the
+    // same skin always invalidates the last deformed pose.
+    const anim::Player* owner;
+    Motion lastMotion;
+    unsigned lastFrame;
+#endif
 	anim::Local standing[N];
-} civilians[Models];
+} civilians[PlayerSkin];
 }
 
 bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
@@ -388,7 +916,8 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	auto& p=m.part;
 	ide_object object{};
 	memcpy(object.name,def.model,sizeof object.name);
-	if (!original_world_load_mesh(&world,&object,&p.model) || !p.model.geometry_count) return false;
+	auto& source=def.id>=300 && def.id<=311 ? pc_weapons::multiplayerAssets() : world;
+    if (!original_world_load_mesh(&source,&object,&p.model) || !p.model.geometry_count) return false;
 	p.mesh=p.model.geometries;
 	if (!preparePart(p) || !makeSkeleton(p,m.rig,m.bones,m.local,m.positions)) return false;
 	const auto& g=*p.mesh;
@@ -398,7 +927,8 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	for (unsigned i=0;i<g.material_count;i++) {
 		const auto* name=g.materials[i].texture;
 		Image image;
-		if (!*name || !original_world_load_texture(&world,def.txd,name,&image.data,&image.w,&image.h)) continue;
+		auto& txd=def.id>=300 && def.id<=302 ? world : source;
+        if (!*name || !original_world_load_texture(&txd,def.txd,name,&image.data,&image.w,&image.h)) continue;
 		glGenTextures(1,&m.materials[i]);
 		glBindTexture(GL_TEXTURE_2D,m.materials[i]);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
@@ -410,9 +940,10 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	bool female=!strcasecmp(def.type,"CIVFEMALE");
 	const char* names[]={female ? "WOMAN_walknorm" : "WALK_civi","IDLE_chat",
 	                     female ? "woman_run" : "run_civi","IDLE_stance","CAR_jackedLHS","getup","CAR_sit",
-	                     "HIT_front","FightA_1","KO_skid_back"};
-	static_assert(sizeof names/sizeof *names==MotionCount);
-	for (int i=0;i<MotionCount;i++) m.motions[i]=animstore::acquire(block,names[i]);
+	                     "HIT_front","FightA_1","KO_skid_back","WEAPON_crouch","CAR_getin_LHS","CAR_getin_RHS",
+                         "CAR_getout_LHS","CAR_getout_RHS","CAR_shuffle_RHS"};
+	static_assert(sizeof names/sizeof *names==BladeIdle);
+	for (int i=0;i<BladeIdle;i++) m.motions[i]=animstore::acquire(block,names[i]);
 	if (!m.motions[Walk] || !m.motions[Idle] || glGetError()!=GL_NO_ERROR) return false;
 	// Civilian bind poses need not be upright. Measure the actual idle feet.
 	anim::Player idle{};
@@ -429,43 +960,184 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	return true;
 }
 
-void releaseModels() {
-	for (auto& m:civilians) {
+void releaseModel(int slot) {
+    auto& m=civilians[slot];
+    {
 		for (auto* clip:m.motions) if (clip) animstore::release(clip);
 		glDeleteTextures(16,m.materials);
-		mem::free(m.part.vertices);
+#ifdef __3DS__
+        m.part.indexed.release();
+#endif
+        mem::free(m.part.vertices);
 		dff_free_model(&m.part.model);
 		mem::free(m.rig.bindQ);
 		m={};
 	}
 }
 
+void releaseModels() {
+    clearSkins();
+    for (int i=0;i<Models;i++) releaseModel(i);
+}
+bool bindAnimation(int slot,anim::Player& pose,anim::Clip clip) {
+    if (slot<0 || !clip) return false;
+    if (slot==PlayerSkin) return anim::play(pose,&skeleton,clip);
+#ifdef __3DS__
+    civilians[slot].owner=nullptr;
+#endif
+    return anim::play(pose,&civilians[slot].rig,clip);
+}
 void animate(int slot,Motion motion,anim::Player& playback,bool restart) {
+    if (slot==PlayerSkin) {
+        if (restart) {
+            int index=motion==Walk ? PC_WALK : motion==Run ? PC_RUN : motion==Seated ? PC_SEATED :
+                motion==Down ? PC_DOWN : motion==Counter ? PC_PUNCH1 :
+                motion==EnterLeft ? PC_ENTER_L : motion==EnterRight ? PC_ENTER_R :
+                motion==ExitLeft ? PC_EXIT_L : motion==ExitRight ? PC_EXIT_R : motion==Shuffle ? PC_SHUFFLE :
+                motion>=BladeIdle ? PC_KNIFE_IDLE+int(motion)-int(BladeIdle) : PC_IDLE;
+            bindAnimation(slot,playback,animstore::entry(clips[index] ? clips[index] : clips[PC_IDLE]));
+            playback.extractRoot=true;
+            playback.loop=motion!=Down && motion!=Counter && motion<=BladeIdle;
+        }
+        anim::advance(playback,1);
+        return;
+    }
 	auto& m=civilians[slot];
 	if (restart) {
-		auto* clip=m.motions[motion];
+#ifdef __3DS__
+        if (m.owner==&playback) m.owner=nullptr;
+#endif
+		auto* clip=motion>=BladeIdle ? clips[PC_KNIFE_IDLE+int(motion)-int(BladeIdle)] : m.motions[motion];
 		if (!clip) clip=m.motions[motion==Run ? Walk : Idle];
 		anim::play(playback,&m.rig,animstore::entry(clip));
 		playback.extractRoot=motion!=Pulled;
-		playback.loop=motion!=Pulled && motion!=Rise && motion<Hurt;
+		playback.loop=motion==BladeIdle || (motion!=Pulled && motion!=Rise && motion<Hurt);
 	}
 	anim::advance(playback,1);
 }
 
+void snapshot(int slot,anim::Player& pose,anim::Local* out) {
+    auto& rig=slot==PlayerSkin ? skeleton : civilians[slot].rig;
+    sampleBody(&rig,pose,out);
+    if (pose.rootNode<0 || !pose.nodeSeq[pose.rootNode]) {
+        // Upper-body-only actions retain the standing legs and spine.
+        anim::Local base[N];
+        const anim::Local* idle=nullptr;
+        if (slot==PlayerSkin) {
+            anim::Player standing{};
+            if (!anim::play(standing,&rig,animstore::entry(clips[PC_IDLE]))) return;
+            standing.extractRoot=true;
+            anim::sampleLocal(&rig,standing,base);
+            idle=base;
+        } else idle=civilians[slot].standing;
+        for (int i=0;i<rig.numBones;i++) if (!pose.nodeSeq[i]) out[i]=idle[i];
+    }
+}
+// Rotate each joint and its descendants together, preserving limb lengths.
+// Alternating elbow and shoulder corrections pull the wrists behind the back.
+static void cuffPose(const anim::Skeleton& rig,s32* world,float weight) {
+    auto find=[&](int tag) {
+        for (int i=0;i<rig.numBones;i++) if (rig.nodes[i].boneId==tag) return i;
+        return -1;
+    };
+    int pelvis=find(1);
+    if (pelvis<0) return;
+    for (int side=0;side<2;side++) {
+        int hand=find(side ? 34 : 24);
+        if (hand<0) continue;
+        auto* wrist=world+12*hand+9;
+        auto* hip=world+12*pelvis+9;
+        float target[]={hip[0]+(side ? -300.f : 300.f),hip[1]-940.f,hip[2]+210.f};
+        for (int k=0;k<3;k++) target[k]=wrist[k]+weight*(target[k]-wrist[k]);
+        reachWrist(rig,world,hand,target,8);
+    }
+}
+static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* current,s32* world) {
+    const anim::Local* layers[]={current,s.prior};
+    const s32 weights[]={4096-s.priorWeight,s.priorWeight};
+    anim::blendWorld(&rig,layers,weights,s.priorWeight ? 2 : 1,world);
+    if (mp_playing() && s.aimBlend>0 && !(mp_game::localClimber(s) && pc_weapons::reloading()))
+        aimArms(rig,world,s.weapons.selected,s.aimPitch,s.shotAge,
+                s.motion!=Seated && pc_weapons::twin(s.weapons.selected,&s),s.aimBlend,s.seatYaw);
+    if (s.special==24) cuffPose(rig,world,weights[0]/4096.f);
+}
 void render(int slot,const State& state,anim::Player& playback,const unsigned char light[3]) {
-	auto& m=civilians[slot];
-	anim::Local locals[N];
-	const anim::Local* poses[]={locals};
-	const s32 weights[]={4096};
-	s32 world[N*12];
-	if (state.motion==Chat && m.motions[Chat]) {
-		// IDLE_chat only animates the upper body. Keep the idle root and legs.
-		memcpy(locals,m.standing,m.rig.numBones*sizeof(*locals));
-		anim::Local* base=locals;
-		anim::overlayRotations(&m.rig,playback,&base,1);
-	} else anim::sampleLocal(&m.rig,playback,locals);
-	anim::blendWorld(&m.rig,poses,weights,1,world);
-	if (state.motion!=Seated && state.motion!=Pulled) drawShadow(state);
+    const bool localPlayer=&playback==&alternatePose || (mp_playing() && mp_game::localClimber(state));
+    const bool climbing=localPlayer && player::isClimbing();
+    const bool busy=climbing || (localPlayer && player::isDown());
+    if (slot==PlayerSkin) {
+        anim::Local local[N];
+        snapshot(slot,playback,local);
+        diagonal(skeleton,playback,local,state.gunTravel);
+        if (!busy && (state.aiming || state.aimBlend>0)) {
+            anim::Local* layer=local;
+            if (localPlayer) pc_weapons::pose(skeleton,&layer,1);
+            else pc_weapons::npcPose(state,skeleton,local);
+        }
+        s32 world[N*12];
+        composePose(state,skeleton,local,world);
+        if (climbing) plantHands(skeleton,world,lift);
+        else if (localPlayer) plantFeet(skeleton,world,lift);
+        anim::shoulderBoneRotation(world,shoulders);
+        mp_game::captureBones(&state,skeleton,world,lift);
+        glPushMatrix();
+        if (state.motion!=Seated) {
+            drawShadow(state);
+            glTranslatef(state.x,state.z+lift,-state.y);
+            glRotatef(state.heading*57.29578f,0,1,0);
+            glRotatef(-90,1,0,0);
+        }
+        glColor3ubv(light);
+        glEnable(GL_TEXTURE_2D);
+        for (int i=0;i<5;i++) drawPart(parts[i],textures[i==2 ? 0 : i],skeleton,world);
+        if (state.special) pc_weapons::drawProp(state.special,skeleton,world);
+        else if (!busy && state.weapons.selected) pc_weapons::npcHand(state,skeleton,world);
+        glPopMatrix();
+        return;
+    }
+    auto& m=civilians[slot];
+    bool update=true, shadow=state.motion!=Seated && state.motion!=Pulled;
+#ifdef __3DS__
+    // The vehicle owns the transform and visibility of seated occupants.
+    const float d2=state.motion==Seated ? 0.f :
+        ctr::frustum.distanceSquared(state.x,state.y,state.z+.85f,2.f);
+    if (d2<0) return;
+    shadow=shadow && d2<28*28;
+    const unsigned interval=d2>45*45 ? 3 : d2>22*22 ? 2 : 1;
+    if (m.owner==&playback && state.motion==m.lastMotion &&
+        ctr::frustum.frame-m.lastFrame<interval) {
+        update=false;
+    } else {
+        m.owner=&playback;
+        m.lastMotion=state.motion;
+        m.lastFrame=ctr::frustum.frame;
+    }
+#endif
+    const bool gun=!busy && mp_playing() && state.health>0 && (pc_weapons::magazine(state.weapons.selected) || state.weapons.selected==4 || state.weapons.selected==16);
+    const bool aim=!busy && (state.aiming || state.aimBlend>0) && (gun || state.motion==Idle || state.motion==Crouch || state.motion==Seated) && state.health>0;
+    s32 world[N*12];
+    if (climbing || aim || gun || state.special || state.priorWeight) update=true;
+    if (update) {
+        anim::Local locals[N];
+        if (state.motion==Chat && m.motions[Chat]) {
+            // IDLE_chat only animates the upper body. Keep the idle root and legs.
+            memcpy(locals,m.standing,m.rig.numBones*sizeof(*locals));
+            anim::Local* base=locals;
+            anim::overlayRotations(&m.rig,playback,&base,1);
+        } else if (mp_playing()) snapshot(slot,playback,locals);
+        else sampleBody(&m.rig,playback,locals);
+        diagonal(m.rig,playback,locals,state.gunTravel);
+        if (aim) {
+            anim::Local* layer=locals;
+            if (localPlayer) pc_weapons::pose(m.rig,&layer,1);
+            else pc_weapons::npcPose(state,m.rig,locals);
+        }
+        composePose(state,m.rig,locals,world);
+        if (climbing) plantHands(m.rig,world,m.height);
+        else if (localPlayer) plantFeet(m.rig,world,m.height);
+        if (mp_playing()) mp_game::captureBones(&state,m.rig,world,m.height);
+    }
+    if (shadow) drawShadow(state);
 	glPushMatrix();
 	if (state.motion!=Seated) {
 		glTranslatef(state.x,state.z+m.height,-state.y);
@@ -474,7 +1146,9 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
 	}
 	glColor3ubv(light);
 	glEnable(GL_TEXTURE_2D);
-	drawPart(m.part,m.materials[0],m.rig,world,m.materials);
+	drawPart(m.part,m.materials[0],m.rig,update ? world : nullptr,m.materials);
+    if (state.special) pc_weapons::drawProp(state.special,m.rig,world);
+    else if ((aim || gun) && (state.motion!=Throw || playback.time<12)) pc_weapons::npcHand(state,m.rig,world);
 	glPopMatrix();
 }
 

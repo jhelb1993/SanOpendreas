@@ -1,4 +1,4 @@
-# gtasads architecture
+# SanOpendreas architecture
 
 Reference map of the code base so work can start without re-reading every file.
 Build/run/test commands and working rules live in `AGENTS.md`; this file is the
@@ -6,21 +6,446 @@ Build/run/test commands and working rules live in `AGENTS.md`; this file is the
 
 ## 1. Big picture
 
+All ports target the GTA San Andreas PC 1.0 data layout. Keep the local
+installation in game/. Source validation checks the stock sizes of
+data/script/main.scm (3,079,599 bytes) and script.img (581,632 bytes).
+This detects incompatible layouts without requiring a Windows executable.
+It does not authenticate file contents. Standalone section tools allow
+absent scripts for partial inputs. A staged 3DS folder only needs main.scm.
+Regenerate platform caches and stage fresh data after changing the source.
+3DS staging generates its own collision pack unless DS_DATA is specified.
+
 ```
-PC install --C asset_build sync--> game/ --C asset_build convert--> nitrofs/ --ndstool--> build/fat-gtasads.{nds,dsi}
-                                                                         |                 build/gtasads.{nds,dsi} + build/gtasads/ (SD)
+PC install --C asset_build sync--> game/ --C asset_build convert--> nitrofs/ --ndstool--> build/fat-sanopendreas.{nds,dsi}
+                                                                         |                 build/sanopendreas.{nds,dsi} + build/sanopendreas/ (SD)
 ARM9 runtime (src/ + platform/nds/): boot -> intro movies -> title -> frontend menu -> loading jobs -> INGAME loop
 PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot and driving, Windows explorer)
 ```
 
+- [Nintendo 3DS](platform/3ds/README.md) uses devkitARM, libctru and
+  Citro3D. The build imports platform/pc/sources.mk for the PC free-roam
+  loop, SCM bridge, actor, vehicles, traffic, pedestrians, HUD and audio.
+  platform/3ds/game.cpp runs staged loading and feeds the shared action
+  system. collision.cpp pages world.dwld, entities.cpp adapts the drawing
+  calls to PICA, sound.cpp uses NDSP and multiplayer uses SOC.
+  During loading, collision.cpp matches the CTR2 placement positions to
+  exterior DWLD instances in Q12 coordinates. Each DWLD model slot gets
+  the original IDE id and uproot limit. The collision index supplies the
+  maximum per-sector reach. platform/pc/roadside.h shares impact thresholds,
+  the 64-entry debris pool, fall poses and restoration with Linux and Vita.
+  traffic.cpp marks junctions from the CTR2 matrices on 3DS. The renderer
+  draws the shared lamp phase only while the pole is upright.
+  gpu.cpp uses the PC timecycle light and horizon colors. The PICA vertex
+  shader supplies the sky gradient and depth fade to texture stage 1, which
+  is disabled before the HUD. START pauses offline for view range and
+  effects volume settings. SELECT toggles the multiplayer panel.
+  stage.py selects the local runtime files. tools/portable/ctr_world.cpp
+  converts world.vw to CTR2 with raw meshes, deduplicated 8x8 Morton-tiled
+  RGBA4 textures and per-model bounds. CTR_TEX limits each world texture
+  dimension to 64 by default or 128 on request. platform/vita/world.cpp
+  culls model spheres before SD reads and loads the tiled data directly
+  into Citro3D textures. Mesh and texture caches each have a 6 MiB budget.
+  platform/3ds/visibility.h computes the frustum once per frame for the
+  map, cars and pedestrians. Vehicle culling includes seated occupants.
+  The player's car always renders. Off-screen pedestrians skip sampling,
+  skinning and drawing. Distant actors reuse the last deformed mesh for
+  up to two intervening frames, invalidated by a change of actor, motion
+  or clip restart. Simulation, animation clocks and SCM continue normally.
+  platform/3ds/indexed.h and entities.cpp prepare PICA index buffers
+  during model loading. Car geometries keep static float vertices and
+  UVs in linear memory. Each actor instance writes its deformed vertices
+  once into the frame arena. Batches share a transform and vertex binding
+  across materials. Compatible adjacent batches share one draw. A 4 MiB
+  linear memory reserve and the immediate path cover allocation failures.
+  car_model.cpp selects the existing chassis_vlo beyond 48 m for intact,
+  unoccupied cars with closed doors and no entry or exit in progress.
+  platform/3ds/metrics.h tracks CPU work and Citro3D drawing time for the
+  bottom screen and the separate 3ds-benchmark executable.
+- [Multiplayer](MULTIPLAYER-TODO.md) is opt-in on Linux, Vita and 3DS.
+  `src/multiplayer/client.cpp` validates settings and parses public UDP info
+  replies. A connected datagram socket in `platform/{pc,vita}/udp.cpp`
+  selects the peer. `platform/pc/multiplayer.cpp` handles shared editing,
+  persistence and drawing through the HUD. F4 on Linux and Start then
+  Triangle on Vita pause gameplay. Check Server sends the first query,
+  retries at most twice at one-second intervals and refreshes five seconds
+  after each valid reply. Join Game closes the query and starts a separate
+  legacy 4057 session on the same transport. `src/multiplayer/session.cpp`
+  handles framing, session negotiation, class selection, spawn RPCs and
+  outgoing on-foot snapshots. The shared client tracks 32 remote players
+  using RPC 32, 163, 138, 153 and 166. Packet 207 updates position,
+  quaternion heading, health, armour, speed and weapon. Discard stale
+  message numbers and interpolate for 50 ms except on teleports.
+  Online players have separate animation cursors. Skin 0 uses the local
+  player rig. Other IDs use resident pedestrians or an on-demand pool
+  (8 extra skins on 3DS, 16 on Vita, 33 on desktop). Load one missing
+  model per tick, local player first, then nearest peers. Missing or
+  excess models use a stable substitute. src/multiplayer/skins.inc adds
+  aliases for IDs missing in peds.ide and optional multiplayer skins.
+  The weapon loading job indexes the optional local SAMP/SAMP.img in a
+  separate archive so multiplayer names cannot shadow base models.
+  IDs 300–302 share the stock police dictionaries. IDs 303–311 use
+  multiplayer textures. Restage the 3DS game directory for the gta3.img
+  subset, full anim/anim.img and filtered SAMP/SAMP.img. Vita staging
+  copies the optional archive. Linux reads it from the game directory.
+  RPCs 86/87 apply and clear named IFP clips, RPC 88 changes the local
+  special action. Packet 207 carries special actions and animation indices.
+  tools/omp_protocol.py reads the optional SDK/include/anim.hpp table.
+  Walking, running and sprinting use PED IDs 1266, 1231 and 1246 in
+  packet 207. A jump starts with JUMP_LAUNCH (1197), advances to
+  JUMP_GLIDE (1195) while airborne and uses JUMP_LAND (1196) on contact.
+  Collision physics controls the trajectory. The launch and landing clips
+  play once and the network avatar follows the local playback time.
+  On foot, the PC, Vita and 3DS ports use the same 60 Hz movement
+  controller. A jump probes a ledge with COL wall, landing and clearance
+  tests before launching. The controller anchors motion to the lip and
+  selects a reach above 2.02 m, a pull above 1.45 m, then a stand and
+  finish or a vault with a gravity-driven landing for thin obstacles.
+  Each climb caches two world-space wrist targets from COL. Local skins
+  use a two-link arm solve after pose blending, with limited clavicle
+  motion and independent release times. Remote players use the network
+  clip without applying the local player's contacts.
+  SCM 078F starts the same sequence and 0A29 queries it. Local foot IK
+  uses one COL probe per supporting ankle and adjusts the rendered pelvis,
+  knees and foot angles without moving the physics body. The landing
+  controller chooses JUMP_land while running and FALL_land at rest.
+  Falls above 12 m/s use the DS impact curve, bypass armour and record
+  cause 54 for 031D, respecting collision proof 02AB. Above 20 m/s,
+  KO_skid_back leads to a 700 ms hold and GETUP. 0818 clears on landing.
+  SA:MP sends the PED animation IDs and self damage using cause 54.
+  Diving uses the attack edge, pitch steers
+  vertical movement, and breath runs down at 10 units/s and recovers at
+  18 units/s. The HUD shows breath while depleted. Drowning uses damage
+  type 53 and bypasses armour. The SCM host exposes player swim, climb,
+  jump and crouch state to the existing handlers. NPC movement tasks
+  still have separate support limits.
+  SA:MP sends the PED and SWIM clip indices via packet 207 and reports
+  crouching as special action 1. Server animations take priority and
+  RPC 15 controls local input. The server needs no custom RPCs.
+  Packet 207 carries unarmed stance 1142 and punch IDs 1136–1138.
+  Network avatars play the PED clips independently of hit reports.
+  For SA:MP walking, running and sprinting, derive the playback rate from
+  the PED cycle duration, root travel and actual speed. Preserve the local
+  gait phase across transitions. Explicit server clips retain their rate.
+  On foot, Story, YOLO and SA:MP share the upper-body gun overlay and
+  27-tick firing stance after a tap. Ordinary aiming raises the weapon
+  over 250 ms. A shot immediately reaches full pose weight. On release,
+  lower the arms over ten simulation ticks without extending the aim flag.
+  Remote avatars use elapsed session time for the same transition. The
+  upper-body clip and joint rotations share this weight. Guide the elbows
+  outward, tilt the chest for long guns, direct the neck toward the shot,
+  align the wrist with the DFF barrel (+X) and sights (+Z), then update
+  CJ's shoulders. Reloads retain their IFP pose.
+  SA:MP RPC 34 selects single or twin guns per player, including peers
+  outside streaming range. Skill 999 or higher enables two Colt 45s,
+  sawed-off shotguns, Micro Uzis or TEC-9s. The last two share skill 6.
+  Remote players retain these thresholds and use the left wrist (34)
+  for the second model. Local players retain all eleven RPC 34 levels
+  until disconnect. Offline 081A sets the tier directly (default standard).
+  The shared client reads weapon.dat during loading. Skill thresholds
+  select movement speed and separate move-aim and move-fire flags.
+  Sprinting suppresses aim and fire while weapon timers keep advancing.
+  Standing gun movement uses PED GunMove clips 1160–1163 and sends
+  travel velocity independently of facing. Cache each clip's mean speed
+  from its horizontal root displacement and duration at load time.
+  CTaskSimpleUseGun::ControlGunMove limits each local axis by 0.07
+  per 50 Hz unit. Keep fractional commands below the 0.1 threshold.
+  Blend directional speeds by absolute axis weight and use the weapon
+  playback multiplier except for bAimWithArm. Local and network playback
+  follow measured displacement. For diagonals, sample the perpendicular
+  PED clip at the same phase and blend rotations and root height before
+  the upper body weapon layer. Packet 207 carries the travel axes for
+  peers to reconstruct this blend.
+  CTaskSimpleDuck uses GunCrouchFwd/Bwd stride lengths with a 0.6
+  minimum playback rate. Untargeted crouch turns into the input direction
+  and uses the same forward stride as aimed movement. Full lateral aim input starts one Crouch_Roll
+  per press (1069/1070). Apply its XY root delta through walking collision
+  and suppress firing until the last key. PC_TEST_AIM checks acceleration,
+  four directions, diagonal travel, both rolls, ammo and sprint suppression.
+  For local PED locomotion, 0611, 0613 and 061A read the active clip,
+  normalized phase and duration in milliseconds from the actor controller.
+  Scripted multiplayer actions keep their own animation cursor. The roll
+  test toggles crouch with 04EB, reads 0597, checks both animation
+  timelines and verifies 02E0 and the 041A ammo count during each roll.
+  PC_TEST_MP_POSE switches pistol and Desert Eagle skills via the
+  open.mp vehicle fixture. In /tests, Cycle Deagle skill rotates through
+  0, 200 and 999. Check movement both before and during each shot.
+  The 3DS staging script includes data/weapon.dat. If unavailable,
+  the shared client uses the unscaled PED cycle speed.
+  Local pitch follows the firing camera. Remote pitch comes from aim or
+  bullet sync. PC_TEST_AIM checks offline follow-through. PC_TEST_MP_POSE with PC_TEST_MP_CAR checks firing and the
+  0613 run/sprint phase on a nonzero skin using the vehicle fixture.
+  Local playback follows the combat controller phase. The Linux avatar
+  test checks 0611/0613 on a SWAT skin and the observer checks all four IDs.
+  Online SCM actors share the clip cursor for 0605, 0611–0614, 061A
+  and 0393. 0665 reads the current model. Each avatar snapshots the
+  previous local pose before releasing its clip, then blends it with
+  the new clip using the association delta. Locked horizontal root
+  displacement moves the local player, unlocked displacement only
+  offsets the pose. Server snapshots supply remote positions.
+  The shared renderer binds phone, drinks, cigarette, cuffs and jetpack
+  to animated bones. Special actions 20–23 hold an item until the player
+  uses the enter/exit key or switches action. Fire consumes the input
+  before weapons and starts a single BAR drink or GANGS smoke clip.
+  Model the 0812 standing drink as a full-body task. While the clip
+  plays, discard directional movement and jump input but keep gravity,
+  collisions and camera input. Resume held movement as soon as the clip
+  ends. Holding the item alone and smoking do not lock movement.
+  Repeated use requires 3500 ms. Packet 207 sends the held action and
+  the temporary animation index separately. Remote clients start the
+  clip on an index change. Item transforms use 070A right-hand offsets.
+  The legacy fixture uses 1543 for beer, 1486 for wine, 1546 for Sprunk
+  and 1485 for cigarettes. Beer and wine add 1250 points each, capped
+  at 50000. One point decays per gameplay frame. Above 2000, camera
+  sway is applied at draw time and moving cars can drift under driver
+  control. Offline sway reads 052C. Online RPC 35 sets the level and
+  packet 205 reports it with the balance from RPCs 18 and 20. Cuffs use an iterative wrist constraint. Cuffs
+  and carry exclude skin 0. Prop placement and transition timing
+  still need original-client comparisons. Jetpack flight is separate.
+  RPCs 36/58 manage 128 shared and player-specific 3D labels. Resolve
+  player and vehicle offsets each frame, test distance and optional line
+  of sight and draw multiline text with inline colours through the HUD.
+  The local vehicle (17777), world (17778) and avatar (17779) fixtures
+  expose /tests as the common demo entry point. Keep mp_test_menu.inc
+  beside each Pawn source when compiling. Register future demo actions
+  in TestActions so the same handler serves clicks and automated chat
+  commands. The menu uses selectable TextDraws in two side columns.
+  Close or cancel restores normal controls.
+  To test on Linux, host tools/tests/mp_avatars.pwn on 127.0.0.1 port
+  17779. Start build/multiplayer-test --avatars just before running
+  PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_AVATARS=1 build/linux/pc_walk_test game /tmp/avatars.
+  Set PC_TEST_MP_EXTRAS=1 with the optional archive to check the twelve
+  extra models and capture the prop actions. Use --props instead of
+  --avatars for the matching observer checks.
+  Online weapon slots are separate from the offline loadout. Class gear
+  and RPCs 21/22/67/145 feed the SCM inventory and the host operations
+  behind 048F, 0555, 01B2, 017B and 01B9. Packet 204 reports ammo changes.
+  The shared firearm trace tests streamed peers and map collision. Aim
+  (203), bullets (206), on-foot keys and damage reports (115) drive remote
+  weapon poses and hits. Visible peers within 55 m get names and bars.
+  RPCs 14 and 66 set health and armour. Incoming bullets use the armour-first
+  0851 host path. If a mode sends a lethal health correction within 1.2 s
+  of a hit, RPC 53 attributes it to that shooter. A positive correction,
+  disconnect or spawn clears attribution. Death triggers a respawn request
+  after three seconds. Under RPC 124 spectator mode the request uses
+  secondary attack in packet 212 until the server releases the player.
+- SA:MP server UI uses RPC 61/62 for dialogs, 134/135/105 and 83 for
+  TextDraws, 107/37 and 38/39 for normal and race checkpoints, and
+  95/63/131 for pickups. These messages have their own online IDs and
+  lifecycle. They leave offline SCM pools and inventory rewards alone.
+  tools/omp_protocol.py generates the compressed string decoder from the
+  local open.mp RakNet frequency table. The session reassembles two split
+  RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
+  One dialog, 96 TextDraws and 128 pickups share the online HUD. Checkpoints
+  use the SCM radar projection. Pickup contact is edge-triggered and the
+  server controls removal. The Linux SDL event handler keeps text input
+  active through character keydowns. During dialog or TextDraw selection
+  SDL releases relative mouse capture. Clicks use the same HUD scale and
+  layout as rendering. The topmost selectable label receives RPC 83.
+  A single click selects a list row, a double click confirms the row,
+  the mouse wheel navigates and a right click cancels.
+  Vita uses SELECT to open the system
+  IME, including its password mode. The 3DS uses its touch keyboard.
+  Run tools/tests/mp_interface.pwn locally on port 17777 with
+  build/multiplayer-test --interface and the Linux walk test using
+  PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_UI=1.
+- Multiplayer world edits live in mp::Scene. RPCs 44/45/46/47/99/122
+  share 256 slots between global and player objects. Position and Euler
+  angles advance from a timestamped start pose at the server speed.
+  platform/pc/multiplayer.cpp builds render matrices and a Q12 collision
+  sector from the same scm::ObjectPose rotation as SCM 0453. Network IDs
+  stay outside the mission object pool. The sector is invalidated on
+  motion, removal and disconnect. RPC 43 filters static IPL rendering
+  and collision using up to 1024 model-specific or wildcard spheres.
+  RPC 44 carries object and vehicle parents, RPC 75 attaches to a player
+  and RPC 113 maps ten accessory slots per player to HAnim bones. Pose
+  composition uses scm::ObjectPose with a 32-level limit and cycle checks.
+  Missing parents hide children. Actor rendering supplies the last sampled
+  bone pose. Carried subtrees stay out of the solid grid.
+  RPC 84 and inline RPC 44 materials share 256 overrides with up to 16
+  indices per object. Texture names resolve against local dictionaries.
+  Text uses the game font, up to 256 bytes and a 16-entry texture cache.
+  Linux uses original IDE meshes or PC cache v3. Batches retain the source
+  material index. VW3 and CTR2 append a CRC-covered model ID and texture
+  key catalog after placements and optional CTR bounds. Conversion includes
+  unplaced IDE meshes. Regenerate via make -j4 vita-assets followed by
+  make -j4 3ds-stage. Custom server downloads are outside this catalog.
+  3DS collision slots still depend on matched DWLD map placements.
+  RPCs 108/120/121/85 show, hide, flash and stop flashing up to 256
+  gang zones. Clip the radar circle to each zone in world space before
+  applying the same heading transform as radar markers. The local
+  tools/tests/mp_world.pwn fixture uses port 17778 with PC_TEST_DRIVE=1,
+  PC_TEST_JOIN=1 and PC_TEST_MP_WORLD=1 in the Linux walk test.
+- Multiplayer melee uses the walk controller's contact frames. Knife
+  attacks use the three KNIFE combo clips and melee.dat contact and
+  chaining times. The actor job opens knife.ifp and grenade.ifp once.
+  Packet 207 carries the native animation IDs 749–751, 758 and 644–645
+  for other players and the selected local skin uses the same clips.
+  A throw consumes one round from slot 8 at tick 24. The sender repeats
+  the fire bit for 150 ms. The receiver latches one release, retains its
+  position and waits up to 100 ms for reordered aim (203). Each of 16
+  projectiles advances at 60 Hz from the release time for 150 steps.
+  Stock servers use client collision prediction. The optional open.mp
+  [GTG1 side script](tools/multiplayer/README.md) integrates the throw on
+  the server using camera direction and the rising fire edge. RPC 93 on
+  reserved colour 0x47545000 advertises support. Subscribed clients reconcile
+  centimetre positions and velocities by owner, sequence and simulation tick.
+  Tick 150 sets the blast position. Prediction resumes after a 350 ms grace
+  period if the final sample is missing. Damage and line of sight still run
+  on clients and RPC 115 reports hits.
+- Vehicle RPCs 164/165 populate twelve slots. The bridge saves the
+  offline car pool and restores it on disconnect. Four traffic models
+  stay resident. The online cache shares up to twelve additional DFFs
+  by model ID and reclaims them after the last reference leaves.
+  Each tick advances one load stage, prioritizing the occupied or closest
+  vehicle. Use the original TXD and carcols.dat palette. The Greenwood
+  is a temporary fallback during loading or missing data. Online bikes,
+  boats, planes and helicopters use pc_car::specialStep with class rows
+  (!, %, $) from handling.cfg. Bikes probe two contact patches, boats
+  sample water.dat for buoyancy, rotorcraft control climb and pitch, and
+  planes use speed-dependent lift and banked turns. I/K or pad up/down
+  controls pitch on Linux. SCM 09D0 checks both bike contacts and excludes
+  boats. 01F3 checks online airborne vehicles even without a local driver.
+  The Linux PC_TEST_MODELS test cycles through IDs 400–611 and checks
+  dynamics for 446, 487, 522 and 593.
+  During gameplay, RPC 157 and 158 override the render camera only.
+  RPC 162 releases the override. Position and look target are independent.
+  Look-at changes are cuts, including requests for a smooth move.
+  Fixed shots use the vertical span of a 70-degree horizontal 4:3 camera.
+  Widescreen extends the sides. The renderer restores the chase view before
+  input processing. Name tags and world labels reapply the server view
+  and use the same focal length as the 3D pass.
+  The vehicle fixture uses these RPCs for repeatable side and overhead views.
+  RPC 24 updates engine, lamps, alarm, locks, six hinges, the per-client
+  yellow objective arrow and four windows. A zero window byte hides the
+  glass pass below the corresponding door dummy. Closed and unset bytes
+  keep the original mesh. Windows do not hide the opaque door or windscreen.
+  Car alarms pulse the horn every 750 ms even with ignition off. Siren
+  takes precedence. The alarm toggles lights every 256 ms.
+  RPC 139 selects manual ignition and lighting. SCM 020A/09B3 use the
+  same lock state as manual boarding. 0918 controls ignition, 067F/0919
+  control lamp overrides and 0A37 suppresses lights globally. Lamp glows use
+  DFF dummy positions. Near cars cast additive strips on the local ground
+  mesh using up to six samples per light and a center ray for obstacles.
+  The beam peaks near 3.6 m and fades by 12 m. Obstacles clip this profile.
+  Online civilian vehicles can sound a siren without a roof beacon.
+  This approximates the footprint without per-pixel lighting or shadows. SCM 0397 and the horn
+  on emergency or siren-equipped vehicles control the packet 200 siren bit.
+  Stream-in and RPCs 106/98 populate damage. Only the driver reports
+  changes via RPC 106. Preserve untouched panel and door severity when
+  translating between local damage and the wire masks. The four damage
+  bytes cover bonnet, boot and front doors. Rear door angles travel via
+  RPC 24 but rear door damage has no separate byte. Combine PC_TEST_MP_CAR
+  and PC_TEST_MP_PARAMS with PC_TEST_DRIVE, PC_TEST_JOIN and PC_TEST_FRONTEND
+  against mp_vehicle.pwn for the Linux vehicle control regression.
+  RPCs 70/71 handle forced boarding and removal, 159/160/147 correct
+  position, heading and health. Manual car entry sends RPC 26 at the
+  start of the approach. Keep packet 207 active until the local door
+  task finishes and the requested seat is rechecked. RPC 154 releases
+  the seat when the player steps out, before closing the door.
+  Reuse the offline CAR clips, hinge timing and checked exit positions.
+  Seat changes, forced placement and extra rows skip the door sequence.
+  Incoming 26/154 events drive remote vehicle-space clips and temporary
+  hinge overrides. The initial passenger seat is estimated until 211
+  supplies the index. Stream-out, death, seat sync and timeout clear
+  stale tasks. Bikes and BMX use jump-on and get-off clips. Boats reuse
+  Vortex entry and exit with Drive_boat at the helm. Planes use the
+  Rustler, Nevada or Shamal library, and helicopters use the hinged
+  car sequence. Align clip endpoints with each model's seat dummy.
+  PC_TEST_MP_ENTRY exercises the four class entries on mp_vehicle.pwn.
+  The driver uses pc_car suspension and input at 60 Hz. Packets 200
+  and 211 carry driver and passenger updates at up to 20 Hz. Remote
+  occupants draw in car space. While seated, aim and fire use the slot 4
+  Micro Uzi, MP5 or TEC-9 without changing the on-foot selection. The
+  vehicle loop uses the offline 60 Hz fire/reload timers and checks 0501.
+  The muzzle follows the seat offset and traces exclude the shooter's
+  car occupants. Upper-body IK turns toward the camera in seat space.
+  Send aim (203), bullets (206), ammunition (204), the driver look keys
+  in 200 and passenger drive-by flag 0x40 in 211. The vehicle fixture
+  offers Drive-by Uzi in /tests. PC_TEST_MP_DRIVEBY with PC_TEST_MP_CAR
+  checks both seats, 0470, 041A and 02E0. Run multiplayer-test --driveby
+  PORT alongside it to check the relayed state on a second client.
+  On-foot sync (207) carries a vehicle ID and world-space relative
+  position when standing on a streamed vehicle. The walker projects
+  support patches from collision spheres and keeps the contact point in
+  vehicle space across movement and rotation. Jumping, walking off, a
+  destroyed vehicle or a stream-out releases the contact. This does not
+  create an SCM mount. The Vehicle surfing button in /tests places the
+  player over a car. Run PC_TEST_MP_SURF with multiplayer-test --surf PORT
+  for two-client movement, fire and jump checks. PC_TEST_RULES with
+  PC_TEST_SURF checks free contact and fixed SCM mounts separately.
+  Driver sync carries WXYZ orientation and
+  3D velocity. Remote vehicles interpolate heading, pitch and roll.
+  Use local car handles 1..12 and streamed actor handles 1001 + player ID
+  for SCM queries. 046C addresses the driver and 0431/0432 use passenger
+  zero-based indices up to the model-specific passenger capacity. The
+  online SCM host reads the same slots for 01E9 and 01EA. Aim plus
+  interact cycles through available seats while seated. Task 0676 can
+  request a local seat change. A new 200 or 211 carries the seat to the
+  server. Vehicle meshes supply front and rear seat anchors where present.
+  RPC 148/149 and the trailer ID in packet 200 feed the SCM host links
+  behind 0893, 07AB and 07AC. Preserve offline car links across sessions.
+  The cab driver sends packet 210 with trailer position, orientation and
+  velocities. The hitch skips collisions between the two linked bodies.
+  Camera distance grows with the length of the combination.
+  Cars displaced by impacts coast locally at 60 Hz. Packet 209 sends
+  the right and forward axes, position, velocity, turn rate and health
+  at up to 20 Hz plus a final stop. The server arbitrates ownership.
+  Incoming updates validate source, serial number, orientation and bounds.
+  Run tools/tests/mp_vehicle.pwn on port 17777, build/multiplayer-test
+  --traffic and the Linux walk test with PC_TEST_DRIVE=1 PC_TEST_JOIN=1
+  PC_TEST_MP_CAR=1 PC_TEST_MP_TOW=1 to check both network directions.
+  Local armour RPC 66 uses the same host as 035F. Offline 09C7 switches
+  resident models for unarmed locomotion. 07DE checks loaded ped models only.
+  See the roadmap for the optional build tables.
+- Chat uses RPC 101 for player text, 50 for commands and 93 for server
+  messages. Player names from 137 persist across stream-out until 138.
+  One pending line waits for the reliable packet slot. The HUD wraps
+  up to twelve stored messages by measured glyph width. The newest six
+  rows (four on 3DS) remain visible with the editor open or closed.
+  The shared font loader measures
+  visible ink from font1 for menu alignment, edit cursors and chat.
+  SDL uses T or F6. Select opens the nonblocking Vita IME or the 3DS
+  touch keyboard. Online Start disconnects on both handhelds. While
+  editing, the world keeps rendering and mp_tick services the session.
+  After spawn, `mp_tick` saves the offline player and hides local traffic
+  and pedestrians. `pc_play_move` runs movement, combat and driving, bypassing PCDRIVE.
+  F4 or Start leaves, resets nearby collision and restores the player and
+  draw callbacks. The PC/Vita SCM host implements actor position and
+  heading setters for 00A1, 0972, 08C7, 09BC and 0173. Network spawn
+  uses the same centre-to-feet conversion and health setter. Group warps
+  remain incomplete on the desktop host.
+- [PS Vita free roam](platform/vita/README.md) builds separately with `make -j4 vita`.
+  `platform/vita/main.cpp` owns the native vitaGL loop and FPS sampling.
+  `input.cpp` maps the pad to shared input bits. `gameplay.cpp` runs the
+  same collision, actor, spawn, vehicle, pedestrian and HUD jobs as Linux.
+  `platform/pc/sources.mk` shares the source lists, including SDL2 audio,
+  PCDRIVE and the SCM VM. `stage.sh` stages the required local PC files
+  under `ux0:data/sanopendreas/game`. The Vita build uses the Low-End population
+  limits, a 144 MiB newlib heap and session controls for audio and distance.
+  `make -j4 vita-assets` reuses the PC Low-End cache. `tools/portable/vita_world.c`
+  exports exterior transforms, original IPL indices, time ranges, LOD links, meshes and
+  RGBA4444 textures into a separate `build/vita/world.vw` (layout in
+  `platform/vita/world_pack.h`). `world.cpp` validates the directory and bins
+  placements into 128 m cells. It streams up to six meshes and eight textures
+  per frame into a 16 MiB mesh arena and a 1024-slot texture cache.
+  World textures allocate on demand up to 40 MiB of live RGBA8 texels,
+  excluding driver overhead, deferred GPU frees and other render passes.
+  Under pressure, at most 12 least recently used textures can be deleted
+  per frame. Entries used in this frame or the preceding three stay mapped.
+  If no entry qualifies, remaining misses wait until the next frame. RGBA8
+  uploads avoid black textures on Vita3K with unsupported Vulkan RGBA4444.
+  The PC renderer calls the Vita map callback between environment and
+  dynamic passes. IPL indices connect fallen objects and traffic signals to
+  the simulation. `renderer.cpp` supplies the free camera, pause overlay and
+  procedural fallback. Version 3 of world.vw includes the multiplayer model catalog.
 - Top screen = main engine, 3D (`render/`). Bottom screen = sub engine, 2D: either the
   software-rendered GTA HUD (`game/hud/`) or the text debug console (`hud/debugui`), SELECT toggles.
 - `make build` produces four ROMs: `fat-` embeds NitroFS, unprefixed ROMs use
-  `build/gtasads/` on SD. `.nds` is DS, `.dsi` boots DSi mode (16 MB RAM,
+  `build/sanopendreas/` on SD. `.nds` is DS, `.dsi` boots DSi mode (16 MB RAM,
   134 MHz ARM9). `build/asset_run` creates isolated melonDS profiles per variant,
-  with separate SD roots containing only `gtasads/` (not the asset cache);
+  with separate SD roots containing only `sanopendreas/` (not the asset cache);
   DSi emulation reads DSi BIOS, firmware and NAND dumps from
-  `build/emulator/firmware/` or the local melonDS configuration. Both modes use the built-in DS BIOS unless
+  `firmware/` or the local melonDS configuration. Both modes use the built-in DS BIOS unless
   biosnds9.bin, biosnds7.bin and dsfirmware.bin are all present in that directory. melonDS needs
   DSi SD emulation enabled even for the embedded NitroFS DSi ROM (`run`); that
   profile has an empty SD root, and its assets still come from the ROM.
@@ -46,8 +471,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   launcher (`build/harness`), which reads the strict flat `profiles/*.conf`.
   `./build.sh list` lists targets; `./build.sh nds` is shorthand for build.
   `./build.sh build nds|dsi --source game` writes
-  `build/{nds,dsi}/gtasads.{nds,dsi}` and the respective
-  `build/{nds,dsi}/gtasads/` SD asset trees. `assets TARGET` runs only asset
+  `build/{nds,dsi}/sanopendreas.{nds,dsi}` and the respective
+  `build/{nds,dsi}/sanopendreas/` SD asset trees. `assets TARGET` runs only asset
   preparation. The profile's `artifact` names the output; `package` describes
   web distribution, not a CLI ZIP action. Existing `make` targets still write
   the legacy paths under `build/` and `nitrofs/`.
@@ -106,8 +531,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   mixes 48 kHz stereo float samples, using linear interpolation, original
   loop points, playback rates, gain, panning and a final output clamp.
   The mixer callback never allocates or reads files. A device lock guards
-  channel updates. Free camera and focus loss pause output. F3 mutes
+  channel updates. During network play mp_tick services the same audio
+  manager once per frame after peer updates, including chat and dialog
+  frames. Driver controls feed the next mix. Remote drivers activate
+  engine audio on their synced vehicles. 3DS keeps NDSP active in play.
+  Free camera and focus loss pause output. F3 mutes
   effects and minus/equals adjust volume for the current session.
+  For the Linux online audio regression, host mp_vehicle.pwn on port
+  17777 and run PC_TEST_JOIN=1 PC_TEST_DRIVE=1 PC_TEST_MP_CAR=1
+  PC_TEST_AUDIO=1 build/linux/pc_walk_test game. SDL_AUDIODRIVER=disk
+  and SDL_DISKAUDIOFILE=/tmp/online.raw capture 48 kHz stereo float PCM.
   Vehicle events include gear sweeps, horn (H), pursuit sirens, skidding,
   doors, engine start, impacts and fire. Distance travelled drives surface
   footsteps. Landings, swings, contact, player pain and weather use the
@@ -125,6 +558,19 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and release (01B5–01B7), regional weather at spawn (0915), clock snapshots
   (0253/0254), time queries (00BF/00C1) and calendar advance (088E). Clock restore keeps elapsed
   minutes and the days-passed stat independent of the saved date.
+  The SDL environment bridge passes the 04F9/04FA extra colour index and
+  one-second transition weight into CTimeCycle. Linux, Vita and 3DS share
+  platform/pc/atmosphere.cpp. The loader decodes four particle.txd sprites
+  before context creation and uploads them on the first sky pass. The sky
+  projects celestial bodies, stars and clouds using the active camera.
+  Rain, lightning, sand and two weighted timecyc.dat colour layers draw
+  after the world and before the HUD. Low-end profiles reduce stars, cloud
+  layers and rain streaks. This does not implement framebuffer bloom.
+  SA:MP InitGame reads the unaligned time and weather after marker mode.
+  RPCs 29, 30, 94 and 152 set player time, clock progression, world hour
+  and weather. Save the offline clock and weather during class selection
+  and restore them on leave. Use PC_TEST_MP_WEATHER with the vehicle
+  fixture to check the six presets in the /tests menu.
   The shared rules for 01EB/03DE scale traffic and pedestrian budgets.
   0732–0734 filter new vehicles, 06D0 gates pursuit and 0975 classifies
   emergency models. 01B4 and 09E7 share the input lock, with sprint, door
@@ -188,10 +634,45 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Regular spawns prefer distinct models and stop at the available skins.
   Gang-only mode permits repeats. 076C and 076D modify and read the same
   strengths used by 08E2. 089F reports the live actor type.
-  A player hit alerts nearby members of that gang within 12 m of the
-  victim who can see the player. Passive encounters use the VM relationship
-  table and player-ignore rule. Only Hate can initiate an unprovoked fight.
-  PC_TEST_GANG exercises retaliation, territory changes and spawn flags.
+  CGangs::GetRandomWeapon uses the DS gang table or the three 0237
+  choices on a one-in-three roll per spawn. An empty choice leaves the
+  actor unarmed. Guns start with one magazine or six rounds, whichever
+  is larger. Unsupported weapon types still use unarmed combat.
+  CEventAcquaintancePedHate scans are staggered over 30 ticks. Only Hate
+  initiates a fight within 14 m. 077A–077C change directional attitudes
+  per resident pedestrian, overriding 0746/0747 type defaults. Removing
+  hostility interrupts passive attacks. Direct retaliation and 05E2 orders
+  keep their target. Nearby allies within 12 m of a victim join against
+  the actual attacker if they can see them. Aiming checks other actors
+  and vehicles before committing ammunition.
+  Rival damage uses the host armour and health rules without charging CJ
+  for crimes. Lethal hits reuse the cash pickup thread. DamageHistory
+  reserves 25 additional street handles outside ARM9 for 031D, 0467 and
+  051A. Removing a pedestrian clears damage links and combat targets.
+  PC_TEST_GANG exercises weapons, relationships, territory and retaliation.
+- Offline Linux, Vita and 3DS share tactical combat in pc_ped. Each shooter
+  can reserve a protected position behind a stationary vehicle enabled by
+  0957. Ground and shot traces validate the crouch and firing positions.
+  Neighbours delay exposure so both actors can alternate bursts. This
+  uses local movement and does not plan paths around arbitrary buildings.
+  PC_TEST_TACTICS checks staggered shots, duck controls and vehicle fire.
+- The shared PC, Vita and 3DS SCM host uses 036A/072A for direct driver
+  placement and 0430/072B for direct passenger placement. 05CB/05CA
+  reserve the driver or passenger seat through the timed door approach.
+  05CD holds the seat through the exit motion. 0676 reserves the right
+  seat of the same row until the shuffle finishes. The dedicated patrol
+  controller keeps its own assignment and dismount path. Remote players
+  follow network events. 0431 checks reservations while 0432 and 046C
+  report seated actors. Passenger index -1 selects a free seat on entry.
+  Rendering uses the model's rear anchor when present. PC_TEST_TACTICS
+  exercises these commands through SCM bytecode. An ambient gang
+  passenger may spawn in one moving offscreen traffic car. 0713 targets
+  actors, cars or coordinates using range, fire rate and vehicle-relative
+  firing arcs. The nine styles approximate CTaskSimpleGangDriveBy.
+  If no stationary car provides cover, actors probe adjacent wall ends
+  for a clear firing position. The common shot trace
+  excludes the shooter's vehicle. 0501 gates driver fire with an SMG
+  from slot four while preserving the selected on-foot weapon.
 - SDL captures relative mouse movement for camera rotation and releases it
   while settings are open or focus is lost. The shared pad maps left click
   to attack and right click to targeting. The 60 Hz walking loop buffers
@@ -262,7 +743,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - The SDL vehicle loading job in `platform/pc/car_model.cpp` reads the
   Greenwood, Premier and Bravura definitions and handling through vehparse, resolves the original
   DFF frame hierarchy, wheel dummies and front seat, and uploads one model
-  or generic TXD texture at a time. `platform/pc/car.cpp` shares the player
+  or generic TXD texture at a time. Paint uses the clean carcols colour
+  without the vehiclegrunge256 dirt overlay. The vehicle renderer transforms
+  the sun, world up and camera direction to each reflective atomic's frame.
+  Vertex normals drive a sky-coloured highlight on paint and intact generic
+  glass. This approximates an environment map and does not reflect nearby
+  geometry. Indexed 3DS draws average up to eight samples per material.
+  Road shadows use wheel spacing and project a rounded footprint onto
+  the local collision plane, including parked network cars without wheel
+  contacts. Sun direction offsets the footprint and height fades it out.
+  `platform/pc/car.cpp` shares the player
   and collision grid with the walking controller. Four ground probes sample
   the road below the rotated DFF wheel dummies. The mesh loader reads
   up to 32 COL2/COL3 spheres from the vehicle's DFF clump extension in
@@ -454,6 +944,70 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   retires the individual COL placement. Up to 64 loose or toppled props
   animate in the original and packed render paths. Their motion is cosmetic
   and the original placement returns after 20 s once over 110 m away.
+- Linux, Vita and 3DS share `platform/pc/frontend.cpp`. At boot the
+  bundled PL_MPEG decoder streams movies/Logo.mpg into a reusable RGBA
+  texture and queues its sound on SDL or NDSP. Skip and natural EOF close
+  the temporary audio device before the game mixer starts. The two-second
+  title uses title_pc_US in LOADSCS.txd. The main menu uses fronten2/back8
+  and reuses the HUD font. PCMENU temporarily owns the shared VM and
+  drives a one-column panel via 08D4, 08DB, 090E, 08D7, 08D8 and 08DA.
+  The SA:MP row opens the server editor over the main panel. Queries run
+  immediately. Join Game defers the handshake until the first gameplay
+  tick so loading time does not consume the connection timeout.
+  Join Game shows Grove Street from above while loading and connecting.
+  RPC 128 selects the class skin for the 3D preview. Selection tracks
+  RPCs 12/13 and 19 separately from spawn coordinates. RPCs 157/158 set
+  the camera and target. RPC 162 restores automatic framing. Without a server
+  camera the client frames the idle model from the front. The renderer
+  temporarily overrides the camera and hides offline entities and HUD
+  elements. Connection lines reflect the
+  session phase. Class selection uses the existing left/right and accept
+  inputs. Failed joins return to the server editor with the network error.
+  Only these boot pages have a renderer. Arbitrary in-game script panels
+  still need display and input integration. Closing the menu releases
+  its host before PCDRIVE opens the gameplay buffer. Story Mode enters
+  the existing free roam. YOLO applies the weapon loadout after spawn.
+  The 3DS benchmark bypasses the menu.
+- `platform/pc/controller_sdl.h` maps one SDL gamepad to the shared input
+  bits. The input bridge defaults to lock-on for Vita and 3DS. SDL sets
+  `pc_actions.free_aim` per frame based on the triggers and mouse buttons.
+  Right mouse aiming takes priority over LT. Free aim projects a ray
+  through the centre of the shoulder camera, then checks the line from
+  the weapon to the hit point for intervening cover. Assisted aim uses
+  the original target cone and projects the reticle onto the shot line.
+- Linux, Vita and 3DS share offline firearms in `platform/pc/weapons.cpp`.
+  The vehicle loading job prepares one original DFF/TXD and animation pair
+  per step. Skip the gunflash atomic and attach the body to bone 24.
+  The 3DS staging script includes 14 weapon models and nine IFP blocks.
+  Walk updates run the magazine, aim and reload timers at 60 Hz. Shots
+  test map geometry, actors and car spheres in distance order. PCMELEE
+  passes a nonzero armour flag for gunfire to 0851. The damage log records
+  the weapon ID and player attacker. Up to 16 drops can trigger PCGUN
+  (01B2 and 01B9). Each actor owns an SCM inventory. Offline YOLO keeps
+  a separate snapshot and parks alternate guns outside occupied slots.
+  The parked value encodes total ammo plus one so empty weapons remain
+  selectable. SCM grants, selection, ammo writes and removal include
+  parked guns. Each gun retains its own magazine across switches.
+  Types 22 through 34 and 38 use standard-skill weapon.dat values.
+  CWeapon::Reload caps the clip by total ammo. CWeapon::FireInstantHit
+  supplies the reference pellet counts (15 for pump and sawn-off, four
+  for SPAS-12). Cadence, reload timing and spread are approximations.
+  The sniper sight moves to the firing origin and narrows the projection
+  by 3x. The minigun uses GENRL stereo samples 11 and 12 with a short
+  release timer.
+- 02D6 and 02E0 read per-character shot flags across all simulation
+  steps of a frame. 02D6 checks the shooter's XY position and can draw
+  four ground markers through drawAreaCorner. The desktop host draws up
+  to 16 corners within 60 m for one script update. 0457 and 068C use
+  the melee lock or weapon ray against actors and vehicles. 0568 excludes
+  protected actors from targeting. Script object locks (0458) remain pending.
+  Armed enemies on foot and pursuing officers from two stars can fire at
+  the player from 2.5 to 20 m. They check for cover and bystanders, raise
+  their weapons for 36 ticks, consume ammunition and apply damage through
+  0851 with armour enabled. NPC cadence and damage are simplified to one
+  traced hit per shot. Close combat and arrests still run at short range.
+  Linux regression coverage uses PC_TEST_DRIVE with PC_TEST_WEAPONS
+  for gameplay and PC_TEST_RULES for script round trips.
 - `platform/pc/scm_vehicle.cpp` connects a desktop `scm::Host` to the same
   `src/game/scm_vm.cpp` interpreter as ARM9. The resident PCDRIVE thread
   starts from a small in-memory SCM buffer. It creates and orients model
@@ -922,7 +1476,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   for 04C5 and 0833. A ray checks buildings and, for characters, script
   objects. Flags accumulate until slot removal or mission reset. 0A1E
   also requests the next 3D frame without screen overlays. Its unnamed
-  boolean currently has no effect. The DS writes gtasads_photoNNN.dscr
+  boolean currently has no effect. The DS writes sanopendreas_photoNNN.dscr
   to writable SD or FAT storage. Capture pauses rendering, temporarily
   unmaps texture bank D and swaps its first 96 KiB with a TAG_TEMP buffer
   before remapping it. Textures in that bank may be missing in the image.
@@ -945,7 +1499,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   Night vision raises green lighting. Infrared uses warm lighting on
   characters and cool lighting on the map. 099D queries night vision.
   08FD applies a small pitch oscillation weighted by exterior heat haze.
-  DEBUG QUICKTEST with GTASADS_SCMPRESENTTEST records the zoom, active
+  DEBUG QUICKTEST with SANOPENDREAS_SCMPRESENTTEST records the zoom, active
   effect, shake timer, audio zone and heap status in `scmpresent.txt`.
   `night.dscr` and `thermal.dscr` are DS top-screen captures.
 - SCM 018C shares two positional event slots with mission sounds. 0855
@@ -960,7 +1514,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   current area. Mission actors, group members, the player's vehicles and
   special traffic such as trains remain. The particle flag clears local
   puffs and stops particle emitters while retaining script handles and fires.
-  DEBUG QUICKTEST with `GTASADS_SCMSCENETEST` records mission entity
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMSCENETEST` records mission entity
   retention, animation protection and mission sample playback in
   `scene15.txt` at frame 150. Frame 155 moves the player to the parking
   garage and frame 255 appends the number of generated cars. Run with sound enabled.
@@ -1098,9 +1652,14 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   replacing a live link. 0464, 06A7 and 04F4 apply a local offset in the
   car, bike or object basis. Actors remain upright. Facing is interpreted
   as quarter turns from forward. 0887 resets the local yaw and bounds
-  subsequent scripted turns. Weapon selection, pitch and player-controlled
-  aiming on a mount remain open. 0A32 and 0A33 report direct car or bike
-  links only. Attached actors skip normal movement while clips advance.
+  subsequent scripted turns. The PC host applies the same yaw limits to
+  player aim after target acquisition. On PC, Vita and 3DS, 0464 and
+  06A7 pass the weapon to VehicleHost::armMount. The host borrows the
+  weapon slot, adds 30,000 rounds for guns, and restores the displaced
+  weapon, ammo and player magazine on detach or replacement. The bike
+  pitch range is in degrees. Player and NPC shots use the limited angles
+  and ignore their own mount. The DS host still handles positioning and
+  scripted turns only. 0A32 and 0A33 report direct car or bike links only. Attached actors skip normal movement while clips advance.
   0465 releases the actor at the latest pose. 06A5 also starts EV_dive
   along the current heading and waits for recovery. A nearby released NPC
   can fall to collision up to 30 m below the release point. The host
@@ -1178,7 +1737,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   health changes and forced destruction remain separate commands.
   Engine fire, audio, visuals and SCM queries share the same fire policy.
   A player-only vehicle can burn following accepted player damage.
-  DEBUG QUICKTEST with `GTASADS_SCMCAUSETEST` writes the contact, protection,
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMCAUSETEST` writes the contact, protection,
   cause, panel wear and repair checks to `fat:/scmcause.txt` at frame 85.
   Script actors retain a 16-bit mask while off-world and copy it to the live ped
   on spawn. Vehicles store their own mask. Proofs, player-only damage and
@@ -1265,7 +1824,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   builds report false for PC, Xbox, Australian and Japanese release checks.
 - `scm_pickups.h` reserves 150 collectible IDs, 32 properties and 32 temporary
   script slots. The native story skips INITIAL, so a loading job reads the stock
-  placement blocks at byte offsets 240464 and 194903 from main.scm with 3500
+  placement blocks at byte offsets 240465 and 194924 from main.scm with 3500
   bytes of scratch space. A layout mismatch discards the index. Script creation
   still works independently. The first 182 collected flags occupy 23 bytes
   in the v6 save extension. Temporary pickups and revenue balances are session-only.
@@ -1275,12 +1834,12 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   Press Y on foot at green property markers to buy. Red markers are locked.
   Ownership does not yet unlock an interior. Income accrues at the scripted
   daily rate up to the cap. Temporary cash expires after 30 game minutes.
-  DEBUG QUICKTEST with `GTASADS_SCMPICKTEST` moves one horseshoe to the player
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMPICKTEST` moves one horseshoe to the player
   and checks the purchase threshold in `fat:/scmpick.txt`.
 - `scm_events.h` stores the stock trigger coordinates in eighths of a metre.
   The loading job reads 11 batches with 2 KiB scratch space. It checks fixed
-  declarations starting at offsets 58527 (brain bindings), 206794 (70 jumps)
-  and 220754 (209 set pieces). A layout mismatch falls back to runtime opcodes.
+  declarations starting at offsets 58527 (brain bindings), 206815 (70 jumps)
+  and 220755 (209 set pieces). A layout mismatch falls back to runtime opcodes.
   A road vehicle must be airborne in the start box, reach the end box and
   land within 15 seconds in the same vehicle. Save v7 adds nine bytes of flags
   and three padding bytes before the outer CRC. Camera coordinates are stored
@@ -1313,7 +1872,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   listening gestures after 1.8 s and ends after 3.6 s. The lead flag sets
   the first speaker. The fourth argument is reserved. CJ remains playable
   as a chat partner. Danger, separation or blocked sight can end the pair.
-  DEBUG QUICKTEST with GTASADS_SCMPAIRTEST writes pair.txt to SD at frame
+  DEBUG QUICKTEST with SANOPENDREAS_SCMPAIRTEST writes pair.txt to SD at frame
   450 with sight, chat, greeting, interruption and walking checks.
   The events bitmask checks alert radius, nearest ally, continued response,
   expiry, zero count, quiet footsteps and a night sighting (all pass = 127).
@@ -1330,7 +1889,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   placements. Static searches use loaded sectors and ready models only.
   During free roam the VM polls every two seconds and can borrow one
   civilian for up to 15 seconds. The player has priority. No placement
-  or animation data is added to the ROM. GTASADS_SCMFURNITURETEST uses a
+  or animation data is added to the ROM. SANOPENDREAS_SCMFURNITURETEST uses a
   park bench near Pershing Square and writes furniture.txt on debug SD.
   Brain registrations
   use separate code and attractor name tables. Live script objects, idle
@@ -1359,7 +1918,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   its pages or changing saved mission variables. The script requests the
   VENDING animation, shows SLOT_04 or SLOT_05 and reads Y (pad button 15).
   Mission starts, area changes and owner loss interrupt the interaction.
-  DEBUG QUICKTEST with `-DGTASADS_VENDINGTEST` visits an East Los Santos vending
+  DEBUG QUICKTEST with `-DSANOPENDREAS_VENDINGTEST` visits an East Los Santos vending
   machine, presses Y once at the prompt and leaves at frame 180. Inspect
   `fat:/vending.txt` for the balance, health, handle and control state.
 - The stock `FOOD_VENDOR` stream (ID 9, `FODVEND`) runs on ice cream,
@@ -1370,7 +1929,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   CJ's on-foot position uses his body centre for the 3D sale check. The script
   charges $1, adds up to 50 health and requires both a cooldown and leaving
   the marker before another purchase. The DS runs one ambient stream at a time.
-  DEBUG QUICKTEST with `-DGTASADS_FOODTEST` visits a chili dog cart, walks
+  DEBUG QUICKTEST with `-DSANOPENDREAS_FOODTEST` visits a chili dog cart, walks
   through the sale check and logs the seller and transaction to `fat:/food.txt`.
 - `GATES_SCRIPT` (stream 10, `GATEOS`) uses two threads in one archive
   slot for the stock gate pair. Both placements must be loaded within 80 m.
@@ -1381,14 +1940,14 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   two script props own the moving geometry. Switching invalidates the cached
   sector view and the collision list. `tools/scm_world_data.py` reads type 8
   points by ID from the two DFF files into `gatePoints1024`. No DWLD change
-  is required. DEBUG QUICKTEST with `-DGTASADS_GATETEST` approaches from
+  is required. DEBUG QUICKTEST with `-DSANOPENDREAS_GATETEST` approaches from
   the east, walks through, then returns from the west after the gates
   close. It logs positions and a collision ray in `fat:/gates.txt`.
 - Entering a barber after Ryder matches the exterior door name and interior
   area (BARBERS/2, BARBER2/3, BARBER3/12). During Ryder only the mission
   entrance in Idlewood starts the visit. CStreamedScripts runs the stock
   BARBER stream (62, 10 KiB) through SET_CHAR_HEADING. A hash of its first
-  1,858 bytes guards the private global layout. The thread uses 77 extra
+  1,858 bytes guards the private global layout (PC 1.0 FNV-1a 0x31574801). The thread uses 77 extra
   words after the timers and keeps both shop labels out of saved MAIN data.
   BARB selects the barber model and computes the chair and actor positions.
   Model loading retries asynchronously for up to five seconds. Setup releases
@@ -1422,8 +1981,8 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   Changing area, mission preemption and loading release the vendor, marker,
   borrowed animation block and panel. The Ryder stop retains its one-button
   healthy meal with sponsorship if funds are short.
-  `GTASADS_DININGTEST` with a post-Ryder QUICKTEST SD profile logs the
-  three restaurant visits and purchase results to `gtasads_dining.txt`.
+  `SANOPENDREAS_DININGTEST` with a post-Ryder QUICKTEST SD profile logs the
+  three restaurant visits and purchase results to `sanopendreas_dining.txt`.
 - **Ammu-Nation after Ryder**. The existing map points cover eleven exterior
   doors. Match AMMUN1–5 against areas 1, 4, 6, 7 and 6, respectively. The
   stock map has no exterior for AMMUN4. Read and hash-check the setup window
@@ -1440,8 +1999,8 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   CJ and the clerk while the menu is open. Limit chase distance at the exit
   until CJ walks away from the recessed doorway. The DS menu omits the
   original tray and camera sequences and shooting challenges.
-  DEBUG QUICKTEST with GTASADS_AMMUTEST and a post-Ryder save visits the
-  Market store and writes the transaction to fat:/gtasads_ammu.txt.
+  DEBUG QUICKTEST with SANOPENDREAS_AMMUTEST and a post-Ryder save visits the
+  Market store and writes the transaction to fat:/sanopendreas_ammu.txt.
 - Named map points share the 16 slots and bind to a visible, live script
   object in the same area. One actor reserves the object and becomes its
   user on arrival within 1.5 units. Disabling the point releases its user.
@@ -1451,7 +2010,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   response). 080E returns its event ID or -1. PedEvent gives damage a
   60-tick priority window, imminent collisions 45 ticks and other events
   30 ticks. Lower priorities cannot interrupt during this window. Linked
-  tasks remain queryable until replaced. Timers advance for passengers too. DEBUG QUICKTEST with `GTASADS_SCMEVENTTEST` checks
+  tasks remain queryable until replaced. Timers advance for passengers too. DEBUG QUICKTEST with `SANOPENDREAS_SCMEVENTTEST` checks
   counts, named lookups and synthetic jump coordinates in `fat:/scmevent.txt`.
   The same test exercises a synthetic street assault, police retargeting
   and interrupted arrest holds. It also revokes and reapplies a scripted
@@ -1499,7 +2058,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   (0777) invalidate affected sectors on the next streaming pass, including
   cells whose optional objects were all filtered out. 0778 waits until
   the last affected sector leaves the window. The same filter covers COL.
-  DEBUG QUICKTEST with `GTASADS_SCMIPLTEST` records CARTER counts
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMIPLTEST` records CARTER counts
   (0, 2, 2, 0), 60 CRACK placements and heap status in `fat:/scmipl.txt`.
 - `scm_effects.h` tracks 16 fires and 16 stationary or attached particle systems in the VM.
   0669–066E transform offsets and optional emission directions after parent updates.
@@ -1524,7 +2083,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   and burning vehicles in the current area, counting attached vehicle fires once.
   04D5 queues up to eight RGB glow sprites per VM frame within 25 m. Corona and
   lens flare styles share the DS glow texture.
-  `GTASADS_SCMFXTEST` logs draw counts before and after extinguishing in `scmfx.txt`.
+  `SANOPENDREAS_SCMFXTEST` logs draw counts before and after extinguishing in `scmfx.txt`.
 - The VM advances a single top-screen fade with script time. SET_FADING_COLOUR
   takes RGB bytes, DO_FADE interpolates from the current alpha to 0 or 31, and
   GET_FADING_STATUS follows the timer. Native cutscenes own their overlay.
@@ -1602,7 +2161,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   use their normal exit task unless held or marked NeverLeave. Group
   members skip burning cars. Smoke changes shade and opacity below 600
   and 400 HP and during fire, using one sprite independently of flames.
-  DEBUG QUICKTEST with `GTASADS_SCMSERVICETEST` writes dispatch, crew,
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMSERVICETEST` writes dispatch, crew,
   siren, bike, roadblock and heap checks to `fat:/service.txt`. The test
   reports `damagePass=255` when collision strength, global protection,
   tyre protection and bursting, cumulative door damage, detachment,
@@ -1647,7 +2206,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   its slot for 03D2 and 040D. 03D2 waits for the sample to finish playing,
   including replays, or for the bank to load and all linked voices to end.
   Cleared, unavailable and timed-out slots let the script continue.
-  GTASADS_SCMSCENETEST checks bank 226, a gym sound, actor damage
+  SANOPENDREAS_SCMSCENETEST checks bank 226, a gym sound, actor damage
   protection, standing and animation queries in scene15.txt.
   03D0 distinguishes a cleared slot from a ready slot. With audio disabled
   or after a two-second timeout it allows the script to continue. 03D1
@@ -1717,7 +2276,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   by the listed amount. Clothing, haircuts and tattoos use the existing
   18 slots and replace the previous purchase bonus for that slot. Appearance
   still depends on packed presets. Purchase bonuses are session state.
-  DEBUG QUICKTEST with GTASADS_SCMPURCHASETEST buys HIGHFAD and PIZLOW
+  DEBUG QUICKTEST with SANOPENDREAS_SCMPURCHASETEST buys HIGHFAD and PIZLOW
   with $152, tries another meal at $0 and writes `scmpurchase.txt`.
 - SCM 08D4, 08D6–08DB, 08EE, 08EF, 090E, 0964, 09DB, 0A22 and 0A23
   share two lazily allocated script panels with rotating handles. Each text
@@ -1729,7 +2288,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   empty and disabled rows. Confirmation lasts one VM tick. Colour grids
   expose 127 carcols entries in a 16×8 layout with the last cell unused.
   Slots 0 and 1 control primary and secondary paint. Mission cleanup releases panels and clears the shop.
-  DEBUG QUICKTEST with GTASADS_SCMPANELTEST writes `scmpanel.txt`,
+  DEBUG QUICKTEST with SANOPENDREAS_SCMPANELTEST writes `scmpanel.txt`,
   `list.dscr` and `grid.dscr` on the emulated SD card.
 - `game/scm_hud.h` holds one live millisecond timer, four numbered or
   percentage counters, one stat notice and separate small, big and help
@@ -1838,7 +2397,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   that order. Scripted seeks and phase queries retain 1/256-tick fractions.
   Only a missing association falls back to a visible CJ or NPC movement
   clip. Full-weight body poses hide locomotion. An absent clip returns zero.
-  GTASADS_SCMSTYLETEST writes phase and text bounds to fat:/scmstyle.txt.
+  SANOPENDREAS_SCMSTYLETEST writes phase and text bounds to fat:/scmstyle.txt.
   TASK_PLAY_ANIM_SECONDARY masks the clip to
   the spine subtree (bone 2) at bind time. Only rotations blend in, preserving
   root translation and leg motion. The upper layer takes precedence for
@@ -1991,8 +2550,8 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   clears a manual wait. 0x087F also protects against targeted dismissal.
   An idle recruit within 18 m who can see the NPC that hit CJ will defend
   him unless waiting or occupied. Friendly hits do not trigger retaliation.
-  GTASADS_GROUPTEST exercises this response, recruitment, orders, paired
-  boarding, separation, interior travel and dismissal in gtasads_group.txt.
+  SANOPENDREAS_GROUPTEST exercises this response, recruitment, orders, paired
+  boarding, separation, interior travel and dismissal in sanopendreas_group.txt.
 - Group members within 18 m can board a stopped car or monster truck driven
   by CJ or a seated script leader. 0x0940 gates vehicle following separately
   from walking. Street cars borrow a free script handle without changing
@@ -2161,7 +2720,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   uses a dedicated clipped searchlight, leaving four SCM lights available.
   The aircraft climbs away for four seconds when pursuit ends. Unloading
   the vehicle clears the light and delays replacement by five seconds.
-  GTASADS_POLICEFLIGHTTEST records dispatch, pursuit, lighting, departure,
+  SANOPENDREAS_POLICEFLIGHTTEST records dispatch, pursuit, lighting, departure,
   scripted flight, landing, crash and wall clearance to fat:/heli.txt.
 - 0879 enables CGangWars. YOLO enables it on entry, while Story relies on
   script activation or a saved unlock. 08A3 permits starts during missions,
@@ -2179,7 +2738,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   live 08E2 percentage. After a three-minute cooldown the former owners can
   counterattack in a captured zone occupied by the player. A lost defence
   restores the rival. Training never transfers ownership.
-  A DEBUG QUICKTEST build with GTASADS_SCMTURFTEST stages a local rival
+  A DEBUG QUICKTEST build with SANOPENDREAS_SCMTURFTEST stages a local rival
   zone, injects the three triggering casualties and defeats each full wave
   via normal ped damage. Check fat:/turf.txt at frame 600 for mask=7,
   peak=3, captured=1 and heap=1.
@@ -2220,7 +2779,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   player explicitly hated by an NPC can trigger a response without the
   random gang roll. A changed attitude can end an acquaintance attack
   while preserving explicit mission orders and retaliation. The debug
-  flag GTASADS_SCMDUCKTEST writes the walking, stance and relationship
+  flag SANOPENDREAS_SCMDUCKTEST writes the walking, stance and relationship
   regression results to fat:/scmduck.txt.
   Save files omit groups and relationship overrides.
 - Info zones retain the eight-byte SCM label alongside the HUD key. The DS host
@@ -2244,7 +2803,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   CJ can leave or press Y inside to continue to the funeral. If the entrance
   cannot load, the prompt is available at the exterior door. The cemetery
   fade waits for collision and one placed mission BMX. DEBUG QUICKTEST with
-  `GTASADS_HOUSETEST` checks the interior wait and the Y transition in
+  `SANOPENDREAS_HOUSETEST` checks the interior wait and the Y transition in
   `fat:/house.txt` (houseOK=1).
   The bicycle route still lacks the companions and pursuit.
   `QUICKTEST=1` keeps the Grove spawn for performance tests.
@@ -2260,7 +2819,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   and resets hunger. An existing fade gets a free touch-up. If CJ cannot
   afford a service, it is free for this mission. Each purchase counts once
   per stage. The Idlewood service remains available at the stock chair if
-  BARB or the actor cannot load. GTASADS_CAMPAIGNTEST logs the barber
+  BARB or the actor cannot load. SANOPENDREAS_CAMPAIGNTEST logs the barber
   handle, payment, control and heap checks before and after the Y press.
   Return to the Picador and drive home. Shop scenes, the remaining
   conversation and full free-roam shopping menus are pending.
@@ -2309,7 +2868,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   takes the full separation and velocity correction. Both bodies retain
   damage and contact reporting. Pending collision loads, disabled collision,
   direct playback and linked vehicles remain excluded from pair response.
-  GTASADS_FREEZETEST checks both pool orders, impact, placement and release
+  SANOPENDREAS_FREEZETEST checks both pool orders, impact, placement and release
   in fat:/freeze.txt.
 - SCM 0587/0588 toggle collision loading for vehicles and characters.
   0574/0575 freeze and skip loading, then re-enable loading on release.
@@ -2372,7 +2931,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   Leave the bay before starting another visit. A local snapshot tracks the
   last paid configuration independently of SCM 096B. Paint colours cost
   $150 and paintjobs $500 on DS. Parts use the effective SCM price. The
-  DEBUG QUICKTEST flag GTASADS_SCMWORKSHOPTEST writes `workshop.txt` after
+  DEBUG QUICKTEST flag SANOPENDREAS_SCMWORKSHOPTEST writes `workshop.txt` after
   testing affordability, preview rollback, purchases and re-entry at MODGLAS.
   Automatic respray doors open within 24 m. Active resprays appear
   on the radar, pause maps and legends using radar_spray and LG_34.
@@ -2389,7 +2948,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   properties. CJ's home (cjsafe) needs no purchase. One parked player-owned
   car or bike per stock hideout is kept as a snapshot. The pool slot is
   released behind the closed door and restored when approaching an empty
-  bay. Script-owned cars are excluded. GTASADS_SCMGARAGETEST checks the
+  bay. Script-owned cars are excluded. SANOPENDREAS_SCMGARAGETEST checks the
   Idlewood transaction, parole, mission delivery, storage, re-entry and
   obstruction in fat:/scmgarage.txt using an isolated test card with slot
   8 empty. The final line should contain checks=11 and heap=1.
@@ -2493,9 +3052,9 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   reduce the target speed. Near boats use propeller physics, distant boats
   advance on water with bounded yaw and acceleration. 02D4 cancels travel
   and cuts power. 0323 locks the hull during steering and pair collisions
-  without discarding the destination. DEBUG QUICKTEST GTASADS_SCMSWIMTEST
+  without discarding the destination. DEBUG QUICKTEST SANOPENDREAS_SCMSWIMTEST
   writes boat, swimming and cabin checks to scmswim.txt at frame 375.
-  DEBUG QUICKTEST with `GTASADS_SCMRAILBOATTEST` writes train handles,
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMRAILBOATTEST` writes train handles,
   station access, boat displacement and heap health to `scmrailboat.txt`.
 - 06D8 uses the 16 model sequences from the local PC game. Automatic
   assembly keeps two vehicle slots free after spawning the locomotive.
@@ -2507,7 +3066,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   fallback while streaming. Bogie positions determine the centre and axes.
   The ARM9 routines vehRailSegment and vehRailLerp in train_track.S search
   the distance table and interpolate packed eighth-metre coordinates.
-  GTASADS_SCMWORLDOPSTEST logs spacing and handles. GTASADS_SCMTRAINTEST
+  SANOPENDREAS_SCMWORLDOPSTEST logs spacing and handles. SANOPENDREAS_SCMTRAINTEST
   in a DEBUG QUICKTEST SD build records braking, departure, slow and fast
   curves, rerailing, reverse travel and pool exhaustion in scmtrain.txt.
 - SCM 06E2 and 07C9 track up to eight concurrent walks to script props.
@@ -2536,7 +3095,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   05A1, 05A2 and 05A6 use world angular rates in degrees per second.
   Dynamic props rotate on all three axes until rest. 05A3 checks static
   or frozen state and excludes attachments. DEBUG QUICKTEST with
-  GTASADS_SCMCARRYTEST logs pickup, throw, rotation and removal to
+  SANOPENDREAS_SCMCARRYTEST logs pickup, throw, rotation and removal to
   `scmcarry.txt`.
 - SCM 0788, 0789, 078B and 0796–0799 share three helicopter or prop ropes.
   The fourth slot is reserved for the player crane (079D, 079E, 07F9,
@@ -2555,7 +3114,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   moves the hook horizontally. Primary raises, secondary lowers and jump
   releases, subject to 0898. A script camera overrides the hook view.
   070A records an optional animation and attaches a prop using a fixed
-  hand offset in actor space. DEBUG QUICKTEST with GTASADS_SCMHOISTTEST
+  hand offset in actor space. DEBUG QUICKTEST with SANOPENDREAS_SCMHOISTTEST
   logs the winch, tow truck, forklift and heap checks to `scmhoist.txt`
   at frame 600 (all nine checks = 511).
 - L + Up/Down raises or lowers the Leviathan winch, Towtruck arm or
@@ -2587,7 +3146,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   and rotates the housing and bulb. 06C4 radar markers retain a 16-bit
   light handle. Removing the source car releases the light. Removing
   its target holds the last aim point. DEBUG QUICKTEST with
-  `GTASADS_SCMLINKSTEST` logs coupling and beam lifetime to `scmlinks.txt`.
+  `SANOPENDREAS_SCMLINKSTEST` logs coupling and beam lifetime to `scmlinks.txt`.
 - 04D2, 070F and 0710 share the helicopter target slots and cleanup paths.
   Fixed-wing orders bank into turns. 0710 uses target velocity to predict
   the approach, reduces speed near the target and turns around slow targets.
@@ -2606,7 +3165,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   and hide at full retraction. Wheels baked into body geometry cannot move
   separately. After a failed plane model load, retries can reclaim map
   memory using the same policy as dispatched vehicles.
-  DEBUG QUICKTEST with GTASADS_SCMPLANETEST writes scmplane.txt after
+  DEBUG QUICKTEST with SANOPENDREAS_SCMPLANETEST writes scmplane.txt after
   400 frames. Its ten checks cover airborne start, intermediate and final
   gear positions, throttle changes, banking, waypoint and follow orders,
   manual gear control, low-speed descent and a belly landing (mask 1023).
@@ -2628,7 +3187,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   01F3 checks wheel and supporting body contacts, including roof landings.
   Its downward probe uses the world Z extent of the rotated model box.
   Missing collision data is insufficient evidence of flight. DEBUG QUICKTEST with
-  `GTASADS_SCMBEAMSTEST` logs clipping, heading and landing to `scmbeams.txt`.
+  `SANOPENDREAS_SCMBEAMSTEST` logs clipping, heading and landing to `scmbeams.txt`.
   0858 turns a mounted player relative to the parent at 180 degrees per
   second. 0861 checks completion while the mount is still active.
 - SCM 00AF changes the current vehicle mission. 06E1 can also board
@@ -2660,7 +3219,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   higher a driving pursuit can also place a single roadblock on the road
   ahead when no scripted lines are queued. 04C1 changes the generation so the next
   update removes unclaimed vehicles. Player and script ownership survive.
-  A DEBUG QUICKTEST build with `GTASADS_SCMTRAFFICMODSTEST` logs driver,
+  A DEBUG QUICKTEST build with `SANOPENDREAS_SCMTRAFFICMODSTEST` logs driver,
   distance, speed, roadblock count and heap status in `scmtrafficmods.txt`.
 - Run `python3 tools/scm_car_mods.py` to regenerate `scm_car_mods.inc`
   from vehicles.ide, veh_mods.ide, carmods.dat and the gta3.img directory.
@@ -2683,7 +3242,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   keep texture and palette offsets in the alpha metadata. Patch them
   between draws after DMA completion. Base paint remains visible while
   the texture is pending. 096B/096C preserve parts, body colours, remap,
-  hydraulics and charge on live script vehicles. GTASADS_SCMTUNINGTEST
+  hydraulics and charge on live script vehicles. SANOPENDREAS_SCMTUNINGTEST
   exercises Elegy parts and remap release/restore, followed by the garage
   regression. Check scmtuning.txt (9) and scmgarage.txt (11) with heap=1.
   Nitrous adds a third to
@@ -2702,7 +3261,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   to the scripted targets. L alone remains the horn. The ARM9 routine
   vehHydraulicStep in hydraulics.S advances each wheel by up to 32 units
   per step (85 for a hop) and reports raised and moving wheels.
-  GTASADS_HYDRAULICTEST drives a Voodoo through these controls and checks
+  SANOPENDREAS_HYDRAULICTEST drives a Voodoo through these controls and checks
   forced skidmarks, hop height and heap integrity in fat:/hydro.txt.
   07EE requests skidmarks on moving ground contacts including sideways
   movement. Drift marks and forced marks leave the audio slip test alone. 081D inhibits normal engine restarts.
@@ -2822,7 +3381,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   stick and maps touch around (128, 96) to the right stick, with down positive.
   STORE_CLOCK and RESTORE_CLOCK preserve the calendar, weekday and seconds
   without rewinding the elapsed game minutes used for pickup timers.
-- `sd:/gtasads_missions.dat` (autosave slot 0) and `sd:/gtasads_slot1.dat`..`gtasads_slot8.dat`
+- `sd:/sanopendreas_missions.dat` (autosave slot 0) and `sd:/sanopendreas_slot1.dat`..`sanopendreas_slot8.dat`
   (pause-menu slots 1..8) store a CRC32-checksummed version-7 snapshot (mission progress, haircut,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
   slots + equipped slot, up to 256 non-zero SCM global words, 182 pickup flags and 70 stunt jump flags) with
@@ -2903,9 +3462,9 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   still determines the end of the route. Direct playback applies recorded
   steering, signed throttle, braking and handbrake state at each sample.
   Pause clears the analog inputs and applies the handbrake. Removal,
-  mission cleanup and VM reset release tracks. GTASADS_CARRECTEST checks
+  mission cleanup and VM reset release tracks. SANOPENDREAS_CARRECTEST checks
   queued starts, cancellation, controls, pause, freeze, skip, looping and
-  release in fat:/gtasads_carrec.txt.
+  release in fat:/sanopendreas_carrec.txt.
 - 04DD reads armour and 0851 applies direct script damage with optional
   armour absorption. 093B preserves locomotion on nonfatal bullet hits.
   0982 keeps dead passengers seated until detached or the car is destroyed.
@@ -3002,7 +3561,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   road links. The final XY steering thresholds are 2 m for normal and
   straightline, 0.6 m for accurate and 3 m for racing. Racing also reduces
   slowdown on approach and through bends. These are brake thresholds,
-  not guaranteed final positions. GTASADS_SCMDRIVEMODETEST logs the
+  not guaranteed final positions. SANOPENDREAS_SCMDRIVEMODETEST logs the
   approaches, wandering and idle state in drive.txt with DEBUG QUICKTEST.
   Script drivers keep their own ped and never join ambient traffic recycling.
   Within collision range they use normal controls. Farther out they move
@@ -3056,7 +3615,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   Streamed actors steer via the resident pedestrian graph and vehicle
   avoidance. Retargeting preserves the current node queue between searches.
   Actors awaiting a model use logical movement without local pathfinding.
-  DEBUG QUICKTEST with GTASADS_SCMFOLLOWTEST writes scmfollow.txt after
+  DEBUG QUICKTEST with SANOPENDREAS_SCMFOLLOWTEST writes scmfollow.txt after
   exercising all five orders with a resident pedestrian model.
 - **Escape tasks**. 05DA and 05DB sprint directly away from a point or
   a moving character. 05DC and 05DD share the ambient pedestrian route
@@ -3098,7 +3657,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   using the pedestrian route and vehicle avoidance logic. 068B cancels
   boarding and requests door exits for all seated actors, including CJ.
   Ambient drivers borrow a script actor for the exit when capacity allows.
-  DEBUG QUICKTEST with GTASADS_SCMSEATSTEST writes reservations, transfer,
+  DEBUG QUICKTEST with SANOPENDREAS_SCMSEATSTEST writes reservations, transfer,
   group exit, takeover, bailout and escape results to fat:/scmseats.txt.
 - **Script passengers**. The SCM host tracks one car handle and seat per
   mission NPC. The SCM host reserves seats for `0x05CA` during approach.
@@ -3219,8 +3778,8 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   models render through the vehicle model streamer with full 3D root orientation and
   the wheel meshes at their individual frame transforms. The two cars retain
   normals and up to 210 target triangles per geometry. Wheel, door and body
-  animation sub-tracks are not applied. `GTASADS_CUTTEST` sets 06:30 and records
-  `prolog3_street` and `prolog3_arrival` in `gtasads_cuttest.txt` to check that
+  animation sub-tracks are not applied. `SANOPENDREAS_CUTTEST` sets 06:30 and records
+  `prolog3_street` and `prolog3_arrival` in `sanopendreas_cuttest.txt` to check that
   both shots draw map geometry before polygon RAM fills. Large interior/facade
   shells (`airport_int2`, `airport_front`) use segmented GX list compilation
   when exceeding the 128 KB scratch cap and remain eligible to draw when the camera sits
@@ -3611,9 +4170,9 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   These counts can include instances covered by an alternate LOD. The ASMTEST
   summary also counts pedestrians within range and in view before checking
   model readiness and polygon limits, so changes in scene load can be identified.
-  Adding `-DGTASADS_GROVESHOT` alongside `-DGTASADS_FLICKERTEST` holds CJ at
-  `(2495,-1664)` and captures `gtasads_grove_west.dscr` at frame 180 and
-  `gtasads_grove_east.dscr` at frame 290 to check the houses behind Grove Street's fence.
+  Adding `-DSANOPENDREAS_GROVESHOT` alongside `-DSANOPENDREAS_FLICKERTEST` holds CJ at
+  `(2495,-1664)` and captures `sanopendreas_grove_west.dscr` at frame 180 and
+  `sanopendreas_grove_east.dscr` at frame 290 to check the houses behind Grove Street's fence.
   A DS SD DEBUG run over frames 100-850 measured peaks of 43 ms for `world::update`:
   GX list compile 41 ms, model parse/TXD lookup 20 ms, model chunk reads 16 ms,
   sector loads 12 ms, texture reads 8 ms and texture uploads 0.6 ms.
@@ -3634,7 +4193,7 @@ runtime only reads `data/world.dwld` (DWLD, `ds_formats.h`).
   2048-polygon budget never drops details. Walk-test reloads/evictions are still high (262/290
   by frame 850 in one run); further eviction/fragmentation improvements need hardware
   profiling and checks for missing foreground models.
-  `GTASADS_WORLDTEST` also reserves 24 KB and crosses a nearby sector at frame 1022; its
+  `SANOPENDREAS_WORLDTEST` also reserves 24 KB and crosses a nearby sector at frame 1022; its
   `boundary: ... kept=1 pressure=1` line checks that resident models survive the crossing.
 - Grove Street numbers: ~110 models / 600 instances in the window, ~70 drawn, ~1600 polys,
   lists ~850 KB, map textures ~200 KB VRAM; draw ~8 ms (scan 1.2) -> 30 fps with the 8 ms HUD.
@@ -3714,7 +4273,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   50/60 conversion per simulation step. Swerves include countersteering.
   Plane actions 15–18 temporarily override the current flight heading or
   altitude. Driver changes and handle release clear the override.
-  DEBUG QUICKTEST with GTASADS_SCMPOLICYTEST writes policy.txt on SD
+  DEBUG QUICKTEST with SANOPENDREAS_SCMPOLICYTEST writes policy.txt on SD
   through frame 720, including speed changes, remote actions, recovery,
   plane altitude, heading, driver and heap checks.
   0704 uses the existing 10 m/s trip limit with obstacle avoidance. 07F8
@@ -3748,7 +4307,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   midpoint update compensates the origin by the change in the centre of
   mass offset. Slow turns retain the cheaper linear update. Car impacts
   resolve tangential slip at the contact after the normal impulse, with
-  friction capped at a quarter of that impulse. GTASADS_STUNTTEST in a
+  friction capped at a quarter of that impulse. SANOPENDREAS_STUNTTEST in a
   DEBUG QUICKTEST SD build logs jumps, landings, spin, an oblique impact
   and an inverted drop to fat:/stunt.txt.
 - 06A3 returns handling mass. 01EC doubles effective mass for vehicle pairs only.
@@ -3911,7 +4470,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   velocities and resolve contact normals for loose and scripted objects.
   Broken placements are excluded from new collision gathers and traffic light scans. They
   return when the streaming focus moves 128 m away on either axis or the IPL state resets.
-  `GTASADS_PROPTEST` tests a slow and fast sphere against a Jefferson lamp, the focused list,
+  `SANOPENDREAS_PROPTEST` tests a slow and fast sphere against a Jefferson lamp, the focused list,
   the next gather, a second lamp, SCM proximity queries, a return visit and damage
   recording on a script-owned lamp. It also checks a blasted carton and a falling
   script box that settles and wakes (`fat:/props.txt`, checks=131071, heap=1).
@@ -3951,7 +4510,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   read the handle while DsHost waits for the streamed model. 04DB restores CJ's
   position and heading and removes only a temporary vehicle. 048A enables X
   and 04D6 uses RC Bandit body contact with an automobile as a wheel contact
-  approximation. DEBUG QUICKTEST with `GTASADS_SCMRCFXTEST` writes the RC
+  approximation. DEBUG QUICKTEST with `SANOPENDREAS_SCMRCFXTEST` writes the RC
   lifecycle and heap checks to `fat:/scmrcfx.txt`.
   Controls: cars/bikes/boats d-pad L/R
   steer, UP/A gas, DOWN/B brake/reverse, R handbrake, L horn; helis/planes A throttle, B descend/brake, d-pad up/down
@@ -3964,7 +4523,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   contact normal and uses WheelieAng and StoppieAng from handling.cfg.
   Lift fades below 4.625 m/s and stops below 1.5 m/s. Releasing the chord
   leaves suspension and gravity to settle the bike. DEBUG QUICKTEST with
-  `GTASADS_BIKESTUNTTEST` writes four NRG-500 and BMX attempts to
+  `SANOPENDREAS_BIKESTUNTTEST` writes four NRG-500 and BMX attempts to
   `fat:/bike-stunts.txt` through frame 449.
 - **Audio** (`aeveh`, settings table `audio/aevehiclesettings.inc` from gVehicleAudioSettings): cars get the player
   engine (ID / AC / CRZ sweeps), every other type (bikes, boats, aircraft by rotor speed, trains) the dummy engine
@@ -3980,12 +4539,12 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
 - **Spawn / placement**: `veh::spawnInFront` (debug UI) tries distances / angles in front of CJ for a floor near his
   level under both body ends, no wall / box at body height (`col::pushSphere`) and no vehicle within 5 m; boats / trains
   use `spawnPoint`. A ready model is placed once `groundReady` (floor in the near list) or `!col::nearPending()`;
-  `physPlace` probes from 1 m above first (3 m put spawns on shelters / fences). `GTASADS_VEHSPAWNTEST` = car + bike in
-  four directions, get in, drive (`gtasads_vehspawn.txt`, `moved` > 0).
+  `physPlace` probes from 1 m above first (3 m put spawns on shelters / fences). `SANOPENDREAS_VEHSPAWNTEST` = car + bike in
+  four directions, get in, drive (`sanopendreas_vehspawn.txt`, `moved` > 0).
 - **Debug**: GAME tab rows 15-23: pick within a type `<` `>`, `type<` `type>` (car, bike, bmx, quad, boat, heli,
   plane, train, trailer, rc), spawn / rnd, model id `-10 - + +10 go` (400..611), enter (any type), del all, repair,
   boom, flip, hp250, tyre (burst all), skid on/off, state / susp / damage+burst+lean+rotor / perf rows.
-  `GTASADS_VEHTEST` (AGENTS.md; the log line has gas / brake / handbrake / skid and the frame sections).
+  `SANOPENDREAS_VEHTEST` (AGENTS.md; the log line has gas / brake / handbrake / skid and the frame sections).
 - **Street traffic**: `peds.dped` v5 also carries compact vehicle path nodes/links from `data/Paths/nodes*.dat`
   within the world bounds + 60 m (`tools/portable/pedbuild.c`, `peddata::roadNode/roadLink`). Water nodes
   are excluded; switched-off and roadblock nodes from the PC file are retained in the graph but excluded
@@ -4077,7 +4636,7 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   passenger exits unless held, travelling with the group or protected by
   0526 or NeverLeave. Traffic passengers return to ambient AI and flee
   after exit. Removing their car while seated frees the borrowed actors.
-  DEBUG QUICKTEST with GTASADS_SCMSEATTEST writes fat:/seats.txt.
+  DEBUG QUICKTEST with SANOPENDREAS_SCMSEATTEST writes fat:/seats.txt.
   A rideMask of 8191 covers door states, random driver creation, occupied
   seats, protected passengers, seat coordinates, bike falls, full capacity,
   exit and flight from a hijacked traffic car. Check heap=1 as well.
@@ -4109,11 +4668,11 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   slow traffic on links with over 45 m left. Both require clearance checks.
   Unavailable links can be replaced
   from the loaded road graph. Full city-wide CCarCtrl routing is still absent.
-  DEBUG QUICKTEST with `GTASADS_TRAFFICTEST` checks streamed signals in Ganton
+  DEBUG QUICKTEST with `SANOPENDREAS_TRAFFICTEST` checks streamed signals in Ganton
   and exercises red, green, clearance and unsignalled priority. At frame 360
   check `fat:/traffic.txt` for positive heads and matches, probe=127, heap=1
   and trafficAI16=7 (horn, junction hold and repeatable route choice).
-  `GTASADS_SCMTRAFFICTEST` checks both graph switches, restoration and
+  `SANOPENDREAS_SCMTRAFFICTEST` checks both graph switches, restoration and
   scripted traffic control in `fat:/scmtraffic.txt` including traffic16=1
   for explicit reopening.
 - **Cost** (DEBUG -Og, melonDS, Greenwood + a second awake car): `veh::step` ~2 ms per call (was 3.5 ms in soft
@@ -4197,7 +4756,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   these rotations, including during blend-out. A lone road-crossing
   animation has its own root and remains a full-body clip. Scripted
   animations with no root track also keep the underlying pose.
-  DEBUG QUICKTEST with `GTASADS_CHATTEST` compares the root, pelvis,
+  DEBUG QUICKTEST with `SANOPENDREAS_CHATTEST` compares the root, pelvis,
   leg and hand matrices for both idle sets in `fat:/chat-test.txt`.
   Walkers keep their path targets and
   continue to scan for threats. Task changes and pool removal release both
@@ -4209,7 +4768,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   map line of sight), HIT_* reactions, KO_* knock-downs + getup / getup_front, death (KO_shot_* / KO_skid_* / KO_spin_*),
   EV_dive / EV_step out of a car's way, DUCK_cower, handsup. Vehicle impacts use
   a 30-simulation-tick timer independent of attack timing. Collision proofs
-  still apply. The GTASADS_TRAFFICTEST marker reports impact=7 for a hit
+  still apply. The SANOPENDREAS_TRAFFICTEST marker reports impact=7 for a hit
   during an attack delay, a suppressed duplicate and a subsequent normal hit.
   Events: CJ's gunshots (civilians flee / cower, hostile gangs
   kill-or-flee as a group, a cop nearby gives a star), aimed at (hands up / flee; hostile gangs kill-or-flee),
@@ -4241,13 +4800,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   occlusion. They do not apply actor damage. 02E0 checks an emitted shot
   during the current simulation frame. 06AB hides the held model without
   changing inventory. 054A gates seated bullet damage. 02E2 and 07DD
-  adjust NPC hit probability and delay. 081A approximates skill with
-  timing. 07FE applies the low three move bits to every standing combo
+  adjust NPC hit probability and delay. 081A affects NPC timing and the local player’s twin-gun stance. 07FE applies the low three move bits to every standing combo
   link for both CJ and NPCs. Zero selects all three. Ground kicks remain
   separate, and style blocks load asynchronously with FightA as fallback.
   0501 lets scripts enable X in a player-driven automobile with a supported
   SMG equipped. Right selects the right side, otherwise the left is used.
-  DEBUG QUICKTEST with `GTASADS_SCMCOMBATTEST` logs task progress,
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMCOMBATTEST` logs task progress,
   ammo use, timeout, cancellation and heap health to `scmcombat.txt`.
 - **Los Santos gang relationships**. The native opening mirrors MAIN's 0746
   block at 0xdb5d. Grove likes CJ. Ballas, Vagos and Aztecas dislike him.
@@ -4266,7 +4824,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   move with 40%, 60% or 75% odds according to temper minus fear. A recovering
   ambient fighter may guard a frontal punch and counter after 15 ticks if
   confident. Timid civilians below 25 health flee after melee damage. CJ gets up after a non-fatal knockdown. Floor kicks no longer reset the down timer (240 steps cap)
-  and a non-fatal hit does not abort the getup. `GTASADS_PEDTEST` ends with an escape run (the attacker loses CJ).
+  and a non-fatal hit does not abort the getup. `SANOPENDREAS_PEDTEST` ends with an escape run (the attacker loses CJ).
 - **Scripted recovery and threat scanning**. 05BB and 0673 start the hold
   timer when the fall or dive finishes. Negative holds require cancellation.
   Nonfatal ordinary hits preserve a script NPC's recovery task. A directed
@@ -4278,13 +4836,13 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   on-foot scanner flag for each check, including footsteps and nearby shots.
   Re-enabling detection clears the scan delay. Ambient pedestrians check
   predicted vehicle positions before choosing an escape side.
-  DEBUG QUICKTEST with `GTASADS_SCMFALLTEST` logs CJ and NPC recovery,
+  DEBUG QUICKTEST with `SANOPENDREAS_SCMFALLTEST` logs CJ and NPC recovery,
   task cancellation, secondary animation status, dive displacement and
   the 0946 overlay (recoveryOK=1 on success) in
   `fat:/scmfall.txt`.
 - **Player death**. `dieNow` stops CJ's script animation, starts WASTED and plays a directional fall
   with the resident `KO_skid_front` as fallback. Dead players reject new script animations and hold
-  the final pose until respawn. `GTASADS_WASTEDTEST` logs direct health loss, an attempted idle
+  the final pose until respawn. `SANOPENDREAS_WASTEDTEST` logs direct health loss, an attempted idle
   override, fatal melee and both hospital restarts to `fat:/wasted.txt`.
 - **Fitness and saves**. `player::Fitness` counts active running, sprinting, cycling and swimming
   in 60 Hz ticks. Each 600 active seconds adds 20 to stat 24 (569..1000, 100..176 base HP).
@@ -4321,8 +4879,8 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   to private locals and borrows an empty stream slot for the duration of the call.
   Changed layouts or a full stream pool leave the set available for retry. The DS sequence
   replaces the PC menus, difficulty levels, daily limit and trainer fight.
-  Use `GTASADS_GYMTEST` with a post-Ryder QUICKTEST SD profile to trace the LS entrance,
-  Y presses, stats, style mask and heap in `gtasads_gym.txt`.
+  Use `SANOPENDREAS_GYMTEST` with a post-Ryder QUICKTEST SD profile to trace the LS entrance,
+  Y presses, stats, style mask and heap in `sanopendreas_gym.txt`.
 - **Fighting styles**. R + tap the fist icon cycles Street and learned styles.
   R + B guards against frontal melee
   while standing. The style name appears under the icon while aiming. CJ and scripted peds
@@ -4337,7 +4895,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   queue a floor kick and a press during that kick queue another. The hit frame checks reach again.
   Forward punch motion stops 75 cm from a solid pedestrian and floor kicks stay planted.
   A prone target within 35 cm can overlap CJ's feet after a lunge. Standing hits still require
-  a forward target. DEBUG QUICKTEST with `GTASADS_STOMPTEST` sends five presses and logs the
+  a forward target. DEBUG QUICKTEST with `SANOPENDREAS_STOMPTEST` sends five presses and logs the
   combo and health changes to `fat:/stomp.txt`. Base damage
   6/9/15/25 (peds x attackStrength). Victims (peds and CJ, CTaskSimpleBeHit): HitA_n of the attacker's move from the
   front, HIT_L/back/R otherwise, the 3rd move knocks down (KO_skid_* + getup / getup_front), FLOOR_hit(_f) when kicked
@@ -4365,7 +4923,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   the initial cone while remaining in the forward half of the camera view
   and within range. A uses the usual strike range and checks the
   marked pedestrian only. Releasing R restores untargeted attacks.
-  DEBUG QUICKTEST with `GTASADS_FISTTEST` logs the target, heading, animation,
+  DEBUG QUICKTEST with `SANOPENDREAS_FISTTEST` logs the target, heading, animation,
   health and release to `fat:/fisttest.txt`.
 - **Interactions**: `player.cpp` calls `peds::meleeHit` at each move's hit frame (`peds::downedInFront` picks the kick),
   `peds::bulletHit` before `veh::bulletHit` (headshots x3), `peds::gunShot`, `peds::pushPlayer` in collide();
@@ -4384,10 +4942,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   Ped voices PAIN_A_MALE / FEMALE (generic, death, panic), punch / bullet impact sounds, footsteps
   for peds within 13 m.
 - **Debug**: REND rows 15-22 (on/off, density, ped poly budget `dbg::opts.pedPolys` 500, spawn, kill all, zone/models,
-  drawn/posed, nearest ped task), `peds:` line in hudok, `GTASADS_PEDTEST` (AGENTS.md). Screenshots show peds flat:
+  drawn/posed, nearest ped task), `peds:` line in hudok, `SANOPENDREAS_PEDTEST` (AGENTS.md). Screenshots show peds flat:
   their textures land in VRAM D, which the capture borrows during that very frame.
 - **Cost** (DEBUG -Og, Ganton noon, 8-9 peds): update ~1.6-2 ms, draw ~0.8 ms + ~0.9 ms per pose; 27-29 fps at the spawn.
-  `GTASADS_WORLDTEST` checks paths and traffic after SF -> LV -> northern LV -> countryside teleports:
+  `SANOPENDREAS_WORLDTEST` checks paths and traffic after SF -> LV -> northern LV -> countryside teleports:
   each populated test area recovered with visible geometry and nearby graph nodes; peds and traffic
   spawned in all four. The path streamer peaked at 8.5 ms for one SD read, then ~0.2 ms idle;
   heap validation passed. During a teleport the new path cells and ped models take several frames
@@ -4440,7 +4998,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   ARM9 uses `platform/nds/backend/radar_row.S` in ITCM. Both routines read
   a 12×12 pointer table with RGB15 texels at offset zero in each tile.
   Unsigned local coordinates detect tile exits in either direction. Missing
-  tiles use the sea color. Host builds and `GTASADS_RADAR_CPP` use C++.
+  tiles use the sea color. Host builds and `SANOPENDREAS_RADAR_CPP` use C++.
   `radar_transform.S` computes the 101 row origins and dispatches the ITCM
   row routines with Q12 coordinates. It scans packed six-byte MapPoint
   records before visiting dynamic garages. Visible map icons use a Q8
@@ -4450,8 +5008,8 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   128×128 sub BG2 in the unused 32 KiB after the visible BG3 rows. A single
   matrix changes sampling at tile and color boundaries. The game keeps BG3
   as the sole HUD bitmap and blends icons over the map in RAM.
-  For the optional ROM benchmark add `-DGTASADS_RADAR_BG2` to the
-  `GTASADS_ASMTEST` flags. This variant clears the BG3 disc to transparent
+  For the optional ROM benchmark add `-DSANOPENDREAS_RADAR_BG2` to the
+  `SANOPENDREAS_ASMTEST` flags. This variant clears the BG3 disc to transparent
   and enables a 128×128 B16 BG2 at base 6. It stages a new bitmap on tile
   loads, mip changes or motion beyond four texels from the cached center.
   During VBlank, `hud::present` submits the affine matrix after BG3 and
@@ -4483,7 +5041,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   (section 5 state + sky switches). Every action lives in CHT only (no duplicates across tabs). Pages are composed
   into a RAM text buffer every 3rd frame (or on a tap / tab change) and only changed cells are printed: the old
   direct printing blanked and reprinted rows every frame (flicker) and left another tab's text in rows a page
-  skipped. `GTASADS_DBGUITEST` dumps every tab / category to `gtasads_dbgui.txt`.
+  skipped. `SANOPENDREAS_DBGUITEST` dumps every tab / category to `sanopendreas_dbgui.txt`.
 - CHT: bottom category selector CJ / VEH / PEDS / TIME / WRLD / WARP; each category is one list filling rows
   1..21 (`item()` assigns rows; the page arrows on row 22 appear only when a list overflows), touch actions (vehicle picker by type/model, wanted 0..5, money, movement speed, weather,
   clock, population, simulation switches). WARP lists 14 direct-tap exterior locations across
@@ -4603,7 +5161,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   unreferenced pedestrian models. Scene-only actor and car models leave
   the cache when their last instance releases them. Cutscene cars inherit
   the active world area at spawn so the airport taxi passes interior culling.
-  `GTASADS_CUTTEST` logs ready/expected actor and vehicle counts separately
+  `SANOPENDREAS_CUTTEST` logs ready/expected actor and vehicle counts separately
   from the number of vehicles visible in each camera shot.
   **New heavy init work must be a job.**
 - Intro: DVID (pal8 256x256 @10 fps + PCM16) runs before GX textures are loaded.
@@ -4638,7 +5196,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   fragments the shared heap. It falls back to 32 KiB, 16 KiB, then shared
   STREAM alone. Pinned samples and offset tables prefer shared STREAM.
   The reserve counts toward the audio RAM tag and its samples count toward
-  the existing cache limit. `GTASADS_AUDTEST` logs both heap checks, failed
+  the existing cache limit. `SANOPENDREAS_AUDTEST` logs both heap checks, failed
   bank IDs and reserve usage before disabling audio, while off and 30 frames
   after re-enabling it.
   Under pressure it can reclaim stale map slots outside cutscenes within the
@@ -4652,7 +5210,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   frame for one or two simulation iterations. This trades visual smoothness
   for more CPU time between draws. Test the policy with
   `tools/tests/frameskip_test.cpp` and the pause controls with
-  `GTASADS_PERFMENUTEST`.
+  `SANOPENDREAS_PERFMENUTEST`.
   Particles and Flames are independent session switches, both on at boot.
   Particles controls smoke, dust, sparks, spray, splashes and blood. Flames controls
   fire sprites and explosion flashes. Vehicle lights, mission markers, fire damage,
@@ -4669,7 +5227,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   scene without suspending the VM for a transition. The first original scene
   opens the model pack during loading, including after re-enabling in pause.
   DEBUG QUICKTEST with
-  `GTASADS_PERFMENUTEST` exercises the pause menu and writes `perfmenu.txt`.
+  `SANOPENDREAS_PERFMENUTEST` exercises the pause menu and writes `perfmenu.txt`.
 - **Sound manager** (`aesoundmanager`, CAESoundManager/CAESound): 32 virtual sounds (`Params` =
   tSoundPlayParams: bank, id, pos, dB, rolloff, speed, variance, flags, owner, event, update
   callback). Per frame: owner `update(sound, playPosMs)` (REQUEST_UPDATES; -1 once at the end),
@@ -4726,7 +5284,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
 - Loading job `jobAudio` (`audio::initGameStep`: surfaud, audio zones, preload). `EventVol.dat`
   (`[audio_config]` copy section) gives GetDefaultVolume per event.
 - Cost: ~0.4 ms/frame idle (4 ambient loops), ~0.6 rain, ~0.9 under M4 fire; soft-float bound.
-- Debug: PERF rows 21-22, MEM rows 17-18, `aud:` line in hudok / coltest; `GTASADS_AUDTEST`
+- Debug: PERF rows 21-22, MEM rows 17-18, `aud:` line in hudok / coltest; `SANOPENDREAS_AUDTEST`
   (AGENTS.md) records the mixer with the capture units to WAVs (`tools/audwav.mjs`).
 
 ## 9. Memory (`src/mem/`)
@@ -4796,7 +5354,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   conversion or Pages deployment invokes the retired tooling. `build/asset_run`
   launches isolated emulator profiles from Makefiles.
   `tools/portable/` contains the C11 conversion core (`make -f tools/portable/Makefile native|wasm`);
-  `build/libgtasads_assets.so` exposes the same functions to native callers.
+  `build/libsanopendreas_assets.so` exposes the same functions to native callers.
   `build/assets_data_cli` is an incremental native orchestration entry point:
   `build/assets_data_cli GTA_FOLDER OUTPUT_DIR [world|peds|vehicles|entry_exits|map_points ...]`
   writes the five generated `data/` assets using the same C conversions as WASM,
@@ -4877,7 +5435,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   Workers read IMG archives by range, convert
   world, peds, vehicles, ENEX/DPOI, radar, loose assets and intro movies;
   SFX banks and encrypted Vorbis tracks are read by range and packed by the
-  same C/WASM core. Existing `gtasads/` files may be combined with locally
+  same C/WASM core. Existing `sanopendreas/` files may be combined with locally
   generated missing sections. `showSaveFilePicker` opens on the initial
   click, before asynchronous conversion, and ZIP output is streamed. A
   synthetic original-folder-only install produced a 30-entry ROM/SD ZIP in
@@ -4987,10 +5545,10 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   to select the shortest path and computes each component as
   `(a * (4096 - f) + b * signed_f) >> 12`. Halfword loads support both 10-byte
   and 16-byte key strides. PC keeps the C++ interpolation.
-- Model read-ahead test: use `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST -DGTASADS_PREDICTTEST"`.
+- Model read-ahead test: use `DEBUG=1 QUICKTEST=1 OPT="-O2 -DSANOPENDREAS_ASMTEST -DSANOPENDREAS_PREDICTTEST"`.
   This replaces the final ASMTEST timing window and math checks with a 280-frame
-  drive. At frame 890 read `gtasads_prediction.txt` from the profile's SD root.
-  For occupied entry, place an empty `gtasads_carjack.txt` in the profile instead of the bike
+  drive. At frame 890 read `sanopendreas_prediction.txt` from the profile's SD root.
+  For occupied entry, place an empty `sanopendreas_carjack.txt` in the profile instead of the bike
   marker. Both tests release world models at frame 331. The Greenwood starts with
   a driver and a pending steering and throttle command. CJ starts beside its door
   for the Y press at frame 420. Check that `inReach=1` selects this car.
@@ -4998,7 +5556,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   and the renderer submitted the driver during the matching CAR_jacked clip.
   Check that `cleared` and `fallen` are positive and precede `drivingAt`, with `player=1 npc=0`
   and displacement after acceleration. The driving counter requires actual control of the car.
-  Place an empty `gtasads_bike.txt` in a separate SD profile to ride model
+  Place an empty `sanopendreas_bike.txt` in a separate SD profile to ride model
   522 for 500 frames. This bypasses the entry animation and writes at frame
   1110. Check that the bike actually moved.
   `textureState=1` indicates that staged bytes and live VRAM match the texture table.
@@ -5014,12 +5572,12 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   Inspect the road in screenshots too, since a frame can contain street
   furniture even when the ground is missing.
   For the control, use the same ROM in a separate profile containing an empty
-  `gtasads_no_prediction.txt` at its SD root. Check `enabled`, `driving`, `pos`
+  `sanopendreas_no_prediction.txt` at its SD root. Check `enabled`, `driving`, `pos`
   and `heap` before comparing totals. `used` counts predictions claimed by the
   visible queue. `ready` counts complete DMDL reads at that point. Model parsing,
   texture loading and GX compilation can still be pending.
   To compare LOD policies, keep prediction enabled in both profiles and place
-  an empty `gtasads_legacy_lod.txt` in the control SD root. Check `legacy` and
+  an empty `sanopendreas_legacy_lod.txt` in the control SD root. Check `legacy` and
   verify `overflow=0`. Each linked LOD in the coarse frustum contributes one
   sample per frame. Divide `missingBoth` (neither model ready) and `gaps`
   (neither instance submitted) by `samples`. The latter includes tighter
@@ -5253,8 +5811,8 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   The crowd window stayed at 33.430 ms. The driving window had
   `inCar=0` in both runs and cannot establish driving performance.
   These runs used different visible sets and provide no hardware FPS measurement.
-- DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DGTASADS_ASMTEST"`.
-  Add `-DGTASADS_ANIM_CPP` or `-DGTASADS_RADAR_CPP` to OPT to select the C++
+- DS SD benchmark: build and run with `DEBUG=1 QUICKTEST=1 OPT="-O2 -DSANOPENDREAS_ASMTEST"`.
+  Add `-DSANOPENDREAS_ANIM_CPP` or `-DSANOPENDREAS_RADAR_CPP` to OPT to select the C++
   animation or radar path independently. Standard ASMTEST releases the
   visible set before spawning model 492 and attempts direct driver entry
   from frame 420 through 609 while the model and collision data stream in.
@@ -5265,8 +5823,8 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   primes a cacheable view for the key and invalidation tests. Sector
   streaming can legitimately invalidate the last view during a drive.
   After frame 690,
-  interrupt melonDS with SIGINT and inspect `gtasads_matrix.txt` and
-  `gtasads_asm.txt` in the profile's SD root. The former compares 1024 matrices
+  interrupt melonDS with SIGINT and inspect `sanopendreas_matrix.txt` and
+  `sanopendreas_asm.txt` in the profile's SD root. The former compares 1024 matrices
   and 2053 quaternion cases and times 128 calls (best of eight batches).
   It also checks 1024 ARM radar rows against a per-pixel reference, including
   guard pixels, missing tiles and negative steps. It compares 4156 frustum
@@ -5284,7 +5842,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   256 with both halfword offsets on input and output (1028 comparisons).
   `ticks128` compares scalar and ARM9 timings for 128 full 256-colour palettes
   using the best of eight runs. PREDICTTEST also includes these
-  checks in gtasads_prediction.txt after recording the route metrics.
+  checks in sanopendreas_prediction.txt after recording the route metrics.
   The ASMTEST matrix report also includes `motion ticks128` for one wheel
   segment and eight sphere centres. It compares separate calls with the
   combined ARM9 routines over 128 iterations, taking the best of eight
@@ -5314,21 +5872,21 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   steps. `step`, `query` (wheel casts and body contacts) and `pair` (vehicle pair
   loop) are means per step in microseconds. Both subtimings are part of `step`.
   The same run buffers 60 driving samples (frames 630–689) and writes
-  `fat:/gtasads_drive.csv` at frame 690. The interval begins at the previous
+  `fat:/sanopendreas_drive.csv` at frame 690. The interval begins at the previous
   VBlank return, so it includes the previous HUD transfer, the current CPU
   work and the wait ending this frame. The HUD callback records live counters
   first and fills in latched times on the next callback. The `game:` device
   times read and seek calls during the window, including cached calls.
-  Run `python3 tools/drive_profile.py path/to/gtasads_drive.csv` for
+  Run `python3 tools/drive_profile.py path/to/sanopendreas_drive.csv` for
   nearest-rank p95, late-frame comparisons and the slowest intervals.
   Times overlap. World drawing includes scanning, world updates include GX
   compilation, player time includes vehicle steps, and game I/O can occur
   inside any section. HUD text timers cover the stats and mission blocks.
   The cache line gives hits and misses per window. A build counts as a miss.
-  For validation add `-DGTASADS_CACHECHECK` to the ASMTEST flags. This recomputes
+  For validation add `-DSANOPENDREAS_CACHECHECK` to the ASMTEST flags. This recomputes
   each hit and compares ordered instances, squared distances, frustum flags and
   hidden detail counts. Check cumulative errors and sector invalidations in
-  `gtasads_asm.txt` and the final `view` line in `gtasads_matrix.txt`. Use a
+  `sanopendreas_asm.txt` and the final `view` line in `sanopendreas_matrix.txt`. Use a
   separate run without CACHECHECK for timings.
   The traffic line totals driver calls, calls with nearby physics enabled and
   microseconds inside `driveTraffic` for each window.

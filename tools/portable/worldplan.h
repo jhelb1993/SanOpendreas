@@ -1,5 +1,5 @@
-#ifndef GTASADS_WORLDPLAN_H
-#define GTASADS_WORLDPLAN_H
+#ifndef SANOPENDREAS_WORLDPLAN_H
+#define SANOPENDREAS_WORLDPLAN_H
 
 #include "ipl.h"
 #include "img.h"

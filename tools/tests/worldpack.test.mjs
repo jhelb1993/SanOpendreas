@@ -45,7 +45,7 @@ test('SCM-only models get DWLD records without adding IPL instances', async () =
     const built = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile',
         'build/worldbuild_cli'], {cwd: root, encoding: 'utf8'});
     assert.equal(built.status, 0, built.stderr);
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-script-world-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-script-world-'));
     await syntheticWorld(work, [[1, 'outside'], [2, 'prop'], [3, 'unused']],
         [[1, 'outside', 1, 2, 3]]);
     const convert = async name => {
@@ -80,7 +80,7 @@ test('standalone IPLs use DWLD v7 masks and retain ordinary placements', async (
     const built = spawnSync('make', ['-j4', '-f', 'tools/portable/Makefile',
         'build/worldbuild_cli'], {cwd: root, encoding: 'utf8'});
     assert.equal(built.status, 0, built.stderr);
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-ipl-world-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-ipl-world-'));
     await syntheticWorld(work, [[1, 'ordinary'], [2, 'optional']],
         [[1, 'ordinary', 10, 11, 12]]);
     const file = join(work, 'models/gta3.img');
@@ -122,7 +122,7 @@ test('native and browser world builders match Python on original-format files', 
     const built = spawnSync('make', ['-f', 'tools/portable/Makefile',
         'build/worldbuild_cli'], {cwd: root, encoding: 'utf8'});
     if (built.status !== 0) return t.skip('C compiler unavailable');
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-worldbuild-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-worldbuild-test-'));
     const source = join(work, 'game');
     await syntheticWorld(source, [[1, 'outside']],
         [[1, 'outside', 10, -20, 12]]);
@@ -142,7 +142,7 @@ test('native and browser world builders match Python on original-format files', 
 test('two-model world output retains sector and instance ordering from Python', {
     skip: !wasm
 }, async () => {
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-two-model-world-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-two-model-world-test-'));
     const source = join(work, 'game'), output = join(work, 'assets');
     await syntheticWorld(source, [[1, 'outside'], [2, 'thing']], [
         [1, 'outside', 10.5, -20.25, 12],
@@ -161,7 +161,7 @@ test('two-model world output retains sector and instance ordering from Python', 
 test('interior IPL instances retain their area and interior IMG model/TXD pack', {
     skip: !wasm
 }, async () => {
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-interior-world-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-interior-world-test-'));
     const source = join(work, 'game'), output = join(work, 'assets');
     await mkdir(join(source, 'data/maps/interior'), {recursive: true});
     await mkdir(join(source, 'models'), {recursive: true});

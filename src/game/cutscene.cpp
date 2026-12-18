@@ -1030,7 +1030,7 @@ void drawActors(float x, float y, float z) {
 	pedmodel::endDraw();
 }
 
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 uint32_t elapsed() { return active() ? timing::vblanks() - s_start : 0; }
 uint32_t total() { return s_total; }
 uint8_t stage() { return s_stage; }

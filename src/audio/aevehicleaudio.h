@@ -28,6 +28,7 @@ struct Params {
 	float gas;                    // m_GasPedal -1..1
 	uint8_t gear, numGears;
 	bool engineOn, player, wrecked, horn, siren, onFire;
+	bool alarmHorn=false;
 	float skid;                   // sum of the wheels' skid values
 	uint8_t surface;              // contact surface (skid sound type)
 };

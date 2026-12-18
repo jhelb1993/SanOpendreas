@@ -1,0 +1,907 @@
+#include "platform/pc/weapons.h"
+#include "platform/pc/vehicle_pose.h"
+#include "platform/pc/multiplayer.h"
+#include "platform/pc/police.h"
+#include "platform/pc/scm.h"
+#include "audio/aeweaponaudio.h"
+#include "audio/aeaudio.h"
+#include "audio/aebankloader.h"
+#include "audio/aesoundmanager.h"
+#include "audio/audioengine.h"
+#include "game/animstore.h"
+#include "game/collision.h"
+#include "game/player.h"
+#include "game/scm_vm.h"
+#include <GL/gl.h>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+
+namespace pc_weapons {
+namespace {
+// CWeaponInfo standard skill. Times are 60 Hz steps, totals include the magazine.
+struct Gun {
+    int type,capacity,damage,range,interval,load;
+    const char *label,*model,*block,*fire,*reload;
+};
+constexpr Gun guns[]={
+    {22,17,25,35,18,70,"PISTOL","colt45","colt45.ifp","colt45_fire","colt45_reload"},
+    {23,17,40,35,24,70,"SILENCED","silenced","silenced.ifp","Silence_fire","Silence_reload"},
+    {24,7,140,35,48,78,"DEAGLE","desert_eagle","python.ifp","python_fire","python_reload"},
+    {25,1,10,40,14,54,"SHOTGUN","chromegun","shotgun.ifp","shotgun_fire",nullptr},
+    {26,2,10,35,18,84,"SAWNOFF","sawnoff","colt45.ifp","colt45_fire","sawnoff_reload"},
+    {27,7,15,40,20,88,"SPAS-12","shotgspa","buddy.ifp","buddy_fire","buddy_reload"},
+    {28,50,20,35,6,76,"UZI","micro_uzi","uzi.ifp","UZI_fire","UZI_reload"},
+    {29,30,25,45,6,76,"MP5","mp5lng","uzi.ifp","UZI_fire","UZI_reload"},
+    {32,50,20,35,8,76,"TEC-9","tec9","colt45.ifp","colt45_fire","colt45_reload"},
+    {30,30,30,70,7,90,"AK-47","ak47","rifle.ifp","RIFLE_fire","RIFLE_load"},
+    {31,50,30,90,6,90,"M4","m4","rifle.ifp","RIFLE_fire","RIFLE_load"},
+    {33,1,75,100,22,50,"RIFLE","cuntgun","sniper.ifp","WEAPON_sniper",nullptr},
+    {34,1,125,100,22,65,"SNIPER","sniper","sniper.ifp","WEAPON_sniper",nullptr},
+    {38,500,140,75,2,90,"MINIGUN","minigun","flame.ifp","FLAME_fire",nullptr}
+};
+constexpr int Count=sizeof guns/sizeof *guns;
+// CTaskSimpleHoldEntity uses the hand bone, independent of the weapon slot.
+struct Prop { unsigned action; const char *model,*txd; int bone; };
+constexpr Prop props[]={
+    {2,"jetpack","jetpack",3},
+    {11,"cellphone","cellphone",24},
+    {20,"cj_beer_b_2","cj_bar",24},
+    {21,"cj_ciggy","player_props",24},
+    {22,"dyn_beer_1","break_bar",24},
+    {23,"cj_pint_glass","cj_bar",24},
+    {24,"handcuffs01","police_things",24}
+};
+constexpr int PropStart=Count+2, AssetCount=PropStart+int(sizeof props/sizeof *props);
+original_world extra{};
+struct Assets {
+    dff_model mesh;
+    dff_geometry* body;
+    GLuint texture;
+    animstore::Clip *fire,*reload;
+} assets[AssetCount];
+int heldMesh(int t) {
+    if (mp_playing() && t==4) return Count;
+    if (mp_playing() && t==16) return Count+1;
+    for (int i=0;i<Count;i++) if (guns[i].type==t) return i;
+    return -1;
+}
+int job;
+int indexOf(int t) {
+    for (int i=0;i<Count;++i) if (guns[i].type==t) return i;
+    return -1;
+}
+struct Loadout {
+    scm::Inventory inv;
+    int rounds[Count];
+    // YOLO alternates outside the single SCM slot. Zero means absent,
+    // one means owned with an empty reserve and magazine.
+    int parked[Count];
+} active,backup;
+struct Drop { float x,y,z; int type,count,life; } drops[16];
+int cooldown,loading,duration,hold;
+constexpr int HoldTicks=27;
+bool yolo,sight,freeAim,sprinting;
+// CWeaponInfo::LoadWeaponData, columns O/P/R and Z (hex flags).
+struct Mobility {
+    float speed;
+    unsigned threshold,flags;
+};
+Mobility mobility[Count][4];
+void loadMobility(original_world& world) {
+    memset(mobility,0,sizeof mobility);
+    char path[PATH_MAX];
+    if (!gamefiles_resolve(&world.files,"data/weapon.dat",path)) return;
+    FILE* file=fopen(path,"rb");
+    if (!file) return;
+    char line[512];
+    while (fgets(line,sizeof line,file)) {
+        int model,level;
+        Mobility m{};
+        if (sscanf(line," $ %*s %*s %*s %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %d %u %*s %f %*s %*s %*s %*s %*s %*s %*s %x",
+                   &model,&level,&m.threshold,&m.speed,&m.flags)!=5 ||
+            unsigned(level)>=4 || !(m.speed>0 && m.speed<=4)) continue;
+        int type=model==372 ? 32 : model==362 ? 38 :
+                 model>=355 && model<=358 ? model-325 :
+                 model>=346 && model<=353 ? model-324 : -1;
+        for (int i=0;i<Count;i++) if (guns[i].type==type) mobility[i][level]=m;
+    }
+    fclose(file);
+}
+float aimYaw,aimPitch,raise;
+int meleeTarget;
+bool vehicleAim;
+float cameraEye[3];
+int selected() { return indexOf(vehicleAim ? active.inv.at(4) : active.inv.selected); }
+int clipSize(int i) {
+    return guns[i].capacity*((!vehicleAim && twin(guns[i].type)) ? 2 : 1);
+}
+float muzzleHeight() { return vehicleAim ? .58f : player::isCrouching() ? .77f : 1.15f; }
+bool available() {
+    if (mp_playing()) return vehicleAim==pc_car::current().occupied && !player::isSwimming() &&
+        player::g.health>0 && !mp_typing() && !mp_modal() && !pc_vehicle_busy() && mp_game::controllable();
+    return !player::isSwimming() && !pc_police::detained && player::g.health>0 &&
+           (vehicleAim==pc_car::current().occupied) && !pc_vehicle_busy() && pc_scm::controlEnabled();
+}
+void sync() {
+    auto& p=player::g;
+    int i=selected();
+    p.weaponType=vehicleAim ? active.inv.at(4) : active.inv.selected;
+    p.weapon={};
+    if (i<0) {
+        if (mp_playing() && p.weaponType==16) p.weapon.total=active.inv.ammo(16);
+        return;
+    }
+    int total=active.inv.ammo(p.weaponType);
+    if (active.rounds[i]>clipSize(i)) active.rounds[i]=clipSize(i);
+    if (active.rounds[i]>total) active.rounds[i]=total;
+    p.weapon={nullptr,nullptr,active.rounds[i],total};
+}
+// CAEWeaponAudioEntity::PlayMiniGunFireSounds uses continuous stereo
+// samples. Keep their lifetime separate from one-shot gunfire.
+constexpr int MiniEvent=3800;
+float miniTime;
+void stopMini() {
+    if (miniTime>0) aesound::cancelEvent(MiniEvent,aesound::OWNER_WEAPON);
+    miniTime=0;
+}
+void miniFire() {
+    miniTime=.09f;
+    if (aesound::playing(MiniEvent,aesound::OWNER_WEAPON)) return;
+    for (int side=0;side<2;side++) {
+        aesound::Params sound{};
+        sound.owner=aesound::OWNER_WEAPON;
+        sound.event=MiniEvent;
+        sound.bank=ae::BANK_GENRL_WEAPONS;
+        sound.id=11+side;
+        sound.x=side ? 1.f : -1.f;
+        sound.volume=-6.f;
+        sound.flags=aesound::SOUND_FRONT_END|aesound::SOUND_FORCED_FRONT;
+        aesound::play(sound);
+    }
+}
+void equip() {
+    stopMini();
+    meleeTarget=0;
+    raise=0;
+    cooldown=loading=duration=hold=0;
+    sight=freeAim=sprinting=false;
+    sync();
+    if (selected()>=0 && audio::enabled()) aeweapon::prepare(player::g.weaponType);
+}
+void grantAll() {
+    for (int i=0;i<Count;i++) {
+        int t=guns[i].type;
+        if (active.inv.at(scm::Inventory::slot(t))) active.parked[i]=501;
+        else active.inv.give(t,500);
+        active.rounds[i]=guns[i].capacity;
+    }
+    active.inv.selected=22;
+}
+void reload() {
+    int i=selected();
+    if (i<0 || loading || active.rounds[i]>=clipSize(i) ||
+        active.rounds[i]>=active.inv.ammo(guns[i].type)) return;
+    duration=loading=guns[i].load/(pc_scm::rules().playerCombat.fastReload ? 2 : 1);
+    auto& p=player::g;
+    if (audio::enabled()) aeweapon::reload(guns[i].type,false,p.x,p.y,p.z+1);
+}
+void muzzlePoint(float (&out)[3]) {
+    const auto& p=player::g;
+    out[0]=p.x; out[1]=p.y; out[2]=p.z+muzzleHeight();
+    if (!vehicleAim) return;
+    const auto& car=pc_car::current();
+    float seat[3];
+    pc_car::seatPoint(pc_car::modelFor(car.type),mp_playing() ? mp_game::seat() : car.doorSeat,seat);
+    float c=cosf(car.heading),s=sinf(car.heading);
+    out[0]+=seat[0]*c-seat[1]*s;
+    out[1]+=seat[1]*c+seat[0]*s;
+    out[2]+=seat[2];
+}
+void lock(float& yaw,float& pitch,float range) {
+    float best=.96f,sy=sinf(yaw),cy=cosf(yaw),cp=cosf(pitch),sp=sinf(pitch);
+    float a[3]; muzzlePoint(a);
+    bool online=mp_playing();
+    for (int h=online ? 0 : 2;h<(online ? mp_game::capacity() : pc_police::Officer+pc_police::Capacity);h++) {
+        auto* s=online ? mp_game::actor(h) : pc_ped::lookup(h);
+        if (!s || s->health<=0 || s->motion==pc_ped::Seated || (s->rules&scm::EntityRules::NoTarget)) continue;
+        float x=s->x-a[0],y=s->y-a[1],z=s->z+(s->duck ? .65f : 1.f)-a[2],d=sqrtf(x*x+y*y+z*z);
+        if (d>range || d<.1f) continue;
+        float score=((x*sy+y*cy)*cp-z*sp)/d;
+        if (score<=best) continue;
+        col::Hit wall;
+        const float b[]={s->x,s->y,s->z+1};
+        if (col::castSegment(a,b,wall)) continue;
+        best=score;
+        yaw=atan2f(x,y);
+        pitch=atan2f(-z,hypotf(x,y));
+    }
+}
+// Ray against the same car body spheres used for road collisions.
+int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullptr,int shooter=1,int ownCar=0) {
+    if (!ownCar) ownCar=pc_scm::mountedCar(shooter);
+    float dx=sinf(yaw)*cosf(pitch),dy=cosf(yaw)*cosf(pitch),dz=-sinf(pitch);
+    const float b[]={a[0]+dx*range,a[1]+dy*range,a[2]+dz*range};
+    col::Hit wall;
+    if (col::castSegment(a,b,wall)) range*=wall.t;
+    int victim=0;
+    auto sphere=[&](float x,float y,float z,float r,int id) {
+        x-=a[0]; y-=a[1]; z-=a[2];
+        float t=x*dx+y*dy+z*dz;
+        float q=r*r-x*x-y*y-z*z+t*t;
+        if (t<=0 || q<0) return;
+        t=fmaxf(0,t-sqrtf(q));
+        if (t<range) { range=t; victim=id; }
+    };
+    if (mp_playing()) {
+        for (int i=0;i<mp_game::capacity();i++) {
+            auto* s=mp_game::actor(i);
+            if (!s || s->health<=0 || (vehicleAim && s->car==pc_car::selected+1)) continue;
+            for (int n=0;n<4;n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,i+1);
+        }
+        if (depth) *depth=range;
+        return victim;
+    }
+    if (shooter!=1 && !pc_car::current().occupied) {
+        const auto& p=player::g;
+        for (int n=0;n<4;n++) sphere(p.x,p.y,p.z+.31f+.4f*n,.32f,1);
+    }
+    for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
+        if (h==shooter) continue;
+        auto* s=pc_ped::lookup(h);
+        if (!s || s->health<=0 || s->motion==pc_ped::Seated) continue;
+        for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,h);
+    }
+    for (int i=0;i<pc_car::Capacity;i++) {
+        auto& c=pc_car::cars[i];
+        if (!c.exists || c.noCollision || i+1==ownCar || (shooter==1 && vehicleAim && c.occupied)) continue;
+        const auto& body=pc_car::modelFor(c.type).body;
+        float co=cosf(c.heading),si=sinf(c.heading);
+        for (unsigned j=0;j<body.count;j++) {
+            auto& v=body.spheres[j];
+            sphere(c.x+co*v.x-si*v.y,c.y+si*v.x+co*v.y,c.z+v.z,v.r,-i-1);
+        }
+    }
+    if (depth) *depth=range;
+    return victim;
+}
+void fire(const Gun& g,float yaw,float pitch) {
+    const auto& p=player::g;
+    if (audio::enabled()) {
+        if (g.type==38) miniFire();
+        else aeweapon::fire(g.type,p.x,p.y,p.z+1);
+    }
+    float muzzle[3]; muzzlePoint(muzzle);
+    if (freeAim) {
+        // The mouse points through the screen centre. Converge the muzzle
+        // on that surface, then trace again so cover can still block a shot.
+        float eye[3],depth;
+        aimEye(yaw,pitch,eye);
+        trace(eye,yaw,pitch,g.range+(vehicleAim ? 8.f : pc_weapon_zoom()>1.f ? 0.f : 3.f),&depth);
+        float x=eye[0]-muzzle[0]+depth*sinf(yaw)*cosf(pitch);
+        float y=eye[1]-muzzle[1]+depth*cosf(yaw)*cosf(pitch);
+        float z=eye[2]-muzzle[2]-depth*sinf(pitch);
+        if (x*sinf(yaw)+y*cosf(yaw)<=0) return;
+        yaw=atan2f(x,y);
+        pitch=atan2f(-z,hypotf(x,y));
+    }
+    if (mp_playing()) {
+        float depth;
+        int h=trace(muzzle,yaw,pitch,g.range,&depth);
+        float hit[]={muzzle[0]+depth*sinf(yaw)*cosf(pitch),
+                     muzzle[1]+depth*cosf(yaw)*cosf(pitch),muzzle[2]-depth*sinf(pitch)};
+        mp_game::fire(h-1,g.type,muzzle,hit);
+        return;
+    }
+    // CWeapon::FireInstantHit pellet counts. Trace before applying damage
+    // so a kill never lets the rest of the blast pass through the victim.
+    int hits[15]={},n=g.type==27 ? 4 : (g.type==25 || g.type==26) ? 15 : 1;
+    for (int k=0;k<n;k++) {
+        float angle=k*2.4f,r=.05f*sqrtf(float(k)/n);
+        hits[k]=trace(muzzle,yaw+r*cosf(angle),pitch+r*sinf(angle),g.range);
+    }
+    for (int k=0;k<n;k++) {
+        int h=hits[k],damage=g.damage;
+        if (!h) continue;
+        for (int j=k+1;j<n;j++) if (hits[j]==h) { hits[j]=0; damage+=g.damage; }
+        if (h>0) pc_ped::scriptHit(h,damage,pc_ped::actorType(h)>=7,g.type);
+        else {
+            auto& car=pc_car::cars[-h-1];
+            if (!car.health || !pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,true)) continue;
+            car.health=car.health>damage ? car.health-damage : 0;
+            car.playerDamage=true;
+            auto& log=pc_scm::runtime().damage;
+            log.record(scm::Parent::Car,-h,scm::Parent::Char,1);
+            log.setCause(scm::Parent::Car,-h,g.type);
+        }
+    }
+}
+}
+scm::Inventory* inventory(int h) {
+    if (h==1) return &active.inv;
+    auto* actor=pc_ped::scriptActor(h);
+    return actor ? &actor->weapons : nullptr;
+}
+int parkedAmmo(int h,int t) {
+    int i=indexOf(t);
+    return h==1 && i>=0 ? active.parked[i]-1 : -1;
+}
+// CPed::AttachPedToEntity / DettachPedFromEntity. Preserve the slot
+// displaced by the turret, including a parked YOLO gun and partial clip.
+void MountGear::equipFor(int h,int type,float limit) {
+    auto* inv=inventory(h);
+    if (!inv) return;
+    actor=h;
+    pitch=limit;
+    previous=inv->selected;
+    weapon=scm::Inventory::supported(type) ? type : 0;
+    if (weapon) {
+        slotType=inv->at(scm::Inventory::slot(weapon));
+        ammo=inv->ammo(slotType);
+        int i=indexOf(weapon);
+        if (h==1 && i>=0) {
+            rounds=active.rounds[i];
+            parked=active.parked[i];
+            active.parked[i]=0;
+        }
+        inv->give(weapon,30000);
+    } else inv->selected=0;
+    changed(h,weapon,true);
+}
+void MountGear::restore() {
+    if (auto* inv=inventory(actor)) {
+        if (weapon) {
+            inv->remove(weapon);
+            if (slotType) {
+                inv->give(slotType,0);
+                inv->setAmmo(slotType,ammo);
+            }
+            const int i=indexOf(weapon);
+            if (actor==1 && i>=0) {
+                active.rounds[i]=rounds;
+                active.parked[i]=parked;
+            }
+        }
+        inv->selected=inv->has(previous) ? previous : 0;
+        changed(actor,inv->selected);
+    }
+    *this={};
+}
+void activate(int h,int t) {
+    if (h!=1 || !yolo || !scm::Inventory::supported(t)) return;
+    int old=active.inv.at(scm::Inventory::slot(t));
+    if (old==t) return;
+    int prev=indexOf(old),next=indexOf(t);
+    if (prev>=0) active.parked[prev]=active.inv.ammo(old)+1;
+    if (next>=0 && active.parked[next]) {
+        active.inv.give(t,active.parked[next]-1);
+        active.parked[next]=0;
+    }
+}
+void changed(int h,int t,bool replaced) {
+    if (h!=1) return;
+    int i=indexOf(t);
+    if (t==-1) active={};
+    if (i>=0) {
+        int total=active.inv.ammo(t);
+        if (replaced) active.rounds[i]=clipSize(i);
+        if (active.rounds[i]>total) active.rounds[i]=total;
+    }
+    if (player::g.weaponType!=(vehicleAim ? active.inv.at(4) : active.inv.selected)) equip();
+    else sync();
+}
+void setAmmo(int h,int t,int n) {
+    if (parkedAmmo(h,t)>=0) {
+        int i=indexOf(t);
+        n=n<0 ? 0 : n>65535 ? 65535 : n;
+        active.parked[i]=n+1;
+        if (active.rounds[i]>n) active.rounds[i]=n;
+    } else if (auto* inv=inventory(h)) {
+        inv->setAmmo(t,n);
+        changed(h,t);
+    }
+}
+void remove(int h,int t) {
+    if (auto* inv=inventory(h)) {
+        if (parkedAmmo(h,t)>=0) active.parked[indexOf(t)]=0;
+        inv->remove(t);
+        changed(h,t);
+    }
+}
+// Only fire after a wind-up and a clear line through the world, traffic
+// and other pedestrians. The SCM firing flag survives all substeps.
+int magazine(int type) {
+    int i=indexOf(type);
+    return i<0 ? 0 : guns[i].capacity;
+}
+bool shielded(float x,float y,float z,float tx,float ty,float tz,int car,int actor) {
+    const float a[]={x,y,z};
+    float dx=tx-x,dy=ty-y,dz=tz-z,d=hypotf(dx,dy);
+    return trace(a,atan2f(dx,dy),atan2f(-dz,d),hypotf(d,dz),nullptr,actor)==-car;
+}
+bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoot,int rate) {
+    int t=s.weapons.selected,i=indexOf(t);
+    if (i<0 || (shoot && !s.weapons.ammo(t))) return false;
+    const auto& gun=guns[i];
+    float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
+    if (d<.1f || d>gun.range) return false;
+    float yaw=atan2f(dx,dy);
+    const float a[]={s.x,s.y,s.z+(s.car ? .58f : s.duck ? .72f : 1.15f)};
+    float pitch=atan2f(a[2]-z,d);
+    pc_scm::limitMountedAim(h,yaw,pitch);
+    s.heading=-yaw;
+    int hit=trace(a,yaw,pitch,gun.range,nullptr,h,s.car);
+    // Never fire through a bystander, a wall or the wrong vehicle.
+    if (target && hit!=target) return false;
+    if (s.gunType!=t) {
+        s.gunType=t;
+        s.rounds=gun.capacity;
+        s.delay=36;
+    }
+    s.aiming=true;
+    s.speed=0;
+    if ((s.delay && --s.delay) || !shoot) return true;
+    if (!s.rounds) s.rounds=gun.capacity;
+    --s.rounds;
+    s.weapons.setAmmo(t,s.weapons.ammo(t)-1);
+    s.fired=true;
+    int pause=rate>0 ? 65-(rate>100 ? 100 : rate)*3/5 : 30;
+    if (t>=28 && t<=32 && s.rounds%3) pause=0;
+    s.delay=gun.interval+(s.rounds ? pause : gun.load);
+    if (audio::enabled()) aeweapon::fire(t,s.x,s.y,a[2]);
+    if (hit>0) pc_ped::scriptHit(hit,gun.damage,true,t,h);
+    else if (hit<0) {
+        auto& car=pc_car::cars[-hit-1];
+        if (car.health>0 && pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,false)) {
+            car.health=car.health>gun.damage ? car.health-gun.damage : 0;
+            car.playerDamage=false;
+            auto& log=pc_scm::runtime().damage;
+            log.record(scm::Parent::Car,-hit,scm::Parent::Char,h);
+            log.setCause(scm::Parent::Car,-hit,t);
+        }
+    }
+    return true;
+}
+bool engage(pc_ped::State& s,int h,float d,int victim) {
+    if (d<2.5f || d>20) return false;
+    if (victim==1) {
+        auto& p=player::g;
+        if (p.health<=0 || pc_vehicle_busy() || pc_car::current().occupied || player::isSwimming()) return false;
+        return shootAt(s,h,1,p.x,p.y,p.z+1,true);
+    }
+    auto* o=pc_ped::lookup(victim);
+    return o && o->health>0 && shootAt(s,h,victim,o->x,o->y,o->z+(o->duck ? .65f : 1.f),true);
+}
+int target() {
+    if (mp_playing() || !available()) return 0;
+    if (meleeTarget && selected()<0) {
+        const auto* actor=pc_ped::lookup(meleeTarget);
+        return actor && actor->health>0 ? meleeTarget : 0;
+    }
+    if (!sight || selected()<0) return 0;
+    auto& p=player::g;
+    float origin[]={p.x,p.y,p.z+muzzleHeight()};
+    if (freeAim) aimEye(aimYaw,aimPitch,origin);
+    int hit=trace(origin,aimYaw,aimPitch,guns[selected()].range+(freeAim && pc_weapon_zoom()==1.f ? (vehicleAim ? 8.f : 3.f) : 0.f));
+    if (hit>0 && (pc_ped::lookup(hit)->rules&scm::EntityRules::NoTarget)) return 0;
+    return hit;
+}
+void network(bool enter) {
+    static Loadout offline;
+    static bool savedYolo;
+    if (enter) {
+        offline=active;
+        savedYolo=yolo;
+        active={};
+        yolo=false;
+    } else {
+        active=offline;
+        yolo=savedYolo;
+    }
+    vehicleAim=false;
+    equip();
+}
+void reset(bool newGame) {
+    player::g.fired=false;
+    vehicleAim=false;
+    if (newGame) {
+        yolo=false;
+        for (auto& d:drops) d={};
+    }
+    active=backup={};
+    if (yolo) grantAll();
+    equip();
+}
+bool armed() { return selected()>=0 && available(); }
+bool driving() { return vehicleAim && available(); }
+void beginFrame(const pc_actions& input,float dt) {
+    if (vehicleAim && (!pc_car::current().occupied || pc_vehicle_busy() ||
+        !pc_scm::rules().controls.driveBy || !active.inv.at(4))) {
+        vehicleAim=false;
+        equip();
+    }
+    player::g.fired=false;
+    if (!input.aim || !available()) { sight=false; meleeTarget=0; }
+    for (int h=2;h<pc_police::Officer+pc_police::Capacity;++h)
+        if (auto* s=pc_ped::scriptActor(h)) s->fired=false;
+    if (miniTime>0) {
+        if (!input.attack || !available() || dt>=miniTime || !player::g.weapon.total) stopMini();
+        else miniTime-=dt;
+    }
+}
+extern "C" float pc_weapon_zoom() {
+    return !vehicleAim && sight && active.inv.selected==34 && armed() ? 3.f : 1.f;
+}
+float aimRate() {
+    int i=selected();
+    if (i<0) return 0;
+    auto& levels=mobility[i];
+    int tier=1;
+    if (mp_playing()) {
+        unsigned skill=onlineSkill(guns[i].type);
+        if (levels[2].speed && skill>=levels[2].threshold) tier=2;
+        else if (skill<levels[1].threshold) tier=0;
+    } else if (auto skill=pc_scm::rules().playerCombat.skill) tier=skill-1; // 081A
+    const auto& m=levels[tier].speed ? levels[tier] : levels[1];
+    if (!m.speed) return 1.f;
+    if (!(m.flags & (cooldown ? 0x20 : 0x10))) return 0;
+    // CTaskSimpleUseGun uses the default playback speed for bAimWithArm.
+    return (m.flags&2) ? 1.f : m.speed;
+}
+bool aiming() { return !rolling() && !sprinting && armed() && (sight || cooldown>0 || loading>0 || hold>0); }
+// CTaskSimpleUseGun::AimGun blends ordinary arm IK over 250 ms.
+float advanceAim(float weight,float seconds,bool aim,bool fired) {
+    if (fired) return 1.f;
+    return aim ? fminf(1.f,weight+4.f*seconds) : fmaxf(0.f,weight-6.f*seconds);
+}
+float aimBlend() { return !rolling() && armed() ? raise : 0.f; }
+float shotYaw() { return aimYaw; }
+float shotPitch() { return aimPitch; }
+int shotAge() { return hold ? HoldTicks-hold : -1; }
+bool reloading() { return loading>0; }
+const char* name() {
+    if (mp_playing() && !vehicleAim && active.inv.selected==4) return "KNIFE";
+    if (mp_playing() && !vehicleAim && active.inv.selected==16) return "GRENADE";
+    return selected()<0 ? "FISTS" : guns[selected()].label; }
+void aimEye(float yaw,float pitch,float eye[3]) {
+    const auto& p=player::g;
+    if (vehicleAim) { std::memcpy(eye,cameraEye,sizeof cameraEye); return; }
+    const float pivot[]={p.x,p.y,p.z+muzzleHeight()};
+    if (pc_scm::mountedCar() || pc_weapon_zoom()>1.f) { std::memcpy(eye,pivot,sizeof pivot); return; }
+    const float back=2.65f*cosf(pitch);
+    constexpr float shoulder=.95f;
+    const float goal[]={p.x-back*sinf(yaw)+shoulder*cosf(yaw),
+                        p.y-back*cosf(yaw)-shoulder*sinf(yaw),pivot[2]+2.65f*sinf(pitch)};
+    col::Hit hit;
+    float t=col::castSegment(pivot,goal,hit) ? fmaxf(.02f,hit.t-.065f) : 1.f;
+    for (int i=0;i<3;i++) eye[i]=pivot[i]+t*(goal[i]-pivot[i]);
+}
+float reticleOffset(const pc_world_view& view,float height,float* vertical) {
+    if (vertical) *vertical=0;
+    if (freeAim || pc_weapon_zoom()>1.f) return 0;
+    // Project the actual sight line from the displaced shoulder camera.
+    float distance=0;
+    float muzzle[3]; muzzlePoint(muzzle);
+    trace(muzzle,aimYaw,aimPitch,guns[selected()].range,&distance);
+    float x=muzzle[0]-view.x,y=muzzle[1]-view.y,z=muzzle[2]-view.z;
+    float s=sinf(view.yaw),c=cosf(view.yaw);
+    x+=distance*sinf(aimYaw)*cosf(aimPitch);
+    y+=distance*cosf(aimYaw)*cosf(aimPitch);
+    z-=distance*sinf(aimPitch);
+    float forward=x*s+y*c;
+    float depth=forward*cosf(view.pitch)-z*sinf(view.pitch);
+    float scale=height/(1.4f*fmaxf(.1f,depth));
+    if (vertical) *vertical=-(forward*sinf(view.pitch)+z*cosf(view.pitch))*scale;
+    return (x*c-y*s)*scale;
+}
+void drop(const pc_ped::State& s) {
+    int t=s.weapons.selected,n=s.weapons.ammo(t);
+    if (indexOf(t)<0 || !n) return;
+    Drop* dest=drops;
+    for (auto& d:drops) if (d.life<dest->life) dest=&d;
+    *dest={s.x,s.y,s.z,t,n,60*60};
+}
+void tick(const pc_actions& input,float& yaw,float& pitch) {
+    sight=false;
+    meleeTarget=0;
+    if (!available()) return;
+    auto& p=player::g;
+    if (!vehicleAim && !mp_playing()) for (auto& d:drops) if (d.life) {
+        if (!pc_scm::rules().playerCombat.persistDrops) --d.life;
+        if (fabsf(p.z-d.z)<1.4f && hypotf(p.x-d.x,p.y-d.y)<1.1f) {
+            pickup(d.type,d.count);
+            d.life=0;
+        }
+    }
+    int i=selected();
+    if (i<0) {
+        if (!mp_playing() && input.aim && !input.free_aim) meleeTarget=pc_ped::target(-yaw,5.f);
+        return;
+    }
+    auto& g=guns[i];
+    if (active.rounds[i]>clipSize(i)) sync();
+    // CTaskSimplePlayerOnFoot::ProcessPlayerWeapon. Keep the weapon
+    // clock running while sprinting, but cancel the sustained gun pose.
+    sprinting=!vehicleAim && input.sprint && !input.walk && (input.world_x || input.world_y);
+    if (sprinting || rolling()) hold=0;
+    sight=input.aim && !sprinting && !rolling();
+    freeAim=input.free_aim;
+    if (sight && !freeAim) lock(yaw,pitch,g.range);
+    if (!vehicleAim) pc_scm::limitMountedAim(1,yaw,pitch);
+    aimYaw=yaw; aimPitch=pitch;
+    if (cooldown) --cooldown;
+    if (hold) --hold;
+    raise=advanceAim(raise,1.f/60,aiming(),false);
+    if (loading) {
+        if (!--loading) {
+            active.rounds[i]=clipSize(i);
+            sync();
+            if (audio::enabled()) aeweapon::reload(g.type,true,p.x,p.y,p.z+1);
+        }
+        return;
+    }
+    if (cooldown || !active.inv.ammo(g.type)) return;
+    if (!active.rounds[i]) { reload(); return; }
+    if (rolling() || sprinting || !input.attack || (vehicleAim && !input.aim) || !pc_scm::rules().controls.fire) return;
+    cooldown=g.interval;
+    if (!vehicleAim) hold=HoldTicks;
+    raise=1;
+    --active.rounds[i];
+    active.inv.setAmmo(g.type,active.inv.ammo(g.type)-1);
+    sync();
+    p.fired=true;
+    fire(g,yaw,pitch);
+}
+
+// The street inventory keeps its selected slot while the driver uses
+// slot four. Advancing the same timer after release prevents rapid retries.
+void vehicleTick(const pc_world_view& view,const pc_actions& input,int steps) {
+    if (!pc_scm::rules().controls.driveBy || !active.inv.at(4) || !pc_car::current().health) return;
+    if (!vehicleAim) {
+        if (!input.aim || input.interact || (mp_playing() ? !mp_game::controllable() || mp_typing() || mp_modal() : !pc_scm::controlEnabled())) return;
+        vehicleAim=true;
+        equip();
+    }
+    pc_actions action=input;
+    if (input.interact) action.attack=action.aim=0;
+    cameraEye[0]=view.x; cameraEye[1]=view.y; cameraEye[2]=view.z;
+    for (int k=0;k<steps;++k) {
+        float yaw=view.yaw,pitch=view.pitch;
+        tick(action,yaw,pitch);
+    }
+}
+extern "C" int pc_weapon_yolo() { return yolo; }
+extern "C" void pc_weapon_toggle() {
+    if (mp_playing() || vehicleAim || pc_scm::mountedCar() || !available()) return;
+    if (!yolo) { backup=active; active={}; grantAll(); }
+    else active=backup;
+    yolo=!yolo;
+    equip();
+}
+extern "C" void pc_weapon_reload() { if (armed()) reload(); }
+extern "C" void pc_weapon_cycle(int dir) {
+    if (vehicleAim || pc_scm::mountedCar() || !available() || !pc_scm::rules().controls.cycle || !dir) return;
+    if (mp_playing()) {
+        int slot=scm::Inventory::slot(active.inv.selected);
+        for (int k=0;k<scm::Inventory::Slots;k++) {
+            slot=(slot+(dir>0 ? 1 : scm::Inventory::Slots-1))%scm::Inventory::Slots;
+            int t=active.inv.at(slot);
+            if (slot && heldMesh(t)<0) continue;
+            active.inv.selected=t;
+            equip();
+            break;
+        }
+        return;
+    }
+    int i=selected()+1;
+    for (int k=0;k<=Count;k++) {
+        i=(i+(dir>0 ? 1 : Count))%(Count+1);
+        int t=i ? guns[i-1].type : 0;
+        if (!active.inv.has(t) && parkedAmmo(1,t)<0) continue;
+        activate(1,t);
+        active.inv.selected=t;
+        equip();
+        break;
+    }
+}
+
+original_world& multiplayerAssets() { return extra; }
+bool loadStep(original_world& world) {
+    if (job==AssetCount) return true;
+    if (!job) loadMobility(world);
+    if (job==0 && gamefiles_init(&extra.files,world.files.root) &&
+        gamefiles_resolve(&extra.files,"SAMP/SAMP.img",extra.files.archives[0]))
+    {
+        original_world_load_archive(&extra,0);
+        // SAMP.img mixes uppercase DFF names and lowercase IDE names.
+        for (size_t i=0;i<extra.archive_count[0];i++)
+            for (char& ch:extra.archives[0][i].name)
+                if (ch>='A' && ch<='Z') ch+=32;
+    }
+    const Prop* prop=job>=PropStart ? &props[job-PropStart] : nullptr;
+    auto& source=prop && prop->action==24 ? extra : world;
+    if (&source==&extra && !extra.archives[0]) { ++job; return false; }
+    Gun g{};
+    if (prop) g.model=prop->model;
+    else if (job<Count) g=guns[job];
+    else g.model=job==Count ? "knifecur" : "grenade";
+    if (g.type==38 && audio::enabled()) {
+        aebank::find(ae::BANK_GENRL_WEAPONS,11);
+        aebank::find(ae::BANK_GENRL_WEAPONS,12);
+    } else if (g.type) aeweapon::prepare(g.type);
+    auto& a=assets[job++];
+    int block=g.block ? animstore::openArchive(g.block) : -1;
+    if (block>=0) {
+        a.fire=animstore::acquire(block,g.fire);
+        if (g.reload) a.reload=animstore::acquire(block,g.reload);
+    }
+    ide_object obj{};
+    std::strcpy(obj.name,g.model);
+    if (!original_world_load_mesh(&source,&obj,&a.mesh) || !a.mesh.geometry_count) {
+        fprintf(stderr,"Missing weapon model %s\n",g.model);
+        return false;
+    }
+    // The first atomic is usually gunflash, including on the shotgun.
+    for (unsigned j=0;j<a.mesh.atomic_count;j++) {
+        const auto& atom=a.mesh.atomics[j];
+        if (atom.frame>=a.mesh.frame_count || atom.geometry>=a.mesh.geometry_count) continue;
+        if (!strcmp(a.mesh.frames[atom.frame].name,"gunflash")) continue;
+        a.body=&a.mesh.geometries[atom.geometry];
+        break;
+    }
+    if (!a.body) return false;
+    auto& mesh=*a.body;
+    for (unsigned m=0;m<mesh.material_count;m++) {
+        uint8_t* pixels=nullptr;
+        uint16_t w,h;
+        const char* tex=mesh.materials[m].texture;
+        if (!*tex || !original_world_load_texture(&source,prop ? prop->txd : g.model,tex,&pixels,&w,&h)) continue;
+        glGenTextures(1,&a.texture);
+        glBindTexture(GL_TEXTURE_2D,a.texture);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        free(pixels);
+        break;
+    }
+    if (!a.texture || (g.fire && !a.fire) || (g.reload && !a.reload))
+        fprintf(stderr,"Incomplete weapon %s texture=%u fire=%d reload=%d\n",g.model,unsigned(a.texture),!!a.fire,!!a.reload);
+    return false;
+}
+void close() {
+    stopMini();
+    for (auto& a:assets) {
+        if (a.fire) animstore::release(a.fire);
+        if (a.reload) animstore::release(a.reload);
+        if (a.texture) glDeleteTextures(1,&a.texture);
+        dff_free_model(&a.mesh);
+        a={};
+    }
+    original_world_close(&extra);
+    job=0;
+}
+static void overlay(const anim::Skeleton& rig,anim::Local** poses,int count,int i,int loading,int cooldown,float weight) {
+    if (i<0) return;
+    auto& a=assets[i];
+    auto* clip=loading && a.reload ? a.reload : a.fire;
+    anim::Player playback{};
+    if (!clip || !anim::play(playback,&rig,animstore::entry(clip))) return;
+    // Only rotate torso and arms. Locomotion continues to own root and legs.
+    for (int j=0;j<rig.numBones;j++) {
+        int id=rig.nodes[j].boneId;
+        if (id<2 || id>=40) playback.nodeSeq[j]={};
+    }
+    int time=loading ? (duration-loading)*playback.duration/duration :
+             12+(cooldown ? guns[i].interval-cooldown : 0);
+    playback.time=time<playback.duration ? time : playback.duration;
+    anim::overlayRotations(&rig,playback,poses,count,lroundf(4096*weight));
+}
+void pose(const anim::Skeleton& rig,anim::Local** poses,int count) {
+    float weight=loading ? (aiming() ? 1.f : 0.f) : aimBlend();
+    if (weight>0) overlay(rig,poses,count,selected(),loading,cooldown,weight);
+}
+void npcPose(const pc_ped::State& s,const anim::Skeleton& rig,anim::Local* locals) {
+    const int i=indexOf(s.weapons.selected);
+    if (i>=0) overlay(rig,&locals,1,i,0,s.shotAge>=0 && s.shotAge<guns[i].interval ? guns[i].interval-s.shotAge : 0,mp_playing() ? s.aimBlend : 1.f);
+}
+static void draw(int i,const dff_geometry* geometry=nullptr) {
+    if (i<0 || !assets[i].body) return;
+    const auto& g=geometry ? *geometry : *assets[i].body;
+    if (!g.vertices || !g.triangles) return;
+    bool textured=g.uvs && assets[i].texture;
+    if (textured) {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D,assets[i].texture);
+        glColor4ub(255,255,255,255);
+    } else {
+        glDisable(GL_TEXTURE_2D);
+        glColor4ub(75,75,80,255);
+    }
+    glBegin(GL_TRIANGLES);
+    for (unsigned t=0;t<g.triangle_count;t++) {
+        const auto* id=g.triangles+4*t;
+        if (id[0]>=g.vertex_count || id[1]>=g.vertex_count || id[2]>=g.vertex_count) continue;
+        for (int j=0;j<3;++j) {
+            if (textured) glTexCoord2dv(g.uvs+2*id[j]);
+            glVertex3dv(g.vertices+3*id[j]);
+        }
+    }
+    glEnd();
+    glEnable(GL_TEXTURE_2D);
+}
+static const Prop* lookupProp(unsigned special) {
+    if (special==13) special=11;
+    for (auto& p:props) if (special==p.action) return &p;
+    return nullptr;
+}
+bool hasProp(unsigned special) {
+    auto* p=lookupProp(special);
+    return p && assets[PropStart+(p-props)].body;
+}
+static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=24) {
+    for (int j=0;j<rig.numBones;j++) if (rig.nodes[j].boneId==bone) {
+        double m[16]={};
+        m[15]=1;
+        for (int k=0;k<12;k++) m[k/3*4+k%3]=world[12*j+k]/4096.;
+        glPushMatrix();
+        glMultMatrixd(m);
+        if (bone==34 && i<Count) glRotatef(180,1,0,0);
+        if (i>=PropStart) {
+            switch (props[i-PropStart].action) {
+            case 2: // CTaskSimpleJetPack::RenderJetPack
+                glTranslatef(.1f,.08f,0);
+                glRotatef(90,0,1,0);
+                break;
+            case 11: break;
+            case 24: glTranslatef(.04f,0,0); break;
+            // 070A, right-hand bone space with the full hand rotation.
+            case 20: glTranslatef(.05f,.03f,-.30f); break;
+            case 22: glTranslatef(.05f,.03f,-.05f); break;
+            case 23: glTranslatef(.04f,.10f,-.02f); break;
+            }
+        }
+        if (i>=PropStart && props[i-PropStart].action==2) {
+            // Two separate nozzle frames and the pack on the root frame.
+            const auto& mesh=assets[i].mesh;
+            for (unsigned n=0;n<mesh.atomic_count;n++) {
+                const auto& atom=mesh.atomics[n];
+                if (atom.frame>=mesh.frame_count || atom.geometry>=mesh.geometry_count) continue;
+                const auto& f=mesh.frames[atom.frame];
+                glPushMatrix();
+                glTranslatef(f.pos[0],f.pos[1],f.pos[2]);
+                draw(i,&mesh.geometries[atom.geometry]);
+                glPopMatrix();
+            }
+        } else draw(i);
+        glPopMatrix();
+        break;
+    }
+}
+void drawProp(unsigned special,const anim::Skeleton& rig,const s32* world) {
+    if (auto* p=lookupProp(special)) drawHand(rig,world,PropStart+int(p-props),p->bone);
+}
+void hand(const anim::Skeleton& rig,const s32* world) {
+    if ((armed() || mp_playing()) && !pc_scm::rules().playerCombat.hideWeapon) {
+        int type=player::g.weaponType;
+        drawHand(rig,world,heldMesh(type));
+        if (!vehicleAim && twin(type)) drawHand(rig,world,heldMesh(type),34);
+    }
+}
+void npcHand(const pc_ped::State& s,const anim::Skeleton& rig,const s32* world) {
+    drawHand(rig,world,heldMesh(s.weapons.selected));
+    if (s.motion!=pc_ped::Seated && twin(s.weapons.selected,&s)) drawHand(rig,world,heldMesh(s.weapons.selected),34);
+}
+void drawGrenade() { draw(Count+1); }
+void drawDrops() {
+    if (mp_playing()) return;
+    for (auto& d:drops) if (d.life) {
+        glPushMatrix();
+        glTranslatef(d.x,d.z+.55f,-d.y);
+        glRotatef(d.life*2.f,0,1,0);
+        glRotatef(-90,1,0,0);
+        draw(indexOf(d.type));
+        glPopMatrix();
+    }
+}
+} // namespace pc_weapons

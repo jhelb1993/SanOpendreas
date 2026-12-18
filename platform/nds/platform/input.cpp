@@ -10,7 +10,7 @@ static_assert((u32)PRIMARY == KEY_A && (u32)SECONDARY == KEY_B && (u32)SCREEN ==
 	(u32)JUMP == KEY_X && (u32)INTERACT == KEY_Y && (u32)TOUCH == KEY_TOUCH);
 
 static State s;
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 static u32 s_fake, s_fakePrev;
 void debugHold(u32 keys) { s_fake = keys; }
 #endif
@@ -20,7 +20,7 @@ void poll() {
 	s.held = keysHeld();
 	s.down = keysDown();
 	s.up = keysUp();
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	s.held |= s_fake;
 	s.down |= s_fake & ~s_fakePrev;
 	s.up |= s_fakePrev & ~s_fake;

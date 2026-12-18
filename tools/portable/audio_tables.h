@@ -1,5 +1,5 @@
-#ifndef GTASADS_AUDIO_TABLES_H
-#define GTASADS_AUDIO_TABLES_H
+#ifndef SANOPENDREAS_AUDIO_TABLES_H
+#define SANOPENDREAS_AUDIO_TABLES_H
 
 #include <stddef.h>
 #include <stdint.h>

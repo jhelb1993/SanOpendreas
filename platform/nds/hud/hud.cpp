@@ -1,5 +1,5 @@
 #include "hud/hud.h"
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 void asmTest(int f);
 #endif
 
@@ -27,7 +27,7 @@ void asmTest(int f);
 #include "mem/mem.h"
 #include "platform/input.h"
 #include "platform/timing.h"
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 #include "audio/audiozones.h"
 #include "audio/aehardware.h"
 #include "audio/audioengine.h"
@@ -48,13 +48,13 @@ void asmTest(int f);
 #include "game/entryexits.h"
 #include "platform/save.h"
 #include "game/vehicle.h"
-#ifdef GTASADS_SCMSERVICETEST
+#ifdef SANOPENDREAS_SCMSERVICETEST
 namespace veh { void serviceTest(unsigned); }
 #endif
-#ifdef GTASADS_TRAFFICTEST
+#ifdef SANOPENDREAS_TRAFFICTEST
 namespace veh { void trafficTest(unsigned); }
 #endif
-#ifdef GTASADS_SCMTURFTEST
+#ifdef SANOPENDREAS_SCMTURFTEST
 namespace peds { int debugWave(); }
 #endif
 #include "game/vehiclemodel.h"
@@ -62,11 +62,11 @@ namespace peds { int debugWave(); }
 #include "render/renderer.h"
 #endif
 
-#ifdef GTASADS_AUDTEST
+#ifdef SANOPENDREAS_AUDTEST
 namespace aebank { void logCache(FILE* out); }
 #endif
 
-#if defined(GTASADS_HYDRAULICTEST) || defined(GTASADS_STUNTTEST) || defined(GTASADS_SCMTRAINTEST)
+#if defined(SANOPENDREAS_HYDRAULICTEST) || defined(SANOPENDREAS_STUNTTEST) || defined(SANOPENDREAS_SCMTRAINTEST)
 #include "game/vehicleint.h"
 #include "game/skidmarks.h"
 #endif
@@ -413,10 +413,10 @@ void logClear() {
 	s_logSeq++;
 }
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_COLTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_COLTEST)
 // Headless collision test (after the screenshot sequence): overlays on, run
 // north then east from the spawn with a held d-pad (walls must stop CJ),
-// drop him from 6 m (must land on the floor), log to gtasads_coltest.txt and
+// drop him from 6 m (must land on the floor), log to sanopendreas_coltest.txt and
 // capture shot6 / shot7 at the end of each run.
 static void colTest(int f) {
 	static FILE* out;
@@ -430,7 +430,7 @@ static void colTest(int f) {
 	if (f == 600) {
 		player::respawn();
 		player::debugSetView(0.0f, 0.42f);
-		out = fopen("fat:/gtasads_coltest.txt", "w");
+		out = fopen("fat:/sanopendreas_coltest.txt", "w");
 		pos("spawn");
 	}
 	if (f == 620 || f == 800) input::debugHold(KEY_UP);
@@ -440,8 +440,8 @@ static void colTest(int f) {
 	}
 	if (f > 620 && f <= 940 && f % 20 == 0) pos(f < 790 ? "north" : "east");
 	if (f == 770 || f == 940) input::debugHold(0);
-	if (f == 780) video::requestCapture("fat:/gtasads_shot6.dscr");
-	if (f == 950) video::requestCapture("fat:/gtasads_shot7.dscr");
+	if (f == 780) video::requestCapture("fat:/sanopendreas_shot6.dscr");
+	if (f == 950) video::requestCapture("fat:/sanopendreas_shot7.dscr");
 	if (f == 960) {
 		pos("drop");
 		player::g.z += 6.0f;
@@ -457,12 +457,12 @@ static void colTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_AUDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_AUDTEST)
 // Headless audio test (after the screenshot sequence): run, jump, punch,
 // rain + a lightning flash (thunder), M4 bursts, then a sandstorm (the
 // ambience stream). Writes the audio stats line per phase to
-// gtasads_audtest.txt and records the mixer output (both capture units) of
-// each phase to gtasads_aud_<phase>.wav (tools/audwav.mjs prints levels).
+// sanopendreas_audtest.txt and records the mixer output (both capture units) of
+// each phase to sanopendreas_aud_<phase>.wav (tools/audwav.mjs prints levels).
 static void audTest(int f) {
 	static FILE* out;
 	static char capPath[40];
@@ -474,7 +474,7 @@ static void audTest(int f) {
 	};
 	auto cap = [&](const char* what, float seconds) {
 		if (capPath[0] || !aehw::captureStart((uint32_t)(seconds * 16384.0f), 16384)) return;
-		snprintf(capPath, sizeof capPath, "fat:/gtasads_aud_%s.wav", what);
+		snprintf(capPath, sizeof capPath, "fat:/sanopendreas_aud_%s.wav", what);
 	};
 	if (capPath[0] && !aehw::captureBusy()) {
 		aehw::captureSave(capPath);
@@ -484,7 +484,7 @@ static void audTest(int f) {
 	if (f == 600) {
 		player::respawn();
 		player::debugSetView(0.0f, 0.42f);
-		out = fopen("fat:/gtasads_audtest.txt", "w");
+		out = fopen("fat:/sanopendreas_audtest.txt", "w");
 		log("spawn");
 	}
 	if (f == 605) cap("run", 2.5f);
@@ -526,11 +526,11 @@ static void audTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_VEHTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_VEHTEST)
 // Headless vehicle test (after the screenshot sequence): spawn a Greenwood
 // north of CJ (driver door facing him), Y to get in (go to door, open, getin,
 // close), drive west with a held d-pad up, brake, Y to get out, then set the
-// health under 250 (engine fire) until it blows up. gtasads_vehtest.txt gets
+// health under 250 (engine fire) until it blows up. sanopendreas_vehtest.txt gets
 // one line per 20 frames, shot6..shot10 the stages.
 static void vehTest(int f) {
 	static FILE* out;
@@ -561,15 +561,15 @@ static void vehTest(int f) {
 	if (f == 600) {
 		player::respawn();
 		player::debugSetView(0.0f, 0.42f);
-		out = fopen("fat:/gtasads_vehtest.txt", "w");
+		out = fopen("fat:/sanopendreas_vehtest.txt", "w");
 		id = veh::spawn(vehdata::findModel(492), player::g.x, player::g.y + 6.0f, player::g.z + 1.0f, 1.5708f, 0);
 		log("spawn");
 	}
 	if (f > 600 && f < 1900 && f % 20 == 0) log(f < 700 ? "park" : f < 900 ? "enter" : f < 1160 ? "drive" : f < 1420 ? "exit" : "fire");
-	if (f == 690) video::requestCapture("fat:/gtasads_shot6.dscr");
+	if (f == 690) video::requestCapture("fat:/sanopendreas_shot6.dscr");
 	if (f == 700) input::debugHold(KEY_Y);
 	if (f == 703) input::debugHold(0);
-	if (f == 760) video::requestCapture("fat:/gtasads_shot7.dscr");
+	if (f == 760) video::requestCapture("fat:/sanopendreas_shot7.dscr");
 	static int id2 = -1;
 	if (f == 905) {   // a second car across the road 30 m ahead: rammed at ~70 km/h
 		const veh::Vehicle* v = veh::get(id);
@@ -588,14 +588,14 @@ static void vehTest(int f) {
 		}
 	}
 	if (f == 910) input::debugHold(KEY_UP);
-	if (f == 990) video::requestCapture("fat:/gtasads_shot8.dscr");
+	if (f == 990) video::requestCapture("fat:/sanopendreas_shot8.dscr");
 	if (f == 1100) input::debugHold(KEY_DOWN);
 	if (f == 1160) input::debugHold(0);
 	if (f == 1180) input::debugHold(KEY_Y);
 	if (f == 1183) input::debugHold(0);
-	if (f == 1300) video::requestCapture("fat:/gtasads_shot9.dscr");
+	if (f == 1300) video::requestCapture("fat:/sanopendreas_shot9.dscr");
 	if (f == 1420) veh::setHealth(id, 249.0f);
-	if (f == 1585) video::requestCapture("fat:/gtasads_shot10.dscr");
+	if (f == 1585) video::requestCapture("fat:/sanopendreas_shot10.dscr");
 	if (f == 1910 && out) {
 		log("end");
 		for (int i = 0; i < LOG_LINES; i++) {
@@ -611,7 +611,7 @@ static void vehTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_VEHSPAWNTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_VEHSPAWNTEST)
 // Headless spawn regression: the debug-UI spawn in front of CJ for a car and
 // a bike, CJ facing 4 directions at the Grove spawn. Each run logs where it
 // was placed, then CJ gets in and drives 100 frames: `moved` must be > 0
@@ -637,7 +637,7 @@ static void vehSpawnTest(int f) {
 	const int model = run & 1 ? 522 : 492;
 	const veh::Vehicle* v = veh::get(id);
 	if (t == 0) {
-		if (!out) out = fopen("fat:/gtasads_vehspawn.txt", "w");
+		if (!out) out = fopen("fat:/sanopendreas_vehspawn.txt", "w");
 		veh::removeAll();
 		player::respawn();
 		player::g.heading = (run >> 1) * 1.5708f;
@@ -666,7 +666,7 @@ static void vehSpawnTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_PERFMENUTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_PERFMENUTEST)
 static void performanceMenuTest(int frame) {
 	static FILE* out;
 	if (frame == 18) {
@@ -696,14 +696,14 @@ static void performanceMenuTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_MENUAUDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_MENUAUDTEST)
 // Headless pause-menu test: opens the pause menu, scrolls the items (menu
-// beeps), records the mixer (gtasads_menu.wav) and the frame cost per 30
-// frames into gtasads_menutest.txt, closes it and walks on.
+// beeps), records the mixer (sanopendreas_menu.wav) and the frame cost per 30
+// frames into sanopendreas_menutest.txt, closes it and walks on.
 static void menuAudTest(int f) {
 	static FILE* out;
 	if (f == 1) cutscene::stop();
-	if (f == 600) out = fopen("fat:/gtasads_menutest.txt", "w");
+	if (f == 600) out = fopen("fat:/sanopendreas_menutest.txt", "w");
 	if (f == 610 || f == 1100) input::debugHold(KEY_START);
 	if (f == 612 || f == 1102) input::debugHold(0);
 	if (f == 660) aehw::captureStart(16384 * 3 / 2, 16384);
@@ -711,7 +711,7 @@ static void menuAudTest(int f) {
 		if (f == 670 + k * 14) input::debugHold(k & 4 ? KEY_UP : KEY_DOWN);
 		if (f == 672 + k * 14) input::debugHold(0);
 	}
-	if (f >= 860 && f < 1000 && !aehw::captureBusy()) aehw::captureSave("fat:/gtasads_menu.wav");
+	if (f >= 860 && f < 1000 && !aehw::captureBusy()) aehw::captureSave("fat:/sanopendreas_menu.wav");
 	if (out && f >= 600 && f <= 1300 && f % 30 == 0) {
 		char ab[320];
 		audio::statsLine(ab, sizeof ab);
@@ -725,13 +725,13 @@ static void menuAudTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_DBGUITEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_DBGUITEST)
 // Headless debug-console layout: every tab and CHTS category is shown for a
-// few frames and the console text is dumped to gtasads_dbgui.txt.
+// few frames and the console text is dumped to sanopendreas_dbgui.txt.
 static void dbguiTest(int f) {
 	static FILE* out;
 	if (f == 500) {
-		out = fopen("fat:/gtasads_dbgui.txt", "w");
+		out = fopen("fat:/sanopendreas_dbgui.txt", "w");
 		setScreen(Screen::DEBUG);
 	}
 	if (f < 500 || !out) return;
@@ -750,7 +750,7 @@ static void dbguiTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_BIKESTUNTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_BIKESTUNTTEST)
 static void bikeStuntTest(int f) {
 	static int id=-1;
 	static FILE* out;
@@ -802,7 +802,7 @@ static void bikeStuntTest(int f) {
 }
 #endif
 
-#ifdef GTASADS_STUNTTEST
+#ifdef SANOPENDREAS_STUNTTEST
 static void stuntTest(int f) {
 	static int id=-1,other=-1,checks;
 	static float z,peak;
@@ -884,7 +884,7 @@ static void stuntTest(int f) {
 }
 #endif
 
-#ifdef GTASADS_HYDRAULICTEST
+#ifdef SANOPENDREAS_HYDRAULICTEST
 static void hydraulicTest(int f) {
 	static int id=-1,checks;
 	static float z,peak;
@@ -935,7 +935,7 @@ static void hydraulicTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SKIDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SKIDTEST)
 static void skidTest(int f) {
 	static int id = -1;
 	static float turnSkid, turnSpeed;
@@ -957,7 +957,7 @@ static void skidTest(int f) {
 	if (f == 730) input::debugHold(KEY_UP);
 	if (f == 740) {
 		const veh::Vehicle* v = veh::get(id);
-		FILE* out = fopen("fat:/gtasads_skidtest.txt", "w");
+		FILE* out = fopen("fat:/sanopendreas_skidtest.txt", "w");
 		if (out) {
 			fprintf(out, "turn driving=%d speed=%.1f skid=%.2f\n", driving, turnSpeed, turnSkid);
 			fprintf(out, "straight driving=%d speed=%.1f skid=%.2f\n", player::vehicleId() == id,
@@ -968,13 +968,13 @@ static void skidTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_WORLDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_WORLDTEST)
 static void worldTest(int f) {
 	static FILE* out;
 	static void* pressure;
 	if (f == 1) cutscene::stop();
 	if (f == 600) {
-		out = fopen("fat:/gtasads_worldtest.txt", "w");
+		out = fopen("fat:/sanopendreas_worldtest.txt", "w");
 		player::g.x = -2150.0f; player::g.y = 550.0f; player::g.z = 34.5f;
 	}
 	if (f == 760) {
@@ -1012,14 +1012,14 @@ static void worldTest(int f) {
 		        peds::stats().live, veh::stats().traffic, peddata::stats().pathUs, peddata::stats().pathPeakUs,
 		        (unsigned long)peddata::stats().pathLoads);
 		if (f == 700 || f == 860 || f == 1020 || f == 1180)
-			video::requestCapture(f == 700 ? "fat:/gtasads_world_sf.dscr" : f == 860 ? "fat:/gtasads_world_lv.dscr" :
-			                      f == 1020 ? "fat:/gtasads_world_north.dscr" : "fat:/gtasads_world_country.dscr");
+			video::requestCapture(f == 700 ? "fat:/sanopendreas_world_sf.dscr" : f == 860 ? "fat:/sanopendreas_world_lv.dscr" :
+			                      f == 1020 ? "fat:/sanopendreas_world_north.dscr" : "fat:/sanopendreas_world_country.dscr");
 		if (f == 1180) { fprintf(out, "heapok=%d\n", mem::check()); fclose(out); out = nullptr; }
 	}
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_FLICKERTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_FLICKERTEST)
 static void flickerTest(int f) {
 	static FILE* out;
 	if (f == 1) {
@@ -1028,24 +1028,24 @@ static void flickerTest(int f) {
 		player::respawn();
 	}
 	if (f == 100) {
-		out = fopen("fat:/gtasads_flickertest.txt", "w");
+		out = fopen("fat:/sanopendreas_flickertest.txt", "w");
 		player::debugSetView(1.5708f, 0.15f);
 		input::debugHold(KEY_UP);
 	}
 	if (f == 800) input::debugHold(0);
-#ifdef GTASADS_GROVESHOT
+#ifdef SANOPENDREAS_GROVESHOT
 	if (f == 100) {
 		input::debugHold(0);
 		player::teleport(2495.0f, -1664.0f, 12.35f, 1.5708f);
 		player::debugSetView(1.5708f, 0.15f);
 	}
-	if (f == 180) video::requestCapture("fat:/gtasads_grove_west.dscr");
+	if (f == 180) video::requestCapture("fat:/sanopendreas_grove_west.dscr");
 	if (f == 210) {
 		player::teleport(2495.0f, -1664.0f, 12.35f, -1.5708f);
 		player::debugSetView(-1.5708f, 0.15f);
 	}
 	if (f > 210 && f <= 300) player::debugSetView(-1.5708f, 0.15f);
-	if (f == 290) video::requestCapture("fat:/gtasads_grove_east.dscr");
+	if (f == 290) video::requestCapture("fat:/sanopendreas_grove_east.dscr");
 	if (f == 300 && out) fflush(out);
 #endif
 	if (out) {
@@ -1074,13 +1074,13 @@ static void flickerTest(int f) {
 		if (f == 850) {
 			fclose(out);
 			out = nullptr;
-			video::requestCapture("fat:/gtasads_flickershot.dscr");
+			video::requestCapture("fat:/sanopendreas_flickershot.dscr");
 		}
 	}
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_DETAILTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_DETAILTEST)
 static void detailTest(int f) {
 	static FILE* out;
 	struct Sample {
@@ -1092,7 +1092,7 @@ static void detailTest(int f) {
 	static const char* const phases[] = { "all", "no-wires", "no-clutter", "no-both", "no-poles", "restored" };
 	if (f == 1) {
 		cutscene::stop();
-#ifdef GTASADS_DETAILTEST_SF
+#ifdef SANOPENDREAS_DETAILTEST_SF
 		player::teleport(-2730.0f, 85.0f, 24.0f, 0.0f);
 		player::debugSetView(0.0f, 0.15f);
 #else
@@ -1103,10 +1103,10 @@ static void detailTest(int f) {
 	}
 	if (f == 120) {
 		dbg::opts.worldWires = dbg::opts.worldClutter = dbg::opts.worldPoles = true;
-#ifdef GTASADS_DETAILTEST_SF
-		out = fopen("fat:/gtasads_detail_sf.txt", "w");
+#ifdef SANOPENDREAS_DETAILTEST_SF
+		out = fopen("fat:/sanopendreas_detail_sf.txt", "w");
 #else
-		out = fopen("fat:/gtasads_detailtest.txt", "w");
+		out = fopen("fat:/sanopendreas_detailtest.txt", "w");
 #endif
 	}
 	if (f == 270) dbg::opts.worldWires = false;
@@ -1149,12 +1149,12 @@ static void detailTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_COMBATTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_COMBATTEST)
 static void combatTest(int f) {
 	static FILE* out;
 	if (f == 1) cutscene::stop();
 	if (f == 110) {
-		out = fopen("fat:/gtasads_combattest.txt", "w");
+		out = fopen("fat:/sanopendreas_combattest.txt", "w");
 		player::giveAllWeapons();
 		// 1. Crouch & Combat Roll
 		player::giveWeapon(player::WEAPON_M4, 100);
@@ -1175,7 +1175,7 @@ static void combatTest(int f) {
 	}
 	if (f == 130) {
 		if (out) fprintf(out, "sniper: zoom=%d\n", player::isSniperZoom() ? 1 : 0);
-		video::requestCapture("fat:/gtasads_combat_sniper.dscr");
+		video::requestCapture("fat:/sanopendreas_combat_sniper.dscr");
 	}
 	if (f == 134) {
 		input::debugHold(0);
@@ -1190,7 +1190,7 @@ static void combatTest(int f) {
 	}
 	if (f == 150) {
 		if (out) fprintf(out, "rpgImpact: proj=%d blasts=%d\n", weaponmodel::activeProjectiles(), weaponmodel::activeExplosions());
-		video::requestCapture("fat:/gtasads_combat_rpg.dscr");
+		video::requestCapture("fat:/sanopendreas_combat_rpg.dscr");
 	}
 	if (f == 156) {
 		// 4. Parachute drop from +40m above Grove Street (direct Z lift so fall begins immediately)
@@ -1201,7 +1201,7 @@ static void combatTest(int f) {
 	if (f == 178) {
 		if (out) fprintf(out, "parachute: active=%d z=%.1f anim=%s spd=%.1f\n",
 		                 player::isParachuting() ? 1 : 0, player::g.z, cj::animName(), player::g.speed);
-		video::requestCapture("fat:/gtasads_combat_para.dscr");
+		video::requestCapture("fat:/sanopendreas_combat_para.dscr");
 		input::debugHold(0);
 	}
 	if (f == 184) {
@@ -1222,12 +1222,12 @@ static void combatTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_COREGAMEPLAYTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_COREGAMEPLAYTEST)
 static void coreGameplayTest(int f) {
 	static FILE* out;
 	if (f == 1) cutscene::stop();
 	if (f == 115) {
-		out = fopen("fat:/gtasads_coretest.txt", "w");
+		out = fopen("fat:/sanopendreas_coretest.txt", "w");
 		// 1. Test giveAllWeapons + clean cycling across all slots
 		player::giveAllWeapons();
 		if (out) fprintf(out, "giveAll: initType=%d loaded=%d\n", player::g.weaponType, weaponmodel::loadedWeapon());
@@ -1251,7 +1251,7 @@ static void coreGameplayTest(int f) {
 	if (f == 135) {
 		if (out) fprintf(out, "fire: type=%d loaded=%d tracers=%d\n",
 		                 player::g.weaponType, weaponmodel::loadedWeapon(), weaponmodel::activeTracers());
-		video::requestCapture("fat:/gtasads_core_gun.dscr");
+		video::requestCapture("fat:/sanopendreas_core_gun.dscr");
 	}
 	if (f == 138) {
 		input::debugHold(0);
@@ -1297,12 +1297,12 @@ static void coreGameplayTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SWIMSAVETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SWIMSAVETEST)
 static void swimSaveTest(int f) {
 	static FILE* out;
 	if (f == 1) cutscene::stop();
 	if (f == 130) {
-		out = fopen("fat:/gtasads_swimsavetest.txt", "w");
+		out = fopen("fat:/sanopendreas_swimsavetest.txt", "w");
 		// 1. Test Save/Load v3 round-trip
 		player::g.money = 12345;
 		player::g.armour = 75.0f;
@@ -1334,7 +1334,7 @@ static void swimSaveTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_AMMUTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_AMMUTEST)
 // Post-Ryder save. Enter Market through its exterior trigger and use the DS menu.
 static void ammuTest(int f) {
 	if (f==1) cutscene::stop();
@@ -1359,7 +1359,7 @@ static void ammuTest(int f) {
 		if (inside==245) player::teleport(286.149f,-41.5444f,1000.57f,0);
 	}
 	if (f%10==0) {
-		if (FILE* out=fopen("fat:/gtasads_ammu.txt",f==110 ? "w" : "a")) {
+		if (FILE* out=fopen("fat:/sanopendreas_ammu.txt",f==110 ? "w" : "a")) {
 			float x=0,y=0,z=0;
 			if (r.actor) scm_host::host().getCharPos(r.actor,x,y,z);
 			fprintf(out,"%d room=%d age=%d model=%d actor=%d menu=%d page=%d cash=%ld count=%d heap=%d pos=%.2f,%.2f,%.2f cam=%.2f,%.2f clerk=%.2f,%.2f,%.2f\n",
@@ -1372,7 +1372,7 @@ static void ammuTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_DININGTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_DININGTEST)
 // Post-Ryder QUICKTEST profile. Exercise exterior doors and normal menu controls.
 static void diningTest(int f) {
 	if (f==1) cutscene::stop();
@@ -1402,7 +1402,7 @@ static void diningTest(int f) {
 		}
 	}
 	if (f%20==10) {
-		if (FILE* out=fopen("fat:/gtasads_dining.txt",f==110 ? "w" : "a")) {
+		if (FILE* out=fopen("fat:/sanopendreas_dining.txt",f==110 ? "w" : "a")) {
 			const auto& g=player::g;
 			fprintf(out,"%d room=%d age=%d x=%.1f y=%.1f z=%.1f model=%d actor=%d menu=%d meals=%u cash=%ld hp=%d fat=%d hunger=%d heap=%d\n",
 			        f,world::area(),inside,g.x,g.y,g.z,r.model,r.actor,r.panel,unsigned(r.meals),long(g.money),
@@ -1414,7 +1414,7 @@ static void diningTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_GYMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_GYMTEST)
 // Isolated post-Ryder profile. Use the normal exterior door and Y input.
 static void gymTest(int f) {
 	if (f==1) cutscene::stop();
@@ -1427,7 +1427,7 @@ static void gymTest(int f) {
 		else input::debugHold(0);
 	}
 	if (f<100 || f>1500 || f%25) return;
-	if (FILE* out=fopen("fat:/gtasads_gym.txt",f==100 ? "w" : "a")) {
+	if (FILE* out=fopen("fat:/sanopendreas_gym.txt",f==100 ? "w" : "a")) {
 		const auto& g=player::g;
 		fprintf(out,"%d area=%d pos=%.1f,%.1f,%.1f %s %s muscle=%.1f stamina=%.1f learned=%u heap=%d models=%d,%d,%d,%d\n",
 		        f,world::area(),g.x,g.y,g.z,missions::title(),missions::instruction(),g.muscle,g.fitness.stamina,
@@ -1438,7 +1438,7 @@ static void gymTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_HOUSETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_HOUSETEST)
 static void houseTest(int frame) {
 	static int entered,press,arrival;
 	static bool waited;
@@ -1477,7 +1477,7 @@ static void houseTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_CAMPAIGNTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_CAMPAIGNTEST)
 // Isolated post-Smoke autosave. Exercise the normal marker, never force an IP.
 static void campaignTest(int f) {
 	if (f < 60 || f > 2200) return;
@@ -1489,7 +1489,7 @@ static void campaignTest(int f) {
 	auto& host = scm_host::host();
 	const int car = vm.globalInt(0x224);
 	if (last != state || f % 90 == 0) {
-		if (FILE* out = fopen("fat:/gtasads_campaign.txt", f == 60 ? "w" : "a")) {
+		if (FILE* out = fopen("fat:/sanopendreas_campaign.txt", f == 60 ? "w" : "a")) {
 			fprintf(out, "f=%d state=%d control=%d cash=%d respect=%u car=%d rider=%d threads=%u heap=%d unknown=%lu reloads=%d area=%d fade=%d xyz=%.1f,%.1f,%.1f %s\n",
 			        f, state, scm_host::controlOn(), player::g.money, player::g.missionRespect,
 			        host.doesCarExist(1), host.doesCharExist(100), vm.stats().activeThreads,
@@ -1528,7 +1528,7 @@ static void campaignTest(int f) {
 			const float x = hair ? 411.63f : 372.35f, z = hair ? 1000.8f : 1000.45f;
 			if (insideFrames == 20) player::teleport(hair ? 413.64f : 372.f, hair ? -19.94f : -120.1f, z, 0);
 			if (hair && (insideFrames==45 || insideFrames==60)) {
-				if (FILE* out=fopen("fat:/gtasads_campaign.txt","a")) {
+				if (FILE* out=fopen("fat:/sanopendreas_campaign.txt","a")) {
 					const auto& visit=vm.barber();
 					fprintf(out,"BARB state=%d frame=%d actor=%d served=%d cash=%d fade=%d control=%d heap=%d\n",
 					        state,insideFrames,visit.actor,visit.served,player::g.money,player::g.highFade,
@@ -1545,7 +1545,7 @@ static void campaignTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_RYDERTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_RYDERTEST)
 // Isolate mission startup from campaign progression in a clean QUICKTEST profile.
 static void ryderTest(int f) {
 	if (f == 1) cutscene::stop();
@@ -1566,7 +1566,7 @@ static void ryderTest(int f) {
 	}
 	const scm::Thread* t = tid >= 0 ? vm.thread(tid) : nullptr;
 	const int car = vm.globalInt(0x224), ped = vm.globalInt(0x210);
-	FILE* out = fopen("fat:/gtasads_ryder.txt", f == 100 ? "w" : "a");
+	FILE* out = fopen("fat:/sanopendreas_ryder.txt", f == 100 ? "w" : "a");
 	if (!out) return;
 	// Observe the passenger side before putting CJ in the driver seat.
 	if (f == 140) player::teleport(2475.8f, -1693.0f, 13.5f, 0.55f);
@@ -1593,7 +1593,7 @@ static void ryderTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLOADTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMLOADTEST)
 // Read-only fixtures in an isolated SD profile. Slot 8 duplicates the
 // autosave. Slot 7 has a different set of globals and house access.
 static void scmLoadTest(int f) {
@@ -1601,7 +1601,7 @@ static void scmLoadTest(int f) {
 	const int slot = f == 30 ? 0 : f == 60 ? 7 : 8;
 	const bool loaded = !slot || missions::loadSlot(slot);
 	const scm::Vm& vm = scm_host::vm();
-	FILE* out = fopen("fat:/gtasads_scmload.txt", f == 30 ? "w" : "a");
+	FILE* out = fopen("fat:/sanopendreas_scmload.txt", f == 30 ? "w" : "a");
 	if (!out) return;
 	fprintf(out, "slot=%d ok=%d passed=%u house=%d cash=%d pos=%.2f,%.2f,%.2f clock=%u:%02u "
 	             "globals=%ld,%ld,%ld threads=%u heap=%d\n",
@@ -1613,7 +1613,7 @@ static void scmLoadTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCAUSETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCAUSETEST)
 static void scmCauseTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	auto& h = scm_host::host();
@@ -1688,7 +1688,7 @@ static void scmCauseTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSEATSTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSEATSTEST)
 static void scmSeatsTest(int frame) {
 	auto& h=scm_host::host();
 	const auto& g=player::g;
@@ -1762,7 +1762,7 @@ static void scmSeatsTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMRCFXTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMRCFXTEST)
 static void scmRcFxTest(int frame) {
 	auto& h=scm_host::host();
 	const auto& g=player::g;
@@ -1790,7 +1790,7 @@ static void scmRcFxTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCOMBATTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCOMBATTEST)
 static void scmCombatTest(int frame) {
 	auto& h=scm_host::host();
 	static int actor, aimed, shots, expired, cleared, reused;
@@ -1826,7 +1826,7 @@ static void scmCombatTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSWIMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSWIMTEST)
 static void scmWaterTest(int f) {
 	using R=scm::EntityRules;
 	if (f==1) cutscene::stop();
@@ -1895,7 +1895,7 @@ static void scmWaterTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMRAILBOATTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMRAILBOATTEST)
 static void scmRailBoatTest(int frame) {
 	auto& h=scm_host::host();
 	static int t,b,coach,last,allowed,locked;
@@ -1938,7 +1938,7 @@ static void scmRailBoatTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPRESENTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPRESENTTEST)
 static void scmPresentationTest(int frame) {
 	auto& vm=scm_host::vm();
 	static int thermal,finish;
@@ -1984,7 +1984,7 @@ static void scmPresentationTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPURCHASETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPURCHASETEST)
 static void scmPurchaseTest(int frame) {
 	auto& vm=scm_host::vm();
 	auto& h=scm_host::host();
@@ -2021,7 +2021,7 @@ static void scmPurchaseTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPANELTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPANELTEST)
 static void scmPanelTest(int frame) {
 	auto& vm=scm_host::vm();
 	if (frame==1) cutscene::stop();
@@ -2079,7 +2079,7 @@ static void scmPanelTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCARRYTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCARRYTEST)
 static void scmCarryTest(int frame) {
 	auto& vm = scm_host::vm();
 	auto& h = scm_host::host();
@@ -2117,7 +2117,7 @@ static void scmCarryTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMHOISTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMHOISTTEST)
 static void scmHoistTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<30 || frame>600) return;
@@ -2216,7 +2216,7 @@ static void scmHoistTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPLANETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPLANETEST)
 static void scmPlaneTest(int f) {
 	using Order=scm::PlaneOrder;
 	if (f==1) cutscene::stop();
@@ -2295,7 +2295,7 @@ static void scmPlaneTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_POLICEFLIGHTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_POLICEFLIGHTTEST)
 static void policeFlightTest(int frame) {
 	// Keep the observation window relative to air support eligibility.
 	static int delay;
@@ -2413,7 +2413,7 @@ static void policeFlightTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMBEAMSTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMBEAMSTEST)
 static void scmBeamsTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<30 || frame>160) return;
@@ -2443,7 +2443,7 @@ static void scmBeamsTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLINKSTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMLINKSTEST)
 static void scmLinksTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<30 || frame>120) return;
@@ -2478,7 +2478,7 @@ static void scmLinksTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMWORKSHOPTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMWORKSHOPTEST)
 static void workshopTest(int frame) {
 	if (frame==1) { cutscene::stop(); dbg::opts.peds=false; }
 	if (frame<30) return;
@@ -2529,7 +2529,7 @@ static void workshopTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTUNINGTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTUNINGTEST)
 static void scmTuningTest(int frame) {
 	if (frame==1) { cutscene::stop(); dbg::opts.peds=false; }
 	if (frame<30 || frame>155) return;
@@ -2580,7 +2580,7 @@ static void scmTuningTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTRAFFICMODSTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTRAFFICMODSTEST)
 static void scmTrafficModsTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<30 || frame>120) return;
@@ -2623,7 +2623,7 @@ static void scmTrafficModsTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMWORLDOPSTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMWORLDOPSTEST)
 static void scmWorldOpsTest(int frame) {
 	auto& h=scm_host::host();
 	static int train, coach, heli;
@@ -2653,7 +2653,7 @@ static void scmWorldOpsTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTRAINTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTRAINTEST)
 static void scmTrainTest(int frame) {
 	auto& h=scm_host::host();
 	static int train,coach,last,checks;
@@ -2740,7 +2740,7 @@ static void scmTrainTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMFXTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMFXTEST)
 static void scmFxTest(int frame) {
 	auto& fx = scm_host::vm().effects;
 	static int fire, smoke, drawn, out;
@@ -2767,7 +2767,7 @@ static void scmFxTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMIPLTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMIPLTEST)
 static void scmIplTest(int frame) {
 	static int initial, added, deferred, removed;
 	auto& h = scm_host::host();
@@ -2798,7 +2798,7 @@ static void scmIplTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMEVENTTEST)
 static void scmEventTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	auto& e = scm_host::vm().events;
@@ -2867,7 +2867,7 @@ static void scmEventTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_GATETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_GATETEST)
 static void gateTest(int frame) {
 	auto& vm=scm_host::vm();
 	const auto& e=vm.events;
@@ -2902,7 +2902,7 @@ static void gateTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_FOODTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_FOODTEST)
 static void foodTest(int frame) {
 	auto& vm=scm_host::vm();
 	auto& host=scm_host::host();
@@ -2935,7 +2935,7 @@ static void foodTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_VENDINGTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_VENDINGTEST)
 static void vendingTest(int frame) {
 	auto& vm=scm_host::vm();
 	const auto& e=vm.events;
@@ -2962,7 +2962,7 @@ static void vendingTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPICKTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPICKTEST)
 static void scmPickTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	auto& pool = scm_host::host().pickups;
@@ -2990,7 +2990,7 @@ static void scmPickTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMRADTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMRADTEST)
 static void scmRadarTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	auto& h = scm_host::host();
@@ -3022,7 +3022,7 @@ static void scmRadarTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMMDLTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMMDLTEST)
 static void scmModelTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame != 35 && frame != 110) return;
@@ -3051,7 +3051,7 @@ static void scmModelTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMBATCHTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMBATCHTEST)
 static void scmBatchTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	auto& h = scm_host::host();
@@ -3110,7 +3110,7 @@ static void scmBatchTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMGENTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMGENTEST)
 static void scmGenTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 35 || frame > 180) return;
@@ -3149,7 +3149,7 @@ static void scmGenTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMRAILTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMRAILTEST)
 static void scmRailTest(int frame) {
 	auto& vm = scm_host::vm();
 	if (frame == 1) { cutscene::stop(); vm.setRandomTrains(false); }
@@ -3173,7 +3173,7 @@ static void scmRailTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && (defined(GTASADS_SCMHITTEST) || defined(GTASADS_SCMWATERTEST))
+#if defined(SANOPENDREAS_DEBUG) && (defined(SANOPENDREAS_SCMHITTEST) || defined(SANOPENDREAS_SCMWATERTEST))
 static void scmHitTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 35 || frame > 135) return;
@@ -3187,7 +3187,7 @@ static void scmHitTest(int frame) {
 		b = h.createCar(492, p.x - 4.f, p.y + 4.f, p.z + 1.f);
 		h.setCarHeading(a, 90);
 		h.setCarHeading(b, 90);
-#ifdef GTASADS_SCMWATERTEST
+#ifdef SANOPENDREAS_SCMWATERTEST
 		h.setCarRules(b, scm::EntityRules::Strong, scm::EntityRules::Strong);
 #endif
 	}
@@ -3197,13 +3197,13 @@ static void scmHitTest(int frame) {
 	}
 	if (frame == 120) h.deleteCar(b);
 	if (frame < 75 || frame % 5) return;
-#ifdef GTASADS_SCMWATERTEST
+#ifdef SANOPENDREAS_SCMWATERTEST
 	const char* path = "fat:/scmwater.txt";
 #else
 	const char* path = "fat:/scmhit.txt";
 #endif
 	if (auto* f = fopen(path, frame == 75 ? "w" : "a")) {
-#ifdef GTASADS_SCMWATERTEST
+#ifdef SANOPENDREAS_SCMWATERTEST
 		if (frame == 110) {
 			veh::Vehicle probe{};
 			probe.pos[0] = 3100;
@@ -3222,7 +3222,7 @@ static void scmHitTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSTUCKTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSTUCKTEST)
 static void scmStuckTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	static int car;
@@ -3254,7 +3254,7 @@ static void scmStuckTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMNPCSTATTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMNPCSTATTEST)
 static void scmNpcStatTest(int frame) {
 	if (frame==1) cutscene::stop();
 	static int actor,car;
@@ -3289,7 +3289,7 @@ static void scmNpcStatTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPOLICYTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPOLICYTEST)
 static void scmPolicyTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<40 || frame>720) return;
@@ -3361,7 +3361,7 @@ static void scmPolicyTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMESCORTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMESCORTTEST)
 static void scmEscortTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 30 || frame > 810) return;
@@ -3445,7 +3445,7 @@ static void scmEscortTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMROADTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMROADTEST)
 static void scmRoadTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 30 || frame > 150) return;
@@ -3479,7 +3479,7 @@ static void scmRoadTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMDUCKTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMDUCKTEST)
 static void scmDuckTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	static int actor, other;
@@ -3517,7 +3517,7 @@ static void scmDuckTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLOCKTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMLOCKTEST)
 static void scmLockTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	static int car, actor;
@@ -3562,7 +3562,7 @@ static void scmLockTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMDAMAGETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMDAMAGETEST)
 static void scmDamageTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	static int car;
@@ -3598,7 +3598,7 @@ static void scmDamageTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && (defined(GTASADS_SCMGARAGETEST) || defined(GTASADS_SCMTUNINGTEST))
+#if defined(SANOPENDREAS_DEBUG) && (defined(SANOPENDREAS_SCMGARAGETEST) || defined(SANOPENDREAS_SCMTUNINGTEST))
 static void scmGarageTest(int frame) {
 	if (frame == 1) { cutscene::stop(); dbg::opts.peds = false; }
 	if (frame < 30) return;
@@ -3690,7 +3690,7 @@ static void scmGarageTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMRESTARTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMRESTARTTEST)
 static void scmRestartTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 35) return;
@@ -3748,7 +3748,7 @@ static void scmRestartTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCTRLTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCTRLTEST)
 static void scmControlTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 40 || frame > 240) return;
@@ -3825,7 +3825,7 @@ static void scmControlTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMMOUNTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMMOUNTTEST)
 static void scmMountTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 30 || frame > 330) return;
@@ -3874,7 +3874,7 @@ static void scmMountTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMFALLTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMFALLTEST)
 static void scmFallTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 30 || frame > 420) return;
@@ -3961,7 +3961,7 @@ static void scmFallTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMACTIONTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMACTIONTEST)
 static void scmActionTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 30 || frame > 360) return;
@@ -4010,7 +4010,7 @@ static void scmActionTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPAIRTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPAIRTEST)
 static void scmPairTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<55 || frame>450) return;
@@ -4075,7 +4075,7 @@ static void scmPairTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSOCIALTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSOCIALTEST)
 static bool headPoseTest() {
 	const anim::Node nodes[] = {{-1, 0}, {0, 5}, {1, 8}, {0, 21}};
 	const anim::Skeleton skel{4, nodes, nullptr, nullptr, nullptr, nullptr};
@@ -4134,7 +4134,7 @@ static void scmSocialTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMDRIVEMODETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMDRIVEMODETEST)
 static void scmDriveModeTest(int f) {
 	if (f==1) cutscene::stop();
 	static int actor,car;
@@ -4169,7 +4169,7 @@ static void scmDriveModeTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_CHATTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_CHATTEST)
 // Compare the root, pelvis and both legs with the same idle frame before,
 // during and after the gesture. Also require real upper-body motion.
 static bool chatPoseTest(const anim::Skeleton* sk,const char* idle,const char* name) {
@@ -4222,7 +4222,7 @@ static void chatTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSCENETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSCENETEST)
 static void scmSceneTest(int f) {
 	if (f==155) player::teleport(2090,2405,10.82f,0,true);
 	if (f==255) {
@@ -4313,7 +4313,7 @@ static void scmSceneTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMFURNITURETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMFURNITURETEST)
 static void scmFurnitureTest(int f) {
 	if (f==1) cutscene::stop();
 	if (f==10) player::teleport(1726.6f,-1716.f,13.f,3.14159f);
@@ -4356,7 +4356,7 @@ static void scmFurnitureTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMFOLLOWTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMFOLLOWTEST)
 static void scmFollowTest(int f) {
 	if (f==1) cutscene::stop();
 	static int actor,leader,car;
@@ -4414,7 +4414,7 @@ static void scmFollowTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMWALKTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMWALKTEST)
 static void scmWalkTest(int f) {
 	if (f==1) cutscene::stop();
 	static int actor, car;
@@ -4458,7 +4458,7 @@ static void scmWalkTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTASKTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTASKTEST)
 static void scmTaskTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 30 || frame > 300) return;
@@ -4499,7 +4499,7 @@ static void scmTaskTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMDRIVETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMDRIVETEST)
 static void scmDriveTest(int f) {
 	if (f == 1) cutscene::stop();
 	static int actor, car;
@@ -4515,7 +4515,7 @@ static void scmDriveTest(int f) {
 		host.taskAnyMeans(actor, x - 24.f, y, player::g.z, 4, -1);
 		const int other = host.createChar(4, -1, x + 2.f, y, player::g.z);
 		host.taskEnterDriver(other, car, -1, true);
-		out = fopen("fat:/gtasads_scmdrive.txt", "w");
+		out = fopen("fat:/sanopendreas_scmdrive.txt", "w");
 		if (out) fprintf(out, "actor=%d car=%d duplicate=%d\n", actor, car, host.driverOf(car) == other);
 		host.deleteChar(other);
 	}
@@ -4544,7 +4544,7 @@ static void scmDriveTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCHATTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCHATTEST)
 static void scriptChatTest(int frame) {
 	auto& vm = scm_host::vm();
 	auto& host = scm_host::host();
@@ -4599,7 +4599,7 @@ static void scriptChatTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMMETERTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMMETERTEST)
 static void scriptMeterTest(int frame) {
 	auto& vm = scm_host::vm();
 	if (frame == 1) cutscene::stop();
@@ -4648,7 +4648,7 @@ static void scriptMeterTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMCAMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMCAMTEST)
 static void scriptCameraTest(int frame) {
 	auto& vm = scm_host::vm();
 	if (frame == 1) cutscene::stop();
@@ -4708,7 +4708,7 @@ static void scriptCameraTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPROPDAMAGETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPROPDAMAGETEST)
 static void scmPropDamageTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	static int first, second;
@@ -4748,7 +4748,7 @@ static void scmPropDamageTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMESCAPETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMESCAPETEST)
 static void scriptEscapeTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame<50 || frame>310) return;
@@ -4810,7 +4810,7 @@ static void scriptEscapeTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMNPCMOTIONTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMNPCMOTIONTEST)
 static void scriptNpcMotionTest(int frame) {
 	static int actor, car;
 	static bool pitch, blocked, busy, visible, contact;
@@ -4854,7 +4854,7 @@ static void scriptNpcMotionTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMLIFETIMETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMLIFETIMETEST)
 static void scriptLifetimeTest(int frame) {
 	if (frame==1) cutscene::stop();
 	if (frame!=75) return;
@@ -4885,7 +4885,7 @@ static void scriptLifetimeTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMOBJECTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMOBJECTTEST)
 static void scriptObjectTest(int frame) {
 	auto& host = scm_host::host();
 	static int h;
@@ -4937,7 +4937,7 @@ static void scriptObjectTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTRAFFICTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTRAFFICTEST)
 static void scriptTrafficTest(int frame) {
 	auto& vm = scm_host::vm();
 	auto& host = scm_host::host();
@@ -5019,7 +5019,7 @@ static void scriptTrafficTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMHUDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMHUDTEST)
 static void scriptHudTest(int frame) {
 	auto& vm = scm_host::vm();
 	static uint8_t code[256];
@@ -5077,7 +5077,7 @@ static void scriptHudTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_FREEZETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_FREEZETEST)
 static void freezeTest(int frame) {
 	if (frame == 1) cutscene::stop();
 	if (frame < 25 || frame >= 225) return;
@@ -5142,7 +5142,7 @@ static void freezeTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_CARRECTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_CARRECTEST)
 static void recordingTest(int frame) {
 	auto& host = scm_host::host();
 	static int car, start, cancelled;
@@ -5207,7 +5207,7 @@ static void recordingTest(int frame) {
 		host.deleteCar(car);
 	}
 	if (t != 45 && frame != 140) return;
-	if (FILE* out = fopen("fat:/gtasads_carrec.txt", "w")) {
+	if (FILE* out = fopen("fat:/sanopendreas_carrec.txt", "w")) {
 		fprintf(out, "queued=%d cancelled=%d start=%d\n", queued, stopped, start);
 		fprintf(out, "steering=%d pedals=%d pauseControls=%d\n", steering, pedals, pauseControls);
 		fprintf(out, "car=%d loaded=%d moved=%d paused=%d skipped=%d frozen=%d ended=%d looped=%d aiActive=%d released=%d stopped=%d heap=%d\n",
@@ -5217,7 +5217,7 @@ static void recordingTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_GROUPTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_GROUPTEST)
 static void groupTest(int frame) {
 	static int model = -1, ped = -1;
 	static bool blocked, joined;
@@ -5382,7 +5382,7 @@ static void groupTest(int frame) {
 		}
 	}
 	if (frame >= 610 && frame <= 1050 && frame % 30 == 10) {
-		if (FILE* f = fopen("fat:/gtasads_groupdoor.txt", frame == 610 ? "w" : "a")) {
+		if (FILE* f = fopen("fat:/sanopendreas_groupdoor.txt", frame == 610 ? "w" : "a")) {
 			fprintf(f, "frame=%d area=%d busy=%d inside=%d ped=%d xyz=%d,%d,%d\n", frame,
 			        world::area(), entryexits::busy(), insideFrames, peds::info(ped, info),
 			        (int)g.x, (int)g.y, (int)g.z);
@@ -5390,7 +5390,7 @@ static void groupTest(int frame) {
 		}
 	}
 	if (frame != (dismissAt ? dismissAt + 15 : 1050)) return;
-	if (FILE* out = fopen("fat:/gtasads_group.txt", "w")) {
+	if (FILE* out = fopen("fat:/sanopendreas_group.txt", "w")) {
 		fprintf(out, "gang18 defend=%d friendly=%d\n",defend,friendly);
 		fprintf(out, "areaChanged=%d entryCleared=%d linked=%d\n", areaChanged, entryCleared, linked);
 		fprintf(out, "indoors=%d returned=%d frame=%d\n", indoors, returned, frame);
@@ -5408,7 +5408,7 @@ static void groupTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMSTYLETEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMSTYLETEST)
 static void scmStyleTest(int frame) {
 	auto& host = scm_host::host();
 	static int actor;
@@ -5470,7 +5470,7 @@ static void scmStyleTest(int frame) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMTEST)
 static void scmTest(int f) {
 	if (f == 1) cutscene::stop();
 	static int actor;
@@ -5535,7 +5535,7 @@ static void scmTest(int f) {
 		running = host.animationCommand(1, 0x062E, nullptr, a.task) == 1;
 	}
 	if (f != 130) return;
-	FILE* out = fopen("fat:/gtasads_scmtest.txt", "w");
+	FILE* out = fopen("fat:/sanopendreas_scmtest.txt", "w");
 	if (!out) return;
 	scm::Vm& vm = scm_host::vm();
 	char sb[192];
@@ -5639,14 +5639,14 @@ static void scmTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_CUTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_CUTTEST)
 static void cutTest(int f) {
 	static FILE* out;
 	static int phase;
 	static int wait;
 	if (!cutscene::isOriginal()) return;
 	auto dump = [&](const char* label, const char* shot) {
-		if (!out) out = fopen("fat:/gtasads_cuttest.txt", "w");
+		if (!out) out = fopen("fat:/sanopendreas_cuttest.txt", "w");
 		if (out) {
 			const world::Stats& ws = world::stats();
 			const veh::Stats& vs = veh::stats();
@@ -5671,15 +5671,15 @@ static void cutTest(int f) {
 			cutscene::debugSeek(90);
 			phase = 1; wait = 0;
 		} else if (phase == 1 && ++wait == 15) {
-			dump("prolog1_jetbridge", "fat:/gtasads_cut0.dscr");
+			dump("prolog1_jetbridge", "fat:/sanopendreas_cut0.dscr");
 			cutscene::debugSeek(560);
 			phase = 2; wait = 0;
 		} else if (phase == 2 && ++wait == 45) {
-			dump("prolog1_baggage", "fat:/gtasads_cut1.dscr");
+			dump("prolog1_baggage", "fat:/sanopendreas_cut1.dscr");
 			cutscene::debugSeek(1180);
 			phase = 3; wait = 0;
 		} else if (phase == 3 && ++wait == 45) {
-			dump("prolog1_taxi", "fat:/gtasads_cut2.dscr");
+			dump("prolog1_taxi", "fat:/sanopendreas_cut2.dscr");
 			phase = 4; wait = 0;
 		} else if (phase == 4 && ++wait == 8) {
 			cutscene::debugSeek(cutscene::total());
@@ -5688,19 +5688,19 @@ static void cutTest(int f) {
 	} else {
 		if (phase < 6) {
 			if (++wait < 32) return;
-			dump("prolog3_street", "fat:/gtasads_cut_street.dscr");
+			dump("prolog3_street", "fat:/sanopendreas_cut_street.dscr");
 			cutscene::debugSeek(240);
 			phase = 6; wait = 0;
 		} else if (phase == 6 && ++wait == 45) {
-			dump("prolog3_arrival", "fat:/gtasads_cut3.dscr");
+			dump("prolog3_arrival", "fat:/sanopendreas_cut3.dscr");
 			cutscene::debugSeek(1500);
 			phase = 7; wait = 0;
 		} else if (phase == 7 && ++wait == 35) {
-			dump("prolog3_alley", "fat:/gtasads_cut4.dscr");
+			dump("prolog3_alley", "fat:/sanopendreas_cut4.dscr");
 			cutscene::debugSeek(2600);
 			phase = 8; wait = 0;
 		} else if (phase == 8 && ++wait == 35) {
-			dump("prolog3_closeup", "fat:/gtasads_cut5.dscr");
+			dump("prolog3_closeup", "fat:/sanopendreas_cut5.dscr");
 			if (out) { fclose(out); out = nullptr; }
 			phase = 9;
 		}
@@ -5708,7 +5708,7 @@ static void cutTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_STOMPTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_STOMPTEST)
 static void stompTest(int f) {
 	static int ped=-1, presses, last=-1, lastTime=-1, kicks;
 	static float initial, beforeKick[2];
@@ -5753,7 +5753,7 @@ static void stompTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_FISTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_FISTTEST)
 static void fistTest(int f) {
 	static int ped=-1;
 	if (f==1) cutscene::stop();
@@ -5798,11 +5798,11 @@ static void fistTest(int f) {
 }
 #endif
 
-#if defined(GTASADS_DEBUG) && defined(GTASADS_PEDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_PEDTEST)
 // Headless ped test (after the screenshot sequence): a ped placed 1 m in
 // front of CJ takes a punch combo (hit / knock-down / response), then CJ gets
 // a pistol and shoots a second one (death, the others flee). One line per 20
-// frames to gtasads_pedtest.txt (the nearest peds' task / health), shot6..8.
+// frames to sanopendreas_pedtest.txt (the nearest peds' task / health), shot6..8.
 static void pedTest(int f) {
 	static FILE* out;
 	static int a = -1, b = -1;
@@ -5829,7 +5829,7 @@ static void pedTest(int f) {
 	if (f == 600) {
 		player::respawn();
 		player::debugSetView(0.0f, 0.3f);
-		out = fopen("fat:/gtasads_pedtest.txt", "w");
+		out = fopen("fat:/sanopendreas_pedtest.txt", "w");
 		a = peds::spawnNear(player::g.x, player::g.y, player::g.z);
 		b = peds::spawnNear(player::g.x, player::g.y, player::g.z);
 		log("spawn");
@@ -5839,12 +5839,12 @@ static void pedTest(int f) {
 		peds::debugPlace(b, player::g.x + 2.0f, player::g.y + 7.0f, player::g.z, 3.1416f);
 	}
 	if (f > 600 && f < 1200 && (f % 20 == 0 || (f > 640 && f < 900 && f % 5 == 0))) log(f < 760 ? "punch" : f < 900 ? "after" : "shoot");
-	if (f == 640) video::requestCapture("fat:/gtasads_shot6.dscr");
+	if (f == 640) video::requestCapture("fat:/sanopendreas_shot6.dscr");
 	for (int k = 0; k < 3; k++) {
 		if (f == 650 + k * 22) input::debugHold(KEY_A);
 		if (f == 653 + k * 22) input::debugHold(0);
 	}
-	if (f == 700) video::requestCapture("fat:/gtasads_shot7.dscr");
+	if (f == 700) video::requestCapture("fat:/sanopendreas_shot7.dscr");
 	if (f == 900) {
 		player::giveWeapon(player::WEAPON_PISTOL, 50);
 		peds::Info in;
@@ -5853,7 +5853,7 @@ static void pedTest(int f) {
 	if (f >= 930 && f < 1060 && f % 16 == 0) input::debugHold(KEY_R | KEY_A);
 	if (f >= 930 && f < 1060 && f % 16 == 4) input::debugHold(KEY_R);
 	if (f == 1060) input::debugHold(0);
-	if (f == 1000) video::requestCapture("fat:/gtasads_shot8.dscr");
+	if (f == 1000) video::requestCapture("fat:/sanopendreas_shot8.dscr");
 	// escape: a ped goes for CJ, CJ sprints away; it must lose him and walk on
 	if (f == 1200) {
 		player::respawn();
@@ -5879,15 +5879,15 @@ static void pedTest(int f) {
 #endif
 
 void draw() {
-#if defined(GTASADS_DEBUG) && defined(GTASADS_DBGUITEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_DBGUITEST)
 	static int s_uiFrames;
 	if (s_gameActive) dbguiTest(++s_uiFrames);
 #endif
-#if defined(GTASADS_DEBUG) && defined(GTASADS_PERFMENUTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_PERFMENUTEST)
 	static int perfFrames;
 	if (s_gameActive || perfFrames) performanceMenuTest(++perfFrames);
 #endif
-#if defined(GTASADS_DEBUG) && defined(GTASADS_MENUAUDTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_MENUAUDTEST)
 	static int s_testFrames;   // counts menu frames too (the in-game hooks stop in the menu)
 	if (s_gameActive || FrontEndMenuManager.m_bMenuActive) menuAudTest(++s_testFrames);
 #endif
@@ -5902,12 +5902,12 @@ void draw() {
 		s_menuLast = false;
 		if (s_gameActive && chud::ready()) {
 			drawGameHud();
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 			// fat-backend smoke proof: after ~2s of game HUD, drop a marker on
 			// the SD so headless test runs can confirm the full path rendered
 			static int s_gameFrames;
 			++s_gameFrames;
-#ifdef GTASADS_PROPTEST
+#ifdef SANOPENDREAS_PROPTEST
 			{
 				const int f=s_gameFrames;
 				static unsigned checks;
@@ -6000,7 +6000,7 @@ void draw() {
 				}
 			}
 #endif
-#ifdef GTASADS_WASTEDTEST
+#ifdef SANOPENDREAS_WASTEDTEST
 			{
 				static FILE* out;
 				const int frame=s_gameFrames;
@@ -6028,7 +6028,7 @@ void draw() {
 				}
 			}
 #endif
-#ifdef GTASADS_SCMTURFTEST
+#ifdef SANOPENDREAS_SCMTURFTEST
 			{
 				static char label[9]{};
 				static int mask,peak,can,started,phases;
@@ -6060,46 +6060,46 @@ void draw() {
 				}
 			}
 #endif
-#ifdef GTASADS_GATETEST
+#ifdef SANOPENDREAS_GATETEST
 			gateTest(s_gameFrames);
 #endif
-#ifdef GTASADS_FOODTEST
+#ifdef SANOPENDREAS_FOODTEST
 			foodTest(s_gameFrames);
 #endif
-#ifdef GTASADS_VENDINGTEST
+#ifdef SANOPENDREAS_VENDINGTEST
 			vendingTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMCHATTEST
+#ifdef SANOPENDREAS_SCMCHATTEST
 			scriptChatTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMMETERTEST
+#ifdef SANOPENDREAS_SCMMETERTEST
 			scriptMeterTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMCAMTEST
+#ifdef SANOPENDREAS_SCMCAMTEST
 			scriptCameraTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPROPDAMAGETEST
+#ifdef SANOPENDREAS_SCMPROPDAMAGETEST
 			scmPropDamageTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMESCAPETEST
+#ifdef SANOPENDREAS_SCMESCAPETEST
 			scriptEscapeTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMNPCMOTIONTEST
+#ifdef SANOPENDREAS_SCMNPCMOTIONTEST
 			scriptNpcMotionTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMLIFETIMETEST
+#ifdef SANOPENDREAS_SCMLIFETIMETEST
 			scriptLifetimeTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMOBJECTTEST
+#ifdef SANOPENDREAS_SCMOBJECTTEST
 			scriptObjectTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMTRAFFICTEST
+#ifdef SANOPENDREAS_SCMTRAFFICTEST
 			scriptTrafficTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMHUDTEST
+#ifdef SANOPENDREAS_SCMHUDTEST
 			scriptHudTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMTEXTTEST
+#ifdef SANOPENDREAS_SCMTEXTTEST
 			if (s_gameFrames == 1) cutscene::stop();
 			if (s_gameFrames == 40) {
 				scm_host::vm().stopAllThreads();
@@ -6122,278 +6122,278 @@ void draw() {
 				}
 			}
 #endif
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 			asmTest(s_gameFrames);
 #endif
-#ifdef GTASADS_COLTEST
+#ifdef SANOPENDREAS_COLTEST
 			colTest(s_gameFrames);
 #endif
-#ifdef GTASADS_AUDTEST
+#ifdef SANOPENDREAS_AUDTEST
 			audTest(s_gameFrames);
 #endif
-#ifdef GTASADS_VEHTEST
+#ifdef SANOPENDREAS_VEHTEST
 			vehTest(s_gameFrames);
 #endif
-#ifdef GTASADS_VEHSPAWNTEST
+#ifdef SANOPENDREAS_VEHSPAWNTEST
 			vehSpawnTest(s_gameFrames);
 #endif
-#ifdef GTASADS_BIKESTUNTTEST
+#ifdef SANOPENDREAS_BIKESTUNTTEST
 			bikeStuntTest(s_gameFrames);
 #endif
-#ifdef GTASADS_STUNTTEST
+#ifdef SANOPENDREAS_STUNTTEST
 			stuntTest(s_gameFrames);
 #endif
-#ifdef GTASADS_HYDRAULICTEST
+#ifdef SANOPENDREAS_HYDRAULICTEST
 			hydraulicTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SKIDTEST
+#ifdef SANOPENDREAS_SKIDTEST
 			skidTest(s_gameFrames);
 #endif
-#ifdef GTASADS_WORLDTEST
+#ifdef SANOPENDREAS_WORLDTEST
 			worldTest(s_gameFrames);
 #endif
-#ifdef GTASADS_FLICKERTEST
+#ifdef SANOPENDREAS_FLICKERTEST
 			flickerTest(s_gameFrames);
 #endif
-#ifdef GTASADS_DETAILTEST
+#ifdef SANOPENDREAS_DETAILTEST
 			detailTest(s_gameFrames);
 #endif
-#ifdef GTASADS_STOMPTEST
+#ifdef SANOPENDREAS_STOMPTEST
 			stompTest(s_gameFrames);
 #endif
-#ifdef GTASADS_FISTTEST
+#ifdef SANOPENDREAS_FISTTEST
 			fistTest(s_gameFrames);
 #endif
-#ifdef GTASADS_PEDTEST
+#ifdef SANOPENDREAS_PEDTEST
 			pedTest(s_gameFrames);
 #endif
-#ifdef GTASADS_CUTTEST
+#ifdef SANOPENDREAS_CUTTEST
 			cutTest(s_gameFrames);
 #endif
-#ifdef GTASADS_AMMUTEST
+#ifdef SANOPENDREAS_AMMUTEST
 			ammuTest(s_gameFrames);
 #endif
-#ifdef GTASADS_DININGTEST
+#ifdef SANOPENDREAS_DININGTEST
 			diningTest(s_gameFrames);
 #endif
-#ifdef GTASADS_GYMTEST
+#ifdef SANOPENDREAS_GYMTEST
 			gymTest(s_gameFrames);
 #endif
-#ifdef GTASADS_HOUSETEST
+#ifdef SANOPENDREAS_HOUSETEST
 			houseTest(s_gameFrames);
 #endif
-#ifdef GTASADS_CAMPAIGNTEST
+#ifdef SANOPENDREAS_CAMPAIGNTEST
 			campaignTest(s_gameFrames);
 #endif
-#ifdef GTASADS_RYDERTEST
+#ifdef SANOPENDREAS_RYDERTEST
 			ryderTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMLOADTEST
+#ifdef SANOPENDREAS_SCMLOADTEST
 			scmLoadTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMCAUSETEST
+#ifdef SANOPENDREAS_SCMCAUSETEST
 			scmCauseTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSEATSTEST
+#ifdef SANOPENDREAS_SCMSEATSTEST
 			scmSeatsTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMRCFXTEST
+#ifdef SANOPENDREAS_SCMRCFXTEST
 			scmRcFxTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMCOMBATTEST
+#ifdef SANOPENDREAS_SCMCOMBATTEST
 			scmCombatTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSWIMTEST
+#ifdef SANOPENDREAS_SCMSWIMTEST
 			scmWaterTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMRAILBOATTEST
+#ifdef SANOPENDREAS_SCMRAILBOATTEST
 			scmRailBoatTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPRESENTTEST
+#ifdef SANOPENDREAS_SCMPRESENTTEST
 			scmPresentationTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPURCHASETEST
+#ifdef SANOPENDREAS_SCMPURCHASETEST
 			scmPurchaseTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPANELTEST
+#ifdef SANOPENDREAS_SCMPANELTEST
 			scmPanelTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMCARRYTEST
+#ifdef SANOPENDREAS_SCMCARRYTEST
 			scmCarryTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMHOISTTEST
+#ifdef SANOPENDREAS_SCMHOISTTEST
 			scmHoistTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPLANETEST
+#ifdef SANOPENDREAS_SCMPLANETEST
 			scmPlaneTest(s_gameFrames);
 #endif
-#ifdef GTASADS_POLICEFLIGHTTEST
+#ifdef SANOPENDREAS_POLICEFLIGHTTEST
 			policeFlightTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMBEAMSTEST
+#ifdef SANOPENDREAS_SCMBEAMSTEST
 			scmBeamsTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMLINKSTEST
+#ifdef SANOPENDREAS_SCMLINKSTEST
 			scmLinksTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSERVICETEST
+#ifdef SANOPENDREAS_SCMSERVICETEST
 			veh::serviceTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSEATTEST
+#ifdef SANOPENDREAS_SCMSEATTEST
 			if (s_gameFrames==1) cutscene::stop();
 			scm_host::seatTest(s_gameFrames);
 #endif
-#ifdef GTASADS_TRAFFICTEST
+#ifdef SANOPENDREAS_TRAFFICTEST
 			veh::trafficTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMWORKSHOPTEST
+#ifdef SANOPENDREAS_SCMWORKSHOPTEST
 			workshopTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMTUNINGTEST
+#ifdef SANOPENDREAS_SCMTUNINGTEST
 			scmTuningTest(s_gameFrames);
 			if (s_gameFrames>155) scmGarageTest(s_gameFrames-155);
 #endif
-#ifdef GTASADS_SCMTRAFFICMODSTEST
+#ifdef SANOPENDREAS_SCMTRAFFICMODSTEST
 			scmTrafficModsTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMWORLDOPSTEST
+#ifdef SANOPENDREAS_SCMWORLDOPSTEST
 			scmWorldOpsTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMTRAINTEST
+#ifdef SANOPENDREAS_SCMTRAINTEST
 			scmTrainTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMFXTEST
+#ifdef SANOPENDREAS_SCMFXTEST
 			scmFxTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMIPLTEST
+#ifdef SANOPENDREAS_SCMIPLTEST
 			scmIplTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMEVENTTEST
+#ifdef SANOPENDREAS_SCMEVENTTEST
 			scmEventTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPICKTEST
+#ifdef SANOPENDREAS_SCMPICKTEST
 			scmPickTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMRADTEST
+#ifdef SANOPENDREAS_SCMRADTEST
 			scmRadarTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMMDLTEST
+#ifdef SANOPENDREAS_SCMMDLTEST
 			scmModelTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMBATCHTEST
+#ifdef SANOPENDREAS_SCMBATCHTEST
 			scmBatchTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMGENTEST
+#ifdef SANOPENDREAS_SCMGENTEST
 			scmGenTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMRAILTEST
+#ifdef SANOPENDREAS_SCMRAILTEST
 			scmRailTest(s_gameFrames);
 #endif
-#if defined(GTASADS_SCMHITTEST) || defined(GTASADS_SCMWATERTEST)
+#if defined(SANOPENDREAS_SCMHITTEST) || defined(SANOPENDREAS_SCMWATERTEST)
 			scmHitTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSTUCKTEST
+#ifdef SANOPENDREAS_SCMSTUCKTEST
 			scmStuckTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMNPCSTATTEST
+#ifdef SANOPENDREAS_SCMNPCSTATTEST
 			scmNpcStatTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPOLICYTEST
+#ifdef SANOPENDREAS_SCMPOLICYTEST
 			scmPolicyTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMESCORTTEST
+#ifdef SANOPENDREAS_SCMESCORTTEST
 			scmEscortTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMROADTEST
+#ifdef SANOPENDREAS_SCMROADTEST
 			scmRoadTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMDUCKTEST
+#ifdef SANOPENDREAS_SCMDUCKTEST
 			scmDuckTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMLOCKTEST
+#ifdef SANOPENDREAS_SCMLOCKTEST
 			scmLockTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMDAMAGETEST
+#ifdef SANOPENDREAS_SCMDAMAGETEST
 			scmDamageTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMGARAGETEST
+#ifdef SANOPENDREAS_SCMGARAGETEST
 			scmGarageTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMRESTARTTEST
+#ifdef SANOPENDREAS_SCMRESTARTTEST
 			scmRestartTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMCTRLTEST
+#ifdef SANOPENDREAS_SCMCTRLTEST
 			scmControlTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMMOUNTTEST
+#ifdef SANOPENDREAS_SCMMOUNTTEST
 			scmMountTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMFALLTEST
+#ifdef SANOPENDREAS_SCMFALLTEST
 			scmFallTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMACTIONTEST
+#ifdef SANOPENDREAS_SCMACTIONTEST
 			scmActionTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMPAIRTEST
+#ifdef SANOPENDREAS_SCMPAIRTEST
 			scmPairTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSOCIALTEST
+#ifdef SANOPENDREAS_SCMSOCIALTEST
 			scmSocialTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMDRIVEMODETEST
+#ifdef SANOPENDREAS_SCMDRIVEMODETEST
 			scmDriveModeTest(s_gameFrames);
 #endif
-#ifdef GTASADS_CHATTEST
+#ifdef SANOPENDREAS_CHATTEST
 			chatTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSCENETEST
+#ifdef SANOPENDREAS_SCMSCENETEST
 			scmSceneTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMFURNITURETEST
+#ifdef SANOPENDREAS_SCMFURNITURETEST
 			scmFurnitureTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMFOLLOWTEST
+#ifdef SANOPENDREAS_SCMFOLLOWTEST
 			scmFollowTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMWALKTEST
+#ifdef SANOPENDREAS_SCMWALKTEST
 			scmWalkTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMTASKTEST
+#ifdef SANOPENDREAS_SCMTASKTEST
 			scmTaskTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMDRIVETEST
+#ifdef SANOPENDREAS_SCMDRIVETEST
 			scmDriveTest(s_gameFrames);
 #endif
-#ifdef GTASADS_FREEZETEST
+#ifdef SANOPENDREAS_FREEZETEST
 			freezeTest(s_gameFrames);
 #endif
-#ifdef GTASADS_CARRECTEST
+#ifdef SANOPENDREAS_CARRECTEST
 			recordingTest(s_gameFrames);
 #endif
-#ifdef GTASADS_GROUPTEST
+#ifdef SANOPENDREAS_GROUPTEST
 			groupTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMSTYLETEST
+#ifdef SANOPENDREAS_SCMSTYLETEST
 			scmStyleTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SCMTEST
+#ifdef SANOPENDREAS_SCMTEST
 			scmTest(s_gameFrames);
 #endif
-#ifdef GTASADS_SWIMSAVETEST
+#ifdef SANOPENDREAS_SWIMSAVETEST
 			swimSaveTest(s_gameFrames);
 #endif
-#ifdef GTASADS_COREGAMEPLAYTEST
+#ifdef SANOPENDREAS_COREGAMEPLAYTEST
 			coreGameplayTest(s_gameFrames);
 #endif
-#ifdef GTASADS_COMBATTEST
+#ifdef SANOPENDREAS_COMBATTEST
 			combatTest(s_gameFrames);
 #endif
 			// headless screenshots (tools/dsshot.mjs): one per compass direction
 			// (shot0 at the marker frame, then turn, give streaming 60 frames,
 			// capture), a bird's eye view (shot4), then a teleport 150 m west to
-			// exercise sector streaming + eviction (shot5, gtasads_hudok2.txt)
-#if defined(GTASADS_SCREENSHOTTEST) || defined(GTASADS_COLTEST) || defined(GTASADS_VEHTEST) || \
-    defined(GTASADS_PEDTEST) || defined(GTASADS_WORLDTEST)
+			// exercise sector streaming + eviction (shot5, sanopendreas_hudok2.txt)
+#if defined(SANOPENDREAS_SCREENSHOTTEST) || defined(SANOPENDREAS_COLTEST) || defined(SANOPENDREAS_VEHTEST) || \
+    defined(SANOPENDREAS_PEDTEST) || defined(SANOPENDREAS_WORLDTEST)
 			static const float k_yaw[6] = { 0.0f, 1.5708f, 3.1416f, -1.5708f, 0.0f, 3.1416f };
 			for (int k = 0; k < 6; k++) {
 				const int at = 120 + k * 90;
@@ -6405,7 +6405,7 @@ void draw() {
 				if (k && s_gameFrames == at - 60) player::debugSetView(k_yaw[k], k == 4 ? 1.2f : 0.15f);
 				if (s_gameFrames == at) {
 					char path[40];
-					snprintf(path, sizeof path, "fat:/gtasads_shot%d.dscr", k);
+					snprintf(path, sizeof path, "fat:/sanopendreas_shot%d.dscr", k);
 					video::requestCapture(path);
 				}
 			}
@@ -6449,12 +6449,12 @@ void draw() {
 				scm_host::statsLine(sb, sizeof sb);
 				fprintf(f, "%s\n", sb);
 			};
-#if defined(GTASADS_SCREENSHOTTEST) || defined(GTASADS_COLTEST) || defined(GTASADS_VEHTEST) || \
-    defined(GTASADS_PEDTEST) || defined(GTASADS_WORLDTEST)
+#if defined(SANOPENDREAS_SCREENSHOTTEST) || defined(SANOPENDREAS_COLTEST) || defined(SANOPENDREAS_VEHTEST) || \
+    defined(SANOPENDREAS_PEDTEST) || defined(SANOPENDREAS_WORLDTEST)
 			if (s_gameFrames == 120 + 5 * 90 + 2) {
 				char mb[128];
 				mem::summary(mb, sizeof mb);
-				FILE* f = fopen("fat:/gtasads_hudok2.txt", "w");
+				FILE* f = fopen("fat:/sanopendreas_hudok2.txt", "w");
 				if (f) {
 					fprintf(f, "%s fps=%lu cpu=%luus heapok=%d\n", mb, timing::fps(), timing::frameUs(), (int)mem::check());
 					worldLine(f);
@@ -6466,7 +6466,7 @@ void draw() {
 				char buf[160], mb[128];
 				chud::stats(buf, sizeof buf);
 				mem::summary(mb, sizeof mb);
-				FILE* f = fopen("fat:/gtasads_hudok.txt", "w");
+				FILE* f = fopen("fat:/sanopendreas_hudok.txt", "w");
 				if (f) {
 					fprintf(f, "%s\n%s fps=%lu cpu=%luus (3d %lu sim %lu hud %lu player %lu audio %lu) heapok=%d\n", buf, mb, timing::fps(),
 					        timing::frameUs(), timing::sectionUs(timing::SEC_3D), timing::sectionUs(timing::SEC_SIM),
@@ -6506,7 +6506,7 @@ void draw() {
 void present() {
 	if (s_screen != Screen::GAME) return;
 	subfb::present();
-#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+#if defined(SANOPENDREAS_ASMTEST) && defined(SANOPENDREAS_RADAR_BG2)
 	radar::presentAffine();
 #endif
 }

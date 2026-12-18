@@ -1,0 +1,122 @@
+# PS Vita free roam
+
+Use GTA San Andreas PC 1.0 data for both world conversion and staging.
+Regenerate world.vw and stage a fresh game directory after changing versions.
+
+The Vita build uses the Linux gameplay sources listed in
+`platform/pc/sources.mk`. The shared SCM VM starts the PC port's PCDRIVE
+script at Grove Street. Story missions, saving and interiors are still
+outside the PC free-roam implementation. The Vita uses a 960×544 display,
+the PC Low-End population limits and a separate streamed world pack.
+
+## Build and install
+
+From the repository root, use VitaSDK (default `/usr/local/vitasdk`, override
+with `VITASDK`), vitaGL, vitaShaRK, SceShaccCgExt, taiHEN stubs, SDL2, zlib
+and math-neon. Use a local PC installation under `game/`. The host converter
+uses a C compiler, zlib and the PC Low-End cache.
+
+```sh
+make -j4 vita
+make -j4 vita-assets PC_SOURCE=game
+sh platform/vita/stage.sh game build/vita/game
+```
+
+1. Install `build/vita/sanopendreas.vpk` (GTASD0001). The shader compiler must
+   be available separately at `ur0:/data/libshacccg.suprx`.
+2. Copy `build/vita/world.vw` to `ux0:/data/sanopendreas/world.vw`. Regenerate
+   the pack when upgrading to VW3 for the multiplayer model catalog.
+3. Copy the staged directory to `ux0:/data/sanopendreas/game/`. Keep the local
+   data private. The VPK contains only the executable and its SFO.
+
+On Linux with Vita3K, the default ux0 path here is
+`~/.local/share/Vita3K/Vita3K/ux0`. To skip the duplicate 1.2 GiB copy,
+run the staging script with a fresh destination under that directory
+and append `--link` on the same filesystem. This mode uses hard links.
+Treat both trees as read-only. Changes to a linked file affect both names.
+The staging script expects the same path casing as the local installation.
+
+An invalid or absent world index selects the procedural street. With a
+valid pack but missing gameplay data the free camera remains available.
+Check the log for the loading stage and the result of each job.
+
+## Startup
+
+Use the D-pad to navigate, Cross to confirm or skip and Circle to go back.
+Start Game offers Story Mode (regular free roam) and YOLO Mode
+(armed free roam). Quit Game exits. Update the staged game directory
+alongside the executable. The intro and menu use `movies/Logo.mpg`,
+`models/txd/LOADSCS.txd` and `models/fronten2.txd`.
+
+## Controls
+
+Hold L on foot to lock on to a visible target in the aim cone.
+
+| Input | Action |
+|---|---|
+| Left stick | Move, swim, steer, accelerate or reverse using digital directions |
+| Right stick | Rotate camera |
+| Cross | Sprint, swim faster or accelerate |
+| Square | Jump or handbrake |
+| Triangle | Enter or exit a nearby vehicle |
+| L | Target on foot or aim an SMG while driving |
+| Circle or R | Punch, fire or brake and reverse. Hold L while driving to fire an SMG |
+| D-pad left / right | Cycle weapons on foot, horn in a vehicle (left), walk (right) |
+| D-pad up on foot | Reload |
+| Circle or R while paused on foot | Toggle the offline YOLO loadout |
+| D-pad up / down | Pitch an airborne vehicle |
+| Start | Pause or resume |
+| D-pad while paused | Up/down change effects volume, left/right select 160, 200 or 240 m view distance |
+| Square while paused | Toggle sound effects |
+| Select | Switch camera offline or open chat online |
+| Start + Select | Exit |
+
+Free camera uses L/R for height, Cross for speed and Triangle to reset.
+Pause settings apply for the current session.
+
+## Verification
+
+Run `make -j4 vita-test` on Linux with a C++17 compiler, SDL2 development
+files, offscreen OpenGL and unzip. It checks the VPK, fallback scene,
+camera and pause. After conversion, `make -j4 vita-world-test` checks
+Grove Street, San Fierro, Las Venturas and the return to Grove Street.
+It also moves the camera across Los Santos, checks texture mappings and
+the 40 MiB world texture budget each frame, and reopens the world pack.
+These tests use a fixed preview counter. They do not measure Vita FPS.
+
+To exercise the shared gameplay against the staged data, build
+`make -j4 -f platform/pc/Makefile build/linux/pc_walk_test` and run
+`SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 build/linux/pc_walk_test build/vita/game`.
+For an installed Vita3K build, run `vita3k --frontend sdl -r GTASD0001`.
+
+## Multiplayer
+
+During gameplay press Start, then Triangle. Use the D-pad to select a row.
+Cross edits a field or activates **Check server**. In the editor, Left/Right
+move the cursor, Up/Down change a character, Square deletes, Cross accepts
+and Circle cancels. Circle closes the panel and returns to pause. Press
+Start again to resume. Settings live at `ux0:data/sanopendreas/multiplayer.cfg`.
+On a physical Vita use the server's LAN address. Loopback targets the Vita itself.
+On foot, choose **Join Game** below **Check server** and press Cross.
+Use Left/Right to pick a class and Cross to spawn. Start leaves the server.
+Joining requires the [open.mp protocol tables](../../MULTIPLAYER-TODO.md)
+at build time. Choose **SA:MP** from the main menu to edit the
+server, check its status or join. Back returns to the main menu before
+joining. Up to 32 remote players can appear on foot. Skins load on demand.
+When holding a drink or cigarette, use Circle or R to use it and Triangle to drop it.
+Close the test menu before using the item. Repeated use requires 3.5 seconds.
+Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
+Refresh the staged game directory to include the optional archive. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
+aim, hit reports, armour, death and respawn. Nearby players in view have
+name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
+grenades when available and use attack. Interact enters or exits a car.
+Hold aim while interacting to request a passenger seat. The twelve
+vehicle slots stream original meshes, textures and colours by model ID.
+A fallback car may appear while loading. Bikes, boats and aircraft still
+use generic driving physics. Knife combos and throws use the original
+animation clips. Grenades use a fixed 60 Hz simulation on each client.
+Network delay and differences in local map collision can affect impacts.
+
+Press Select online to open the Vita system keyboard. Use Enter to send or cancel to discard the draft. Start disconnects outside the keyboard.
+Messages and slash commands accept up to 128 ASCII characters.
+Chat lines stay visible until newer messages push them off the screen.

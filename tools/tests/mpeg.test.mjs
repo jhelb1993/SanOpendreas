@@ -30,7 +30,7 @@ test('synthetic MPEG converts video, audio and movie with the native core', {
 }, async t => {
     const compiled = buildCLIs();
     if (compiled.status !== 0) return t.skip('C compiler unavailable');
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-mpeg-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-mpeg-test-'));
     const source = join(work, 'sample.mpg');
     const encode = spawnSync('ffmpeg', ['-nostdin', '-loglevel', 'error',
         '-f', 'lavfi', '-i', 'testsrc=size=64x48:rate=30:duration=1',
@@ -68,7 +68,7 @@ test('real video decoded by the C core stays close to ffmpeg', {
 }, async t => {
     const compiled = buildCLIs();
     if (compiled.status !== 0) return t.skip('C compiler unavailable');
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-mpeg-real-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-mpeg-real-test-'));
     const source = join(root, 'game/movies/GTAtitles.mpg');
     const output = join(work, 'frames.yuv');
     const decoded = spawnSync(join(root, tools[0]), [source, output, '50']);

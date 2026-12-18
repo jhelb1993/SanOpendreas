@@ -1,5 +1,5 @@
-#ifndef GTASADS_POINTS_H
-#define GTASADS_POINTS_H
+#ifndef SANOPENDREAS_POINTS_H
+#define SANOPENDREAS_POINTS_H
 
 #include <stddef.h>
 #include <stdint.h>

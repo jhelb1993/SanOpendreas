@@ -116,7 +116,7 @@ static Pak* pakFor(uint16_t bank, uint16_t& index) {
 // Only the ARM9 bank loader accesses it. Live sample buffers never move.
 static mem::Tlsf* s_reserve;
 
-#ifdef GTASADS_AUDTEST
+#ifdef SANOPENDREAS_AUDTEST
 void logCache(FILE* out) {
 	fprintf(out, "cache capacity=%u used=%u peak=%u valid=%d heap=%d\n",
 	        s_reserve ? unsigned(s_reserve->capacity()) : 0,

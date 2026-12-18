@@ -7,6 +7,8 @@
 #include "platform/environment.h"
 #ifndef _WIN32
 #include "audio/aeweatheraudio.h"
+#include "game/scm_rules.h"
+#include "platform/pc/scm.h"
 #endif
 #include <math.h>
 
@@ -22,7 +24,14 @@ extern "C" const char* pc_game_zone(float x, float y) {
 namespace environment {
 static Clock current;
 Clock clock() { return current; }
-Overrides colours() { return {0,-1,0}; }
+Overrides colours() {
+#ifndef _WIN32
+    const auto& extra=pc_scm::rules().presentation.extraColour;
+    return {0,extra.index,extra.weight};
+#else
+    return {0,-1,0};
+#endif
+}
 bool weatherEffects() { return true; }
 void thunder() {
 #ifndef _WIN32

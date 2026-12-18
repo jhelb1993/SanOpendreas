@@ -3760,7 +3760,7 @@ static void testTrafficAndUpgrades() {
 	host.mods.fitted[3]=37;
 	assert(!tick() && !host.mods.fitted[3]);
 	// Use the actual model name table without writing to the game file.
-	const char* path="nitrofs/data/script/main.scm";
+	const char* path="game/data/script/main.scm";
 	if (!vm.openFile(path)) return;
 	const auto start=vm.header().mainEntry;
 	std::vector<uint8_t> data(vm.header().fileSize);
@@ -4317,7 +4317,7 @@ static void testGatePair() {
 	} host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	assert(vm.openFile("game/data/script/main.scm") && vm.openScriptImg("game/data/script/script.img"));
 	uint8_t buf[2048];
 	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
 	auto& e=vm.events;
@@ -4402,7 +4402,7 @@ static void testFreeRoamServices() {
 	} host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	assert(vm.openFile("game/data/script/main.scm") && vm.openScriptImg("game/data/script/script.img"));
 	uint8_t buf[2048];
 	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
 	auto& e=vm.events;
@@ -4481,7 +4481,7 @@ static void testFoodVendor() {
 	} host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	assert(vm.openFile("game/data/script/main.scm") && vm.openScriptImg("game/data/script/script.img"));
 	uint8_t buf[2048];
 	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
 	auto& e=vm.events;
@@ -4556,7 +4556,7 @@ static void testMapVending() {
 	} host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	assert(vm.openFile("game/data/script/main.scm") && vm.openScriptImg("game/data/script/script.img"));
 	uint8_t buf[2048];
 	for (int i=0;i<11;++i) assert(vm.indexEventBatch(i,buf,sizeof buf));
 	auto& e=vm.events;
@@ -4713,7 +4713,7 @@ static void testWorldEvents() {
 	host.px=20; host.driving=false;
 	vm.stopAllThreads();
 	assert(!e.pieceCount && !e.brainCount && !e.jumpCount);
-	assert(vm.openFile("nitrofs/data/script/main.scm") && vm.openScriptImg("nitrofs/data/script/script.img"));
+	assert(vm.openFile("game/data/script/main.scm") && vm.openScriptImg("game/data/script/script.img"));
 	const int h = host.createObject(-3,20,0,0);
 	e.allocate(0,-3,80,true,10,-1);
 	vm.update(16,0); // inspect before the first instruction of the real script
@@ -10746,7 +10746,7 @@ static void testRealMainScm() {
 	MockHost host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	const char* path = "nitrofs/data/script/main.scm";
+	const char* path = "game/data/script/main.scm";
 	if (!vm.openFile(path)) {
 		printf("  [SKIP] testRealMainScm (%s not present)\n", path);
 		return;
@@ -10774,7 +10774,7 @@ static void testRealMainScm() {
 	assert(vm.usedObjectName(-1, objName) && objName[0] != '\0');
 
 	// 1. Open script.img (79 real GTA SA streamed scripts)
-	const bool hasImg = vm.openScriptImg("nitrofs/data/script/script.img");
+	const bool hasImg = vm.openScriptImg("game/data/script/script.img");
 	assert(hasImg && vm.header().scriptImgEntries == 79);
 	assert(vm.loadStreamedScript(0) && vm.isStreamedScriptLoaded(0));
 
@@ -10944,8 +10944,8 @@ static void testRyderStartup(bool runMain, bool deadCar, bool deadPed) {
 	MissionHost host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	if (!vm.openFile("nitrofs/data/script/main.scm")) return;
-	assert(vm.openScriptImg("nitrofs/data/script/script.img"));
+	if (!vm.openFile("game/data/script/main.scm")) return;
+	assert(vm.openScriptImg("game/data/script/script.img"));
 	if (runMain) {
 		assert(vm.startThread(vm.header().mainEntry, 0, "main") >= 0);
 		for (int i = 0; i < 120; ++i) vm.update(33, 128);
@@ -10992,7 +10992,7 @@ static void testZeroCamera() {
 	MissionHost host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	if (!vm.openFile("nitrofs/data/script/main.scm") || !vm.openScriptImg("nitrofs/data/script/script.img")) return;
+	if (!vm.openFile("game/data/script/main.scm") || !vm.openScriptImg("game/data/script/script.img")) return;
 	const int tid = vm.startMission(73);
 	assert(tid >= 0);
 	// Mission 73 first streams five models, one acquisition per tick.
@@ -11026,8 +11026,8 @@ static int auditScripts() {
 		AuditHost host;
 		scm::Vm vm;
 		vm.setHost(&host);
-		if (!vm.openFile("nitrofs/data/script/main.scm") ||
-		    !vm.openScriptImg("nitrofs/data/script/script.img")) return 1;
+		if (!vm.openFile("game/data/script/main.scm") ||
+		    !vm.openScriptImg("game/data/script/script.img")) return 1;
 		missions = vm.header().numMissions;
 		if (!i) {
 			uint8_t table[3500];
@@ -11078,9 +11078,9 @@ static void traceStartup(int mission) {
 	} host;
 	scm::Vm vm;
 	vm.setHost(&host);
-	if (!vm.openFile("nitrofs/data/script/main.scm") ||
-	    !vm.openScriptImg("nitrofs/data/script/script.img")) {
-		fprintf(stderr, "SCM trace requires main.scm and script.img in nitrofs/data/script/\n");
+	if (!vm.openFile("game/data/script/main.scm") ||
+	    !vm.openScriptImg("game/data/script/script.img")) {
+		fprintf(stderr, "SCM trace requires main.scm and script.img in game/data/script/\n");
 		exit(1);
 	}
 	const int tid = mission < 0 ? vm.startThread(vm.header().mainEntry, 0, "main") : vm.startMission(mission);

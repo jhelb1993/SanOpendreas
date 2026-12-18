@@ -1,3 +1,4 @@
+#include "gamefiles.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -207,6 +208,15 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        const char *scripts[] = {"main.scm", "script.img"};
+        const long sizes[] = {SA10_MAIN_BYTES, SA10_SCRIPT_BYTES};
+        for (int i = 0; i < 2; ++i) {
+            if (snprintf(check, sizeof check, "%s/data/script/%s", source, scripts[i]) >= (int)sizeof check ||
+                stat(check, &original) || !S_ISREG(original.st_mode) || original.st_size != sizes[i]) {
+                fprintf(stderr, SA10_ERROR " in %s\n", source);
+                return 1;
+            }
+        }
         if (!ds) {
 #ifdef __OpenBSD__
             const char *pc_make = "gmake";
@@ -245,7 +255,7 @@ int main(int argc, char **argv) {
         char source_arg[4096], asset_arg[128], rom_arg[128];
         if (snprintf(source_arg, sizeof(source_arg), "SOURCE=%s", source) >=
             (int)sizeof(source_arg)) return 2;
-        snprintf(asset_arg, sizeof(asset_arg), "ASSET_OUT=build/%s/gtasads", target);
+        snprintf(asset_arg, sizeof(asset_arg), "ASSET_OUT=build/%s/sanopendreas", target);
         const char *const assets[] = {"make", source_arg, asset_arg, "assets", NULL};
         if (run(assets)) return 1;
         if (!strcmp(action, "assets")) return 0;

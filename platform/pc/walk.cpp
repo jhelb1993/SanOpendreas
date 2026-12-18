@@ -1,8 +1,14 @@
+#include "platform/pc/climb.h"
+#include "platform/pc/weapons.h"
+#include "platform/pc/multiplayer.h"
 #include "platform/pc/pedestrians.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
 }
 #include "platform/pc/car.h"
+#include "platform/pc/scm.h"
+#include "game/scm_rules.h"
+#include "game/scm_vm.h"
 #include "game/collision.h"
 #include "audio/aepedaudio.h"
 #include "audio/audioengine.h"
@@ -10,16 +16,29 @@ extern "C" {
 #include "game/timecycle.h"
 #include "game/waterlevel.h"
 #include <math.h>
+#include <initializer_list>
 #include <stdio.h>
 
 namespace {
 static float vertical, accumulator, stride;
 static bool leftFoot;
 static bool grounded, jump, swimming;
+struct Movement {
+    bool duck,duckEdge,diveEdge,diving,surfacing;
+    int swim,drowning,climb,total,reach,pull;
+    float x,y,z,tx,ty,tz,crest,travelOffset,gunSide,gunForward;
+    player::Grip hands[2];
+    bool falling;
+    int recovery,hold,roll,rollFrame;
+    int deck;
+    float anchor[3];
+    bool rollHeld;
+} move;
+
 static struct { float x,y,z; } safe;
 static unsigned drySteps;
 struct Combat {
-	int punch,frame,queued,hurt;
+	int punch,frame,queued,hurt,weapon;
 	bool held;
 } combat;
 
@@ -33,6 +52,7 @@ void recover() {
 	combat={};
 	vertical=accumulator=0;
 	swimming=jump=false;
+    move={};
 	grounded=true;
 	drySteps=0;
 	col::resetScene();
@@ -42,23 +62,31 @@ constexpr float Step=1.f/60.f;
 
 void camera(pc_world_view& view) {
 	const auto& p=player::g;
-	const float pivot[]={p.x,p.y,p.z+(swimming ? 1.65f : 1.15f)};
-	const float back=4.3f*cosf(view.pitch);
-	const float goal[]={p.x-back*sinf(view.yaw),p.y-back*cosf(view.yaw),pivot[2]+4.3f*sinf(view.pitch)};
+	const float pivot[]={p.x,p.y,p.z+(swimming ? 1.65f : move.duck ? .8f : 1.15f)};
+	if (pc_weapons::aiming() || (pc_scm::mountedCar() && pc_weapons::armed())) {
+		float eye[3];
+		pc_weapons::aimEye(view.yaw,view.pitch,eye);
+		view.x=eye[0]; view.y=eye[1]; view.z=eye[2];
+		view.draw_actor=hypotf(view.x-p.x,view.y-p.y)>.65f ? pc_actor_draw : nullptr;
+		return;
+	}
+	const float distance=4.3f;
+	const float back=distance*cosf(view.pitch);
+	const float goal[]={p.x-back*sinf(view.yaw),p.y-back*cosf(view.yaw),pivot[2]+distance*sinf(view.pitch)};
 	col::Hit hit;
 	float t=1;
 	if (col::castSegment(pivot,goal,hit)) t=fmaxf(.02f,hit.t-.065f);
 	// Hide the local body when a wall forces the eye inside the torso.
-	view.draw_actor=4.3f*t>.65f ? pc_actor_draw : nullptr;
+	view.draw_actor=distance*t>.65f ? pc_actor_draw : nullptr;
 	view.x=pivot[0]+t*(goal[0]-pivot[0]);
 	view.y=pivot[1]+t*(goal[1]-pivot[1]);
 	view.z=pivot[2]+t*(goal[2]-pivot[2]);
 	float level;
-	if (swimming && water::levelAt(view.x,view.y,level)) view.z=fmaxf(view.z,level+.22f);
+	if (swimming && !move.diving && !move.surfacing && water::levelAt(view.x,view.y,level)) view.z=fmaxf(view.z,level+.22f);
 }
 
 // CTaskSimpleFight, UNARMED_1 timings at 60 Hz.
-int fight(const pc_actions& input,float yaw) {
+int fight(const pc_actions& input,float& yaw,float& pitch) {
 	auto& p=player::g;
 	auto& c=combat;
 	if (p.health<=0) return PC_DOWN;
@@ -70,47 +98,263 @@ int fight(const pc_actions& input,float yaw) {
 		c.frame=c.queued=0;
 		return -1;
 	}
+	{
+		pc_actions action=input;
+		action.attack|=c.queued!=0;
+		pc_weapons::tick(action,yaw,pitch);
+		if (pc_weapons::armed()) {
+			c.queued=c.frame=0;
+			if (pc_weapons::aiming()) { p.heading=-yaw; return PC_FIGHT; }
+			return -1;
+		}
+	}
 	constexpr int contact[]={10,16,20},chain[]={20,34,40},end[]={26,46,52},damage[]={18,24,32};
-	bool start=(c.queued || input.attack) && (!c.frame || c.frame>=chain[c.punch]);
+	// melee.dat KNIFE hit and chain times are in 30 Hz units.
+    constexpr int bladeHit[]={16,18,20},bladeChain[]={40,48,52},bladeEnd[]={60,56,52};
+    bool knife=mp_playing() && p.weaponType==4;
+    bool grenade=mp_playing() && p.weaponType==16;
+    if (c.weapon!=p.weaponType) { c.frame=0; c.weapon=p.weaponType; }
+    if (grenade && !c.frame && !p.weapon.total) return -1;
+    bool start=(c.queued || input.attack) && (!c.frame ||
+        (!grenade && c.frame>=(knife ? bladeChain : chain)[c.punch]));
 	if (start || (!c.frame && input.aim)) {
 		p.heading=-yaw;
-		if (auto* t=pc_ped::lookup(pc_ped::target(p.heading,input.aim ? 5.f : 1.65f)))
+		if (!input.free_aim && !mp_playing()) if (auto* t=pc_ped::lookup(pc_ped::target(p.heading,input.aim ? 5.f : 1.65f)))
 			p.heading=atan2f(p.x-t->x,t->y-p.y);
 	}
 	if (start) {
 		c.punch=c.frame ? (c.punch+1)%3 : 0;
 		c.frame=c.queued=0;
 	} else if (c.queued) --c.queued;
-	if (!start && !c.frame) return input.aim ? PC_FIGHT : -1;
+	if (!start && !c.frame) return input.aim ? (knife ? PC_KNIFE_IDLE : PC_FIGHT) : -1;
 	if (++c.frame==4 && audio::enabled()) aeped::swing(0,{p.x,p.y,p.z+1});
-	if (c.frame==contact[c.punch]) pc_ped::strike(p.heading,damage[c.punch]);
-	if (c.frame>=end[c.punch]) c.frame=0;
-	return PC_PUNCH1+c.punch;
+	if (grenade && c.frame<24) mp_game::windup(p.heading,pitch);
+    if (c.frame==(grenade ? 24 : (knife ? bladeHit : contact)[c.punch])) {
+        if (!mp_playing()) pc_ped::strike(p.heading,damage[c.punch]);
+        else if (p.weaponType==16) {
+            auto& inv=*pc_weapons::inventory(1);
+            if (inv.ammo(16)>0) {
+                mp_game::strike(p.heading,16,pitch);
+                pc_weapons::setAmmo(1,16,inv.ammo(16)-1);
+            }
+        } else mp_game::strike(p.heading,p.weaponType,pitch);
+    }
+	int action=grenade ? (c.frame<=12 ? PC_WINDUP : PC_THROW) :
+               (knife ? PC_KNIFE1 : PC_PUNCH1)+c.punch;
+    if (c.frame>=(grenade ? 64 : (knife ? bladeEnd : end)[c.punch])) c.frame=0;
+    return action;
 }
 
-void advance(const pc_actions& input,float yaw) {
+// CTaskSimpleClimb. Positions are measured from the lip, not from the
+// point where Jump was pressed. Times are PED key times at 60 Hz.
+static float ease(float frame,float start,float end) {
+    float t=fmaxf(0,fminf(1,(frame-start)/(end-start)));
+    return t*t*(3-2*t);
+}
+
+void pullUp() {
+    auto& p=player::g;
+    const int frame=move.total-move.climb+1;
+    const int pull=frame-move.reach;
+    const int stand=pull-move.pull;
+    const bool vault=move.crest>move.tz;
+    const float height=move.crest-move.z;
+    const float edge=fminf(height,1.02f);
+    float along=-.16f,below=edge;
+    int motion;
+    if (pull<=0) {
+        motion=PC_REACH;
+        below=height-(height-2.02f)*ease(frame,10,30);
+    } else if (stand<=0) {
+        motion=PC_PULL_UP;
+        // The arms extend as the knees tuck in. Keep the hands at the
+        // wall while the hips swing away and return to the lip.
+        float t=pull/52.f;
+        along-=.37f*sinf(t*3.14159265f);
+        below=fminf(height,edge+1.f-ease(pull,-5,49));
+    } else if (vault) {
+        motion=PC_VAULT;
+        // One hand remains planted until the trailing leg clears the fence.
+        along=-.16f-.09f*ease(stand,0,16)+.7f*ease(stand,26,58);
+        const float lift=ease(stand,12,40);
+        // Let low obstacles delay the upward swing until the free
+        // hand releases, keeping the supporting arm within reach.
+        const float peak=fminf(edge-.04f,.64f);
+        below=fminf(edge-.04f*lift,1.02f-.38f*lift);
+        below+=(edge-.16f-peak)*ease(stand,42,58);
+        below=fminf(below,height-fmaxf(0,move.tz-move.z)*ease(stand,18,42));
+    } else if (stand<=48) {
+        motion=PC_STAND_UP;
+        along+=.45f*ease(stand,14,48);
+        // Low boxes need a later lift. Keep the planted foot on the
+        // ground until the stand clip reaches the actual lip height.
+        below=fminf(edge,1.02f*(1-ease(stand,9,40)));
+    } else {
+        motion=PC_CLIMB_FINISH;
+        along=.29f+.16f*ease(stand,48,60);
+        below=0;
+    }
+    const float approach=ease(frame,0,move.reach ? 26 : 14);
+    const float back=.45f-along;
+    p.x=move.x+(move.tx+sinf(p.heading)*back-move.x)*approach;
+    p.y=move.y+(move.ty-cosf(p.heading)*back-move.y)*approach;
+    p.z=move.z+(height-below)*ease(frame,0,14);
+    p.speed=0;
+    pc_actor_tick(motion,Step);
+    if (!--move.climb) {
+        grounded=!vault || p.z<=move.tz;
+        if (grounded) p.z=move.tz;
+        else vertical=-1.5f;
+    }
+}
+
+// CTaskComplexInAirAndLand, CTaskSimpleFall and CTaskSimpleGetUp.
+// SA speeds use 50 simulation units per second. The impact impulse itself
+// is not reversed in CPed::ProcessEntityCollision, so use the DS curve.
+static void hardLanding(float speed) {
+    auto& p=player::g;
+    if (p.health<=0) return;
+    const int loss=int(lroundf(fminf(200,(speed-12)*12*.33f)));
+    if (loss>0 && pc_scm::rules().player.allows(scm::EntityRules::Collision)) {
+        if (mp_playing()) mp_game::fall(loss);
+        else p.health=fmaxf(0,p.health-loss);
+        auto& damage=pc_scm::runtime().damage;
+        damage.record(scm::Parent::Char,1,scm::Parent::Char,0);
+        damage.setCause(scm::Parent::Char,1,scm::Fall);
+    }
+    combat={};
+    move.duck=false;
+    p.speed=0;
+    if (p.health<=0) return;
+    move.recovery=speed>20 ? PC_KNOCKDOWN : PC_COLLAPSE;
+    move.hold=move.recovery==PC_KNOCKDOWN ? 42 : 0; // 700 ms after impact animation
+}
+
+static bool recovering() {
+    if (!move.recovery) return false;
+    if (pc_actor_motion()==move.recovery && pc_actor_phase()>=1) {
+        if (move.hold) --move.hold;
+        else if (move.recovery==PC_KNOCKDOWN) move.recovery=PC_GETUP;
+        else { move.recovery=0; return false; }
+    }
+    jump=move.duckEdge=move.diveEdge=false;
+    combat.queued=0;
+    pc_actor_tick(move.recovery,Step);
+    return true;
+}
+
+// CTaskSimpleUseGun::ControlGunMove. The original timer uses 50 Hz units.
+// Retain sub-threshold input across ticks so the command can build at 60 Hz.
+static void gunStep(float heading,float& dx,float& dy) {
+    const float s=sinf(heading),c=cosf(heading);
+    const float scale=1.f/fmaxf(1.f,hypotf(dx,dy));
+    auto ramp=[](float current,float target) {
+        constexpr float delta=.07f*50*Step;
+        return fmaxf(current-delta,fminf(current+delta,target));
+    };
+    float side=move.gunSide=ramp(move.gunSide,(dx*c+dy*s)*scale);
+    float forward=move.gunForward=ramp(move.gunForward,(dy*c-dx*s)*scale);
+    float sum=fabsf(side)+fabsf(forward);
+    dx=dy=0;
+    float rate=pc_weapons::aimRate();
+    if (!rate || sum<.1f) return;
+    // Blend the cycle displacements using the task's absolute axis weights.
+    float amount=Step*rate*fminf(1.f,hypotf(side,forward))/sum;
+    side*=amount*pc_weapons::gunStrideSpeed(side<0 ? PC_GUN_LEFT : PC_GUN_RIGHT);
+    forward*=amount*pc_weapons::gunStrideSpeed(forward<0 ? PC_GUN_BACK : PC_GUN_FWD);
+    dx=c*side-s*forward;
+    dy=s*side+c*forward;
+}
+
+void advance(const pc_actions& input,float& yaw,float& pitch) {
 	auto& p=player::g;
-	const bool wasAirborne=!grounded && !swimming;
-	const int action=fight(input,yaw);
-	const float v=action>=PC_PUNCH1 ? 0 : swimming ? (input.sprint ? 4.8f : 2.8f) : input.walk ? 2.6f : input.sprint ? 7.4f : 4.5f;
-	const float dx=input.world_x*v*Step,dy=input.world_y*v*Step;
+	const auto& rules=pc_scm::rules();
+    if (p.health<=0) move={};
+    if (recovering()) return;
+    if (move.climb) { jump=false; move.duckEdge=false; pullUp(); return; }
+    if (move.duckEdge && grounded && rules.controls.duck && !rules.playerCombat.noDuck && p.health>0)
+        player::scriptCrouch(!move.duck);
+    move.duckEdge=false;
+    if (rules.playerCombat.noDuck || !grounded || input.sprint || jump) move.duck=false;
+    if (jump && !combat.frame && !combat.hurt && (grounded || swimming)) {
+        if (input.world_x || input.world_y) p.heading=atan2f(-input.world_x,input.world_y);
+        if (player::scriptClimb()) { pullUp(); return; }
+    }
+    if (swimming && move.diveEdge && p.health>0) {
+        move.diving=!move.diving;
+        move.surfacing=!move.diving;
+        move.swim=move.diving ? 3 : 5;
+    }
+    move.diveEdge=false;
+    // CTaskSimpleDuck::ControlDuckMove. Latch one roll per sideways press.
+    float rollX=0,rollY=0;
+    const bool canRoll=move.duck && !swimming && !combat.hurt && pc_weapons::armed();
+    const float sideInput=input.world_x*cosf(yaw)-input.world_y*sinf(yaw);
+    const float frontInput=input.world_y*cosf(yaw)+input.world_x*sinf(yaw);
+    const bool rollPressed=canRoll && input.aim && fabsf(frontInput)<.1f && fabsf(sideInput)>=.9f;
+    if (!canRoll) move.roll=0;
+    else if (!move.roll && rollPressed && !move.rollHeld) {
+        move.roll=sideInput<0 ? PC_ROLL_LEFT : PC_ROLL_RIGHT;
+        move.rollFrame=0;
+        p.heading=-yaw;
+    }
+    move.rollHeld=rollPressed;
+    if (move.roll && !pc_weapons::rollDelta(move.roll,move.rollFrame++,rollX,rollY)) move.roll=0;
+    const bool wasAirborne=!grounded && !swimming;
+	const int action=fight(input,yaw,pitch);
+	const float swimSpeed=(move.diving ? (input.sprint ? 3.8f : 2.6f) : (input.sprint ? 4.8f : 2.8f))
+                          *rules.playerCombat.swimScale()/256.f;
+    const bool gunMove=action==PC_FIGHT && pc_weapons::armed();
+    float dx=input.world_x,dy=input.world_y;
+    if (move.roll) {
+        move.gunSide=move.gunForward=0;
+        dx=rollX*cosf(p.heading)-rollY*sinf(p.heading);
+        dy=rollX*sinf(p.heading)+rollY*cosf(p.heading);
+    } else if (gunMove && !move.duck) gunStep(p.heading,dx,dy);
+    else if (move.duck && action<PC_PUNCH1) {
+        // PlayerControlDucked turns into the movement direction when
+        // untargeted. Both modes use the same CTaskSimpleDuck stride.
+        move.gunSide=0;
+        constexpr float delta=.07f*50*Step;
+        const float length=hypotf(dx,dy);
+        if (!gunMove && length>.01f) p.heading=atan2f(-dx,dy);
+        const float f=gunMove ? dy*cosf(p.heading)-dx*sinf(p.heading) : length;
+        float target=fabsf(f)<.01f ? 0 : f/fmaxf(1.f,length);
+        float cmd=move.gunForward=fmaxf(move.gunForward-delta,fminf(move.gunForward+delta,target));
+        float distance=0;
+        if (fabsf(cmd)>.001f && (!gunMove || pc_weapons::aimRate()>0)) {
+            float speed=pc_weapons::gunStrideSpeed(cmd>0 ? PC_DUCK_FWD : PC_DUCK_BACK);
+            distance=copysignf(fmaxf(.6f,fabsf(cmd))*speed*Step,cmd);
+        }
+        dx=-sinf(p.heading)*distance;
+        dy=cosf(p.heading)*distance;
+    } else {
+        move.gunSide=move.gunForward=0;
+        const float v=action>=PC_PUNCH1 ? 0 : swimming ? swimSpeed :
+                      input.walk ? 2.6f : input.sprint ? 7.4f : 4.5f;
+        dx*=v*Step;
+        dy*=v*Step;
+    }
 	const float x=p.x,y=p.y;
-	if (action<0 && (dx || dy)) p.heading=atan2f(-dx,dy);
-	if (jump && grounded && action<0) {
+	if (!move.duck && action<0 && (dx || dy)) p.heading=atan2f(-dx,dy);
+	const bool launch=jump && grounded && action<0;
+	if (launch) {
 		vertical=8.5f/70.f*50.f;
 		grounded=false;
 	}
 	jump=false;
 	p.x+=dx; p.y+=dy;
-	pc_ped::separate(p.x,p.y,p.z);
-	pc_car::separate(p.x,p.y,p.z);
+	if (!mp_playing()) pc_ped::separate(p.x,p.y,p.z);
+    pc_car::separateWalker(p.x,p.y,p.z,x,y,move.deck,!grounded);
 	// Collision queries quantize positions to 1/128 m. Preserve sub-grid
 	// movement whenever the sphere did not actually hit anything.
 	for (float offset:col::PED_SPHERE_Z) {
+        if (move.duck) offset*=.65f;
 		float sx=p.x,sy=p.y;
 		if (col::pushSphere(sx,sy,p.z+offset,col::PED_RADIUS)) { p.x=sx; p.y=sy; }
 	}
 	p.speed=hypotf(p.x-x,p.y-y)/Step;
+    move.travelOffset=(gunMove || move.roll) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
 	vertical-=20.f*Step;
 	float next=p.z+vertical*Step;
 	col::Hit hit;
@@ -121,16 +365,57 @@ void advance(const pc_actions& input,float yaw) {
 	}
 	const float rise=grounded || swimming ? .38f : .04f;
 	grounded=vertical<=0 && col::groundAt(p.x,p.y,p.z+rise,next-.06f,hit) && hit.nz>.55f;
+    float floor=grounded ? hit.z : next-.06f;
+    move.deck=vertical<=0 ? pc_car::deckAt(p.x,p.y,p.z+.38f,floor) : 0;
+    if (move.deck) {
+        grounded=true;
+        hit={};
+        hit.z=floor; hit.nz=1; hit.light=0xff;
+        pc_car::deckOffset(move.deck,move.anchor,p.x,p.y,floor);
+    }
 	// CPlayerPed surface swimming. Shallow ground and bridges take priority.
 	float level=0;
 	const bool wet=water::levelAt(p.x,p.y,level);
 	const float surface=level-1.25f;
 	swimming=wet && vertical<=0 && next<=surface+.04f && (swimming || p.z>=surface-.5f)
 	         && (!grounded || hit.z<surface);
-	if (audio::enabled()) {
-		const aeped::Pos at{p.x,p.y,p.z+1};
-		if (grounded && wasAirborne && vertical< -3) aeped::landing(vertical< -12,hit.surface,at);
-		if (grounded && p.speed>.2f) {
+	if (wet && (move.diving || move.surfacing) && !outside(p.x,p.y,p.z)) {
+        // Camera pitch controls descent while moving. Keep clearance over the seabed.
+        float dz=move.surfacing ? 3.f : move.swim==3 ? -2.8f : -sinf(pitch)*p.speed;
+        next=fminf(surface,fmaxf(level-60,p.z+dz*Step));
+        col::Hit bottom;
+        if (col::groundAt(p.x,p.y,p.z+.15f,next-.15f,bottom)) next=fmaxf(next,bottom.z+.15f);
+        if (next<=surface) {
+            swimming=true;
+            grounded=false;
+            if (next>=surface && dz>=0) move.diving=move.surfacing=false;
+        } else move.diving=move.surfacing=false;
+    }
+    // CTaskSimpleInAir checks four metres below the body origin.
+    // Ignore brief drops over steps and ordinary jumps.
+    if (!grounded && !swimming && !move.falling && vertical< -5.f) {
+        col::Hit floor{};
+        move.falling=!col::groundAt(p.x,p.y,p.z+.04f,p.z-3.f,floor);
+    }
+    const bool impact=grounded && !swimming && wasAirborne && vertical< -12;
+    const float impactSpeed=-vertical;
+    if (swimming || grounded) move.falling=false;
+    if (!swimming) { move.diving=move.surfacing=false; move.swim=0; }
+    if (move.diving || move.surfacing) {
+        p.breath=fmaxf(0,p.breath-10*Step);
+        if (!p.breath && rules.player.canDrown() && ++move.drowning>=5) {
+            move.drowning=0;
+            if (mp_playing()) mp_game::drown();
+            else p.health=fmaxf(0,p.health-1);
+        }
+    } else {
+        p.breath=fminf(p.maxBreath,p.breath+18*Step);
+        move.drowning=0;
+    }
+    if (audio::enabled()) {
+        const aeped::Pos at{p.x,p.y,p.z+1};
+		if (grounded && !swimming && wasAirborne && vertical< -3) aeped::landing(vertical< -12,hit.surface,at);
+		if (grounded && !impact && p.speed>.2f) {
 			stride+=p.speed*Step;
 			if (stride>=.65f+.14f*p.speed) {
 				stride=0;
@@ -140,7 +425,11 @@ void advance(const pc_actions& input,float yaw) {
 		} else stride=0;
 	}
 	if (swimming) {
-		p.z=surface;
+        move.deck=0;
+		p.z=move.diving || move.surfacing ? next : surface;
+        if (move.diving) {
+            if (move.swim==3 && pc_actor_motion()==PC_DIVE && pc_actor_phase()>=1) move.swim=4;
+        } else move.swim=move.surfacing ? 5 : p.speed<.1f ? 0 : input.sprint ? 2 : 1;
 		grounded=false;
 		vertical=0;
 	} else if (grounded) {
@@ -148,15 +437,34 @@ void advance(const pc_actions& input,float yaw) {
 		vertical=0;
 		timecycle::setSurfaceLight(hit.light);
 	} else p.z=next;
-	if (grounded && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
+	if (grounded && !move.deck && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
 		if (++drySteps>=30) { safe={p.x,p.y,p.z}; drySteps=0; }
 	} else drySteps=0;
-	const int motion=action>=0 && (!p.speed || action!=PC_FIGHT) ? action : swimming ? (p.speed<.1f ? PC_TREAD : input.sprint ? PC_CRAWL : PC_BREAST)
-	                          : !grounded ? PC_JUMP : p.speed<.1f ? PC_IDLE :
-	                            input.walk ? PC_WALK : input.sprint ? PC_SPRINT : PC_RUN;
+    if (impact) {
+        hardLanding(impactSpeed);
+        if (recovering()) return;
+    }
+    const int previous=pc_actor_motion();
+    const bool launching=launch || (previous==PC_LAUNCH && pc_actor_phase()<1.f);
+    const bool landing=grounded && wasAirborne && impactSpeed>3;
+    const bool follow=(previous==PC_LAND || previous==PC_PLANT) && pc_actor_phase()<1.f;
+    const int land=landing ? (p.speed>3 ? PC_LAND : PC_PLANT) : follow ? previous : -1;
+    const int duck=p.speed>.1f ? (move.gunForward<0 ? PC_DUCK_BACK : PC_DUCK_FWD) : PC_DUCK;
+    const float side=-sinf(move.travelOffset),forward=cosf(move.travelOffset);
+    const int strafe=fabsf(side)>fabsf(forward) ? (side>0 ? PC_GUN_RIGHT : PC_GUN_LEFT) :
+                     forward<0 ? PC_GUN_BACK : PC_GUN_FWD;
+    const int motion=p.health<=0 ? PC_DOWN : action>=0 && action!=PC_FIGHT ? action :
+        swimming ? (move.swim==3 ? PC_DIVE : move.diving || move.surfacing ?
+            (p.speed<.1f ? PC_GLIDE : PC_UNDER) : p.speed<.1f ? PC_TREAD : input.sprint ? PC_CRAWL : PC_BREAST)
+        : move.roll ? move.roll : move.duck ? duck : action==PC_FIGHT && !p.speed && !pc_weapons::armed() ? PC_FIGHT
+	                          : !grounded ? (move.falling ? PC_FALL : launching ? PC_LAUNCH : PC_JUMP) : land>=0 ? land : p.speed<.1f ? PC_IDLE :
+	                            gunMove ? strafe : input.walk ? PC_WALK : input.sprint ? PC_SPRINT : PC_RUN;
 	pc_actor_tick(motion,Step);
 }
 }
+
+bool pc_weapons::rolling() { return move.roll && move.duck && !pc_car::current().occupied; }
+float pc_weapons::travelOffset() { return move.travelOffset; }
 
 void pc_ped::playerHit() {
 	const auto& p=player::g;
@@ -165,7 +473,111 @@ void pc_ped::playerHit() {
 	combat.hurt=18;
 }
 
-namespace player { bool isSwimming() { return swimming; } }
+namespace player {
+bool isDown() { return move.recovery || g.health<=0; }
+bool isSwimming() { return swimming; }
+bool isDiving() { return move.diving || move.surfacing; }
+int swimState() { return move.swim; }
+bool isCrouching() { return move.duck; }
+bool isClimbing() { return move.climb>0; }
+bool inAir() { return !grounded && !swimming && !move.climb; }
+bool jumping() { return inAir() && vertical>0; }
+void scriptJump() { if (grounded && g.health>0) jump=true; }
+void scriptCrouch(bool enabled) {
+    if (!enabled) move.roll=0;
+    move.duck=enabled && grounded && !pc_scm::rules().playerCombat.noDuck && !pc_car::current().occupied;
+}
+static bool probeClimb(float x,float y,float z,float heading,float& tx,float& ty,float& tz,float& crest) {
+    const float fx=-sinf(heading),fy=cosf(heading);
+    col::Hit wall{},top{},ceiling{};
+    for (float height : {.45f,.85f,1.55f}) {
+        const float a[]={x,y,z+height},b[]={x+fx*1.15f,y+fy*1.15f,z+height};
+        if (!col::castSegment(a,b,wall) || fabsf(wall.nz)>.45f) continue;
+        tx=wall.x+fx*.45f; ty=wall.y+fy*.45f;
+        if (!col::groundAt(tx,ty,z+2.68f,z-1.f,top) || top.nz<.65f) continue;
+        crest=tz=top.z;
+        if (tz<z+.48f) {
+            // A thin fence has no walkable top. Find the first clear crossing
+            // and let gravity handle the drop on the far side.
+            if (tz<z-.75f) continue;
+            float rise=height+.15f;
+            for (;rise<=2.66f;rise+=.15f) {
+                const float from[]={x,y,z+rise},to[]={tx,ty,z+rise};
+                if (!col::castSegment(from,to,ceiling)) break;
+            }
+            if (rise>2.66f) continue;
+            crest=z+rise;
+            bool blocked=false;
+            for (float h:col::PED_SPHERE_Z) {
+                float sx=tx,sy=ty;
+                if (col::pushSphere(sx,sy,tz+h,col::PED_RADIUS)) blocked=true;
+            }
+            if (blocked) continue;
+        }
+        const float base[]={tx,ty,tz+.1f},head[]={tx,ty,crest+1.8f};
+        const float start[]={x,y,z+1.6f},up[]={x,y,crest+1.8f};
+        if (!col::castSegment(base,head,ceiling) && !col::castSegment(start,up,ceiling) &&
+            !col::castSegment(up,head,ceiling)) return true;
+    }
+    return false;
+}
+bool climbTarget(float x,float y,float z,float heading,float& tx,float& ty,float& tz) {
+    float crest;
+    return probeClimb(x,y,z,heading,tx,ty,tz,crest);
+}
+// Probe each wrist independently. Diagonal approaches put the two
+// hands at different depths, and a narrow post may only support one.
+static Grip findGrip(int side) {
+    const float c=cosf(g.heading),s=sinf(g.heading);
+    const float x=move.tx+s*.45f,y=move.ty-c*.45f;
+    for (float span : {.21f,.14f,.075f,0.f}) {
+        const float dx=c*span*(side ? -1 : 1),dy=s*span*(side ? -1 : 1);
+        const float a[]={x+dx+s*.38f,y+dy-c*.38f,move.crest-.16f};
+        const float b[]={x+dx-s*.38f,y+dy+c*.38f,a[2]};
+        col::Hit wall{},top{};
+        if (!col::castSegment(a,b,wall) || fabsf(wall.nz)>.45f) continue;
+        const float px=wall.x-s*.055f,py=wall.y+c*.055f;
+        if (col::groundAt(px,py,move.crest+.12f,move.crest-.18f,top) && top.nz>.55f)
+            return {px,py,top.z+.055f};
+        // A vertical collision sheet may have no horizontal cap.
+        float lo=a[2],hi=move.crest+.02f;
+        for (int i=0;i<5;i++) {
+            const float z=(lo+hi)*.5f;
+            const float from[]={a[0],a[1],z},to[]={b[0],b[1],z};
+            if (col::castSegment(from,to,top)) lo=z;
+            else hi=z;
+        }
+        return {wall.x,wall.y,hi+.055f};
+    }
+    return {x,y,move.crest+.055f};
+}
+
+float climbGrip(int side,Grip& target) {
+    if (!move.climb) return 0;
+    target=move.hands[side];
+    const int frame=move.total-move.climb;
+    const int stand=frame-move.reach-move.pull;
+    const bool vault=move.crest>move.tz;
+    const float grab=move.reach ? ease(frame,20,32) : ease(frame,5,15);
+    const int release=vault ? (side ? 39 : 22) : (side ? 23 : 15);
+    return grab*(1-ease(stand,release,release+8));
+}
+
+bool scriptClimb() {
+    if (move.climb || move.recovery || isDiving() || g.health<=0 || pc_vehicle_busy() || pc_car::current().occupied ||
+        (!grounded && !swimming) || !probeClimb(g.x,g.y,g.z,g.heading,move.tx,move.ty,move.tz,move.crest)) return false;
+    move.x=g.x; move.y=g.y; move.z=g.z;
+    for (int side=0;side<2;side++) move.hands[side]=findGrip(side);
+    const float height=move.crest-g.z;
+    move.reach=height>2.02f ? 34 : 0;
+    move.pull=height>1.45f ? 52 : 0;
+    move.total=move.climb=move.reach+move.pull+(move.crest>move.tz ? 58 : 60);
+    vertical=0; move.swim=0;
+    jump=swimming=grounded=move.duck=move.duckEdge=move.diveEdge=false;
+    combat={};
+    return true;
+}
+}
 
 extern "C" int pc_walk_spawn(pc_world_view* view) {
 	auto& p=player::g;
@@ -174,11 +586,13 @@ extern "C" int pc_walk_spawn(pc_world_view* view) {
 	col::Hit hit;
 	if (!col::groundAt(p.x,p.y,p.z+2,p.z-5,hit)) return -1;
 	p.z=hit.z;
+	pc_weapons::reset(true);
 	p.health=p.maxHealth=100; p.money=0;
 	p.armour=0; p.maxArmour=100;
 	combat={};
 	vertical=accumulator=0;
 	jump=swimming=false; grounded=true;
+    move={}; p.maxBreath=p.breath=100;
 	safe={p.x,p.y,p.z}; drySteps=0;
 	view->yaw=0; view->pitch=.18f;
 	camera(*view);
@@ -186,20 +600,58 @@ extern "C" int pc_walk_spawn(pc_world_view* view) {
 	return 1;
 }
 
+int pc_car::surfCar() { return move.deck; }
+void pc_car::clearSurf(int handle) {
+    if (!handle || move.deck==handle) move.deck=0;
+}
+void pc_car::followDeck() {
+    if (!move.deck) return;
+    auto& p=player::g;
+    float x,y,z;
+    if (p.health<=0 || current().occupied || pc_vehicle_busy() ||
+        !deckPoint(move.deck,move.anchor,x,y,z) || hypotf(x-p.x,y-p.y)>6 || fabsf(z-p.z)>4) {
+        move.deck=0;
+        return;
+    }
+    p.x=x; p.y=y; p.z=z;
+}
+
 extern "C" void pc_walk_move(pc_world_view* view,const pc_actions* input,float turn,float look,float dt) {
 	auto& p=player::g;
 	dt=fminf(dt,.1f);
 	pc_world_move(view,0,0,turn,-look,0,dt);
 	view->pitch=fminf(1.12f,fmaxf(-.35f,view->pitch));
+    pc_car::followDeck();
 	if (outside(p.x,p.y,p.z)) recover();
 	col::update(p.x,p.y,p.z);
 	jump|=input->jump!=0;
+    if (pc_scm::mountedCar()) {
+        move.deck=0;
+        move.duck=false;
+        move.roll=0;
+        grounded=true;
+        swimming=jump=false;
+        vertical=p.speed=0;
+        pc_actions fixed=*input;
+        fixed.world_x=fixed.world_y=0;
+        fixed.sprint=fixed.jump=0;
+        accumulator+=dt;
+        while (accumulator>=Step) {
+            pc_weapons::tick(fixed,view->yaw,view->pitch);
+            pc_actor_tick(PC_IDLE,Step);
+            accumulator-=Step;
+        }
+        camera(*view);
+        return;
+    }
+    move.duckEdge|=input->duck!=0;
+    move.diveEdge|=swimming && input->attack && !combat.held;
 	if (input->attack && !combat.held) combat.queued=12;
 	combat.held=input->attack;
 	if (!col::nearPending()) {
 		accumulator+=dt;
 		while (accumulator>=Step) {
-			advance(*input,view->yaw);
+			advance(*input,view->yaw,view->pitch);
 			accumulator-=Step;
 			if (outside(p.x,p.y,p.z)) { recover(); break; }
 		}
@@ -222,6 +674,7 @@ extern "C" void pc_walk_resume(float x,float y,float z) {
 	combat={};
 	vertical=accumulator=0;
 	jump=swimming=false;
+    move={};
 	grounded=true;
 	drySteps=0;
 	pc_actor_tick(PC_IDLE,0);

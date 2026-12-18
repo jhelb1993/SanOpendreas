@@ -11,10 +11,10 @@ WASM_LIB_FLAGS = -O2 -sMODULARIZE=1 -sEXPORT_ES6=1 --no-entry -sALLOW_MEMORY_GRO
 WASM_EXPORTS = -sEXPORTED_FUNCTIONS='["_malloc","_free","_dtex_free","_dtex_encode","_texture_convert_txd","_texture_inspect","_img_index_size","_img_parse_index","_img_free","_radar_convert","_adpcm_encode","_dsnd_encode","_dsnd_encode_simple","_resample_pcm16","_dsbk_convert","_dsst_pack","_dvid_pack","_mpeg_video_open","_mpeg_video_next","_mpeg_video_close","_mpeg_audio_open","_mpeg_audio_next","_mpeg_audio_close","_mpeg_movie_convert","_audio_stream_convert","_dsfx_pack","_dsbl_pack","_audio_decrypt","_audio_decrypt_parts","_audio_aligned_offset","_audio_table_names","_audio_table_entries","_ogg_read_vorbis_info","_ogg_read_stream_info","_ogg_decode_vorbis","_points_from_denx","_enex_parse","_enex_pack","_enexbuild_convert","_col_convert","_ifp_convert","_dff_radius","_dff_parse_model","_dff_free_model","_geometry_encode","_dmdl_convert","_cluster_decimate","_cluster_decimate_limited","_cluster_free","_qem_decimate","_wedge_decimate","_worldcol_pack","_worldcol_parse_archive","_worldcol_free_archive","_worldpack_encode","_worldplan_instances","_worldplan_resolve","_worldplan_parse_dat","_worldplan_sectors","_worldplan_tables","_worldbuild_convert","_vehpack_encode","_vehpack_convert_handling","_vehparse_ide","_vehparse_handling","_vehparse_water","_vehparse_track","_vehparse_special","_vehparse_carcols","_vehparse_surfaces","_vehbuild_convert","_pedpath_parse","_pedpack_encode","_pedpack_paths","_pedpop_rescale","_pedpop_parse","_pedparse_ide","_pedparse_stats","_pedparse_zones","_pedparse_animgrp","_pedparse_groups","_pedtables_encode","_pedscm_scan","_pedbuild_convert","_ipl_parse_binary","_ipl_parse_text","_ipl_rotation","_ide_parse","_dspk_write"]'
 
 .PHONY: native wasm mirror-roms regenerate-resample
-build/harness$(HOST_EXE): tools/portable/harness.c $(wildcard profiles/*.conf) profiles/targets.txt | build
+build/harness$(HOST_EXE): tools/portable/harness.c tools/portable/gamefiles.h $(wildcard profiles/*.conf) profiles/targets.txt | build
 	$(CC) $(CFLAGS) $< -o $@
 
-build/asset_build$(HOST_EXE): $(LIB_SOURCES) src/game/scm_ipl.h tools/portable/asset_build.c tools/portable/asset_json.c tools/portable/asset_json.h tools/portable/gamefiles.c | build
+build/asset_build$(HOST_EXE): $(LIB_SOURCES) src/game/scm_ipl.h tools/portable/asset_build.c tools/portable/asset_json.c tools/portable/asset_json.h tools/portable/gamefiles.c tools/portable/gamefiles.h | build
 	$(CC) $(CFLAGS) $(LIB_SOURCES) tools/portable/gamefiles.c tools/portable/asset_json.c tools/portable/asset_build.c -lm -o $@
 
 build/asset_manifest$(HOST_EXE): tools/portable/asset_manifest.c | build
@@ -36,7 +36,7 @@ regenerate-resample:
 	@$(MAKE) -f tools/portable/Makefile build/resample_table
 	build/resample_table
 
-native: build/harness$(HOST_EXE) build/asset_build$(HOST_EXE) build/asset_manifest$(HOST_EXE) $(if $(filter Windows_NT,$(OS)),,build/asset_run build/asset_mirror build/resample_table) build/dspk_cli build/texture_cli build/txd_cli build/img_cli build/adpcm_cli build/audio_cli build/audio_pack_cli build/audio_stream_cli build/ogg_cli build/dvid_cli build/mpeg_video_cli build/mpeg_audio_cli build/mpeg_movie_cli build/assets_data_cli build/worldbuild_cli build/pedbuild_cli build/vehbuild_cli build/enexbuild_cli build/ifp_cli build/dff_radius_cli build/dmdl_cli build/libgtasads_assets.so
+native: build/harness$(HOST_EXE) build/asset_build$(HOST_EXE) build/asset_manifest$(HOST_EXE) $(if $(filter Windows_NT,$(OS)),,build/asset_run build/asset_mirror build/resample_table) build/dspk_cli build/texture_cli build/txd_cli build/img_cli build/adpcm_cli build/audio_cli build/audio_pack_cli build/audio_stream_cli build/ogg_cli build/dvid_cli build/mpeg_video_cli build/mpeg_audio_cli build/mpeg_movie_cli build/assets_data_cli build/worldbuild_cli build/pedbuild_cli build/vehbuild_cli build/enexbuild_cli build/ifp_cli build/dff_radius_cli build/dmdl_cli build/libsanopendreas_assets.so
 wasm: web/resources.json web/dspk.mjs web/texture.mjs web/adpcm.mjs web/audio.mjs web/audio_pack.mjs web/audio_stream.mjs web/ogg.mjs web/dvid.mjs web/mpeg_video.mjs web/mpeg_audio.mjs web/mpeg_movie.mjs web/veh.mjs web/enex.mjs web/ifp.mjs web/dff_radius.mjs web/dmdl.mjs web/assets.mjs
 
 web/resources.json: resources.toml build/asset_manifest$(HOST_EXE)
@@ -119,7 +119,7 @@ build/dff_radius_cli: tools/portable/dff.c tools/portable/dff_radius_cli.c tools
 build/dmdl_cli: tools/portable/dmdl.c tools/portable/dmdl_cli.c tools/portable/dmdl.h tools/portable/dff_mesh.c tools/portable/geometry.c tools/portable/cluster.c tools/portable/qem.c | build
 	$(CC) $(CFLAGS) tools/portable/dmdl.c tools/portable/dmdl_cli.c tools/portable/dff_mesh.c tools/portable/geometry.c tools/portable/cluster.c tools/portable/qem.c -lm -o $@
 
-build/libgtasads_assets.so: $(LIB_SOURCES) $(LIB_HEADERS) tools/portable/Makefile tools/portable/resample_coeffs.h tools/portable/vendor/stb_vorbis.c tools/portable/vendor/pl_mpeg.h | build
+build/libsanopendreas_assets.so: $(LIB_SOURCES) $(LIB_HEADERS) tools/portable/Makefile tools/portable/resample_coeffs.h tools/portable/vendor/stb_vorbis.c tools/portable/vendor/pl_mpeg.h | build
 	$(CC) $(CFLAGS) -shared -fPIC $(LIB_SOURCES) -lm -o $@
 
 web/dspk.mjs: tools/portable/dspk.c tools/portable/dspk_cli.c tools/portable/dspk.h

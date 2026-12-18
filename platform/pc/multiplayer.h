@@ -1,0 +1,82 @@
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+namespace pc_ped { struct State; }
+namespace scm { struct Animation; }
+namespace anim { struct Skeleton; }
+namespace mp_game {
+void captureBones(const pc_ped::State* actor,const anim::Skeleton& rig,const int32_t* matrices,float lift);
+int capacity();
+bool checkpoint(bool race,float& x,float& y);
+int occupant(int car,int seat);
+int carOf(int actor);
+const pc_ped::State* remote(int actor);
+int model(int handle);
+unsigned specialAction();
+unsigned drunkLevel();
+bool handleProp(bool fire,bool drop);
+bool drinking();
+int localSkin();
+void playAnimation(int actor,const scm::Animation& anim);
+float animationCommand(int actor,int op,const char* name,float value);
+bool controllable();
+void drown();
+void fall(int points);
+void windup(float heading,float pitch);
+void strike(float heading,int weapon,float pitch);
+int freeSeat(int slot,bool passenger);
+bool startBoard(int slot,unsigned seat);
+bool finishBoard();
+void cancelBoard();
+bool warpSeat(int slot,unsigned place);
+unsigned seat();
+void leaveCar();
+bool passenger();
+int passengerCount(int car);
+bool switchSeat();
+float towLength();
+bool coupled(int first,int second);
+void drive(float vx,float vy,int steer,int keys);
+void seats(int slot,const float* seat,const unsigned char* light);
+const pc_ped::State* actor(int index);
+void fire(int index,int weapon,const float* origin,const float* hit);
+}
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+#include "platform/pc/world_view.h"
+enum mp_key { MP_UP, MP_DOWN, MP_LEFT, MP_RIGHT, MP_ACCEPT, MP_BACK, MP_DELETE };
+void mp_boot_open(const char *settings);
+int mp_boot_frame(uint32_t now);
+void mp_open(const char *settings);
+void mp_close(void);
+int mp_visible(void);
+int mp_connecting(void);
+typedef struct { float x,y,z,yaw,pitch; } mp_camera;
+int mp_fixed_view(pc_world_view *view,mp_camera *saved);
+int mp_connect_view(pc_world_view *view,mp_camera *saved);
+void mp_restore_view(pc_world_view *view,const mp_camera *saved);
+int mp_modal(void);
+int mp_pointer(float x,float y,float width,float height,int clicks);
+int mp_dialog_input(void);
+int mp_password(void);
+unsigned mp_dialog_revision(void);
+void mp_keypress(enum mp_key key, uint32_t now);
+int mp_typing(void);
+void mp_chat_open(void);
+void mp_chat_cancel(void);
+void mp_chat_send(void);
+void mp_chat_delete(void);
+void mp_chat_notice(const char* text);
+const char* mp_draft(void);
+void mp_text(const char *input);
+int mp_playing(void);
+void mp_camera_sway(float* yaw,float* pitch);
+void mp_draw_class(const unsigned char* light);
+int mp_draw_local(const unsigned char* light);
+void mp_tick(uint32_t now, pc_world_view *view);
+void mp_draw(float width, float height);
+#ifdef __cplusplus
+}
+#endif

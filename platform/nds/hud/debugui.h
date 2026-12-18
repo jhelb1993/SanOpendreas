@@ -24,7 +24,7 @@ namespace dbgui {
 
 void enter();                          // console just (re)initialised: full repaint
 void frame(const input::State& in, bool inGame);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 void debugShow(int tab, int cheatCat);   // headless tests: tab 0..6, CHTS category 0..5
 void debugDump(FILE* f);                 // what the console shows, one line per row
 #endif

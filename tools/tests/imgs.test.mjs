@@ -49,7 +49,7 @@ test('IMG v2 index matches Python for synthetic, real and invalid archives', {
     if (build.status !== 0) return t.skip('C compiler unavailable');
     const {default: createModule} = await import('../../web/assets.mjs');
     const module = await createModule();
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-img-index-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-img-index-test-'));
     const archive = join(work, 'test.img');
     const sample = Buffer.alloc(9 * 2048);
     sample.write('VER2');

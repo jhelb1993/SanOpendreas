@@ -1,0 +1,29 @@
+#!/bin/sh
+# Usage: sh platform/vita/stage.sh game DESTINATION [--link]
+set -eu
+source_dir=${1:?game directory required}
+dest=${2:?destination for gameplay data required}
+mode=${3:-copy}
+case "$mode" in --link|copy) ;; *) exit 2;; esac
+if [ -e "$dest" ]; then echo "$dest already exists" >&2; exit 1; fi
+if ! [ "$(wc -c < "$source_dir/data/script/main.scm")" -eq 3079599 ] ||
+   ! [ "$(wc -c < "$source_dir/data/script/script.img")" -eq 581632 ]; then
+    echo "Expected GTA San Andreas PC 1.0 scripts in $source_dir/data/script" >&2
+    exit 1
+fi
+mkdir -p "$dest"
+for path in SAMP/SAMP.img movies/Logo.mpg models/fronten2.txd models/txd/LOADSCS.txd data models/gta3.img models/gta_int.img models/player.img models/particle.txd \
+  models/fonts.txd models/hud.txd models/generic/vehicle.txd anim/anim.img anim/ped.ifp \
+  text/american.gxt audio/CONFIG/EventVol.dat audio/CONFIG/BankLkup.dat audio/CONFIG/PakFiles.dat \
+  audio/sfx/GENRL audio/sfx/FEET audio/sfx/PAIN_A; do
+    case "$path" in
+        SAMP/SAMP.img|movies/*|models/fronten2.txd|models/txd/LOADSCS.txd)
+            [ -f "$source_dir/$path" ] || continue ;;
+    esac
+    mkdir -p "$dest/$(dirname "$path")"
+    if [ "$mode" = --link ]; then
+        cp -al "$source_dir/$path" "$dest/$path"
+    else
+        cp -R "$source_dir/$path" "$dest/$path"
+    fi
+done

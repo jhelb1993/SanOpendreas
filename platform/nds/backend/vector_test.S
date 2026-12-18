@@ -1,5 +1,5 @@
 // Q24 reference candidates used by the ARM9 timing harness only.
-#if defined(GTASADS_DEBUG) && defined(GTASADS_ASMTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_ASMTEST)
 .syntax unified
 .arm
 .section .text.testVectorDot,"ax",%progbits

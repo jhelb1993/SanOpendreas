@@ -274,7 +274,7 @@ void update(int h, const aeveh::Params& p) {
 		}
 	}
 	// PlayHornOrSiren shares one loop. Parked roadblocks can signal with the engine off.
-	if ((p.siren && !p.wrecked && !bicycle) || (running && p.horn && e.s->horn >= 1)) {
+	if ((p.siren && !p.wrecked && !bicycle) || (((running && p.horn) || (p.alarmHorn && !p.wrecked && !bicycle)) && e.s->horn >= 1)) {
 		const uint16_t id = p.siren ? SND_SIREN_WAIL : (uint16_t)e.s->horn;
 		if (e.snd[S_SIGNAL] && e.snd[S_SIGNAL]->p.id != id) stopSnd(e, S_SIGNAL);
 		loop(e, S_SIGNAL, BANK_HORN, id, p, ae::defaultVolume(AE_CAR_HORN) + e.s->volOffset,

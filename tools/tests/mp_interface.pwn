@@ -1,0 +1,41 @@
+#include <open.mp>
+new Text:label;
+main() {}
+public OnGameModeInit() {
+    AddPlayerClass(0,2495.0,-1663.5,13.25,0.0);
+    label=TextDrawCreate(100.0,120.0,"Choose");
+    TextDrawSetSelectable(label,true);
+    TextDrawTextSize(label,200.0,20.0);
+    return 1;
+}
+public OnPlayerSpawn(playerid) {
+    CreatePlayerPickup(playerid,1240,2,2495.0,-1663.5,13.25);
+    SetPlayerCheckpoint(playerid,2495.0,-1663.5,13.25,2.5);
+    SetPlayerRaceCheckpoint(playerid,CP_TYPE_GROUND_NORMAL,2499.0,-1663.5,13.25,2502.0,-1660.0,13.25,3.0);
+    TextDrawShowForPlayer(playerid,label);
+    TextDrawSetString(label,"Select me");
+    ShowPlayerDialog(playerid,42,DIALOG_STYLE_TABLIST_HEADERS,"SA:MP Demo","Name\tCost\nFirst\t10\nSecond\t20","OK","Back");
+    return 1;
+}
+public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {
+    printf("Dialog %d %d %d",dialogid,response,listitem);
+    if (dialogid==42 && response)
+        ShowPlayerDialog(playerid,43,DIALOG_STYLE_INPUT,"Name","Enter a test name","Send","Exit");
+    if (dialogid==43 && response) SelectTextDraw(playerid,0xFFA000FF);
+    return 1;
+}
+public OnPlayerClickTextDraw(playerid,Text:clickedid) {
+    if (clickedid==label) {
+        CancelSelectTextDraw(playerid);
+        TextDrawHideForPlayer(playerid,label);
+        DisablePlayerCheckpoint(playerid);
+        DisablePlayerRaceCheckpoint(playerid);
+        SendClientMessage(playerid,-1,"INTERFACE OK");
+    }
+    return 1;
+}
+public OnPlayerPickUpPlayerPickup(playerid,pickupid) {
+    printf("Pickup %d",pickupid);
+    DestroyPlayerPickup(playerid,pickupid);
+    return 1;
+}

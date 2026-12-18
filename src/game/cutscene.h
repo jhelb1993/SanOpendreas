@@ -43,7 +43,7 @@ bool needsCollision();
 void streamingLead(float& x, float& y);
 void drawPlayer(float x, float y, float z);
 void drawActors(float x, float y, float z);
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 uint32_t elapsed();
 uint32_t total();
 uint8_t stage();

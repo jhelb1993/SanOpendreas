@@ -100,7 +100,7 @@ test('original folder creates a local ROM and assets ZIP in Chromium', {
         spawnSync('ffmpeg', ['-version']).status !== 0)
         return t.skip('Chromium, ffmpeg or WASM unavailable');
     const work = await mkdtemp(join(root, 'build/test-browser-original-'));
-    const profile = await mkdtemp(join(tmpdir(), 'gtasads-browser-profile-'));
+    const profile = await mkdtemp(join(tmpdir(), 'sanopendreas-browser-profile-'));
     await copyFile(resolve(root, 'tools/tests/web_original_smoke.html'),
         join(work, 'index.html'));
     const movie = join(work, 'web_original_smoke.mpg');
@@ -140,7 +140,7 @@ test('PC selector packages unmodified originals with ZIP64 in Chromium', {
     if (spawnSync('chromium-browser', ['--version']).status !== 0)
         return t.skip('Chromium unavailable');
     const work = await mkdtemp(join(root, 'build/test-browser-pc-'));
-    const profile = await mkdtemp(join(tmpdir(), 'gtasads-browser-pc-'));
+    const profile = await mkdtemp(join(tmpdir(), 'sanopendreas-browser-pc-'));
     await copyFile(resolve(root, 'tools/tests/web_pc_smoke.html'),
         join(work, 'index.html'));
     const site = server();

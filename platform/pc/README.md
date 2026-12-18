@@ -1,17 +1,22 @@
 # PC backend (experimental)
 
+Only GTA San Andreas PC 1.0 data is supported. Use a separate installation
+for other editions. Keep the matching data/script/main.scm and script.img
+together. Rebuild converted packs when switching installations. The native
+ports can use data-only folders without gta_sa.exe or samp.dll.
+
 `./build.sh build linux|windows --source game` compiles the native PC runtime
-to `build/linux/gtasa` or `build/windows/gtasa.exe`. It reads IDE/IPL and
+to `build/linux/sanopendreas` or `build/windows/sanopendreas.exe`. It reads IDE/IPL and
 streaming IPL placements, IMG archives, DFF meshes and TXD textures directly
 from the original installation. The converter leaves that installation untouched.
 Run it with the original game directory as the first argument, for example
-`build/linux/gtasa game`. Linux requires SDL2, OpenGL and zlib. Windows uses Win32
+`build/linux/sanopendreas game`. Linux requires SDL2, OpenGL and zlib. Windows uses Win32
 and OpenGL.
 
 ### Direct GNU Make builds
 
 From the repository root, choose the target for your machine. Each executable
-lands in `build/<target>/gtasa`. The PC Makefile uses the host toolchain
+lands in `build/<target>/sanopendreas`. The PC Makefile uses the host toolchain
 directly and does not invoke Docker.
 
 ```sh
@@ -22,7 +27,7 @@ make -j4 -f platform/pc/Makefile linux-aarch64-rpi
 
 For direct Make builds, generate the optional shared pack separately with
 `make -j4 -f platform/pc/Makefile pc-assets PC_SOURCE=game`.
-Run the native build with `./build/linux/gtasa game`. Use F1 to switch
+Run the native build with `./build/linux/sanopendreas game`. Use F1 to switch
 the 64-bit build to Low-End.
 
 ### SDL2 targets
@@ -34,7 +39,7 @@ the 64-bit build to Low-End.
 | `./build.sh linux-aarch64-rpi` | 64-bit Raspberry Pi OS or ARM64 Linux | Low-End |
 | `./build.sh openbsd` | Native OpenBSD, untested | Standard |
 
-Run `build/<profile>/gtasa game`. All SDL builds require desktop OpenGL 2.1
+Run `build/<profile>/sanopendreas game`. All SDL builds require desktop OpenGL 2.1
 compatibility support. An OpenGL ES-only driver cannot run this renderer.
 For OpenBSD use GNU Make (`gmake`), pkg-config, SDL2, X11 and OpenGL headers.
 The harness selects gmake on OpenBSD. Native OpenBSD compilation and gameplay
@@ -52,7 +57,7 @@ F1 opens Graphics Settings. Standard uses a 1280×720 window, 350 m range,
 Low-End uses 960×540, 200 m, 256 models, 1024 textures and 8 reads.
 The window remains resizable. Cache limits count entries, so memory use
 depends on the loaded assets. SDL stores `graphics-<profile>.cfg` in the
-user preference directory for SARewrite/gtasa.
+user preference directory for sanopendreas.
 
 ### Optional Low-End data
 
@@ -62,7 +67,7 @@ or `./build.sh assets openbsd` once. The host needs a C compiler and zlib
 development headers. A cross build also needs the target zlib library.
 
 Run from the project root, or copy the pack beside the executable. Set
-`GTASADS_PC_PACK` to select a different path. Keep the original game directory
+`SANOPENDREAS_PC_PACK` to select a different path. Keep the original game directory
 available for map placement, player clothes, text, weather and fallback data.
 The pack is shared across little-endian SDL targets. It contains exterior
 world geometry grouped by material, RGBA world textures up to 256×256,
@@ -94,8 +99,8 @@ Windows currently starts in the explorer.
 | I / K or keypad 8 / 2 airborne | Release the accelerator to pitch the nose down / up |
 | W + S at rest | Spin the rear tyres in rear-wheel-drive cars |
 | Move mouse or use arrow keys | Rotate camera |
-| Hold right mouse button | Face a nearby pedestrian in front of the camera |
-| Left mouse button | Punch once or hold for a three-hit combo |
+| Hold right mouse button | Aim freely through the centre reticle |
+| Left mouse button | Fire or punch, hold for a three-hit combo when unarmed |
 | H | Hold the vehicle horn |
 | F1 | Open Graphics Settings |
 | F3 | Mute or restore sound effects |
@@ -103,6 +108,18 @@ Windows currently starts in the explorer.
 | F2 | Toggle free camera and return to the player |
 | Space / Left Ctrl in free camera | Rise / descend |
 | Escape | Exit |
+
+SDL opens the first mapped gamepad and looks for a replacement on disconnect.
+In the startup menu, use the D-pad with A to select or B to go back.
+On foot, use the left stick to move and the right stick to look around.
+Hold LT to lock on to a visible target, press RT to fire or punch,
+use LB/RB to cycle weapons and B to reload. A sprints, X jumps and Y
+enters or leaves a car. In a car RT accelerates, LT brakes or reverses,
+X applies the handbrake and the left stick button sounds the horn.
+
+Right mouse aiming always takes priority over LT. A connected gamepad
+can still control movement during mouse aiming. Set `PC_TEST_AIM=1`
+with `PC_TEST_DRIVE=1` in the Linux walk test to exercise both modes.
 
 The gameplay HUD shows the clock, cash, health and any armour at the top right.
 Vehicle and neighbourhood names fade in when entering a car or changing zones.
@@ -200,9 +217,21 @@ Standard allows up to 15 pedestrians and Low-End up to seven at normal
 script density. Zone-specific specialist models are still pending.
 Eight gangs can appear according to the original territory strengths.
 The game loads up to 24 gang models on Standard and 16 on Low-End. These
-actors share the pedestrian limit. Nearby members of the same gang can
-join a fistfight if they see you hit one of their own. Changing a territory
-through SCM affects new spawns while existing pedestrians keep their identity.
+actors share the pedestrian limit. Gang members can carry different
+guns, fight rival groups and defend nearby allies. They hold fire when
+another pedestrian or a car blocks the shot. Rival fights do not raise
+your wanted level. Changing territory or gang weapons through SCM affects
+new spawns. Individual relationship changes affect existing pedestrians.
+Run `PC_TEST_DRIVE=1 PC_TEST_GANG=1 build/linux/pc_walk_test game`
+to test these encounters.
+
+Armed pedestrians can crouch behind parked cars and take turns stepping
+out to fire. A gang passenger can engage rivals from passing traffic.
+The offline driver can fire an SMG while aiming. Hold the right mouse
+button and fire with the left, or hold LB and fire with RB on a gamepad.
+Your previous weapon stays selected for use on foot. Run
+`PC_TEST_DRIVE=1 PC_TEST_TACTICS=1 build/linux/pc_walk_test game`
+to check cover, passenger tasks and the driver fire restriction.
 A hit interrupts conversations. Some civilians flee. Others follow you
 and keep fighting even after you stop attacking. Run more than 25 m
 away, board a vehicle or go swimming to end a civilian pursuit. The mouse is released in settings and on focus loss.
@@ -270,7 +299,7 @@ SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_RULES=1 build/linux/pc_walk_te
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_RADAR=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_POLICE=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_MELEE=1 build/linux/pc_walk_test game
-SDL_VIDEODRIVER=offscreen PC_TEST_LOWEND=fallback GTASADS_PC_PACK=/dev/null build/linux/pc_walk_test game
+SDL_VIDEODRIVER=offscreen PC_TEST_LOWEND=fallback SANOPENDREAS_PC_PACK=/dev/null build/linux/pc_walk_test game
 ```
 
 Both tests require OpenGL. Omit the SDL override to use a desktop display.
@@ -281,9 +310,35 @@ jumping, landing, a three-metre fall, sprinting into a wall and camera
 clearance. It also swims to the beach near the pier and checks recovery
 from both a fall outside the map and the open sea boundary. Its optional second argument is a filename prefix for PPM captures.
 
+### Startup
+
+Enter or Space skips the current logo or title and confirms a choice.
+Use Up/Down, W/S or the mouse wheel to navigate. Escape goes back or
+highlights Quit Game. Start Game offers Story Mode (regular free roam)
+and YOLO Mode (armed free roam). The campaign is still pending.
+The logo plays from `movies/Logo.mpg` with its embedded audio. The
+title and menu use `models/txd/LOADSCS.txd` and `models/fronten2.txd`.
+Missing art or video is skipped. Without the HUD font, normal play
+starts automatically. Set `PC_TEST_FRONTEND=1` on the Linux walk test
+to exercise the boot sequence and both start choices.
+
 ### Gameplay status
 
-The SDL builds support walking, swimming, fist fights, driving and ambient traffic.
+The SDL builds support walking, swimming, combat, driving and ambient traffic.
+Offline on foot, press F6 to toggle the YOLO loadout. It gives 500 rounds
+per firearm (weapon IDs 22–34 and 38). These include three pistols,
+three shotguns, three SMGs, the AK-47, M4, country rifle, sniper rifle
+and minigun. Each keeps its own magazine and reserve. Toggle it off to
+restore the previous inventory. Cycle with the wheel or Q, reload with R,
+hold the right mouse button to aim and fire with the left button.
+Aiming with the sniper rifle gives 3x zoom. Empty magazines reload
+automatically when reserve ammo is available. EMPTY means both are depleted.
+The regular inventory can collect dropped guns by walking over them.
+Run `PC_TEST_DRIVE=1 PC_TEST_WEAPONS=1 build/linux/pc_walk_test game`
+for the gunplay test. Use PC_TEST_SHOOTING for NPC fire, armour and
+SCM area conditions, or PC_TEST_AIM for mouse and controller targeting.
+Armed enemies and police at two or more stars can now fire on foot.
+Vehicles, walls and other pedestrians can block their line of fire.
 The melee test exercises targeting, hit timing, health, civilian reactions,
 knockout, cash collection, pickup expiry and wanted stars through the shared SCM VM.
 A small SCM thread uses the shared VM to create the car and query its live
@@ -311,5 +366,84 @@ Add `PC_TEST_OPPOSITE=1` to the traffic test to approach the passenger
 side. Distant drivers use simple silhouettes. The full player
 state machine, diving, interiors,
 vehicle recovery, zone-specific population, original campaign scripts, missions,
-menus, mission markers, subtitles, streamed music, dialogue and saves remain pending. The window title uses the
+in-game script menus, mission markers, subtitles, streamed music, dialogue and saves remain pending. The window title uses the
 shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
+
+### Multiplayer
+
+After loading, press F4. Select a field with Up/Down and press Enter to edit.
+Typing replaces its contents. Enter accepts and Escape cancels. Select
+**Check server** to query the address. Escape or F4 closes the panel and
+stops refreshes. Settings are stored in `multiplayer.cfg` under SDL's
+sanopendreas preference directory. Only **Join Game** sends the nickname.
+
+On foot, press F4, Down, Enter to join. Use Left/Right to choose a class
+and Enter to spawn. F4 leaves and restores the offline player. The legacy
+client requires the [open.mp protocol tables](../../MULTIPLAYER-TODO.md)
+at build time. Choose **SA:MP** from the main menu to edit the
+server, check its status or join. Back returns to the main menu before
+joining. Up to 32 remote players can appear on foot. Skins load on demand.
+On foot, use WASD to run, hold Left Shift to sprint or Left Alt to walk,
+and press Space to jump. Other players receive the movement animations.
+Jump facing a ledge to climb it. Toggle crouch with C or the left stick
+button on a controller. Vita uses D-pad Down and 3DS uses L + D-pad Down.
+Move while crouching to stay low, hold Walk to sneak, or sprint to stand.
+At the water surface, tap Attack to dive and tap it again to surface.
+Look up or down while swimming underwater to change depth. The blue
+breath bar refills at the surface. Swim faster with Sprint.
+When holding a drink or cigarette, use left click to use it and E to drop it.
+Close the test menu before using the item. Repeated use requires 3.5 seconds.
+Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
+Place it under the game directory. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
+aim, hit reports, armour, death and respawn. Nearby players in view have
+name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
+grenades when available and use attack. Interact enters or exits a car.
+Hold aim while interacting to request a passenger seat. The twelve
+vehicle slots stream original meshes, textures and colours by model ID.
+A fallback car may appear while loading. Manual entry and exit animate
+for local and streamed players. Server seat assignments take effect
+immediately. The vehicle test server's /tests menu has separate motorcycle,
+boat, plane and helicopter entry locations. Select one, close the menu
+and press E to board. Stop before leaving. The same menu controls locks,
+engine, lights, siren, alarm, doors, windows, objective marker, damage
+and repairs for your current vehicle
+or the first test car when on foot. Start the engine from the menu if
+the server has turned it off. Tap the horn on an emergency vehicle or
+one with a server-enabled siren to toggle it.
+
+For a side-by-side vehicle check, run tools/tests/mp_vehicle.pwn on a fresh
+open.mp server. Stay on foot at spawn and use /tests. Choose Window camera,
+then Mark for me, Remove marker, Open windows and Close windows. Choose
+Light camera, Engine on, Signals off and Lights on. Reset camera restores
+the chase view. Repeat with the other client on a fresh server so neither
+client inherits the other run's vehicle state. Compare the same aspect
+ratio. The camera jumps immediately even for smooth look-at requests.
+
+For weather checks, use the same /tests menu. Sunset, Rain, Fog,
+Sandstorm and Moonlight move the camera above Grove Street. Clear noon
+restores the chase view. Run clock and Pause clock control the progression
+of game time. Add `PC_TEST_MP_WEATHER=1` to the network vehicle test to
+exercise these controls and verify that leaving restores offline time
+and weather. Rain and dust build up gradually.
+
+The shared sky uses models/particle.txd. Refresh the staged 3DS game
+directory with `make -j4 -f platform/3ds/Makefile 3ds-stage`. The Vita
+staging script already includes the texture dictionary.
+
+Knife combos and throws use the original
+animation clips. Grenades use a fixed 60 Hz simulation on each client.
+Network delay and differences in local map collision can affect impacts.
+
+Press T or F6 to type. Press Enter to send or Escape to cancel.
+Messages and slash commands accept up to 128 ASCII characters.
+Chat lines stay visible until newer messages push them off the screen.
+
+
+Run `make -j4 multiplayer-test` for offline checks. With a local server
+listening at 127.0.0.1 on UDP port 7777, run
+`build/multiplayer-test --localhost` for a live information query.
+
+For a live join and return test on the local server, build
+`make -j4 -f platform/pc/Makefile build/linux/pc_walk_test` and run
+`SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_JOIN=1 build/linux/pc_walk_test game /tmp/join`.
+This logs in as Player and leaves after spawning.

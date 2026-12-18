@@ -46,7 +46,7 @@ static void closePauseMenu() {
 }
 
 static void boot() {
-#ifdef GTASADS_DSI
+#ifdef SANOPENDREAS_DSI
 	if (isDSiMode()) setCpuClock(true);
 #endif
 	mem::init();   // carve the RAM regions before anything allocates
@@ -54,7 +54,7 @@ static void boot() {
 	hud::init();
 	timing::init();
 	renderer::init();
-#ifdef GTASADS_DSI
+#ifdef SANOPENDREAS_DSI
 	if (!isDSiMode()) {
 		hud::log("DSi mode required (16 MB RAM)");
 		return;
@@ -67,7 +67,7 @@ static void boot() {
 		return;
 	}
 	hud::log("fs: %s", fs::backend());
-#ifndef GTASADS_QUICKTEST
+#ifndef SANOPENDREAS_QUICKTEST
 	// boot sequence: rockstar logo + SA intro cinematic (skippable)
 	// Keep the GX layer black while the bitmap player switches movies.
 	video::beginFrame();
@@ -88,8 +88,8 @@ static void boot() {
 int main() {
 	defaultExceptionHandler();
 	boot();
-#ifdef GTASADS_QUICKTEST
-#if defined(GTASADS_DEBUG) && defined(GTASADS_PERFMENUTEST)
+#ifdef SANOPENDREAS_QUICKTEST
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_PERFMENUTEST)
 	cutscene::setEnabled(false);
 #endif
 	FrontEndMenuManager.m_WantsStartGame = true;
@@ -207,7 +207,7 @@ int main() {
 			if (playing) {
 				const bool scene = cutscene::active();
 				if (scene) {
-#if defined(GTASADS_DEBUG) && defined(GTASADS_CUTSKIPTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_CUTSKIPTEST)
 					static int sceneFrames;
 					cutscene::update(++sceneFrames == 40 ? (u32)KEY_B : in.down);
 #else

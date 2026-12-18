@@ -1,3 +1,4 @@
+/firmware/
 /build/
 *.nds
 *.elf
@@ -40,8 +41,10 @@
 /compile_commands.json
 /.cache/
 
-# original PC game files (copyrighted, copied locally from the Steam install)
+# Local GTA San Andreas 1.0 and SA:MP files
 /game/
+/samp_data/
+sa.json
 
 # generated from game/ by the native asset builder
 /nitrofs/

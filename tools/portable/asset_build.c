@@ -1361,6 +1361,7 @@ static int stage(context *ctx, const char *selected) {
                 !strcmp(kind, "vehicles") || !strcmp(kind, "entry_exits") ||
                 !strcmp(kind, "points")) {
                 const char *ext = strrchr(path, '.');
+                relevant |= !strcmp(path, "data/script/script.img");
                 relevant |= !strncmp(path, "data/", 5) && ext &&
                     (!strcmp(ext, ".dat") || !strcmp(ext, ".ide") ||
                      !strcmp(ext, ".ipl") || !strcmp(ext, ".zon") ||
@@ -1478,6 +1479,7 @@ int main(int argc, char **argv) {
     ctx->output = output;
     int ok = asset_json_open(&ctx->json, "web/resources.json") &&
              gamefiles_init(&ctx->game, source) &&
+             gamefiles_check_sa10(&ctx->game, selected ? SA10_SECTION : SA10_FULL) &&
              scan(&ctx->files, source, "", 0) &&
              ensure_dir(output);
     if (ok && same_directory(source, output)) {

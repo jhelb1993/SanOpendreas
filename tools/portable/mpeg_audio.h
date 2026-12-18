@@ -1,5 +1,5 @@
-#ifndef GTASADS_MPEG_AUDIO_H
-#define GTASADS_MPEG_AUDIO_H
+#ifndef SANOPENDREAS_MPEG_AUDIO_H
+#define SANOPENDREAS_MPEG_AUDIO_H
 
 #include <stddef.h>
 #include <stdint.h>

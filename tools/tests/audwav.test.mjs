@@ -6,7 +6,7 @@ import test from 'node:test';
 import {analyzeWave, readWave} from '../audwav.mjs';
 
 test('WAV analyzer reads stereo PCM16 and produces the waveform PNG', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'gtasads-audwav-test-'));
+    const root = await mkdtemp(join(tmpdir(), 'sanopendreas-audwav-test-'));
     const wav = join(root, 'capture.wav'), png = join(root, 'capture.png');
     const data = Buffer.alloc(52);
     data.write('RIFF');

@@ -11,10 +11,10 @@
 namespace carrec { struct Bank; }
 namespace scm_host {
 carrec::Bank& recordings();
-#ifdef GTASADS_POLICEFLIGHTTEST
+#ifdef SANOPENDREAS_POLICEFLIGHTTEST
 int debugPoliceFlight(bool& light);
 #endif
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMEVENTTEST)
 unsigned debugDetention();
 #endif
 
@@ -39,7 +39,7 @@ bool equipmentChord(int model,uint32_t held);
 bool controlOn();
 int taxiCustomer();
 void toggleRecruit();
-#ifdef GTASADS_SCMSEATTEST
+#ifdef SANOPENDREAS_SCMSEATTEST
 void seatTest(unsigned frame);
 #endif
 void addTrafficPassenger(int id,unsigned roll);
@@ -55,11 +55,11 @@ bool detainPed(int worldPed);
 void clearMissionUi();
 scm::Vm& vm();
 scm::Host& host();
-#ifdef GTASADS_SCMCHATTEST
+#ifdef SANOPENDREAS_SCMCHATTEST
 int activeSpeechBank();
 #endif
 const char* activeText();
-#ifdef GTASADS_RYDERTEST
+#ifdef SANOPENDREAS_RYDERTEST
 void passengerTrace(int handle, char* buf, int n);
 #endif
 void statsLine(char* buf, int n);

@@ -1,4 +1,4 @@
-import {addHandlingFile, directoryFiles, indexFiles, missingFiles,
+import {checkGameVersion, addHandlingFile, directoryFiles, indexFiles, missingFiles,
         missingConversionFiles, selectedFiles} from './folder.mjs';
 import {convertOriginalIMGs} from './local_imgs.mjs';
 import {convertOriginalEntrances} from './local_entrances.mjs';
@@ -168,6 +168,7 @@ async function select(entries) {
         const scanned = [];
         for await (const entry of entries) scanned.push(entry);
         files = indexFiles(scanned);
+        checkGameVersion(files);
         await refreshSelection();
     } catch (error) {
         files = null;
@@ -256,7 +257,7 @@ async function exportPC() {
         throw new Error('PC archives require a browser with streaming file saves (Edge or Chrome over HTTPS or localhost).');
     const mode = variant.value;
     const handle = await window.showSaveFilePicker({
-        suggestedName: `sarewrite-${mode}-assets.zip`,
+        suggestedName: `sanopendreas-${mode}-assets.zip`,
         types: [{description: 'ZIP archive', accept: {'application/zip': ['.zip']}}]
     });
     const destination = await handle.createWritable();
@@ -321,7 +322,7 @@ exportButton.addEventListener('click', async () => {
                 'Saving a full ZIP requires a secure origin. Open this installer through HTTPS or http://localhost:8765 (using the SSH tunnel), not its LAN IP.');
         if ('showSaveFilePicker' in window) {
             const handle = await window.showSaveFilePicker({
-                suggestedName: `gtasads-${mode}.zip`,
+                suggestedName: `sanopendreas-${mode}.zip`,
                 types: [{description: 'ZIP archive', accept: {'application/zip': ['.zip']}}]
             });
             destination = await handle.createWritable();
@@ -392,7 +393,7 @@ exportButton.addEventListener('click', async () => {
                     const url = URL.createObjectURL(new Blob(chunks, {type: 'application/zip'}));
                     const link = document.createElement('a');
                     link.href = url;
-                    link.download = `gtasads-${mode}.zip`;
+                    link.download = `sanopendreas-${mode}.zip`;
                     link.click();
                     setTimeout(() => URL.revokeObjectURL(url), 60000);
                 }

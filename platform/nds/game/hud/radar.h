@@ -11,7 +11,7 @@ namespace radar {
 
 scm::ScriptRadar& script();
 constexpr int MAP_TYPE_COUNT = 16;
-#if defined(GTASADS_ASMTEST) && defined(GTASADS_RADAR_BG2)
+#if defined(SANOPENDREAS_ASMTEST) && defined(SANOPENDREAS_RADAR_BG2)
 void presentAffine();
 extern u32 bgFrames, bgCopies, bgTicks, bgDeferred, bgOverruns;
 #endif

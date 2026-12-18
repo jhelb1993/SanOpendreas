@@ -17,7 +17,7 @@
 
 enum { MAX_ROM_SIZE = 16 * 1024 * 1024 };
 static const char *release_api =
-    "https://api.github.com/repos/sammwyy/gtasands/releases/latest";
+    "https://api.github.com/repos/jhelb1993/SanOpendreas/releases/latest";
 
 static int mkdirs(const char *path) {
     char name[PATH_MAX];
@@ -101,7 +101,7 @@ static int field(asset_json *doc, int object, const char *key,
 }
 
 static int valid_release_url(const char *url) {
-    const char *prefix = "https://github.com/sammwyy/gtasands/releases/download/";
+    const char *prefix = "https://github.com/jhelb1993/SanOpendreas/releases/download/";
     if (strncmp(url, prefix, strlen(prefix))) return 0;
     for (const char *p = url + strlen(prefix); *p; p++)
         if (*p < '!' || *p == '"' || *p == '\'' || *p == '\\' ||
@@ -118,7 +118,7 @@ static int mirror(const char *metadata, const char *output) {
         int item = asset_json_at(&doc, list, i);
         char name[32], digest[80], url[2048];
         if (!field(&doc, item, "name", name, sizeof name) ||
-            (strcmp(name, "gtasads.nds") && strcmp(name, "gtasads.dsi")) ||
+            (strcmp(name, "sanopendreas.nds") && strcmp(name, "sanopendreas.dsi")) ||
             !field(&doc, item, "digest", digest, sizeof digest) ||
             !field(&doc, item, "browser_download_url", url, sizeof url) ||
             !valid_release_url(url) || strncmp(digest, "sha256:", 7) ||

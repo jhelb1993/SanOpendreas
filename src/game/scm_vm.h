@@ -42,7 +42,7 @@ constexpr int MAX_MISSIONS = 200;
 constexpr int MAX_STREAMED_ENTRIES = 96;
 constexpr int MAX_STREAM_SLOTS = 4;
 constexpr int PAGE_SIZE = 4096;
-#ifdef GTASADS_DSI
+#ifdef SANOPENDREAS_DSI
 constexpr int PAGE_COUNT = 8;        // 32 KB paged bytecode cache on DSi
 #else
 constexpr int PAGE_COUNT = 4;        // 16 KB paged bytecode cache on DS / host
@@ -84,6 +84,8 @@ struct AimOrder {
 	int actor,car,ms,mode;
 	float point[3],offset[3],radius;
 	bool moving,fire;
+	uint8_t driveStyle;
+	bool rightSeat;
 	static bool handles(int op) {
 		switch (op) {
 		case 0x0634: case 0x0637: case 0x0667: case 0x0672: case 0x06C2:
@@ -834,6 +836,7 @@ struct Host {
 	void turnChar(int actor, float heading);
 	virtual void taskFace(int actor, int target, float x, float y);
 	virtual void mountChanged(int, bool) {}
+	virtual void armMount(int, int, float) {}
 	virtual void placeMounted(int actor, float x, float y, float z, float heading) {
 		setCharPos(actor, x, y, z);
 		setCharHeading(actor, heading);
@@ -1087,11 +1090,19 @@ struct Host {
 // One source per victim. Cars and actors have overlapping SCM handles.
 struct DamageHistory {
 	static constexpr int Cars = Host::CarSlots, Peds = 16;
-	uint8_t source[1 + Cars + 1 + Peds]{};
+	// Desktop and handheld free roam use handles 2..26 alongside
+	// the original mission pool at 100..115. Keep ARM9 storage unchanged.
+#ifdef ARM9
+	static constexpr int StreetActors=0;
+#else
+	static constexpr int StreetActors=25;
+#endif
+	static constexpr int Entries=1+Cars+1+Peds+StreetActors;
+	uint8_t source[Entries]{};
 	// 051C needs the driver at impact even when 051D reports the car.
 	uint8_t driver[Cars]{};
 	// Store ID + 1 so a zero-filled slot differs from an unarmed hit (ID 0).
-	uint8_t cause[1 + Cars + 1 + Peds]{};
+	uint8_t cause[Entries]{};
 	void setCause(Parent kind, int handle, int type) {
 		if (const int i = key(kind, handle)) cause[i] = (unsigned)type <= Fall ? type + 1 : 0;
 	}
@@ -1107,6 +1118,7 @@ struct DamageHistory {
 		if (kind == Parent::Char) {
 			if (handle == 1) return Cars + 1;
 			if (handle >= 100 && handle < 100 + Peds) return Cars + 2 + handle - 100;
+			if (handle>=2 && handle<2+StreetActors) return Cars+Peds+handle;
 		}
 		return 0;
 	}
@@ -1135,7 +1147,7 @@ struct DamageHistory {
 	}
 	// A traffic car can hurt a mission actor before it has a script handle.
 	static constexpr int Ambient = 128;
-	static_assert(Cars + 1 + Peds < Ambient);
+	static_assert(Entries<=Ambient);
 	void recordAmbient(int victim, int slot) {
 		if (const int i = key(Parent::Char,victim))
 			source[i] = unsigned(slot) < 128 ? Ambient + slot : 0;

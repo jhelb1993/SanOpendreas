@@ -148,7 +148,7 @@ test('native DMDL CLI matches Python and browser for the first real model', {
             drop_damage: false};
         const {inputs, outputs} = await compare('cli', module, source,
             [entry], params);
-        const work = await mkdtemp(join(tmpdir(), 'gtasads-dmdl-cli-test-'));
+        const work = await mkdtemp(join(tmpdir(), 'sanopendreas-dmdl-cli-test-'));
         const input = join(work, entry.name), output = join(work, 'model.dmdl');
         await writeFile(input, inputs[0][1]);
         const run = spawnSync(join(root, 'build/dmdl_cli'),

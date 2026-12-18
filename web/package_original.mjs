@@ -1,4 +1,4 @@
-import {indexFiles, missingFiles} from './folder.mjs';
+import {checkGameVersion, indexFiles, missingFiles} from './folder.mjs';
 import {ZipWriter} from './zip.mjs';
 
 export async function packageOriginal({target, files, destination, progress = () => {}}) {
@@ -8,9 +8,10 @@ export async function packageOriginal({target, files, destination, progress = ()
     const missing = missingFiles(original);
     if (missing.length)
         throw new Error(`Missing original files: ${missing.join(', ')}`);
+    checkGameVersion(original);
     const archive = new ZipWriter(destination, {zip64: true});
     try {
-        const note = `SARewrite ${target} original assets\n\n` +
+        const note = `SanOpendreas ${target} original assets\n\n` +
             'This archive contains only unmodified original game files, without an executable. ' +
             'A separate experimental PC world viewer can be built from the repository; ' +
             'this ZIP alone is not a playable release.\n';

@@ -1,5 +1,5 @@
-#ifndef GTASADS_RADAR_H
-#define GTASADS_RADAR_H
+#ifndef SANOPENDREAS_RADAR_H
+#define SANOPENDREAS_RADAR_H
 
 #include <stddef.h>
 #include <stdint.h>

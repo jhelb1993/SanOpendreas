@@ -5,14 +5,14 @@ extern "C" {
 #endif
 
 // PC-only little-endian format. No native pointers, long or size_t on disk.
-enum { PC_MESH=1, PC_TEXTURE, PC_COLLISION, PC_ANIM, PC_PACK_VERSION=2 };
+enum { PC_MESH=1, PC_TEXTURE, PC_COLLISION, PC_ANIM, PC_PACK_VERSION=3 };
 typedef struct { uint32_t magic, version, source, count, directory, checksum; } pc_pack_header;
 typedef struct {
     uint64_t key;
     uint32_t offset, compressed, size, extra;
 } pc_pack_entry;
 typedef struct { float xyz[3], uv[2]; } pc_vertex;
-typedef struct { uint32_t count; uint8_t color[4]; char texture[128]; } pc_batch;
+typedef struct { uint32_t count; uint8_t color[4]; char texture[126]; uint16_t material; } pc_batch;
 typedef struct { uint32_t vertices, batches; } pc_geometry;
 #define PC_PACK_MAGIC 0x4b504153u
 #define PC_PACK_MAX (32u*1024*1024)

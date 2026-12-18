@@ -1,5 +1,5 @@
-#ifndef GTASADS_ENEX_H
-#define GTASADS_ENEX_H
+#ifndef SANOPENDREAS_ENEX_H
+#define SANOPENDREAS_ENEX_H
 
 #include "ipl.h"
 

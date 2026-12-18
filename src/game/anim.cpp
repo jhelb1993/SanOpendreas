@@ -12,7 +12,7 @@
 // Row-vector convention everywhere: p' = p * M, M = M_a * M_b means "a then b".
 namespace anim {
 
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 static_assert(sizeof(Local) == 7 * sizeof(s32));
 static_assert(sizeof(Node) == 4 && offsetof(Node, parent) == 0 && offsetof(Node, boneId) == 2);
 static_assert(sizeof(Sequence) == 4 && offsetof(Sequence, data) == 0);
@@ -53,7 +53,7 @@ void quatToMat(const s32* q, s32* m) {
 }
 
 // m = a * b, row-vector convention: R = Ra.Rb, t = ta.Rb + tb (all s32, 4x3).
-#if !defined(ARM9) || defined(GTASADS_ASMTEST) || defined(GTASADS_ANIM_CPP)
+#if !defined(ARM9) || defined(SANOPENDREAS_ASMTEST) || defined(SANOPENDREAS_ANIM_CPP)
 void matMulCpp(const s32* a, const s32* b, s32* m) {
 	for (int r = 0; r < 3; r++)
 		for (int c = 0; c < 3; c++)
@@ -70,7 +70,7 @@ extern "C" void animMatMul(const s32*, const s32*, s32*);
 #endif
 
 static inline void matMul(const s32* a, const s32* b, s32* m) {
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	animMatMul(a, b, m);
 #else
 	matMulCpp(a, b, m);
@@ -141,13 +141,13 @@ extern "C" void animRotationCpp(const s32* input, s32* m) {
 
 #if defined(ARM9)
 extern "C" void animRotation(const s32* input, s32* m);
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 void normalizeTest(s32* q) { normalize(q); }
 #endif
 #endif
 
 static inline void blendRotation(const s32* q, s32* m) {
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	animRotation(q, m);
 #else
 	animRotationCpp(q, m);
@@ -174,7 +174,7 @@ static inline int usableFrames(Sequence s) {
 	return frames;
 }
 
-#if !defined(ARM9) || defined(GTASADS_ANIM_CPP) || defined(GTASADS_ASMTEST)
+#if !defined(ARM9) || defined(SANOPENDREAS_ANIM_CPP) || defined(SANOPENDREAS_ASMTEST)
 void lerpKeysCpp(const int16_t* ka, const int16_t* kb, int32_t t, s32* q) {
 	const s32 f = keyFrac(t, ka[4], kb[4]);
 	s32 dot = 0;
@@ -184,7 +184,7 @@ void lerpKeysCpp(const int16_t* ka, const int16_t* kb, int32_t t, s32* q) {
 }
 #endif
 
-#if defined(ARM9) && (!defined(GTASADS_ANIM_CPP) || defined(GTASADS_ASMTEST))
+#if defined(ARM9) && (!defined(SANOPENDREAS_ANIM_CPP) || defined(SANOPENDREAS_ASMTEST))
 extern "C" void animLerp(const int16_t*, const int16_t*, s32, s32*);
 void lerpKeysArm(const int16_t* ka, const int16_t* kb, int32_t t, s32* q) {
 	const int32_t a = ka[4], b = kb[4];
@@ -198,7 +198,7 @@ struct Keys { const int16_t* a; const int16_t* b; };
 static Keys seqRot(Sequence s, uint8_t& cursor, int32_t t, s32* q) {
 	const int stride = anim_backend::keyStride(s);
 	const uint8_t* k = anim_backend::keys(s);
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	const uint64_t pair = animKeyPair(k, anim_backend::frames(s), stride, &cursor, t);
 	const auto* ka = reinterpret_cast<const int16_t*>((uintptr_t)pair);
 	const auto* kb = reinterpret_cast<const int16_t*>((uintptr_t)(pair >> 32));
@@ -218,7 +218,7 @@ static Keys seqRot(Sequence s, uint8_t& cursor, int32_t t, s32* q) {
 // trans keys are s16 units of 1/1024 -> s32 20.12 is *4
 static void lerpTrans(Sequence s, const int16_t* ka, const int16_t* kb, int32_t t, s32* out) {
 	const s32 f = keyFrac(t, ka[4], kb[4]);
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	animTransKeys(out, ka + 5, kb + 5, f, 2 + anim_backend::translationShift(s));
 #else
 	for (int c = 0; c < 3; c++)
@@ -321,7 +321,7 @@ bool play(Player& p, const Skeleton* m, Clip clip) {
 			                             anim_backend::keyStride(s));
 			if (last > p.duration) p.duration = (uint16_t)last;
 			if (anim_backend::boneTag(s) >= 0) {
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 				animMapTrack(m->nodes, m->numBones, anim_backend::boneTag(s), p.nodeSeq, s.data);
 #else
 				for (int n = 0; n < m->numBones; n++)
@@ -403,7 +403,7 @@ void sampleLocal(const Skeleton* m, Player& p, Local* out) {
 				L.t[2] = m->bonePos[n * 3 + 2];
 			}
 		} else {
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 			n += animCopyBindRun(&L, m->bindQ + n * 4, m->bindLocal + n * 12,
 			                     p.nodeSeq + n, m->numBones - n) - 1;
 #else
@@ -424,7 +424,7 @@ void overlayRotations(const Skeleton* m, Player& p, Local** poses, int count, in
 		for (int j = 0; j < count; ++j) {
 			s32* dst = poses[j][i].q;
 			if (weight == 4096) { memcpy(dst, q, sizeof q); continue; }
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 			animOverlay(dst, q, weight);
 #else
 			s32 dot = 0;
@@ -460,7 +460,7 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 		evalBind(m, world);
 		return;
 	}
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	if (n == 1 || (n == 2 && wsum == 4096 && w4096[0] > 0 && w4096[1] > 0)) {
 		animPoseWorld(m->nodes, m->numBones, world, locals[0], n == 2 ? locals[1] : nullptr, w4096[0]);
 		return;
@@ -482,7 +482,7 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 	for (int b = 0; b < m->numBones; b++) {
 		s32 q[4] = { 0, 0, 0, 0 };
 		s64 t[3] = { 0, 0, 0 };
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 		pedBlendLocal(locals, w4096, n, b, q, t);
 		blendRotation(q, lm);
 		pedBlendTranslation(t, lm + 9, invW);
@@ -507,7 +507,7 @@ void blendWorld(const Skeleton* m, const Local* const* locals, const s32* w4096,
 }
 
 void evalBind(const Skeleton* m, s32* world) {
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	animBindWorld(m->nodes, m->numBones, world, m->bindLocal);
 #else
 	for (int b = 0; b < m->numBones; b++)
@@ -519,7 +519,7 @@ void skinForPart(const Skeleton* m, const s32* world, s32* skin) {
 	if (!m->nodes) return;
 	// v' = v * invBone * LTM (row vectors); verts end up in hierarchy space
 	// (the entity matrix places it in the world).
-#if defined(ARM9) && !defined(GTASADS_ANIM_CPP)
+#if defined(ARM9) && !defined(SANOPENDREAS_ANIM_CPP)
 	animSkinWorld(m->invBone, world, skin, m->numBones);
 #else
 	for (int b = 0; b < m->numBones; b++)

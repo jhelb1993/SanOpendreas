@@ -43,7 +43,7 @@ test('Node exports byte-for-byte browser rules from the same TOML source', async
     const source = await readFile(resolve(root, 'resources.toml'), 'utf8');
     const expected = await readFile(resolve(root, 'web/resources.json'), 'utf8');
     assert.equal(serializeManifest(source), expected);
-    const output = join(await mkdtemp(join(tmpdir(), 'gtasads-manifest-test-')),
+    const output = join(await mkdtemp(join(tmpdir(), 'sanopendreas-manifest-test-')),
         'resources.json');
     const run = spawnSync(process.execPath, [
         resolve(root, 'tools/export_web_manifest.mjs'), '--output', output
@@ -177,21 +177,21 @@ test('browser release and folder checks reject malformed files and ROMs', async 
     const digest = createHash('sha256').update(bytes).digest('hex');
     const release = await latestRelease(async () => new Response(JSON.stringify({
         tag_name: 'v1', body: 'Cambios', assets: [
-            {name: 'gtasads.nds', size: 3, id: 123, digest: `sha256:${digest}`,
+            {name: 'sanopendreas.nds', size: 3, id: 123, digest: `sha256:${digest}`,
              browser_download_url:
-                'https://github.com/sammwyy/gtasands/releases/download/v1/gtasads.nds'},
-            {name: 'fat-gtasads.nds', size: 4,
+                'https://github.com/jhelb1993/SanOpendreas/releases/download/v1/sanopendreas.nds'},
+            {name: 'fat-sanopendreas.nds', size: 4,
              browser_download_url:
-                'https://github.com/sammwyy/gtasands/releases/download/v1/fat-gtasads.nds'},
-            {name: 'gtasads.dsi', size: 16000001,
-             browser_download_url: 'https://example.invalid/gtasads.dsi'}
+                'https://github.com/jhelb1993/SanOpendreas/releases/download/v1/fat-sanopendreas.nds'},
+            {name: 'sanopendreas.dsi', size: 16000001,
+             browser_download_url: 'https://example.invalid/sanopendreas.dsi'}
         ]
     }), {status: 200}));
     assert.equal(release.tag, 'v1');
     assert.equal(release.notes, 'Cambios');
     assert.deepEqual(Object.keys(release.assets), ['nds']);
     const rom = await downloadROM(release.assets.nds, async url => {
-        assert.ok(url.endsWith('/roms/123/gtasads.nds'));
+        assert.ok(url.endsWith('/roms/123/sanopendreas.nds'));
         return new Response(bytes);
     });
     assert.deepEqual([...rom], [1, 2, 3]);

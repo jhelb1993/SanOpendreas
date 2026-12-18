@@ -27,7 +27,7 @@ constexpr size_t PERM_BYTES = 192 * 1024;   // two packed 32 KiB HUD atlases
 
 // Category soft budgets inside STREAM (checked by the debug HUD/logs).
 constexpr size_t ANIM_CACHE_BYTES = 256 * 1024;   // streamed anim clips (LRU over refcount 0); CJ pins ~100K, peds share the rest
-#ifdef GTASADS_DSI
+#ifdef SANOPENDREAS_DSI
 constexpr size_t WORLD_LIST_BYTES = 2048 * 1024;  // compiled map-object display lists (LRU)
 #else
 constexpr size_t WORLD_LIST_BYTES = 720 * 1024;   // compiled map-object display lists (LRU)
@@ -44,7 +44,7 @@ constexpr int AUDIO_SOUNDS = 32;                  // CAESoundManager virtual sou
 constexpr size_t AUDIO_STREAM_RING = 16 * 1024;   // ambience track PCM16 ring (0.5 s at 16 kHz)
 
 // Streamed world (game/world.cpp)
-#ifdef GTASADS_DSI
+#ifdef SANOPENDREAS_DSI
 constexpr int WORLD_MODEL_SLOTS = 320;    // map models resident (display list + textures)
 constexpr int WORLD_TEX_ENTRIES = 512;    // map textures (txd, name) -> VRAM texture
 #else

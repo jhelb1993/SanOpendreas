@@ -71,7 +71,7 @@ test('native DSPK CLI matches reference order, padding and binary contents', asy
     const build = spawnSync('make', ['-f', 'tools/portable/Makefile', 'build/dspk_cli'],
         {cwd: root, encoding: 'utf8'});
     if (build.status !== 0) return t.skip('C compiler unavailable');
-    const work = await mkdtemp(join(tmpdir(), 'gtasads-pack-test-'));
+    const work = await mkdtemp(join(tmpdir(), 'sanopendreas-pack-test-'));
     for (const entries of fixtures) {
         const args = [join(work, 'actual.dspk')];
         for (let i = 0; i < entries.length; i++) {

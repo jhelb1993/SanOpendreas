@@ -17,7 +17,7 @@ const checksum = bytes => createHash('sha256').update(bytes).digest('hex');
 let work, dtexCLI, txdCLI;
 
 async function compile(name, files) {
-    work ??= await mkdtemp(join(tmpdir(), 'gtasads-texture-test-'));
+    work ??= await mkdtemp(join(tmpdir(), 'sanopendreas-texture-test-'));
     const path = join(work, name);
     const run = spawnSync('cc', ['-std=c11', '-Wall', '-Wextra',
         '-Werror', '-O2', ...files.map(file =>
@@ -203,7 +203,7 @@ test('native full TXD CLI equals Python and browser WASM', {
     const built = spawnSync('make', ['-f', 'tools/portable/Makefile',
         'build/texture_cli'], {cwd: root, encoding: 'utf8'});
     assert.equal(built.status, 0, built.stderr);
-    work ??= await mkdtemp(join(tmpdir(), 'gtasads-texture-test-'));
+    work ??= await mkdtemp(join(tmpdir(), 'sanopendreas-texture-test-'));
     const source = join(game, 'models/fronten1.txd');
     const output = join(work, 'fronten1.dtxd');
     const run = spawnSync(join(root, 'build/texture_cli'),

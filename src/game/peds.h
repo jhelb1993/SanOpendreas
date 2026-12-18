@@ -27,7 +27,7 @@ namespace scm { struct FireRegion; struct Attitudes; enum class Reaction : uint8
 namespace veh { struct Vehicle; }
 
 namespace peds {
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMEVENTTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMEVENTTEST)
 unsigned debugCrime();
 #endif
 bool inDrivingLane(const veh::Vehicle& car);
@@ -180,13 +180,13 @@ bool scriptAim(int idx, float x, float y, float z, bool fire, int target=-1,
                bool* hit=nullptr,int delay=0,bool crouch=false);
 void setScriptPedAttackPlayer(int idx);
 void clearScriptPedTasks(int idx, int ticks = 300);
-#ifdef GTASADS_PREDICTTEST
+#ifdef SANOPENDREAS_PREDICTTEST
 extern unsigned draggedDraws;
 #endif
 // Ambient traffic needs a new pedestrian. Scripted drivers keep their actor.
 void carjackEject(const veh::Vehicle& car, bool low, bool isCop, bool byPlayer);
 void pullFromSeat(int idx, const veh::Vehicle& car, bool low);
-#if defined(GTASADS_DEBUG) && defined(GTASADS_SCMPAIRTEST)
+#if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_SCMPAIRTEST)
 bool debugEncounter(bool start);
 unsigned debugFriends(int stealth);
 #endif
@@ -200,7 +200,7 @@ struct Stats {
 	uint16_t drivers, passengers;
 	uint16_t maxPeds, civ, gang, cops, dealers;
 	uint8_t zoneType, weekend, slot;
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	uint32_t modelUs, populationUs, spawnUs;
 	uint16_t inView, readyInView;
 #endif

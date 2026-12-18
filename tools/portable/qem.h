@@ -1,5 +1,5 @@
-#ifndef GTASADS_QEM_H
-#define GTASADS_QEM_H
+#ifndef SANOPENDREAS_QEM_H
+#define SANOPENDREAS_QEM_H
 
 #include "cluster.h"
 

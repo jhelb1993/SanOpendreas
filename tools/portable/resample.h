@@ -1,5 +1,5 @@
-#ifndef GTASADS_RESAMPLE_H
-#define GTASADS_RESAMPLE_H
+#ifndef SANOPENDREAS_RESAMPLE_H
+#define SANOPENDREAS_RESAMPLE_H
 
 #include <stddef.h>
 #include <stdint.h>

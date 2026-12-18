@@ -32,7 +32,8 @@ test('C manifest exporter preserves browser rules and applies TOML changes', asy
     run(join(root, 'build/asset_manifest'), ['--config', config, '--output', path]);
     const manifest = JSON.parse(await readFile(path, 'utf8'));
     assert.equal(manifest.global.texture_scale, 0.75);
-    assert.equal(manifest.sections.gta3_img.rule[0].model.ratio, 0.25);
+    assert.equal(manifest.sections.gta3_img.rule[0].model.ratio, 0.20);
+    assert.equal(manifest.sections.gta3_img.rule[1].model.ratio, 0.25);
     assert.equal(manifest.global.source, undefined);
     assert.deepEqual(manifest.sections.escaped.src,
         ['extras/back\\slash', 'literal\\path']);
@@ -78,6 +79,9 @@ test('C sync discovers newly configured asset sections without code changes', as
     const file = join(source, 'extras/custom.txt');
     await mkdir(join(file, '..'), {recursive: true});
     await writeFile(file, 'custom content');
+    await mkdir(join(source, 'data/script'), {recursive: true});
+    await writeFile(join(source, 'data/script/main.scm'), Buffer.alloc(3079599));
+    await writeFile(join(source, 'data/script/script.img'), Buffer.alloc(581632));
     const manifest = JSON.parse(await readFile(join(root, 'web/resources.json'), 'utf8'));
     manifest.sections.zzz_new_section = {kind: 'copy', src: ['extras/*.txt']};
     manifest.sections.zzz_empty_pack = {
@@ -135,15 +139,15 @@ test('corrupt radar tiles fail conversion rather than silently producing gaps', 
 test('native release mirror validates cached ROM without network access', async () => {
     run('make', ['-f', 'tools/portable/Makefile', 'build/asset_mirror']);
     const temp = await mkdtemp(join(tmpdir(), 'native-mirror-'));
-    const file = join(temp, '123/gtasads.nds');
+    const file = join(temp, '123/sanopendreas.nds');
     await mkdir(join(file, '..'), {recursive: true});
     await writeFile(file, 'rom');
     const digest = createHash('sha256').update('rom').digest('hex');
     assert.equal(run(join(root, 'build/asset_mirror'), ['--hash', file]).trim(), digest);
     const metadata = join(temp, 'release.json');
     await writeFile(metadata, JSON.stringify({assets: [{
-        name: 'gtasads.nds', id: 123, size: 3, digest: `sha256:${digest}`,
-        browser_download_url: 'https://github.com/sammwyy/gtasands/releases/download/v1/gtasads.nds'
+        name: 'sanopendreas.nds', id: 123, size: 3, digest: `sha256:${digest}`,
+        browser_download_url: 'https://github.com/jhelb1993/SanOpendreas/releases/download/v1/sanopendreas.nds'
     }]}));
     assert.match(run(join(root, 'build/asset_mirror'),
         ['--metadata', metadata, '--output', temp]), /Verified release ROM/);
@@ -163,7 +167,7 @@ test('C emulator runner writes isolated DS config without Node', async t => {
     run('make', ['-f', 'tools/portable/Makefile', 'build/asset_run']);
     const temp = await mkdtemp(join(tmpdir(), 'native-run-'));
     await mkdir(join(temp, 'build'), {recursive: true});
-    await writeFile(join(temp, 'build/fat-gtasads.nds'), 'rom');
+    await writeFile(join(temp, 'build/fat-sanopendreas.nds'), 'rom');
     run(join(root, 'build/asset_run'), ['ds', 'rom', '/bin/true'], temp,
         {HOME: temp, MELONDS_CONFIG: join(temp, 'missing.toml')});
     const config = await readFile(join(temp, 'build/emulator/ds-rom/melonDS/melonDS.toml'), 'utf8');

@@ -1,5 +1,5 @@
-#ifndef GTASADS_PEDSCM_H
-#define GTASADS_PEDSCM_H
+#ifndef SANOPENDREAS_PEDSCM_H
+#define SANOPENDREAS_PEDSCM_H
 
 #include <stddef.h>
 #include <stdint.h>

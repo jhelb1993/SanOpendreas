@@ -1,4 +1,7 @@
 #include "platform/pc/hud.h"
+#include "platform/pc/frontend.h"
+#include <SDL_opengl.h>
+#include "platform/pc/multiplayer_sdl.h"
 #include "platform/pc/world_view.h"
 #include "platform/pc/gameplay.h"
 #include "platform/pc/assets/anim_source.h"
@@ -7,6 +10,7 @@
 #include "engine/input_bits.h"
 
 #include <SDL.h>
+#include "platform/pc/controller_sdl.h"
 #include <stdio.h>
 
 #ifdef PC_DEFAULT_LOWEND
@@ -16,7 +20,7 @@
 #endif
 
 static int graphics_preference(int save, int value) {
-    char *dir = SDL_GetPrefPath("SARewrite", "gtasa");
+    char *dir = SDL_GetPrefPath(NULL, "sanopendreas");
     if (!dir) return value;
     char path[4096];
     int length = SDL_snprintf(path, sizeof path, "%sgraphics-" PC_PROFILE ".cfg", dir);
@@ -56,6 +60,20 @@ static void graphics_settings(SDL_Window *window, pc_world_view *view) {
     }
 }
 
+static void multiplayer_menu(SDL_Keycode key) {
+    if (mp_playing() && !mp_modal()) { mp_close(); return; }
+    if (!mp_visible() && !mp_modal()) {
+        char *dir=SDL_GetPrefPath(NULL, "sanopendreas");
+        char path[4096];
+        int n=SDL_snprintf(path,sizeof path,"%smultiplayer.cfg",dir?dir:"");
+        mp_open(dir && n>0 && n<(int)sizeof path ? path : NULL);
+        SDL_free(dir);
+        SDL_StartTextInput();
+        return;
+    }
+    pc_mp_menu_key(key);
+}
+
 int main(int argc, char **argv) {
     const char *source = argc > 1 ? argv[1] : "game";
     static pc_world_view view;
@@ -73,7 +91,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     // Also find the pack beside the executable when copied to another machine.
-    if (!SDL_getenv("GTASADS_PC_PACK")) {
+    if (!SDL_getenv("SANOPENDREAS_PC_PACK")) {
         char *base=SDL_GetBasePath();
         if (base) {
             char path[4096];
@@ -83,7 +101,7 @@ int main(int argc, char **argv) {
                 FILE *f=n>0 && n<(int)sizeof path ? fopen(path,"rb") : NULL;
                 if (!f) continue;
                 fclose(f);
-                SDL_setenv("GTASADS_PC_PACK",path,0);
+                SDL_setenv("SANOPENDREAS_PC_PACK",path,0);
                 break;
             }
             SDL_free(base);
@@ -93,7 +111,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_Window *window = SDL_CreateWindow("SARewrite PC - original world",
+    SDL_Window *window = SDL_CreateWindow("SanOpendreas PC - original world",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, view.low_end ? 960 : 1280, view.low_end ? 540 : 720,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
@@ -105,6 +123,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     SDL_GL_SetSwapInterval(1);
+    SDL_GameController *pad=NULL;
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER)==0) pad=pc_pad_find(NULL);
+    pc_front_open(source);
+    int choice=FRONT_WAIT;
     enum { COLLISION, ACTOR, SPAWN, VEHICLE, PEDS, HUD, READY, EXPLORER };
     int stage = COLLISION, walking = 0;
     int volume = 40, muted = 0, paused = -1;
@@ -114,11 +136,101 @@ int main(int argc, char **argv) {
     uint32_t previous_buttons = 0;
     while (running) {
         int mx = 0, my = 0, clicked = 0;
+        unsigned front_keys=0;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) running = 0;
+            if (event.type==SDL_CONTROLLERDEVICEADDED || event.type==SDL_CONTROLLERDEVICEREMOVED) {
+                pad=pc_pad_find(pad);
+                continue;
+            }
+            if (event.type==SDL_CONTROLLERBUTTONDOWN && pad && focused &&
+                event.cbutton.which==SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
+                int button=event.cbutton.button;
+                if (choice==FRONT_WAIT) front_keys|=pc_pad_menu(button);
+                else if (stage==READY && (mp_visible() || mp_modal())) {
+                    switch (pc_pad_menu(button)) {
+                    case FRONT_OK: mp_keypress(MP_ACCEPT,SDL_GetTicks()); break;
+                    case FRONT_BACK: mp_keypress(MP_BACK,0); break;
+                    case FRONT_LEFT: mp_keypress(MP_LEFT,0); break;
+                    case FRONT_RIGHT: mp_keypress(MP_RIGHT,0); break;
+                    case FRONT_UP: mp_keypress(MP_UP,0); break;
+                    case FRONT_DOWN: mp_keypress(MP_DOWN,0); break;
+                    case FRONT_DELETE: mp_keypress(MP_DELETE,0); break;
+                    }
+                    pc_mp_text_focus();
+                }
+                else if (stage==READY && walking && !mp_visible() && !mp_typing()) {
+                    if (button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) pc_weapon_cycle(-1);
+                    if (button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) pc_weapon_cycle(1);
+                    if (button==SDL_CONTROLLER_BUTTON_B) pc_weapon_reload();
+                }
+                continue;
+            }
+            if (choice==FRONT_WAIT) {
+                if (mp_visible() && event.type==SDL_TEXTINPUT) mp_text(event.text.text);
+                if (event.type==SDL_KEYDOWN && !event.key.repeat) {
+                    if (mp_visible() && (event.key.keysym.sym==SDLK_w || event.key.keysym.sym==SDLK_s ||
+                                         event.key.keysym.sym==SDLK_SPACE)) continue;
+                    switch (event.key.keysym.sym) {
+                    case SDLK_w: case SDLK_UP: front_keys|=FRONT_UP; break;
+                    case SDLK_s: case SDLK_DOWN: front_keys|=FRONT_DOWN; break;
+                    case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE: front_keys|=FRONT_OK; break;
+                    case SDLK_ESCAPE: front_keys|=FRONT_BACK; break;
+                    case SDLK_BACKSPACE: front_keys|=mp_visible() ? FRONT_DELETE : FRONT_BACK; break;
+                    case SDLK_LEFT: front_keys|=FRONT_LEFT; break;
+                    case SDLK_RIGHT: front_keys|=FRONT_RIGHT; break;
+                    }
+                }
+                if (event.type==SDL_MOUSEWHEEL && event.wheel.y)
+                    front_keys|=event.wheel.y>0 ? FRONT_UP : FRONT_DOWN;
+                if (event.type==SDL_MOUSEBUTTONDOWN)
+                    front_keys|=event.button.button==SDL_BUTTON_LEFT ? FRONT_OK : FRONT_BACK;
+                continue;
+            }
+            if (mp_modal()) {
+                attack=aim=clicked=0;
+                if (pc_mp_dialog_event(window,&event)) continue;
+            } else if (mp_typing()) {
+                if (event.type==SDL_TEXTINPUT) mp_text(event.text.text);
+                if (event.type==SDL_KEYDOWN) {
+                    switch (event.key.keysym.sym) {
+                    case SDLK_ESCAPE: mp_chat_cancel(); break;
+                    case SDLK_BACKSPACE: mp_chat_delete(); break;
+                    case SDLK_RETURN: case SDLK_KP_ENTER: mp_chat_send(); break;
+                    }
+                    if (!mp_typing()) SDL_StopTextInput();
+                }
+                if (event.type==SDL_KEYDOWN || event.type==SDL_TEXTINPUT ||
+                    event.type==SDL_MOUSEBUTTONDOWN || event.type==SDL_MOUSEMOTION) continue;
+            } else if (mp_playing() && event.type==SDL_KEYDOWN && !event.key.repeat &&
+                       (event.key.keysym.sym==SDLK_t || event.key.keysym.sym==SDLK_F6)) {
+                attack=aim=clicked=0;
+                mp_chat_open();
+                SDL_StartTextInput();
+                continue;
+            }
+            if (stage==READY && event.type==SDL_KEYDOWN && (mp_visible() || (walking && event.key.keysym.sym==SDLK_F4))) {
+                if(!event.key.repeat || (event.key.keysym.sym!=SDLK_F4 && event.key.keysym.sym!=SDLK_ESCAPE &&
+                    event.key.keysym.sym!=SDLK_RETURN && event.key.keysym.sym!=SDLK_KP_ENTER))
+                    multiplayer_menu(event.key.keysym.sym);
+                capture=mx=my=attack=aim=clicked=0;
+                SDL_SetRelativeMouseMode(SDL_FALSE);
+                continue;
+            }
+            if (mp_visible() && event.type==SDL_TEXTINPUT) mp_text(event.text.text);
             if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE)
                 running = 0;
+            if (stage==READY && walking && !mp_visible() && !mp_typing()) {
+                if (event.type==SDL_MOUSEWHEEL) pc_weapon_cycle(event.wheel.y);
+                if (event.type==SDL_KEYDOWN && !event.key.repeat) {
+                    switch (event.key.keysym.sym) {
+                    case SDLK_F6: pc_weapon_toggle(); break;
+                    case SDLK_q: pc_weapon_cycle(1); break;
+                    case SDLK_r: pc_weapon_reload(); break;
+                    }
+                }
+            }
             if (event.type == SDL_KEYDOWN && stage == READY) {
                 SDL_Keycode key = event.key.keysym.sym;
                 if (key == SDLK_F3 && !event.key.repeat) muted = !muted;
@@ -129,7 +241,7 @@ int main(int argc, char **argv) {
                 if (key == SDLK_F3 || key == SDLK_MINUS || key == SDLK_EQUALS)
                     pc_sound_level(muted ? 0 : volume);
             }
-            if (event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.sym == SDLK_F1) {
+            if (!mp_playing() && event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.sym == SDLK_F1) {
                 pc_sound_pause(1);
                 paused = 1;
                 capture = mx = my = attack = aim = clicked = 0;
@@ -137,7 +249,7 @@ int main(int argc, char **argv) {
                 graphics_settings(window, &view);
                 previous = SDL_GetPerformanceCounter();
             }
-            if (event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.sym == SDLK_F2 && stage == READY) {
+            if (!mp_playing() && event.type == SDL_KEYDOWN && !event.key.repeat && event.key.keysym.sym == SDLK_F2 && stage == READY) {
                 if (walking) { saved_yaw = view.yaw; saved_pitch = view.pitch; }
                 else { view.yaw = saved_yaw; view.pitch = saved_pitch; }
                 walking = !walking;
@@ -166,7 +278,25 @@ int main(int argc, char **argv) {
                 my += event.motion.yrel;
             }
         }
-        if (focused && stage >= READY && !capture) {
+        if (!running) break;
+        if (choice==FRONT_WAIT) {
+            int w,h;
+            SDL_GL_GetDrawableSize(window,&w,&h);
+            glViewport(0,0,w,h);
+            uint64_t now=SDL_GetPerformanceCounter();
+            int serverPanel=mp_visible();
+            choice=pc_front_frame(front_keys,(float)(now-previous)/SDL_GetPerformanceFrequency(),w,h);
+            if (!serverPanel && mp_visible()) SDL_StartTextInput();
+            if (serverPanel && !mp_visible()) SDL_StopTextInput();
+            previous=now;
+            if (choice==FRONT_WAIT) SDL_GL_SwapWindow(window);
+            else {
+                pc_front_close();
+                if (choice==FRONT_QUIT) break;
+            }
+            continue;
+        }
+        if (focused && stage >= READY && !capture && !mp_visible() && !mp_modal()) {
             if (SDL_SetRelativeMouseMode(SDL_TRUE) < 0)
                 fprintf(stderr, "Relative mouse unavailable: %s\n", SDL_GetError());
             capture = 1;
@@ -189,17 +319,37 @@ int main(int argc, char **argv) {
                     stage = EXPLORER;
                     break;
                 }
-                if (result && ++stage == READY) { walking = 1; break; }
+                if (result && ++stage == READY) {
+                    if (choice==FRONT_YOLO) pc_weapon_toggle();
+                    walking = 1;
+                    break;
+                }
             } while (SDL_GetTicks64() - start < 8);
             previous = SDL_GetPerformanceCounter();
         }
-        if (stage == READY && paused != (!focused || !walking)) {
-            paused = !focused || !walking;
+        if (stage == READY) {
+            mp_tick(SDL_GetTicks(),&view);
+            if (mp_modal() && capture) {
+                capture=mx=my=attack=aim=clicked=0;
+                SDL_SetRelativeMouseMode(SDL_FALSE);
+            }
+            pc_mp_text_focus();
+        }
+        if (stage == READY && paused != (!focused || !walking || mp_visible())) {
+            paused = !focused || !walking || mp_visible();
             pc_sound_pause(paused);
         }
         uint64_t now = SDL_GetPerformanceCounter();
         float dt = (float)(now - previous) / (float)SDL_GetPerformanceFrequency();
         previous = now;
+        if(mp_visible() || mp_modal() || mp_typing()) {
+            int w,h;
+            SDL_GL_GetDrawableSize(window,&w,&h);
+            pc_world_draw(&view,w,h);
+            pc_hud_draw(&view,w,h,0);
+            SDL_GL_SwapWindow(window);
+            continue;
+        }
         const uint8_t *keys = SDL_GetKeyboardState(NULL);
         uint32_t buttons =
             (keys[SDL_SCANCODE_W] ? SA_INPUT_UP : 0) |
@@ -209,6 +359,7 @@ int main(int argc, char **argv) {
             (keys[SDL_SCANCODE_LSHIFT] ? SA_INPUT_SECONDARY : 0) |
             (keys[SDL_SCANCODE_LALT] ? SA_INPUT_WALK : 0) |
             (keys[SDL_SCANCODE_SPACE] ? SA_INPUT_JUMP : 0) |
+            (keys[SDL_SCANCODE_C] ? SA_INPUT_DUCK : 0) |
             ((keys[SDL_SCANCODE_I] || keys[SDL_SCANCODE_KP_8]) ? SA_INPUT_NOSE_DOWN : 0) |
             ((keys[SDL_SCANCODE_K] || keys[SDL_SCANCODE_KP_2]) ? SA_INPUT_NOSE_UP : 0) |
             (keys[SDL_SCANCODE_H] ? SA_INPUT_HORN : 0) |
@@ -216,14 +367,20 @@ int main(int argc, char **argv) {
             (walking && (attack || clicked) ? SA_INPUT_PRIMARY : 0) |
             (walking && aim ? SA_INPUT_AIM : 0);
         if (dt > .1f) dt = .1f;
+        SDL_GameController *active=focused && walking ? pad : NULL;
+        uint32_t padButtons=active ? pc_pad_buttons(active,pc_vehicle_state().occupied_handle!=0) : 0;
+        buttons|=padButtons;
+        float stickTurn=active ? pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTX)*2.3f : 0;
+        float stickLook=active ? -pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTY)*1.7f : 0;
         const float mouse_turn = mx * .003f;
         pc_actions actions;
-        pc_actions_update(buttons, buttons & ~previous_buttons, -view.yaw - mouse_turn, dt, &actions);
+        pc_actions_update(buttons, buttons & ~previous_buttons, -view.yaw - mouse_turn - stickTurn*dt, dt, &actions);
+        pc_pad_aim(&actions,padButtons,aim);
         previous_buttons = buttons;
         float speed = actions.sprint ? 55.0f : actions.walk ? 8.0f : 16.0f;
-        float turn = (float)(keys[SDL_SCANCODE_RIGHT] - keys[SDL_SCANCODE_LEFT]) * 1.8f +
+        float turn = stickTurn + (float)(keys[SDL_SCANCODE_RIGHT] - keys[SDL_SCANCODE_LEFT]) * 1.8f +
                      (dt > 0 ? mouse_turn / dt : 0);
-        float look = (float)(keys[SDL_SCANCODE_UP] - keys[SDL_SCANCODE_DOWN]) * 1.8f -
+        float look = stickLook + (float)(keys[SDL_SCANCODE_UP] - keys[SDL_SCANCODE_DOWN]) * 1.8f -
                      (dt > 0 ? my * .003f / dt : 0);
         float vertical = (float)(keys[SDL_SCANCODE_SPACE] -
                                  keys[SDL_SCANCODE_LCTRL]) * speed;
@@ -245,7 +402,7 @@ int main(int argc, char **argv) {
                                pc_vehicle_busy() ? "Using vehicle door" :
                                vehicle.occupied_handle ? driving : pc_vehicle_near() ? "E Enter vehicle" : "On foot";
             snprintf(title, sizeof title,
-                     "F1 Settings | F3 Sound %d%% | %s | %s | %02u:%02u - %.0f %.0f %.0f | %s",
+                     "F1 Settings | F4 Multiplayer | F3 Sound %d%% | %s | %s | %02u:%02u - %.0f %.0f %.0f | %s",
                      muted ? 0 : volume * 100 / 64,
                      view.low_end ? (view.packed ? "Low-End packed" : "Low-End original") : "Standard",
                      mode,
@@ -254,6 +411,8 @@ int main(int argc, char **argv) {
             SDL_SetWindowTitle(window, title);
         }
     }
+    if (choice==FRONT_WAIT) pc_front_close();
+    mp_close();
     SDL_SetRelativeMouseMode(SDL_FALSE);
     pc_hud_close();
     pc_peds_close(&view);
@@ -261,6 +420,7 @@ int main(int argc, char **argv) {
     pc_actor_close();
     pc_collision_close();
     pc_world_close(&view);
+    if (pad) SDL_GameControllerClose(pad);
     SDL_GL_DeleteContext(context);
     SDL_DestroyWindow(window);
     SDL_Quit();

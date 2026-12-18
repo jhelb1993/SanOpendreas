@@ -71,7 +71,7 @@ test('real vehicle sections reproduce Python DVEH via both native CLIs and WASM'
             '7f6920d11c0e81888283a07649539587f40215cc91f1c2776411220b0961fccf')
             assert.equal(checksum(output),
                 '3a84786c81e245cc0a2700095a5a8f19aad6465bc78d3d9f9b2c0da7a73d9b82');
-        const work = await mkdtemp(join(tmpdir(), 'gtasads-veh-parity-'));
+        const work = await mkdtemp(join(tmpdir(), 'sanopendreas-veh-parity-'));
         const nativePath = join(work, 'native.dveh');
         const autonomous = spawnSync(join(root, 'build/vehbuild_cli'),
             [game, nativePath], {encoding: 'utf8'});

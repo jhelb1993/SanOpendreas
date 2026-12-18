@@ -7,20 +7,20 @@ import test from 'node:test';
 import {mirrorRelease} from '../mirror_rom_release.mjs';
 
 test('only verified code-only ROMs are mirrored', async () => {
-    const output = await mkdtemp(join(tmpdir(), 'gtasads-rom-test-'));
+    const output = await mkdtemp(join(tmpdir(), 'sanopendreas-rom-test-'));
     const bytes = Buffer.from('code-only-rom');
     const asset = {
-        name: 'gtasads.nds', id: 123, size: bytes.length,
+        name: 'sanopendreas.nds', id: 123, size: bytes.length,
         digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
         browser_download_url:
-            'https://github.com/sammwyy/gtasands/releases/download/v1/gtasads.nds'
+            'https://github.com/jhelb1993/SanOpendreas/releases/download/v1/sanopendreas.nds'
     };
-    const path = join(output, '123/gtasads.nds');
+    const path = join(output, '123/sanopendreas.nds');
     await assert.rejects(mirrorRelease({assets: [
         {...asset, digest: `sha256:${'0'.repeat(64)}`}
     ]}, output, async () => new Response(bytes)), /hash or size mismatch/);
     const paths = await mirrorRelease({assets: [
-        {...asset, name: 'fat-gtasads.nds'}, asset
+        {...asset, name: 'fat-sanopendreas.nds'}, asset
     ]}, output, async url => {
         assert.equal(url, asset.browser_download_url);
         return new Response(bytes);

@@ -2,7 +2,7 @@
 
 #include <string.h>
 #include "platform/fs.h"
-#if defined(GTASADS_DEBUG) && defined(ARM9)
+#if defined(SANOPENDREAS_DEBUG) && defined(ARM9)
 #include "platform/timing.h"
 #endif
 
@@ -129,16 +129,16 @@ bool Pack::find(const char* name, ds::PackEntry& out) const {
 
 bool Pack::read(uint32_t offset, void* dst, uint32_t size) const {
 	if (!m_file) return false;
-#if defined(GTASADS_DEBUG) && defined(ARM9)
+#if defined(SANOPENDREAS_DEBUG) && defined(ARM9)
 	const uint32_t seekStart = timing::ticks();
 #endif
 	const bool seekOk = fseek(m_file, (long)offset, SEEK_SET) == 0;
-#if defined(GTASADS_DEBUG) && defined(ARM9)
+#if defined(SANOPENDREAS_DEBUG) && defined(ARM9)
 	m_lastSeekUs = timing::usSince(seekStart);
 	const uint32_t readStart = timing::ticks();
 #endif
 	const bool readOk = seekOk && fread(dst, 1, size, m_file) == size;
-#if defined(GTASADS_DEBUG) && defined(ARM9)
+#if defined(SANOPENDREAS_DEBUG) && defined(ARM9)
 	m_lastDataUs = seekOk ? timing::usSince(readStart) : 0;
 #endif
 	return readOk;

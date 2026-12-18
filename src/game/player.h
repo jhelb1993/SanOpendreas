@@ -194,7 +194,7 @@ void setWantedLevel(int level);   // CWanted::SetWantedLevel (chaos 0 / 70 / 200
 // Puts CJ on the floor under him (collision probe around g.z, else from
 // 60 m above). The loading screen calls it once the collision is in.
 void placeOnGround();
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 void debugSetView(float yaw, float pitch);   // headless tests: face + camera heading
 #endif
 

@@ -846,7 +846,7 @@ void frame(const input::State& in, bool inGame) {
 	s_repaint = false;
 }
 
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 void debugShow(int tab, int cheatCat) {
 	s_tab = tab;
 	s_cheatCat = cheatCat;

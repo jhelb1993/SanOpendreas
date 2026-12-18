@@ -3,6 +3,13 @@ export const requiredFiles = [
     'data/gta.dat', 'text/american.gxt'
 ];
 
+export function checkGameVersion(files) {
+    for (const [path, size] of [['data/script/main.scm', 3079599], ['data/script/script.img', 581632]]) {
+        if (files.get(path)?.size !== size)
+            throw new Error(`Expected GTA San Andreas PC 1.0 file ${path} (${size} bytes).`);
+    }
+}
+
 function normalize(path) {
     const parts = path.replaceAll('\\', '/').split('/');
     if (parts.some(part => !part || part === '.' || part === '..'))

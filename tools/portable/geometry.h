@@ -1,5 +1,5 @@
-#ifndef GTASADS_GEOMETRY_H
-#define GTASADS_GEOMETRY_H
+#ifndef SANOPENDREAS_GEOMETRY_H
+#define SANOPENDREAS_GEOMETRY_H
 
 #include <stddef.h>
 #include <stdint.h>

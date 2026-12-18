@@ -1,5 +1,5 @@
-#ifndef GTASADS_COL_H
-#define GTASADS_COL_H
+#ifndef SANOPENDREAS_COL_H
+#define SANOPENDREAS_COL_H
 
 #include <stddef.h>
 #include <stdint.h>

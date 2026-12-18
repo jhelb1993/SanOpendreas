@@ -1,3 +1,6 @@
+#include "platform/pc/weapons.h"
+#include "platform/pc/scm.h"
+#include "game/scm_vm.h"
 #include "platform/pc/police.h"
 #include "platform/pc/radar.h"
 #include "game/arrest.h"
@@ -33,7 +36,7 @@ void Patrol::dismiss() {
         c.speed=0;
         if (distance()>90) c={};
     }
-    if (cop.model) pc_radar::forgetChar(actor());
+    if (cop.model) pc_ped::forget(actor());
     *this={};
 }
 
@@ -65,6 +68,7 @@ bool nearby() {
 int create(float x,float y,float z) {
     for (auto& patrol:patrols) if (!patrol.cop.model) {
         patrol.cop={Model,x,y,z,0,0,pc_ped::Idle};
+        patrol.cop.weapons.give(22,17);
         patrol.motion(pc_ped::Idle);
         return patrol.actor();
     }
@@ -106,6 +110,7 @@ void release() {
     if (c.occupied) { c.occupied=false; c.speed=c.lateral=c.yawRate=c.power=0; }
     standDown();
     p.heading=station->heading;
+    if (pc_scm::runtime().restarts().arrestPenalties) pc_weapons::reset(false);
     p.health=p.maxHealth;
     col::resetScene();
     pc_walk_resume(station->x,station->y,station->z);
@@ -166,6 +171,7 @@ void tick() {
 }
 
 void Patrol::advance() {
+    cop.aiming=false;
     using namespace pc_car;
     const auto& p=player::g;
     if (unit) {
@@ -212,6 +218,10 @@ void Patrol::advance() {
         return;
     }
     hold={};
+    if (!driving && p.wantedLevel>=2 && pc_weapons::engage(cop,actor(),d)) {
+        motion(pc_ped::Idle);
+        return;
+    }
     if (d<.65f) { motion(pc_ped::Idle); return; }
     cop.speed=5.2f;
     float nx=cop.x+dx/d*cop.speed/60,ny=cop.y+dy/d*cop.speed/60,nz=cop.z;

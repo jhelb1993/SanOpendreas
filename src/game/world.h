@@ -58,13 +58,13 @@ int pinnedState(int index); // failed -1, pending 0, ready 1
 bool scriptBounds(int model, float* box);
 int scriptModel(int model);
 void setIpl(const char* name, bool enable, bool discreet);
-#ifdef GTASADS_SCMIPLTEST
+#ifdef SANOPENDREAS_SCMIPLTEST
 int debugIplCount(int mask);
 #endif
 void resetIpls();
 bool editBuilding(float x,float y,float z,float radius,int from,int value,bool swap);
 int mapObjectState(int model,float x,float y,float z,float best,bool smashedOnly,int state);
-#ifdef GTASADS_PROPTEST
+#ifdef SANOPENDREAS_PROPTEST
 bool loosePropMoved();
 #endif
 void stepProps(unsigned steps);
@@ -77,7 +77,7 @@ bool nearbyGates(float x, float y, float z, Instance (&out)[2]);
 int streetFurniture(int model,int task,float x,float y,float z,float radius,Instance& out);
 int nearbyMapShop(float x, float y, float z, Instance& out, const scm::WorldEvents& events);
 void syncObjects();
-#ifdef GTASADS_SCMOBJECTTEST
+#ifdef SANOPENDREAS_SCMOBJECTTEST
 bool objectReady(int h);
 #endif
 int sectors(SectorView* out, int max);
@@ -89,7 +89,7 @@ uint8_t detailFilter();
 bool detailVisible(int model);
 
 struct Stats {
-#ifdef GTASADS_ASMTEST
+#ifdef SANOPENDREAS_ASMTEST
 	uint16_t missing, missingNear;
 	uint32_t predicted, predictedUsed, predictedReady, predictedBytes;
 #endif
@@ -104,7 +104,7 @@ struct Stats {
 	uint32_t budgetPops;
 	uint16_t polysBefore, polysAfter; // hardware polygon count around draw()
 	uint32_t updateUs, drawUs, scanUs; // scanUs is part of drawUs
-#ifdef GTASADS_DEBUG
+#ifdef SANOPENDREAS_DEBUG
 	uint32_t sectorUs, modelReadUs, modelSeekUs, modelDataUs, modelParseUs, texReadUs, texSeekUs, texDataUs;
 	uint32_t compileUs, startUs, uploadUs;
 	uint32_t bakedLists, bakedRejected;

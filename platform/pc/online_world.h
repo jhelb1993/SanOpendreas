@@ -1,0 +1,28 @@
+#pragma once
+#include "src/multiplayer/material.h"
+#ifdef __cplusplus
+namespace world { struct SectorView; }
+namespace mp_game {
+int objectSector(world::SectorView* out,int capacity);
+int collisionModel(int id);
+void drawZones(float c,float s,float radius,float range);
+}
+extern "C" {
+#endif
+typedef struct {
+    const mp_material* materials[16];
+    int model;
+    float matrix[16],distance;
+} mp_placement;
+static inline const uint8_t* mp_tint(const mp_material* mat,const uint8_t* base,uint8_t* rgba) {
+    if (!mat || (mat->kind!=2 && !mat->color)) return base;
+    for (int i=0;i<4;i++) rgba[i]=mat->kind==2 ? 255 : (uint8_t)(mat->color>>(8*i));
+    return rgba;
+}
+unsigned mp_text_texture(const mp_material* material);
+unsigned mp_map_texture(const mp_material* material,unsigned fallback);
+const mp_placement* mp_placements(int* count);
+int mp_removed(int id,float x,float y,float z);
+#ifdef __cplusplus
+}
+#endif

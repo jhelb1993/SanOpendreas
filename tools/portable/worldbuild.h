@@ -1,5 +1,5 @@
-#ifndef GTASADS_WORLDBUILD_H
-#define GTASADS_WORLDBUILD_H
+#ifndef SANOPENDREAS_WORLDBUILD_H
+#define SANOPENDREAS_WORLDBUILD_H
 
 #include <stddef.h>
 #include <stdint.h>

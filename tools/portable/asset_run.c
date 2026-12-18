@@ -231,16 +231,18 @@ static int prepare(const char *root, const char *mode, const char *storage,
                (int)sizeof config_path) return 0;
     char *settings = read_config(config_path);
     if (!settings) return 0;
-    const char *suffix = getenv("GTASADS_PROFILE");
+    const char *suffix = getenv("SANOPENDREAS_PROFILE");
     for (const char *p = suffix ? suffix : ""; *p; p++)
         if (!isalnum((unsigned char)*p) && *p != '_' && *p != '-') {
-            fprintf(stderr, "Invalid GTASADS_PROFILE suffix.\n");
+            fprintf(stderr, "Invalid SANOPENDREAS_PROFILE suffix.\n");
             free(settings);
             return 0;
         }
     int ok = snprintf(profile, PATH_MAX, "%s/build/emulator/%s-%s%s", root, mode,
                       storage, suffix ? suffix : "") < PATH_MAX &&
-             join(firmware, sizeof firmware, root, "build/emulator/firmware");
+             join(firmware, sizeof firmware, root, "firmware");
+    if (ok && access(firmware, F_OK) != 0)
+        ok = join(firmware, sizeof firmware, root, "build/emulator/firmware");
     if (ok && !strcmp(mode, "dsi")) {
         const char *keys[] = {"BIOS9Path", "BIOS7Path", "FirmwarePath", "NANDPath"};
         const char *names[] = {"biosdsi9.bin", "biosdsi7.bin", "dsifirmware.bin", "dsinand.bin"};
@@ -287,13 +289,13 @@ static int prepare(const char *root, const char *mode, const char *storage,
     char sd[PATH_MAX], asset_dir[PATH_MAX], image[PATH_MAX];
     if (ok) ok = join(sd, sizeof sd, profile, "sd-root") && directory(sd);
     if (ok && !strcmp(storage, "sd")) {
-        const char *source = getenv("GTASADS_ASSET_SOURCE");
+        const char *source = getenv("SANOPENDREAS_ASSET_SOURCE");
         char fallback[PATH_MAX];
         if (!source) {
-            if (!join(fallback, sizeof fallback, root, "build/gtasads")) ok = 0;
+            if (!join(fallback, sizeof fallback, root, "build/sanopendreas")) ok = 0;
             source = fallback;
         }
-        if (ok) ok = join(asset_dir, sizeof asset_dir, sd, "gtasads") &&
+        if (ok) ok = join(asset_dir, sizeof asset_dir, sd, "sanopendreas") &&
                      copy_tree(source, asset_dir, 0);
     }
     if (ok) {
@@ -316,7 +318,7 @@ static int prepare(const char *root, const char *mode, const char *storage,
     }
     if (ok && !strcmp(mode, "dsi")) {
         struct stat info;
-        ok = join(alias, PATH_MAX, profile, "gtasads.nds");
+        ok = join(alias, PATH_MAX, profile, "sanopendreas.nds");
         if (ok && !lstat(alias, &info)) {
             char existing[PATH_MAX], resolved[PATH_MAX];
             ssize_t length = readlink(alias, existing, sizeof existing - 1);
@@ -341,10 +343,10 @@ int main(int argc, char **argv) {
     const char *emulator = argc == 4 ? argv[3] : "melonds";
     char root[PATH_MAX], profile[PATH_MAX], rom[PATH_MAX], alias[PATH_MAX];
     if (!getcwd(root, sizeof root)) return 1;
-    const char *override = getenv("GTASADS_ROM");
+    const char *override = getenv("SANOPENDREAS_ROM");
     const char *extension = !strcmp(argv[1], "dsi") ? "dsi" : "nds";
     char filename[64];
-    snprintf(filename, sizeof filename, "build/%sgtasads.%s",
+    snprintf(filename, sizeof filename, "build/%ssanopendreas.%s",
              !strcmp(argv[2], "rom") ? "fat-" : "", extension);
     const char *source_rom = override ? override : filename;
     if (!realpath(source_rom, rom) ||
