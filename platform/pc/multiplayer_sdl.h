@@ -2,6 +2,11 @@
 #include <SDL.h>
 #include "platform/pc/multiplayer.h"
 
+#ifdef __cplusplus
+extern "C"
+#endif
+int mp_directory_page(int jump);
+
 // SDL_StopTextInput can flush queued SDL_TEXTINPUT events. Keep input
 // active across KEYDOWN, including dead keys and modifier combinations.
 static inline void pc_mp_text_focus(void) {

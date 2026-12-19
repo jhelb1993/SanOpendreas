@@ -1,3 +1,4 @@
+#include "platform/pc/preview_assets.h"
 #include "runtime.h"
 #include "platform/pc/online_world.h"
 #include "world_pack.h"
@@ -562,5 +563,43 @@ unsigned mp_map_texture(const mp_material* mat,unsigned fallback) {
         }
     }
     return entry.id ? entry.id : fallback;
+}
+#endif
+
+#if defined(__vita__) || defined(__3DS__)
+unsigned preview::packedMesh(unsigned id,uint8_t* output,unsigned capacity) {
+    using namespace vita;
+    unsigned key=id<VW_MODELS ? catalog.mesh[id] : 0;
+    if (!file || !key || key>header.records) return 0;
+    unsigned size=records[key].size;
+    if (!size || size>capacity) return 0;
+    if (!output) return size;
+    return unpack(key,output) && valid(output,size) ? size : 0;
+}
+
+bool preview::packedTexture(unsigned key,uint8_t* output,uint16_t& w,uint16_t& h) {
+    using namespace vita;
+    if (!file || !key || key>header.records) return false;
+    const auto& r=records[key];
+    if (!r.width || !r.height || r.width>VW_SIDE || r.height>VW_SIDE ||
+        r.size!=2u*r.width*r.height) return false;
+    w=r.width; h=r.height;
+    auto raw=output+r.size;
+    if (!unpack(key,raw)) return false;
+#ifdef __3DS__
+    // Undo tools/portable/ctr_world.cpp::tile before sampling CPU-side.
+    if (w%8 || h%8) return false;
+    memcpy(output,raw,r.size);
+    constexpr unsigned spread[]={0,1,4,5,16,17,20,21};
+    for (unsigned y=0;y<h;y++) for (unsigned x=0;x<w;x++) {
+        unsigned i=((y/8)*(w/8)+x/8)*64+spread[x%8]+2*spread[y%8];
+        memcpy(raw+2*(y*w+x),output+2*i,2);
+    }
+#endif
+    for (unsigned i=0;i<r.size/2;i++) {
+        unsigned v=raw[2*i]|(unsigned(raw[2*i+1])<<8);
+        for (unsigned k=0;k<4;k++) output[4*i+k]=((v>>(12-4*k))&15)*17;
+    }
+    return true;
 }
 #endif

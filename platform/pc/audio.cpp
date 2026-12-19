@@ -1,4 +1,6 @@
 #include "platform/pc/audio.h"
+#include "platform/pc/jetpack.h"
+#include "platform/pc/multiplayer.h"
 #include "platform/pc/police.h"
 #include "platform/pc/tyre_effects.h"
 #include "audio/aehardware.h"
@@ -13,7 +15,7 @@
 #ifdef __3DS__
 #include <3ds.h>
 #else
-#include <SDL.h>
+#include "platform/pc/sdl_output.h"
 #endif
 #include <initializer_list>
 #include <math.h>
@@ -25,7 +27,7 @@ audio::Stats counters;
 bool device;
 }
 #else
-SDL_AudioDeviceID device;
+PcAudioOutput device;
 bool muted;
 struct Voice {
     const aehw::Sample* sample;
@@ -34,8 +36,8 @@ struct Voice {
 };
 Voice voices[aehw::SFX_CHANNELS];
 
-// SDL owns the callback thread. Samples are immutable until device shutdown.
-// Game-thread changes to the channel table are guarded by SDL's device lock.
+// The output device owns the callback thread. Samples are immutable until device shutdown.
+// Game-thread changes to the channel table are guarded by the output lock.
 void mix(void*,Uint8* buffer,int bytes) {
     auto* out=reinterpret_cast<float*>(buffer);
     SDL_memset(buffer,0,bytes);
@@ -62,8 +64,8 @@ void mix(void*,Uint8* buffer,int bytes) {
 }
 
 struct Lock {
-    Lock() { SDL_LockAudioDevice(device); }
-    ~Lock() { SDL_UnlockAudioDevice(device); }
+    Lock() { device.lock(); }
+    ~Lock() { device.unlock(); }
 };
 }
 
@@ -88,7 +90,7 @@ uint32_t activeMask() {
 #endif
 
 namespace audio {
-bool enabled() { return device!=0; }
+bool enabled() { return bool(device); }
 float listenerZ() { return height; }
 Stats& stats() { return counters; }
 }
@@ -108,7 +110,7 @@ extern "C" void pc_sound_pause(int paused) {
 #ifdef __3DS__
     if(device)for(int i=0;i<aehw::SFX_CHANNELS;i++)ndspChnSetPaused(i,paused);
 #else
-    if (device) SDL_PauseAudioDevice(device,paused);
+    if (device) device.pause(paused);
 #endif
 }
 
@@ -140,15 +142,13 @@ bool loadStep() {
         device=true;
         ndspSetOutputMode(NDSP_OUTPUT_STEREO);
 #else
-        if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return true;
         SDL_AudioSpec spec{};
         spec.freq=48000;
         spec.format=AUDIO_F32SYS;
         spec.channels=2;
         spec.samples=512;
         spec.callback=mix;
-        device=SDL_OpenAudioDevice(nullptr,0,&spec,nullptr,0);
-        if (!device) { SDL_QuitSubSystem(SDL_INIT_AUDIO); return true; }
+        if (!device.open(spec)) return true;
         muted=false;
 #endif
         aesound::init();
@@ -158,7 +158,8 @@ bool loadStep() {
         aeweather::preload();
         for (unsigned i=20;i<=29;i++) aebank::pin(39,i);
         for (unsigned i:{2u,65u,68u}) aebank::pin(39,i);
-        for (unsigned i:{6u,8u,24u}) aebank::pin(138,i);
+        aebank::pin(143,10);
+        for (unsigned i:{6u,8u,24u,26u}) aebank::pin(138,i);
         for (unsigned i=32;i<=43;i++) aebank::pin(138,i);
         for (unsigned i=0;i<14;i++) aebank::pin(ae::BANK_PAIN_A_CARL,i);
         aebank::requestBank(ae::BANK_GENRL_SWIMMING,true);
@@ -172,7 +173,38 @@ bool loadStep() {
     return aebank::idle();
 }
 
+// CAEPedAudioEntity::PlayJetPack uses the GENRL engine and thrust loops.
+struct JetLoops { aesound::Sound* voices[2]; };
+static JetLoops jets[2];
+static void jetSound(JetLoops& loops,bool flying,float x,float y,float z,float speed,float climb) {
+    const float power=fminf(1.f,fmaxf(0.f,climb/6.f)+speed*.06f);
+    for (int i=0;i<2;i++) {
+        auto& sound=loops.voices[i];
+        // The sound pool can reclaim a virtual voice between updates.
+        if (sound && (!sound->active || sound->p.client!=&sound)) sound=nullptr;
+        if (!flying) {
+            if (sound) sound->stop();
+            sound=nullptr;
+            continue;
+        }
+        if (!sound) {
+            aesound::Params p;
+            p.bank=i ? 143 : 138;
+            p.id=i ? 10 : 26;
+            p.owner=aesound::OWNER_PED;
+            p.client=&sound;
+            p.x=x; p.y=y; p.z=z+1;
+            sound=aesound::play(p);
+            if (!sound) continue;
+        }
+        sound->setPosition(x,y,z+1);
+        sound->setSpeed((i ? .56f : 1.f)+power*.17f);
+        sound->setVolume((i ? -19.f : -14.f)+power*5.f);
+    }
+}
+
 void close() {
+    for (auto& loops:jets) loops={};
     if (device) {
         aeweather::reset();
         for (auto& b:binding) { aeveh::destroy(b.handle); b={}; }
@@ -182,10 +214,8 @@ void close() {
         ndspExit();
         device=false;
 #else
-        SDL_CloseAudioDevice(device);
-        device=0;
+        device.close();
         for (auto& v:voices) v={};
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
 #endif
     }
     aebank::releaseSamples();
@@ -208,6 +238,21 @@ void update(const pc_world_view& view,unsigned held) {
     float dist=hypotf(hypotf(view.x-player.x,view.y-player.y),view.z-player.z);
     aesound::setListener(eye,right,fwd,up,dist);
     aeweather::service();
+    jetSound(jets[0],pc_jetpack::active(),player.x,player.y,player.z,player.speed,pc_jetpack::climbRate());
+    // Reserve one extra emitter for the nearest other pack on handhelds.
+    const bool online=mp_playing();
+    const int count=online ? mp_game::capacity() : pc_ped::Capacity+pc_police::Capacity;
+    const pc_ped::State* nearest=nullptr;
+    float range=32.f*32.f;
+    for (int i=0;i<count;i++) {
+        auto* s=online ? mp_game::actor(i) : pc_ped::lookup(i+2);
+        if (!s || s->special!=2 || !s->health) continue;
+        float dx=s->x-view.x,dy=s->y-view.y,dz=s->z-view.z;
+        float d=dx*dx+dy*dy+dz*dz;
+        if (d<range) { nearest=s; range=d; }
+    }
+    if (nearest) jetSound(jets[1],true,nearest->x,nearest->y,nearest->z,nearest->speed,0);
+    else jetSound(jets[1],false,0,0,0,0,0);
     // Reserve the first slot for the player, then pick the nearest emitters.
     bool chosen[Capacity]{};
     for (int k=0;k<8;k++) {

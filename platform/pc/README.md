@@ -181,6 +181,21 @@ and city ambience. F3 and the volume keys apply to this session. Losing
 focus or entering free camera pauses playback. Without a working audio
 device or banks the game can still run silently.
 
+On Linux i686, a 64-bit ALSA PulseAudio plugin cannot serve a 32-bit
+client. When automatic SDL audio setup fails, builds compiled with
+`pulse/simple.h` try the 32-bit `libpulse-simple.so.0` directly for both
+the intro and gameplay. The library is optional at runtime. Leave
+`SDL_AUDIODRIVER` unset to allow this fallback. The log reports
+`Audio: PulseAudio` when it succeeds.
+
+To check the i686 path, run the audio test with the regular desktop
+sound server active.
+
+```sh
+make -j4 -f platform/pc/Makefile SDL_PROFILE=linux-x86-lowend build/linux-x86-lowend/pc_walk_test
+SDL_VIDEODRIVER=offscreen PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_AUDIO=1 build/linux-x86-lowend/pc_walk_test game
+```
+
 On nearby open roads, Greenwood, Premier and Bravura drivers follow the
 original path network. Standard targets eight traffic cars and Low-End five.
 Drivers observe signal phases and can pass parked or slow cars on long,
@@ -371,6 +386,27 @@ shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
 
 ### Multiplayer
 
+The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
+Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
+Press Up on the first row for search, sorting and refresh. Confirm a server
+to open its details, add a favorite or join. LAN lists 127.0.0.1 first
+and broadcasts on 7777 and the configured port. History stores the last
+16 successful joins. The browser falls back to servers.json next to
+multiplayer.cfg when HTTPS is unavailable. Install curl for live updates.
+Click a tab or tool, single-click to highlight a server and double-click
+to open its details. Page Up/Down move eight rows. Home/End jump to
+the first or last entry. Backspace clears a filter or removes an entry
+from Favorites or History. Ping is measured for the highlighted row.
+**Player List** requests names and scores before joining, when available.
+Enter up to 32 printable ASCII characters in **Password**. **Remember
+Password** is off by default. Enabling it saves the password in plain
+text in multiplayer.cfg for that address and port. Disable it or remove
+the favorite to delete the saved password.
+
+Hold Tab or toggle Back on the controller to view the online roster.
+Use Up/Down or the wheel to move, Left/Right to page, and Enter or
+a double click to select a player. The server decides how to respond.
+
 After loading, press F4. Select a field with Up/Down and press Enter to edit.
 Typing replaces its contents. Enter accepts and Escape cancels. Select
 **Check server** to query the address. Escape or F4 closes the panel and
@@ -435,7 +471,10 @@ animation clips. Grenades use a fixed 60 Hz simulation on each client.
 Network delay and differences in local map collision can affect impacts.
 
 Press T or F6 to type. Press Enter to send or Escape to cancel.
-Messages and slash commands accept up to 128 ASCII characters.
+Messages and slash commands accept up to 128 Windows-1252 bytes.
+The HUD supports German umlauts, sharp S and other accented Latin letters.
+Characters missing from the font use a substitute. Server messages can
+switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
 
 

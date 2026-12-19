@@ -1533,14 +1533,14 @@ void Vm::clearActorTasks(int actor) {
 	cancelRun(actor);
 	leaveAttractor(actor);
 	clearLook(actor);
-	if (actor==1) endJetpack();
-	else if (m_host) {
-		if (auto* c=m_host->actorCombat(actor)) c->jetpack=false;
-	}
 	if (m_host) m_host->taskClear(actor);
 }
 
 void Vm::cancelRun(int actor) {
+	if (actor==1) endJetpack();
+	else if (m_host) {
+		if (auto* c=m_host->actorCombat(actor)) c->jetpack=false;
+	}
 	if (auto* d=directTask(actor)) *d={};
 	for (auto& a : m_spots) if (a.map() && a.actor == actor) clearSpot(a);
 	cancelSocial(actor);
@@ -1569,6 +1569,13 @@ int Vm::scriptTaskStatus(int actor,int command) {
 	if (!m_host || actor<=0) return Finished;
 	const auto* run=running(actor);
 	const auto* d=directTask(actor);
+	if (command==0x07A7 || command==-1) {
+		const auto* c=actor==1 ? &m_rules.playerCombat : m_host->actorCombat(actor);
+		const bool equipped=actor==1 ? m_host->playerJetpack(m_rules.playerCombat.jetpack) : c && c->jetpack;
+		if (equipped && !m_host->isCharDead(actor) && !m_host->charInAnyCar(actor))
+			return Performing;
+		if (command==0x07A7) return Finished;
+	}
 	if (command==-1) {
 		if (run) return run->stage;
 		if (d && d->command) {
@@ -2010,7 +2017,10 @@ void Vm::startTask(int actor, const Task& task) {
 	case 0x07A7: {
 		if (m_host->isCharDead(actor) || m_host->charInAnyCar(actor)) break;
 		auto* c=actor==1 ? &m_rules.playerCombat : m_host->actorCombat(actor);
-		if (c) c->jetpack=true;
+		if (c) {
+			m_host->taskClear(actor);
+			c->jetpack=true;
+		}
 		break;
 	}
 	// CTaskSimplePause only waits on its timer. Unlike StandStill it
@@ -4852,6 +4862,21 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			updatePc(t,t.skipLabel);
 			if (t.skipLabel < 0) t.inMain = t.skipInMain;
 		}
+		// CRunningScript::DoDeathArrestCheck / ResetIP. Resume the
+		// mission wrapper after its outermost GOSUB, even inside WAIT.
+		if (t.usesCleanup && t.deathArrestCheck && !t.doneDeathArrest &&
+		    t.stackDepth && m_host && m_hasMissionFlag && globalInt(m_missionFlagOff) &&
+		    (m_host->isPlayerDead() || m_host->arrested(1))) {
+			if (t.sceneTicket) m_host->cancelScene(t.sceneTicket);
+			t.sceneTicket=0;
+			t.skipArmed=false;
+			t.ip=t.stack[0];
+			t.inMain=(t.mainReturns & 1)!=0;
+			t.stackDepth=t.andOrState=0;
+			t.doneDeathArrest=true;
+			t.wakeTimeMs=m_timeMs;
+			setGlobalInt(m_missionFlagOff,0);
+		}
 		if (!t.faulted && (int32_t)(m_timeMs - t.wakeTimeMs) >= 0 &&
 		    !(t.sceneTicket && m_host && m_host->loadingScene() == t.sceneTicket)) {
 			t.sceneTicket = 0;
@@ -7229,6 +7254,36 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, 1);
 		updateCompareFlag(t, m_host && (m_params[0].i!=1 || !m_rules.playerRemoved) && m_host->doesCharExist(m_params[0].i));
 		return 0;
+#ifndef ARM9
+	case 0x0B39: // SAMP_GET_SERVER_ADDRESS
+	case 0x0B3A: { // SAMP_GET_SERVER_NAME
+		int port=0;
+		const char* value=m_host ? m_host->serverInfo(op==0x0B3A,port) : "";
+		Param* dst=varPtr(t,16);
+		if (t.faulted) return 2;
+		if (dst) {
+			memset(dst,0,16);
+			const size_t n=strlen(value);
+			memcpy(dst,value,n<16 ? n : 16);
+		}
+		if (op==0x0B39) storeGlobalOrLocalInt(port);
+		return 0;
+	}
+	case 0x0B2A: // SAMP_GET_PLAYER_PING
+	case 0x0B65: // SAMP_GET_PLAYER_SCORE
+		collectParams(t,1);
+		if (t.faulted) return 2;
+		storeGlobalOrLocalInt(m_host ? m_host->networkStat(m_params[0].i,op==0x0B2A) : 0);
+		return 0;
+	case 0x0BD5: // SAMP_IS_SCOREBOARD_VISIBLE
+		updateCompareFlag(t,m_host && m_host->scoreboardVisible());
+		return 0;
+	case 0x0BD6: // SAMP_SET_SCOREBOARD_VISIBILITY
+		collectParams(t,1);
+		if (t.faulted) return 2;
+		if (m_host) m_host->showScoreboard(m_params[0].i!=0);
+		return 0;
+#endif
 	case 0x0109: // ADD_SCORE player delta
 		collectParams(t, 2);
 		if (m_host) m_host->addMoney(m_params[1].i);
@@ -8112,7 +8167,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,specific ? 2 : 1);
 		if (t.faulted) return 2;
 		const Parent kind=op==0x0457 ? Parent::Char : op==0x0458 ? Parent::Object : Parent::None;
-		const bool result=!m_params[0].i && (op==0x0A0C ? m_rules.playerCombat.jetpack :
+		const bool result=!m_params[0].i && (op==0x0A0C ?
+		                  (m_host ? m_host->playerJetpack(m_rules.playerCombat.jetpack) : m_rules.playerCombat.jetpack) :
 		                  m_host && m_host->playerTarget(kind,specific ? m_params[1].i : 0));
 		updateCompareFlag(t,result);
 		return 0;
@@ -12069,6 +12125,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x0A25: { // SET_CAMERA_POSITION_UNFIXED
 		collectParams(t, 2);
+		if (t.faulted || !isfinite(m_params[0].f) || !isfinite(m_params[1].f)) return 0;
+		if (m_host && m_host->unfixedCamera(m_params[0].f,m_params[1].f)) {
+			m_camera={};
+			return 0;
+		}
 		CameraRig rig = m_camera.rig;
 		if (rig.aim == Parent::None) {
 			rig.aim = Parent::Char;

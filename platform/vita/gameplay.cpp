@@ -69,10 +69,12 @@ void keyboardTick() {
     sceImeDialogTerm();
     dialog=false;
     if (send) {
-        char ascii[129]{};
-        for (unsigned i=0;i<128 && text[i];i++)
-            ascii[i]=text[i]>=32 && text[i]<127 ? char(text[i]) : '?';
-        mp_text(ascii);
+        for (unsigned i=0;i<128 && text[i];i++) {
+            unsigned cp=text[i];
+            if (cp>=0xd800 && cp<=0xdbff && text[i+1]>=0xdc00 && text[i+1]<=0xdfff)
+                ++i; // A surrogate pair needs only one fallback glyph.
+            mp_text_codepoint(cp);
+        }
         mp_chat_send();
     } else if (serverInput) mp_keypress(MP_BACK,0);
     mp_chat_cancel();
@@ -194,6 +196,13 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         return;
     }
     mp_tick(now,&view);
+    if (!dialog && mp_playing() && (pressed & SA_INPUT_SCREEN) && (held & SA_INPUT_NOSE_DOWN) &&
+        (mp_scores_open() || !mp_modal())) {
+        mp_scores(!mp_scores_open());
+        pc_world_draw(&view,Width,Height);
+        pc_hud_draw(&view,Width,Height,0);
+        return;
+    }
     if (dialog || ((mp_dialog_input() || (mp_playing() && !mp_modal())) && (pressed & SA_INPUT_SCREEN))) {
         if (dialog) keyboardTick();
         else openKeyboard();

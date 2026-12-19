@@ -27,3 +27,12 @@ for path in SAMP/SAMP.img movies/Logo.mpg models/fronten2.txd models/txd/LOADSCS
         cp -R "$source_dir/$path" "$dest/$path"
     fi
 done
+for sprite in "$source_dir"/models/txd/[Ll][Dd]_*.txd; do
+    [ -f "$sprite" ] || continue
+    mkdir -p "$dest/models/txd"
+    if [ "$mode" = --link ]; then
+        cp -al "$sprite" "$dest/models/txd/"
+    else
+        cp "$sprite" "$dest/models/txd/"
+    fi
+done

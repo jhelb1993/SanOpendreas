@@ -43,6 +43,8 @@ void Client::stop(State reason) {
         io.close();
     state = reason;
     server = {};
+    listState=State::Offline;
+    count=listTries=0;
 }
 
 void Client::connect(const Config &config, uint32_t now) {
@@ -85,8 +87,8 @@ void Client::transmit(uint32_t now) {
     ++tries;
 }
 
-bool Client::decode(const uint8_t *data, unsigned size) {
-    if (size < 28 || size > 1400 || std::memcmp(data, packet, sizeof packet) || data[11] > 1)
+bool Client::decodeInfo(const uint8_t *data, unsigned size,Info& server) {
+    if (size < 28 || size > 1400 || std::memcmp(data,"SAMP",4) || data[10]!='i' || data[11] > 1)
         return false;
     Info parsed{};
     parsed.password = data[11] != 0;
@@ -116,12 +118,46 @@ bool Client::decode(const uint8_t *data, unsigned size) {
     return true;
 }
 
+void Client::requestPlayers(uint32_t now) {
+    if (!active()) return;
+    count=listTries=0;
+    listState=State::Waiting;
+    sendPlayers(now);
+}
+void Client::sendPlayers(uint32_t now) {
+    uint8_t query[11];
+    std::memcpy(query,packet,sizeof query);
+    query[10]='c';
+    if (!io.send(query,sizeof query)) listState=State::Error;
+    listSent=now;
+    ++listTries;
+}
+bool Client::decodePlayers(const uint8_t* p,unsigned size) {
+    if (size<13 || std::memcmp(p,packet,10) || p[10]!='c') return false;
+    unsigned entries=p[11]+256u*p[12],pos=13;
+    if (entries>100) return false;
+    for (unsigned i=0;i<entries;i++) {
+        if (pos>=size) return false;
+        unsigned len=p[pos++];
+        if (!len || len>24 || size-pos<len+4) return false;
+        auto& entry=players[i];
+        for (unsigned j=0;j<len;j++,pos++) entry.name[j]=p[pos]>=32 && p[pos]<127 ? char(p[pos]) : '?';
+        entry.name[len]=0;
+        uint32_t score=0;
+        for (int j=0;j<4;j++) score|=uint32_t(p[pos++])<<(8*j);
+        entry.score=int32_t(score);
+    }
+    if (pos!=size) return false;
+    count=entries;
+    return true;
+}
+
 void Client::update(uint32_t now) {
     if (!active())
         return;
     // Bound per-frame work, even when unrelated datagrams keep arriving.
-    for (int i = 0; i < 4 && tries; i++) {
-        uint8_t reply[1401];
+    for (int i=0;i<4 && (tries || listState==State::Waiting);i++) {
+        uint8_t reply[2914]; // 13 header bytes + 100 names and scores + truncation guard
         int n = io.receive(reply, sizeof reply);
         if (n < 0) {
             stop(State::Error);
@@ -129,11 +165,20 @@ void Client::update(uint32_t now) {
         }
         if (!n)
             break;
-        if (!decode(reply, unsigned(n)))
+        if (listState==State::Waiting && decodePlayers(reply,unsigned(n))) {
+            listState=State::Online;
             continue;
+        }
+        if (!tries || n<11 || std::memcmp(reply,packet,11) || !decodeInfo(reply,unsigned(n),server))
+            continue;
+        server.replyMs=now-last;
         state = State::Online;
         tries = 0;
         last = now;
+    }
+    if (listState==State::Waiting && now-listSent>=1000) {
+        if (listTries>=3) listState=State::Timeout;
+        else sendPlayers(now);
     }
     if (now - last < (tries ? 1000u : 5000u))
         return;

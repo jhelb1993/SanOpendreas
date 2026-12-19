@@ -10,7 +10,7 @@ SDL_CPP += platform/vita/udp.cpp
 CC := $(VITASDK)/bin/arm-vita-eabi-gcc
 SHARED_FLAGS := -Iplatform/vita/compat -I. -Isrc -Iplatform/pc -I$(VITASDK)/arm-vita-eabi/include/SDL2 -ffunction-sections -fdata-sections -MMD -MP
 OBJECTS += $(addprefix $(OUT)/shared/,$(SDL_C:.c=.o) $(SDL_CPP:.cpp=.o))
-LIBS := -lSceNet_stub -lSDL2 -lSceAudio_stub -lSceAudioIn_stub -lSceIofilemgr_stub -lSceTouch_stub -lSceHid_stub -lSceMotion_stub -lScePower_stub -lSceProcessmgr_stub -lvitaGL -lvitashark -lSceShaccCgExt -lSceShaccCg_stub_weak -ltaihen_stub -lmathneon \
+LIBS := -lSceHttp_stub -lSceSsl_stub -lSceNet_stub -lSDL2 -lSceAudio_stub -lSceAudioIn_stub -lSceIofilemgr_stub -lSceTouch_stub -lSceHid_stub -lSceMotion_stub -lScePower_stub -lSceProcessmgr_stub -lvitaGL -lvitashark -lSceShaccCgExt -lSceShaccCg_stub_weak -ltaihen_stub -lmathneon \
         -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceCommonDialog_stub -lSceIme_stub \
         -lSceAppMgr_stub -lSceAppUtil_stub -lSceSysmodule_stub -lSceKernelDmacMgr_stub -lz -lm
 

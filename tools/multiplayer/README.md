@@ -55,3 +55,130 @@ For a two-client Linux test, start a fresh fixture, launch
 `build/multiplayer-test --traffic` and immediately run
 `PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_CAR=1 PC_TEST_MP_TOW=1 build/linux/pc_walk_test game /tmp/drive`.
 The observer checks all four sedan seats and packets 209 and 210.
+
+### Spectator cameras
+
+Run the vehicle fixture on localhost port 17777. Start a moving peer with
+`build/multiplayer-test --spectated 17777` before joining. Open `/tests`
+and choose **Watch player**, **Watch Infernus**, **Fixed camera**,
+**Side camera** or **Camera path**. **Stop watching** respawns the player
+and closes the menu.
+
+Run the Linux regression with the same fixture and peer.
+
+```sh
+PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_WATCH=1 build/linux/pc_walk_test game /tmp/watch
+```
+
+### Death and respawn
+
+Load `tools/tests/mp_death.pwn` with the shared `mp_test_menu.inc` on the
+local open.mp fixture at port 17777. Use `/tests` to die in a car, change
+the next spawn, force class selection or deny the next spawn. Each action
+waits 650 ms before applying lethal damage. Close the menu and press jump
+during the three-second death camera to request another class manually.
+
+```sh
+PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_DEATH=1 build/linux/pc_walk_test game /tmp/death
+PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_DEATH=1 build/linux/pc_walk_test game
+```
+
+For the two-client Gun Game test, run `build/multiplayer-test --target`
+and `build/multiplayer-test --shooter` against an isolated loopback server.
+Set `PC_TEST_COMBAT_PORT` for both processes if the port differs from 7777.
+
+### Chat and network ordering
+
+Run `tools/tests/mp_chat.pwn` with `mp_test_menu.inc` on the loopback server
+on port 17777. Open `/tests` to check accent rendering, inline colours,
+wrapping and a burst of 16 messages. The fixture echoes typed messages.
+
+```sh
+make -j4 build/multiplayer-test
+build/multiplayer-test
+build/multiplayer-test --chat 17777
+PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_CHAT=1 build/linux/pc_walk_test game /tmp/chat
+```
+
+The offline network test injects reordered and duplicate messages, an
+out-of-order split RPC and stale sequenced updates. The Linux gameplay
+test sends `Grüße` and captures the echo. The fixture should log bytes
+`71 114 252 223 101`.
+
+### TextDraw sprites and model previews
+
+Load `tools/tests/mp_preview.pwn` alongside `mp_test_menu.inc` on the
+loopback server on port 17777. Open `/tests` and choose **Show previews**.
+Click the cyan sprite to change its dictionary and texture. Click either
+model to close the panel. The Linux test checks click boundaries, sprite
+colour, vehicle paint and the texture update.
+
+```sh
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_PREVIEW=1 build/linux/pc_walk_test game /tmp/preview
+```
+
+Refresh staged Vita and 3DS data to include the LD_* sprite dictionaries.
+Only models available in the local archives or world pack can be displayed.
+
+### Pickups
+
+Run `tools/tests/mp_pickups.pwn` with `mp_test_menu.inc`. Open `/tests`
+and select **3D pickups**. The menu closes and four collectible items
+appear north of the player. The fixture starts the player with 50 health
+and no armour. Each contact removes just that pickup and the server
+restores health, fills armour, pays $100 or gives an M4 with 120 rounds.
+Use `/tests` again to recreate the row or choose another test.
+**Contact test** places money at the player. The server confirms RPC 131
+and removes the pickup without awarding money. **Clear** removes the row.
+
+With the fixture on loopback port 17777, run the network and offline
+checks separately.
+
+```sh
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_PICKUPS=1 build/linux/pc_walk_test game /tmp/pickups
+PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_PICKUPS=1 build/linux/pc_walk_test game
+```
+
+### Jetpack flight
+
+With the `mp_avatars.pwn` fixture, open `/tests` and click **Jetpack**.
+The menu closes so you can steer immediately. Release the controls to
+hover. The server logs the start of each ascent from on-foot sync.
+
+| Platform | Rise | Descend | Drop |
+|---|---|---|---|
+| Linux keyboard | Space | Left Shift | E |
+| Vita | Square | Cross | Triangle |
+| 3DS | Y | B | X |
+
+Land and stop moving before dropping the pack. Weapons with the
+current skill tier's `bAimWithArm` flag can fire in flight. The mixer
+plays the local pack and the nearest other pack within 32 metres.
+
+### Parachuting
+
+In the avatar fixture, open `/tests` and select **Parachute**. The server
+equips weapon 46 and moves you above Grove Street. Once in freefall, press
+jump or fire to deploy. Steer left or right, push forward for a faster
+descent or pull back to slow down. Leave room to decelerate before landing.
+
+To check on-foot sync, connect `build/multiplayer-test --parachute PORT`
+to the local fixture first and run the menu test from a second client.
+Turn right after reaching steady glide. The observer expects freefall,
+opening, descent and a right turn within 25 seconds.
+
+### Heavy weapons
+
+Open `/tests` in the avatar fixture. Select **Rocket launcher** for a
+straight shot, **Heat seeker** to track a vehicle near the crosshair or
+**Flamethrower** for short bursts. **Satchel + remote** supplies charges
+and a detonator. Throw one onto a parked car, move away, select the
+detonator and fire. Each player can trigger only their own charges.
+
+Run `build/multiplayer-test --heavy PORT` on Linux before the
+`PC_TEST_MP_HEAVY=1` walk test to check receipt of the five fire actions.
+The observer checks the weapon IDs on a second connection. Projectile
+flight and collision use local prediction. The optional grenade script
+does not correct these weapons.

@@ -18,7 +18,7 @@ extern "C" {
 #ifdef __3DS__
 #include <3ds.h>
 #else
-#include <SDL.h>
+#include "platform/pc/sdl_output.h"
 #endif
 
 bool pc_menu_font(gamefiles& files);
@@ -163,28 +163,22 @@ void stopSound() {
     samples=nullptr;
 }
 #else
-SDL_AudioDeviceID device;
-bool audioOwner;
+PcAudioOutput device;
 bool startSound(int rate) {
-    audioOwner=!SDL_WasInit(SDL_INIT_AUDIO);
-    if (audioOwner && SDL_InitSubSystem(SDL_INIT_AUDIO)) { audioOwner=false; return false; }
     SDL_AudioSpec spec{};
     spec.freq=rate;
     spec.format=AUDIO_F32SYS;
     spec.channels=2;
     spec.samples=1024;
-    device=SDL_OpenAudioDevice(nullptr,0,&spec,nullptr,0);
-    if (device) SDL_PauseAudioDevice(device,0);
-    return device!=0;
+    if (!device.open(spec)) return false;
+    device.pause(false);
+    return true;
 }
 void soundFrame(plm_t*,plm_samples_t* sound,void*) {
-    SDL_QueueAudio(device,sound->interleaved,2*sound->count*sizeof(float));
+    device.push(sound->interleaved,2*sound->count*sizeof(float));
 }
 void stopSound() {
-    if (device) SDL_CloseAudioDevice(device);
-    if (audioOwner) SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    device=0;
-    audioOwner=false;
+    device.close();
 }
 #endif
 

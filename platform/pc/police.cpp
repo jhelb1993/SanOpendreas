@@ -91,6 +91,7 @@ void Patrol::leave() {
 
 void Patrol::hurt(int hp) {
     cop.health=hp>0 ? hp : 0;
+    if (!cop.health) { combat.jetpack=false; cop.special=0; }
     hold={};
     wait=cop.health ? 24 : 360;
     motion(cop.health ? pc_ped::Hurt : pc_ped::Down);
@@ -172,6 +173,12 @@ void tick() {
 
 void Patrol::advance() {
     cop.aiming=false;
+    if (unit) { combat.jetpack=false; cop.special=0; cop.jetFall=0; }
+    else if (pc_ped::jetStep(cop,combat,Skin,pose)) {
+        hold={};
+        if (distance()>65) dismiss();
+        return;
+    }
     using namespace pc_car;
     const auto& p=player::g;
     if (unit) {

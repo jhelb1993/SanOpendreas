@@ -24,15 +24,36 @@ constexpr float Tau=6.283185307f;
 GLuint map,font;
 // Measure ink in the decoded atlas once. Some installations use replacement
 // fonts whose bearings differ from the original fonts.dat table.
-struct Glyph { float left=0,width=1; } glyphs[128];
-int glyphIndex(unsigned ch) { return ch>='0' && ch<='9' ? 144+ch-'0' : ch-32; }
+struct Glyph { float left=0,width=1; } glyphs[256];
+// font1 rows 6-8 hold accented glyphs in a different order from Windows-1252.
+int glyphIndex(unsigned ch) {
+    static constexpr unsigned char latin[]={
+        192,193,194,196,198,199,200,201,202,203,204,205,206,207,210,211,
+        212,214,217,218,219,220,223,224,225,226,228,230,231,232,233,234,
+        235,236,237,238,239,242,243,244,246,249,250,251,252,209,241,191
+    };
+    if (ch>='0' && ch<='9') return 144+ch-'0';
+    if (ch>=32 && ch<=126) return ch-32;
+    for (unsigned i=0;i<sizeof latin;i++) if (latin[i]==ch) return 96+i;
+    switch (ch) {
+    case 145: case 146: return 39-32;
+    case 147: case 148: case 171: case 187: return 34-32;
+    case 150: case 151: return '-'-32;
+    case 176: return 92;
+    case 195: case 197: return 'A'-32;
+    case 227: case 229: return 'a'-32;
+    case 213: case 216: return 'O'-32;
+    case 245: case 248: return 'o'-32;
+    default: return '?'-32;
+    }
+}
 uint8_t fontMask[256][256];
 struct Sign { GLuint id; mp_material style; unsigned age; } signs[16];
 unsigned signAge;
 void measureFont(const uint8_t* rgba,int w,int h) {
     for (int y=0;y<256;y++) for (int x=0;x<256;x++)
         fontMask[y][x]=rgba[4*((y*h/256)*w+x*w/256)+3];
-    for (int ch=33;ch<=126;ch++) {
+    for (int ch=33;ch<=255;ch++) {
         int index=glyphIndex(ch),x0=(index%16)*w/16,y0=(index/16)*20*h/256;
         int left=w,right=-1;
         for (int y=0;y<19*h/256;y++) for (int x=0;x<15*w/256;x++) {
@@ -345,7 +366,7 @@ void stats(const pc_world_view& view,float right) {
     const int hidden=pc_radar::visibility().hidden();
     const auto& p=player::g;
     char text[24];
-    if (hidden!=Flash::Clock) {
+    if (hidden!=Flash::Clock && mp_game::showClock()) {
         snprintf(text,sizeof text,"%02u:%02u",view.clock.hour%24,view.clock.minute%60);
         digits(text,right,26,28,43,229,236,240);
     }
@@ -458,7 +479,7 @@ extern "C" void pc_draw_world_blips(const pc_world_view* view) {
 // Fixed advance keeps the editor cursor aligned with IP and nickname characters.
 float pc_text_width(const char* s,float size,unsigned limit) {
     float w=0;
-    for (;limit && *s;++s,--limit) w+=advanceChar(*s>=32 && *s<=126 ? *s : '?',size);
+    for (;limit && *s;++s,--limit) w+=advanceChar(uint8_t(*s),size);
     return w;
 }
 void pc_menu_text(const char *s,float x,float y,float size,unsigned rgb) {
@@ -469,7 +490,7 @@ void pc_menu_text(const char *s,float x,float y,float size,unsigned rgb) {
     glBegin(GL_QUADS);
     float pen=x;
     for(;*s;s++) {
-        unsigned ch=*s>=32 && *s<=126 ? *s : '?';
+        unsigned ch=uint8_t(*s);
         x=pen;
         pen+=advanceChar(ch,size);
         if(ch==' ') continue;
@@ -510,7 +531,13 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
-    if (!mp_visible()) {
+    if (mp_game::widescreen()) {
+        // Draw before server TextDraws, chat and dialogs so they remain usable.
+        const float h=height/scale, bar=h/8;
+        glColor3ub(0,0,0);
+        glRectf(0,0,width/scale,bar);
+        glRectf(0,h-bar,width/scale,h);
+    } else if (!mp_visible() && !mp_spectating()) {
         glTranslatef(0,height/scale-720,0);
         const auto& visible=pc_radar::visibility();
         if (visible.radar && visible.hidden()!=scm::HudVisibility::Radar) radar(*view,dt);
@@ -547,7 +574,7 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
                 }
             }
         }
-        if (pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
+        if (mp_dead() || pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
         else if (pc_police::banner()) digits("BUSTED",width/scale*.5f+132,height/scale*.43f,44,77,121,175,226);
     }
     mp_draw(width/scale,height/scale);

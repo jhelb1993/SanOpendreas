@@ -1,3 +1,8 @@
+#include "platform/pc/street.h"
+#include "platform/pc/parachute.h"
+#include "platform/pc/heavy.h"
+#include "platform/pc/jetpack.h"
+#include "platform/pc/pickup_render.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/multiplayer.h"
@@ -39,7 +44,12 @@ constexpr Gun guns[]={
     {31,50,30,90,6,90,"M4","m4","rifle.ifp","RIFLE_fire","RIFLE_load"},
     {33,1,75,100,22,50,"RIFLE","cuntgun","sniper.ifp","WEAPON_sniper",nullptr},
     {34,1,125,100,22,65,"SNIPER","sniper","sniper.ifp","WEAPON_sniper",nullptr},
-    {38,500,140,75,2,90,"MINIGUN","minigun","flame.ifp","FLAME_fire",nullptr}
+    {38,500,140,75,2,90,"MINIGUN","minigun","flame.ifp","FLAME_fire",nullptr},
+    {35,1,75,55,30,54,"RPG","rocketla","rocket.ifp","RocketFire",nullptr},
+    {36,1,75,55,30,54,"HEATSEEKER","heatseek","rocket.ifp","RocketFire",nullptr},
+    {37,500,25,6,6,60,"FLAMETHROWER","flame","flame.ifp","FLAME_fire",nullptr},
+    {39,1,75,30,36,25,"SATCHEL","satchel","grenade.ifp","WEAPON_throw",nullptr},
+    {40,1,0,1,30,20,"DETONATOR","bomb",nullptr,nullptr,nullptr}
 };
 constexpr int Count=sizeof guns/sizeof *guns;
 // CTaskSimpleHoldEntity uses the hand bone, independent of the weapon slot.
@@ -53,7 +63,13 @@ constexpr Prop props[]={
     {23,"cj_pint_glass","cj_bar",24},
     {24,"handcuffs01","police_things",24}
 };
-constexpr int PropStart=Count+2, AssetCount=PropStart+int(sizeof props/sizeof *props);
+// The remaining default.ide weapon models are not part of the firing set.
+struct PickupMesh { int id; const char* name; };
+constexpr PickupMesh pickupMeshes[]={
+#include "platform/pc/pickup_meshes.inc"
+};
+constexpr int PropStart=Count+2, PickupStart=PropStart+int(sizeof props/sizeof *props);
+constexpr int AssetCount=PickupStart+int(sizeof pickupMeshes/sizeof *pickupMeshes);
 original_world extra{};
 struct Assets {
     dff_model mesh;
@@ -74,6 +90,7 @@ int indexOf(int t) {
 }
 struct Loadout {
     scm::Inventory inv;
+    int savedWeapon=-1,jetWeapon=0;
     int rounds[Count];
     // YOLO alternates outside the single SCM slot. Zero means absent,
     // one means owned with an empty reserve and magazine.
@@ -102,7 +119,7 @@ void loadMobility(original_world& world) {
         if (sscanf(line," $ %*s %*s %*s %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %d %u %*s %f %*s %*s %*s %*s %*s %*s %*s %x",
                    &model,&level,&m.threshold,&m.speed,&m.flags)!=5 ||
             unsigned(level)>=4 || !(m.speed>0 && m.speed<=4)) continue;
-        int type=model==372 ? 32 : model==362 ? 38 :
+        int type=model==372 ? 32 : model>=359 && model<=364 ? model-324 :
                  model>=355 && model<=358 ? model-325 :
                  model>=346 && model<=353 ? model-324 : -1;
         for (int i=0;i<Count;i++) if (guns[i].type==type) mobility[i][level]=m;
@@ -177,6 +194,7 @@ void grantAll() {
         else active.inv.give(t,500);
         active.rounds[i]=guns[i].capacity;
     }
+    active.inv.give(46,1);
     active.inv.selected=22;
 }
 void reload() {
@@ -286,6 +304,12 @@ void fire(const Gun& g,float yaw,float pitch) {
         yaw=atan2f(x,y);
         pitch=atan2f(-z,hypotf(x,y));
     }
+    if (!mp_playing()) pc_street::gunshot(1,g.type,muzzle[0],muzzle[1],muzzle[2]);
+    if (pc_heavy::handles(g.type)) {
+        aimYaw=yaw; aimPitch=pitch;
+        pc_heavy::fire(1,g.type,muzzle,yaw,pitch);
+        return;
+    }
     if (mp_playing()) {
         float depth;
         int h=trace(muzzle,yaw,pitch,g.range,&depth);
@@ -311,6 +335,8 @@ void fire(const Gun& g,float yaw,float pitch) {
             if (!car.health || !pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,true)) continue;
             car.health=car.health>damage ? car.health-damage : 0;
             car.playerDamage=true;
+            pc_street::report(!car.health ? pc_street::Crime::Wreck :
+                car.type==pc_police::Cruiser ? pc_street::Crime::ShootCop : pc_street::Crime::Shooting,h);
             auto& log=pc_scm::runtime().damage;
             log.record(scm::Parent::Car,-h,scm::Parent::Char,1);
             log.setCause(scm::Parent::Car,-h,g.type);
@@ -449,8 +475,10 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
     int pause=rate>0 ? 65-(rate>100 ? 100 : rate)*3/5 : 30;
     if (t>=28 && t<=32 && s.rounds%3) pause=0;
     s.delay=gun.interval+(s.rounds ? pause : gun.load);
+    pc_street::gunshot(h,t,s.x,s.y,a[2]);
     if (audio::enabled()) aeweapon::fire(t,s.x,s.y,a[2]);
-    if (hit>0) pc_ped::scriptHit(hit,gun.damage,true,t,h);
+    if (pc_heavy::handles(t)) pc_heavy::fire(h,t,a,yaw,pitch);
+    else if (hit>0) pc_ped::scriptHit(hit,gun.damage,true,t,h);
     else if (hit<0) {
         auto& car=pc_car::cars[-hit-1];
         if (car.health>0 && pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,false)) {
@@ -488,6 +516,7 @@ int target() {
     return hit;
 }
 void network(bool enter) {
+    pc_heavy::clear();
     static Loadout offline;
     static bool savedYolo;
     if (enter) {
@@ -503,6 +532,7 @@ void network(bool enter) {
     equip();
 }
 void reset(bool newGame) {
+    pc_heavy::clear();
     player::g.fired=false;
     vehicleAim=false;
     if (newGame) {
@@ -516,6 +546,28 @@ void reset(bool newGame) {
 bool armed() { return selected()>=0 && available(); }
 bool driving() { return vehicleAim && available(); }
 void beginFrame(const pc_actions& input,float dt) {
+    pc_heavy::update(dt);
+    // CPed::RemoveWeaponWhenEnteringVehicle(true). Borrow the SMG
+    // or pistol slot for the task, keeping the inventory and clips intact.
+    if (pc_jetpack::active()) {
+        if (active.savedWeapon<0) {
+            auto& inv=active.inv;
+            active.savedWeapon=inv.selected;
+            const int smg=inv.at(4);
+            int t=(smg==28 || smg==32) && inv.ammo(smg)>0 ? smg :
+                  inv.ammo(22)>0 ? 22 : inv.ammo(26)>0 ? 26 : 0;
+            active.jetWeapon=mp_playing() || pc_scm::rules().controls.driveBy ? t : 0;
+            inv.selected=active.jetWeapon;
+            equip();
+        }
+    } else if (active.savedWeapon>=0) {
+        // A script or the server may have explicitly replaced the weapon.
+        if (active.inv.selected==active.jetWeapon) {
+            active.inv.selected=active.inv.has(active.savedWeapon) ? active.savedWeapon : 0;
+            equip();
+        }
+        active.savedWeapon=-1;
+    }
     if (vehicleAim && (!pc_car::current().occupied || pc_vehicle_busy() ||
         !pc_scm::rules().controls.driveBy || !active.inv.at(4))) {
         vehicleAim=false;
@@ -533,9 +585,7 @@ void beginFrame(const pc_actions& input,float dt) {
 extern "C" float pc_weapon_zoom() {
     return !vehicleAim && sight && active.inv.selected==34 && armed() ? 3.f : 1.f;
 }
-float aimRate() {
-    int i=selected();
-    if (i<0) return 0;
+static const Mobility& weaponMobility(int i) {
     auto& levels=mobility[i];
     int tier=1;
     if (mp_playing()) {
@@ -543,7 +593,16 @@ float aimRate() {
         if (levels[2].speed && skill>=levels[2].threshold) tier=2;
         else if (skill<levels[1].threshold) tier=0;
     } else if (auto skill=pc_scm::rules().playerCombat.skill) tier=skill-1; // 081A
-    const auto& m=levels[tier].speed ? levels[tier] : levels[1];
+    return levels[tier].speed ? levels[tier] : levels[1];
+}
+bool jetWeapon(int type) {
+    const int i=indexOf(type);
+    return i>=0 && (weaponMobility(i).flags&2);
+}
+float aimRate() {
+    int i=selected();
+    if (i<0) return 0;
+    const auto& m=weaponMobility(i);
     if (!m.speed) return 1.f;
     if (!(m.flags & (cooldown ? 0x20 : 0x10))) return 0;
     // CTaskSimpleUseGun uses the default playback speed for bAimWithArm.
@@ -561,6 +620,7 @@ float shotPitch() { return aimPitch; }
 int shotAge() { return hold ? HoldTicks-hold : -1; }
 bool reloading() { return loading>0; }
 const char* name() {
+    if (!vehicleAim && active.inv.selected==46) return "PARACHUTE";
     if (mp_playing() && !vehicleAim && active.inv.selected==4) return "KNIFE";
     if (mp_playing() && !vehicleAim && active.inv.selected==16) return "GRENADE";
     return selected()<0 ? "FISTS" : guns[selected()].label; }
@@ -647,8 +707,10 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     cooldown=g.interval;
     if (!vehicleAim) hold=HoldTicks;
     raise=1;
-    --active.rounds[i];
-    active.inv.setAmmo(g.type,active.inv.ammo(g.type)-1);
+    if (g.type!=40) {
+        --active.rounds[i];
+        active.inv.setAmmo(g.type,active.inv.ammo(g.type)-1);
+    }
     sync();
     p.fired=true;
     fire(g,yaw,pitch);
@@ -679,25 +741,28 @@ extern "C" void pc_weapon_toggle() {
     yolo=!yolo;
     equip();
 }
-extern "C" void pc_weapon_reload() { if (armed()) reload(); }
+static bool weaponControls() {
+    return mp_playing() ? mp_game::controllable() : pc_scm::controlEnabled();
+}
+extern "C" void pc_weapon_reload() { if (weaponControls() && armed() && (!pc_jetpack::active() || pc_jetpack::canShoot(player::g.weaponType))) reload(); }
 extern "C" void pc_weapon_cycle(int dir) {
-    if (vehicleAim || pc_scm::mountedCar() || !available() || !pc_scm::rules().controls.cycle || !dir) return;
+    if (!weaponControls() || vehicleAim || pc_chute::airborne() || pc_jetpack::active() || pc_scm::mountedCar() || !available() || !pc_scm::rules().controls.cycle || !dir) return;
     if (mp_playing()) {
         int slot=scm::Inventory::slot(active.inv.selected);
         for (int k=0;k<scm::Inventory::Slots;k++) {
             slot=(slot+(dir>0 ? 1 : scm::Inventory::Slots-1))%scm::Inventory::Slots;
             int t=active.inv.at(slot);
-            if (slot && heldMesh(t)<0) continue;
+            if (slot && t!=46 && heldMesh(t)<0) continue;
             active.inv.selected=t;
             equip();
             break;
         }
         return;
     }
-    int i=selected()+1;
-    for (int k=0;k<=Count;k++) {
-        i=(i+(dir>0 ? 1 : Count))%(Count+1);
-        int t=i ? guns[i-1].type : 0;
+    int i=active.inv.selected==46 ? Count+1 : selected()+1;
+    for (int k=0;k<Count+2;k++) {
+        i=(i+(dir>0 ? 1 : Count+1))%(Count+2);
+        int t=i==Count+1 ? 46 : i ? guns[i-1].type : 0;
         if (!active.inv.has(t) && parkedAmmo(1,t)<0) continue;
         activate(1,t);
         active.inv.selected=t;
@@ -719,13 +784,25 @@ bool loadStep(original_world& world) {
             for (char& ch:extra.archives[0][i].name)
                 if (ch>='A' && ch<='Z') ch+=32;
     }
-    const Prop* prop=job>=PropStart ? &props[job-PropStart] : nullptr;
+    const Prop* prop=job>=PropStart && job<PickupStart ? &props[job-PropStart] : nullptr;
     auto& source=prop && prop->action==24 ? extra : world;
     if (&source==&extra && !extra.archives[0]) { ++job; return false; }
     Gun g{};
-    if (prop) g.model=prop->model;
+    if (job>=PickupStart) {
+        const auto& mesh=pickupMeshes[job-PickupStart];
+        // Keep staging names in the pickup manifest, reuse the firing mesh.
+        if (indexOf(scm::Inventory::fromModel(mesh.id))>=0) { ++job; return false; }
+        g.model=mesh.name;
+    }
+    else if (prop) g.model=prop->model;
     else if (job<Count) g=guns[job];
     else g.model=job==Count ? "knifecur" : "grenade";
+    if (g.type==35 && audio::enabled()) {
+        aebank::find(ae::BANK_GENRL_WEAPONS,68);
+        aebank::find(ae::BANK_GENRL_WEAPONS,49);
+        aebank::find(ae::BANK_GENRL_EXPLOSIONS,3);
+        aebank::find(ae::BANK_GENRL_EXPLOSIONS,0);
+    }
     if (g.type==38 && audio::enabled()) {
         aebank::find(ae::BANK_GENRL_WEAPONS,11);
         aebank::find(ae::BANK_GENRL_WEAPONS,12);
@@ -839,6 +916,36 @@ bool hasProp(unsigned special) {
     auto* p=lookupProp(special);
     return p && assets[PropStart+(p-props)].body;
 }
+static void drawPack(int i,bool running) {
+    // Two separate nozzle frames and the pack on the root frame.
+    const auto& mesh=assets[i].mesh;
+    for (unsigned n=0;n<mesh.atomic_count;n++) {
+        const auto& atom=mesh.atomics[n];
+        if (atom.frame>=mesh.frame_count || atom.geometry>=mesh.geometry_count) continue;
+        const auto& f=mesh.frames[atom.frame];
+        glPushMatrix();
+        glTranslatef(f.pos[0],f.pos[1],f.pos[2]);
+        draw(i,&mesh.geometries[atom.geometry]);
+        if (running && !strncmp(f.name,"jetball",7)) {
+            const float length=.38f+.055f*sinf(90.f*pc_actor_phase()+n);
+            glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT);
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_CULL_FACE);
+            glBegin(GL_TRIANGLES);
+            for (int axis=0;axis<2;axis++) {
+                float x=axis ? .065f : 0, y=axis ? 0 : .065f;
+                glColor4ub(120,210,255,255);
+                glVertex3f(x,y,-.07f);
+                glVertex3f(-x,-y,-.07f);
+                glColor4ub(255,150,42,255);
+                glVertex3f(0,0,-length);
+            }
+            glEnd();
+            glPopAttrib();
+        }
+        glPopMatrix();
+    }
+}
 static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=24) {
     for (int j=0;j<rig.numBones;j++) if (rig.nodes[j].boneId==bone) {
         double m[16]={};
@@ -862,17 +969,7 @@ static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=2
             }
         }
         if (i>=PropStart && props[i-PropStart].action==2) {
-            // Two separate nozzle frames and the pack on the root frame.
-            const auto& mesh=assets[i].mesh;
-            for (unsigned n=0;n<mesh.atomic_count;n++) {
-                const auto& atom=mesh.atomics[n];
-                if (atom.frame>=mesh.frame_count || atom.geometry>=mesh.geometry_count) continue;
-                const auto& f=mesh.frames[atom.frame];
-                glPushMatrix();
-                glTranslatef(f.pos[0],f.pos[1],f.pos[2]);
-                draw(i,&mesh.geometries[atom.geometry]);
-                glPopMatrix();
-            }
+            drawPack(i,true);
         } else draw(i);
         glPopMatrix();
         break;
@@ -889,12 +986,31 @@ void hand(const anim::Skeleton& rig,const s32* world) {
     }
 }
 void npcHand(const pc_ped::State& s,const anim::Skeleton& rig,const s32* world) {
+    if (!mp_playing()) for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
+        if (pc_ped::lookup(h)!=&s) continue;
+        auto* combat=pc_ped::combatRules(h);
+        if (combat && combat->hideWeapon) return;
+        break;
+    }
     drawHand(rig,world,heldMesh(s.weapons.selected));
     if (s.motion!=pc_ped::Seated && twin(s.weapons.selected,&s)) drawHand(rig,world,heldMesh(s.weapons.selected),34);
 }
+static int pickupIndex(int model) {
+    if (model==335) return Count;
+    if (model==342) return Count+1;
+    if (model==370) return PropStart;
+    if (model<321 || model>372) return -1;
+    int i=indexOf(scm::Inventory::fromModel(model));
+    if (i>=0) return i;
+    for (int k=PickupStart;k<AssetCount;k++)
+        if (pickupMeshes[k-PickupStart].id==model) return k;
+    return -1;
+}
+void drawCharge() { draw(indexOf(39)); }
 void drawGrenade() { draw(Count+1); }
 void drawDrops() {
     if (mp_playing()) return;
+    pc_heavy::draw();
     for (auto& d:drops) if (d.life) {
         glPushMatrix();
         glTranslatef(d.x,d.z+.55f,-d.y);
@@ -905,3 +1021,20 @@ void drawDrops() {
     }
 }
 } // namespace pc_weapons
+
+bool pc_pickup::weapon(int model) {
+    return pc_weapons::pickupIndex(model)>=0;
+}
+void pc_pickup::drawWeapon(int model,float x,float y,float z,uint32_t time) {
+    int index=pc_weapons::pickupIndex(model);
+    if (index<0) return;
+    glPushMatrix();
+    glTranslatef(x,z+lift(time),-y);
+    glRotatef(float(time%4000)*.09f,0,1,0);
+    glRotatef(-90,1,0,0);
+    if (model==370) pc_weapons::drawPack(index,false);
+    else pc_weapons::draw(index);
+    glPopMatrix();
+}
+
+bool pc_jetpack::canShoot(int type) { return pc_weapons::jetWeapon(type); }

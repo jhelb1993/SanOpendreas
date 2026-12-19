@@ -4,26 +4,27 @@
 
 namespace mp {
 namespace {
-alignas(64) unsigned char pool[256 * 1024];
+// HTTP, discovery and the game socket share one process-wide network pool.
+alignas(64) unsigned char pool[512 * 1024];
+}
+bool initNetwork() {
+    static bool ready=false;
+    if (ready) return true;
+    if (sceSysmoduleIsLoaded(SCE_SYSMODULE_NET)!=0 && sceSysmoduleLoadModule(SCE_SYSMODULE_NET)<0) return false;
+    SceNetInitParam init{pool,sizeof pool,0};
+    int rc=sceNetInit(&init);
+    ready=rc==0 || unsigned(rc)==SCE_NET_ERROR_EBUSY;
+    return ready;
+}
+namespace {
 class Socket final : public Transport {
     int fd = -1;
-    bool module = false, initialized = false;
+
 
   public:
     bool open(const char *ip, uint16_t port) override {
         close();
-        if (sceSysmoduleIsLoaded(SCE_SYSMODULE_NET) != 0) {
-            if (sceSysmoduleLoadModule(SCE_SYSMODULE_NET) < 0)
-                return false;
-            module = true;
-        }
-        SceNetInitParam init{pool, sizeof pool, 0};
-        int result = sceNetInit(&init);
-        initialized = result == 0;
-        if (result < 0 && unsigned(result) != SCE_NET_ERROR_EBUSY) {
-            close();
-            return false;
-        }
+        if (!initNetwork()) return false;
         SceNetSockaddrIn peer{};
         peer.sin_len = sizeof peer;
         peer.sin_family = SCE_NET_AF_INET;
@@ -50,12 +51,7 @@ class Socket final : public Transport {
     void close() override {
         if (fd >= 0)
             sceNetSocketClose(fd);
-        if (initialized)
-            sceNetTerm();
-        if (module)
-            sceSysmoduleUnloadModule(SCE_SYSMODULE_NET);
         fd = -1;
-        module = initialized = false;
     }
 };
 } // namespace

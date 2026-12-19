@@ -4,7 +4,9 @@ static Text:testButtons[sizeof TestActions];
 static bool:testsOpen[MAX_PLAYERS];
 
 stock CreateTestMenu() {
-    #if TestRows > 20
+    #if TestRows > 22
+        const Float:spacing=15.5;
+    #elseif TestRows > 20
         const Float:spacing=18.0;
     #else
         const Float:spacing=20.0;
@@ -25,7 +27,11 @@ stock CreateTestMenu() {
     }
 }
 stock TestMenuHint(playerid) {
-    testsOpen[playerid]=false;
+    if (testsOpen[playerid]) {
+        testsOpen[playerid]=false;
+        for (new i=0;i<sizeof TestActions;i++) TextDrawHideForPlayer(playerid,testButtons[i]);
+        CancelSelectTextDraw(playerid);
+    }
     SendClientMessage(playerid,0x74E8C4FF,"/tests  -  Open test menu");
 }
 stock TestMenu(playerid, const cmdtext[]) {
@@ -47,3 +53,5 @@ stock TestClick(playerid, Text:clickedid) {
     if (clickedid!=INVALID_TEXT_DRAW) CancelSelectTextDraw(playerid);
     return 1;
 }
+stock TestClose(playerid) { return TestClick(playerid,testButtons[sizeof TestActions-1]); }
+stock bool:TestActive(playerid) { return testsOpen[playerid]; }

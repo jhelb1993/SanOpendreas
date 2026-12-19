@@ -51,7 +51,9 @@ bool online() {
 }
 // Bottom console is 40 x 30 characters. Keys use 32-pixel touch cells.
 constexpr char keys[][11]={"1234567890","qwertyuiop","asdfghjkl/","zxcvbnm.,?","!@#_-+:;()"};
-bool upper;
+bool upper, accents;
+constexpr unsigned specials[]={228,246,252,223,196,214,220,233,123,125};
+constexpr const char* labels[]={"ae","oe","ue","ss","Ae","Oe","Ue","e'","{","}"};
 char keyAt(int row,int column) {
     char c=keys[row][column];
     return upper && c>='a' && c<='z' ? char(c-32) : c;
@@ -59,7 +61,7 @@ char keyAt(int row,int column) {
 void chatTouch(u32 down) {
     if (mp_dialog_input() && (down&KEY_B)) return mp_keypress(MP_BACK,0);
     if (down&KEY_SELECT) {
-        upper=false;
+        upper=accents=false;
         if (mp_typing()) mp_chat_cancel();
         else mp_chat_open();
         return;
@@ -67,11 +69,13 @@ void chatTouch(u32 down) {
     if (down&KEY_B) return mp_chat_cancel();
     if (down&KEY_A) return mp_chat_send();
     if (down&KEY_Y) return mp_chat_delete();
+    if (down&KEY_X) { accents=!accents; return; }
     if (!(down&KEY_TOUCH)) return;
     touchPosition pos{};
     hidTouchRead(&pos);
     if (pos.px>=320 || pos.py<40) return;
     if (pos.py<200) {
+        if (accents && pos.py<72) return mp_text_codepoint(specials[pos.px/32]);
         char s[]={keyAt((pos.py-40)/32,pos.px/32),0};
         mp_text(s);
         return;
@@ -90,9 +94,13 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
         size_t n=strlen(s);
         printf("\x1b[2J\x1b[1;1H\x1b[36;1m  SA:MP INPUT               %3u / 128\x1b[0m",unsigned(n));
         printf("\x1b[3;2H%s_",s+(n>36 ? n-36 : 0));
+        printf("\x1b[5;2HX: %s",accents ? "Numbers" : "Umlauts / symbols");
         for (int i=0;i<5;i++) {
             printf("\x1b[%d;1H",7+4*i);
-            for (int j=0;j<10;j++) printf("[%c] ",keyAt(i,j));
+            for (int j=0;j<10;j++) {
+                if (i==0 && accents) printf("[%-2s]",labels[j]);
+                else printf("[%c] ",keyAt(i,j));
+            }
         }
         printf("\x1b[28;1H\x1b[36;1m %-7s SPACE   DEL     BACK    SEND\x1b[0m",upper?"abc":"ABC");
         return;
@@ -214,6 +222,9 @@ int main() {
         }
         if (mp_playing() && (down&KEY_START)) {
             mp_close();
+            down=held=0;
+        } else if (mp_playing() && (down&KEY_SELECT) && (mp_scores_open() || (held&KEY_DUP)) && !mp_typing()) {
+            mp_scores(!mp_scores_open());
             down=held=0;
         } else if (mp_dialog_input() || (mp_playing() && !mp_modal() && (mp_typing() || (down&KEY_SELECT)))) {
             chatTouch(down);

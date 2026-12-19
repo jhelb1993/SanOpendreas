@@ -62,3 +62,6 @@ sa.json
 # python bytecode
 __pycache__/
 *.pyc
+
+# Local SA:MP favorites can contain opted-in server passwords.
+multiplayer.cfg

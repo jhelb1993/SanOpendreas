@@ -223,6 +223,43 @@ static void testRecordsClockAndHealthCare() {
 	printf("  [PASS] Race records, odd jobs, respect, calendar, units and one-shot hospital fees\n");
 }
 
+static void testDeathArrest() {
+    struct Host : scm::Host {
+        bool dead=false, busted=false;
+        bool isPlayerDead() override { return dead; }
+        bool arrested(int h) override { return h==1 && busted; }
+    } host;
+    for (int mode=0;mode<3;++mode) {
+        host.dead=host.busted=false;
+        Builder b;
+        b.op(0x0180); b.pGlobal(12);
+        b.op(0x0111); b.pI8(mode!=2);
+        b.op(0x0050); auto outer=b.pos()+1; b.pI32(0);
+        b.op(0x0112); b.op(1); b.pI16(5000);
+        b.patchI32(outer,b.pos());
+        b.op(0x0050); auto inner=b.pos()+1; b.pI32(0);
+        b.op(0x0051);
+        b.patchI32(inner,b.pos());
+        b.op(1); b.pI16(20000);
+        scm::Vm vm;
+        vm.setHost(&host);
+        assert(vm.openBuffer(b.buf.data(),b.pos(),128,false));
+        vm.setGlobalInt(12,1);
+        int id=vm.startThread(0,0,"death",true);
+        assert(id>=0);
+        vm.update(16);
+        assert(vm.thread(id)->stackDepth==2);
+        host.dead=mode!=1;
+        host.busted=mode==1;
+        vm.update(16);
+        const auto& t=*vm.thread(id);
+        assert(!t.faulted && t.doneDeathArrest==(mode!=2));
+        assert(mode==2 ? t.stackDepth==2 && vm.globalInt(12)==1 :
+               t.condResult && !t.stackDepth && !vm.globalInt(12));
+    }
+    puts("  [PASS] 0111/0112 mission death, arrest and disabled check");
+}
+
 static void testFailCurrentMission() {
 	struct FailureHost : scm::Host {
 		int cleanups=0;
@@ -11266,6 +11303,7 @@ int main(int argc, char** argv) {
 	testScriptRadar();
 	testMissionHud();
 	testRecordsClockAndHealthCare();
+	testDeathArrest();
 	testFailCurrentMission();
 	testScriptMathAndClock();
 	testPadSaveAndDebugView();

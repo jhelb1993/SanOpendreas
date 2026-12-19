@@ -95,7 +95,7 @@ build/windows/sanopendreas.exe: $(COMMON) $(HEADERS) platform/pc/main_windows.c 
 
 -include $(SDL_CPP_OBJ:.o=.d) $(WIN_CPP_OBJ:.o=.d)
 
-$(SDL_DIR)/platform/pc/frontend.o $(SDL_DIR)/platform/pc/audio.o $(SDL_DIR)/tools/tests/pc_walk_test.o: CPPFLAGS += $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl)
+$(SDL_DIR)/platform/pc/directory.o $(SDL_DIR)/platform/pc/frontend.o $(SDL_DIR)/platform/pc/audio.o $(SDL_DIR)/tools/tests/pc_walk_test.o: CPPFLAGS += $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl)
 $(SDL_DIR)/pc_walk_test: $(SDL_C) $(HEADERS) $(SDL_CPP_OBJ) $(SDL_DIR)/tools/tests/pc_walk_test.o
 	$(SDL_CC) $(SDL_FLAGS) $(CFLAGS) $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl) \
 		$(SDL_C) $(SDL_CPP_OBJ) $(SDL_DIR)/tools/tests/pc_walk_test.o -o $@ \

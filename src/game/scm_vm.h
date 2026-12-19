@@ -332,6 +332,12 @@ struct Host {
 	virtual void finishTrip(const TripSkip&) {}
 	virtual bool cutsceneSkipped() { return false; }
 	virtual void addMoney(int delta) { (void)delta; }
+#ifndef ARM9
+	virtual const char* serverInfo(bool,int& port) { port=0; return ""; }
+	virtual int networkStat(int, bool) { return 0; }
+	virtual bool scoreboardVisible() { return false; }
+	virtual void showScoreboard(bool) {}
+#endif
 	virtual int getMoney() { return 0; }
 	virtual void setWanted(int level, bool noDrop) { (void)level; (void)noDrop; }
 	virtual int wantedLevel() { return 0; }
@@ -370,6 +376,7 @@ struct Host {
 	virtual int createVendor(int type,int model,float x,float y,float z) { return createChar(type,model,x,y,z); }
 	virtual void scriptExplosion(float,float,float,bool) {}
 	virtual void scriptTrace(const float*,const float*,int,int) {}
+	virtual void detonateProjectiles() {}
 	virtual void triggerCharge(const WorldEffects::Charge&) {}
 	virtual int firstPed(const FireRegion&,bool) { return 0; }
 	virtual int randomPed(float x,float y,float z,uint32_t) {
@@ -408,6 +415,7 @@ struct Host {
 	virtual int buildingIndex(int) { return -1; }
 	virtual void attackPlayer(int,int,float) {}
 	virtual void selectCarWeapon(int,int) {}
+	virtual bool playerJetpack(bool scripted) { return scripted; }
 	virtual bool playerTarget(Parent, int) { return false; }
 	virtual float charSpeed(int) { return 0; }
 	virtual void charVelocity(int h,float (&v)[3]) {
@@ -1022,6 +1030,7 @@ struct Host {
 	virtual int charEvent(int) { return -1; }
 	virtual void setCharReaction(int, int, Reaction) {}
 	virtual CameraView gameCamera() { return {}; }
+	virtual bool unfixedCamera(float, float) { return false; }
 	virtual bool garageCamera() const { return false; }
 	virtual void clipCamera(CameraView&) const {}
 	virtual void faceCamera(bool) {}
@@ -1334,6 +1343,7 @@ public:
 	}
 	void useDetonator() {
 		if (!m_host) return;
+		m_host->detonateProjectiles();
 		for (auto& c:effects.charges) if (c.active && c.area==m_host->objectArea()) {
 			const auto event=c;
 			c={};

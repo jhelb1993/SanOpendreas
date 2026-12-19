@@ -1,3 +1,6 @@
+#include "platform/pc/street.h"
+#include "src/multiplayer/session.h"
+#include "game/animstore.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
 #include "platform/pc/radar.h"
@@ -21,6 +24,7 @@ extern "C" {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 namespace pc_ped {
 namespace {
@@ -57,7 +61,67 @@ struct Ped {
 } people[Capacity];
 pedparse_ide_entry defs[Models];
 // Only retain the IDE fields needed for a later network stream-in.
-struct SkinDef { char model[32],txd[32],type[32]; } skins[312];
+struct SkinDef { char model[32],txd[32],type[32]; unsigned char group; } skins[312];
+
+// CAnimManager walkcycle order is walk, run, sprint, idle, road crossing,
+// walk start. The first four are the looping on-foot states.
+struct WalkGroup { char name[32]; unsigned char slots[4]; };
+WalkGroup groups[32];
+struct Cycle { unsigned id; animstore::Clip* handle; };
+Cycle cycles[64];
+unsigned groupCount,cycleCount;
+
+unsigned groupIndex(const char* name) {
+    for (unsigned i=1;i<=groupCount;i++) if (!strcasecmp(groups[i].name,name)) return i;
+    return 0;
+}
+void readGroups(original_world& world) {
+    uint8_t* data=nullptr;
+    size_t bytes=0,count=0;
+    if (!gamefiles_read_file(&world.files,"data/animgrp.dat",&data,&bytes)) return;
+    pedparse_anim_event* events=nullptr;
+    pedparse_animgrp((char*)data,bytes,&events,&count);
+    free(data);
+    WalkGroup* group=nullptr;
+    int field=0;
+    for (size_t i=0;i<count;i++) {
+        const auto& event=events[i];
+        if (!event.kind) {
+            group=nullptr;
+            if (groupCount+1>=sizeof groups/sizeof *groups || strlen(event.name)>=sizeof groups[0].name) continue;
+            group=&groups[++groupCount];
+            *group={};
+            strcpy(group->name,event.name);
+            field=0;
+        } else if (event.kind==2) group=nullptr;
+        else if (group && field<4) {
+            static constexpr int motions[]={PC_WALK,PC_RUN,PC_SPRINT,PC_IDLE};
+            auto& slot=group->slots[motions[field++]];
+            const char* lib=!strcasecmp(group->name,"skate") ? "SKATE:" : "PED:";
+            const size_t len=strlen(lib);
+            for (unsigned id=1;*mp::animationName(id);id++) {
+                const char* full=mp::animationName(id);
+                if (strncmp(full,lib,len) || strcasecmp(full+len,event.name)) continue;
+                unsigned j=1;
+                while (j<=cycleCount && cycles[j].id!=id) ++j;
+                if (j>=sizeof cycles/sizeof *cycles) break;
+                if (j>cycleCount) cycles[++cycleCount]={id,nullptr};
+                slot=j;
+                break;
+            }
+        }
+    }
+    free(events);
+}
+
+void loadCycleClip(unsigned index) {
+    auto& cycle=cycles[index];
+    const char* full=mp::animationName(cycle.id);
+    const bool skate=!strncmp(full,"SKATE:",6);
+    int block=animstore::findBlock(skate ? "skate" : "ped");
+    if (skate && block<0) block=animstore::openArchive("skate.ifp");
+    if (block>=0) cycle.handle=animstore::acquire(block,strchr(full,':')+1);
+}
 unsigned onlineModels[ExtraSkins];
 bool unavailable[312];
 int job,types[Models],loaded;
@@ -82,6 +146,7 @@ void definitions(original_world& world,bool lowEnd) {
     if (!gamefiles_read_file(&world.files,"data/peds.ide",&data,&bytes)) return;
     pedparse_ide_entry* entries=nullptr;
     pedparse_ide((char*)data,bytes,&entries,&n);
+    readGroups(world);
     memset(skins,0,sizeof skins);
     memset(unavailable,0,sizeof unavailable);
     for (size_t i=0;i<n;i++) if (unsigned(entries[i].id)<312) {
@@ -89,6 +154,7 @@ void definitions(original_world& world,bool lowEnd) {
         memcpy(s.model,entries[i].model,31);
         memcpy(s.txd,entries[i].txd,31);
         memcpy(s.type,entries[i].type,31);
+        s.group=groupIndex(entries[i].anim);
     }
     static constexpr struct { int id; const char* name; } aliases[]={
 #include "src/multiplayer/skins.inc"
@@ -98,7 +164,19 @@ void definitions(original_world& world,bool lowEnd) {
         strcpy(s.model,alias.name);
         strcpy(s.txd,alias.name);
         if (alias.id>=300 && alias.id<=302) strcpy(s.txd,skins[alias.id-20].txd);
-        if (alias.id>=306 && alias.id<=309) strcpy(s.type,"CIVFEMALE");
+        if (alias.id==65 || (alias.id>=306 && alias.id<=309)) strcpy(s.type,"CIVFEMALE");
+        // R5 uses Big Bear and Kendl outside the IDE list. Claude replaces
+        // SPECIAL10, so he must not inherit its fatman cycle.
+        if (alias.id==5) s.group=groupIndex("fatman");
+        else if (alias.id==65) s.group=groupIndex("woman");
+        else if (alias.id==299) s.group=groupIndex("man");
+        // The hand-held packs keep SAMP.img but omit the extra SAMP.ide
+        // entries. WFYCLEM (308) uses a different walkcycle from 306/307/309.
+        else if (alias.id>=300) {
+            const char* style=alias.id==308 ? "sexywoman" :
+                !strcmp(s.type,"CIVFEMALE") ? "woman" : "swat";
+            s.group=groupIndex(style);
+        } else if (!s.group) s.group=groupIndex("man");
     }
     free(data);
     mem::Scratch scratch;
@@ -712,6 +790,8 @@ bool runOrder(Ped& p) {
 void advance(Ped& p) {
     auto& s=p.state;
     s.aiming=false;
+    if (p.combat.jetpack) { stopPair(p); p.duck=false; }
+    if (jetStep(s,p.combat,p.type,p.player)) return;
     s.duck=p.duck && !p.combat.noDuck && !s.car;
     if (s.car) {
         auto& car=pc_car::cars[s.car-1];
@@ -868,6 +948,34 @@ void draw(const unsigned char light[3]) {
 }
 }
 
+// CTaskSimpleJetPack::ProcessPed only reads controls on a player.
+// Without input, nominal thrust offsets 80 percent of gravity. Keep
+// the last known altitude if the local collision grid has no floor.
+bool jetStep(State& s,scm::Combat& combat,int slot,anim::Player& pose) {
+    if (s.car || !s.health) combat.jetpack=false;
+    if (!combat.jetpack && s.special!=2 && !s.jetFall) return false;
+    s.special=combat.jetpack ? 2 : 0;
+    col::Hit floor;
+    if (!s.car && col::groundAt(s.x,s.y,s.z+.08f,s.z-1500.f,floor) && floor.nz>.55f && s.z>floor.z) {
+        s.jetFall=fminf(35.f,s.jetFall+(combat.jetpack ? 4.f : 20.f)/60.f);
+        s.z=fmaxf(floor.z,s.z-s.jetFall/60.f);
+        if (s.z<=floor.z) s.jetFall=0;
+    } else s.jetFall=0;
+    if (!combat.jetpack && (!s.jetFall || !s.health)) {
+        if (s.motion==Jetpack) {
+            s.motion=Idle;
+            animate(slot,Idle,pose,true);
+        }
+        return false;
+    }
+    s.speed=0;
+    s.duck=s.aiming=s.fired=false;
+    Motion next=combat.jetpack ? Jetpack : Idle;
+    animate(slot,next,pose,s.motion!=next);
+    s.motion=next;
+    return true;
+}
+
 int loadedSkin(unsigned model) {
     for (int i=0;i<loaded;i++) if (unsigned(defs[types[i]].id)==model) return types[i];
     for (int g=0;g<GangCount;g++) for (int i=0;i<gangLoaded[g];i++) {
@@ -914,6 +1022,17 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count) {
         else { releaseModel(slot); onlineModels[free]=0; unavailable[id]=true; }
         break;
     }
+}
+GaitClip gaitClip(unsigned skin,int motion) {
+    if (!skin || skin>=312 || unsigned(motion)>PC_SPRINT) return {};
+    const auto& c=cycles[groups[skins[skin].group].slots[motion]];
+    if (!c.handle) return {};
+    return {c.id,strchr(mp::animationName(c.id),':')+1,animstore::entry(c.handle)};
+}
+bool gaitAnimation(unsigned id) {
+    if (!id) return false;
+    for (unsigned i=1;i<=cycleCount;i++) if (cycles[i].id==id) return true;
+    return false;
 }
 bool femaleSkin(unsigned model) {
     return model<312 && !strcmp(skins[model].type,"CIVFEMALE");
@@ -979,6 +1098,7 @@ static Ped* resident(int h) {
     return h>=2 && h<=Capacity+1 && people[h-2].state.model ? &people[h-2] : nullptr;
 }
 scm::Combat* combatRules(int h) {
+    if (auto* patrol=pc_police::officer(h)) return patrol->cop.model ? &patrol->combat : nullptr;
     auto* p=resident(h);
     return p ? &p->combat : nullptr;
 }
@@ -989,7 +1109,15 @@ void duck(int h,bool on) {
     }
 }
 void cancel(int h) {
+    if (auto* patrol=pc_police::officer(h)) {
+        patrol->combat.jetpack=false;
+        patrol->cop.special=0;
+        patrol->hold={};
+        return;
+    }
     if (auto* p=resident(h)) {
+        p->combat.jetpack=false;
+        p->state.special=0;
         if (p->entry.car && p->state.car) {
             p->state.motion=Seated;
             animate(p->type,Seated,p->player,true);
@@ -1344,7 +1472,84 @@ void separate(float& x,float& y,float z) {
     }
 }
 
+// A beat officer uses the same path graph as pedestrians. Hand the same
+// slot and current position to the pursuit controller when a crime is seen.
+struct Beat {
+    int actor;
+    Node *from,*to;
+    unsigned retry;
+} beat{};
+static void patrolStreet() {
+    using namespace pc_police;
+    auto& rules=pc_scm::rules();
+    if (beat.actor) {
+        auto& unit=*officer(beat.actor);
+        auto& s=unit.cop;
+        if (!s.model || unit.chasing || unit.unit || wanted()) {
+            if (s.model && wanted()) unit.chasing=true;
+            beat={};
+            return;
+        }
+        if (!s.health || unit.wait) {
+            unit.advance();
+            return;
+        }
+        if (!rules.randomCops || rules.war.gangsOnly() || pc_pop::noCops(s.x,s.y) || unit.distance()>65) {
+            unit.dismiss();
+            beat={};
+            return;
+        }
+        auto* n=beat.to;
+        float dx=n->x-s.x,dy=n->y-s.y,d=hypotf(dx,dy);
+        if (d<.25f) {
+            beat.to=nextNode(*n,beat.from);
+            beat.from=n;
+            return;
+        }
+        s.speed=1.35f;
+        s.heading=atan2f(-dx,dy);
+        float x=s.x+dx/d*s.speed/60,y=s.y+dy/d*s.speed/60;
+        pc_car::separate(x,y,s.z);
+        if (unit.distance()<12) col::pushSphere(x,y,s.z+.8f,col::PED_RADIUS);
+        s.x=x; s.y=y;
+        ground(s,s.z+(n->z-s.z)*fminf(1,s.speed/(60*d)));
+        unit.motion(Walk);
+        return;
+    }
+    if (detained || player::g.wantedLevel || player::g.health<=0) {
+        beat.retry=ticks+600;
+        return;
+    }
+    if (ticks<600 || ticks<beat.retry || !ready ||
+        !rules.randomCops || rules.war.gangsOnly() || !rules.pedDensity ||
+        pc_pop::noCops(player::g.x,player::g.y)) return;
+    beat.retry=ticks+180;
+    for (auto& patrol:patrols) if (patrol.cop.model) return;
+    Node *from=nullptr,*to=nullptr;
+    float best=44;
+    const auto& cj=player::g;
+    for (const auto& area:areas) {
+        if (cj.x+best<area.left || cj.x-best>area.right || cj.y+best<area.bottom || cj.y-best>area.top) continue;
+        for (unsigned i=0;i<area.count;i++) {
+            auto& n=area.nodes[i];
+            float d=distance(n.x,n.y);
+            if (d<23 || d>=best || fabsf(n.z-cj.z)>4 || !offCamera(n.x,n.y,n.z+1,2) || pc_pop::noCops(n.x,n.y)) continue;
+            auto* next=nextNode(n,nullptr);
+            if (!next || pc_pop::noCops(next->x,next->y)) continue;
+            bool empty=true;
+            for (auto& q:people) if (q.state.model && hypotf(n.x-q.state.x,n.y-q.state.y)<2) empty=false;
+            for (auto& c:pc_car::cars) if (c.exists && hypotf(n.x-c.x,n.y-c.y)<4) empty=false;
+            if (empty) { best=d; from=&n; to=next; }
+        }
+    }
+    if (from) beat={create(from->x,from->y,from->z),from,to,ticks+180};
+}
+
 void tick(bool lowEnd) {
+    patrolStreet();
+    pc_street::vehicleContacts();
+    if (ticks%8==0 && !pc_scm::rules().ignoresPlayer(false) && pc_weapons::aiming())
+        pc_street::aimAt(pc_weapons::target());
     int count=0,first=-1,second=-1;
     const int limit=pc_pop::limit(lowEnd);
     for (int i=0;i<Capacity;i++) {
@@ -1392,6 +1597,7 @@ extern "C" int pc_peds_step(pc_world_view* view) {
     } else if (job<=Models+64) paths(view->world,job-Models-1);
     else if (job==Models+65) pc_pop::loadCycle(*view);
     else if (job==Models+66) pc_pop::loadZones(view->world);
+    else if (unsigned(job-Models-66)<=cycleCount) loadCycleClip(job-Models-66);
     else {
         for (auto& c:pc_car::cars)
             if (c.exists && c.traffic && c.driverSkin<0 && c.type!=pc_police::Cruiser)
@@ -1413,7 +1619,10 @@ extern "C" void pc_peds_close(pc_world_view* view) {
     for (auto& a:areas) { mem::free(a.nodes); a={}; }
     for (auto& d:defs) d={};
     pc_police::reset();
+    beat={};
     releaseModels();
+    for (unsigned i=1;i<=cycleCount;i++) if (cycles[i].handle) animstore::release(cycles[i].handle);
+    groupCount=cycleCount=0;
     for (auto& c:pc_car::cars) c.driverSkin=-1;
     for (auto& age:lastUse) age=0;
     for (auto& n:gangLoaded) n=0;
@@ -1422,4 +1631,60 @@ extern "C" void pc_peds_close(pc_world_view* view) {
     serial=0;
     job=loaded=ticks=0;
     seed=7; temperSeed=17;
+}
+
+// CEventGunShot::AffectsPed and CEventGunAimedAt. Loud shots are heard
+// behind the listener. Quiet shots require a forward, unobstructed view.
+static bool seesThreat(const pc_ped::State& s,float x,float y,float z) {
+    if ((y-s.y)*cosf(s.heading)-(x-s.x)*sinf(s.heading)<=0) return false;
+    float a[]={s.x,s.y,s.z+1.35f},b[]={x,y,z};
+    col::Hit wall;
+    return !col::castSegment(a,b,wall);
+}
+static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
+    using namespace pc_ped;
+    auto& p=people[h-2];
+    auto& s=p.state;
+    if (p.command || p.entry.car || p.response<0 || p.duck || p.combat.jetpack ||
+        s.motion==Down || s.motion==Hurt || s.motion==Counter || s.motion==Pulled || s.motion==Rise ||
+        pc_scm::mountedCar(h)) return;
+    if (p.gang>=0) {
+        if (actorType(shooter)==7+p.gang) return;
+        if (direct || attitude(p,actorType(shooter))==scm::Attitudes::Hate) attack(h,shooter);
+        return;
+    }
+    if (direct && s.weapons.ammo(s.weapons.selected) && p.fightsBack) {
+        attack(h,shooter);
+        return;
+    }
+    stopPair(p);
+    float dx=s.x-x,dy=s.y-y;
+    if (fabsf(dx)+fabsf(dy)<.01f) { dx=sinf(s.heading); dy=-cosf(s.heading); }
+    p.escapeX=dx; p.escapeY=dy;
+    if (p.timer<240 || s.motion!=Run) p.timer=240+int(pick(121));
+    p.response=p.timer;
+    s.aiming=false;
+    if (s.motion!=Run) { s.motion=Run; animate(p.type,Run,p.player,true); }
+}
+void pc_street::gunshot(int shooter,int weapon,float x,float y,float z) {
+    using namespace pc_ped;
+    if (weapon<22 || weapon>38 || weapon==37 || (shooter==1 && pc_scm::rules().ignoresPlayer(false))) return;
+    if (shooter==1 && weapon!=23) report(Crime::FireWeapon,1);
+    for (int h=2;h<2+Capacity;h++) {
+        auto* s=lookup(h);
+        if (h==shooter || !s || !s->health || s->car) continue;
+        float dx=s->x-x,dy=s->y-y,dz=s->z-z;
+        if (dx*dx+dy*dy+dz*dz>45*45 || (weapon==23 && !seesThreat(*s,x,y,z))) continue;
+        reactToThreat(h,shooter,x,y,false);
+    }
+}
+void pc_street::aimAt(int h) {
+    using namespace pc_ped;
+    const auto& p=player::g;
+    const auto* s=lookup(h);
+    if (!s || !s->health || s->car || h<2 || p.weaponType<22 || p.weaponType>38 ||
+        pc_scm::rules().ignoresPlayer(false) || distance(s->x,s->y)>20 ||
+        !seesThreat(*s,p.x,p.y,p.z+1.3f)) return;
+    if (pc_police::officer(h)) report(Crime::Aim,h);
+    else reactToThreat(h,1,p.x,p.y,true);
 }

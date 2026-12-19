@@ -154,6 +154,7 @@ void separate(float& x,float& y,float z);
 void separateWalker(float& x,float& y,float z,float oldX,float oldY,int deck,bool airborne);
 int deckAt(float x,float y,float top,float& floor);
 int surfCar();
+void orbitCamera(pc_world_view& view);
 void clearSurf(int handle);
 void followDeck();
 void deckOffset(int handle,float (&local)[3],float x,float y,float z);

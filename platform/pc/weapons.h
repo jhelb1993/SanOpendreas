@@ -54,6 +54,7 @@ float reticleOffset(const pc_world_view& view,float height,float* vertical=nullp
 void drop(const pc_ped::State& owner);
 void drawDrops();
 void drawGrenade();
+void drawCharge();
 void pose(const anim::Skeleton& rig,anim::Local** poses,int count);
 void hand(const anim::Skeleton& rig,const s32* world);
 void pickup(int type,int count);

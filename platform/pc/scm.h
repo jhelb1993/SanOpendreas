@@ -2,7 +2,7 @@
 
 namespace scm { class Vm; struct WorldRules; }
 
-namespace scm { struct Inventory; }
+namespace scm { struct Inventory; struct CameraView; }
 namespace pc_scm {
 void onlineLinks(bool entering);
 int mountedCar(int actor=1);
@@ -16,4 +16,5 @@ void placePlayer(float x,float y,float z,float degrees,int health);
 scm::Vm& runtime();
 const scm::WorldRules& rules();
 bool controlEnabled();
+bool cameraView(scm::CameraView& view);
 }

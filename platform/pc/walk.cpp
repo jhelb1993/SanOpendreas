@@ -1,3 +1,6 @@
+#include "platform/pc/parachute.h"
+#include "platform/pc/jetpack.h"
+#include "engine/input_bits.h"
 #include "platform/pc/climb.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
@@ -20,8 +23,7 @@ extern "C" {
 #include <stdio.h>
 
 namespace {
-static float vertical, accumulator, stride;
-static bool leftFoot;
+static float vertical, accumulator;
 static bool grounded, jump, swimming;
 struct Movement {
     bool duck,duckEdge,diveEdge,diving,surfacing;
@@ -32,6 +34,11 @@ struct Movement {
     int recovery,hold,roll,rollFrame;
     int deck;
     float anchor[3];
+    float jetX,jetY;
+    bool skydive,open;
+    float drift;
+    bool flare;
+    int thrust;
     bool rollHeld;
 } move;
 
@@ -62,7 +69,7 @@ constexpr float Step=1.f/60.f;
 
 void camera(pc_world_view& view) {
 	const auto& p=player::g;
-	const float pivot[]={p.x,p.y,p.z+(swimming ? 1.65f : move.duck ? .8f : 1.15f)};
+	const float pivot[]={p.x,p.y,p.z+(swimming ? 1.65f : move.duck ? .8f : move.open ? 2.45f : 1.15f)};
 	if (pc_weapons::aiming() || (pc_scm::mountedCar() && pc_weapons::armed())) {
 		float eye[3];
 		pc_weapons::aimEye(view.yaw,view.pitch,eye);
@@ -70,7 +77,7 @@ void camera(pc_world_view& view) {
 		view.draw_actor=hypotf(view.x-p.x,view.y-p.y)>.65f ? pc_actor_draw : nullptr;
 		return;
 	}
-	const float distance=4.3f;
+	const float distance=move.open ? 9.f : move.skydive ? 6.f : 4.3f;
 	const float back=distance*cosf(view.pitch);
 	const float goal[]={p.x-back*sinf(view.yaw),p.y-back*cosf(view.yaw),pivot[2]+distance*sinf(view.pitch)};
 	col::Hit hit;
@@ -271,6 +278,26 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 	const auto& rules=pc_scm::rules();
     if (p.health<=0) move={};
     if (recovering()) return;
+    const bool flying=pc_jetpack::active();
+    auto& gear=*pc_weapons::inventory(1);
+    if (flying || swimming || grounded || !p.health) move.skydive=move.open=false;
+    if (!flying && !swimming && !grounded && p.health>0 && !move.climb && vertical< -8.f && move.falling)
+        move.skydive=true;
+    if (move.open && !gear.has(46)) move.open=false;
+    // player::ACT_GLIDE / ACT_PARACHUTE. Fire or a fresh jump deploys
+    // the pack in a sustained fall, never during a normal running jump.
+    if (move.skydive && !move.open && gear.has(46) && (jump || combat.queued)) {
+        move.open=true;
+        gear.selected=46;
+        pc_weapons::changed(1,46);
+    }
+    if (flying || move.skydive) {
+        move.climb=move.roll=move.swim=0;
+        move.duck=move.duckEdge=move.diveEdge=move.diving=move.surfacing=move.falling=false;
+        jump=swimming=false;
+        combat={};
+        combat.held=input.attack;
+    } else move.jetX=move.jetY=0;
     if (move.climb) { jump=false; move.duckEdge=false; pullUp(); return; }
     if (move.duckEdge && grounded && rules.controls.duck && !rules.playerCombat.noDuck && p.health>0)
         player::scriptCrouch(!move.duck);
@@ -301,12 +328,47 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     move.rollHeld=rollPressed;
     if (move.roll && !pc_weapons::rollDelta(move.roll,move.rollFrame++,rollX,rollY)) move.roll=0;
     const bool wasAirborne=!grounded && !swimming;
-	const int action=fight(input,yaw,pitch);
+	int action=-1;
+    if (!flying && !move.skydive) action=fight(input,yaw,pitch);
+    else if (flying && pc_jetpack::canShoot(p.weaponType)) {
+        pc_weapons::tick(input,yaw,pitch);
+        if (pc_weapons::aiming()) { action=PC_FIGHT; p.heading=-yaw; }
+    }
 	const float swimSpeed=(move.diving ? (input.sprint ? 3.8f : 2.6f) : (input.sprint ? 4.8f : 2.8f))
                           *rules.playerCombat.swimScale()/256.f;
     const bool gunMove=action==PC_FIGHT && pc_weapons::armed();
     float dx=input.world_x,dy=input.world_y;
-    if (move.roll) {
+    int chuteMotion=-1;
+    if (move.skydive) {
+        const float side=dx*cosf(yaw)-dy*sinf(yaw);
+        const float forward=dx*sinf(yaw)+dy*cosf(yaw);
+        const float turn=side*(move.open ? 1.4f : 1.f)*Step;
+        p.heading=remainderf(p.heading-turn,6.2831853f);
+        yaw+=turn;
+        const int before=pc_actor_motion();
+        bool opening=move.open && (before<PC_PARA_OPEN || (before==PC_PARA_OPEN && pc_actor_phase()<1.f));
+        chuteMotion=move.open ? (opening ? PC_PARA_OPEN : side<-.25f ? PC_PARA_LEFT :
+            side>.25f ? PC_PARA_RIGHT : forward<-.25f ? PC_PARA_BRAKE : PC_PARA_FLOAT) :
+            (side<-.25f ? PC_DIVE_LEFT : side>.25f ? PC_DIVE_RIGHT : forward>.25f ? PC_DIVE_ACCEL : PC_SKYDIVE);
+        const float speed=move.open ? (forward>.25f ? 8.5f : forward<-.25f ? 3.5f : 6.2f) : 2.f+4.f*forward;
+        move.drift+=(speed-move.drift)*(move.open ? .09f : .035f);
+        dx=-sinf(p.heading)*move.drift*Step;
+        dy=cosf(p.heading)*move.drift*Step;
+        if (move.open) {
+            const float sink=forward>.25f ? -4.5f : -2.6f;
+            vertical=fminf(sink,vertical+55.f*Step);
+        }
+    } else if (flying) {
+        // Thrust and drag run at the same 60 Hz as the pedestrian solver.
+        // Releasing the vertical controls brakes into a hover.
+        const float speed=10.f/fmaxf(1.f,hypotf(dx,dy));
+        move.jetX+=(dx*speed-move.jetX)*.085f;
+        move.jetY+=(dy*speed-move.jetY)*.085f;
+        dx=move.jetX*Step; dy=move.jetY*Step;
+        const float target=move.thrust>0 ? fminf(6.f,fmaxf(0,1490.f-p.z)) : move.thrust*5.f;
+        vertical+=(target-vertical)*.14f;
+        if (fabsf(vertical)<.01f) vertical=0;
+    } else if (move.roll) {
         move.gunSide=move.gunForward=0;
         dx=rollX*cosf(p.heading)-rollY*sinf(p.heading);
         dy=rollX*sinf(p.heading)+rollY*cosf(p.heading);
@@ -336,7 +398,7 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
         dy*=v*Step;
     }
 	const float x=p.x,y=p.y;
-	if (!move.duck && action<0 && (dx || dy)) p.heading=atan2f(-dx,dy);
+	if (!move.skydive && !move.duck && action<0 && (fabsf(dx)+fabsf(dy)>.0001f)) p.heading=atan2f(-dx,dy);
 	const bool launch=jump && grounded && action<0;
 	if (launch) {
 		vertical=8.5f/70.f*50.f;
@@ -351,11 +413,18 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 	for (float offset:col::PED_SPHERE_Z) {
         if (move.duck) offset*=.65f;
 		float sx=p.x,sy=p.y;
-		if (col::pushSphere(sx,sy,p.z+offset,col::PED_RADIUS)) { p.x=sx; p.y=sy; }
+		if (col::pushSphere(sx,sy,p.z+offset,col::PED_RADIUS)) {
+            p.x=sx; p.y=sy;
+            if (flying) {
+                move.jetX=(p.x-x)/Step;
+                move.jetY=(p.y-y)/Step;
+                if (hypotf(move.jetX,move.jetY)>10.f) move.jetX=move.jetY=0;
+            }
+        }
 	}
 	p.speed=hypotf(p.x-x,p.y-y)/Step;
     move.travelOffset=(gunMove || move.roll) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
-	vertical-=20.f*Step;
+	if (!flying && !move.open) vertical=fmaxf(-55.f,vertical-20.f*Step);
 	float next=p.z+vertical*Step;
 	col::Hit hit;
 	if (vertical>0) {
@@ -377,7 +446,12 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 	float level=0;
 	const bool wet=water::levelAt(p.x,p.y,level);
 	const float surface=level-1.25f;
-	swimming=wet && vertical<=0 && next<=surface+.04f && (swimming || p.z>=surface-.5f)
+	if (flying && wet && next<level+.08f && (!grounded || hit.z<level)) {
+        next=level+.08f;
+        grounded=false;
+        vertical=0;
+    }
+    swimming=!flying && wet && vertical<=0 && next<=surface+.04f && (swimming || p.z>=surface-.5f)
 	         && (!grounded || hit.z<surface);
 	if (wet && (move.diving || move.surfacing) && !outside(p.x,p.y,p.z)) {
         // Camera pitch controls descent while moving. Keep clearance over the seabed.
@@ -393,11 +467,21 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     }
     // CTaskSimpleInAir checks four metres below the body origin.
     // Ignore brief drops over steps and ordinary jumps.
-    if (!grounded && !swimming && !move.falling && vertical< -5.f) {
+    if (!flying && !grounded && !swimming && !move.falling && vertical< -5.f) {
         col::Hit floor{};
         move.falling=!col::groundAt(p.x,p.y,p.z+.04f,p.z-3.f,floor);
     }
-    const bool impact=grounded && !swimming && wasAirborne && vertical< -12;
+    if (move.skydive && (grounded || swimming)) {
+        if (move.open) {
+            gear.remove(46);
+            pc_weapons::changed(1,46);
+            if (grounded && !swimming && vertical>=-12.f) move.flare=true;
+        }
+        move.skydive=move.open=false;
+        move.drift=0;
+        chuteMotion=-1;
+    }
+    const bool impact=!flying && grounded && !swimming && wasAirborne && vertical< -12;
     const float impactSpeed=-vertical;
     if (swimming || grounded) move.falling=false;
     if (!swimming) { move.diving=move.surfacing=false; move.swim=0; }
@@ -415,14 +499,6 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     if (audio::enabled()) {
         const aeped::Pos at{p.x,p.y,p.z+1};
 		if (grounded && !swimming && wasAirborne && vertical< -3) aeped::landing(vertical< -12,hit.surface,at);
-		if (grounded && !impact && p.speed>.2f) {
-			stride+=p.speed*Step;
-			if (stride>=.65f+.14f*p.speed) {
-				stride=0;
-				leftFoot=!leftFoot;
-				aeped::footstep(leftFoot,input.walk ? -6.f : 0.f,1,hit.surface,at);
-			}
-		} else stride=0;
 	}
 	if (swimming) {
         move.deck=0;
@@ -453,14 +529,52 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     const float side=-sinf(move.travelOffset),forward=cosf(move.travelOffset);
     const int strafe=fabsf(side)>fabsf(forward) ? (side>0 ? PC_GUN_RIGHT : PC_GUN_LEFT) :
                      forward<0 ? PC_GUN_BACK : PC_GUN_FWD;
-    const int motion=p.health<=0 ? PC_DOWN : action>=0 && action!=PC_FIGHT ? action :
+    if (move.flare && (swimming || !grounded || (!wasAirborne && p.speed>.1f) || action>=0 || flying ||
+        (previous==PC_PARA_LAND && pc_actor_phase()>=1))) move.flare=false;
+    const int motion=p.health<=0 ? PC_DOWN : flying ? PC_JETPACK : chuteMotion>=0 ? chuteMotion :
+        move.flare ? PC_PARA_LAND : action>=0 && action!=PC_FIGHT ? action :
         swimming ? (move.swim==3 ? PC_DIVE : move.diving || move.surfacing ?
             (p.speed<.1f ? PC_GLIDE : PC_UNDER) : p.speed<.1f ? PC_TREAD : input.sprint ? PC_CRAWL : PC_BREAST)
         : move.roll ? move.roll : move.duck ? duck : action==PC_FIGHT && !p.speed && !pc_weapons::armed() ? PC_FIGHT
 	                          : !grounded ? (move.falling ? PC_FALL : launching ? PC_LAUNCH : PC_JUMP) : land>=0 ? land : p.speed<.1f ? PC_IDLE :
 	                            gunMove ? strafe : input.walk ? PC_WALK : input.sprint ? PC_SPRINT : PC_RUN;
-	pc_actor_tick(motion,Step);
+    const unsigned contacts=pc_actor_tick(motion,Step);
+    if (contacts && grounded && !impact && !swimming && !flying && p.speed>.2f && audio::enabled()) {
+        const aeped::Pos at{p.x,p.y,p.z+1};
+        const float volume=input.walk ? -6.f : 0.f;
+        if (contacts&1) aeped::footstep(true,volume,1,hit.surface,at);
+        if (contacts&2) aeped::footstep(false,volume,1,hit.surface,at);
+    }
 }
+}
+
+bool pc_chute::airborne() { return move.skydive; }
+float pc_chute::verticalSpeed() { return move.skydive ? vertical : pc_jetpack::climbRate(); }
+void pc_chute::bail(float x,float y,float z,float heading,float speed,float vz) {
+    pc_walk_resume(x,y,z);
+    grounded=false;
+    move.skydive=true;
+    move.drift=fminf(30.f,fmaxf(-10.f,speed));
+    vertical=fminf(vz,-2.f);
+    player::g.heading=heading;
+    if (!mp_playing() && !pc_weapons::inventory(1)->has(46)) pc_weapons::pickup(46,1);
+}
+
+bool pc_jetpack::active() {
+    const bool equipped=mp_playing() ? mp_game::specialAction()==2 : pc_scm::rules().playerCombat.jetpack;
+    return equipped && player::g.health>0 && !pc_car::current().occupied && !pc_scm::mountedCar();
+}
+float pc_jetpack::climbRate() { return active() ? vertical : 0.f; }
+void pc_jetpack::controls(uint32_t held,bool drop) {
+    move.thrust=int(bool(held&SA_INPUT_JUMP))-int(bool(held&(SA_INPUT_SECONDARY|SA_INPUT_DUCK)));
+    if (drop) {
+        if (mp_playing()) mp_game::handleProp(false,true);
+        else {
+            if (active()) dropPickup();
+            pc_scm::runtime().endJetpack();
+        }
+        move.thrust=0;
+    }
 }
 
 bool pc_weapons::rolling() { return move.roll && move.duck && !pc_car::current().occupied; }

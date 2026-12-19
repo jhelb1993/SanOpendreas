@@ -12,6 +12,7 @@ constexpr PursuitLimit limits[]={{0,0},{1,1},{3,2},{4,2},{6,2},{8,3},{10,3}};
 bool offCamera(float x,float y,float z,float radius);
 struct Patrol {
     pc_ped::State cop;
+    scm::Combat combat{};
     int unit,wait,stuck;
     bool chasing;
     arrest::Hold hold;

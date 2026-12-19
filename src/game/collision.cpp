@@ -808,7 +808,14 @@ static void gather(float x, float y, float z) {
 	const int ns = world::sectors(s_sv, WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity);
 	for (int si = 0; si < ns; si++) {
 		const world::SectorView& sv = s_sv[si];
-		const int32_t dx = sv.c[0] - p[0], dy = sv.c[1] - p[1], dz = sv.c[2] - p[2];
+		const int32_t dx = sv.c[0] - p[0], dy = sv.c[1] - p[1];
+#ifdef ARM9
+		const int32_t dz = sv.c[2] - p[2];
+#else
+		// Keep the column below a falling actor available to SCM 0819
+		// and the landing solver even when the floor is outside the sphere.
+		const int32_t dz = sv.c[2] < p[2] ? 0 : sv.c[2] - p[2];
+#endif
 		if (iabs(dx) > 0x4000 || iabs(dy) > 0x4000 || iabs(dz) > 0x4000) continue;
 		// sector reach is from the render radii: collision can stick out a bit
 		const int32_t limit = sv.reach + (streamRange + 32) * 16 + 1;
@@ -826,7 +833,8 @@ static void gather(float x, float y, float z) {
 			const world::Instance& in = sv.inst[i];
 			const ModelIndex& ix = s_index[in.model];
 			if (!ix.offset || !world::detailVisible(in.model)) continue;
-			const int32_t ex = (in.pos[0] >> 8) - p[0], ey = (in.pos[1] >> 8) - p[1], ez = (in.pos[2] >> 8) - p[2];
+			const int32_t ex = (in.pos[0] >> 8) - p[0], ey = (in.pos[1] >> 8) - p[1];
+			const int32_t ez = (in.pos[2] >> 8) < p[2] ? 0 : (in.pos[2] >> 8) - p[2];
 			const int32_t reach = streamRange * 16 + ix.radius;
 			if (iabs(ex) > reach || iabs(ey) > reach || iabs(ez) > reach || reach > 0x6000) continue;
 			const int32_t d2 = distanceSquared(ex, ey, ez);

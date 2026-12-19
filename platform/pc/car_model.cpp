@@ -1,3 +1,4 @@
+#include "platform/pc/preview_assets.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/police.h"
 #include "platform/pc/scm.h"
@@ -831,6 +832,10 @@ float sandSink(uint8_t surface,float radius,float speed,float wet,unsigned flags
     if (surfaces[surface].group!=4) return 0;
     const float depth=flags&0x200000 ? .15f : flags&0x100000 ? .2f : .3f;
     return radius*depth*fmaxf(.4f,1-.7f*(fabsf(speed)/15+wet));
+}
+
+const uint8_t* previewPaint(int index) {
+    return unsigned(index)<unsigned(colorCount) ? palette[index] : nullptr;
 }
 
 const Model& modelFor(int type) {

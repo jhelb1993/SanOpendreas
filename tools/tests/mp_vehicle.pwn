@@ -1,6 +1,6 @@
 #include <open.mp>
 new truck, trailer;
-const TestRows = 21;
+const TestRows = 24;
 new TestActions[][][] = {
     {"Drive sedan", "/sedan"},
     {"Tow truck", "/tow"},
@@ -43,6 +43,12 @@ new TestActions[][][] = {
     {"Drive-by Uzi", "/driveby"},
     {"Cycle Deagle skill", "/deskill"},
     {"Vehicle surfing", "/surf"},
+    {"Watch player", "/watchped"},
+    {"Watch Infernus", "/watchcar"},
+    {"Fixed camera", "/watchfixed"},
+    {"Side camera", "/watchside"},
+    {"Camera path", "/watchpath"},
+    {"Stop watching", "/watchoff"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -66,6 +72,30 @@ public OnGameModeInit() {
 }
 public OnPlayerCommandText(playerid,cmdtext[]) {
  if (TestMenu(playerid,cmdtext)) return 1;
+ if (!strcmp(cmdtext,"/watchoff")) {
+  TogglePlayerSpectating(playerid,false);
+  return 1;
+ }
+ if (!strcmp(cmdtext,"/watchped")) {
+  for (new i=0;i<MAX_PLAYERS;i++) if (i!=playerid && IsPlayerConnected(i)) {
+   TogglePlayerSpectating(playerid,true);
+   PlayerSpectatePlayer(playerid,i,SPECTATE_MODE_NORMAL);
+   return 1;
+  }
+  return SendClientMessage(playerid,-1,"Join with another player first.");
+ }
+ if (!strcmp(cmdtext,"/watchcar") || !strcmp(cmdtext,"/watchside") || !strcmp(cmdtext,"/watchfixed")) {
+  TogglePlayerSpectating(playerid,true);
+  PlayerSpectateVehicle(playerid,1,!strcmp(cmdtext,"/watchcar") ? SPECTATE_MODE_NORMAL :
+      !strcmp(cmdtext,"/watchside") ? SPECTATE_MODE_SIDE : SPECTATE_MODE_FIXED);
+  return 1;
+ }
+ if (!strcmp(cmdtext,"/watchpath")) {
+  TogglePlayerSpectating(playerid,true);
+  InterpolateCameraPos(playerid,2485.0,-1669.0,16.0,2493.0,-1669.0,18.0,1000,CAMERA_MOVE);
+  InterpolateCameraLookAt(playerid,2495.0,-1663.0,13.0,2497.0,-1663.0,13.0,1000,CAMERA_MOVE);
+  return 1;
+ }
  if (!strcmp(cmdtext,"/surf")) {
   if (IsPlayerInAnyVehicle(playerid)) return SendClientMessage(playerid,-1,"Exit first.");
   new Float:sx,Float:sy,Float:sz;

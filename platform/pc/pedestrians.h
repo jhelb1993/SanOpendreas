@@ -10,7 +10,7 @@ namespace scm { struct Combat; struct AimOrder; }
 namespace pc_ped {
 constexpr int Civilians=32, GangCount=8, GangSkins=3;
 constexpr int Models=Civilians+GangCount*GangSkins+1, Capacity=15;
-enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, MotionCount };
+enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, Jetpack, MotionCount };
 struct State {
     int model;
     float x,y,z,heading,speed;
@@ -26,6 +26,7 @@ struct State {
     int car=0,seat=-1;
     bool duck=false;
     unsigned special=0;
+    float jetFall=0;
     const anim::Local* prior=nullptr;
     int priorWeight=0;
     float gunTravel=0;
@@ -34,6 +35,7 @@ struct State {
 const State* lookup(int handle);
 State* scriptActor(int handle);
 void tick(bool lowEnd);
+bool jetStep(State& state,scm::Combat& combat,int slot,anim::Player& pose);
 int actorType(int handle);
 void forget(int handle);
 scm::Combat* combatRules(int actor);
@@ -78,6 +80,10 @@ constexpr int PlayerSkin=Models+ExtraSkins;
 void requestSkins(original_world& world,const unsigned* models,unsigned count);
 void clearSkins();
 bool femaleSkin(unsigned model);
+struct GaitClip { unsigned id; const char* name; anim::Clip clip; };
+GaitClip gaitClip(unsigned skin,int motion);
+bool gaitAnimation(unsigned id);
+unsigned activeGaitId();
 int networkSkin(unsigned model,unsigned id);
 void releaseModel(int slot);
 void snapshot(int slot,anim::Player& pose,anim::Local* out);

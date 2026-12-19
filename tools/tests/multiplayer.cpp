@@ -1,4 +1,5 @@
 #include "src/multiplayer/session.h"
+#include "platform/pc/server_browser.h"
 #include "build/mp/protocol.h"
 #include <initializer_list>
 #include <cassert>
@@ -35,7 +36,7 @@ struct Fake final : Transport {
             return true;
         }
         const uint8_t want[] = {'S', 'A', 'M', 'P', 127, 0, 0, 1, 97, 30, 'i'};
-        assert(opened && len == sizeof want && !memcmp(data, want, len));
+        assert(opened && len==sizeof want && !memcmp(data,want,10) && (data[10]=='i' || data[10]=='c'));
         memcpy(reply, data, len);
         ++sends;
         return true;
@@ -49,6 +50,19 @@ struct Fake final : Transport {
     }
 };
 void checks() {
+    Browser browser;
+    Config address;
+    assert(browser.add(address)==0 && browser.add(address)==0 && browser.count==1);
+    strcpy(browser.favorites[0].password,"Example 42!");
+    strcpy(address.port,"7778");
+    browser.loadPassword(address);
+    assert(!*browser.password && browser.add(address)==1);
+    strcpy(address.port,"7777");
+    browser.loadPassword(address);
+    assert(!strcmp(browser.password,"Example 42!"));
+    browser.remove(0);
+    browser.loadPassword(address);
+    assert(!*browser.password && browser.count==1);
     Fake socket;
     Client client(socket);
     Config c;
@@ -89,12 +103,53 @@ void checks() {
     assert(client.status() == State::Online && client.info().players == 2 && client.info().capacity == 50 &&
            client.info().password && !strcmp(client.info().name, "ABC") &&
            !strcmp(client.info().mode, "RP"));
+    assert(client.info().replyMs==3);
+    client.requestPlayers(4);
+    const uint8_t list[]={1,0,3,'A','B','C',0xfe,0xff,0xff,0xff};
+    memcpy(socket.reply+11,list,sizeof list);
+    socket.n=10+sizeof list;
+    client.update(5);
+    assert(client.playerStatus()==State::Waiting && !client.count);
+    socket.n=11+sizeof list;
+    client.update(6);
+    assert(client.count==1 && !strcmp(client.players[0].name,"ABC") && client.players[0].score==-2);
+    client.requestPlayers(10);
+    for (unsigned i=1;i<=3;i++) client.update(10+1000*i);
+    assert(client.playerStatus()==State::Timeout && client.status()==State::Online);
     client.update(5003);
-    assert(socket.sends == 5);
+    assert(socket.sends==9);
     client.disconnect();
     assert(!socket.opened && !client.active() && !client.info().name[0]);
 }
 // Captured layout of short legacy RPC frames, with synthetic payloads.
+void spawnChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    // Four-byte little-endian RPC payloads in legacy frames. The server
+    // may release spectating alone or pair it with SpawnPlayer.
+    uint8_t release[]={0,0,50,60,20,124,226,0,0,0,0,0};
+    uint8_t force[]={0,0,50,60,20,129,226,0,32,0,0,0};
+    g.spectating=true;
+    auto sent=io.sends;
+    g.datagram(release,sizeof release);
+    g.datagram(force,sizeof force);
+    g.update(1);
+    assert(!g.spectating && g.respawned && io.sends==sent+1);
+    g.spectating=true;
+    g.respawned=false;
+    g.datagram(release,sizeof release);
+    g.update(2);
+    assert(!g.spectating && g.respawned && io.sends==sent+2);
+    g.respawned=false;
+    g.datagram(force,sizeof force);
+    assert(g.respawned && io.sends==sent+3);
+    g.leave();
+#endif
+}
 void combatChecks() {
 #ifdef MP_LEGACY
     Fake io;
@@ -141,8 +196,132 @@ void combatChecks() {
     g.armour=25;
     g.impact(g.id,g.id,54,18,3);
     assert(g.health==79 && g.armour==25 && g.lastWeapon==54);
+    g.riding=3;
+    g.impact(1,g.id,22,120);
+    assert(g.dead() && !g.health && !g.armour && !g.riding && g.lastAttacker==1 && g.lastWeapon==22);
+    auto sent=io.sends;
+    g.impact(1,g.id,22,120);
+    g.onFoot(1,2,3,0,0);
+    g.accept();
+    assert(io.sends==sent && g.phase==Phase::Playing);
+    g.changeClassOnDeath();
+    assert(g.choosingClass());
     g.leave();
     assert(g.lastAttacker<0 && !g.gearChanged);
+#endif
+}
+// Build legacy datagrams independently of the receiver. Each invocation
+// writes one message, optionally one half of a split RPC.
+void orderingChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session session(io);
+    session.join({},0);
+    session.phase=Phase::Playing;
+    unsigned serial=0;
+    auto send=[&](unsigned rel,unsigned channel,unsigned index,unsigned value,int part=-1,uint8_t code=152) {
+        uint8_t data[32]{};
+        unsigned pos=0;
+        auto bits=[&](unsigned value,unsigned width) {
+            while (width--) {
+                if ((value>>width)&1) data[pos/8]|=128>>(pos%8);
+                ++pos;
+            }
+        };
+        auto word=[&](unsigned value) { bits(value,8); bits(value>>8,8); };
+        bits(0,1); word(++serial); bits(rel,4); bits(channel,5); word(index);
+        bits(part>=0,1);
+        if (part>=0) {
+            word(111);
+            bits(0xf0+part,8); bits(0xf2,8);
+        }
+        // One byte packed after a compressed bit length.
+        uint8_t rpc[]={20,code,0xf8,uint8_t(value)};
+        unsigned size=part<0 ? 4 : 2;
+        bits(2,2); bits(size*8,8);
+        unsigned offset=(pos+7)/8;
+        memcpy(data+offset,rpc+(part==1 ? 2 : 0),size);
+        session.datagram(data,offset+size);
+    };
+    send(9,0,2,4);
+    send(9,0,2,7);
+    send(9,1,1,5);
+    send(9,0,1,3,1);
+    send(9,1,0,2);
+    assert(session.world.weather==5);
+    send(9,0,0,1);
+    assert(session.world.weather==1);
+    send(9,0,1,3,0);
+    assert(session.world.weather==4);
+    send(9,0,1,9);
+    assert(session.world.weather==4);
+    send(7,0,6,10);
+    send(10,0,5,11);
+    assert(session.world.weather==10);
+    send(9,0,3,12);
+    assert(session.world.weather==12);
+    send(9,1,2,3,-1,133);
+    send(9,1,3,1,-1,111);
+    send(9,1,4,1,-1,30);
+    assert(session.world.wanted==3 && session.world.widescreen && session.world.ticking);
+    send(9,1,5,255,-1,133);
+    assert(session.world.wanted==6);
+    send(9,0,5,13);
+    session.leave();
+    session.join({},0);
+    session.phase=Phase::Playing;
+    send(9,0,0,6);
+    assert(session.world.weather==6);
+    assert(!session.world.wanted && !session.world.widescreen && !session.world.ticking);
+    session.leave();
+    puts("Ordered channels, split RPCs, stale sequences and reconnect OK");
+    // A full 1000-player score reply exceeds the old 4096-byte RPC limit.
+    session.join({},0);
+    session.phase=Phase::Playing;
+    session.id=999;
+    unsigned before=io.sends;
+    session.requestScores();
+    session.requestScores();
+    assert(io.sends==before+1);
+    uint8_t scores[10006]={20,155};
+    unsigned pos=16;
+    auto put=[&](unsigned value,int width) {
+        while (width--) {
+            scores[pos/8]|=((value>>width)&1)<<(7-pos%8);
+            ++pos;
+        }
+    };
+    auto le=[&](unsigned v,int bytes) {
+        while (bytes--) { put(v,8); v>>=8; }
+    };
+    put(2,2); le(80000,3);
+    for (unsigned i=0;i<1000;i++) {
+        le(i,2); le(0u-i,4); le(70000+i,4);
+    }
+    for (int part=9;part>=0;--part) {
+        uint8_t packet[1100]{};
+        unsigned bit=0;
+        auto bits=[&](unsigned value,int width) {
+            while (width--) {
+                packet[bit/8]|=((value>>width)&1)<<(7-bit%8);
+                ++bit;
+            }
+        };
+        auto word=[&](unsigned v) { bits(v,8); bits(v>>8,8); };
+        bits(0,1); word(part+1); bits(9,4); bits(0,5); word(0);
+        bits(1,1); word(7); bits(0xf0+part,8); bits(0xfa,8);
+        unsigned size=part==9 ? 1006 : 1000;
+        bits(0,1); word(size*8);
+        unsigned header=(bit+7)/8;
+        memcpy(packet+header,scores+part*1000,size);
+        session.datagram(packet,header+size);
+    }
+    assert(session.scores[999].known && session.scores[999].points==-999);
+    assert(session.scores[999].pingMs==70999 && !session.scores[998].known);
+    session.leave();
+    assert(!session.scores[999].known);
+    puts("Scoreboard full split reply, signed score, ping and request throttle OK");
 #endif
 }
 void chatChecks() {
@@ -160,6 +339,11 @@ void chatChecks() {
     session.datagram(server,sizeof server);
     assert(session.lines==2 && !strcmp(session.history[0].text,"Joe: hi"));
     assert(!strcmp(session.history[1].text,"OK") && session.history[1].color==0xabcdef);
+    session.notice("{12Ab34}A{ff0000}B{000000}C{oops}");
+    auto& line=session.history[2];
+    assert(!strcmp(line.text,"ABC{oops}") && line.color==0x12ab34 && line.count==2);
+    assert(line.changes[0].offset==1 && line.changes[0].rgb==0xff0000);
+    assert(line.changes[1].offset==2 && line.changes[1].rgb==0);
     assert(!session.chat("   ") && !session.chat("/"));
     auto expect=[&](const char* msg,std::initializer_list<uint8_t> frame) {
         assert(session.chat(msg));
@@ -258,6 +442,44 @@ static int interfaceTest() {
     g.leave();
     return ok ? 0 : 1;
 }
+static int flightObserver(const char* port,bool heavy) {
+    mp::Config cfg;
+    strcpy(cfg.nick,heavy ? "LocalHeavy" : "LocalChute");
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    mp::Session g(mp::udp());
+    g.join(cfg,0);
+    unsigned seen=0;
+    float start=0;
+    const unsigned expected=heavy ? 55 : 15;
+    for (unsigned t=0;t<25000 && g.live() && seen!=expected;t+=10) {
+        g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing) {
+            const auto& s=g.spawn;
+            g.onFoot(s.x+3,s.y,s.z-.9f,0,0);
+            if (heavy) {
+                for (auto& r:g.peers) if (r.id>=0 && r.contact) {
+                    if (r.contactWeapon>=35 && r.contactWeapon<=40)
+                        seen|=1u<<(r.contactWeapon-35);
+                    r.contact=false;
+                }
+                usleep(10000);
+                continue;
+            }
+            for (const auto& r:g.peers) if (r.id>=0 && r.to.z>30) {
+                if (r.animation==958) { seen|=1; start=r.to.z; }
+                if (r.weapon!=46) continue;
+                if (r.animation==971) seen|=2;
+                if (r.animation==965 && r.to.z<start-3) seen|=4;
+                if (r.animation==976) seen|=8;
+            }
+        }
+        usleep(10000);
+    }
+    g.leave();
+    printf("Remote %s mask %u/%u\n",heavy ? "heavy weapons" : "parachute",seen,expected);
+    return seen==expected ? 0 : 1;
+}
 static int avatarObserver(bool extras) {
     mp::Config cfg;
     strcpy(cfg.nick,"LocalSkins");
@@ -337,6 +559,55 @@ static int vehicleObserver() {
     printf("Vehicle observer seats=%u loose=%d trailer=%d entry=%d exit=%d\n",seats,loose,towed,entering,exiting);
     g.leave();
     return seats==15 && loose && towed && entering && exiting ? 0 : 1;
+}
+static int chatBurst(const char* port) {
+    mp::Config cfg;
+    strcpy(cfg.nick,"LocalChat");
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    mp::Session g(mp::udp());
+    g.join(cfg,0);
+    bool requested=false;
+    unsigned seen=0;
+    for (unsigned t=0;t<6000 && g.live();t+=10) {
+        g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing) {
+            if (!requested) {
+                requested=g.chat("/burst");
+                seen=g.lines;
+            }
+            g.onFoot(g.spawn.x,g.spawn.y,g.spawn.z-.9f,0,0);
+            if (g.lines>=seen+16) {
+                for (unsigned i=0;i<mp::Session::History;i++) {
+                    char expected[40];
+                    snprintf(expected,sizeof expected,"Message %u / 16",16-i);
+                    assert(!strcmp(g.history[(g.lines-1-i)%mp::Session::History].text,expected));
+                }
+                g.leave();
+                puts("All 16 chat messages arrived, newest 12 in order");
+                return 0;
+            }
+        }
+        usleep(10000);
+    }
+    g.leave();
+    return 1;
+}
+static int spectated(const char* port) {
+    mp::Config cfg;
+    strcpy(cfg.nick,"WatchTarget");
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    mp::Session g(mp::udp());
+    g.join(cfg,0,getenv("PC_TEST_LOCKED") ? "Test 42!" : "");
+    for (unsigned t=0;t<60000 && g.live();t+=10) {
+        g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing)
+            g.onFoot(g.spawn.x+10,g.spawn.y+float(t%6000)*.001f,g.spawn.z-.9f,0,1);
+        usleep(10000);
+    }
+    g.leave();
+    return 0;
 }
 static int surfDriver(const char* port) {
     mp::Config cfg;
@@ -494,6 +765,7 @@ static int peerTest(const char* nick) {
 // companion test client, never at unrelated players on the server.
 static int combatTest(bool shooter) {
     mp::Config cfg;
+    if (const char* port=getenv("PC_TEST_COMBAT_PORT")) snprintf(cfg.port,sizeof cfg.port,"%s",port);
     strcpy(cfg.nick,shooter ? "LocalShooter" : "LocalTarget");
     mp::Session g(mp::udp());
     g.join(cfg,0);
@@ -547,6 +819,11 @@ static void seatChecks() {
     r.car=9;
     r.seat=1;
     car.hp=1000;
+    g.spectating=true;
+    g.health=100;
+    g.impact(2,g.id,22,25);
+    assert(!g.startBoard(9,0) && g.health==100 && socket.sends==0);
+    g.spectating=false;
     assert(!g.startBoard(9,1));
     assert(g.startBoard(9,0) && !g.riding && g.boarding==9);
     r.seat=0;
@@ -565,6 +842,28 @@ static void seatChecks() {
     assert(!g.hitch(10,9) && car.trailer==10);
     assert(g.hitch(9,0) && !car.trailer);
 }
+static void previewChecks() {
+    mp::Session g(mp::udp());
+    uint8_t p[80]={7};
+    auto put=[&](unsigned i,float f) { memcpy(p+i,&f,4); };
+    p[33]=5; p[34]=1; p[29]=42; p[43]=155; p[44]=1;
+    put(15,100); put(19,75); put(45,-15); put(49,10); put(53,35); put(57,1.2f);
+    p[61]=3; p[63]=p[64]=255;
+    auto& l=g.labels[0];
+    assert(g.interfaceRpc(134,p,67) && l.model==411 && l.selectable && l.image());
+    assert(l.primary==3 && l.secondary==-1 && l.background==42 && l.zoom==1.2f);
+    assert(l.rotation[0]==-15 && l.rotation[1]==10 && l.rotation[2]==35);
+    p[43]=0; put(57,0);
+    assert(g.interfaceRpc(134,p,67) && l.model==411);
+    p[33]=4; p[65]=12; memcpy(p+67,"LD_BEAT:chit",12);
+    assert(g.interfaceRpc(134,p,78) && l.style==5);
+    assert(g.interfaceRpc(134,p,79) && l.style==4 && !strcmp(l.text,"LD_BEAT:chit"));
+    assert(l.right==100 && l.bottom==75);
+    uint8_t update[]={7,0,3,0,'a',':','b'};
+    assert(g.interfaceRpc(105,update,sizeof update) && !strcmp(l.text,"a:b"));
+    assert(g.interfaceRpc(135,p,2) && l.id<0 && !l.image());
+}
+
 static void sceneChecks() {
     mp::Scene scene{};
     uint8_t zone[22]={5,0};
@@ -607,12 +906,17 @@ static void sceneChecks() {
     assert(scene.materials[0].owner<0);
 }
 int main(int argc, char **argv) {
+    previewChecks();
     sceneChecks();
     seatChecks();
+    if (argc==3 && !strcmp(argv[1],"--parachute")) return flightObserver(argv[2],false);
+    if (argc==3 && !strcmp(argv[1],"--heavy")) return flightObserver(argv[2],true);
     if (argc==2 && !strcmp(argv[1],"--avatars")) return avatarObserver(false);
     if (argc==2 && !strcmp(argv[1],"--props")) return avatarObserver(true);
     if (argc==2 && !strcmp(argv[1],"--traffic")) return vehicleObserver();
     if (argc==2 && !strcmp(argv[1],"--interface")) return interfaceTest();
+    if (argc==3 && !strcmp(argv[1],"--chat")) return chatBurst(argv[2]);
+    if (argc==3 && !strcmp(argv[1],"--spectated")) return spectated(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--surf")) return surfDriver(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--driveby")) return driveByObserver(argv[2]);
     if (argc==2 && !strcmp(argv[1],"--observe")) return observeTest();
@@ -621,8 +925,10 @@ int main(int argc, char **argv) {
     if (argc==3 && !strcmp(argv[1],"--peer")) return peerTest(argv[2]);
     checks();
     sessionChecks();
+    orderingChecks();
     chatChecks();
     combatChecks();
+    spawnChecks();
     puts("Query validation, timeout, refresh and disconnect OK");
     if (argc == 1)
         return 0;

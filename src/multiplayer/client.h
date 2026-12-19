@@ -10,6 +10,7 @@ struct Info {
     char name[33]{}, mode[25]{}, language[13]{};
     unsigned players = 0, capacity = 0;
     bool password = false;
+    unsigned replyMs=0;
 };
 enum class State { Offline, Invalid, Waiting, Online, Timeout, Error };
 
@@ -33,11 +34,21 @@ class Client {
     unsigned tries = 0;
     uint8_t packet[11]{};
     Info server;
-    bool decode(const uint8_t *data, unsigned size);
+    State listState=State::Offline;
+    uint32_t listSent=0;
+    unsigned listTries=0;
+    bool decodePlayers(const uint8_t*, unsigned);
+    void sendPlayers(uint32_t);
     void transmit(uint32_t now);
     void stop(State reason);
 
   public:
+    struct Player { char name[25]{}; int32_t score{}; };
+    Player players[100]{};
+    unsigned count=0;
+    void requestPlayers(uint32_t now);
+    State playerStatus() const { return listState; }
+    static bool decodeInfo(const uint8_t* data,unsigned size,Info& result);
     explicit Client(Transport &backend) : io(backend) {}
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;

@@ -22,11 +22,14 @@ enum pc_motion { PC_IDLE, PC_WALK, PC_RUN, PC_SPRINT, PC_JUMP, PC_LAUNCH, PC_LAN
                  PC_SHUT_L, PC_SHUT_R, PC_SHUFFLE, PC_EXIT_L, PC_EXIT_R,
                  PC_CLOSE_L, PC_CLOSE_R, PC_FIGHT, PC_PUNCH1, PC_PUNCH2, PC_PUNCH3,
                  PC_HURT, PC_DOWN, PC_KNIFE_IDLE, PC_KNIFE1, PC_KNIFE2, PC_KNIFE3,
-                 PC_WINDUP, PC_THROW, PC_MOTION_COUNT };
+                 PC_WINDUP, PC_THROW, PC_JETPACK,
+                 PC_SKYDIVE, PC_DIVE_ACCEL, PC_DIVE_LEFT, PC_DIVE_RIGHT, PC_PARA_OPEN, PC_PARA_FLOAT,
+                 PC_PARA_BRAKE, PC_PARA_LEFT, PC_PARA_RIGHT, PC_PARA_LAND, PC_MOTION_COUNT };
 int pc_actor_motion(void);
 float pc_actor_phase(void);
 float pc_actor_query(int op,const char* name);
-void pc_actor_tick(int movement, float seconds);
+// Foot contacts during this tick (bit 0 left, bit 1 right).
+unsigned pc_actor_tick(int movement, float seconds);
 typedef struct {
     int handle, model, occupied_handle;
     float x, y, z, heading, speed;

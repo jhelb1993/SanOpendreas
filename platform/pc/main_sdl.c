@@ -148,6 +148,8 @@ int main(int argc, char **argv) {
                 event.cbutton.which==SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
                 int button=event.cbutton.button;
                 if (choice==FRONT_WAIT) front_keys|=pc_pad_menu(button);
+                else if (stage==READY && mp_playing() && button==SDL_CONTROLLER_BUTTON_BACK)
+                    mp_scores(!mp_scores_open());
                 else if (stage==READY && (mp_visible() || mp_modal())) {
                     switch (pc_pad_menu(button)) {
                     case FRONT_OK: mp_keypress(MP_ACCEPT,SDL_GetTicks()); break;
@@ -166,6 +168,25 @@ int main(int argc, char **argv) {
                     if (button==SDL_CONTROLLER_BUTTON_B) pc_weapon_reload();
                 }
                 continue;
+            }
+            if (mp_visible() && !mp_connecting()) {
+                if (event.type==SDL_KEYDOWN) {
+                    SDL_Keycode k=event.key.keysym.sym;
+                    int jump=k==SDLK_PAGEUP ? -1 : k==SDLK_PAGEDOWN ? 1 : k==SDLK_HOME ? -1000 : k==SDLK_END ? 1000 : 0;
+                    if (jump && mp_directory_page(jump)) continue;
+                }
+                if (event.type==SDL_MOUSEBUTTONDOWN) {
+                    int w,h;
+                    SDL_GetWindowSize(window,&w,&h);
+                    if (event.button.button==SDL_BUTTON_LEFT)
+                        mp_pointer(event.button.x,event.button.y,w,h,event.button.clicks);
+                    if (event.button.button==SDL_BUTTON_RIGHT) mp_keypress(MP_BACK,SDL_GetTicks());
+                    continue;
+                }
+                if (choice!=FRONT_WAIT && event.type==SDL_MOUSEWHEEL && event.wheel.y) {
+                    mp_keypress(event.wheel.y>0 ? MP_UP : MP_DOWN,SDL_GetTicks());
+                    continue;
+                }
             }
             if (choice==FRONT_WAIT) {
                 if (mp_visible() && event.type==SDL_TEXTINPUT) mp_text(event.text.text);
@@ -188,6 +209,14 @@ int main(int argc, char **argv) {
                     front_keys|=event.button.button==SDL_BUTTON_LEFT ? FRONT_OK : FRONT_BACK;
                 continue;
             }
+            if (stage==READY && mp_playing() && !mp_typing() &&
+                ((event.type==SDL_KEYDOWN && !event.key.repeat) || event.type==SDL_KEYUP) &&
+                event.key.keysym.sym==SDLK_TAB) {
+                mp_scores(event.type==SDL_KEYDOWN);
+                continue;
+            }
+            if (event.type==SDL_WINDOWEVENT && event.window.event==SDL_WINDOWEVENT_FOCUS_LOST)
+                mp_scores(0);
             if (mp_modal()) {
                 attack=aim=clicked=0;
                 if (pc_mp_dialog_event(window,&event)) continue;

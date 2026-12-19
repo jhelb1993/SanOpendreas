@@ -69,6 +69,7 @@ Hold L on foot to lock on to a visible target in the aim cone.
 | D-pad while paused | Up/down change effects volume, left/right select 160, 200 or 240 m view distance |
 | Square while paused | Toggle sound effects |
 | Select | Switch camera offline or open chat online |
+| Hold D-pad Up and press Select | Toggle the online scoreboard. Navigate with the D-pad, confirm with Cross or cancel with Circle. |
 | Start + Select | Exit |
 
 Free camera uses L/R for height, Cross for speed and Triangle to reset.
@@ -90,6 +91,19 @@ To exercise the shared gameplay against the staged data, build
 For an installed Vita3K build, run `vita3k --frontend sdl -r GTASD0001`.
 
 ## Multiplayer
+
+The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
+Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
+Press Up on the first row for search, sorting and refresh. Confirm a server
+to open its details, add a favorite or join. LAN lists 127.0.0.1 first
+and broadcasts on 7777 and the configured port. History stores the last
+16 successful joins. The browser falls back to servers.json next to
+multiplayer.cfg when HTTPS is unavailable.
+**Player List** requests names and scores before joining, when available.
+Enter up to 32 printable ASCII characters in **Password**. **Remember
+Password** is off by default. Enabling it saves the password in plain
+text in multiplayer.cfg for that address and port. Disable it or remove
+the favorite to delete the saved password.
 
 During gameplay press Start, then Triangle. Use the D-pad to select a row.
 Cross edits a field or activates **Check server**. In the editor, Left/Right
@@ -118,5 +132,8 @@ animation clips. Grenades use a fixed 60 Hz simulation on each client.
 Network delay and differences in local map collision can affect impacts.
 
 Press Select online to open the Vita system keyboard. Use Enter to send or cancel to discard the draft. Start disconnects outside the keyboard.
-Messages and slash commands accept up to 128 ASCII characters.
+Messages and slash commands accept up to 128 Windows-1252 bytes.
+The HUD supports German umlauts, sharp S and other accented Latin letters.
+Characters missing from the font use a substitute. Server messages can
+switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.

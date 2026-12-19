@@ -1,3 +1,6 @@
+#include "platform/pc/street.h"
+#include "platform/pc/parachute.h"
+#include "platform/pc/jetpack.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
@@ -236,6 +239,7 @@ void stepDamage() {
         }
         if (!burning(c)) { c.burnTicks=0; continue; }
         if (++c.burnTicks>=5*60) {
+            if (c.playerDamage) pc_street::report(pc_street::Crime::Wreck,-1-int(&c-cars));
             pc_audio::event(c,aeveh::EV_EXPLOSION);
             c.health=0;
             c.burnTicks=0;
@@ -1091,6 +1095,11 @@ void camera(pc_world_view& view,float turn,float look,float dt,bool aiming) {
 }
 }
 
+void orbitCamera(pc_world_view& view) {
+    orbit=remainderf(view.yaw+current().heading,6.2831853f);
+    camera(view,0,0,0,false);
+}
+
 // Approximate horizontal support patches from the model COL spheres.
 // Keep the bonnet and boot below the roof so a jump can reach them.
 static bool supports(const Car& car) {
@@ -1251,6 +1260,18 @@ void begin(Stage stage,int motion) {
 bool leave(bool immediate) {
     auto& c=current();
     if (!immediate && !c.access.canPlayerExit()) return false;
+    const auto& aircraft=modelFor(c.type);
+    if (!immediate && c.stage==Stage::Free && (aircraft.plane() || aircraft.rotor())) {
+        col::Hit floor;
+        float level;
+        if (!col::groundAt(c.x,c.y,c.z,c.z-6.f,floor) && (!water::levelAt(c.x,c.y,level) || c.z-level>6.f)) {
+            float x,y;
+            point(c,(mp_playing() && mp_game::seat()%2 ? 1.f : -1.f)*2.4f,0,x,y);
+            c.occupied=false;
+            pc_chute::bail(x,y,c.z-1.5f,c.heading,c.speed,c.vertical);
+            return true;
+        }
+    }
     if (mp_playing() && modelFor(c.type).boat() && magnitude(c)<=1) {
         float x,y,level;
         for (int side:{1,-1}) {
@@ -1335,6 +1356,7 @@ void boardStep() {
     case Stage::Open:
         if (c.traffic && !c.doorSeat) {
             c.traffic=false;
+            if (!mp_playing()) pc_street::report(pc_street::Crime::Theft,-1-selected);
             pc_ped::pullDriver(selected,landing.x,landing.y,landing.z,c.heading);
             begin(Stage::Pull,PC_PULL);
             break;
@@ -1535,11 +1557,17 @@ extern "C" int pc_vehicle_near() { pc_car::Approach path; return nearDoor(path)>
 extern "C" int pc_vehicle_busy() { return pc_car::current().stage!=pc_car::Stage::Free; }
 
 extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_t held,float turn,float look,float dt) {
+    if (mp_spectating()) return;
+    if (mp_dead()) {
+        if (input->jump && !mp_typing() && !mp_modal()) mp_choose_class();
+        return;
+    }
     pc_actions filtered{};
     if (mp_playing() && !mp_game::controllable()) {
+        turn=look=0;
         input=&filtered;
         held=0;
-    } else if (mp_playing() && mp_game::handleProp(input->attack,input->interact)) {
+    } else if (mp_playing() && mp_game::specialAction()!=2 && mp_game::handleProp(input->attack,input->interact)) {
         filtered=*input;
         filtered.attack=filtered.aim=filtered.interact=0;
         // 0812: the standing BAR clip owns the whole body for one sip.
@@ -1558,6 +1586,17 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     if (player::isClimbing() || (player::isSwimming() && !mp_playing())) {
         filtered=*input;
         filtered.interact=filtered.aim=filtered.duck=0;
+        input=&filtered;
+    }
+    if (!mp_playing() && pc_scm::rules().playerCombat.jetpack && !pc_jetpack::active())
+        pc_jetpack::controls(0,true);
+    if (pc_jetpack::active()) {
+        const bool control=mp_playing() ? mp_game::controllable() && !mp_typing() && !mp_modal() : pc_scm::controlEnabled();
+        const bool standing=!player::inAir() && !player::isSwimming() && player::g.speed<.1f;
+        pc_jetpack::controls(control ? held : 0,control && standing && input->interact);
+        filtered=control ? *input : pc_actions{};
+        filtered.interact=filtered.jump=filtered.duck=filtered.sprint=0;
+        if (!pc_jetpack::canShoot(player::g.weaponType)) filtered.attack=filtered.aim=0;
         input=&filtered;
     }
     pc_weapons::beginFrame(*input,dt);
@@ -1734,4 +1773,41 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     } else pc_walk_move(view,input,turn,look,dt);
     if (view->draw_vehicle) updateScript(unsigned(dt*1000+.5f));
     pc_audio::update(*view,held);
+}
+
+// CEventVehicleHitAndRun. Sweep the player's collision spheres against a
+// standing capsule before AI movement, including stationary gun tasks.
+void pc_street::vehicleContacts() {
+    using namespace pc_car;
+    auto& c=current();
+    if (!c.exists || !c.occupied || c.doorSeat || c.noCollision || c.stage!=Stage::Free) return;
+    Vec velocity{vx(c),vy(c),c.vertical};
+    float speed=velocity.length();
+    if (speed<3) return;
+    const auto& body=modelFor(c.type).body;
+    Frame frame(c);
+    Vec travel=velocity*(1.f/60);
+    const float len2=travel.dot(travel);
+    for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
+        auto* a=pc_ped::scriptActor(h);
+        if (!a || !a->health || a->car || a->motion==pc_ped::Hurt || a->motion==pc_ped::Pulled ||
+            fabsf(a->x-c.x)>10 || fabsf(a->y-c.y)>10 || fabsf(a->z-c.z)>5 ||
+            (a->rules & (scm::EntityRules::Invulnerable|scm::EntityRules::Collision)) ||
+            pc_scm::mountedCar(h)==selected+1) continue;
+        Vec pos{a->x,a->y,a->z};
+        if ((pos-origin(c)).dot(velocity)<-speed) continue;
+        for (unsigned j=0;j<body.count;j++) {
+            auto& b=body.spheres[j];
+            Vec d=origin(c)+frame.rotate(b.x,b.y,b.z)-pos;
+            d=d-travel*fmaxf(0,fminf(1,d.dot(travel)/len2));
+            d.z-=fmaxf(.32f,fminf(a->duck ? .8f : 1.42f,d.z));
+            float r=b.r+col::PED_RADIUS;
+            if (d.dot(d)>r*r) continue;
+            int damage=int(fminf(200,(speed-2)*9.f));
+            pc_ped::scriptHit(h,damage,false,speed>=12 ? scm::RunOver : scm::Rammed);
+            pc_audio::event(c,aeveh::EV_PED_HIT,speed);
+            c.speed*=.96f;
+            break;
+        }
+    }
 }

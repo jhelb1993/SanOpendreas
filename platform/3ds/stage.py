@@ -41,7 +41,8 @@ def stage(root, dest):
         script = root/'data/script'/name
         if not script.is_file() or script.stat().st_size != size:
             raise SystemExit(f'Expected GTA San Andreas PC 1.0 file {script} ({size} bytes)')
-    for name in ('models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
+    sprites = sorted(str(f.relative_to(root)) for f in (root/'models/txd').glob('[Ll][Dd]_*.txd'))
+    for name in (*sprites, 'data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
         source=root/name
         if source.is_file():
             target=dest/name
@@ -51,7 +52,7 @@ def stage(root, dest):
     for name in ('text/american.gxt', 'models/fonts.txd', 'models/hud.txd', 'data/weapon.dat', 'data/water.dat', 'data/surfaud.dat', 'audio/CONFIG/PakFiles.dat',
                  'audio/CONFIG/BankLkup.dat', 'audio/CONFIG/EventVol.dat',
                  'audio/sfx/GENRL', 'audio/sfx/PAIN_A', 'audio/sfx/FEET', 'data/vehicles.ide', 'data/carcols.dat', 'data/handling.cfg', 'data/surface.dat', 'data/surfinfo.dat',
-                 'data/popcycle.dat', 'data/peds.ide', 'data/pedgrp.dat', 'data/pedstats.dat',
+                 'data/popcycle.dat', 'data/peds.ide', 'data/animgrp.dat', 'data/pedgrp.dat', 'data/pedstats.dat',
                  'data/script/main.scm', 'data/map.zon', 'data/info.zon', 'data/timecyc.dat',
                  'anim/ped.ifp', 'models/generic/vehicle.txd'):
         source = root/name
@@ -73,6 +74,9 @@ def stage(root, dest):
                 continue
             if ide == 'peds' or 400 <= int(fields[0]) <= 611:
                 models.update((fields[1]+'.dff',fields[2]+'.txd'))
+    pickups = Path(__file__).resolve().parents[2]/'platform/pc/pickup_meshes.inc'
+    for name in re.findall(r'"([a-z0-9_]+)"', pickups.read_text()):
+        models.update((name+'.dff', name+'.txd'))
     aliases = Path(__file__).resolve().parents[2]/'src/multiplayer/skins.inc'
     for name in re.findall(r'"([a-z0-9_]+)"', aliases.read_text()):
         models.update((name+'.dff', name+'.txd'))
@@ -82,7 +86,7 @@ def stage(root, dest):
             extra.update((name+'.dff', name+'.txd'))
         (dest/'SAMP').mkdir(exist_ok=True)
         archive(root/'SAMP/SAMP.img', dest/'SAMP/SAMP.img', extra, aliases)
-    archive(root/'models/gta3.img', dest/'models/gta3.img', models, aliases)
+    archive(root/'models/gta3.img', dest/'models/gta3.img', models, max((aliases,pickups), key=lambda p:p.stat().st_mtime))
     archive(root/'models/player.img', dest/'models/player.img',
             set('vest.dff head.dff hands.dff jeans.dff sneaker.dff player_torso.txd player_face.txd vest.txd jeansdenim.txd sneakerbincblk.txd'.split()))
     # Server animations may come from any original IFP library.

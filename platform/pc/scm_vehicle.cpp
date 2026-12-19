@@ -1,3 +1,7 @@
+#include "platform/pc/street.h"
+#include "platform/pc/jetpack.h"
+#include "platform/pc/heavy.h"
+#include "platform/pc/pickup_render.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/police.h"
@@ -24,12 +28,29 @@ constexpr float Deg=57.2957795f;
 static_assert(Capacity==scm::Host::CarSlots);
 static_assert(pc_ped::Capacity+pc_police::Capacity==scm::DamageHistory::StreetActors);
 struct VehicleHost final : scm::Host {
+    int createPickup(int model,int type,float x,float y,float z,int ammo) override {
+        int h=Host::createPickup(model,type,x,y,z,ammo);
+        if (h) pickups.extra[h-1-scm::Pickups::Stock].droppedAt=ticks;
+        return h;
+    }
+    void detonateProjectiles() override { pc_heavy::detonate(1); }
+    void triggerCharge(const scm::WorldEffects::Charge& charge) override {
+        if (charge.vehicle<0) pc_heavy::blast(charge.x,charge.y,charge.z,true);
+        else if (charge.vehicle<Capacity) {
+            const auto& c=cars[charge.vehicle];
+            if (c.exists && c.health) pc_heavy::blast(c.x,c.y,c.z,true);
+        }
+    }
+    void scriptExplosion(float x,float y,float z,bool sound) override {
+        pc_heavy::blast(x,y,z,sound);
+    }
     void giveWeapon(int t,int n) override { giveCharWeapon(1,t,n); }
     void setWeapon(int t) override { setCharWeapon(1,t); }
     void giveCharWeapon(int h,int t,int n) override {
         if (auto* inv=pc_weapons::inventory(h)) {
             pc_weapons::activate(h,t);
             const bool fresh=!inv->has(t);
+            if (t==39 && !inv->has(40)) giveCharWeapon(h,40,1);
             inv->give(t,n);
             pc_weapons::changed(h,t,fresh);
         }
@@ -75,6 +96,10 @@ struct VehicleHost final : scm::Host {
         col::Hit hit;
         if (col::groundAt(x,y,p.z+5,p.z-5,hit)) corners[cornerCount++]={x,y,hit.z+.06f};
     }
+    bool playerJetpack(bool scripted) override {
+        return player::g.health>0 && !getPlayerCarHandle() && !pc_scm::mountedCar() &&
+               (mp_playing() ? mp_game::specialAction()==2 : scripted);
+    }
     bool playerTarget(scm::Parent kind,int h) override {
         int hit=pc_weapons::target();
         return kind==scm::Parent::None ? hit!=0 : kind==scm::Parent::Char && hit>0 && hit==h;
@@ -114,8 +139,21 @@ struct VehicleHost final : scm::Host {
         float x=0,y=0,z=0;
         return getCharPos(h,x,y,z) ? radar.add(Radar::Char,h,x,y,z,0) : 0;
     }
+    int addBlipForPickup(int h) override {
+        auto* p=pickups.get(h);
+        return p && p->live() ? radar.add(Radar::Pickup,h,p->x,p->y,p->z,0) : 0;
+    }
+    void removePickup(int h) override {
+        Host::removePickup(h);
+        radar.detach(Radar::Pickup,h);
+    }
     void trackBlips() {
         for (auto& m:radar.slots) {
+            if (m.target==Radar::Pickup) {
+                auto* p=pickups.get(m.handle);
+                if (!p || !p->live()) radar.detach(Radar::Pickup,m.handle);
+                continue;
+            }
             if (m.target!=Radar::Car && m.target!=Radar::Char) continue;
             float x=0,y=0,z=0;
             bool found=m.target==Radar::Car ? getCarPos(m.handle,x,y,z) : getCharPos(m.handle,x,y,z);
@@ -367,6 +405,25 @@ struct VehicleHost final : scm::Host {
     bool isPlayerInAnyCar() override { return current().occupied; }
     bool isPlayerInCar(int h) override { return h>0 && getPlayerCarHandle()==h; }
     pc_world_view* scene=nullptr;
+    scm::CameraView gameCamera() override {
+        scm::CameraView out{};
+        if (!scene) return out;
+        out.eye[0]=scene->x; out.eye[1]=scene->y; out.eye[2]=scene->z;
+        float d=4.3f*cosf(scene->pitch);
+        out.target[0]=scene->x+d*sinf(scene->yaw);
+        out.target[1]=scene->y+d*cosf(scene->yaw);
+        out.target[2]=scene->z-4.3f*sinf(scene->pitch);
+        return out;
+    }
+    // CCam::Process_FollowPed_SA stores the orbit angles in radians.
+    bool unfixedCamera(float vertical,float horizontal) override {
+        if (!scene) return false;
+        scene->pitch=fminf(1.12f,fmaxf(-.35f,-vertical));
+        scene->yaw=atan2f(-cosf(horizontal),-sinf(horizontal));
+        if (current().occupied) orbitCamera(*scene);
+        else pc_walk_camera(scene,0,0,0);
+        return true;
+    }
     void getTimeOfDay(int& h,int& m) override {
         h=scene->clock.hour;
         m=scene->clock.minute;
@@ -409,10 +466,12 @@ struct VehicleHost final : scm::Host {
             scm::TrafficRules::emergencyModel(modelFor(cars[h-1].type).ide.id));
     }
     unsigned clockMs=0,quietMs=0,ticks=0,remainder=0;
-    unsigned chaos=0,dispatchGrace=0;
+    unsigned chaos=0;
     unsigned deathMs=0;
     scm::RestartPoint destination{};
-    void crime(int points);
+    pc_street::Report reports[16]{};
+    void applyCrime(pc_street::Report& event);
+    void updateCrimes();
     void syncStars();
     bool arrested(int h) override { return h==1 && pc_police::detained; }
     int createChar(int type,int model,float x,float y,float z) override {
@@ -501,7 +560,17 @@ struct VehicleHost final : scm::Host {
     }
     bool charSwimming(int h) override { return h==1 && player::isSwimming(); }
     int swimState(int h) override { return h==1 ? player::swimState() : 0; }
-    bool inAir(int h) override { return h==1 && player::inAir(); }
+    float getGroundZ(float x,float y,float z) override {
+        col::Hit hit;
+        return col::groundAt(x,y,z+.08f,-150.f,hit) ? hit.z : z;
+    }
+    bool inAir(int h) override {
+        if (!doesCharExist(h) || carUsing(h) || charSwimming(h)) return false;
+        if (h==1) return player::inAir() && !pc_scm::mountedCar();
+        float x,y,z;
+        if (!getCharPos(h,x,y,z)) return false;
+        return z-getGroundZ(x,y,z)>.12f;
+    }
     bool jumping(int h) override { return h==1 && player::jumping(); }
     void taskJump(int h,bool) override { if (h==1) player::scriptJump(); }
     void toggleDuck(int h,bool on) override {
@@ -563,6 +632,10 @@ struct VehicleHost final : scm::Host {
         if (h==1) player::g.money=amount;
         else pc_ped::setCash(h,amount);
     }
+    const char* serverInfo(bool name,int& port) override { return mp_game::serverInfo(name,port); }
+    int networkStat(int id,bool ping) override { return mp_game::playerStat(id,ping); }
+    bool scoreboardVisible() override { return mp_scores_open(); }
+    void showScoreboard(bool show) override { mp_scores(show); }
     int getMoney() override { return player::g.money; }
     void addMoney(int delta) override {
         int64_t amount=int64_t(player::g.money)+delta;
@@ -624,13 +697,12 @@ struct VehicleHost final : scm::Host {
         const auto* actor=pc_ped::lookup(h);
         if (h!=1 && !actor) return;
         const auto rules=h==1 ? pc_scm::rules().player : scm::EntityRules{actor->rules};
-        if (!rules.allows(localEvents ? (armour ? scm::EntityRules::Bullet : scm::EntityRules::Melee) : 0,localEvents && h!=1)) return;
+        // scriptHit already checked the weapon's proof mask. The last
+        // parameter of 0851 controls armour absorption, not damage type.
+        if (!rules.allows(0,localEvents)) return;
         int before=getCharHealth(h);
         Host::damageChar(h,amount,armour);
-        if (h!=1 && getCharHealth(h)<before) {
-            crime(pc_police::officer(h) ? 45 : isCharDead(h) ? 25 : 5);
-            pc_ped::alertGang(h);
-        }
+        if (h!=1 && getCharHealth(h)<before) pc_ped::alertGang(h);
     }
     void taskFlee(int h,int source,float,int ms) override {
         if (source==1) pc_ped::respond(h,false,ms);
@@ -734,20 +806,27 @@ void VehicleHost::syncStars() {
     while (level<6 && chaos>=threshold[level]) ++level;
     player::g.wantedLevel=level;
 }
-void VehicleHost::crime(int points) {
-    int amount=int(points*vm.rules().wanted+.5f);
-    if (amount<=0) return;
-    const bool first=!wantedLevel();
+void VehicleHost::applyCrime(pc_street::Report& event) {
+    event.reported=true;
+    const auto& rules=vm.rules();
+    if (!rules.maxWanted || rules.wanted<=0 || rules.war.local.phase==scm::GangWar::Fighting) return;
+    const unsigned amount=unsigned(pc_street::points(event.type)*rules.wanted/(event.reduced ? 3.f : 1.f));
     chaos+=amount;
-    quietMs=0;
     syncStars();
-    if (first && wantedLevel()) dispatchGrace=15000;
+}
+// CWanted::UpdateCrimesQ. Unsigned subtraction also handles clock wrap.
+void VehicleHost::updateCrimes() {
+    for (auto& e:reports) if (e.type!=pc_street::Crime::None) {
+        unsigned age=clockMs-e.time;
+        if (!e.reported && age>500) applyCrime(e);
+        if (age>10000) e={};
+    }
 }
 void VehicleHost::setWanted(int level,bool noDrop) {
     if (noDrop && level<=wantedLevel()) return;
     constexpr unsigned preset[]={0,70,200,570,1220,2420,4620};
-    dispatchGrace=0;
-    chaos=preset[level<0 ? 0 : level>6 ? 6 : level];
+    for (auto& e:reports) e={};
+    chaos=preset[level<0 ? 0 : level>vm.rules().maxWanted ? vm.rules().maxWanted : level];
     quietMs=0;
     syncStars();
 }
@@ -778,7 +857,7 @@ struct Program {
     uint8_t counter[12],collect[23],remove[7];
     uint8_t patrol[72],foot[28],exit[17],bust[30],death[30];
     TraceProgram traces[pc_police::Capacity];
-    uint8_t coord[21],sprite[24],removeObjective[7],grant[19];
+    uint8_t coord[21],sprite[24],removeObjective[7],grant[19],jetpack[6];
 };
 constexpr Program program={{
     0x01,5,I,0,I,1, // SET_PLAYER_CAN_DO_DRIVE_BY
@@ -807,7 +886,7 @@ constexpr Program program={{
     0x4d,0,I,label(offsetof(Hit,alive))
 },{
     0xa0,0,L,0,0,L,5,0,L,6,0,L,7,0, // GET_CHAR_COORDINATES
-    0xe1,2,L,5,0,L,6,0,L,7,0,L,3,0,I,1,L,8,0, // CREATE_MONEY_PICKUP
+    0xe1,2,L,5,0,L,6,0,L,7,0,L,3,0,I,0,L,8,0, // CREATE_MONEY_PICKUP (temporary)
     0x4e,0
 },{
     0x39,0,L,2,0,I,1,
@@ -874,6 +953,9 @@ constexpr Program program={{
 },{
     0xb2,1,I,1,L,0,0,L,1,0, // GIVE_WEAPON_TO_CHAR
     0xb9,1,I,1,L,0,0,       // SET_CURRENT_CHAR_WEAPON
+    0x4e,0
+},{
+    0xa7,7,I,1, // TASK_JETPACK
     0x4e,0
 }};
 
@@ -978,6 +1060,53 @@ void advanceDeath(pc_world_view& view,unsigned ms) {
     pc_walk_restart(&view,d.x,d.y,d.z,d.heading);
 }
 
+// CPickup::Update. These rewards belong only to offline scripts.
+// Network pickups are acknowledged by RPC 131 and the server grants rewards.
+static void updateItem(scm::Pickups::Point& p,scm::Pickups::Extra& e) {
+    auto& cj=player::g;
+    const bool near=p.near(cj.x,cj.y,cj.z,1.25f);
+    const unsigned age=host.ticks-e.droppedAt;
+    if (p.collected) {
+        if ((e.type==2 || e.type==15) && !near &&
+            age>=60u*(e.type==15 && e.model!=1247 ? 36u : 30u)) p.collected=false;
+        return;
+    }
+    if ((e.type==4 && age>=60*20) || (e.type==5 && age>=60*120)) {
+        p.removed=true;
+        return;
+    }
+    if (!near || cj.health<=0 || !e.available(host.ticks)) return;
+    switch (e.type) {
+    case 2: case 3: case 4: case 5: case 6: case 8: case 15: case 19: case 22: break;
+    default: return;
+    }
+    if (e.model==370) {
+        if (host.getPlayerCarHandle() || pc_scm::mountedCar() || vm.rules().playerCombat.jetpack ||
+            (e.type==5 && age<45) ||
+            !event(offsetof(Program,jetpack),"PCJET")) return;
+    } else if (e.model==1240) {
+        if (cj.health>=cj.maxHealth) return;
+        cj.health=cj.maxHealth;
+    } else if (e.model==1242) {
+        if (cj.armour>=cj.maxArmour) return;
+        cj.armour=cj.maxArmour;
+    } else if (e.model==1247) {
+        if (!host.wantedLevel()) return;
+        host.setWanted(host.wantedLevel()-1,false);
+    } else if (e.model==1212) host.addMoney(e.amount>0 ? e.amount : 100);
+    else if (int type=scm::Inventory::fromModel(e.model)) {
+        if (host.getPlayerCarHandle() || !scm::Inventory::supported(type)) return;
+        // CPickups::AmmoForWeapon_OnStreet, indexed by weapon type.
+        static constexpr unsigned short defaults[]={
+            0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,8,8,8,8,4,4,30,10,10,15,10,10,
+            60,60,80,80,60,20,10,4,3,100,500,5,1,500,500,36,0,0,1
+        };
+        host.giveWeapon(type,e.amount>0 ? e.amount : defaults[type]);
+    }
+    p.collected=true;
+    e.droppedAt=host.ticks;
+}
+
 void updateScript(unsigned ms) {
     host.cornerCount=0;
     host.clockMs+=ms;
@@ -985,21 +1114,38 @@ void updateScript(unsigned ms) {
     host.ticks+=host.remainder/1000;
     host.remainder%=1000;
     if (host.chaos && !pc_police::nearby()) {
-        unsigned grace=ms<host.dispatchGrace ? ms : host.dispatchGrace;
-        host.dispatchGrace-=grace;
-        host.quietMs+=ms-grace;
-        unsigned loss=host.quietMs/1000;
+        // CWanted::Update. In remote regions pursuit decays twice as
+        // fast, except above one star in a police vehicle or aircraft.
+        bool remote=weather::g.region==weather::REGION_DEFAULT || weather::g.region==weather::REGION_DESERT;
+        const auto& c=current();
+        bool exposed=remote && host.wantedLevel()>1 && c.occupied &&
+            (c.type==pc_police::Cruiser || modelFor(c.type).rotor() || modelFor(c.type).plane());
+        host.quietMs+=ms;
+        unsigned loss=exposed ? 0 : (host.quietMs/1000)*(remote ? 2 : 1);
         host.quietMs%=1000;
         host.chaos=loss>=host.chaos ? 0 : host.chaos-loss;
         host.syncStars();
     }
+    host.updateCrimes();
     auto& pool=host.pickups;
     const unsigned revision=pool.revision;
     const auto& cj=player::g;
     for (int i=scm::Pickups::Stock;i<scm::Pickups::Capacity;i++) {
         auto& p=pool.points[i];
-        if (!p.live() || p.kind!=scm::Pickups::Cash) continue;
+        if (p.removed || p.area!=host.objectArea() || mp_playing()) continue;
         auto& e=pool.extra[i-scm::Pickups::Stock];
+        if (p.kind==scm::Pickups::Item) {
+            updateItem(p,e);
+            continue;
+        }
+        if (!p.live() || p.kind!=scm::Pickups::Cash) continue;
+        if (e.type) {
+            if (cj.health>0 && p.near(cj.x,cj.y,cj.z,1.25f)) {
+                if (e.amount>0) host.addMoney(e.amount);
+                p.collected=true;
+            }
+            continue;
+        }
         if (e.expired(host.ticks) || e.amount<=0) {
             if (auto* a=event(offsetof(Program,remove),"PCEXPIRE")) a[0].i=i+1;
         } else if (e.available(host.ticks) && cj.health>0 && p.near(cj.x,cj.y,cj.z,1.25f)) {
@@ -1037,7 +1183,7 @@ void updateScript(unsigned ms) {
     if (pool.revision!=revision) {
         for (int i=scm::Pickups::Stock;i<scm::Pickups::Capacity;i++) {
             auto& e=pool.extra[i-scm::Pickups::Stock];
-            if (pool.points[i].kind!=scm::Pickups::Cash || e.deathDrop!=scm::Pickups::None) continue;
+            if (pool.points[i].kind!=scm::Pickups::Cash || e.type || e.deathDrop!=scm::Pickups::None) continue;
             e.deathDrop=scm::Pickups::Temporary;
             e.droppedAt=host.ticks;
         }
@@ -1092,6 +1238,38 @@ void pc_weapons::pickup(int type,int count) {
     } else host.giveWeapon(type,count);
 }
 
+void pc_street::report(Crime type,int victim,bool reduced) {
+    using namespace pc_car;
+    if (mp_playing() || !vm.rules().maxWanted || vm.rules().wanted<=0 ||
+        vm.rules().ignoresPlayer(true) || vm.rules().war.local.phase==scm::GangWar::Fighting || host.isPlayerDead()) return;
+    bool witnessed=false;
+    const auto& p=player::g;
+    float range=radius(type);
+    for (auto& patrol:pc_police::patrols) {
+        const auto& c=patrol.cop;
+        if (!c.model || !c.health) continue;
+        float dx=p.x-c.x,dy=p.y-c.y,dz=p.z-c.z;
+        if (dx*dx+dy*dy+dz*dz<=range*range) { witnessed=true; break; }
+    }
+    if (!witnessed && type==Crime::FireWeapon) return;
+    Report* slot=nullptr;
+    for (auto& e:host.reports) {
+        if (e.type==type && e.victim==victim) { slot=&e; break; }
+        if (!slot && e.type==Crime::None) slot=&e;
+    }
+    Report transient{};
+    if (!slot) slot=&transient;
+    if (slot->type==Crime::None) *slot={host.clockMs,victim,type,reduced,false};
+    if (witnessed && !slot->reported) host.applyCrime(*slot);
+    int floor=minimum(type);
+    if (witnessed && !floor) floor=1;
+    if (floor>host.wantedLevel()) {
+        // Immediate detection raises the floor without losing the deduplication key.
+        host.chaos=floor==2 ? 200 : 70;
+        host.syncStars();
+    }
+}
+
 void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker) {
     using namespace pc_car;
     if (damage<=0 || host.isCharDead(h)) return;
@@ -1099,7 +1277,19 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker) 
         auto* actor=lookup(h);
         if (!actor && h!=1) return;
         auto rules=h==1 ? pc_scm::rules().player : scm::EntityRules{actor->rules};
-        if (!rules.allows(weapon ? scm::EntityRules::Bullet : scm::EntityRules::Melee,attacker==1)) return;
+        if (!rules.allows(scm::EntityRules::proofFor(weapon),attacker==1)) return;
+        if (attacker==1 && h!=1 && damage>0) {
+            using pc_street::Crime;
+            const bool cop=pc_police::officer(h);
+            const bool gang=pc_ped::actorType(h)>=7;
+            // CEventDamage::ReportCriminalEvent groups hits by cause and victim.
+            auto type=weapon==scm::Rammed || weapon==scm::RunOver ? (cop ? Crime::RunOverCop : Crime::HitAndRun) :
+                weapon==4 ? (cop ? Crime::StabCop : Crime::Stab) :
+                weapon==37 || weapon==18 ? (cop ? Crime::BurnCop : Crime::Burn) :
+                weapon<=9 ? (cop ? Crime::AssaultCop : Crime::Assault) :
+                (cop ? Crime::ShootCop : Crime::Shooting);
+            pc_street::report(type,h,gang);
+        }
         vm.damage.record(scm::Parent::Char,h,scm::Parent::Char,attacker);
         vm.damage.setCause(scm::Parent::Char,h,weapon);
     }
@@ -1158,37 +1348,45 @@ void pc_ped::drawCash() {
         glEnd();
         glPopAttrib();
     }
-    bool drawing=false;
-    for (const auto& p:host.pickups.points) {
-        if (!p.live() || p.kind!=scm::Pickups::Cash) continue;
-        if (!drawing) {
-            glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT);
-            glDisable(GL_TEXTURE_2D);
-            glDisable(GL_CULL_FACE);
-            drawing=true;
-        }
-        glPushMatrix();
-        glTranslatef(p.x,p.z+.46f+.06f*sinf(host.clockMs*.004f),-p.y);
-        glRotatef(float(host.clockMs%3000)*.12f,0,1,0);
-        for (int side=-1;side<=1;side+=2) {
-            glPushMatrix();
-            glTranslatef(side*.25f,0,0);
-            glRotatef(side*90.f,0,1,0);
-            glColor3ub(22,79,38);
-            glRectf(-.06f,-.13f,.06f,.13f);
-            glPopMatrix();
-            glPushMatrix();
-            glTranslatef(0,0,side*.061f);
-            glColor3ub(78,192,90);
-            glRectf(-.25f,-.13f,.25f,.13f);
-            glTranslatef(0,0,side*.003f);
-            glColor3ub(248,232,165);
-            glRectf(-.05f,-.13f,.05f,.13f);
-            glPopMatrix();
-        }
-        glPopMatrix();
+    if (mp_playing() || mp_visible()) return;
+    for (int i=scm::Pickups::Stock;i<scm::Pickups::Capacity;i++) {
+        const auto& p=host.pickups.points[i];
+        if (p.kind!=scm::Pickups::Item || !p.live() || p.area!=host.objectArea()) continue;
+        if (p.near(player::g.x,player::g.y,p.z,90))
+            pc_pickup::drawWeapon(host.pickups.extra[i-scm::Pickups::Stock].model,
+                                  p.x,p.y,p.z,host.clockMs);
     }
-    if (drawing) glPopAttrib();
+}
+
+int pc_pickup::offline(mp_placement* out,int capacity) {
+    using namespace pc_car;
+    if (!host.scene) return 0;
+    int count=0;
+    for (int i=scm::Pickups::Stock;i<scm::Pickups::Capacity && count<capacity;i++) {
+        auto& p=host.pickups.points[i];
+        if (!p.live() || p.area!=host.objectArea()) continue;
+        if (p.kind!=scm::Pickups::Cash && p.kind!=scm::Pickups::Item) continue;
+        int id=p.kind==scm::Pickups::Cash ? 1212 : host.pickups.extra[i-scm::Pickups::Stock].model;
+        if (!weapon(id)) place(out[count++],id,p.x,p.y,p.z+(p.kind==scm::Pickups::Cash ? .46f : 0.f),host.clockMs);
+    }
+    return count;
+}
+
+void pc_jetpack::dropPickup() {
+    // CTaskSimpleJetPack::DropJetPack, PICKUP_ONCE_TIMEOUT_SLOW.
+    auto& host=pc_car::host;
+    const auto& p=player::g;
+    float x=p.x,y=p.y,z=p.z;
+    for (int i=0;i<4;i++) {
+        const float a=p.heading+i*1.5707963f;
+        const float from[]={p.x,p.y,p.z+.7f},to[]={p.x+1.6f*sinf(a),p.y-1.6f*cosf(a),p.z+.7f};
+        col::Hit hit;
+        if (!col::castSegment(from,to,hit) && col::groundAt(to[0],to[1],p.z+.7f,p.z-1,hit) && hit.nz>.55f) {
+            x=to[0]; y=to[1]; z=hit.z;
+            break;
+        }
+    }
+    host.createPickup(370,5,x,y,z+.55f,0);
 }
 
 namespace pc_scm {
@@ -1230,6 +1428,8 @@ void towVehicles(const int* parents) {
     if (h.linked) h.updateAttachments();
 }
 void releaseActor(int actor) {
+    // A recycled pedestrian slot must not inherit the previous victim's key.
+    for (auto& e:pc_car::host.reports) if (e.victim==actor) e.victim=0;
     pc_car::host.releaseMounts(scm::Parent::Char,actor);
 }
 int mountedCar(int actor) {
@@ -1282,6 +1482,15 @@ void placePlayer(float x,float y,float z,float degrees,int health) {
     h.setCharHealth(1,health);
 }
 bool controlEnabled() { return pc_car::host.playerControlOn(); }
+bool cameraView(scm::CameraView& out) {
+    auto& vm=runtime();
+    if (!pc_car::host.scene || !vm.camera().active()) return false;
+    vm.refreshCamera();
+    if (!vm.camera().active()) return false;
+    out=pc_car::host.gameCamera();
+    vm.camera().apply(out);
+    return true;
+}
 }
 
 namespace pc_radar {

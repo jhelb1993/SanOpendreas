@@ -109,6 +109,19 @@ when the audio device is unavailable. START or B resumes and X exits
 from this menu. Settings last for the session. START exits directly
 during loading, in multiplayer and when the game data is unavailable.
 
+The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
+Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
+Press Up on the first row for search, sorting and refresh. Confirm a server
+to open its details, add a favorite or join. LAN lists 127.0.0.1 first
+and broadcasts on 7777 and the configured port. History stores the last
+16 successful joins. The browser falls back to servers.json next to
+multiplayer.cfg when HTTPS is unavailable.
+**Player List** requests names and scores before joining, when available.
+Enter up to 32 printable ASCII characters in **Password**. **Remember
+Password** is off by default. Enabling it saves the password in plain
+text in multiplayer.cfg for that address and port. Disable it or remove
+the favorite to delete the saved password.
+
 Offline, Select opens or closes multiplayer. Use the D-pad to navigate, A
 to confirm, B to go back and Y to delete. The default is Player at
 127.0.0.1 port 7777. On hardware put the server LAN IPv4 address, port
@@ -122,6 +135,8 @@ server, check its status or join. Back returns to the main menu before
 joining. Up to 32 remote players can appear on foot. Skins load on demand.
 When holding a drink or cigarette, use A to use it and X to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
+Skin-specific movement requires `game/data/animgrp.dat`. Older SD installs
+can copy this file from the PC game or run `make -j4 3ds-stage` again.
 Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
 Run 3ds-stage again to include the filtered archive and prop models. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
 aim, hit reports, armour, death and respawn. Nearby players in view have
@@ -137,8 +152,15 @@ Refresh the SD data with `make -j4 -f platform/3ds/Makefile 3ds-stage`.
 Copy the updated game folder as well as the executable. The old archive
 omits the two animation blocks and most vehicle models.
 
+Hold D-pad Up and press Select online to open the scoreboard. Use Up/Down
+to select a player, Left/Right to page, A to confirm or B to close.
+
 Press Select online to open the lower-screen touch keyboard. Tap SEND or press A to send, Y to delete, B or Select to cancel. Start disconnects.
-Messages and slash commands accept up to 128 ASCII characters.
+Press X to switch the number row to umlauts, German sharp S and braces.
+Messages and slash commands accept up to 128 Windows-1252 bytes.
+The HUD supports German umlauts, sharp S and other accented Latin letters.
+Characters missing from the font use a substitute. Server messages can
+switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
 
 The port uses the PC free-roam SCM bridge. Traffic observes the shared

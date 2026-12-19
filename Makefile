@@ -48,7 +48,7 @@ vita-assets:
 multiplayer-test: build/multiplayer-test
 	$<
 
-build/multiplayer-test: build/mp/protocol.h src/multiplayer/session.cpp src/multiplayer/session.h tools/tests/multiplayer.cpp src/multiplayer/client.cpp src/multiplayer/client.h platform/pc/udp.cpp
+build/multiplayer-test: build/mp/protocol.h src/multiplayer/session.cpp src/multiplayer/session.h tools/tests/multiplayer.cpp src/multiplayer/client.cpp src/multiplayer/client.h platform/pc/server_browser.h platform/pc/udp.cpp
 	@mkdir -p build
 	$(HOST_CXX_MP) -std=c++17 -Wall -Wextra -Werror -I. $(filter %.cpp,$^) -o $@
 HOST_CXX_MP ?= c++

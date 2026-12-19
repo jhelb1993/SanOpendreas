@@ -1,3 +1,5 @@
+#include "platform/pc/parachute.h"
+#include "platform/pc/jetpack.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/climb.h"
 #include "platform/pc/weapons.h"
@@ -60,7 +62,7 @@ static anim::Player playback,previous;
 static float blendTime,swimLift;
 constexpr float Transition=.14f;
 static animstore::Clip* clips[PC_MOTION_COUNT];
-static int swimBlock=-1,knifeBlock=-1,grenadeBlock=-1;
+static int swimBlock=-1,knifeBlock=-1,grenadeBlock=-1,paraBlock=-1;
 
 bool openArchive() {
 	archive=files::open("game:/models/player.img","rb");
@@ -301,6 +303,11 @@ static const char* const pedNames[]={"IDLE_stance","WALK_player","run_player","s
                              "Crouch_Roll_L","Crouch_Roll_R","CLIMB_Pull","CLIMB_Stand",
                              "CLIMB_Jump","CLIMB_Jump_B","CLIMB_Stand_Finish",
                              "FALL_fall","FALL_land","FALL_collapse","KO_skid_back","getup"};
+static animstore::Clip* stops[2];
+static const char* const stopNames[]={"RUN_STOP","RUN_STOPR"};
+static unsigned gaitId;
+unsigned pc_ped::activeGaitId() { return gaitId; }
+static const char* activePedName;
 static float cycleSpeed(anim::Clip clip,int duration);
 static float gunSpeeds[PC_GUN_RIGHT-PC_DUCK_FWD+1];
 extern "C" int pc_actor_step() {
@@ -320,6 +327,7 @@ extern "C" int pc_actor_step() {
 			clips[i]=animstore::acquire(block,pedNames[i]);
 			if (!clips[i]) { fprintf(stderr,"Missing clip %s\n",pedNames[i]); return -1; }
 		}
+        for (int i=0;i<2;i++) stops[i]=animstore::acquire(block,stopNames[i]);
         for (int i=PC_DUCK_FWD;i<=PC_GUN_RIGHT;i++) {
             auto clip=animstore::entry(clips[i]);
             gunSpeeds[i-PC_DUCK_FWD]=cycleSpeed(clip,anim::objectDuration(clip));
@@ -345,18 +353,24 @@ extern "C" int pc_actor_step() {
 		"CAR_closedoor_LHS","CAR_closedoor_RHS","CAR_shuffle_RHS","CAR_getout_LHS",
 		"CAR_getout_RHS","CAR_close_LHS","CAR_close_RHS",
 		"FIGHTIDLE","FightA_1","FightA_2","FightA_3","HIT_front","KO_skid_back",
-        "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw"
+        "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw","Jetpack_Idle",
+        "FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
+        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land"
 	};
 	static_assert(sizeof names/sizeof *names==PC_MOTION_COUNT-PC_OPEN_L);
 	if (job<7+PC_MOTION_COUNT-PC_OPEN_L) {
 		int i=job++-7;
 		int motion=PC_OPEN_L+i;
         int archive=block;
-        if (motion>=PC_KNIFE_IDLE) {
+        if (motion>=PC_KNIFE_IDLE && motion<=PC_THROW) {
             bool grenade=motion>=PC_WINDUP;
             int& index=grenade ? grenadeBlock : knifeBlock;
             if (index<0) index=animstore::openArchive(grenade ? "grenade.ifp" : "knife.ifp");
             archive=index;
+        }
+        if (motion>=PC_SKYDIVE) {
+            if (paraBlock<0) paraBlock=animstore::openArchive("parachute.ifp");
+            archive=paraBlock;
         }
         if (archive>=0) clips[motion]=animstore::acquire(archive,names[i]);
         if (!clips[motion] && motion>=PC_KNIFE_IDLE) fprintf(stderr,"Missing animation %s\n",names[i]);
@@ -384,7 +398,7 @@ extern "C" float pc_actor_phase() {
 
 // Read the actual PED playback cursor for native locomotion (0611/0613/061A).
 extern "C" float pc_actor_query(int op,const char* name) {
-    if (!name || current<0 || current>=PC_TREAD || strcasecmp(pedNames[current],name)) return 0;
+    if (!name || current<0 || current>=PC_TREAD || !activePedName || strcasecmp(activePedName,name)) return 0;
     if (op==0x0611) return 1;
     if (op==0x0613) return pc_actor_phase();
     if (op==0x061a) return playback.duration*1000.f/60;
@@ -422,35 +436,68 @@ bool pc_weapons::rollDelta(int motion,int frame,float& side,float& forward) {
 static anim::Player alternatePose;
 static int alternateSlot=-1, alternateMovement=-1;
 static pc_ped::Motion alternateMotion;
-extern "C" void pc_actor_tick(int movement,float seconds) {
-	if (unsigned(movement)>=PC_MOTION_COUNT) return;
+static bool isGait(int motion) {
+    return (motion>=PC_WALK && motion<=PC_SPRINT) || (motion>=PC_DUCK_FWD && motion<=PC_GUN_RIGHT);
+}
+extern "C" unsigned pc_actor_tick(int movement,float seconds) {
+    if (unsigned(movement)>=PC_MOTION_COUNT) return 0;
 	if (!clips[movement] && movement>=PC_FIGHT) movement=PC_IDLE;
 	if (!clips[movement] && movement>=PC_SEATED) {
 		current=-1;
 		playback.duration=playback.time=1;
-		return;
+		return 0;
 	}
 	if (!clips[movement]) movement=clips[PC_TREAD] ? PC_TREAD : PC_IDLE;
     auto clip=animstore::entry(clips[movement]);
+    const char* name=movement<PC_TREAD ? pedNames[movement] : nullptr;
+    unsigned nextId=0;
+    int stop=-1;
+    if (movement<=PC_SPRINT) {
+        static constexpr unsigned playerIds[]={1189,1266,1231,1246};
+        nextId=playerIds[movement];
+        const auto cycle=pc_ped::gaitClip(mp_game::gaitSkin(),movement);
+        if (cycle.clip) {
+            clip=cycle.clip;
+            name=cycle.name;
+            nextId=cycle.id;
+        }
+        // CPlayerPed::SetRealMoveAnim brakes on the leading foot. Keep the
+        // one-shot interruptible and skip it on zero-time resets and spawns.
+        if (movement==PC_IDLE && seconds>0) {
+            if (current==PC_SPRINT) stop=pc_actor_phase()>=.5f ? 1 : 0;
+            else if ((gaitId==1234 || gaitId==1235) && playback.time<playback.duration)
+                stop=int(gaitId)-1234;
+            if (stop>=0 && stops[stop]) {
+                clip=animstore::entry(stops[stop]);
+                name=stopNames[stop];
+                nextId=1234+stop;
+            }
+        }
+    }
     if (movement>=PC_SEATED && movement<=PC_CLOSE_R && mp_playing()) {
         const auto& c=pc_car::current();
         clip=pc_car::vehicleClip(pc_car::modelFor(c.type),movement,
             movement==PC_SEATED ? mp_game::seat() : c.doorSeat);
     }
     static float stride=0;
-    const bool gait=(movement>=PC_DUCK_FWD && movement<=PC_GUN_RIGHT) || (mp_playing() && movement>=PC_WALK && movement<=PC_SPRINT);
+    const bool gait=isGait(movement);
     if (movement!=current || playback.clip.data!=clip.data) {
-        const float phase=gait && ((current>=PC_WALK && current<=PC_SPRINT) || (current>=PC_DUCK_FWD && current<=PC_GUN_RIGHT)) ? pc_actor_phase() : 0;
+        const float phase=gait && isGait(current) ? pc_actor_phase() : 0;
 		previous=playback;
 		blendTime=current<0 || current>=PC_SEATED || movement>=PC_SEATED ? 0.f : Transition;
 		if (current==PC_IDLE && (movement==PC_RUN || movement==PC_SPRINT)) blendTime=.05f;
-		if (!anim::play(playback,&skeleton,clip)) return;
+		if (!anim::play(playback,&skeleton,clip)) return 0;
+        activePedName=name;
+        gaitId=nextId;
 		playback.extractRoot=movement<PC_OPEN_L || movement>=PC_FIGHT;
 		playback.loop=(movement<PC_OPEN_L && movement!=PC_LAUNCH && movement!=PC_LAND && movement!=PC_DIVE &&
                        movement!=PC_ROLL_LEFT && movement!=PC_ROLL_RIGHT &&
                        (movement<PC_PLANT || movement>PC_GETUP) &&
-                       (movement<PC_PULL_UP || movement>PC_CLIMB_FINISH)) || movement==PC_FIGHT || movement==PC_KNIFE_IDLE;
-        stride=gait ? pc_ped::strideRate(playback) : 0;
+                       (movement<PC_PULL_UP || movement>PC_CLIMB_FINISH)) || movement==PC_FIGHT || movement==PC_KNIFE_IDLE || movement==PC_JETPACK ||
+                       (movement>=PC_SKYDIVE && movement<PC_PARA_LAND && movement!=PC_PARA_OPEN);
+        // Ordinary PED cycles run at their authored rate, even online.
+        if (gaitId==1234 || gaitId==1235) playback.loop=false;
+        stride=movement>=PC_DUCK_FWD && movement<=PC_GUN_RIGHT ? pc_ped::strideRate(playback) : 0;
         if (phase>0) anim::setTime(playback,int(phase*playback.duration));
 		current=movement;
 		ticks=0;
@@ -460,7 +507,8 @@ extern "C" void pc_actor_tick(int movement,float seconds) {
 	swimLift+=(target-swimLift)*fminf(1.f,seconds*16.f);
 	const float maxRate=movement==PC_DUCK_FWD || movement==PC_DUCK_BACK ? 1.f : 1.6f;
     ticks+=60*seconds*(gait && stride>0 ? fminf(maxRate,player::g.speed*stride) : 1.f);
-	anim::advance(playback,int(ticks));
+    const int start=playback.time;
+    anim::advance(playback,int(ticks));
 	if (blendTime>0) {
 		anim::advance(previous,int(ticks));
 		blendTime=fmaxf(0,blendTime-seconds);
@@ -483,6 +531,12 @@ extern "C" void pc_actor_tick(int movement,float seconds) {
     alternateSlot=slot;
     alternateMovement=movement;
     ticks-=int(ticks);
+    if (!gait) return 0;
+    // CPed::PlayFootSteps, measured after any transition remapped the cursor.
+    const int end=playback.time;
+    auto crossed=[&](int mark) { return start<=end ? start<mark && mark<=end : start<mark || mark<=end; };
+    return unsigned(crossed((playback.duration+14)/15)) |
+           (unsigned(crossed((17*playback.duration+29)/30))<<1);
 }
 
 // The climb controller already moves the feet to the ledge in world space.
@@ -796,7 +850,54 @@ static void plantFeet(const anim::Skeleton& rig,s32* world,float height) {
     }
 }
 
+// DS weaponmodel::drawParachute arch with inflated cells and two
+// suspension fans. Use triangles so the same mesh works on PICA200.
+void pc_chute::draw(float x,float y,float z,float heading,unsigned id,float phase) {
+    if (!canopy(id)) return;
+    const float open=id==971 ? fminf(1.f,.08f+phase*1.45f) : 1.f;
+    const float bank=id==976 ? 1.f : id==978 ? -1.f : 0.f;
+    glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_CULL_FACE);
+    glPushMatrix();
+    glTranslatef(x,z+1.35f,-y);
+    glRotatef(heading*57.29578f,0,1,0);
+    glRotatef(bank*12,0,0,1);
+    glBegin(GL_TRIANGLES);
+    auto vertex=[&](float u,float v,float seam=0.f) {
+        glVertex3f(2.85f*u*open,(3.45f-1.12f*u*u-.18f*v*v+seam)*open,1.1f*v*open);
+    };
+    for (int i=0;i<10;i++) {
+        const float a=(i-5)*.2f,b=a+.2f;
+        for (int j=0;j<4;j++) {
+            float v=(j-2)*.5f,w=v+.5f;
+            bool red=i<2 || i>=8 || i==4 || i==5;
+            glColor4ub(red ? 202 : 235,red ? 45 : 222,red ? 32 : 192,255);
+            vertex(a,v); vertex(b,v); vertex(b,w);
+            vertex(a,v); vertex(b,w); vertex(a,w);
+            glColor4ub(red ? 115 : 154,red ? 20 : 146,red ? 18 : 126,255);
+            vertex(a,v,-.16f); vertex(b,v,-.16f); vertex(b,w,-.16f);
+            vertex(a,v,-.16f); vertex(b,w,-.16f); vertex(a,w,-.16f);
+        }
+        for (int side=-1;side<=1;side+=2) {
+            glColor4ub(92,49,37,255);
+            vertex(a,side); vertex(b,side); vertex(a,side,-.16f);
+            vertex(b,side); vertex(b,side,-.16f); vertex(a,side,-.16f);
+            if (i==1 || i==3 || i==6 || i==8) continue;
+            glColor4ub(42,40,42,255);
+            const float grip=a<0 ? -.24f : .24f;
+            float u=a<0 ? a : b;
+            vertex(u-.008f,side,-.16f); vertex(u+.008f,side,-.16f);
+            glVertex3f(grip,0,0);
+        }
+    }
+    glEnd();
+    glPopMatrix();
+    glPopAttrib();
+}
+
 extern "C" void pc_actor_draw(const unsigned char light[3]) {
+    if (mp_spectating()) return;
     // Door clips are relative to the vehicle. Bind the same root motion
     // to the selected network skin without applying its world pose twice.
     if (mp_playing() && current>=PC_SEATED && current<=PC_CLOSE_R) {
@@ -820,7 +921,11 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
                 return;
             }
         }
-    } else if (mp_draw_local(light)) return;
+    } else {
+        const auto& local=player::g;
+        pc_chute::draw(local.x,local.y,local.z,local.heading,pc_chute::animation(current),pc_actor_phase());
+        if (mp_draw_local(light)) return;
+    }
     if (alternateSlot>=0 && !mp_playing() && !pc_weapons::armed()) {
         const auto& p=player::g;
         pc_ped::State s{pc_scm::rules().playerModel,p.x,p.y,p.z,p.heading,p.speed,alternateMotion};
@@ -840,7 +945,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
     }
 	if (oldWeight) sampleBody(&skeleton,previous,prior);
 	const bool climbing=player::isClimbing();
-	const bool gun=!climbing && !player::isDown() && ((mp_playing() && ((current>=PC_PUNCH1 && current<=PC_PUNCH3) || current>=PC_KNIFE_IDLE)) || current<PC_TREAD || current==PC_FIGHT || (current==PC_SEATED && pc_weapons::driving()));
+	const bool gun=!climbing && !player::isDown() && ((mp_playing() && ((current>=PC_PUNCH1 && current<=PC_PUNCH3) || (current>=PC_KNIFE_IDLE && current<=PC_THROW))) || current<PC_TREAD || current==PC_FIGHT || (current==PC_JETPACK && pc_jetpack::canShoot(player::g.weaponType)) || (current==PC_SEATED && pc_weapons::driving()));
 	anim::Local* layers[]={locals,prior};
 	if (gun) pc_weapons::pose(skeleton,layers,oldWeight ? 2 : 1);
 	anim::blendWorld(&skeleton,poses,weights,oldWeight ? 2 : 1,world);
@@ -863,6 +968,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
 	glColor3ubv(light);
 	glEnable(GL_TEXTURE_2D);
 	for (int i=0;i<5;++i) drawPart(parts[i],textures[i==2 ? 0 : i],skeleton,world);
+	if (current==PC_JETPACK) pc_weapons::drawProp(2,skeleton,world);
 	if (gun && (current!=PC_THROW || playback.time<12)) pc_weapons::hand(skeleton,world);
 	glPopMatrix();
 }
@@ -877,6 +983,7 @@ extern "C" void pc_actor_close() {
         clip=nullptr;
     }
 	for (auto& c:clips) { if (c) animstore::release(c); c=nullptr; }
+    for (auto& c:stops) { if (c) animstore::release(c); c=nullptr; }
 	for (auto& p:parts) {
 #ifdef __3DS__
         p.indexed.release();
@@ -997,7 +1104,7 @@ void animate(int slot,Motion motion,anim::Player& playback,bool restart) {
                 motion>=BladeIdle ? PC_KNIFE_IDLE+int(motion)-int(BladeIdle) : PC_IDLE;
             bindAnimation(slot,playback,animstore::entry(clips[index] ? clips[index] : clips[PC_IDLE]));
             playback.extractRoot=true;
-            playback.loop=motion!=Down && motion!=Counter && motion<=BladeIdle;
+            playback.loop=motion==Jetpack || (motion!=Down && motion!=Counter && motion<=BladeIdle);
         }
         anim::advance(playback,1);
         return;
@@ -1011,7 +1118,7 @@ void animate(int slot,Motion motion,anim::Player& playback,bool restart) {
 		if (!clip) clip=m.motions[motion==Run ? Walk : Idle];
 		anim::play(playback,&m.rig,animstore::entry(clip));
 		playback.extractRoot=motion!=Pulled;
-		playback.loop=motion==BladeIdle || (motion!=Pulled && motion!=Rise && motion<Hurt);
+		playback.loop=motion==Jetpack || motion==BladeIdle || (motion!=Pulled && motion!=Rise && motion<Hurt);
 	}
 	anim::advance(playback,1);
 }
@@ -1091,7 +1198,7 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
         glEnable(GL_TEXTURE_2D);
         for (int i=0;i<5;i++) drawPart(parts[i],textures[i==2 ? 0 : i],skeleton,world);
         if (state.special) pc_weapons::drawProp(state.special,skeleton,world);
-        else if (!busy && state.weapons.selected) pc_weapons::npcHand(state,skeleton,world);
+        if (!busy && state.weapons.selected && (!state.special || (state.special==2 && pc_jetpack::canShoot(state.weapons.selected)))) pc_weapons::npcHand(state,skeleton,world);
         glPopMatrix();
         return;
     }
@@ -1148,7 +1255,7 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
 	glEnable(GL_TEXTURE_2D);
 	drawPart(m.part,m.materials[0],m.rig,update ? world : nullptr,m.materials);
     if (state.special) pc_weapons::drawProp(state.special,m.rig,world);
-    else if ((aim || gun) && (state.motion!=Throw || playback.time<12)) pc_weapons::npcHand(state,m.rig,world);
+    if ((!state.special || (state.special==2 && pc_jetpack::canShoot(state.weapons.selected))) && (aim || gun) && (state.motion!=Throw || playback.time<12)) pc_weapons::npcHand(state,m.rig,world);
 	glPopMatrix();
 }
 

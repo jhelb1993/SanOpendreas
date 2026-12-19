@@ -67,6 +67,7 @@ void Session::fail(const char *why) {
 }
 void Session::leave() {
     world={};
+    watch={};
     controllable=true;
     preview={};
     scene.reset();
@@ -86,6 +87,10 @@ void Session::leave() {
     for (auto& mask:singleOnly) mask=0;
     for (auto& v:cars) v={};
     for (auto& f:fragments) f.parts=0;
+    for (auto& item:waiting) item.size=0;
+    backlogSize=0;
+    memset(ordered,0,sizeof ordered);
+    memset(sequenced,0,sizeof sequenced);
     dialog={};
     selecting=false;
     focus=-1;
@@ -102,21 +107,30 @@ void Session::leave() {
     gearChanged=resetGear=respawned=throwing=trigger=sight=false;
     spectating=false;
     died=aimSent=gearSent=0;
+    wasted=forceClass=awaitingRespawn=releasePending=false;
+    spawnInfo=spawn={};
     money=drunk=sentMoney=sentDrunk=statsTime=0;
     memset(names,0,sizeof names);
+    requestedScores=false;
+    for (auto& score:scores) score={};
+    for (auto& notice:deaths) notice={};
     lines=0;
     queued[0]=0;
+    serverName[0]=0;
+    memset(joinPassword,0,sizeof joinPassword);
+    memset(retry,0,sizeof retry);
     phase = Phase::Idle;
     length = 0;
 }
-void Session::join(const Config &cfg, uint32_t t) {
+void Session::join(const Config &cfg, uint32_t t,const char* password) {
     leave();
-    if (!cfg.valid())
+    if (!cfg.valid() || !password || strlen(password)>=sizeof joinPassword)
         return fail("INVALID SETTINGS");
 #ifndef MP_LEGACY
     (void)t;
     return fail("NEED OPEN.MP TABLES");
 #else
+    strcpy(joinPassword,password);
     config = cfg;
     port = atoi(cfg.port);
     if (!io.open(cfg.ip, port))
@@ -174,11 +188,14 @@ void Session::message(const uint8_t *p, unsigned count, bool reliable) {
         // Damage and death can be sent in one simulation step. Retain
         // earlier unacknowledged frames when advancing the retry slot.
         if (length) {
-            for (auto& item:outstanding) if (!item.size) {
-                item.attempts=attempts; item.size=length; item.time=sent; item.seq=pending;
-                memcpy(item.data,retry,length);
-                break;
-            }
+            Reliable* freeSlot=nullptr;
+            for (auto& item:outstanding) if (!item.size) { freeSlot=&item; break; }
+            if (!freeSlot) return fail("RELIABLE SEND QUEUE FULL");
+            freeSlot->attempts=attempts;
+            freeSlot->size=length;
+            freeSlot->time=sent;
+            freeSlot->seq=pending;
+            memcpy(freeSlot->data,retry,length);
         }
         pending = number;
         sent = now;
@@ -200,6 +217,17 @@ void Session::rpc(unsigned code, const uint8_t *payload, unsigned n) {
         return fail("RPC TOO LARGE");
     message(buf, b.pos);
 }
+void Session::requestScores() {
+    if (phase!=Phase::Playing || (requestedScores && now-lastScores<2000)) return;
+    requestedScores=true;
+    lastScores=now;
+    rpc(155);
+}
+void Session::clickPlayer(unsigned who) {
+    if (phase!=Phase::Playing || !nickname(who)[0]) return;
+    uint8_t data[]={uint8_t(who),uint8_t(who>>8),0}; // CLICK_SOURCE_SCOREBOARD
+    rpc(23,data,sizeof data);
+}
 void Session::request() {
     if (phase==Phase::Selecting) preview.position=preview.heading=false;
     phase = Phase::LoadingClass;
@@ -213,17 +241,53 @@ void Session::select(int delta) {
     index = (index + classes + (delta < 0 ? -1 : 1)) % classes;
     request();
 }
+static bool inWorld(float x,float y,float z) {
+    return fabsf(x)<=3200 && fabsf(y)<=3200 && z>=-100 && z<=1500;
+}
+void Session::spawnPlayer() {
+    spawn=spawnInfo;
+    wasted=forceClass=awaitingRespawn=releasePending=false;
+    drunk=0;
+    watch={};
+    controllable=true;
+    sync = now;
+    phase = Phase::Playing;
+    preview={};
+    action={};
+    moved = turned = true;
+    health = 100;
+    armour=0;
+    spectating=false;
+    riding=seat=boarding=boardSeat=0;
+    died=0;
+    lastAttacker=-1;
+    gear=classGear;
+    sentGear={};
+    gearChanged=respawned=true;
+    throwing=trigger=sight=false;
+    rpc(52);
+}
+void Session::spectatorSync(const Spawn& eye,unsigned keys) {
+    if (!spectating || (!keys && now-sync<50) || !inWorld(eye.x,eye.y,eye.z)) return;
+    uint8_t data[19]={212,0,0,0,0,uint8_t(keys),uint8_t(keys>>8)};
+    memcpy(data+7,&eye.x,4);
+    memcpy(data+11,&eye.y,4);
+    memcpy(data+15,&eye.z,4);
+    message(data,sizeof data*8,false);
+    sync=now;
+}
+void Session::ClassView::Track::sample(Spawn& p,uint32_t now) {
+    if (!duration) return;
+    if (now-start>=duration) { p=to; duration=0; return; }
+    float t=float(now-start)/duration;
+    p={from.x+(to.x-from.x)*t,from.y+(to.y-from.y)*t,from.z+(to.z-from.z)*t};
+}
 void Session::accept() {
     if (phase != Phase::Selecting)
         return;
     if (spectating) {
         // Send secondary attack through spectator sync until the mode releases us.
-        uint8_t data[19]={212,0,0,0,0,16};
-        memcpy(data+7,&spawn.x,4);
-        memcpy(data+11,&spawn.y,4);
-        memcpy(data+15,&spawn.z,4);
-        message(data,sizeof data*8,false);
-        sync=now;
+        spectatorSync(preview.camera ? preview.eye : spawn,16);
         return;
     }
     phase = Phase::Spawning;
@@ -238,9 +302,6 @@ Spawn Remote::sample(uint32_t now) const {
 Remote* Session::findRemote(unsigned player) {
     for (auto& peer:peers) if (peer.id>=0 && unsigned(peer.id)==player) return &peer;
     return nullptr;
-}
-static bool inWorld(float x,float y,float z) {
-    return fabsf(x)<=3200 && fabsf(y)<=3200 && z>=-100 && z<=1500;
 }
 // Server FootSync uses conditional axes, a normalized quaternion and
 // compressed velocity. Never apply a partial snapshot to an actor.
@@ -299,15 +360,17 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
     bool throwEdge=weapon==16 && !r->released && animation!=644 &&
                    (!r->attacking || r->weapon!=16 || animation==645 || animation==646);
     bool melee=(weapon==0 || weapon==4) && (!r->attacking || now-r->strikeTime>=600);
-    if (attack && (throwEdge || melee)) {
+    const bool heavy=weapon==35 || weapon==36 || weapon==37 || weapon==39 || weapon==40;
+    bool pulse=heavy && (!r->attacking || r->weapon!=int(weapon) || now-r->strikeTime>=(weapon==37 ? 80u : 500u));
+    if (attack && (throwEdge || melee || pulse)) {
         r->contact=true;
         r->contactWeapon=weapon;
         r->strikeTime=now;
         r->release=next;
         r->releaseAngle=next.angle*.01745329252f;
         r->releasePitch=0;
-        if (weapon==16) {
-            r->released=true;
+        if (weapon==16 || heavy) {
+            r->released=weapon==16;
             if (r->hasAim && now-r->aimTime<=100) {
                 r->releaseAngle=r->aimHeading;
                 r->releasePitch=r->pitch;
@@ -345,11 +408,11 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
 void Session::chatLine(const char* name,const uint8_t* text,unsigned size,unsigned color) {
     if (!size) return;
     auto& line=history[lines%History];
-    line.color=color ? color : 0xffffff;
+    line.color=color;
+    line.count=0;
     unsigned used=name ? snprintf(line.text,sizeof line.text,"%s: ",name) : 0;
     for (unsigned i=0;i<size && used+1<sizeof line.text;i++) {
-        // The game font has no arbitrary Unicode glyphs. Flatten server
-        // formatting so control bytes never become console commands.
+        // Remove valid tags before layout, keeping changes at visible offsets.
         if (text[i]=='{' && size-i>=8 && text[i+7]=='}') {
             unsigned rgb=0,j=1;
             for (;j<=6;j++) {
@@ -359,12 +422,16 @@ void Session::chatLine(const char* name,const uint8_t* text,unsigned size,unsign
                 else break;
             }
             if (j==7) {
-                if (!used && rgb) line.color=rgb;
+                if (!used) line.color=rgb;
+                else if (line.count && line.changes[line.count-1].offset==used)
+                    line.changes[line.count-1].rgb=rgb;
+                else if (line.count<sizeof line.changes/sizeof line.changes[0])
+                    line.changes[line.count++]={rgb,uint8_t(used)};
                 i+=7;
                 continue;
             }
         }
-        line.text[used++]=text[i]>=32 && text[i]<=126 ? char(text[i]) : '?';
+        line.text[used++]=text[i]>=32 && text[i]!=127 ? char(text[i]) : '?';
     }
     line.text[used]=0;
     if (used) ++lines;
@@ -798,6 +865,13 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
                 float right=real(p+15),bottom=real(p+19);
                 if (!(fabsf(x)<4096 && fabsf(y)<4096 && fabsf(w)<256 && fabsf(h)<256 &&
                       fabsf(right)<8192 && fabsf(bottom)<8192)) return true;
+                float rx=real(p+45),ry=real(p+49),rz=real(p+53),zoom=real(p+57);
+                if (p[33]==5 && !(fabsf(rx)<1e6f && fabsf(ry)<1e6f && fabsf(rz)<1e6f &&
+                                   zoom>0 && zoom<1e6f)) return true;
+                l.background=integer(p+29,4);
+                l.model=integer(p+43,2);
+                l.rotation[0]=rx; l.rotation[1]=ry; l.rotation[2]=rz; l.zoom=zoom;
+                l.primary=int16_t(integer(p+61,2)); l.secondary=int16_t(integer(p+63,2));
                 l.id=id; l.x=x; l.y=y; l.w=w; l.h=h;
                 l.right=right; l.bottom=bottom;
                 l.flags=p[2]; l.colour=integer(p+11,4); l.box=integer(p+23,4);
@@ -850,6 +924,8 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
     return false;
 }
 void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
+    if (code==133 && n>=1) { world.wanted=p[0]>6 ? 6 : p[0]; return; }
+    if (code==111 && n>=1) { world.widescreen=p[0]!=0; return; }
     if (code==152 && n>=1) { world.weather=p[0]; return; }
     if (code==30 && n>=1) { world.ticking=p[0]!=0; return; }
     if (code==94 || code==29) {
@@ -860,14 +936,60 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         }
         return;
     }
+    if (code==55 && n>=5) {
+        unsigned killer=integer(p,2),victim=integer(p+2,2);
+        if (victim>=1000 || (killer>=1000 && killer!=65535)) return;
+        auto name=[&](unsigned who) { return nickname(who); };
+        for (int i=4;i>0;--i) deaths[i]=deaths[i-1];
+        auto& line=deaths[0];
+        line.time=now;
+        const char* cause=p[4]==53 ? "Drowning" : p[4]==54 ? "Fall" :
+            p[4]==51 ? "Explosion" : p[4]==49 ? "Vehicle" : p[4]==255 ? "Death" : nullptr;
+        char reason[20];
+        if (!cause) {
+            snprintf(reason,sizeof reason,"Weapon %u",unsigned(p[4]));
+            cause=reason;
+        }
+        snprintf(line.text,sizeof line.text,"%s [%s] %s",killer==65535 ? "" : name(killer),cause,name(victim));
+        return;
+    }
+    if (code==74) { forceClass=true; return; }
     if (code==15 && n>=1) { controllable=p[0]!=0; return; }
     const bool staged=phase==Phase::Joining || phase==Phase::LoadingClass || phase==Phase::Selecting;
+    if ((staged || phase==Phase::Playing) && code==82 && n>=30) {
+        // InterpolateCamera starts with a single bit, then two unaligned vectors.
+        Bits b(p,n);
+        bool eye=b.bits(1);
+        auto value=[&]() { auto word=b.le(4); float f; memcpy(&f,&word,4); return f; };
+        Spawn from{value(),value(),value()},to{value(),value(),value()};
+        unsigned duration=b.le(4);
+        b.le(1);
+        if (!b.ok || duration>0x7fffffff || !inWorld(from.x,from.y,from.z) ||
+            !inWorld(to.x,to.y,to.z)) return;
+        (eye ? preview.positionTrack : preview.lookTrack)={from,to,now,duration};
+        (eye ? preview.eye : preview.target)=duration ? from : to;
+        (eye ? preview.camera : preview.look)=true;
+        watch={};
+        return;
+    }
     if ((staged || phase==Phase::Playing) && (code==157 || code==158 || code==162)) {
-        if (code==162) preview.camera=preview.look=false;
+        if (code==162) {
+            preview.camera=preview.look=false;
+            preview.positionTrack=preview.lookTrack={};
+            watch={};
+        }
         else if (n>=12 && inWorld(real(p),real(p+4),real(p+8))) {
             Spawn point{real(p),real(p+4),real(p+8)};
+            watch={};
+            (code==157 ? preview.positionTrack : preview.lookTrack)={};
             if (code==157) { preview.eye=point; preview.camera=true; }
-            else { preview.target=point; preview.look=true; }
+            else {
+                // CAMERA_MOVE blends from the last displayed look-at target.
+                if (preview.look && n>=13 && p[12]==1)
+                    preview.lookTrack={preview.target,point,now,500};
+                else preview.target=point;
+                preview.look=true;
+            }
         }
         return;
     }
@@ -973,7 +1095,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
                     if (r.door.vehicle==number) r.door={};
                 }
                 *v={};
-            } else if (code==70 && n>=3 && p[2]<=v->passengers()) {
+            } else if (code==70 && !wasted && !spectating && n>=3 && p[2]<=v->passengers()) {
                 boarding=boardSeat=0;
                 riding=number;
                 action={};
@@ -993,7 +1115,38 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         return;
     }
     if (code==124 && n>=4) {
-        spectating=integer(p,4)!=0;
+        releasePending=false;
+        if (integer(p,4)) {
+            if (!spectating) {
+                watch={};
+                riding=seat=boarding=boardSeat=0;
+                throwing=trigger=sight=false;
+                awaitingRespawn=false;
+                spectating=true;
+            }
+        } else if (spectating) {
+            // open.mp sets toSpawn when leaving spectate. Send Spawn (52)
+            // directly, without another class or RequestSpawn exchange.
+            if (forceClass) {
+                forceClass=spectating=wasted=false;
+                preview={};
+                watch={};
+                request();
+            } else {
+                // Gun Game can send an explicit SpawnPlayer (129/2) in the
+                // same receive batch. Let it consume the release first.
+                releasePending=true;
+            }
+        }
+        return;
+    }
+    if (spectating && (code==126 || code==127) && n>=3) {
+        unsigned target=integer(p,2);
+        if (p[2]<1 || p[2]>3 || (code==126 ? target>=1000 || target==id : !target || target>=2000)) return;
+        if (phase==Phase::Selecting || phase==Phase::LoadingClass) phase=Phase::Playing;
+        watch={code,target,p[2],watch.revision+1};
+        preview.camera=preview.look=false;
+        preview.positionTrack=preview.lookTrack={};
         return;
     }
     if (code==34 && n==8) { // SetPlayerSkillLevel
@@ -1012,6 +1165,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
             unsigned t=integer(p,4),ammo=integer(p+4,4);
             if (t>46 || !scm::Inventory::supported(t)) return;
             int prev=gear.selected;
+            if (t==39 && !gear.has(40)) gear.give(40,1);
             gear.give(t,ammo>65535 ? 65535 : int(ammo));
             if (gear.has(prev) && prev>=22 && t<22) gear.selected=prev;
         } else if (code==67) {
@@ -1021,9 +1175,38 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         gearChanged=true;
         return;
     }
+    if (code==155) {
+        if (n%10) return;
+        for (unsigned at=0;at<n;at+=10) {
+            unsigned who=integer(p+at,2);
+            if (!nickname(who)[0]) continue;
+            auto& s=scores[who];
+            s.points=int32_t(integer(p+at+2,4));
+            s.pingMs=integer(p+at+6,4);
+            s.known=true;
+        }
+        return;
+    }
+    if (code==72 && n>=6) {
+        unsigned who=integer(p,2);
+        if (who<1000) scores[who].rgb=integer(p+2,4)>>8;
+        return;
+    }
+    if (code==11 && n>=4 && p[2] && p[2]<=24 && p[2]<=n-4 && p[3+p[2]]) {
+        unsigned who=integer(p,2);
+        if (nickname(who)[0]) {
+            for (unsigned i=0;i<p[2];++i)
+                names[who][i]=p[3+i]>=32 && p[3+i]<127 ? char(p[3+i]) : '?';
+            names[who][p[2]]=0;
+        }
+        return;
+    }
     if (code==137 && n>=8 && p[7]<=24 && p[7]<=n-8) {
         unsigned who=integer(p,2);
         if (who<1000) {
+            scores[who]={};
+            scores[who].rgb=integer(p+2,4)>>8;
+            scores[who].npc=p[6]!=0;
             for (unsigned i=0;i<p[7];i++)
                 names[who][i]=p[8+i]>=32 && p[8+i]<127 ? char(p[8+i]) : '?';
             names[who][p[7]]=0;
@@ -1033,6 +1216,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
     if (code==138 && n>=2 && integer(p,2)<1000) {
         scene.removeAccessories(integer(p,2));
         names[integer(p,2)][0]=0;
+        scores[integer(p,2)]={};
         singleOnly[integer(p,2)]=0;
         if (lastAttacker==int(integer(p,2))) lastAttacker=-1;
     }
@@ -1090,7 +1274,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         if (who>=1000) return;
         char fallback[20];
         snprintf(fallback,sizeof fallback,"Player %u",who);
-        chatLine(who==id ? config.nick : names[who][0] ? names[who] : fallback,p+3,p[2],0xffffff);
+        chatLine(nickname(who)[0] ? nickname(who) : fallback,p+3,p[2],0xffffff);
         return;
     }
     if (code==32 && n>=23) {
@@ -1105,6 +1289,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         r->from=r->to=data;
         return;
     }
+    if (code==138 && n>=2 && watch.rpc==126 && watch.target==integer(p,2)) watch={};
     if (code==163 && n>=2) scene.removeAccessories(integer(p,2));
     if ((code==163 || code==138 || code==166) && n>=2) {
         if (auto* r=findRemote(integer(p,2))) {
@@ -1119,12 +1304,13 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         else if (auto* r=findRemote(who)) r->to.skin=integer(p+4,4);
         return;
     }
-    if (code==66 && n>=4 && std::isfinite(real(p)))
+    if (!wasted && code==66 && n>=4 && std::isfinite(real(p)))
         armour=int(fminf(100,fmaxf(0,real(p))));
     if (code == 130 && n) {
         return fail(p[0] == 2 ? "NAME REJECTED" : p[0] == 1 ? "VERSION REJECTED" : "JOIN REJECTED");
     }
     if (code == 139 && phase == Phase::Joining && n >= 15) {
+        usePlayerPedAnims=(p[0]&0x40)!=0; // InitGame, second bit (MSB first)
         manualEngineLights=(p[8]&1)!=0;
         // InitGame: one show-name-tags bit followed by a 32-bit marker
         // mode. The following hour and weather bytes are unaligned.
@@ -1136,6 +1322,19 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
                 world.timeChanged=true;
             }
             world.weather=((p[20]<<1)&255)|(p[21]>>7);
+        }
+        // InitGame packs the length-prefixed hostname at bit 395.
+        if (n>=51) {
+            Bits b(p,n);
+            b.pos=395;
+            unsigned len=b.le(1);
+            if (len<=64 && b.size-b.pos>=len*8) {
+                for (unsigned i=0;i<len;i++) {
+                    unsigned ch=b.le(1);
+                    serverName[i]=ch>=32 && ch<127 ? char(ch) : ' ';
+                }
+                serverName[len]=0;
+            }
         }
         classes = integer(p + 9, 4);
         id = integer(p + 13, 2);
@@ -1155,41 +1354,36 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         }
         if (n < 22)
             return fail("BAD SPAWN DATA");
-        spawn.skin = integer(p + 1, 4);
+        // SetSpawnInfo defines a future life. SetPlayerPos and SetPlayerSkin
+        // only affect the current actor.
+        spawnInfo={real(p+6),real(p+10),real(p+14),real(p+18),integer(p+1,4)};
+        if (!inWorld(spawnInfo.x,spawnInfo.y,spawnInfo.z) || !std::isfinite(spawnInfo.angle))
+            return fail("BAD SPAWN POSITION");
         classGear={};
         if (n>=46) for (int i=2;i>=0;i--) {
             unsigned t=integer(p+22+4*i,4), ammo=integer(p+34+4*i,4);
             if (t<=46 && ammo<=65535) classGear.give(t,ammo);
         }
-        if (code == 128)
-            phase = Phase::Selecting;
-        p += 6;
-        n = 16; // Position and angle only. The weapon arrays follow.
-        code = 12;
+        if (code==128) {
+            spawn=spawnInfo;
+            phase=Phase::Selecting;
+        }
+        return;
     }
-    if (code == 129 && n >= 4 && (phase == Phase::Spawning || p[0] == 2)) {
+    if (code == 129 && n >= 4 && (phase == Phase::Spawning || awaitingRespawn || p[0] == 2)) {
         if (!p[0]) {
+            if (awaitingRespawn) {
+                awaitingRespawn=wasted=false;
+                request();
+                return;
+            }
             phase = Phase::Selecting;
             return;
         }
-        sync = now;
-        phase = Phase::Playing;
-        preview={};
-        action={};
-        moved = turned = true;
-        health = 100;
-        armour=0;
-        spectating=false;
-        riding=seat=boarding=boardSeat=0;
-        died=0;
-        lastAttacker=-1;
-        gear=classGear;
-        sentGear={};
-        gearChanged=respawned=true;
-        throwing=trigger=sight=false;
-        rpc(52);
+        spawnPlayer();
         return;
     }
+    if (wasted && (code==12 || code==13 || code==19 || code==14)) return;
     if ((code == 12 || code == 13) && n >= 12) {
         float x = real(p), y = real(p + 4), z = real(p + 8);
         if (!inWorld(x,y,z))
@@ -1211,7 +1405,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
     if (code == 14 && n >= 4 && std::isfinite(real(p))) {
         health = int(fminf(100, fmaxf(0, real(p))));
         // A game mode can apply fatal bonus damage in OnPlayerTakeDamage.
-        if (!health && phase == Phase::Playing) {
+        if (!health && !spectating && phase == Phase::Playing) {
             if (lastAttacker>=0 && now-hitTime<1200) die(lastAttacker,lastWeapon);
             else die(65535,255);
         } else if (health>0) lastAttacker=-1;
@@ -1219,16 +1413,27 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
 }
 // Reliable RPCs can span multiple datagrams. Insert out-of-order pieces
 // in index order and never dispatch an incomplete message.
-void Session::fragment(unsigned id,unsigned part,unsigned parts,const uint8_t* data,unsigned size) {
+void Session::fragment(Delivery packet,unsigned id,unsigned part,unsigned parts,const uint8_t* data,unsigned size) {
     if (part>=parts || parts>16 || !size) return;
     Fragments* f=nullptr;
     for (auto& item:fragments) {
-        if (now-item.started>5000) item.parts=0;
-        if (item.parts && item.id==id) { f=&item; break; }
+        if (item.parts && now-item.started>5000) {
+            if (item.packet.reliability>=8) return fail("SPLIT MESSAGE TIMEOUT");
+            item.parts=0;
+        }
+        if (item.parts && item.id==id && item.packet.channel==packet.channel &&
+            item.packet.index==packet.index && item.packet.reliability==packet.reliability) {
+            f=&item;
+            break;
+        }
         if (!item.parts) f=&item;
     }
-    if (!f) return;
+    if (!f) {
+        if (packet.reliability>=8) fail("SPLIT MESSAGE QUEUE FULL");
+        return;
+    }
     if (!f->parts) {
+        f->packet=packet;
         f->id=id; f->parts=parts; f->started=now;
         f->used=f->received=0;
         memset(f->length,0,sizeof f->length);
@@ -1242,7 +1447,7 @@ void Session::fragment(unsigned id,unsigned part,unsigned parts,const uint8_t* d
     f->used+=size;
     if (++f->received==parts) {
         f->parts=0;
-        if (f->data[0]==20) handle(f->data,f->used);
+        deliver(f->packet,f->data,f->used);
     }
 }
 void Session::handle(const uint8_t *p, unsigned n) {
@@ -1259,7 +1464,7 @@ void Session::handle(const uint8_t *p, unsigned n) {
                 r->hasAim=true;
                 r->aimTime=now;
                 for (int i=0;i<3;i++) r->aimOrigin[i]=real(p+16+4*i);
-                if (r->contact && r->contactWeapon==16 && now-r->strikeTime<=100) {
+                if (r->contact && (r->contactWeapon==16 || r->contactWeapon>=35) && now-r->strikeTime<=100) {
                     r->releasePitch=r->pitch;
                     r->releaseAngle=r->aimHeading;
                 }
@@ -1274,7 +1479,7 @@ void Session::handle(const uint8_t *p, unsigned n) {
     case 36:
         return fail("BANNED");
     case 37:
-        return fail("PASSWORD NEEDED");
+        return fail("PASSWORD REQUIRED OR WRONG");
     case 6:
         if (n >= 5) {
             uint8_t pong[9] = {9};
@@ -1336,9 +1541,9 @@ void Session::handle(const uint8_t *p, unsigned n) {
         unsigned count = b.compact(4);
         if (!b.ok || count > b.size - b.pos)
             return;
-        uint8_t payload[4096]{};
+        auto& payload=rpcPayload;
         unsigned bytes=count/8;
-        if (bytes+(count%8!=0)>sizeof payload) return;
+        if (bytes+(count%8!=0)>(p[1]==155 ? sizeof payload : 4096u)) return;
         for (unsigned i = 0; i < bytes; i++)
             payload[i] = b.le(1);
         if (count%8) payload[bytes++]=uint8_t(b.bits(count%8)<<(8-count%8));
@@ -1356,8 +1561,12 @@ void Session::datagram(const uint8_t *p, unsigned n) {
             openRequest();
         } else if (p[0] == 25 && n <= 2) {
             phase = Phase::Connecting;
-            uint8_t req = 11;
-            message(&req, 8);
+            // RakClient::SetPassword includes the terminator for nonempty passwords.
+            uint8_t req[1+sizeof joinPassword]={11};
+            unsigned size=*joinPassword ? strlen(joinPassword)+1 : 0;
+            memcpy(req+1,joinPassword,size);
+            memset(joinPassword,0,sizeof joinPassword);
+            message(req,8*(1+size));
         } else if (n <= 2)
             handle(p, n);
         return;
@@ -1383,9 +1592,10 @@ void Session::datagram(const uint8_t *p, unsigned n) {
         unsigned num = b.le(2), rel = b.bits(4);
         if (rel < 6 || rel > 10)
             return;
+        Delivery packet{uint16_t(num),0,uint8_t(rel),0};
         if (rel == 7 || rel >= 9) {
-            b.bits(5);
-            b.le(2);
+            packet.channel=uint8_t(b.bits(5));
+            packet.index=uint16_t(b.le(2));
         }
         bool split = b.bits(1);
         unsigned group=0,part=0,parts=0;
@@ -1415,14 +1625,59 @@ void Session::datagram(const uint8_t *p, unsigned n) {
             seen[slot] = num;
         }
         if (split) {
-            fragment(group,part,parts,p+offset,bytes);
+            fragment(packet,group,part,parts,p+offset,bytes);
             continue;
         }
-        if (p[offset]==207) footSync(p+offset,bytes,num);
-        else if (p[offset]==209 || p[offset]==210) motionSync(p+offset,bytes,num);
-        else if (p[offset]==200 || p[offset]==211) carSync(p+offset,bytes,num);
-        else if (p[offset]==206) bullet(p+offset,bytes,num);
-        else handle(p + offset, bytes);
+        deliver(packet,p+offset,bytes);
+    }
+}
+void Session::dispatch(uint16_t serial,const uint8_t* p,unsigned n) {
+    if (*p==207) footSync(p,n,serial);
+    else if (*p==209 || *p==210) motionSync(p,n,serial);
+    else if (*p==200 || *p==211) carSync(p,n,serial);
+    else if (*p==206) bullet(p,n,serial);
+    else handle(p,n);
+}
+void Session::deliver(Delivery packet,const uint8_t* p,unsigned n) {
+    const unsigned channel=packet.channel;
+    if (packet.reliability==7 || packet.reliability==10) {
+        auto& next=sequenced[channel];
+        if (uint16_t(packet.index-next)>=0x8000) return;
+        next=uint16_t(packet.index+1);
+    }
+    if (packet.reliability!=9) return dispatch(packet.serial,p,n);
+    // RakNet ordered streams have independent 16-bit indices. Only hold
+    // messages beyond a gap. Unrelated channels continue immediately.
+    auto& next=ordered[channel];
+    if (uint16_t(packet.index-next)>=0x8000) return;
+    if (packet.index!=next) {
+        Waiting* slot=nullptr;
+        for (auto& item:waiting) {
+            if (!item.size) slot=&item;
+            else if (item.packet.channel==channel && item.packet.index==packet.index) return;
+        }
+        if (!slot || n>sizeof backlog-backlogSize) return fail("ORDERED QUEUE FULL");
+        *slot={packet,uint16_t(backlogSize),uint16_t(n),now};
+        memcpy(backlog+backlogSize,p,n);
+        backlogSize+=n;
+        return;
+    }
+    ++next;
+    dispatch(packet.serial,p,n);
+    while (live() && backlogSize) {
+        Waiting* ready=nullptr;
+        for (auto& item:waiting) if (item.size && item.packet.channel==channel && item.packet.index==next) {
+            ready=&item;
+            break;
+        }
+        if (!ready) break;
+        ++next;
+        dispatch(ready->packet.serial,backlog+ready->offset,ready->size);
+        if (!live()) return;
+        backlogSize-=ready->size;
+        memmove(backlog+ready->offset,backlog+ready->offset+ready->size,backlogSize-ready->offset);
+        for (auto& item:waiting) if (item.offset>ready->offset) item.offset-=ready->size;
+        ready->size=0;
     }
 }
 // Ordinary on-foot firearms. Keep health in whole points like the SCM host.
@@ -1443,7 +1698,7 @@ static float shotDamage(unsigned weapon) {
 }
 static unsigned bodyPart(float z) { return z>.54f ? 9 : z<-.25f ? 7 : 3; }
 void Session::aim(bool aiming,bool firing,const float* eye,float yaw,float pitch,int clip,bool reload) {
-    if (phase!=Phase::Playing) return;
+    if (wasted || spectating || phase!=Phase::Playing) return;
     sight=aiming;
     trigger|=firing;
     if ((!aiming && !firing) || (!firing && now-aimSent<50)) return;
@@ -1529,7 +1784,7 @@ bool Session::switchSeat() {
 }
 bool Session::canBoard(unsigned number,unsigned place) {
     auto* v=vehicle(number);
-    if (!v || phase!=Phase::Playing || riding || !v->hp || place>v->passengers()) return false;
+    if (wasted || spectating || !v || phase!=Phase::Playing || riding || !v->hp || place>v->passengers()) return false;
     for (auto& r:peers) if (r.car==number && r.seat==place && r.health>0) return false;
     return true;
 }
@@ -1763,14 +2018,21 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
 void Session::die(unsigned killer,int weapon) {
     riding=seat=boarding=boardSeat=0;
     health=0;
-    died=now ? now : 1;
-    started=now;
-    phase=Phase::Selecting;
+    // Keep streaming the world and remote actors until the server approves
+    // a spawn. The class picker is a separate state, not the death screen.
+    started=died=now;
+    wasted=true;
+    awaitingRespawn=false;
+    moved=turned=throwing=trigger=sight=false;
+    action={};
+    armour=0;
+    gear={};
+    gearChanged=resetGear=true;
     uint8_t death[]={uint8_t(weapon),uint8_t(killer),uint8_t(killer>>8)};
     rpc(53,death,sizeof death);
 }
 void Session::shoot(int target,int weapon,const float* origin,const float* hit) {
-    if (phase!=Phase::Playing || !shotDamage(weapon) || (riding ? gear.at(4) : gear.selected)!=weapon) return;
+    if (wasted || spectating || phase!=Phase::Playing || !shotDamage(weapon) || (riding ? gear.at(4) : gear.selected)!=weapon) return;
     auto* victim=target<0 ? nullptr : findRemote(target);
     uint8_t data[41]={206,0,255,255};
     memcpy(data+4,origin,12);
@@ -1811,7 +2073,7 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     impact(r->id,id,weapon,amount,bodyPart(oz));
 }
 void Session::impact(int attacker,int target,int weapon,float amount,int part) {
-    if (phase!=Phase::Playing || !(amount>0 && amount<=200)) return;
+    if (wasted || spectating || phase!=Phase::Playing || !(amount>0 && amount<=200)) return;
     if (target!=int(id)) {
         if (attacker==int(id) && target>=0 && findRemote(target)) damage(false,target,amount,weapon,part);
         return;
@@ -1835,15 +2097,15 @@ void Session::impact(int attacker,int target,int weapon,float amount,int part) {
 }
 // PlayerFootSync (207), client-to-server layout. The wire has an actor
 // centre, WXYZ quaternion and velocity in units per 50 Hz simulation tick.
-void Session::onFoot(float x, float y, float z, float angle, float speed,unsigned animation,float travelOffset,Surf surf) {
-    if (riding || phase != Phase::Playing || now - sync < 50 || !std::isfinite(x + y + z + angle + speed + travelOffset))
+void Session::onFoot(float x, float y, float z, float angle, float speed,unsigned animation,float travelOffset,Surf surf,float climbRate,GaitKey gait) {
+    if (wasted || spectating || riding || phase != Phase::Playing || now - sync < 50 || !std::isfinite(x + y + z + angle + speed + travelOffset + climbRate))
         return;
     sync = now;
     uint8_t packet[69] = {207};
     const float position[] = {x, y, z + .9f};
     const float rotation[] = {cosf(-angle * .5f), 0, 0, sinf(-angle * .5f)};
     const float travel=angle+travelOffset;
-    const float velocity[] = {-sinf(travel) * speed / 50, cosf(travel) * speed / 50, 0};
+    const float velocity[] = {-sinf(travel) * speed / 50, cosf(travel) * speed / 50, climbRate/50};
     if (((animation>=1158 && animation<=1163) || animation==1069 || animation==1070) && speed>.01f) {
         int16_t axes[]={int16_t(lroundf(-128*sinf(travelOffset))),int16_t(lroundf(-128*cosf(travelOffset)))};
         memcpy(packet+1,axes,sizeof axes);
@@ -1859,9 +2121,10 @@ void Session::onFoot(float x, float y, float z, float angle, float speed,unsigne
     // SPECIAL_ACTION_DUCK and the standard on-foot key mask.
     bool duck=animation==1274 || animation==1216 || animation==1158 || animation==1159 || animation==1069 || animation==1070;
     packet[38]=uint8_t(action.special ? action.special : duck ? 1 : 0);
-    if (animation==1246) packet[5]|=8;
+    // Skaters can share a run and sprint clip. Keys follow the controller.
+    if (gait==GaitKey::Sprint) packet[5]|=8;
     if (animation==1197 || animation==1198) packet[5]|=32;
-    if (animation==1266 || animation==1216) packet[6]|=4;
+    if (gait==GaitKey::Walk || animation==1216) packet[6]|=4;
     trigger=false;
     packet[35] = health;
     packet[36] = armour;
@@ -1907,6 +2170,14 @@ void Session::update(uint32_t t) {
     }
     if (!live())
         return;
+    if (backlogSize) for (auto& item:waiting)
+        if (item.size && now-item.since>8000) return fail("ORDERED MESSAGE TIMEOUT");
+    if (releasePending) {
+        spawnPlayer();
+        if (!live()) return;
+    }
+    preview.positionTrack.sample(preview.eye,now);
+    preview.lookTrack.sample(preview.target,now);
     if (now - last > 10000 ||
         ((phase != Phase::Selecting && phase != Phase::Playing) && now - started > 10000)) {
         leave();
@@ -1932,9 +2203,27 @@ void Session::update(uint32_t t) {
         message(stats,sizeof stats*8,false);
         statsTime=now; sentDrunk=drunk; sentMoney=money;
     }
-    if (phase==Phase::Selecting && died && now-died>=3000 && now-sync>=200) {
-        if (!spectating) died=0;
-        accept();
+    if (phase==Phase::Selecting && spectating)
+        spectatorSync(preview.camera ? preview.eye : spawn);
+    if (phase==Phase::Playing && wasted && deathAge()>=3000) {
+        if (spectating) {
+            // Gun Game watches the killer and waits for secondary attack.
+            // Only the server can release the spectator and approve spawn.
+            if (now-started>=200) {
+                spectatorSync(preview.camera ? preview.eye : spawn,16);
+                started=now;
+            }
+        } else if (forceClass && !awaitingRespawn) {
+            forceClass=wasted=false;
+            preview={};
+            request();
+        } else if (!awaitingRespawn) {
+            awaitingRespawn=true;
+            started=now;
+            rpc(129);
+        } else if (now-started>10000) {
+            return fail("SPAWN TIMEOUT");
+        }
     }
     // Never replace the retransmission buffer of a pending spawn or chat.
     if (phase==Phase::Playing && subscribe && !length && !queued[0]) {

@@ -1,7 +1,7 @@
 #include <open.mp>
 new PlayerText3D:tag[MAX_PLAYERS];
 new sultan;
-const TestRows = 14;
+const TestRows = 19;
 new TestActions[][][] = {
     {"Dance", "/dance"},
     {"Wave", "/wave"},
@@ -17,6 +17,11 @@ new TestActions[][][] = {
     {"Jetpack", "/jetpack"},
     {"Clear action", "/clear"},
     {"Toggle label", "/hide"},
+    {"Parachute", "/chute"},
+    {"Rocket launcher", "/rpg"},
+    {"Heat seeker", "/heat"},
+    {"Flamethrower", "/flame"},
+    {"Satchel + remote", "/charge"},
     {"Army", "/skin"},
     {"CJ", "/reset"},
     {"300  LSPD", "/skin 300"},
@@ -99,7 +104,36 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     else if (!strcmp(cmdtext,"/smoke")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_SMOKE_CIGGY);
     else if (!strcmp(cmdtext,"/cuffs")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_CUFFED);
     else if (!strcmp(cmdtext,"/carry")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_CARRY);
-    else if (!strcmp(cmdtext,"/jetpack")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_USEJETPACK);
+    else if (!strcmp(cmdtext,"/rpg") || !strcmp(cmdtext,"/heat") ||
+             !strcmp(cmdtext,"/flame") || !strcmp(cmdtext,"/charge")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        SetPlayerSpecialAction(playerid,SPECIAL_ACTION_NONE);
+        ClearAnimations(playerid,SYNC_ALL);
+        new WEAPON:w = !strcmp(cmdtext,"/rpg") ? WEAPON_ROCKETLAUNCHER :
+            !strcmp(cmdtext,"/heat") ? WEAPON_HEATSEEKER :
+            !strcmp(cmdtext,"/flame") ? WEAPON_FLAMETHROWER : WEAPON_SATCHEL;
+        if (w==WEAPON_SATCHEL) {
+            GivePlayerWeapon(playerid,WEAPON_BOMB,1);
+            SendClientMessage(playerid,-1,"Throw a charge, switch to the detonator and fire.");
+        }
+        GivePlayerWeapon(playerid,w,w==WEAPON_FLAMETHROWER ? 500 : 10);
+        SetPlayerArmedWeapon(playerid,w);
+    }
+    else if (!strcmp(cmdtext,"/chute")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        SetPlayerSpecialAction(playerid,SPECIAL_ACTION_NONE);
+        ClearAnimations(playerid,SYNC_ALL);
+        GivePlayerWeapon(playerid,WEAPON_PARACHUTE,1);
+        SetPlayerArmedWeapon(playerid,WEAPON_PARACHUTE);
+        SetPlayerPos(playerid,2495.0,-1663.5,110.0);
+        SetPlayerFacingAngle(playerid,0.0);
+        SendClientMessage(playerid,-1,"In freefall press Jump or Fire to open. Steer left/right, pull back to brake.");
+    }
+    else if (!strcmp(cmdtext,"/jetpack")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        SetPlayerSpecialAction(playerid,SPECIAL_ACTION_USEJETPACK);
+        SendClientMessage(playerid,-1,"Jump to rise, sprint to descend, interact to drop.");
+    }
     else if (!strcmp(cmdtext,"/clear")) {
         SetPlayerSpecialAction(playerid,SPECIAL_ACTION_NONE);
         ClearAnimations(playerid,SYNC_ALL);
@@ -116,5 +150,20 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     if (!strcmp(cmdtext,"/beer") || !strcmp(cmdtext,"/wine") ||
         !strcmp(cmdtext,"/sprunk") || !strcmp(cmdtext,"/smoke"))
         SendClientMessage(playerid,0x74E8C4FF,"Close menu - Fire to use / Enter vehicle key to drop");
+    return 1;
+}
+
+public OnPlayerUpdate(playerid) {
+    static bool:ascending[MAX_PLAYERS];
+    static lastAnim[MAX_PLAYERS];
+    new Float:x,Float:y,Float:z;
+    GetPlayerVelocity(playerid,x,y,z);
+    new anim=GetPlayerAnimationIndex(playerid);
+    if (anim!=lastAnim[playerid] && anim>=958 && anim<=979)
+        printf("Parachute %d animation %d vertical %f",playerid,anim,z);
+    lastAnim[playerid]=anim;
+    new bool:rise=GetPlayerSpecialAction(playerid)==SPECIAL_ACTION_USEJETPACK && z>0.05;
+    if (rise && !ascending[playerid]) printf("Jetpack ascent %d velocity %f",playerid,z);
+    ascending[playerid]=rise;
     return 1;
 }

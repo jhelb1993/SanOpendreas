@@ -66,10 +66,29 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   replies. A connected datagram socket in `platform/{pc,vita}/udp.cpp`
   selects the peer. `platform/pc/multiplayer.cpp` handles shared editing,
   persistence and drawing through the HUD. F4 on Linux and Start then
-  Triangle on Vita pause gameplay. Check Server sends the first query,
-  retries at most twice at one-second intervals and refreshes five seconds
+  Triangle on Vita pause gameplay. The Internet tab in DirectoryPanel
+  reads api.open.mp/servers through platform/pc/directory.cpp on a background
+  thread (curl on Unix, HTTP:C on 3DS and SceHttp on Vita). It accepts up
+  to 2048 rows in a 512 KiB reply. A completed snapshot can be reused from
+  servers.json in the settings directory. Filtering and sorting use row
+  indices. Only a highlighted address receives an info query after 250 ms.
+  LAN broadcasts info queries on the configured port and 7777, and pins
+  loopback first. Favorites and 16 unique recent joins use F and H records.
+  History is updated on entering Playing. Direct Connect checks 127.0.0.1 first
+  using the last local port when selected, otherwise 7777. For a saved
+  LAN or remote endpoint the loopback check gets up to 350 ms before
+  querying the saved address. The initial check never changes the join
+  target. The info query retries twice at one-second intervals and refreshes five seconds
   after each valid reply. Join Game closes the query and starts a separate
-  legacy 4057 session on the same transport. `src/multiplayer/session.cpp`
+  legacy 4057 session on the same transport. The optional c query reads
+  up to 100 names and signed scores separately from the online roster.
+  server_browser.h keeps 32 unique IPv4 and port pairs. After the original
+  three config fields each favorite has one line starting with F, an IP
+  and a port. Only opted-in entries append a space and the cleartext
+  password. Session packet 11 appends a terminated password only for
+  protected joins. SAMPFUNCS 0B39 returns the address and numeric port,
+  0B3A the InitGame hostname at bit 395, using 16-byte SCM text labels.
+  `src/multiplayer/session.cpp`
   handles framing, session negotiation, class selection, spawn RPCs and
   outgoing on-foot snapshots. The shared client tracks 32 remote players
   using RPC 32, 163, 138, 153 and 166. Packet 207 updates position,
@@ -123,9 +142,21 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPC 15 controls local input. The server needs no custom RPCs.
   Packet 207 carries unarmed stance 1142 and punch IDs 1136–1138.
   Network avatars play the PED clips independently of hit reports.
-  For SA:MP walking, running and sprinting, derive the playback rate from
-  the PED cycle duration, root travel and actual speed. Preserve the local
-  gait phase across transitions. Explicit server clips retain their rate.
+  Story and YOLO use CJ's walk and run. SA:MP reads UsePlayerPedAnims
+  from InitGame bit 2 (one-based). Skin 0 and servers enabling the flag
+  use the player group. Otherwise the sixth field in data/peds.ide selects
+  the walkcycle in data/animgrp.dat. During pedestrian loading, resolve
+  walk, run, sprint and idle against the open.mp animation table and load
+  one unique clip per step from ped.ifp or skate.ifp. Missing clips fall
+  back to the player set. Packet 207 and SCM 0611/0613/061A use the actual
+  clip. Walk and sprint keys follow the motion even if two states share
+  a clip, as they do for skaters. Skins 300–311 use the SAMP.ide groups
+  embedded in the alias setup. The R5 alias overrides select fatman
+  for Big Bear (5), woman for Kendl (65) and man for Claude (299).
+  Ordinary cycles retain their authored rate and local phase during
+  gait changes. Releasing sprint into idle selects RUN_STOP or RUN_STOPR
+  by foot phase. Movement interrupts the stop. Duck and gun strides track
+  actual travel. Explicit server clips retain their rate.
   On foot, Story, YOLO and SA:MP share the upper-body gun overlay and
   27-tick firing stance after a tap. Ordinary aiming raises the weapon
   over 250 ms. A shot immediately reaches full pose weight. On release,
@@ -200,7 +231,35 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   control. Offline sway reads 052C. Online RPC 35 sets the level and
   packet 205 reports it with the balance from RPCs 18 and 20. Cuffs use an iterative wrist constraint. Cuffs
   and carry exclude skin 0. Prop placement and transition timing
-  still need original-client comparisons. Jetpack flight is separate.
+  still need original-client comparisons. On PC, Vita and 3DS, offline task 07A7
+  (also started by pickup 370) and online action 2 select the same
+  local flight controller. 0A0C checks the active player task.
+  The pedestrian step integrates thrust and drag, tests walls,
+  ceilings and floors, and keeps the pack above water. Packet 207
+  carries vertical velocity in game units per 1/50 second. The
+  jetball frames emit exhaust and the local audio mixer uses GENRL
+  loops 138/26 and 143/10. A second spatial emitter follows the nearest
+  other pack within 32 m. Player firing uses the current skill tier's
+  bAimWithArm flag from weapon.dat. Prefer a loaded Micro Uzi or
+  Tec-9, then a pistol or sawn-off shotgun. Restore the old weapon
+  unless a script changed the selection. Grounded, stationary players can
+  drop the pack. Offline, this creates model 370 with pickup type 5
+  and a short collection delay. Online pickups belong to the server.
+  CTaskSimpleJetPack::ProcessPed only reads player controls. Pedestrians
+  and officers use nominal thrust (80 percent of gravity) until grounded.
+  The task owns their pose and suspends their usual decisions. 062E
+  reports the live task until replacement, cancellation or death.
+  The PC, Vita and 3DS walking solver switches to freefall on an aircraft
+  bailout or a sustained drop. Weapon 46 enables deployment with jump or
+  fire. Offline bailouts supply it automatically. Online the server grants
+  it. Deployment slows the fall progressively, so a late opening can still
+  cause impact damage. Landing or entering water consumes the open chute.
+  The actor renderer uses parachute.ifp and generates the canopy and lines
+  from the opening phase and bank. On-foot sync carries the animation ID
+  and vertical speed for peers. SCM 0818 checks player movement or nearby
+  ped clearance and excludes swimming and vehicle seats. 0819 queries the
+  loaded collision column below the actor and returns zero clearance when
+  no ground is available.
   RPCs 36/58 manage 128 shared and player-specific 3D labels. Resolve
   player and vehicle offsets each frame, test distance and optional line
   of sight and draw multiline text with inline colours through the HUD.
@@ -225,9 +284,27 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPCs 14 and 66 set health and armour. Incoming bullets use the armour-first
   0851 host path. If a mode sends a lethal health correction within 1.2 s
   of a hit, RPC 53 attributes it to that shooter. A positive correction,
-  disconnect or spawn clears attribution. Death triggers a respawn request
-  after three seconds. Under RPC 124 spectator mode the request uses
-  secondary attack in packet 212 until the server releases the player.
+  disconnect or spawn clears attribution. RPC 55 adds server death notices.
+  The local death state retains the online scene and chat, clears seats and
+  equipment, stops gameplay sync, and plays PC_DOWN under a rising camera.
+  RPC 68 stages the next spawn separately from live position and skin changes.
+  After three seconds RPC 129 requests spawn approval. Denial, RPC 74 or
+  pressing jump during the hold returns to class selection. The client sends
+  RPC 52 on approval and reapplies the class inventory. Under RPC 124 the
+  spectator camera takes precedence and secondary attack in packet 212 asks
+  for release. Online death never charges an offline hospital fee.
+- The SA:MP scoreboard uses join/quit (137/138), name and colour
+  changes (11/72) and signed score plus ping pairs (155). Its roster
+  holds 1000 IDs independently of the streamed actor pool. Only the
+  scoreboard and stat queries request updates, at most once every two
+  seconds. Missing samples display a dash and return zero to scripts.
+  RPC 23 sends a confirmed player selection with source 0. Server
+  dialogs and TextDraw selection take priority over this local panel.
+  SAMPFUNCS 0B2A/0B65 read ping/score, 0BD5/0BD6 query and change
+  visibility. Stock 0109–010B still refer to the player's wallet.
+  For a two-client test, run multiplayer-test --spectated PORT first
+  against mp_pickups.pwn and enable PC_TEST_MP_SCORES alongside
+  PC_TEST_MP_PICKUPS for the Linux walk test.
 - SA:MP server UI uses RPC 61/62 for dialogs, 134/135/105 and 83 for
   TextDraws, 107/37 and 38/39 for normal and race checkpoints, and
   95/63/131 for pickups. These messages have their own online IDs and
@@ -235,7 +312,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   tools/omp_protocol.py generates the compressed string decoder from the
   local open.mp RakNet frequency table. The session reassembles two split
   RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
-  One dialog, 96 TextDraws and 128 pickups share the online HUD. Checkpoints
+  One dialog, 96 TextDraws and 128 pickups share the online HUD.
+  Styles 4 and 5 use TextSize as width and height in 640 by 448 units.
+  The shared PC, Vita and 3DS preview renderer resolves local TXD entries
+  and bakes static model thumbnails with rotation, zoom and vehicle colours.
+  It loads at most one new image per tick and retains up to 24 distinct
+  images of at most 128 by 128 pixels. Handheld map objects can also use
+  validated world.vw geometry and RGBA4 textures. Disconnect releases the
+  cache. Handheld staging includes the local LD_* dictionaries.
+  Checkpoints
   use the SCM radar projection. Pickup contact is edge-triggered and the
   server controls removal. The Linux SDL event handler keeps text input
   active through character keydowns. During dialog or TextDraw selection
@@ -373,6 +458,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   player over a car. Run PC_TEST_MP_SURF with multiplayer-test --surf PORT
   for two-client movement, fire and jump checks. PC_TEST_RULES with
   PC_TEST_SURF checks free contact and fixed SCM mounts separately.
+  Unix, Vita and 3DS compile the gameplay files listed in platform/pc/sources.mk.
+  The Unix and Vita world renderer and the 3DS draw loop call mp_fixed_view
+  before drawing and restore the gameplay view afterwards. RPCs 157, 158
+  and 162 set or restore the server camera. RPC 82 interpolates the eye
+  and look point independently. RPCs 124, 126 and 127 enable spectating
+  and select a player or vehicle. Normal and side views follow the target,
+  fixed mode holds the eye still, and missing targets retain the last view.
+  While watching, the client sends spectator sync (212) every 50 ms,
+  hides the local actor and gameplay HUD, and keeps chat and menus usable.
+  Leaving spectator mode goes through the spawn path (RPC 52). A release
+  (124 off) waits until the end of the receive batch so an accompanying
+  SpawnPlayer (129 with value 2) produces only one spawn acknowledgement.
   Driver sync carries WXYZ orientation and
   3D velocity. Remote vehicles interpolate heading, pitch and roll.
   Use local car handles 1..12 and streamed actor handles 1001 + player ID
@@ -397,11 +494,23 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Local armour RPC 66 uses the same host as 035F. Offline 09C7 switches
   resident models for unarmed locomotion. 07DE checks loaded ped models only.
   See the roadmap for the optional build tables.
+- The shared legacy receiver tracks 32 ordered and 32 sequenced channels
+  separately with 16-bit wraparound. Reliable ordered messages beyond a
+  gap share 64 slots and a 16 KiB byte pool. Duplicate indices are ignored.
+  A full queue or a gap lasting over eight seconds closes the session.
+  Split messages retain their original channel and index through assembly
+  (two groups, up to 16 parts and 4608 bytes per group). Outgoing reliable
+  messages use one current retry slot plus 16 older unacknowledged slots.
 - Chat uses RPC 101 for player text, 50 for commands and 93 for server
   messages. Player names from 137 persist across stream-out until 138.
   One pending line waits for the reliable packet slot. The HUD wraps
   up to twelve stored messages by measured glyph width. The newest six
   rows (four on 3DS) remain visible with the editor open or closed.
+  Chat and dialog input use Windows-1252 bytes on the wire. SDL UTF-8,
+  Vita IME and 3DS touch keys feed one shared code point converter.
+  The HUD resolves Western European accents through font1 rows 6-8.
+  Inline {RRGGBB} tags become colour changes at visible character offsets
+  before wrapping. New rows inherit the last active colour.
   The shared font loader measures
   visible ink from font1 for menu alignment, edit cursors and chat.
   SDL uses T or F6. Select opens the nonblocking Vita IME or the 3DS
@@ -530,6 +639,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   manager prioritizes 32 virtual voices across 14 output channels. SDL
   mixes 48 kHz stereo float samples, using linear interpolation, original
   loop points, playback rates, gain, panning and a final output clamp.
+  `platform/pc/sdl_output.h` opens SDL output for the intro and gameplay.
+  On Linux i686 with PulseAudio headers, failed automatic SDL device
+  selection can fall back to a dynamically loaded libpulse-simple.so.0.
+  An SDL worker feeds stereo float PCM from the intro queue or game
+  callback. The worker releases the channel lock before blocking writes
+  and joins before sample storage is freed. SDL_AUDIODRIVER overrides
+  bypass this fallback.
   The mixer callback never allocates or reads files. A device lock guards
   channel updates. During network play mp_tick services the same audio
   manager once per frame after peer updates, including chat and dialog
@@ -542,8 +658,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   PC_TEST_AUDIO=1 build/linux/pc_walk_test game. SDL_AUDIODRIVER=disk
   and SDL_DISKAUDIOFILE=/tmp/online.raw capture 48 kHz stereo float PCM.
   Vehicle events include gear sweeps, horn (H), pursuit sirens, skidding,
-  doors, engine start, impacts and fire. Distance travelled drives surface
-  footsteps. Landings, swings, contact, player pain and weather use the
+  doors, engine start, impacts and fire. Surface footsteps fire when the
+  active gait crosses 1/15 and 17/30 of its cycle. Landings, swings, contact, player pain and weather use the
   same event tables. The SDL port has no streaming music or dialogue yet.
 - The SDL HUD in `platform/pc/hud.cpp` loads font1 from models/fonts.txd
   and decodes one of the 144 radar TXDs in gta3.img per loading step.
@@ -568,7 +684,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   layers and rain streaks. This does not implement framebuffer bloom.
   SA:MP InitGame reads the unaligned time and weather after marker mode.
   RPCs 29, 30, 94 and 152 set player time, clock progression, world hour
-  and weather. Save the offline clock and weather during class selection
+  and weather. RPC 30 also controls clock visibility. RPC 133 sets the
+  local wanted readout (0–6) for the HUD and SCM queries 01C0/010F.
+  Only the server changes this online value. Offline crime and dispatch
+  stay suspended. RPC 111 and offline SCM 02A3 select the same letterbox
+  pass, hiding the game HUD but keeping server UI and chat accessible.
+  Test with PC_TEST_MP_PICKUPS and mp_pickups.pwn via /tests.
+  Save the offline clock and weather during class selection
   and restore them on leave. Use PC_TEST_MP_WEATHER with the vehicle
   fixture to check the six presets in the /tests menu.
   The shared rules for 01EB/03DE scale traffic and pedestrian budgets.
@@ -694,17 +816,45 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the fallen civilian's coordinates. The shared temporary pickup pool uses
   60 Hz timestamps. After 45 ticks a living player within 1.25 m can
   collect cash through 0214, 0109 and 0215. Unclaimed cash expires after
-  45 seconds. OpenGL draws a rotating bundle without a new texture.
+  45 seconds. Permanent 02E1 pickups persist until collected or removed.
+  Desktop, Vita and 3DS stream pickup objects such as money (1212), health
+  (1240) and armour (1242) through the map renderer without adding collisions.
+  Weapons use the equipment mesh pool. The 3DS staging list also includes
+  the default.ide weapon models in pickup_meshes.inc. Online type 1 is
+  display-only. Only the server grants online rewards.
+  Offline 0213 and 032B items use the shared pickup pool. Walking over an
+  eligible item restores health or armour, removes one wanted star, grants
+  money or gives the weapon with explicit or default ammunition. Street
+  types 2 and 15 can regenerate after the player moves away. The desktop
+  host detaches 03DC radar markers on collection, expiry or 0215 removal.
+  Shop, mine and special pickup behaviour remains incomplete.
 - Desktop WASD input applies the selected walk, run or sprint speed on
   the first movement tick. Turning while moving still uses pedmove::turn.
   The idle-to-run and idle-to-sprint animation transitions take 50 ms.
-- PCDRIVE sets the six-star cap via 01F0. The SCM host accumulates chaos
-  for actual melee damage (5 for a civilian hit, 25 for a civilian
-  knockout and 45 for an officer hit before the script multiplier). Stars start at 50, 180, 550, 1200, 2400 and
-  4600 points. A newly earned first star starts a 15-second grace period
-  before decay. Outside an 18 m police radius, one point then fades per
-  second. Direct SCM wanted level overrides bypass the grace period.
-  01C0 reads the live level and 010F gates patrol dispatch.
+- Offline Linux, Vita and 3DS use pc_street for gunshot reactions and
+  crime reports. CEventGunShot checks a 45 m radius. A silenced pistol
+  requires a forward view and line of sight. Civilian witnesses break
+  conversations and flee. Hostile gang members can engage the shooter.
+  Direct aim checks use the crosshair target every eight simulation ticks.
+  Script orders, seated actors and ongoing fights take priority.
+  Before the AI step, the player vehicle sweeps its body spheres against
+  standing or crouched actors, including stationary shooters. Collision
+  proofs and the 0851 damage path apply to hit-and-run injuries.
+- PCDRIVE sets the six-star cap via 01F0. The host keeps 16 CWanted
+  reports keyed by crime type and victim. Unwitnessed reports mature
+  after 500 ms. Suppress repeats for ten seconds. Police within 14 m
+  react immediately, extending to 30 m for wrecks and 60 m for explosions.
+  An assault adds 5 points, a gunshot injury 30 and an officer assault 45.
+  Gang victims count at one third before rounding. 03C7 scales new reports.
+  Stars start at 50, 180, 550, 1200, 2400 and 4600 points. Outside an
+  18 m police radius, one point fades per second. Default and desert
+  weather regions double this rate, except above one star in a cruiser
+  or aircraft. 010D and 0110 reset pending reports. 010E only raises
+  the level. 01C0 reads the live level and 010F gates patrol dispatch.
+- 099E controls a single ambient officer on the pedestrian graph.
+  Select an off-camera path node 23–44 m away outside no-cop zones.
+  The officer joins a pursuit in place and counts against its budget.
+  01F7 and 03BF suppress pursuit. Online sessions use server actors.
 - Desktop policing shares the LAPD officer (280) and cruiser (596)
   models across ten patrol slots with SCM handles 17–26 for officers.
   The [CWanted pursuit limits](https://github.com/gta-reversed/gta-reversed/blob/master/source/game_sa/Wanted.cpp#L90-L126)
@@ -724,6 +874,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   target for 0.75 s on foot or 2 s at the driver door. 0741, 0110 and
   00BA handle arrest, clearing stars and the three-second BUSTED banner.
   Desktop and DS share restart coordinates in game/police_stations.h.
+- CRunningScript::DoDeathArrestCheck runs before the mission thread wakes.
+  With a declared active mission flag and 0111 enabled, death or arrest
+  cancels a pending scene wait and returns to the outermost GOSUB caller.
+  The VM clears the flag and records the result for 0112. A thread without
+  a return address cannot unwind.
 - Desktop death handling in platform/pc/scm_vehicle.cpp starts PCDEATH
   on zero health (including 0970). It checks 0118, clears wanted status
   via 0110 and posts WASTED via 00BA. During the three-second hold,
@@ -978,7 +1133,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - Linux, Vita and 3DS share offline firearms in `platform/pc/weapons.cpp`.
   The vehicle loading job prepares one original DFF/TXD and animation pair
   per step. Skip the gunflash atomic and attach the body to bone 24.
-  The 3DS staging script includes 14 weapon models and nine IFP blocks.
+  The 3DS staging script includes the firing set, pickup meshes and anim.img.
   Walk updates run the magazine, aim and reload timers at 60 Hz. Shots
   test map geometry, actors and car spheres in distance order. PCMELEE
   passes a nonzero armour flag for gunfire to 0851. The damage log records
@@ -995,6 +1150,24 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The sniper sight moves to the firing origin and narrows the projection
   by 3x. The minigun uses GENRL stereo samples 11 and 12 with a short
   release timer.
+- Linux, Vita and 3DS share heavy weapons in platform/pc/heavy.cpp.
+  Reuse pickup meshes for 35–37 and 39–40. The 60 Hz simulation has 48
+  slots for projectiles and short-lived effects. At most 32 are charges.
+  Rockets sweep collision segments against the map, ped spheres and
+  vehicle bodies. Type 36 acquires a visible car within 55 metres and
+  steers towards its centre. Type 37 checks a short cone and line of sight
+  for each damage pulse. Fire and explosion proof flags are checked at
+  contact before passing armour absorption to 0851.
+  Granting 39 also equips slot 12 with a detonator. Planted charges store
+  an offset relative to vehicle heading. Weapon 40 and 09D9 trigger the
+  player's charges. Explosions enter the SCM 0356 history for 400 ms.
+  The PC host renders 020C, 0565 and 0948 with one shared blast radius,
+  respecting the silent variant. 06AB hides held models on the player,
+  street pedestrians and officers while preserving weapon selection.
+  In multiplayer, sync 207 supplies fire and weapon and 203 supplies aim.
+  Each peer predicts projectiles locally. RPC 115 reports damage and the
+  driver or local shooter reports vehicle health. Divergent collision,
+  streaming or lost fire events can produce different results on peers.
 - 02D6 and 02E0 read per-character shot flags across all simulation
   steps of a frame. 02D6 checks the shooter's XY position and can draw
   four ground markers through drawAreaCorner. The desktop host draws up
@@ -1551,7 +1724,9 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   updates. Deleting or releasing either handle clears the rig before reuse.
   0158 and 0159 use a staged fixed eye for mode 15 and approximate other
   modes with a chase offset. 0944 places the eye in front of a character.
-  0A25 sets local XY offsets relative to the target or CJ. Binding a rig
+  On Unix, Vita and 3DS, 0A25 sets the vertical and horizontal orbit angles
+  in radians. The DS fallback sets local XY offsets relative to the target
+  or CJ. Binding a rig
   replaces move and track and retains zoom. Style 1 blends for 500 ms by default,
   other styles cut immediately. Fixed up-vector offsets, exact SA mode
   selection, roll conventions, easing and transition timing need verification.

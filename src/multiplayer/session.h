@@ -59,6 +59,7 @@ struct Action {
     bool loop{},lockX{},lockY{},freeze{};
 };
 const char* animationName(unsigned index);
+enum class GaitKey { None, Walk, Sprint };
 struct Surf {
     unsigned vehicle{};
     float offset[3]{};
@@ -100,14 +101,32 @@ class Session {
     uint32_t sync{}, last{}, started{}, ping{}, sent{}, now{};
     uint16_t port{}, number{}, pending{}, cookie{};
     unsigned length{}, attempts{};
-    bool spectating{};
+    void spawnPlayer();
+    Spawn spawnInfo{};
+    bool awaitingRespawn{}, forceClass{}, wasted{}, releasePending{};
+    struct Delivery {
+        uint16_t serial{}, index{};
+        uint8_t reliability{}, channel{};
+    };
+    struct Waiting {
+        Delivery packet{};
+        uint16_t offset{}, size{};
+        uint32_t since{};
+    } waiting[64]{};
+    uint8_t backlog[16384]{};
+    unsigned backlogSize{};
+    uint16_t ordered[32]{}, sequenced[32]{};
+    void deliver(Delivery,const uint8_t*,unsigned);
+    void dispatch(uint16_t,const uint8_t*,unsigned);
     struct Fragments {
+        Delivery packet{};
         uint32_t started{};
         unsigned id{},parts{},used{},received{};
         uint16_t length[16]{};
-        uint8_t data[4608]{};
+        uint8_t data[10016]{};
     } fragments[2];
-    void fragment(unsigned id,unsigned part,unsigned parts,const uint8_t*,unsigned);
+    void fragment(Delivery,unsigned id,unsigned part,unsigned parts,const uint8_t*,unsigned);
+    char joinPassword[33]{};
     uint8_t retry[256]{};
     uint16_t seen[128]{};
     bool received[128]{};
@@ -131,6 +150,11 @@ class Session {
     void bullet(const uint8_t*,unsigned,uint16_t);
     void die(unsigned killer,int weapon);
     char names[1000][25]{};
+    uint32_t lastScores{};
+    bool requestedScores{};
+    // RPC 155 carries ten bytes per connected player. Keep the decode
+    // buffer out of the handheld thread stack.
+    uint8_t rpcPayload[10000]{};
     uint16_t localSkills[11]{};
     // For remote players track only exceptions for the four
     // twin-capable weapons, even when the player is outside stream range.
@@ -178,7 +202,11 @@ class Session {
     struct Label {
         int id=-1;
         float x{},y{},w{},h{},right{},bottom{};
-        unsigned colour{},box{},flags{},style{},shadow{};
+        unsigned colour{},box{},flags{},style{},shadow{},background{};
+        unsigned model{};
+        float rotation[3]{},zoom{1};
+        int primary{-1},secondary{-1};
+        bool image() const { return style==4 || style==5; }
         bool selectable{};
         char text[801]{};
     } labels[96];
@@ -202,21 +230,38 @@ class Session {
     };
     Projectile shots[16]{};
     bool projectiles{},subscribe{},controllable=true;
+    struct DeathNotice { char text[86]{}; uint32_t time{}; };
+    DeathNotice deaths[5]{};
+    bool spectating{};
+    bool dead() const { return wasted; }
+    uint32_t deathAge() const { return wasted ? now-died : 0; }
+    bool choosingClass() const { return forceClass; }
+    void changeClassOnDeath() { if (wasted && !awaitingRespawn) forceClass=true; }
+    struct Spectator {
+        unsigned rpc{},target{},mode{},revision{};
+    } watch;
+    void spectatorSync(const Spawn& eye,unsigned keys=0);
     Phase phase = Phase::Idle;
     const char *error = "";
     Spawn spawn{};
     // OnPlayerRequestClass can stage the preview away from the actual spawn.
     struct ClassView {
         Spawn actor{},eye{},target{};
+        struct Track {
+            Spawn from{},to{};
+            uint32_t start{},duration{};
+            void sample(Spawn& p,uint32_t now);
+        } positionTrack,lookTrack;
         bool position{},heading{},camera{},look{};
     } preview;
     unsigned index{}, classes{}, id{};
     static constexpr int MaxCars=12;
     Vehicle cars[MaxCars]{};
-    bool manualEngineLights{};
+    bool manualEngineLights{}, usePlayerPedAnims{};
     struct WorldSettings {
         int hour=-1, minute=0, weather=-1;
-        bool ticking=false, timeChanged=false;
+        bool ticking=false, timeChanged=false, widescreen=false;
+        uint8_t wanted=0;
     } world;
     void reportDamage(const VehicleDamage& damage);
     unsigned riding{},seat{},boarding{},boardSeat{};
@@ -231,18 +276,34 @@ class Session {
     void exitCar();
     void drive(const Spawn&,const float* velocity,int hp,int steering,int keys);
     void impact(int attacker,int target,int type,float amount,int part=3);
-    void attack() { trigger=true; }
-    void releaseGrenade() { throwing=true; throwTime=now; trigger=true; }
+    void attack() { if (!wasted && !spectating) trigger=true; }
+    void releaseGrenade() { if (wasted || spectating) return; throwing=true; throwTime=now; trigger=true; }
     scm::Inventory gear{};
     bool gearChanged{}, resetGear{}, respawned{};
     int lastAttacker=-1, lastWeapon=255;
     uint32_t hitTime{};
-    const char* nickname(unsigned who) const { return who<1000 ? names[who] : ""; }
+    struct Score {
+        int32_t points{};
+        uint32_t pingMs{},rgb=0xffffff;
+        bool known{},npc{};
+    } scores[1000]{};
+    const char* nickname(unsigned who) const {
+        if (who>=1000) return "";
+        return who==id && !names[who][0] ? config.nick : names[who];
+    }
+    void requestScores();
+    void clickPlayer(unsigned who);
     void aim(bool aiming,bool firing,const float* eye,float yaw,float pitch,int clip,bool reload);
     void shoot(int target,int weapon,const float* origin,const float* hit);
     void (*applyHit)(int& hp,int& shield,int amount)=nullptr;
     bool moved{}, turned{};
-    struct Line { char text[165]{}; unsigned color{}; };
+    struct Line {
+        char text[176]{};
+        unsigned color{};
+        // One change per eight-byte {RRGGBB} tag, indexed in visible bytes.
+        struct Change { unsigned rgb; uint8_t offset; } changes[22]{};
+        unsigned count{};
+    };
     static constexpr unsigned History=12;
     Line history[History]{};
     unsigned lines{};
@@ -251,9 +312,11 @@ class Session {
     int health = 100, armour = 0;
     static constexpr unsigned MaxRemote=32;
     Remote peers[MaxRemote]{};
-    void join(const Config &, uint32_t);
+    char serverName[65]{};
+    void join(const Config &, uint32_t, const char* password="");
     void update(uint32_t);
-    void onFoot(float x, float y, float z, float angle, float speed,unsigned animation=0,float travelOffset=0,Surf surf={});
+    void onFoot(float x, float y, float z, float angle, float speed,unsigned animation=0,float travelOffset=0,Surf surf={},float climbRate=0,
+                GaitKey gait=GaitKey::None);
     void datagram(const uint8_t *, unsigned);
     void select(int);
     void accept();
