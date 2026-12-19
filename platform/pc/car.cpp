@@ -6,6 +6,7 @@
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/police.h"
+#include "platform/pc/police_chase.h"
 #include "platform/pc/pedestrians.h"
 #include "platform/pc/car.h"
 #include "platform/pc/tyre_effects.h"
@@ -34,7 +35,7 @@ void lightClock(int hour,float dt) {
 }
 bool flashPhase() { return blink<.25f; }
 bool Car::signal() const {
-    return health && (siren || (!occupied && mission==2 && pc_police::driver(int(this-cars)+1)));
+    return health && (siren || (!occupied && pc_police::pursuitMission(mission) && pc_police::driver(int(this-cars)+1)));
 }
 bool Car::headlights() const {
     return health && !pc_scm::rules().vehicleBlackout &&
@@ -72,13 +73,18 @@ bool settle(Car& c) {
     float z=(heights[0]+heights[1]+heights[2]+heights[3])*.25f+model.rideHeight;
     if (fabsf(z-c.z)>.48f) return false;
     c.vertical=c.pitchRate=c.rollRate=0;
-    c.contacts=15;
+    c.contacts=model.bike() ? 5 : 15;
     c.groundZ=z-model.rideHeight;
     c.supported=false;
     const auto& spring=model.handling.suspension;
     for (float& t:c.travel) t=spring[4]+(spring[3]-spring[4])*.25/spring[0];
     c.pitch=atan2f(heights[0]+heights[1]-heights[2]-heights[3],2*model.wheelbase);
     c.roll=atan2f(heights[0]+heights[2]-heights[1]-heights[3],3.64f);
+    if (model.bike()) {
+        c.roll=0;
+        c.pitch=atan2f(heights[0]-heights[2],model.wheelbase);
+        c.coast=0;
+    }
     c.z=z;
     return true;
 }
@@ -142,12 +148,14 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit) {
     Car* target=nullptr;
     const auto& a=modelFor(c.type).body;
     for (auto& b:cars) {
-        if (!b.exists || b.noCollision || &b==&ignore || fabsf(c.z-b.z)>6 ||
-            fabsf(c.x-b.x)>7 || fabsf(c.y-b.y)>7) continue;
-        if (mp_playing() && (mp_game::ghostCars() || mp_game::coupled(int(&ignore-cars),int(&b-cars)))) continue;
+        if (!b.exists || b.noCollision || &b==&ignore) continue;
         const auto& other=modelFor(b.type).body;
+        const float reach=a.bound_radius+other.bound_radius;
+        const Vec separation=origin(b)-origin(c);
+        if (separation.dot(separation)>reach*reach) continue;
+        if (mp_playing() && (mp_game::ghostCars() || mp_game::coupled(int(&ignore-cars),int(&b-cars)))) continue;
         Frame fa(c),fb(b);
-        Vec centres[32];
+        Vec centres[DFF_MAX_BODY_SPHERES];
         for (unsigned j=0;j<other.count;j++) {
             const auto& t=other.spheres[j];
             centres[j]=origin(b)+fb.rotate(t.x,t.y,t.z);
@@ -232,14 +240,56 @@ void explode(Car& c) {
     if (magnitude(c)>.1f) c.coast=60;
 }
 
-void stepDamage() {
+// Snapshot the still-attached mesh once, including its current hinge angle.
+void removePart(Car& c,unsigned bit,bool debris) {
+    if (c.missing&bit) return;
+    if (debris) detachPart(c,bit);
+    c.missing|=bit;
+    c.damaged|=bit;
+    for (int i=0;i<6;i++) if (Doors[i]==bit) {
+        c.doors[i]=0;
+        c.freeDoors&=~(1u<<i);
+    }
+}
+
+// CDamageManager::ProgressDoorDamage includes bonnet and boot.
+// A broken latch stays loose even if the hinge swings back to zero.
+static void hitHinge(Car& c,int i,bool severe) {
+    const unsigned part=Doors[i];
+    if (c.missing&part) return;
+    if (!(c.damaged&part)) {
+        setDoor(c,i,0);
+        c.damaged|=part;
+    } else if (severe) {
+        if (!(c.freeDoors&(1u<<i))) {
+            c.freeDoors|=1u<<i;
+            setDoor(c,i,fmaxf(.35f,c.doors[i]));
+        } else {
+            // One chance in eight per subsequent hard hit. Keep the
+            // damage sequence independent of population and traffic RNG.
+            static uint32_t seed=1;
+            seed=1664525u*seed+1013904223u;
+            if (!(seed>>29)) removePart(c,part,true);
+        }
+    }
+}
+
+void stepDamageVisuals() {
     stepDebris();
     for (auto& c:cars) if (c.exists) {
         if (c.freeDoors) for (int i=0;i<6;i++) if (c.freeDoors&(1u<<i)) {
             float tilt=i<2 ? -.15f : (i&1 ? -1.f : 1.f)*sinf(c.roll);
             float delta=(tilt+(i ? -c.speed : c.speed)/50.f)*.08f;
-            setDoor(c,i,c.doors[i]+fmaxf(-.035f,fminf(.035f,delta)));
+            float angle=c.doors[i]+fmaxf(-.035f,fminf(.035f,delta));
+            if (c.damaged&Doors[i]) c.doors[i]=fmaxf(0,fminf(1,angle));
+            else setDoor(c,i,angle);
         }
+    }
+}
+
+void stepDamage() {
+    stepDamageVisuals();
+    for (auto& c:cars) if (c.exists) {
         if (c.wreckTicks) { --c.wreckTicks; continue; }
         // CAutomobile::VehicleDamage, four health points per 50 Hz tick.
         // Preserve the final point until the existing fire countdown expires.
@@ -259,6 +309,35 @@ void stepDamage() {
     }
 }
 
+// CBike::DamageKnockOffRider. Solver impulses are in kg m/s, while
+// damage intensity uses a 50 Hz velocity. Defer dismount until both
+// contact impulses have been applied. Only the local driver owns exits.
+static void riderHit(Car& c,Vec normal,float deltaSpeed) {
+    const bool local=c.occupied && c.stage==Stage::Free && &c==&current();
+    if (mp_playing() && (!local || mp_game::passenger())) return;
+    const Frame frame(c);
+    const float up=normal.dot(frame.up);
+    const bool sanchez=modelFor(c.type).ide.id==468;
+    const float longitudinal=normal.dot(frame.forward);
+    const float forward=fabsf(longitudinal)*(c.upZ()<0 ? 5.f : .6f)*(sanchez ? .65f : 1.f);
+    const float other=fabsf(normal.dot(frame.right))*.45f+fmaxf(0,up)*.05f*(sanchez ? .75f : 1.f)
+                      -fminf(0,up)*1.5f;
+    if (!mp_playing() && deltaSpeed*16.f*(forward+other)>75.f) {
+        for (int seat=-1;seat<=0;seat++) {
+            const int actor=pc_ped::occupant(int(&c-cars)+1,seat);
+            auto* p=actor ? pc_ped::scriptActor(actor) : nullptr;
+            if (!p || p->stayOnBike || !p->health) continue;
+            pc_ped::dismount(actor);
+            p->bikeFall=true;
+            p->launch={vx(c)*.65f+normal.x*2,vy(c)*.65f+normal.y*2,2.5f,true};
+        }
+    }
+    const float skill=pc_scm::bikeSkill();
+    const float weight=forward*(longitudinal>0 ? 1-.6f*skill : 1.f)+other;
+    if (local && !pc_scm::rules().stayOnBike && deltaSpeed*12.f*(1-.5f*skill)*weight>75.f)
+        c.knockOffSpeed=fmaxf(magnitude(c),fminf(12,deltaSpeed*.5f));
+}
+
 // CAutomobile::VehicleDamage. Convert the solver impulse to the game's
 // 50 Hz units. Handling data already includes the 2000 / mass factor.
 static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const Car* source) {
@@ -276,6 +355,7 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
     c.playerDamage=player;
     // Let the existing engine fire timer handle a fatal collision.
     c.health=loss>=c.health ? 1 : c.health-loss;
+    if (modelFor(c.type).bike()) return; // no car panels or doors
     if (!visual) return;
     const Frame frame(c);
     const float front=direction.dot(frame.forward),side=direction.dot(frame.right);
@@ -297,14 +377,14 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
     const unsigned bumper=front>0 ? Front : Rear;
     if (fabsf(front)>=fabsf(side)) {
         if (intensity>h.mass*.35f && (c.damaged&bumper) && !(c.missing&bumper)) {
-            detachPart(c,bumper);
-            c.missing|=bumper;
+            removePart(c,bumper,true);
         }
         c.damaged|=bumper;
         dent(bumper,14);
         if (intensity>h.mass*.2f) {
             c.brokenLights|=front>0 ? (local.dot(frame.right)<0 ? 1 : 4) : 64;
-            c.damaged|=front>0 ? Hood|Glass : Trunk;
+            if (front>0) c.damaged|=Glass;
+            hitHinge(c,front>0 ? 0 : 1,intensity>h.mass*.35f);
             dent(front>0 ? Hood : Trunk,6);
             float lateral=local.dot(frame.right);
             if (fabsf(lateral)>.5f)
@@ -315,17 +395,9 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
         if (intensity>h.mass*.35f && !(c.rules&scm::EntityRules::ProtectTyres))
             c.burst|=1u<<((side<0 ? 0 : 2)+(forward ? 0 : 1));
         if (!c.access.canDamageDoors()) return;
-        unsigned door=side<0 ? (forward ? LeftFront : LeftRear) : (forward ? RightFront : RightRear);
-        if (intensity>h.mass*.35f && (c.damaged&door) && !(c.missing&door)) {
-            detachPart(c,door);
-            c.missing|=door;
-            for (int i=2;i<6;i++) if (Doors[i]==door) {
-                c.doors[i]=0;
-                c.freeDoors&=~(1u<<i);
-            }
-        }
-        c.damaged|=door;
-        dent(door,7);
+        const int index=(forward ? 2 : 4)+(side>=0);
+        hitHinge(c,index,intensity>h.mass*.35f);
+        dent(Doors[index],7);
     }
     if (loss>=230 || c.health<300) c.damaged|=Glass;
 
@@ -369,6 +441,8 @@ bool contact(const Car& next,Car& c) {
         impact(c,n,point,push,c,b);
         impact(*b,n*(-1),point,push,*b,&c);
     }
+    if (modelFor(c.type).bike()) riderHit(c,n*(-1),push*aScale/modelFor(c.type).handling.mass);
+    if (modelFor(b->type).bike()) riderHit(*b,n,push*bScale/modelFor(b->type).handling.mass);
     applyImpulse(c,aArm,n*(-push*aScale));
     applyImpulse(*b,bArm,n*(push*bScale));
     friction(c,aArm,n,push,b,bArm);
@@ -517,9 +591,12 @@ void advancePose(Car& c,float dt) {
 
 void integrate(Car& car,float grip) {
     // Bound the travel of the outermost spheres during a fast fall or spin.
-    float movement=magnitude(car)+fabsf(car.vertical)+
-        3*(fabsf(car.yawRate)+fabsf(car.pitchRate)+fabsf(car.rollRate));
-    int steps=int(fminf(16,1+movement*Step/.28f));
+    const auto& model=modelFor(car.type);
+    const auto& com=model.handling.com;
+    const float reach=model.body.bound_radius+fabsf(float(com[0]))+fabsf(float(com[1]))+fabsf(float(com[2])+car.balanceZ);
+    const float movement=magnitude(car)+fabsf(car.vertical)+
+        reach*(fabsf(car.yawRate)+fabsf(car.pitchRate)+fabsf(car.rollRate));
+    const int steps=int(fminf(32,1+movement*Step/.28f));
     float dt=Step/steps;
     car.supported=false;
     for (int i=0;i<steps;i++) {
@@ -548,7 +625,9 @@ float driveAcceleration(Car& c,const Model& model,int gas,float v) {
     while (c.gear<h.gears && v>model.gears[c.gear].up && (c.gear || gas>0)) ++c.gear;
     while (c.gear>0 && v<model.gears[c.gear].down && (c.gear>1 || gas<0)) --c.gear;
     const auto& g=model.gears[c.gear];
-    float thrust=g.accel*gas*Step;
+    // A shift clears the handling cheat and skips inertia for this tick.
+    const bool nitro=c.boosting && old==c.gear;
+    float thrust=g.accel*gas*Step*(nitro ? 2.f : 1.f);
     const int driven=h.drive=='4' ? 15 : h.drive=='F' ? 3 : 12;
     if (!(c.contacts&driven)) {
         // TRANSMISSION_FREE_ACCELERATION, with a 50 Hz reference tick.
@@ -561,7 +640,7 @@ float driveAcceleration(Car& c,const Model& model,int gas,float v) {
     float offset=h.max_vel*50/(3*h.gears);
     float ratio=c.gear==0 ? (offset-v)/(offset-g.down) :
                 c.gear==1 ? (offset+v)/(offset+g.up) : (v-g.down)/(g.up-g.down);
-    float response=fmaxf(.1f,fminf(1,1-(ratio-c.engineRatio)*h.engine_inertia));
+    float response=fmaxf(.1f,fminf(1,1-(ratio-c.engineRatio)*h.engine_inertia*(nitro ? .5f : 1.f)));
     c.engineRatio=ratio;
     c.power+=.15f*(response-c.power);
     return thrust*c.power;
@@ -582,6 +661,8 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
     const Frame frame(c);
     const float axis=frame.up.z;
     const float forward=c.speed*cosf(c.pitch)+c.vertical*sinf(c.pitch);
+    const bool hydraulic=(c.mods.hydraulics() || (h.handling_flags&0x20000)) && fabsf(forward)<7.5f;
+    const float springScale=hydraulic && (h.handling_flags&0x10000) ? 1.5f : 1.f;
     float support[4]{};
     float bottom=0;
     unsigned stops=0;
@@ -630,7 +711,7 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
         // CAutomobile::ProcessCarWheelPair uses twice the axle bias.
         // Dampers affect chassis velocity, not the tyre adhesion multiplier.
         wheels[i]={normal,point-origin(c)-frame.centre,point,fminf(2,8*force)};
-        support[i]=force*40*Step*h.mass;
+        support[i]=force*40*Step*h.mass*springScale*(c.heavy ? .75f : 1.f);
     }
     // An extended spring is not a reason to stop integrating gravity.
     // Keep crossing short gaps, but guard missing COL and submerged roads.
@@ -650,7 +731,8 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
         applyImpulse(c,wheels[i].arm,wheels[i].normal*support[i]);
     // CPhysical::ApplySpringDampening. Sample all dampers before applying
     // their impulses so left and right wheels see the same chassis motion.
-    const float damping=fminf(.25f,spring[1]*50*Step);
+    const float level=hydraulic ? fminf(.1f,spring[1]) : spring[1];
+    const float damping=fminf(.25f,level*50*Step*(c.heavy ? 2.f : 1.f));
     float damper[4]{};
     for (int i=0;i<4;i++) if (support[i]>0) {
         auto& w=wheels[i];
@@ -773,7 +855,8 @@ void drive(uint32_t held) {
     const int contacts=(c.contacts&1)+((c.contacts>>1)&1)+((c.contacts>>2)&1)+(c.contacts>>3);
     const float share=contacts ? 1.f/contacts : 0;
     const bool scripted=pc_scm::rules().controls.brakeCar;
-    const bool hand=(held&SA_INPUT_JUMP) && !(h.handling_flags&0x40);
+    const bool hand=(held&SA_INPUT_JUMP) && !(h.handling_flags&0x10);
+    const bool lockRear=hand && !(h.handling_flags&0x40);
     const Frame frame(c);
     const Vec motion{vx(c),vy(c),c.vertical};
     const float forward=motion.dot(frame.forward),right=motion.dot(frame.right);
@@ -787,16 +870,14 @@ void drive(uint32_t held) {
     c.rawSteer+=(steer-c.rawSteer)*(50*Step/5);
     if (!steer && fabsf(c.rawSteer)<.005f) c.rawSteer=0;
     float lock=h.steering_lock*.017453293f;
+    c.steerRear(h.handling_flags,hand,lock*c.rawSteer*fabsf(c.rawSteer),50*Step);
     const bool counter=c.rawSteer*right<0 && fabsf(right)>2.5f;
     if (forward>.5f && (c.contacts&5) && !hand && !counter)
         lock=fminf(lock,asinf(fminf(1,tyreGrip(1,0)*h.traction_mult*40/(forward*forward))));
     c.steer=lock*c.rawSteer*fabsf(c.rawSteer);
-    float thrust=running ? driveAcceleration(c,model,gas,forward) : 0;
-    if (gas>0 && (held&SA_INPUT_PRIMARY) && !(held&SA_INPUT_DOWN) &&
-        c.mods.fitted[8] && c.mods.boost(false)) {
-        thrust*=2;
-        c.boosting=true;
-    }
+    c.boosting=gas>0 && (held&SA_INPUT_PRIMARY) && !(held&SA_INPUT_DOWN) &&
+               c.mods.fitted[8] && c.mods.boost(false);
+    const float thrust=running ? driveAcceleration(c,model,gas,forward) : 0;
     const float brake=braking ? h.brake_decel*2500*Step : 0;
     Vec delta{},turn{};
     const Vec rightAxis{cosf(c.heading),sinf(c.heading),0};
@@ -805,7 +886,10 @@ void drive(uint32_t held) {
         const Vec omega=rightAxis*c.pitchRate+forwardAxis*c.rollRate+Vec{0,0,c.yawRate};
         turn=airControl(c,frame,omega,held,steer,hand);
     }
-    const float sinAngle=sinf(c.steer),cosAngle=cosf(c.steer);
+    const float frontAngle=c.wheelAngle(h.handling_flags,true);
+    const float rearAngle=c.wheelAngle(h.handling_flags,false);
+    const float sinAngle[]={sinf(frontAngle),sinf(rearAngle)};
+    const float cosAngle[]={cosf(frontAngle),cosf(rearAngle)};
     const float inertia=h.turn_mass/h.mass;
     for (int i=0;i<4;i++) {
         const bool front=i<2,driven=h.drive=='4' || h.drive==(front ? 'F' : 'R');
@@ -816,7 +900,7 @@ void drive(uint32_t held) {
             c.locked&=~bit;
             c.sliding&=~bit;
             c.spinning&=~bit;
-            rotateWheel(c,i,(!front && hand) || braking,driven,gas,0,radius);
+            rotateWheel(c,i,(!front && lockRear) || braking,driven,gas,0,radius);
             continue;
         }
         // CAutomobile::ProcessCarWheelPair projects the forward vector
@@ -827,25 +911,32 @@ void drive(uint32_t held) {
         if (length<.0001f) continue;
         f=f*(1/length);
         Vec r=f.cross(wheel.normal);
-        const Vec alongAxis=front ? f*cosAngle-r*sinAngle : f;
-        const Vec acrossAxis=front ? r*cosAngle+f*sinAngle : r;
+        const int axle=i/2;
+        const Vec alongAxis=f*cosAngle[axle]-r*sinAngle[axle];
+        const Vec acrossAxis=r*cosAngle[axle]+f*sinAngle[axle];
         const Vec velocity=velocityAt(c,wheel.arm);
         const float along=velocity.dot(alongAxis),across=velocity.dot(acrossAxis);
         const float bias=front ? h.traction_bias : 1-h.traction_bias;
         float grip=tyreGrip(c.surface[i],weather::g.wetRoads,h.handling_flags)*h.traction_mult*2.5f*Step*
                    (2*bias)*wheel.load*(flat ? .5f : 1.f);
-        if (!front && driven && !hand) grip*=burnout ? 0.f : c.tyreTemperature;
+        if (!front && driven && !lockRear) {
+            if (burnout) grip=0;
+            else if (!c.mods.fitted[8] && !(h.handling_flags&0x80000)) grip*=c.tyreTemperature;
+        }
         const bool wasSkidding=(c.sliding|c.locked)&bit;
         if (wasSkidding) grip*=h.traction_loss;
         if ((c.spinning&bit) && gas) grip*=.8f;
         float stop=brake*2*(front ? h.brake_bias : 1-h.brake_bias);
-        if (!front && hand) stop=100;
+        if (!front && lockRear) stop=100;
         if (!front && driven && burnout) stop=0;
         const bool wheelBraking=stop!=0;
         const bool powered=driven && thrust && !wheelBraking;
         // Wheel friction is a per-frame impulse in ProcessWheel. Scale the
         // 30 Hz reference (APP_MAX_FPS) to our fixed 60 Hz tick to avoid excessive drag.
-        if (!gas && !stop) stop=.9f*50*30*Step/h.mass;
+        if (!gas && !stop) {
+            const float friction=h.mass<500 ? .1f : model.ide.id==441 ? .2f : 1.f;
+            stop=friction*.9f*50*30*Step/h.mass;
+        }
         const bool locked=stop>grip && fabsf(along)>.25f;
         float longitudinal=powered ? thrust : -along*share;
         float side=-across*share;
@@ -899,7 +990,7 @@ void drive(uint32_t held) {
     c.yawRate=(c.yawRate+dw)*.99f;
     // Suppress sub-0.1 degree/s yaw from uneven COL normals only when
     // all four intact tyres are rolling straight without slipping.
-    if (!c.steer && c.contacts==15 && !c.burst && !c.sliding && !c.locked &&
+    if (!c.steer && !c.rearSteer && c.contacts==15 && !c.burst && !c.sliding && !c.locked &&
         fabsf(c.yawRate)<.00174533f) c.yawRate=0;
     c.pitchRate=(c.pitchRate+dp)*.99f;
     c.rollRate=(c.rollRate+db)*.99f;
@@ -935,17 +1026,27 @@ void specialStep(Car& c,uint32_t held) {
         if (c.contacts) {
             float grip=c.flatCount() ? .55f : 1.f;
             float accel=limit(m.gears[1].accel,4,14);
-            float push=brake ? 0 : gas*(gas*c.speed<0 ? 12 : accel);
-            c.speed=towards(c.speed+Step*push,0,Step*((brake ? 14 : .45f)+accel*speed*speed/(top*top)));
+            const bool stoppie=tilt<0 && (brake || throttle<0) && c.speed>0;
+            float push=brake || stoppie ? 0 : gas*(gas*c.speed<0 ? 12 : accel);
+            c.brakeLights=brake || throttle*c.speed<0;
+            c.speed=towards(c.speed+Step*push,0,Step*((stoppie ? 7 : brake ? 14 : .45f)+accel*speed*speed/(top*top)));
             c.speed=fmaxf(-4,c.speed);
             yaw=c.steer*c.speed*grip/(m.wheelbase+speed*speed*.075f);
             float lean=limit(h[4],25,65)*.017453293f;
-            roll=limit(atanf(c.speed*yaw/9.81f),-lean,lean);
-            if (speed>3 && tilt>0 && gas>0) pitch=limit(h[10],15,55)*.017453293f;
-            if (speed>3 && tilt<0 && (brake || throttle<0)) pitch=limit(h[11],-50,-15)*.017453293f;
+            // Positive yaw turns left, but positive roll tilts the up
+            // vector to the right. A raised front wheel cannot steer.
+            if (!(c.contacts&1)) yaw*=.2f;
+            roll=limit(-atanf(c.speed*yaw/9.81f),-lean,lean);
+            if (c.speed>3 && tilt>0 && gas>0 && !brake) pitch=limit(h[10],15,55)*.017453293f;
+            if (c.speed>3 && stoppie) pitch=limit(h[11],-50,-15)*.017453293f;
             follow(c.lateral,0,grip*(brake ? 3 : 14));
         } else pitch=c.pitch+tilt*.18f;
-        c.spin+=c.speed*Step/fmaxf(.2f,m.ide.wheel_front*.5f);
+        if (!c.occupied && c.coast) {
+            roll=c.roll<0 ? -1.34f : 1.34f;
+            c.speed=towards(c.speed,0,Step*6);
+            c.lateral=towards(c.lateral,0,Step*6);
+        }
+        c.spin=remainderf(c.spin+c.speed*Step/fmaxf(.2f,m.ide.wheel_front*.5f),6.2831853f);
     } else if (m.boat()) {
         if (wet && c.z<waterZ+.85f) {
             float plane=limit(speed*speed*h[3]*.00006f,0,.45f);
@@ -988,6 +1089,7 @@ void specialStep(Car& c,uint32_t held) {
     follow(c.pitchRate,(pitch-c.pitch)*5,10);
     follow(c.rollRate,(roll-c.roll)*6,12);
     follow(c.yawRate,yaw,7);
+    const float priorPitch=c.pitch;
     c.pitch+=Step*c.pitchRate;
     c.roll+=Step*c.rollRate;
     c.heading=remainderf(c.heading+Step*c.yawRate,6.2831853f);
@@ -995,18 +1097,47 @@ void specialStep(Car& c,uint32_t held) {
     c.vertical+=Step*(gravity-9.81f*(mp_game::gravityScale()-1.f));
     float a[]={c.x,c.y,c.z},b[]={c.x+Step*vx(c),c.y+Step*vy(c),c.z+Step*c.vertical};
     col::Hit hit;
+    if (m.bike() && !c.noCollision) {
+        // Test the leading wheel against walls, then the proposed body
+        // against other vehicles using the same impulse solver as cars.
+        const float d=m.wheel[c.speed<0 ? 2 : 0][1]*cosf(c.pitch);
+        float nose[]={b[0]-sinf(c.heading)*d,b[1]+cosf(c.heading)*d,b[2]};
+        if (col::castSegment(a,nose,hit) && hit.nz<.45f) {
+            Vec n{hit.nx,hit.ny,hit.nz};
+            float closing=-(vx(c)*n.x+vy(c)*n.y+c.vertical*n.z);
+            if (closing>0) {
+                if (&c==&current()) riderHit(c,n,closing);
+                if (&c==&current() && closing>3)
+                    impact(c,n*(-1),{hit.x,hit.y,hit.z},closing*m.handling.mass,c,nullptr);
+                c.speed+=1.1f*closing*(n.y*cosf(c.heading)-n.x*sinf(c.heading));
+                c.lateral+=1.1f*closing*(n.x*cosf(c.heading)+n.y*sinf(c.heading));
+                return;
+            }
+        }
+        if (&c==&current()) {
+            auto next=c;
+            next.x=b[0]; next.y=b[1]; next.z=b[2];
+            if (contact(next,c)) return;
+        }
+    }
     if (!c.noCollision && col::castSegment(a,b,hit)) {
         c.speed*=-.15f;
         c.lateral=0;
         c.vertical=0;
         return;
     }
+    const bool planted=c.contacts!=0;
     c.contacts=0;
     c.supported=wet && fabsf(b[2]-waterZ)<.7f;
-    const float clearance=m.boat() ? .32f : m.rideHeight;
+    // Lift the chassis about the supporting wheel during a stunt.
+    const float lift=m.bike() ? -m.wheel[c.pitch>0 ? 2 : 0][1]*sinf(c.pitch) : 0;
+    const float clearance=m.boat() ? .32f : m.rideHeight+lift;
     // An idle rotor holds altitude even when the streamed spawn is a
     // few centimetres above the skids. Settle onto the pad at rest only.
-    const float tolerance=m.rotor() && !throttle && speed<.5f && fabsf(c.vertical)<.25f ? .16f : .01f;
+    // Lowering a raised axle also lowers the model origin. Keep the
+    // pivot wheel planted without snapping across an actual ledge.
+    const float descent=m.bike() && planted ? fmaxf(0,-m.wheel[priorPitch>0 ? 2 : 0][1]*sinf(priorPitch)-lift) : 0;
+    const float tolerance=m.rotor() && !throttle && speed<.5f && fabsf(c.vertical)<.25f ? .16f : .01f+descent;
     if (!c.noCollision && col::groundAt(b[0],b[1],c.z+.25f,b[2]-clearance-tolerance-.02f,hit) &&
         hit.nz>.45f && b[2]<=hit.z+clearance+tolerance && c.vertical<=0) {
         b[2]=hit.z+clearance;
@@ -1019,7 +1150,7 @@ void specialStep(Car& c,uint32_t held) {
         // Probe both patches on slopes and ledges. A wheelie still lifts
         // the front contact even when the ground is within spring travel.
         for (int i:{0,2}) {
-            float d=(i ? -.5f : .5f)*m.wheelbase;
+            float d=m.wheel[i][1]*cosf(c.pitch);
             float x=b[0]-sinf(c.heading)*d, y=b[1]+cosf(c.heading)*d;
             col::Hit wheel;
             if (!col::groundAt(x,y,b[2],b[2]-clearance-.28f,wheel))
@@ -1119,6 +1250,11 @@ void freeMotion(Car& car) {
 }
 
 void coastStep(Car& car) {
+    if (modelFor(car.type).bike()) {
+        specialStep(car,0);
+        if (car.coast && !--car.coast && (!car.contacts || magnitude(car)>.2f)) car.coast=1;
+        return;
+    }
     WheelContact wheels[4]{};
     if (hypotf(car.x-player::g.x,car.y-player::g.y)<10 && suspension(car,modelFor(car.type),wheels)) {
         softGroundResistance(car,weather::g.wetRoads);
@@ -1378,6 +1514,29 @@ bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
     return true;
 }
 
+bool releaseRider(Car& car) {
+    const float speed=car.knockOffSpeed;
+    car.knockOffSpeed=0;
+    if (!speed || !car.occupied || car.stage!=Stage::Free) return false;
+    int side=car.roll<0 ? -1 : 1;
+    Landing at{};
+    if (!clearDoor(car,side,at)) {
+        side=-side;
+        if (!clearDoor(car,side,at)) at={car.x,car.y,car.groundZ};
+    }
+    if (mp_playing()) {
+        mp_game::drive(vx(car),vy(car),0,0);
+        mp_game::leaveCar();
+    }
+    car.occupied=false;
+    car.coast=70;
+    car.rollRate=side*2.f;
+    pc_actor_tick(side<0 ? PC_ROLLOUT_L : PC_ROLLOUT_R,0);
+    pc_walk_rollout(at.x,at.y,at.z,speed,0,44);
+    pc_scm::sampleStunt(false);
+    return true;
+}
+
 void begin(Stage stage,int motion) {
     if ((stage==Stage::Open || stage==Stage::Leave || stage==Stage::JumpOut) && !modelFor(current().type).bike() && !modelFor(current().type).boat()) pc_audio::event(current(),aeveh::EV_DOOR_OPEN);
     if (current().stage==Stage::Shut || current().stage==Stage::Close)
@@ -1446,7 +1605,7 @@ bool leave(bool immediate,bool manual=false) {
         if (side!=preferred && c.doorSeat && modelFor(c.type).bus()) break;
         if (!clearDoor(c,side,landing,c.doorSeat)) continue;
         c.side=side;
-        c.speed=c.steer=c.lateral=c.yawRate=c.power=0;
+        c.speed=c.steer=c.rearSteer=c.lateral=c.yawRate=c.power=0;
         c.vertical=c.pitchRate=c.rollRate=0;
         c.coast=0;
         // The standing door animation would put the actor below the road
@@ -1539,10 +1698,21 @@ void boardStep() {
     if (t<1) return;
     switch (c.stage) {
     case Stage::Open:
-        if (c.traffic && !c.doorSeat) {
+        if (!mp_playing() && !c.doorSeat && (c.traffic || pc_ped::occupant(selected+1,-1))) {
+            // Recheck the seat after opening. A mission may have changed
+            // the driver's protection during the approach.
+            if (!pc_ped::pullDriver(selected,landing.x,landing.y,landing.z,c.heading)) {
+                cancelBoard();
+                break;
+            }
             c.traffic=false;
-            if (!mp_playing()) pc_street::report(pc_street::Crime::Theft,-1-selected);
-            pc_ped::pullDriver(selected,landing.x,landing.y,landing.z,c.heading);
+            pc_street::report(pc_street::Crime::Theft,-1-selected);
+            for (int seat=0;seat<model.passengers();seat++) {
+                int actor=pc_ped::occupant(selected+1,seat);
+                const auto* passenger=actor ? pc_ped::lookup(actor) : nullptr;
+                if (passenger && !(passenger->rules&(scm::EntityRules::StayWhenJacked|scm::EntityRules::NeverLeave)))
+                    pc_ped::leaveSeat(actor);
+            }
             begin(Stage::Pull,PC_PULL);
             break;
         }
@@ -1550,6 +1720,10 @@ void boardStep() {
         break;
     case Stage::Pull: begin(Stage::Enter,PC_ENTER_L); break;
     case Stage::Enter:
+        if (!mp_playing() && !c.doorSeat && pc_ped::occupant(selected+1,-1)) {
+            cancelBoard();
+            break;
+        }
         if (!direct) { begin(Stage::Shut,left ? PC_SHUT_L : PC_SHUT_R); break; }
         c.entryDoor()=0;
         [[fallthrough]];
@@ -1624,7 +1798,10 @@ static bool approach(const pc_car::Car& c,int side,pc_car::Approach& path,int pl
     using namespace pc_car;
     const auto& p=player::g;
     path={};
-    path.side=place ? modelFor(c.type).doorSide(place) : c.traffic ? -1 : side;
+    const int handle=int(&c-cars)+1;
+    const bool occupied=!mp_playing() && !place && (c.traffic || pc_ped::occupant(handle,-1));
+    if (occupied && (modelFor(c.type).specialized() || !pc_ped::canTakeDriverSeat(handle))) return false;
+    path.side=place ? modelFor(c.type).doorSide(place) : occupied ? -1 : side;
     bool around=side!=path.side;
     path.count=around ? 3 : 1;
     if (!clearDoor(c,path.side,path.points[path.count-1],place)) return false;
@@ -1714,7 +1891,7 @@ static int nearDoor(pc_car::Approach& chosen) {
     for (int i=0;i<Capacity;i++) {
         const auto& car=cars[i];
         if (!car.exists || !car.health || !car.access.canEnter(true) || magnitude(car)>1.5f || fabsf(p.z-car.z)>1.6f) continue;
-        if (!mp_playing() && (pc_police::driver(i+1) || (!car.traffic && pc_ped::reserved(i+1,-1)))) continue;
+        if (!mp_playing() && !pc_ped::canTakeDriverSeat(i+1)) continue;
         float lateral=(p.x-car.x)*cosf(car.heading)+(p.y-car.y)*sinf(car.heading);
         int side=lateral<0 ? -1 : 1;
         float x,y;
@@ -1811,9 +1988,10 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                 int seat=slot<0 ? -1 : mp_game::freeSeat(slot,input->aim);
                 if (seat>=0) {
                     auto& target=cars[slot];
-                    const bool reachable=(cosf(target.roll)*cosf(target.pitch)>.65f &&
+                    const bool reachable=((target.upZ()>.65f || modelFor(target.type).bike()) &&
                         (!seat || modelFor(target.type).boat() || approach(target,route.side,route,seat)));
                     if (reachable && mp_game::startBoard(slot,seat)) {
+                        if (!seat && modelFor(target.type).bike()) target.roll=target.rollRate=0;
                         selected=slot;
                         orbit=accumulator=0;
                         view->pitch=.23f;
@@ -1865,6 +2043,11 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             if (!passenger && !col::nearPending()) {
                 if (modelFor(c.type).specialized()) specialStep(c,held);
                 else drive(held);
+                if (c.knockOffSpeed && releaseRider(c)) {
+                    accumulator=0;
+                    pc_walk_camera(view,turn,look,dt);
+                    return;
+                }
                 unsigned hit=mp_game::constrain(c.x,c.y);
                 if (hit) {
                     float x=hit&1 ? 0 : vx(c),y=hit&2 ? 0 : vy(c);
@@ -1899,6 +2082,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         pc_audio::update(*view,0);
         return;
     }
+    pc_police::stream(view->world);
     pc_ped::streamScripts(view->world);
     mp_game::stepScripts(dt);
     pc_actions allowed=*input;
@@ -1917,7 +2101,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     if (input->interact && !player::isDown() && !player::inAir() && !player::isClimbing() && current().stage==Stage::Free) {
         if (current().occupied) {
             if (leave(false,true)) { view->yaw=-current().heading; view->pitch=.18f; }
-        } else if (int i=nearDoor(route); i>=0 && cosf(cars[i].roll)*cosf(cars[i].pitch)>.65f && settle(cars[i])) {
+        } else if (int i=nearDoor(route); i>=0 && (cars[i].upZ()>.65f || modelFor(cars[i].type).bike()) && settle(cars[i])) {
             selected=i;
             landing=route.points[route.count-1];
             current().side=route.side;
@@ -1926,7 +2110,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             target.speed=target.steer=target.lateral=target.yawRate=target.power=0;
             target.coast=0;
             target.balanceZ=target.balanceTicks=0;
-            target.engineRatio=target.rawSteer=0;
+            target.engineRatio=target.rawSteer=target.rearSteer=0;
             target.gear=1;
             target.sliding=target.spinning=target.locked=0;
             for (float& angle:target.wheelSpin) angle=target.spin;
@@ -1967,6 +2151,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                 forcedTrafficTrails();
                 tyres::tick(view->low_end);
             }
+            if (car.knockOffSpeed && releaseRider(car)) walkDt=accumulator-Step;
             if (view->draw_peds) pc_ped::tick(view->low_end);
             accumulator-=Step;
         }

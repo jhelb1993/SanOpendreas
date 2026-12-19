@@ -72,7 +72,17 @@ struct Car {
         return health>0 && !mods.engineBroken &&
                (ignition==Ignition::On || (ignition==Ignition::Auto && (occupied || traffic || remoteDriver)));
     }
-    float engineRatio,rawSteer;
+    float engineRatio,rawSteer,rearSteer;
+    // CAutomobile::ProcessControlInputs, before speed limiting the front axle.
+    void steerRear(unsigned flags,bool hand,float angle,float ticks) {
+        if (!(flags&0x40)) rearSteer=0;
+        else if (hand) rearSteer+=(-angle-rearSteer)*(1-powf(.1f,ticks));
+        else rearSteer*=powf(.9f,ticks);
+    }
+    float wheelAngle(unsigned flags,bool front) const {
+        if (flags&0x20) return front ? 0.f : -steer;
+        return front ? steer : rearSteer;
+    }
     float tyreTemperature=1;
     uint8_t sliding,spinning,locked;
     float wheelSpin[4],wheelRate[4];
@@ -91,6 +101,7 @@ struct Car {
     int gear=1;
     uint8_t surface[4];
     unsigned coast;
+    float knockOffSpeed{}; // Deferred until the vehicle contact solver finishes.
     int mission,style;
     float cruise;
     float aiTraction=1;
@@ -147,6 +158,8 @@ void repair(Car& car);
 void setDoor(Car& car,int index,float ratio);
 void detachPart(const Car& car,unsigned bit);
 void stepDebris();
+void stepDamageVisuals();
+void removePart(Car& car,unsigned bit,bool debris);
 bool burning(const Car& car);
 void lightClock(int hour,float dt);
 bool flashPhase();

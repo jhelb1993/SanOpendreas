@@ -3274,7 +3274,8 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
             v->steering=steering;
             v->landingGear=gearDown;
             v->thrustOrTrainSpeed=auxiliary;
-            v->remoteBrake=(keys&(32|128))!=0;
+            v->remoteHandbrake=(keys&128)!=0;
+            v->remoteBrake=(keys&32)!=0 || v->remoteHandbrake;
             v->remoteBoost=(keys&12)==12 && !weapon;
             v->siren=siren;
             v->sirenDirty=true;

@@ -1,9 +1,11 @@
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
 #include "game/world.h"
+#include "game/zones.h"
 #include "platform/pc/scm.h"
 #include "game/scm_vm.h"
 #include "platform/pc/police.h"
+#include "platform/pc/police_chase.h"
 #include "platform/pc/radar.h"
 #include "game/arrest.h"
 #include "game/dispatch.h"
@@ -17,21 +19,38 @@ bool ready,detained;
 Patrol patrols[Capacity];
 static veh::Dispatch delay;
 static int retry;
+static bool withdrawing;
+static unsigned bikeTicks;
+static bool onBikes;
+bool bikeShift() {
+    auto& p=player::g;
+    return onBikes && pc_scm::rules().copsOnBikes && p.wantedLevel<3 &&
+           zones::cityAt(p.x,p.y,p.z)!=0;
+}
 
 int Patrol::actor() const { return Officer+int(this-patrols); }
 int driver(int car) {
-    if (car>0) for (auto& patrol:patrols) if (patrol.unit==car) return patrol.actor();
+    if (car>0) for (auto& patrol:patrols) if (patrol.unit==car && !patrol.passenger) return patrol.actor();
+    return 0;
+}
+int partner(int car,int seat) {
+    if (car>0) for (auto& patrol:patrols) if (patrol.unit==car && patrol.passenger==seat+1) return patrol.actor();
     return 0;
 }
 float Patrol::distance() const { return hypotf(cop.x-player::g.x,cop.y-player::g.y); }
 
+int Patrol::skin() const {
+    int slot=pc_ped::cachedSkin(cop.model);
+    return slot<0 ? Skin : slot;
+}
+
 void Patrol::motion(pc_ped::Motion m) {
-    pc_ped::animate(Skin,m,pose,cop.motion!=m || !pose.duration);
+    pc_ped::animate(skin(),m,pose,cop.motion!=m || !pose.duration);
     cop.motion=m;
 }
 
 void Patrol::dismiss() {
-    if (unit) {
+    if (unit && !passenger) {
         auto& c=pc_car::cars[unit-1];
         c.mission=0;
         c.traffic=false;
@@ -55,11 +74,98 @@ bool Patrol::clear(float x,float y,float z) const {
     return !col::castSegment(a,b,h);
 }
 
-void standDown() {
-    for (auto& patrol:patrols) if (patrol.cop.model) patrol.dismiss();
-    delay={}; retry=0; detained=false;
+// CWanted::NumOfHelisRequired. Aircraft have independent response clocks
+// and use the same vehicle pool, damage, engine audio and weapon traces.
+struct Flight {
+    int handle,cooldown,age;
+    float angle;
+    pc_ped::State gunner;
+    pc_car::Car* aircraft() const {
+        if (!handle) return nullptr;
+        auto& c=pc_car::cars[handle-1];
+        return c.exists && c.type==Heli && !c.occupied ? &c : nullptr;
+    }
+};
+static Flight air[2];
+int flights() { return int(air[0].aircraft()!=nullptr)+int(air[1].aircraft()!=nullptr); }
+static void airSupport(bool pursue) {
+    using namespace pc_car;
+    const auto& p=player::g;
+    int count=pursue && !world::area() && pc_scm::rules().pursuitHeli(p.wantedLevel) &&
+        !pc_pop::noCops(p.x,p.y) ? (p.wantedLevel==3 ? 1 : 2) : 0;
+    for (int i=0;i<2;++i) {
+        auto& f=air[i];
+        auto* c=f.aircraft();
+        bool required=i<count;
+        if (!c) {
+            if (f.handle) { f={}; f.cooldown=60*15; }
+            if (!required) { f.age=0; continue; }
+            if (f.cooldown) { --f.cooldown; continue; }
+            if (++f.age<int(veh::Dispatch::Air)+i*360 || !available(Heli)) continue;
+            f.age-=60;
+            int slot=pc_car::Capacity-1;
+            while (slot>0 && (cars[slot].exists || slot==selected)) --slot;
+            if (!slot) continue;
+            for (int j=0;j<12;++j) {
+                float a=(j+i*6)*.52359878f;
+                float x=p.x+115*cosf(a),y=p.y+115*sinf(a),z=p.z+42+i*12;
+                if (!offCamera(x,y,z,12)) continue;
+                resetDamage(slot);
+                c=&cars[slot];
+                *c={}; c->type=Heli; c->exists=c->remoteDriver=true;
+                c->x=x; c->y=y; c->z=z; c->heading=atan2f(x-p.x,p.y-y);
+                f.handle=slot+1; f.age=0; f.angle=a;
+                f.gunner.car=f.handle;
+                f.gunner.weapons.give(31,1000);
+                break;
+            }
+            continue;
+        }
+        ++f.age;
+        float dx=c->x-p.x,dy=c->y-p.y,r=hypotf(dx,dy);
+        c->spin=fmodf(c->spin+.52f,6.2831853f);
+        if (!c->health || world::area() || r>250 || (!required && r>100 && offCamera(c->x,c->y,c->z,12))) {
+            *c={}; f={}; f.cooldown=15*60;
+            continue;
+        }
+        if (!required) {
+            c->x+=dx/fmaxf(1,r)*.45f; c->y+=dy/fmaxf(1,r)*.45f; c->z+=.12f;
+            if (c->z>p.z+120) { *c={}; f={}; }
+            continue;
+        }
+        f.angle+=i ? -.004f : .004f;
+        float x=p.x+cosf(f.angle)*32,y=p.y+sinf(f.angle)*32;
+        if (current().occupied) { x+=vx(current()); y+=vy(current()); }
+        float u=x-c->x,v=y-c->y,dist=hypotf(u,v);
+        float k=fminf(.025f,.75f/fmaxf(1,dist));
+        float a[]={c->x,c->y,c->z},b[]={c->x+u*k*15,c->y+v*k*15,c->z};
+        col::Hit obstacle;
+        if (col::castSegment(a,b,obstacle)) c->z+=.2f;
+        else {
+            c->x+=u*k; c->y+=v*k;
+            c->z+=fmaxf(-.1f,fminf(.15f,(p.z+26+i*12-c->z)*.02f));
+        }
+        c->heading=atan2f(dx,-dy);
+        c->speed=dist*k*60;
+        // Short bursts with a break between passes. The shared trace rejects
+        // covered targets and respects SCM damage immunity.
+        if (f.age>240 && f.age%360<54 && r<48 && p.wantedLevel>=4) {
+            auto& s=f.gunner;
+            s.x=c->x; s.y=c->y; s.z=c->z-1;
+            pc_weapons::shootAt(s,0,current().occupied ? -selected-1 : 1,p.x,p.y,p.z+(current().occupied ? 0.f : .85f),true);
+        }
+    }
 }
-void reset() { standDown(); ready=false; }
+
+void standDown() {
+    for (auto& f:air) {
+        if (auto* c=f.aircraft()) *c={};
+        f={};
+    }
+    for (auto& patrol:patrols) if (patrol.cop.model) patrol.dismiss();
+    delay={}; retry=0; detained=false; withdrawing=false;
+}
+void reset() { standDown(); ready=false; bikeTicks=0; onBikes=false; }
 bool nearby() {
     for (const auto& patrol:patrols)
         if (patrol.cop.model && patrol.cop.health && patrol.distance()<18 &&
@@ -80,10 +186,15 @@ int create(float x,float y,float z) {
 void Patrol::leave() {
     if (!unit) return;
     auto& c=pc_car::cars[unit-1];
-    for (int side=-1;side<=1;side+=2) {
-        float x=c.x+side*1.65f*cosf(c.heading),y=c.y+side*1.65f*sinf(c.heading),z=c.z;
+    for (int attempt=0;attempt<2;++attempt) {
+        int side=(passenger%2 ? 1 : -1)*(attempt ? -1 : 1);
+        float offset=passenger>=2 ? -1.6f : 0;
+        float width=c.type==Bike ? .95f : c.type==Rhino ? 2.5f : 1.65f;
+        float x=c.x+side*width*cosf(c.heading)-offset*sinf(c.heading);
+        float y=c.y+side*width*sinf(c.heading)+offset*cosf(c.heading),z=c.z;
         if (!floorAt(x,y,z) || !clear(x,y,z)) continue;
-        c.traffic=false; c.mission=0; c.speed=0;
+        if (!passenger) { c.traffic=false; c.mission=0; c.speed=0; }
+        passenger=0;
         unit=0;
         cop.x=x; cop.y=y; cop.z=z;
         motion(pc_ped::Idle);
@@ -102,7 +213,7 @@ void Patrol::hurt(int hp) {
 void draw(const unsigned char light[3]) {
     for (auto& patrol:patrols) if (patrol.cop.model && !patrol.unit &&
         world::visibleInArea(patrol.cop.area,world::area()) && !mp_game::drawScriptPose(patrol.actor(),light))
-        pc_ped::render(Skin,patrol.cop,patrol.pose,light);
+        pc_ped::render(patrol.skin(),patrol.cop,patrol.pose,light);
 }
 
 void release() {
@@ -124,9 +235,47 @@ void tick() {
     using namespace pc_car;
     const auto& p=player::g;
     if (!ready || detained) return;
-    if (!wanted()) {
-        if (delay.ground) standDown();
+    // CStreaming::StreamCopModels alternates bike and car shifts.
+    if (p.wantedLevel>=3 || !pc_scm::rules().copsOnBikes) onBikes=false;
+    if (bikeTicks) --bikeTicks;
+    else if (p.wantedLevel<3 && pc_scm::rules().copsOnBikes) {
+        onBikes=!onBikes;
+        bikeTicks=1800+delay.now%1200;
+    }
+    bool pursuing=wanted();
+    airSupport(pursuing);
+    if (!pursuing) {
+        if (!delay.ground && !withdrawing) return;
+        if (mp_playing() || world::area() || !p.health) { standDown(); return; }
+        // Lose the siren and radar immediately. Visible cruisers go back
+        // to their lane instead of disappearing when the last star fades.
+        delay={}; retry=0; withdrawing=false;
+        for (auto& patrol:patrols) if (patrol.cop.model) {
+            auto& s=patrol.cop;
+            if (patrol.unit) {
+                auto& c=cars[patrol.unit-1];
+                if (!c.exists) { patrol.dismiss(); continue; }
+                c.mission=0;
+                s.x=c.x; s.y=c.y; s.z=c.z;
+            } else if (s.health) {
+                s.aiming=false; s.speed=0;
+                patrol.motion(pc_ped::Idle);
+            }
+            patrol.chasing=false;
+            patrol.hold={};
+            patrol.slowTicks=0;
+            if (patrol.distance()>180 || (patrol.distance()>18 && offCamera(s.x,s.y,s.z,5)))
+                patrol.dismiss();
+            else withdrawing=true;
+        }
         return;
+    }
+    if (withdrawing) {
+        for (auto& patrol:patrols) if (patrol.cop.model && patrol.cop.health) {
+            if (!patrol.unit) patrol.chasing=true;
+            else if (!patrol.passenger) cars[patrol.unit-1].mission=BlockFar;
+        }
+        withdrawing=false;
     }
     delay.update(1,true,false);
     int active=0,vehicles=0;
@@ -135,17 +284,17 @@ void tick() {
         if (detained) return;
         if (patrol.cop.model) {
             ++active;
-            if (patrol.unit) ++vehicles;
+            if (patrol.unit && !patrol.passenger) ++vehicles;
         } else if (retry<5*60) retry=5*60;
     }
     if (retry && --retry) return;
     const auto limit=limits[p.wantedLevel>6 ? 6 : p.wantedLevel];
-    if (active>=limit.officers || delay.ground<veh::Dispatch::Police || pc_pop::noCops(p.x,p.y)) return;
+    if (world::area() || active>=limit.officers || delay.ground<veh::Dispatch::Police || pc_pop::noCops(p.x,p.y)) return;
     // Keep dismounted cruisers in the local budget. An officer getting
     // out shouldn't immediately summon another vehicle to the same street.
     for (int i=0;i<pc_car::Capacity;i++) {
         auto& c=cars[i];
-        if (c.exists && c.type==Cruiser && !c.occupied && !driver(i+1) &&
+        if (c.exists && groundUnit(c.type) && !c.occupied && !driver(i+1) &&
             hypotf(c.x-p.x,c.y-p.y)<65) ++vehicles;
     }
     // Backups arrive less frequently at low wanted levels. Only one route
@@ -176,9 +325,10 @@ void tick() {
 
 void Patrol::advance() {
     cop.aiming=false;
+    if (pc_ped::recoveryStep(cop,skin(),pose)) return;
     if (cop.frozen && cop.health) { cop.speed=0; motion(pc_ped::Idle); return; }
     if (unit) { combat.jetpack=false; cop.special=0; cop.jetFall=0; }
-    else if (pc_ped::jetStep(cop,combat,Skin,pose)) {
+    else if (pc_ped::jetStep(cop,combat,skin(),pose)) {
         hold={};
         if (distance()>65) dismiss();
         return;
@@ -188,12 +338,27 @@ void Patrol::advance() {
     if (unit) {
         auto& c=cars[unit-1];
         cop.x=c.x; cop.y=c.y; cop.z=c.z;
-        if (!c.exists || distance()>145) { dismiss(); return; }
+        if (!c.exists || (distance()>145 && (distance()>200 || offCamera(c.x,c.y,c.z,5)))) {
+            dismiss();
+            return;
+        }
+        if (passenger) {
+            // A single driver controls the car. The partner follows through
+            // the same SCM exit and foot pursuit tasks once the driver leaves.
+            if (!driver(unit) && !wait) { dismount(actor(),unit); wait=15; }
+            if (wait) --wait;
+            return;
+        }
         if (magnitude(c)<2) ++stuck;
         else stuck=0;
-        if (stuck>60*8) { dismiss(); return; }
-        if ((distance()<14 || (stuck>60*2 && distance()<30)) && magnitude(c)<2 &&
-            !wait && (!current().occupied || magnitude(current())<.35f)) {
+        // CCarAI::UpdateCarAI. A momentary brake tap must not empty a cruiser.
+        const auto& target=current();
+        const bool slow=target.occupied && magnitude(target)<(c.mission==RamClose ? 2.5f : 2.f);
+        slowTicks=slow ? (slowTicks<151 ? slowTicks+1 : 151) : 0;
+        if (stuck>60*8 && distance()>30 && offCamera(c.x,c.y,c.z,5)) { dismiss(); return; }
+        const bool stop=!c.health || !target.occupied || target.upZ()<0 || slowTicks>150;
+        if (stop && (distance()<=10 || (stuck>120 && distance()<25 && !target.occupied)) &&
+            fabsf(c.z-p.z)<3 && magnitude(c)<2 && !wait) {
             dismount(actor(),unit);
             wait=15;
         }

@@ -84,7 +84,8 @@ struct HitPose {
     };
     // Ray versus finite cylinders capped with spheres. The direction is
     // unit length and range already includes walls and earlier intersections.
-    void trace(const float* origin,const float* dir,float& range) const {
+    unsigned trace(const float* origin,const float* dir,float& range) const {
+        unsigned result=0;
         for (auto s:segments) {
             if (!(mask&(1u<<s.a)) || !(mask&(1u<<s.b))) continue;
             float ll=0,ld=0,lo=0,od=0,oo=0;
@@ -92,6 +93,7 @@ struct HitPose {
                 float l=joint[s.b][i]-joint[s.a][i],o=origin[i]-joint[s.a][i];
                 ll+=l*l; ld+=l*dir[i]; lo+=l*o; od+=o*dir[i]; oo+=o*o;
             }
+            const float before=range;
             float rr=s.radius*s.radius;
             auto cap=[&](float dot,float sq) {
                 float disc=dot*dot-sq+rr;
@@ -99,15 +101,18 @@ struct HitPose {
                 else if (disc>=0 && dot<=0) range=fminf(range,fmaxf(0,-dot-sqrtf(disc)));
             };
             cap(od,oo);
+            if (range<before) result=s.part;
             if (ll<1e-8f) continue;
             cap(od-ld,oo-2*lo+ll);
+            if (range<before) result=s.part;
             float a=ll-ld*ld,b=ll*od-ld*lo,c=ll*(oo-rr)-lo*lo;
-            if (c<=0 && lo>=0 && lo<=ll) { range=0; return; }
+            if (c<=0 && lo>=0 && lo<=ll) { if (before>0) result=s.part; range=0; return result; }
             float disc=b*b-a*c;
             if (a<=1e-8f || disc<0) continue;
             float t=(-b-sqrtf(disc))/a,along=lo+t*ld;
-            if (t>=0 && t<range && along>=0 && along<=ll) range=t;
+            if (t>=0 && t<range && along>=0 && along<=ll) { range=t; result=s.part; }
         }
+        return result;
     }
     unsigned part(const float* hit,unsigned now) const {
         if (now-stamp>150 || (mask&31)!=31) return 0;

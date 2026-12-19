@@ -1,4 +1,6 @@
 #include "platform/pc/street.h"
+#include "src/multiplayer/hit.h"
+#include "game/world.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/heavy.h"
 #include "platform/pc/jetpack.h"
@@ -238,7 +240,8 @@ void lock(float& yaw,float& pitch,float range) {
     }
 }
 // Ray against the same car body spheres used for road collisions.
-int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullptr,int shooter=1,int ownCar=0) {
+int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullptr,int shooter=1,int ownCar=0,unsigned* part=nullptr) {
+    unsigned piece=0;
     if (!ownCar) ownCar=pc_scm::mountedCar(shooter);
     float dx=sinf(yaw)*cosf(pitch),dy=cosf(yaw)*cosf(pitch),dz=-sinf(pitch);
     const float b[]={a[0]+dx*range,a[1]+dy*range,a[2]+dz*range};
@@ -252,7 +255,7 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         float q=r*r-x*x-y*y-z*z+t*t;
         if (t<=0 || q<0) return;
         t=fmaxf(0,t-sqrtf(q));
-        if (t<range) { range=t; victim=id; }
+        if (t<range) { range=t; victim=id; piece=0; }
     };
     if (mp_playing()) {
         for (int i=0;i<mp_game::capacity();i++) {
@@ -271,8 +274,22 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
             if (h==shooter) continue;
             auto* s=pc_ped::lookup(h);
-            if (!s || s->health<=0 || s->motion==pc_ped::Seated) continue;
-            for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,h);
+            if (!s || s->health<=0 || !world::visibleInArea(s->area,world::area()) ||
+                (ownCar && s->car==ownCar)) continue;
+            float origin[]={a[0]-s->x,a[1]-s->y,a[2]-s->z};
+            float t=fminf(range,fmaxf(0,-origin[0]*dx-origin[1]*dy-origin[2]*dz));
+            float x=origin[0]+t*dx,y=origin[1]+t*dy,z=origin[2]+t*dz;
+            if (x*x+y*y+z*z>6.25f) continue;
+            if (auto* pose=pc_ped::shotPose(h)) {
+                float ray[]={dx,dy,dz};
+                mp::HitFrame frame({s->x,s->y,s->z,s->heading*57.29578f});
+                frame.local(origin);
+                frame.local(ray);
+                if (unsigned hit=pose->trace(origin,ray,range)) { victim=h; piece=hit; }
+            } else if (s->motion!=pc_ped::Seated && !s->prone()) {
+                // Missing animation data must never grant a critical hit.
+                for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,h);
+            }
         }
     }
     for (int i=0;i<pc_car::Capacity;i++) {
@@ -281,8 +298,20 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         float before=range;
         if (pc_car::traceBody(c,a,direction,range) && range<before) victim=-i-1;
     }
+    if (part) *part=victim>1 ? piece : 0;
     if (depth) *depth=range;
     return victim;
+}
+// CPedDamageResponseCalculator::ComputeWillForceDeath. The player
+// never takes forced headshot death. Assisted aim locks onto the torso.
+bool criticalHit(int h,int weapon,unsigned part,bool manual) {
+    if (h<=1 || part!=9 || !((weapon>=22 && weapon<=34) || weapon==38)) return false;
+    auto* s=pc_ped::lookup(h);
+    if (!s || (s->rules&scm::EntityRules::NoCritical)) return false;
+    if (manual || s->car || weapon==33 || weapon==34) return true;
+    static unsigned seed=0x6251u;
+    seed=1664525u*seed+1013904223u;
+    return (seed>>29)==0;
 }
 void fire(const Gun& g,float yaw,float pitch) {
     const auto& p=player::g;
@@ -320,23 +349,28 @@ void fire(const Gun& g,float yaw,float pitch) {
     }
     // CWeapon::FireInstantHit pellet counts. Trace before applying damage
     // so a kill never lets the rest of the blast pass through the victim.
+    unsigned parts[15]{};
     int hits[15]={},n=g.type==27 ? 4 : (g.type==25 || g.type==26) ? 15 : 1;
     for (int k=0;k<n;k++) {
         float angle=k*2.4f,r=.05f*sqrtf(float(k)/n);
-        hits[k]=trace(muzzle,yaw+r*cosf(angle),pitch+r*sinf(angle),g.range);
+        hits[k]=trace(muzzle,yaw+r*cosf(angle),pitch+r*sinf(angle),g.range,nullptr,1,0,&parts[k]);
     }
     for (int k=0;k<n;k++) {
         int h=hits[k],damage=g.damage;
         if (!h) continue;
-        for (int j=k+1;j<n;j++) if (hits[j]==h) { hits[j]=0; damage+=g.damage; }
-        if (h>0) pc_ped::scriptHit(h,damage,pc_ped::actorType(h)>=7,g.type);
+        bool critical=criticalHit(h,g.type,parts[k],freeAim);
+        for (int j=k+1;j<n;j++) if (hits[j]==h) {
+            hits[j]=0; damage+=g.damage;
+            critical|=criticalHit(h,g.type,parts[j],freeAim);
+        }
+        if (h>0) pc_ped::scriptHit(h,damage,pc_ped::actorType(h)>=7,g.type,1,false,critical);
         else {
             auto& car=pc_car::cars[-h-1];
             if (!car.health || !pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,true)) continue;
             car.health=car.health>damage ? car.health-damage : 0;
             car.playerDamage=true;
             pc_street::report(!car.health ? pc_street::Crime::Wreck :
-                car.type==pc_police::Cruiser ? pc_street::Crime::ShootCop : pc_street::Crime::Shooting,h);
+                pc_police::groundUnit(car.type) ? pc_street::Crime::ShootCop : pc_street::Crime::Shooting,h);
             auto& log=pc_scm::runtime().damage;
             log.record(scm::Parent::Car,-h,scm::Parent::Char,1);
             log.setCause(scm::Parent::Car,-h,g.type);
@@ -449,6 +483,25 @@ bool shielded(float x,float y,float z,float tx,float ty,float tz,int car,int act
     float dx=tx-x,dy=ty-y,dz=tz-z,d=hypotf(dx,dy);
     return trace(a,atan2f(dx,dy),atan2f(-dz,d),hypotf(d,dz),nullptr,actor)==-car;
 }
+// CPed and CCopPed defaults. SET_CHAR_ACCURACY stores percent + 1.
+static unsigned spreadSeed=0x5a17u;
+static float spreadSample() {
+    spreadSeed=1664525u*spreadSeed+1013904223u;
+    return float(spreadSeed>>8)*(1.f/16777216.f);
+}
+static void npcSpread(int h,int model,float& yaw,float& pitch) {
+    const auto* rules=h>1 ? pc_ped::combatRules(h) : nullptr;
+    int accuracy=rules && rules->accuracy ? rules->accuracy-1 :
+        model==285 ? 68 : model==286 ? 76 : model==287 ? 84 : 60;
+    if (accuracy>=100) return;
+    // Approximate the aim error with a uniform angular disc. At the
+    // default accuracy the outer edge is about 50 cm at ten metres.
+    float radius=.00125f*(100-accuracy)*sqrtf(spreadSample());
+    float angle=6.2831853f*spreadSample();
+    yaw+=radius*cosf(angle);
+    pitch+=radius*sinf(angle);
+}
+
 bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoot,int rate) {
     int t=s.weapons.selected,i=indexOf(t);
     if (i<0 || (shoot && !s.weapons.ammo(t))) return false;
@@ -460,7 +513,8 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
     float pitch=atan2f(a[2]-z,d);
     pc_scm::limitMountedAim(h,yaw,pitch);
     s.heading=-yaw;
-    int hit=trace(a,yaw,pitch,gun.range,nullptr,h,s.car);
+    unsigned part=0;
+    int hit=trace(a,yaw,pitch,gun.range,nullptr,h,s.car,&part);
     // Never fire through a bystander, a wall or the wrong vehicle.
     if (target && hit!=target) return false;
     if (s.gunType!=t) {
@@ -475,13 +529,19 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
     --s.rounds;
     s.weapons.setAmmo(t,s.weapons.ammo(t)-1);
     s.fired=true;
+    // Keep line-of-fire and windup checks stable. Only a fired round
+    // gets a new ray, including misses, cover and unintended impacts.
+    if (!mp_playing() && h!=1 && !pc_heavy::handles(t)) {
+        npcSpread(h,s.model,yaw,pitch);
+        hit=trace(a,yaw,pitch,gun.range,nullptr,h,s.car,&part);
+    }
     int pause=rate>0 ? 65-(rate>100 ? 100 : rate)*3/5 : 30;
     if (t>=28 && t<=32 && s.rounds%3) pause=0;
     s.delay=gun.interval+(s.rounds ? pause : gun.load);
     pc_street::gunshot(h,t,s.x,s.y,a[2]);
     if (audio::enabled()) aeweapon::fire(t,s.x,s.y,a[2]);
     if (pc_heavy::handles(t)) pc_heavy::fire(h,t,a,yaw,pitch);
-    else if (hit>0) pc_ped::scriptHit(hit,gun.damage,true,t,h);
+    else if (hit>0) pc_ped::scriptHit(hit,gun.damage,true,t,h,false,criticalHit(hit,t,part,false));
     else if (hit<0) {
         auto& car=pc_car::cars[-hit-1];
         if (car.health>0 && pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,false)) {
@@ -535,6 +595,7 @@ void network(bool enter) {
     equip();
 }
 void reset(bool newGame) {
+    if (newGame) spreadSeed=0x5a17u;
     pc_heavy::clear();
     player::g.fired=false;
     vehicleAim=false;

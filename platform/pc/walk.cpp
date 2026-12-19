@@ -49,7 +49,7 @@ struct Movement {
 static struct { float x,y,z; } safe;
 static unsigned drySteps;
 struct Combat {
-	int punch,frame,queued,hurt,weapon,group,mask,recover,knifeTicks,knifeId;
+	int stomp,punch,frame,queued,hurt,weapon,group,mask,recover,knifeTicks,knifeId;
 	bool held;
 } combat;
 
@@ -150,7 +150,7 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
 			return -1;
 		}
 	}
-	constexpr int contact[]={10,16,20},chain[]={20,34,40},end[]={26,46,52},damage[]={18,24,32};
+	constexpr int contact[]={10,16,20},chain[]={20,34,40},end[]={26,46,52};
 	// melee.dat KNIFE hit and chain times are in 30 Hz units.
     constexpr int bladeHit[]={16,18,20},bladeChain[]={40,48,52},bladeEnd[]={60,56,52};
     bool knife=mp_playing() && p.weaponType==4;
@@ -169,7 +169,7 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
     };
     if (grenade && !c.frame && !p.weapon.total) return -1;
     bool start=(c.queued || input.attack) && (!c.frame ||
-        (!grenade && c.frame>=chainAt() && (!group || pc_fight::next(group,mask,c.punch)>=0)));
+        (!grenade && !c.stomp && c.frame>=chainAt() && (!group || pc_fight::next(group,mask,c.punch)>=0)));
 	if (start || (!c.frame && input.aim)) {
 		p.heading=-yaw;
 		if (!input.free_aim && !mp_playing()) if (auto* t=pc_ped::lookup(pc_ped::target(p.heading,input.aim ? 5.f : 1.65f)))
@@ -184,6 +184,7 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
         }
     }
 	if (start) {
+        c.stomp=!mp_playing() && !p.weaponType ? pc_ped::floorTarget(p.heading) : 0;
 		c.punch=pc_fight::next(group,mask,c.frame ? c.punch : -1);
         if (c.punch<0) c.punch=pc_fight::next(group,mask,-1);
 		c.frame=c.queued=0;
@@ -191,9 +192,15 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
 	if (!start && !c.frame) return input.aim ? (knife ? PC_KNIFE_IDLE : PC_FIGHT) : -1;
 	if (++c.frame==4 && audio::enabled()) aeped::swing(0,{p.x,p.y,p.z+1});
 	if (grenade && c.frame<24) mp_game::windup(p.heading,pitch);
+    if (c.stomp) {
+        const auto& kick=melee::move(0,melee::MOVE_GROUND);
+        if (c.frame==melee::hitTicks(kick)) pc_ped::strike(p.heading,kick.damage,false,c.stomp);
+        if (c.frame>=melee::chainTicks(kick)) { c.frame=c.stomp=0; c.recover=5; }
+        return PC_STOMP;
+    }
     const auto& hit=pc_fight::move(group,c.punch);
     if (c.frame==(grenade ? 24 : group ? melee::hitTicks(hit) : (knife ? bladeHit : contact)[c.punch])) {
-        if (!mp_playing()) pc_ped::strike(p.heading,group ? hit.damage : damage[c.punch]);
+        if (!mp_playing()) pc_ped::strike(p.heading,hit.damage,hit.hitType==1 || hit.hitType==2);
         else if (p.weaponType==16) {
             auto& inv=*pc_weapons::inventory(1);
             if (inv.ammo(16)>0) {

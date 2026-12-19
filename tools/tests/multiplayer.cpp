@@ -883,21 +883,27 @@ void combatChecks() {
     pose.set(24,.08f,.5f,.58f);
     const float raised[]={.08f,.46f,.58f};
     float from[]={.3f,-1.f,.51f},ray[]={0,1,0},distance=10;
-    pose.trace(from,ray,distance);
+    assert(pose.trace(from,ray,distance)==6);
     assert(distance>1 && distance<1.25f);
     distance=.5f;
-    pose.trace(from,ray,distance);
+    assert(!pose.trace(from,ray,distance));
     assert(distance==.5f);
     assert(pose.part(raised,100)==6 && !pose.part(raised,200));
     // An origin inside a limb hits immediately, even pointing away.
     float inside[]={.25f,.125f,.425f};
     distance=5;
-    pose.trace(inside,ray,distance);
+    assert(pose.trace(inside,ray,distance)==6);
     assert(distance==0);
     float head[]={0,.05f,.6f};
     distance=5;
-    pose.trace(head,ray,distance);
+    assert(pose.trace(head,ray,distance)==9);
     assert(distance==0);
+    // A raised forearm in front of the face must win over the head.
+    pose.set(22,.1f,-.4f,.6f);
+    pose.set(23,0,-.4f,.6f);
+    float face[]={0,-1,.6f};
+    distance=5;
+    assert(pose.trace(face,ray,distance)==6);
     assert(hitPart(0,.6f,false)==9 && hitPart(0,.12f,true)==9);
     assert(hitPart(-.24f,.25f,false)==5 && hitPart(.24f,.25f,false)==6);
     assert(hitPart(-.1f,-.4f,false)==7 && hitPart(.1f,-.4f,false)==8);
@@ -2203,19 +2209,21 @@ static void syncFrameChecks() {
     put(1); put(2); put(3); put(.1f); put(0); put(0);
     put(0); put(0); put(.02f); put(875); send();
     assert(cab.loose && cab.hp==875 && cab.predicted(100).angle>5);
-    auto driver=[&](unsigned serial) {
+    auto driver=[&](unsigned serial,unsigned keys) {
         // Optional thrust/train data precedes the trailer presence bit.
-        begin(serial,200,44); le(2,9); le(2,128); le(2,0); le(2,0);
+        begin(serial,200,44); le(2,9); le(2,128); le(2,0); le(2,keys);
         bits(4,0); le(4,0); le(2,0); put(1); put(2); put(3); put(0);
         le(2,850); le(1,240); le(1,0); bits(3,3); le(4,12345); bits(1,1); le(2,10); send();
     };
-    driver(5);
+    driver(5,128);
+    assert(cab.remoteHandbrake && cab.remoteBrake);
     assert(!peer.seat && !cab.loose && cab.trailer==10 && cab.hp==850);
     assert(cab.landingGear && cab.thrustOrTrainSpeed==12345 && cab.steering==128);
     begin(6,210,57); le(2,10);
     put(1); put(-3); put(3); put(1); put(0); put(0); put(0);
     put(0); put(.1f); put(0); put(.02f); put(0); put(0); send();
-    driver(7);
+    driver(7,32);
+    assert(!cab.remoteHandbrake && cab.remoteBrake);
     assert(trailer.loose && fabsf(trailer.predicted(100).pitch-.1f)<.001f);
     assert(fabsf(trailer.predicted(100).y+2.5f)<.001f);
     // Mode 2 impact in world axes on a seated local passenger. RPC 115

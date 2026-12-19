@@ -52,11 +52,13 @@ typedef struct {
     dff_hanim *hanim;
 } dff_model;
 
+// Stock bus has 34 spheres and Marquis has 117.
+enum { DFF_MAX_BODY_SPHERES = 128 };
 typedef struct {
     unsigned count;
     float lower[3],upper[3];
     float bound_center[3],bound_radius;
-    struct { float x,y,z,r; } spheres[32];
+    struct { float x,y,z,r; } spheres[DFF_MAX_BODY_SPHERES];
 } dff_body;
 
 int dff_parse_body(const uint8_t *bytes, size_t length, dff_body *body);

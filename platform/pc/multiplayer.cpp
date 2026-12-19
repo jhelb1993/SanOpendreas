@@ -176,14 +176,17 @@ static bool twoWheels(unsigned model) {
 static uint8_t tyreOrder(uint8_t bits) {
     return ((bits&1)<<3)|((bits&2)<<1)|((bits&4)>>1)|((bits&8)>>3);
 }
-static void applyDamage(pc_car::Car& c,const mp::Vehicle& v) {
+static void applyDamage(pc_car::Car& c,const mp::Vehicle& v,bool live) {
     using namespace pc_car;
     const auto& d=v.damage;
     auto part=[&](unsigned mask,bool broken,bool gone) {
+        if (gone) {
+            removePart(c,mask,live && (mask&(Hood|Trunk|LeftFront|RightFront|Front|Rear)));
+            return;
+        }
         if (broken) c.damaged|=mask;
         else { c.damaged&=~mask; c.dent(mask)=0; }
-        if (gone) c.missing|=mask;
-        else c.missing&=~mask;
+        c.missing&=~mask;
     };
     for (int i=0;i<7;i++) {
         unsigned state=(d.panels>>(4*i))&15;
@@ -221,6 +224,14 @@ unsigned driverAudioInput;
 void syncCars(float dt) {
     using namespace pc_car;
     auto& g=game();
+    // Online play bypasses trafficStep. Advance cosmetics without running
+    // offline fire, rollover damage or crime reporting on network vehicles.
+    static float visualTicks=0;
+    visualTicks+=60*fminf(.25f,fmaxf(0,dt));
+    while (visualTicks>=1) {
+        stepDamageVisuals();
+        visualTicks-=1;
+    }
     bool wasInside=current().occupied;
     auto& target=current();
     if (target.stage!=Stage::Free) {
@@ -309,7 +320,7 @@ void syncCars(float dt) {
                 c.ignition=ignition;
                 if (!v.paramsDirty) for (auto& h:v.hinges) h=-1;
             }
-            applyDamage(c,v);
+            applyDamage(c,v,!fresh && unsigned(modelFor(c.type).ide.id)==v.model);
             v.damageDirty=false;
         }
         const bool wasAlive=!fresh && c.health>0;
@@ -371,7 +382,9 @@ void syncCars(float dt) {
         if (c.remoteDriver || (c.occupied && g.seat)) {
             const float axis=previousTick-v.updated<350 ? fmaxf(-1,fminf(1,-v.steering/128.f)) : 0;
             c.rawSteer+=(axis-c.rawSteer)*(1-expf(-10*dt));
-            c.steer=modelFor(c.type).handling.steering_lock*.01745329252f*c.rawSteer*fabsf(c.rawSteer);
+            const auto& handling=modelFor(c.type).handling;
+            c.steer=handling.steering_lock*.01745329252f*c.rawSteer*fabsf(c.rawSteer);
+            c.steerRear(handling.handling_flags,previousTick-v.updated<350 && v.remoteHandbrake,c.steer,50*dt);
         }
         if (moving && previousTick-v.updated<350) {
             c.speed=v.velocity[1]*cosf(c.heading)-v.velocity[0]*sinf(c.heading);

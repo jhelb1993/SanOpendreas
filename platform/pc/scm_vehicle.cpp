@@ -7,6 +7,7 @@
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/police.h"
+#include "platform/pc/police_chase.h"
 #include "platform/pc/radar.h"
 #include "platform/pc/pedestrians.h"
 #include "platform/pc/car.h"
@@ -221,6 +222,8 @@ struct VehicleHost final : scm::Host {
     void* allocBytes(size_t n) override { return mem::alloc(n,mem::TAG_WORLD); }
     void freeBytes(void* p) override { mem::free(p); }
     int typeFor(int id) {
+        for (int i=pc_police::Bike;i<pc_police::End;i++)
+            if (id==pc_police::vehicles[i-pc_police::Bike] && pc_police::available(i)) return i;
         for (int i=0;i<ModelCount;i++) if (id>0 && modelFor(i).ide.id==id) return i;
         return -1;
     }
@@ -330,9 +333,8 @@ struct VehicleHost final : scm::Host {
         } else {
             if ((c.rules&scm::EntityRules::HideDamage) || (c.missing&bit)) return;
             if (action==scm::PartAction::Damage) { c.damaged|=bit; return; }
-            if (debris) detachPart(c,bit);
-            c.missing|=bit;
-            c.damaged|=bit;
+            removePart(c,bit,debris);
+            return;
         }
         if (!panel) { c.doors[i]=0; c.freeDoors&=~(1u<<i); }
     }
@@ -535,12 +537,13 @@ struct VehicleHost final : scm::Host {
         scene->clock.minute=(m%60+60)%60;
         scene->clock_fraction=0;
     }
-    int daysPassed=0;
-    int getIntStat(int id) override { return id==144 ? jump.found : id==145 ? jump.completed : id==134 ? daysPassed : Host::getIntStat(id); }
+    int daysPassed=0,bikeSkill=0;
+    int getIntStat(int id) override { return id==229 ? bikeSkill : id==144 ? jump.found : id==145 ? jump.completed : id==134 ? daysPassed : Host::getIntStat(id); }
     void setIntStat(int id,int value) override {
         if (id==144) jump.found=value;
         else if (id==145) jump.completed=value;
         else if (id==134) daysPassed=value;
+        else if (id==229) bikeSkill=value<0 ? 0 : value>1000 ? 1000 : value;
         else Host::setIntStat(id,value);
     }
     void advanceDay() override { sa_clock_next_day(&scene->clock); }
@@ -570,6 +573,7 @@ struct VehicleHost final : scm::Host {
             scm::TrafficRules::emergencyModel(modelFor(cars[h-1].type).ide.id));
     }
     unsigned clockMs=0,quietMs=0,ticks=0,remainder=0;
+    unsigned bulletHundredths=0;
     unsigned chaos=0;
     unsigned deathMs=0;
     scm::RestartPoint destination{};
@@ -586,6 +590,9 @@ struct VehicleHost final : scm::Host {
     }
     void deleteChar(int h) override { if (!mp_playing()) pc_ped::removeScript(h,false); }
     void releaseChar(int h) override { if (!mp_playing()) pc_ped::removeScript(h,true); }
+    void stayOnBike(int h,bool on) override {
+        if (auto* p=pc_ped::scriptActor(h)) p->stayOnBike=on;
+    }
     void freezeChar(int h,bool on) override {
         if (auto* p=pc_ped::scriptActor(h)) p->frozen=on;
     }
@@ -647,7 +654,14 @@ struct VehicleHost final : scm::Host {
     void taskClear(int h) override {
         if (!mp_playing()) mp_game::stopScriptPose(h);
         if (h==1) cancelBoard();
-        else pc_ped::cancel(h);
+        else { pc_ped::endRecovery(h); pc_ped::cancel(h); }
+    }
+    void taskRecover(int h,int op,bool front,float,float,int ms) override {
+        if (op==0x05BB && !mp_playing()) pc_ped::fall(h,front,ms);
+    }
+    int recoveryTask(int h) override {
+        const auto* actor=pc_ped::lookup(h);
+        return actor && actor->recovering() ? 0x05BB : 0;
     }
     void taskAimOrder(int h,int op,const scm::AimOrder& q) override { pc_ped::order(h,op,q); }
     void taskAim(int h,int target,int ms) override {
@@ -1024,7 +1038,7 @@ constexpr uint8_t L=scm::PARAM_LOCAL_VAR;
 // Negative SCM labels are relative to the start of each event thread.
 constexpr uint8_t label(unsigned offset) { return uint8_t(0u-offset); }
 struct Hit {
-    uint8_t check[29],fatal[35],alive[20],flee[17];
+    uint8_t check[29],fatal[35],fall[21],alive[20],flee[17];
 };
 struct TraceProgram {
     uint8_t car[22],foot[22],remove[7];
@@ -1040,7 +1054,7 @@ struct Program {
     uint8_t drive[119],wallet[10];
     Hit hit;
     uint8_t counter[12],collect[23],remove[7];
-    uint8_t patrol[72],foot[28],exit[17],bust[30],death[30];
+    uint8_t patrol[73],foot[28],exit[17],bust[30],death[30];
     TraceProgram traces[pc_police::Capacity];
     uint8_t coord[21],sprite[24],removeObjective[7],grant[19],jetpack[6];
 };
@@ -1068,11 +1082,15 @@ constexpr Program program={{
     0x4d,0,I,label(sizeof(Hit)-2),
     0x51,8,L,0,0,L,1,0,L,4,0, // DAMAGE_CHAR, bullets drain armour first
     0x18,1,L,0,0,           // IS_CHAR_DEAD
-    0x4d,0,I,label(offsetof(Hit,alive))
+    0x4d,0,I,label(offsetof(Hit,fall))
 },{
     0xa0,0,L,0,0,L,5,0,L,6,0,L,7,0, // GET_CHAR_COORDINATES
     0xe1,2,L,5,0,L,6,0,L,7,0,L,3,0,I,0,L,8,0, // CREATE_MONEY_PICKUP (temporary)
     0x4e,0
+},{
+    0x39,0,L,9,0,I,1, // Only a surviving knockdown starts TASK_FALL_AND_GET_UP.
+    0x4d,0,I,label(offsetof(Hit,alive)),
+    0xbb,5,L,0,0,I,0,scm::PARAM_INT16,0xe8,3
 },{
     0x39,0,L,2,0,I,1,
     0x4d,0,I,label(offsetof(Hit,flee)),
@@ -1095,13 +1113,13 @@ constexpr Program program={{
     0x4e,0
 },{
     0x0f,1,I,0,I,0,   // IS_WANTED_LEVEL_GREATER
-    0x4d,0,I,label(70),
+    0x4d,0,I,label(71),
     0xa5,0,L,0,0,L,1,0,L,2,0,L,3,0,L,4,0, // CREATE_CAR
     0x75,1,L,4,0,L,5,0,
     0x29,1,L,4,0,I,6,L,6,0,L,7,0,          // CREATE_CHAR_INSIDE_CAR
     0xad,0,L,4,0,L,8,0,                    // cruise speed
     0xae,0,L,4,0,I,2,                      // emergency driving style
-    0xaf,0,L,4,0,I,2,                      // pursuit
+    0xaf,0,L,4,0,L,9,0,                    // pursuit mission
     0x4e,0
 },{
     0x9a,0,I,6,L,0,0,L,1,0,L,2,0,L,3,0,L,4,0,
@@ -1244,8 +1262,9 @@ static void updateJump(unsigned ms) {
 bool startScript(pc_world_view& view,float x,float y,float z) {
     world::setArea(0);
     host.scene=&view;
+    host.bulletHundredths=0;
     host.controlEnabled=true;
-    host.daysPassed=0;
+    host.daysPassed=host.bikeSkill=0;
     host.radar.reset();
     host.cornerCount=0;
     host.deathMs=host.clockMs=host.ticks=host.remainder=0;
@@ -1280,6 +1299,7 @@ static void beginDeath() {
     }
     pc_police::standDown();
     p.speed=0;
+    host.bulletHundredths=0;
     host.deathMs=3000;
 }
 
@@ -1381,7 +1401,7 @@ void updateScript(unsigned ms) {
         bool remote=weather::g.region==weather::REGION_DEFAULT || weather::g.region==weather::REGION_DESERT;
         const auto& c=current();
         bool exposed=remote && host.wantedLevel()>1 && c.occupied &&
-            (c.type==pc_police::Cruiser || modelFor(c.type).rotor() || modelFor(c.type).plane());
+            (pc_police::groundUnit(c.type) || modelFor(c.type).rotor() || modelFor(c.type).plane());
         host.quietMs+=ms;
         unsigned loss=exposed ? 0 : (host.quietMs/1000)*(remote ? 2 : 1);
         host.quietMs%=1000;
@@ -1426,7 +1446,7 @@ void updateScript(unsigned ms) {
         auto& patrol=pc_police::patrols[i];
         const auto base=offsetof(Program,traces)+sizeof(TraceProgram)*i;
         auto* trace=host.radar.get(vm.globalInt(patrolGlobal(i)));
-        if (!pursuing || !patrol.cop.model || !patrol.cop.health) {
+        if (!pursuing || patrol.passenger || !patrol.cop.model || !patrol.cop.health) {
             if (trace) event(base+offsetof(TraceProgram,remove),"PCUNMARK");
             continue;
         }
@@ -1513,9 +1533,16 @@ void pc_street::report(Crime type,int victim,bool reduced) {
         const auto& c=patrol.cop;
         if (!c.model || !c.health) continue;
         float dx=p.x-c.x,dy=p.y-c.y,dz=p.z-c.z;
-        if (dx*dx+dy*dy+dz*dz<=range*range) { witnessed=true; break; }
+        if (dx*dx+dy*dy+dz*dz>range*range) continue;
+        if (type==Crime::Theft) {
+            const float eye[]={c.x,c.y,c.z+1.6f},door[]={p.x,p.y,p.z+1.1f};
+            col::Hit hit;
+            if (col::castSegment(eye,door,hit)) continue;
+        }
+        witnessed=true;
+        break;
     }
-    if (!witnessed && type==Crime::FireWeapon) return;
+    if (!witnessed && (type==Crime::FireWeapon || type==Crime::Theft)) return;
     Report* slot=nullptr;
     for (auto& e:host.reports) {
         if (e.type==type && e.victim==victim) { slot=&e; break; }
@@ -1534,7 +1561,7 @@ void pc_street::report(Crime type,int victim,bool reduced) {
     }
 }
 
-void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker) {
+void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker,bool knock,bool critical) {
     using namespace pc_car;
     if (damage<=0 || host.isCharDead(h)) return;
     {
@@ -1542,6 +1569,22 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker) 
         if (!actor && h!=1) return;
         auto rules=h==1 ? pc_scm::rules().player : scm::EntityRules{actor->rules};
         if (!rules.allows(scm::EntityRules::proofFor(weapon),attacker==1)) return;
+        // CPedDamageResponseCalculator::AccountForPedDamageStats runs
+        // before armour. Keep the fraction across hits in our integer VM.
+        // Explicit 0851 amounts and multiplayer damage bypass this path.
+        if (h==1 && attacker!=1 && !mp_playing() &&
+            ((weapon>=22 && weapon<=34) || weapon==38)) {
+            unsigned scaled=unsigned(damage)*33+host.bulletHundredths;
+            host.bulletHundredths=scaled%100;
+            damage=int(scaled/100);
+            if (!damage) return;
+        }
+        // CPedDamageResponseCalculator applies normal armour loss before
+        // forcing death. Keep the original cause for SCM damage queries.
+        if (critical && actor && !(actor->rules&scm::EntityRules::NoCritical)) {
+            host.addArmour(h,-damage);
+            damage=actor->health;
+        } else critical=false;
         if (attacker==1 && h!=1 && damage>0) {
             using pc_street::Crime;
             const bool cop=pc_police::officer(h);
@@ -1561,7 +1604,7 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker) 
         // The local PCMELEE thread always attributes crimes to CJ. Rival
         // hits use the same armour/health path without assigning a crime.
         int cash=lookup(h)->cash;
-        host.Host::damageChar(h,damage,weapon!=0);
+        host.Host::damageChar(h,damage,weapon!=0 && !critical);
         if (host.isCharDead(h)) {
             if (cash>0) if (auto* a=event(offsetof(Program,hit)+offsetof(Hit,fatal),"PCLOOT")) {
                 a[0].i=h;
@@ -1582,12 +1625,14 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker) 
         a[1].i=damage;
         a[2].i=retaliate;
         a[3].i=lookup(h)->cash;
-        a[4].i=weapon;
+        a[4].i=critical ? 0 : weapon;
+        a[9].i=knock;
         return;
     }
     host.localEvents=true;
-    host.damageChar(h,damage,weapon!=0);
+    host.damageChar(h,damage,weapon!=0 && !critical);
     host.localEvents=false;
+    if (knock) fall(h,false,1000);
     if (h!=1) respond(h,retaliate,3000);
 }
 
@@ -1670,6 +1715,7 @@ extern "C" int pc_current_area() { return world::area(); }
 namespace pc_scm {
 bool jumpActive() { return !mp_playing() && pc_car::jump.index>=0; }
 const char* jumpNotice() { return !mp_playing() && pc_car::jump.notice ? pc_car::jump.text : nullptr; }
+float bikeSkill() { return pc_car::host.bikeSkill*.001f; }
 void sampleStunt(bool driver) {
     auto& stats=runtime().stunts;
     const auto& c=pc_car::current();
@@ -1836,7 +1882,7 @@ bool clearObjective() { return event(offsetof(Program,removeObjective),"PCNOGOAL
 namespace pc_police {
 using namespace pc_car;
 
-bool wanted() { return vm.rules().traffic.emergency && vm.rules().pursuit(host.wantedLevel()) && !host.isPlayerDead(); }
+bool wanted() { return !mp_playing() && vm.rules().traffic.emergency && vm.rules().pursuit(host.wantedLevel()) && !host.isPlayerDead(); }
 // Mirror the desktop projection, with a margin for the next camera step.
 // Reject the whole bounding sphere even when only its edge could appear.
 bool offCamera(float x,float y,float z,float radius) {
@@ -1854,8 +1900,9 @@ bool offCamera(float x,float y,float z,float radius) {
 bool dispatch(const Car& spawn) {
     auto* a=event(offsetof(Program,patrol),"PCPATROL");
     if (!a) return false;
-    a[0].i=Vehicle; a[1].f=spawn.x; a[2].f=spawn.y; a[3].f=spawn.z;
-    a[5].f=spawn.heading*Deg; a[6].i=pc_police::Model; a[8].f=14+vm.globalInt(68)*2;
+    a[0].i=modelFor(spawn.type).ide.id; a[1].f=spawn.x; a[2].f=spawn.y; a[3].f=spawn.z;
+    a[5].f=spawn.heading*Deg; a[6].i=pc_police::Model; a[8].f=cruiseSpeed(player::g.wantedLevel,modelFor(spawn.type).handling.max_vel);
+    a[9].i=spawn.mission;
     return true;
 }
 bool callFoot(float x,float y,float z) {

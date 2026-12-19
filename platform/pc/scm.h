@@ -7,6 +7,7 @@ namespace pc_scm {
 bool jumpActive();
 const char* jumpNotice();
 void sampleStunt(bool driver);
+float bikeSkill();
 bool groundZ(float x,float y,float z,float& floor);
 void onlineLinks(bool entering);
 int mountedCar(int actor=1);

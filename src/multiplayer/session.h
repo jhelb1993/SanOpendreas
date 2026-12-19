@@ -40,7 +40,7 @@ struct Vehicle {
     uint8_t primary{},secondary{};
     uint8_t upgrades[17]{};
     int8_t paintjob=-1;
-    bool tuningDirty{},remoteBoost{},remoteBrake{},deathReported{};
+    bool tuningDirty{},remoteBoost{},remoteBrake{},remoteHandbrake{},deathReported{};
     float velocity[3]{};
     unsigned trailer{};
     uint32_t thrustOrTrainSpeed{};

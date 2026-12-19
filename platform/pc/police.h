@@ -13,8 +13,10 @@ bool offCamera(float x,float y,float z,float radius);
 struct Patrol {
     pc_ped::State cop;
     scm::Combat combat{};
-    int unit,wait,stuck;
+    int unit,wait,stuck,slowTicks;
     bool chasing;
+    int passenger; // 0 driver, 1 front, 2 and 3 rear
+    int skin() const;
     arrest::Hold hold;
     anim::Player pose;
 
@@ -30,6 +32,20 @@ struct Patrol {
 extern Patrol patrols[Capacity];
 inline Patrol* officer(int h) { return h>=Officer && h<Officer+Capacity ? &patrols[h-Officer] : nullptr; }
 int driver(int car);
+int partner(int car,int seat=0);
+// Separate from the multiplayer cache: a saved offline car can outlive a join.
+enum UnitType { Bike=pc_car::ModelCount+pc_car::Capacity, Enforcer, Rancher, Barracks, Rhino, Heli, End };
+constexpr int vehicles[]={523,427,490,433,432,497};
+constexpr bool groundUnit(int type) { return type==Cruiser || (type>=Bike && type<Heli); }
+constexpr int uniform(int type) {
+    return type==Bike ? 284 : type==Enforcer ? 285 : type==Rancher ? 286 :
+           type==Barracks || type==Rhino ? 287 : Model;
+}
+void stream(original_world& world);
+bool available(int type);
+bool bikeShift();
+int chooseUnit(int stars,unsigned roll);
+int flights();
 extern bool ready,detained;
 bool plan(pc_car::Car& spawn);
 void assign(Patrol& patrol,int handle);

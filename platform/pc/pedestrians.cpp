@@ -1,5 +1,7 @@
 #include "platform/pc/fight.h"
+#include "src/multiplayer/hit.h"
 #include "game/world.h"
+#include "game/ped_reaction.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/street.h"
 #include "platform/pc/custom_models.h"
@@ -47,6 +49,8 @@ struct Ped {
     Node *from,*to;
     int type,partner,timer,cooldown,response,combatTicks,swingDelay;
     bool fightsBack;
+    int stolenCar=0, pursuit=0, atDoor=0;
+    bool resumeTraffic=false, forcedExit=false;
     int gang=-1,scanDelay=0,enemy=0;
     bool passive=false,riding=false,firstBurst=false;
     scm::Attitudes attitudes{};
@@ -136,10 +140,10 @@ unsigned onlineModels[ExtraSkins];
 constexpr unsigned SkinKeys=312+mp::Downloads::Capacity;
 uint32_t skinFrame, retrySkin[SkinKeys];
 int job,types[Models],loaded;
-int temper[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
+int temper[Models],fightRate[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
 unsigned lastUse[Models],serial,groupSeed;
 uint32_t memberships[Models];
-unsigned ticks,seed=7,temperSeed=17;
+unsigned ticks,seed=7,temperSeed=17,fightSeed=31;
 bool fightsBack(int type) {
     // Keep combat traits independent of path choice and ambient spawn order.
     temperSeed=1664525*temperSeed+1013904223;
@@ -251,6 +255,7 @@ void definitions(original_world& world,bool lowEnd) {
     free(entries);
     // Use the original fear and temper scores. Missing profiles are neutral.
     for (auto& chance:temper) chance=50;
+    for (auto& rate:fightRate) rate=40;
     if (gamefiles_read_file(&world.files,"data/pedstats.dat",&data,&bytes)) {
         pedparse_stat_entry* stats=nullptr;
         size_t count=0;
@@ -258,6 +263,7 @@ void definitions(original_world& world,bool lowEnd) {
         free(data);
         for (int i=0;i<Models;i++) for (size_t j=0;j<count;j++) {
             if (strcmp(defs[i].stat,stats[j].name)) continue;
+            fightRate[i]=int(fmax(0,fmin(100,stats[j].values[8])));
             temper[i]=int(fmax(0,fmin(100,50+stats[j].values[3]-stats[j].values[2])));
             break;
         }
@@ -433,7 +439,7 @@ void spawn(int slot,int mate,int gang) {
         pc_scm::rules().war.gangsOnly() || pick(3)) return;
     for (auto& p:people) if (p.riding) return;
     for (auto& c:pc_car::cars) {
-        if (!c.exists || !c.traffic || c.occupied || c.type==pc_police::Cruiser ||
+        if (!c.exists || !c.traffic || c.occupied || pc_police::groundUnit(c.type) ||
             c.stage!=pc_car::Stage::Free || c.health<400 || fabsf(c.speed)<2) continue;
         int car=int(&c-pc_car::cars)+1;
         float d=distance(c.x,c.y);
@@ -622,6 +628,14 @@ bool takeCover(Ped& p,float x,float y,float z,float distance) {
 
 // TASK_KILL_CHAR_ON_FOOT stays active between swings. Losing sight or
 // stepping outside punch range does not immediately restore the path task.
+// CTaskSimpleFightingControl::ProcessPed. SCM 07DD encodes rate as value+1.
+// Count from the start of the swing, including its contact and recovery.
+int meleeDelay(const Ped& p) {
+    const int rate=p.combat.rate ? p.combat.rate-1 : p.scriptType>=0 ? 40 : fightRate[p.type];
+    fightSeed=1664525*fightSeed+1013904223;
+    const float random=.25f+float(fightSeed>>8)/16777216.f;
+    return int(ceilf(120.f*random/(rate*.025f*.7f+.3f)));
+}
 bool fight(Ped& p) {
     auto& s=p.state;
     float x,y,z;
@@ -635,7 +649,6 @@ bool fight(Ped& p) {
     }
     float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
     --p.combatTicks;
-    if (p.swingDelay) --p.swingDelay;
     s.heading=atan2f(-dx,dy);
     Motion before=s.motion;
     if (takeCover(p,x,y,z,d)) {
@@ -653,12 +666,12 @@ bool fight(Ped& p) {
             p.combo=pc_fight::next(group,p.combat.moves,p.combo);
             if (p.combo<0) p.combo=pc_fight::next(group,p.combat.moves,-1);
             const auto& hit=pc_fight::move(group,p.combo);
-            p.timer=group ? pc_fight::duration(group,p.combo) : 19;
+            p.timer=pc_fight::duration(group,p.combo);
             const int tick=melee::hitTicks(hit);
             if (p.timer<=tick) p.timer=tick+10;
             p.contact=p.timer-tick+1;
             p.damage=group ? hit.damage : 8;
-            p.swingDelay=p.timer>52 ? p.timer : 52;
+            p.swingDelay=meleeDelay(p);
             p.combatTicks=12*60;
         } else s.motion=Idle;
     } else {
@@ -760,7 +773,13 @@ bool approachDoor(Ped& p) {
     pc_car::setDoor(c,entryDoor(e.car,e.seat),fminf(1.f,fminf(e.frame,60-e.frame)/12.f));
     if (e.frame>=60) {
         if (leaving) dismount(actor);
-        else board(actor,e.car,e.seat<0 ? -2 : e.seat);
+        else if (p.resumeTraffic && e.seat<0) {
+            // Hand the same skin back to the still-resident lane controller.
+            c.driverSkin=p.type;
+            c.traffic=true;
+            forget(actor);
+            p={};
+        } else board(actor,e.car,e.seat<0 ? -2 : e.seat);
     }
     return true;
 }
@@ -819,9 +838,58 @@ bool runOrder(Ped& p) {
     animate(p.type,s.motion,p.player,before!=s.motion);
     return true;
 }
+// CEventDraggedOutCar / CTaskComplexEnterCarAsDriver. An owner chases
+// the driver's door for a limited time. The normal exit and boarding
+// tasks keep the seat exclusive and recheck locks and obstructions.
+bool recoverCar(Ped& p) {
+    auto& s=p.state;
+    auto& c=pc_car::cars[p.stolenCar-1];
+    if (!c.exists || !c.health || c.traffic || !c.access.canEnter(false) ||
+        !p.pursuit || mp_playing() || pc_scm::rules().ignoresPlayer(false) ||
+        hypotf(s.x-c.x,s.y-c.y)>14 || fabsf(s.z-c.z)>3 || pc_car::magnitude(c)>6) return false;
+    --p.pursuit;
+    const int actor=int(&p-people)+2;
+    if (!c.occupied && c.stage==pc_car::Stage::Free) {
+        const int car=p.stolenCar;
+        p.stolenCar=0;
+        if (!p.forcedExit && !pc_car::current().occupied && distance(s.x,s.y)<3 && visible(s,player::g.x,player::g.y,player::g.z)) {
+            attack(actor,1);
+            return true;
+        }
+        enterPassenger(actor,car,5000,-2);
+        p.resumeTraffic=p.command==0x05CB;
+        return p.resumeTraffic;
+    }
+    if (c.stage!=pc_car::Stage::Free) { p.atDoor=0; return true; }
+    if (&c!=&pc_car::current() || c.doorSeat || !c.access.canPlayerExit() ||
+        (pc_scm::rules().player.flags&(scm::EntityRules::NoDrag|scm::EntityRules::StayWhenJacked))) return false;
+    float at[3];
+    pc_car::entryPoint(pc_car::modelFor(c.type),0,-1,at);
+    at[0]=fminf(-1.65f,at[0]);
+    const float co=cosf(c.heading),sn=sinf(c.heading);
+    const float x=c.x+at[0]*co-at[1]*sn,y=c.y+at[0]*sn+at[1]*co;
+    const Motion before=s.motion;
+    if (!moveTo(s,x,y) || pc_car::magnitude(c)>1) {
+        p.atDoor=0;
+    } else {
+        s.heading=c.heading-1.57079633f;
+        s.speed=0;
+        s.motion=Counter;
+        if (++p.atDoor>=30) {
+            pc_car::scriptLeave();
+            p.atDoor=0;
+            if (c.stage==pc_car::Stage::Free) return false;
+            p.forcedExit=true;
+            s.motion=Idle;
+        }
+    }
+    animate(p.type,s.motion,p.player,before!=s.motion);
+    return true;
+}
 void advance(Ped& p) {
     auto& s=p.state;
     s.aiming=false;
+    if (p.swingDelay && s.motion!=Hurt) --p.swingDelay;
     if (p.combat.jetpack) { stopPair(p); p.duck=false; }
     if (jetStep(s,p.combat,p.type,p.player)) return;
     s.duck=p.duck && !p.combat.noDuck && !s.car;
@@ -833,10 +901,26 @@ void advance(Ped& p) {
         }
         followSeat(s);
     }
+    if (s.recovering()) {
+        recoveryStep(s,p.type,p.player);
+        if (!s.recovering() && p.response>0) {
+            p.escapeX=sinf(s.heading); p.escapeY=-cosf(s.heading);
+            s.motion=Run; p.timer=p.response;
+            animate(p.type,Run,p.player,true);
+        }
+        return;
+    }
     if (s.motion==Down) {
         anim::advance(p.player,1);
         ++p.timer;
         return;
+    }
+    if (p.stolenCar && s.motion!=Pulled && s.motion!=Rise) {
+        if (recoverCar(p)) return;
+        p.stolenCar=0;
+        p.timer=95;
+        s.motion=Run;
+        animate(p.type,Run,p.player,true);
     }
     if (s.motion==Hurt || s.motion==Counter) {
         float x,y,z;
@@ -864,8 +948,8 @@ void advance(Ped& p) {
             ground(s,s.z);
             s.motion=Rise;
         } else {
-            s.motion=Run;
             p.escapeX=-cosf(s.heading); p.escapeY=-sinf(s.heading);
+            s.motion=p.stolenCar ? Idle : Run;
             p.timer=95;
         }
         animate(p.type,s.motion,p.player,true);
@@ -988,7 +1072,7 @@ void draw(const unsigned char light[3]) {
 bool jetStep(State& s,scm::Combat& combat,int slot,anim::Player& pose) {
     // 083C overrides the AI stride until the ped lands and slides to rest.
     auto& v=s.launch;
-    if (s.car || !s.health || combat.jetpack) v={};
+    if (s.car || !s.health || combat.jetpack) { v={}; s.bikeFall=false; }
     if (v.active) {
         float x=s.x+v.x/60,y=s.y+v.y/60;
         if (!s.skipCollision) for (float h:col::PED_SPHERE_Z)
@@ -1005,8 +1089,16 @@ bool jetStep(State& s,scm::Combat& combat,int slot,anim::Player& pose) {
         v.x*=drag; v.y*=drag;
         s.speed=hypotf(v.x,v.y);
         if (grounded && s.speed<.04f) { v={}; s.speed=0; }
-        animate(slot,Idle,pose,s.motion!=Idle);
-        s.motion=Idle;
+        if (s.bikeFall) {
+            const Motion motion=v.active ? Down : Rise;
+            if (s.motion==motion) anim::advance(pose,1);
+            else animate(slot,motion,pose,true);
+            s.motion=motion;
+            s.bikeFall=v.active;
+        } else {
+            animate(slot,Idle,pose,s.motion!=Idle);
+            s.motion=Idle;
+        }
         return true;
     }
     if (s.car || !s.health) combat.jetpack=false;
@@ -1193,7 +1285,7 @@ int chooseSkin() {
 }
 
 bool drawDriver(int id,const unsigned char light[3]) {
-    if (pc_police::driver(id+1)) { seated(pc_police::Skin,light); return true; }
+    if (auto* cop=pc_police::officer(pc_police::driver(id+1))) { seated(cop->skin(),light); return true; }
     int skin=pc_car::cars[id].driverSkin;
     if (skin<0) return false;
     seated(skin,light);
@@ -1202,6 +1294,24 @@ bool drawDriver(int id,const unsigned char light[3]) {
 
 static Ped* resident(int h) {
     return h>=2 && h<=Capacity+1 && people[h-2].state.model ? &people[h-2] : nullptr;
+}
+static mp::HitPose bodies[Capacity+pc_police::Capacity];
+const mp::HitPose* shotPose(int h) {
+    // Cache local-space joints across the camera, muzzle and pellet rays.
+    if (h<2 || h>=2+Capacity+pc_police::Capacity) return nullptr;
+    auto* cop=pc_police::officer(h);
+    auto* p=resident(h);
+    if (!cop && !p) return nullptr;
+    auto& body=bodies[h-2];
+    if (body.stamp!=ticks || !body.mask) {
+        if (!sampleHitPose(cop ? cop->skin() : p->type,cop ? cop->cop : p->state,
+                           cop ? cop->pose : p->player,body)) {
+            body.mask=0;
+            return nullptr;
+        }
+        body.stamp=ticks;
+    }
+    return &body;
 }
 scm::Combat* combatRules(int h) {
     if (auto* patrol=pc_police::officer(h)) return patrol->cop.model ? &patrol->combat : nullptr;
@@ -1230,6 +1340,8 @@ void cancel(int h) {
         }
         if (p->entry.frame && p->command!=0x0676) pc_car::setDoor(pc_car::cars[p->entry.car-1],entryDoor(p->entry.car,p->entry.seat),0);
         p->entry={};
+        p->stolenCar=p->atDoor=0;
+        p->resumeTraffic=p->forcedExit=false;
         p->aim={};
         p->command=p->remaining=p->enemy=p->response=p->combatTicks=0;
         p->state.aiming=false;
@@ -1255,6 +1367,7 @@ bool ordered(int h,int op) {
 }
 int occupant(int car,int seat) {
     if (car<=0) return 0;
+    if (seat>=0) if (int h=pc_police::partner(car,seat)) return h;
     for (auto& p:people) if (p.state.car==car && p.state.seat==seat) return int(&p-people)+2;
     return 0;
 }
@@ -1263,6 +1376,7 @@ bool reserved(int car,int seat,int except) {
     if (car<1 || car>pc_car::Capacity || seat< -1) return true;
     auto& c=pc_car::cars[car-1];
     if (!c.exists || !c.health || seat>=pc_car::modelFor(c.type).passengers()) return true;
+    if (seat>=0) if (int h=pc_police::partner(car,seat); h && h!=except) return true;
     if (seat<0 && (pc_police::driver(car) || c.traffic)) return true;
     if (except!=1 && (c.occupied || c.stage!=pc_car::Stage::Free) && int(c.doorSeat)==seat+1) return true;
     if (except!=1 && c.shuffleTicks && int(c.doorSeat)==seat) return true;
@@ -1345,11 +1459,20 @@ void dismount(int h) {
 void clearPassengers(int car) {
     for (int i=-1;i<3;i++) if (int h=occupant(car,i)) dismount(h);
     for (auto& p:people) {
+        if (p.stolenCar==car) p.stolenCar=0;
         if (p.cover.car==car) p.cover={};
         if (p.entry.car==car || (p.command && p.aim.car==car)) cancel(int(&p-people)+2);
     }
 }
 void drawPassengers(int car,const unsigned char light[3]) {
+    for (int seat=0;seat<3;seat++) if (auto* cop=pc_police::officer(pc_police::partner(car,seat))) {
+        float x,y,z;
+        seatPosition(pc_car::cars[car-1],seat,x,y,z);
+        glPushMatrix();
+        glTranslatef(x,y,z);
+        seated(cop->skin(),light);
+        glPopMatrix();
+    }
     for (auto& p:people) if (p.state.car==car) {
         auto& c=pc_car::cars[car-1];
         float x,y,z;
@@ -1383,8 +1506,31 @@ void forget(int h) {
     pc_radar::forgetChar(h);
 }
 
-void pullDriver(int id,float x,float y,float z,float heading) {
-    if (!loaded) return;
+bool canTakeDriverSeat(int car) {
+    if (car<1 || car>pc_car::Capacity) return false;
+    if (pc_police::driver(car)) return false;
+    if (int actor=occupant(car,-1)) {
+        const auto* s=lookup(actor);
+        return s && s->health && !s->frozen && s->motion==Seated &&
+            !(s->rules&(scm::EntityRules::NoDrag|scm::EntityRules::StayWhenJacked));
+    }
+    return pc_car::cars[car-1].traffic || !reserved(car,-1);
+}
+
+bool pullDriver(int id,float x,float y,float z,float heading) {
+    if (id<0 || id>=pc_car::Capacity) return false;
+    if (!loaded || !canTakeDriverSeat(id+1)) return false;
+    const int actor=occupant(id+1,-1);
+    if (actor) {
+        // Preserve the SCM handle, health, inventory and script flags.
+        auto& p=people[actor-2];
+        dismount(actor);
+        auto& s=p.state;
+        s.x=x; s.y=y; s.z=z; s.heading=heading; s.speed=0;
+        s.motion=Pulled;
+        animate(p.type,Pulled,p.player,true);
+        return true;
+    }
     // Return the driver to the nearest usable footpath after recovery.
     Node *from=nullptr,*to=nullptr;
     float best=100;
@@ -1401,11 +1547,11 @@ void pullDriver(int id,float x,float y,float z,float heading) {
     float far=-1;
     for (auto& p:people) {
         if (!p.state.model) { slot=&p; break; }
-        if (p.scriptType>=0 || p.state.frozen) continue;
+        if (p.scriptType>=0 || p.state.frozen || p.state.car || p.command || p.stolenCar) continue;
         float d=distance(p.state.x,p.state.y);
         if (d>far && p.state.motion!=Pulled && p.state.motion!=Rise) { slot=&p; far=d; }
     }
-    if (!slot) return;
+    if (!slot) return false;
     if (slot->state.model) {
         forget(int(slot-people)+2);
         stopPair(*slot);
@@ -1415,12 +1561,15 @@ void pullDriver(int id,float x,float y,float z,float heading) {
     auto& skin=pc_car::cars[id].driverSkin;
     p.type=skin>=0 ? skin : chooseSkin();
     skin=-1;
-    p.fightsBack=fightsBack(p.type);
+    if (p.type>=Civilians && p.type<pc_police::Skin) p.gang=(p.type-Civilians)/GangSkins;
+    p.fightsBack=p.gang>=0 || fightsBack(p.type);
+    if (p.fightsBack) { p.stolenCar=id+1; p.pursuit=6*60; }
     p.partner=-1;
     p.from=from; p.to=to;
     p.state={defs[p.type].id,x,y,z,heading,0,Pulled};
     scriptWallet(int(slot-people)+2,5+int((temperSeed>>16)%46));
     animate(p.type,Pulled,p.player,true);
+    return true;
 }
 
 static State* findState(int h) {
@@ -1456,7 +1605,9 @@ int createScript(int type,int model,float x,float y,float z) {
     return h;
 }
 void streamScripts(original_world& world) {
-    unsigned ids[Capacity],n=0;
+    unsigned ids[Capacity+pc_police::Capacity],n=0;
+    for (auto& patrol:pc_police::patrols)
+        if (patrol.cop.model && patrol.cop.model!=pc_police::Model) ids[n++]=patrol.cop.model;
     for (auto& p:people) if (p.scriptType>=0) ids[n++]=p.state.model;
     if (!n) return;
     requestSkins(world,ids,n);
@@ -1533,7 +1684,12 @@ void attack(int h,int enemy,bool passive) {
     p.passive=passive;
     p.response=-1;
     p.combatTicks=12*60;
-    p.swingDelay=0;
+    // Repeated alerts must not reset a pending attack. Start a new
+    // reaction window after a hit even if the old swing was interrupted.
+    if (!p.swingDelay || p.state.motion==Hurt) {
+        const int delay=meleeDelay(p);
+        if (delay>p.swingDelay) p.swingDelay=delay;
+    }
 }
 
 void alertGang(int h,int enemy) {
@@ -1553,12 +1709,58 @@ void alertGang(int h,int enemy) {
     }
 }
 
+// CTaskComplexFallAndGetUp. Keep the last fall pose until the floor timer
+// expires. A fresh floor hit plays in place without restarting the fall.
+void fall(int h,bool front,int ms) {
+    auto* s=findState(h);
+    if (!s || !s->health || s->car || s->frozen || s->bikeFall) return;
+    auto* cop=pc_police::officer(h);
+    auto* p=resident(h);
+    if ((!cop && !p) || (cop && cop->unit)) return;
+    if (p) stopPair(*p);
+    cancel(h);
+    if (cop) cop->wait=0;
+    s->motion=front ? FallFace : FallBack;
+    s->speed=0; s->aiming=s->duck=false;
+    s->groundTicks=ms<0 ? -1 : int((int64_t(ms)*60+999)/1000);
+    animate(cop ? cop->skin() : p->type,s->motion,cop ? cop->pose : p->player,true);
+}
+void endRecovery(int h) {
+    if (auto* s=findState(h); s && s->recovering()) s->groundTicks=0;
+}
+bool recoveryStep(State& s,int slot,anim::Player& pose) {
+    if (!s.recovering()) return false;
+    anim::advance(pose,1);
+    if (pose.time<pose.duration) return true;
+    if (s.prone()) {
+        if (!peds::groundElapsed(s.groundTicks,1)) return true;
+        s.motion=(s.motion==FallFace || s.motion==FloorFace) ? GetUpFront : GetUp;
+    } else s.motion=Idle;
+    animate(slot,s.motion,pose,true);
+    return true;
+}
+int floorTarget(float heading) {
+    int best=0;
+    float range=melee::REACH+.3f;
+    const float fx=-sinf(heading),fy=cosf(heading);
+    for (int i=0;i<Capacity+pc_police::Capacity;i++) {
+        const auto& s=i>=Capacity ? pc_police::patrols[i-Capacity].cop : people[i].state;
+        if (!s.model || !s.health || !s.prone() || (s.rules&scm::EntityRules::NoTarget) ||
+            !world::visibleInArea(s.area,world::area())) continue;
+        float x=s.x-player::g.x,y=s.y-player::g.y,along=x*fx+y*fy;
+        if ((along<0 && x*x+y*y>.35f*.35f) || fabsf(along)>range ||
+            fabsf(x*fy-y*fx)>.9f || !clearPath(s)) continue;
+        best=i+2;
+        range=fabsf(along);
+    }
+    return best;
+}
 int target(float heading,float range) {
     int best=0;
     const float fx=-sinf(heading),fy=cosf(heading);
     for (int i=0;i<Capacity+pc_police::Capacity;i++) {
         const auto& s=i>=Capacity ? pc_police::patrols[i-Capacity].cop : people[i].state;
-        if (!s.model || !s.health || (s.rules&scm::EntityRules::NoTarget) || s.motion==Seated || s.motion==Pulled || s.motion==Rise) continue;
+        if (!s.model || !s.health || (s.rules&scm::EntityRules::NoTarget) || s.recovering() || s.motion==Seated || s.motion==Pulled || s.motion==Rise) continue;
         float dx=s.x-player::g.x,dy=s.y-player::g.y,d=hypotf(dx,dy);
         if (d>=range || dx*fx+dy*fy<.6f*d || !clearPath(s)) continue;
         best=i+2;
@@ -1567,11 +1769,12 @@ int target(float heading,float range) {
     return best;
 }
 
-void strike(float heading,int damage) {
-    if (int h=target(heading,1.65f)) {
+void strike(float heading,int damage,bool knock,int stomp) {
+    if (int h=stomp ? floorTarget(heading) : target(heading,1.65f)) {
+        if (stomp && h!=stomp) return;
         if (const auto* s=lookup(h)) aeped::pedHit({s->x,s->y,s->z+1});
         // Keep the same temperament for repeated hits on this civilian.
-        scriptHit(h,damage,pc_police::officer(h) || people[h-2].fightsBack);
+        scriptHit(h,damage,pc_police::officer(h) || people[h-2].fightsBack,0,1,knock);
     }
 }
 
@@ -1598,6 +1801,24 @@ void setMaxHealth(int h,int hp) {
 void setHealth(int h,int hp) {
     auto* state=findState(h);
     if (!state) return;
+    if (hp<state->health && state->prone()) {
+        auto* cop=pc_police::officer(h);
+        auto* p=resident(h);
+        if (hp<=0) {
+            pc_weapons::drop(*state);
+            state->health=state->cash=0;
+            state->motion=Down;
+            cancel(h);
+            if (cop) cop->wait=360;
+            else p->timer=0;
+        } else {
+            state->health=hp;
+            state->motion=(state->motion==FallFace || state->motion==FloorFace) ? FloorFace : FloorHit;
+            if (state->groundTicks>=0) state->groundTicks=60;
+            animate(cop ? cop->skin() : p->type,state->motion,cop ? cop->pose : p->player,true);
+        }
+        return;
+    }
     if (hp<state->health && state->car) dismount(h);
     if (hp<=0 && state->health>0) pc_weapons::drop(*state);
     if (state->maxHealth && hp>state->maxHealth) hp=state->maxHealth;
@@ -1619,11 +1840,11 @@ void setHealth(int h,int hp) {
     s.heading=atan2f(s.x-player::g.x,player::g.y-s.y);
     s.speed=0;
     p.cover={}; s.duck=s.aiming=false;
-    if (!s.health || p.entry.car) cancel(h);
+    if (!s.health || p.entry.car || p.stolenCar) cancel(h);
     s.motion=s.health ? Hurt : Down;
-    p.timer=s.health ? 17 : 0;
     p.response=0;
     animate(p.type,s.motion,p.player,true);
+    p.timer=s.health ? (p.player.duration ? p.player.duration : 17) : 0;
 }
 
 void respond(int h,bool fight,int ms) {
@@ -1667,7 +1888,7 @@ static void patrolStreet() {
             beat={};
             return;
         }
-        if (!s.health || unit.wait) {
+        if (!s.health || unit.wait || s.recovering()) {
             unit.advance();
             return;
         }
@@ -1786,7 +2007,7 @@ extern "C" int pc_peds_step(pc_world_view* view) {
     else if (unsigned(job-Models-66)<=cycleCount) loadCycleClip(job-Models-66);
     else {
         for (auto& c:pc_car::cars)
-            if (c.exists && c.traffic && c.driverSkin<0 && c.type!=pc_police::Cruiser)
+            if (c.exists && c.traffic && c.driverSkin<0 && !pc_police::groundUnit(c.type))
                 c.driverSkin=chooseSkin();
         int gangModels=0;
         for (int n:gangLoaded) gangModels+=n;
@@ -1801,6 +2022,7 @@ extern "C" int pc_peds_step(pc_world_view* view) {
 extern "C" void pc_peds_close(pc_world_view* view) {
     using namespace pc_ped;
     view->draw_peds=nullptr;
+    for (auto& body:bodies) body.mask=0;
     for (auto& p:people) p={};
     for (auto& a:areas) { mem::free(a.nodes); a={}; }
     for (auto& d:defs) d={};
@@ -1816,7 +2038,7 @@ extern "C" void pc_peds_close(pc_world_view* view) {
     pc_pop::close();
     serial=0;
     job=loaded=ticks=0;
-    seed=7; temperSeed=17;
+    seed=7; temperSeed=17; fightSeed=31;
 }
 
 // CEventGunShot::AffectsPed and CEventGunAimedAt. Loud shots are heard
@@ -1832,7 +2054,7 @@ static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
     auto& p=people[h-2];
     auto& s=p.state;
     if (p.command || p.entry.car || p.response<0 || p.duck || p.combat.jetpack ||
-        s.motion==Down || s.motion==Hurt || s.motion==Counter || s.motion==Pulled || s.motion==Rise ||
+        s.recovering() || s.motion==Down || s.motion==Hurt || s.motion==Counter || s.motion==Pulled || s.motion==Rise ||
         pc_scm::mountedCar(h)) return;
     if (p.gang>=0) {
         if (actorType(shooter)==7+p.gang) return;

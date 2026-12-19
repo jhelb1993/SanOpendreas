@@ -122,6 +122,8 @@ Windows currently starts in the explorer.
 | E | Enter near either front door or exit when nearly stopped |
 | W / S in car | Accelerate / brake and reverse |
 | A / D in car | Steer left / right |
+| W + K on a bike | Accelerate and lean back for a wheelie |
+| S + I on a moving bike | Brake and lean forward for a stoppie |
 | A / D airborne | Release the accelerator to roll left / right |
 | Space + A / D airborne | Turn the nose left / right |
 | I / K or keypad 8 / 2 airborne | Release the accelerator to pitch the nose down / up |
@@ -188,11 +190,22 @@ The body rotates around its centre of mass. Traffic within 10 metres
 uses the same springs. Distant drivers follow the road graph.
 Cars can jump, roll over and land on their roofs. Embedded DFF collision
 spheres cover the sides, roof and underbody during impacts with the map
-and other vehicles. Water physics is still missing.
+and other vehicles. Repeated hard impacts can loosen doors, the bonnet
+and the boot, then tear them off. Bumpers can also detach. Only separate
+model parts can fly off. Debris is cosmetic. Water physics is still missing.
+On bikes, start either stunt above 3 m/s. On Vita use Cross + D-pad
+Down for a wheelie and Circle + D-pad Up for a stoppie. On 3DS hold
+L with B + D-pad Down or A + D-pad Up respectively. Release the lean
+input to bring the raised wheel down. Hard collisions can throw riders
+off the bike. SCM 08C6 can keep a rider seated.
+
 To slide the rear out, start a turn at speed, briefly press Space, release
 it and steer into the slide. Full opposite lock becomes available when
 the car slides sideways faster than 2.5 m/s against the steering input.
 Straighten the wheels as the car settles.
+The forklift steers with its rear wheels. On the Monster, hold the
+handbrake while turning to steer the rear wheels opposite the front.
+These axle angles also appear on other drivers in multiplayer.
 Steering during a rear-wheel burnout also turns the car. Script command
 0423 adjusts traction for AI drivers only.
 
@@ -291,7 +304,12 @@ A hit interrupts conversations. Some civilians flee. Others follow you
 and keep fighting even after you stop attacking. Run more than 25 m
 away, board a vehicle or go swimming to end a civilian pursuit. The mouse is released in settings and on focus loss.
 
-Defeated civilians drop $5–50. Walk over the spinning bundle to collect
+In offline play, a standard three-punch combo deals 6, 9 and 15 damage.
+The third hit knocks a surviving opponent down. Face them at close range
+and press or hold attack to stomp for 25 damage. If you stop attacking,
+they can get back up and resume fighting or flee.
+
+Civilians drop $5–50 on death. Walk over the spinning bundle to collect
 it before it disappears after 45 seconds.
 
 WASD starts running immediately. Hold Left Shift to sprint or Left Alt to walk.
@@ -306,6 +324,15 @@ off-screen lanes 60–120 m away. One star allows one car, two to four stars
 allow two cars and higher levels allow three. Nearby empty patrol cars
 still count toward this limit. Backup waits at least ten seconds at one
 or two stars, seven at three or four, and five at five or six.
+In Story and YOLO, cruisers approach from different roads when possible
+and try to cut across your path. At two stars or more, a second officer
+can ride up front. Both officers share one radar marker until they get
+out. At three stars or more, watch for an extra cruiser parked across
+the road ahead. A brief stop no longer makes the crew abandon a vehicle pursuit.
+City patrols can arrive on motorcycles at one or two stars. Expect one
+police helicopter at three stars and up to two from four stars. SWAT can
+arrive in an Enforcer at four stars, the FBI in a Rancher at five, and
+the army in a Barracks or Rhino at six. The Rhino has no working cannon.
 Keep moving to break an arrest attempt.
 After BUSTED, play resumes at the nearest police station.
 
@@ -354,6 +381,7 @@ SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_RULES=1 build/linux/pc_walk_te
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_RADAR=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_POLICE=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_MELEE=1 build/linux/pc_walk_test game
+SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_STOMP=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_LOWEND=fallback SANOPENDREAS_PC_PACK=/dev/null build/linux/pc_walk_test game
 ```
 
@@ -390,10 +418,16 @@ Aiming with the sniper rifle gives 3x zoom. Empty magazines reload
 automatically when reserve ammo is available. EMPTY means both are depleted.
 The regular inventory can collect dropped guns by walking over them.
 Run `PC_TEST_DRIVE=1 PC_TEST_WEAPONS=1 build/linux/pc_walk_test game`
-for the gunplay test. Use PC_TEST_SHOOTING for NPC fire, armour and
+for the gunplay test. Use `PC_TEST_HEAD=1` to check aimed head and torso
+hits against armour and bullet immunity. Use `PC_TEST_RULES=1 PC_TEST_CRITICAL_RULES=1`
+to check the 0446 critical hit toggle. Use PC_TEST_SHOOTING for NPC fire, armour and
 SCM area conditions, or PC_TEST_AIM for mouse and controller targeting.
 Armed enemies and police at two or more stars can now fire on foot.
 Vehicles, walls and other pedestrians can block their line of fire.
+Offline player damage from NPC bullets is 33% of the weapon value before
+armour. With 100 health and no armour, the 13th normal pistol hit is lethal.
+Use `PC_TEST_POLICE=1 PC_TEST_BULLETS=1` for damage and dispersion and
+`PC_TEST_RULES=1 PC_TEST_ACCURACY_RULES=1` for 02E2 and 0851.
 The melee test exercises targeting, hit timing, health, civilian reactions,
 knockout, cash collection, pickup expiry and wanted stars through the shared SCM VM.
 A small SCM thread uses the shared VM to create the car and query its live
@@ -402,7 +436,9 @@ steering, braking, reverse and re-entry. The steering test reads SCM headings
 after 100 and 300 ms in both directions, checks countersteering and
 recentering, and covers reversing, high-speed cornering, gear shifts,
 burnouts, forward and reverse wheelspin, and rear-axle slip during
-handbrake turns. The rules test drops
+handbrake turns. It also tests forklift and Monster steering, nitrous
+during acceleration and shifts, braking distance and contact between
+two buses more than seven metres apart. The rules test drops
 the car from 85 cm and 6 m and checks wheel contact, vertical speed,
 compression and recovery via the desktop SCM host. It checks nose-first
 and tail-first impacts at 6 m/s and verifies that both axles settle.
@@ -418,7 +454,10 @@ The route test measures
 the first 145 m west along Grove Street. The traffic test checks independent handles, route movement,
 taking a stopped car, driver recovery and contact with another car.
 Add `PC_TEST_OPPOSITE=1` to the traffic test to approach the passenger
-side. Distant drivers use simple silhouettes. The full player
+side. Use `PC_TEST_RECLAIM=1` with the traffic test to wait for the owner
+to take the car back. Use `PC_TEST_RULES=1 PC_TEST_JACK=1` with the driving
+test to check scripted driver protection and passenger retention.
+Distant drivers use simple silhouettes. The full player
 state machine, diving, automatic doorway transitions,
 vehicle recovery, zone-specific population, original campaign scripts, missions,
 in-game script menus, mission markers, subtitles, streamed music, dialogue and saves remain pending. The window title uses the

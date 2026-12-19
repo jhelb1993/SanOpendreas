@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 239 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
-| Partial | 75 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
+| Done | 246 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Partial | 79 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1306 | 712 | Platform support has not been reviewed. |
+| Unverified | 1295 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -140,6 +140,10 @@ Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs
 
 ## Vehicle pursuit and formation handlers
 
+Offline PC, Vita and 3DS patrols use 00AD for cruise speed, 00AE for
+emergency driving and 00AF for ram and block missions (2–6). Other
+vehicle missions and driving styles still need separate verification.
+
 00AF and 06E1 dispatch the named mission IDs 0–68. The DS uses local
 roads and existing flight and boat controllers. Verify each mission
 against its script before assuming PC parity. Parking uses final heading
@@ -189,7 +193,7 @@ Mission banks use the DS sound cache and missing audio allows progress.
 | [`0395`](src/game/scm_vm.cpp#L11930) | `CLEAR_AREA` | Unverified | Done |
 | [`0160`](src/game/scm_vm.cpp#L12248) | `POINT_CAMERA_AT_POINT` | Unverified | Done |
 | [`03D0`](src/game/scm_vm.cpp#L10951) | `HAS_MISSION_AUDIO_LOADED` | Unverified | Done |
-| [`02E2`](src/game/scm_vm.cpp#L8333) | `SET_CHAR_ACCURACY` | Unverified | Done |
+| [`02E2`](src/game/scm_vm.cpp#L8333) | `SET_CHAR_ACCURACY` | Done | Done |
 | [`03D1`](src/game/scm_vm.cpp#L10952) | `PLAY_MISSION_AUDIO` | Unverified | Done |
 | [`03D5`](src/game/scm_vm.cpp#L11138) | `CLEAR_THIS_PRINT` | Unverified | Done |
 | [`018B`](src/game/scm_vm.cpp#L12577) | `CHANGE_BLIP_DISPLAY` | Done | Done |
@@ -447,7 +451,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
 | [`04C0`](src/game/scm_vm.cpp#L6656) | `CREATE_SCRIPT_ROADBLOCK` | Unverified | Done |
-| [`072C`](src/game/scm_vm.cpp#L6651) | `SWITCH_COPS_ON_BIKES` | Unverified | Done |
+| [`072C`](src/game/scm_vm.cpp#L6651) | `SWITCH_COPS_ON_BIKES` | Done | Done |
 | [`0397`](src/game/scm_vm.cpp#L9209) | `SWITCH_CAR_SIREN` | Done | Done |
 | [`085A`](src/game/scm_vm.cpp#L6564) | `CREATE_EMERGENCY_SERVICES_CAR` | Unverified | Done |
 | [`06D0`](src/game/scm_vm.cpp#L6598) | `SWITCH_EMERGENCY_SERVICES` | Unverified | Done |
@@ -528,7 +532,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`096A`](src/game/scm_vm.cpp#L11986) | `SWITCH_POLICE_HELIS` | Unverified | Done |
+| [`096A`](src/game/scm_vm.cpp#L11986) | `SWITCH_POLICE_HELIS` | Done | Done |
 | [`0727`](src/game/scm_vm.cpp#L6937) | `POLICE_HELI_CHASE_ENTITY` | Unverified | Done |
 | [`0726`](src/game/scm_vm.cpp#L6938) | `HELI_FOLLOW_ENTITY` | Unverified | Done |
 | [`0780`](src/game/scm_vm.cpp#L10257) | `HELI_KEEP_ENTITY_IN_VIEW` | Unverified | Done |
@@ -682,11 +686,11 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
 | [`0430`](src/game/scm_vm.cpp#L7898) | `WARP_CHAR_INTO_CAR_AS_PASSENGER` | Done | Done |
-| [`0526`](src/game/scm_vm.cpp#L7179) | `SET_CHAR_STAY_IN_CAR_WHEN_JACKED` | Unverified | Done |
+| [`0526`](src/game/scm_vm.cpp#L7179) | `SET_CHAR_STAY_IN_CAR_WHEN_JACKED` | Done | Done |
 | [`0560`](src/game/scm_vm.cpp#L7870) | `CREATE_RANDOM_CHAR_AS_DRIVER` | Unverified | Done |
 | [`072A`](src/game/scm_vm.cpp#L8473) | `TASK_WARP_CHAR_INTO_CAR_AS_DRIVER` | Done | Done |
 | [`072B`](src/game/scm_vm.cpp#L8472) | `TASK_WARP_CHAR_INTO_CAR_AS_PASSENGER` | Done | Done |
-| [`08C6`](src/game/scm_vm.cpp#L6638) | `SET_CHAR_CAN_BE_KNOCKED_OFF_BIKE` | Unverified | Done |
+| [`08C6`](src/game/scm_vm.cpp#L6638) | `SET_CHAR_CAN_BE_KNOCKED_OFF_BIKE` | Done | Done |
 | [`095E`](src/game/scm_vm.cpp#L8089) | `CONTROL_CAR_DOOR` | Done | Done |
 | [`09C9`](src/game/scm_vm.cpp#L7956) | `REMOVE_CHAR_FROM_CAR_MAINTAIN_POSITION` | Unverified | Done |
 | [`04E1`](src/game/scm_vm.cpp#L8081) | `POP_CAR_BOOT` | Done | Done |
@@ -716,7 +720,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
 | [`07FE`](src/game/scm_vm.cpp#L8337) | `GIVE_MELEE_ATTACK_TO_CHAR` | Done | Done |
-| [`05BB`](src/game/scm_vm.cpp#L8447) | `TASK_FALL_AND_GET_UP` | Unverified | Done |
+| [`05BB`](src/game/scm_vm.cpp#L8447) | `TASK_FALL_AND_GET_UP` | Partial | Done |
 | [`0673`](src/game/scm_vm.cpp#L8447) | `TASK_DIVE_AND_GET_UP` | Unverified | Done |
 | [`0946`](src/game/scm_vm.cpp#L8331) | `SET_CHAR_USES_UPPERBODY_DAMAGE_ANIMS_ONLY` | Unverified | Done |
 | [`0688`](src/game/scm_vm.cpp#L8445) | `TASK_TOGGLE_PED_THREAT_SCANNER` | Unverified | Done |
@@ -805,11 +809,11 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0337`](src/game/scm_vm.cpp#L6468) | `SET_CHAR_VISIBLE` | Unverified | Partial |
 | [`0376`](src/game/scm_vm.cpp#L7821) | `CREATE_RANDOM_CHAR` | Unverified | Partial |
 | [`0393`](src/game/scm_vm.cpp#L10743) | `SET_CHAR_ANIM_SPEED` | Partial | Partial |
-| [`039E`](src/game/scm_vm.cpp#L7192) | `SET_CHAR_CANT_BE_DRAGGED_OUT` | Unverified | Partial |
+| [`039E`](src/game/scm_vm.cpp#L7192) | `SET_CHAR_CANT_BE_DRAGGED_OUT` | Done | Partial |
 | [`03A3`](src/game/scm_vm.cpp#L6377) | `IS_CHAR_MALE` | Unverified | Partial |
 | [`03FE`](src/game/scm_vm.cpp#L6382) | `SET_CHAR_MONEY` | Unverified | Partial |
 | [`0433`](src/game/scm_vm.cpp#L8325) | `SET_CHAR_IS_CHRIS_CRIMINAL` | Unverified | Partial |
-| [`0446`](src/game/scm_vm.cpp#L7190) | `SET_CHAR_SUFFERS_CRITICAL_HITS` | Unverified | Partial |
+| [`0446`](src/game/scm_vm.cpp#L7190) | `SET_CHAR_SUFFERS_CRITICAL_HITS` | Done | Partial |
 | [`0464`](src/game/scm_vm.cpp#L6261) | `ATTACH_CHAR_TO_CAR` | Done | Partial |
 | [`0480`](src/game/scm_vm.cpp#L9178) | `CAN_CHAR_SEE_DEAD_CHAR` | Unverified | Partial |
 | [`0489`](src/game/scm_vm.cpp#L10851) | `SHUT_CHAR_UP` | Unverified | Partial |
@@ -852,7 +856,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`07A1`](src/game/scm_vm.cpp#L9758) | `SET_NEXT_DESIRED_MOVE_STATE` | Unverified | Partial |
 | [`07A9`](src/game/scm_vm.cpp#L10266) | `IS_CHAR_IN_ANY_SEARCHLIGHT` | Unverified | Partial |
 | [`07B3`](src/game/scm_vm.cpp#L9575) | `SET_GROUP_DEFAULT_TASK_ALLOCATOR` | Unverified | Partial |
-| [`07DD`](src/game/scm_vm.cpp#L8336) | `SET_CHAR_SHOOT_RATE` | Unverified | Partial |
+| [`07DD`](src/game/scm_vm.cpp#L8336) | `SET_CHAR_SHOOT_RATE` | Partial | Partial |
 | [`07E5`](src/game/scm_vm.cpp#L12055) | `COPY_CHAR_DECISION_MAKER` | Unverified | Partial |
 | [`07E6`](src/game/scm_vm.cpp#L12052) | `COPY_GROUP_DECISION_MAKER` | Unverified | Partial |
 | [`0816`](src/game/scm_vm.cpp#L6493) | `SET_CHAR_KINDA_STAY_IN_SAME_PLACE` | Unverified | Partial |
@@ -1910,13 +1914,13 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0626`](src/game/scm_vm.cpp#L11493) | `DECREMENT_FLOAT_STAT` | Unverified | Unverified |
 | [`0627`](src/game/scm_vm.cpp#L11478) | `REGISTER_INT_STAT` | Unverified | Unverified |
 | [`0628`](src/game/scm_vm.cpp#L11494) | `REGISTER_FLOAT_STAT` | Unverified | Unverified |
-| [`0629`](src/game/scm_vm.cpp#L11427) | `SET_INT_STAT` | Unverified | Unverified |
+| [`0629`](src/game/scm_vm.cpp#L11427) | `SET_INT_STAT` | Partial | Unverified |
 | [`062A`](src/game/scm_vm.cpp#L11431) | `SET_FLOAT_STAT` | Unverified | Unverified |
 | [`0632`](src/game/scm_vm.cpp#L9658) | `REMOVE_GROUP` | Unverified | Unverified |
 | [`0643`](src/game/scm_vm.cpp#L10616) | `SET_SEQUENCE_TO_REPEAT` | Unverified | Unverified |
 | [`0646`](src/game/scm_vm.cpp#L10634) | `GET_SEQUENCE_PROGRESS` | Unverified | Unverified |
 | [`0647`](src/game/scm_vm.cpp#L8438) | `CLEAR_LOOK_AT` | Unverified | Unverified |
-| [`0652`](src/game/scm_vm.cpp#L11507) | `GET_INT_STAT` | Unverified | Unverified |
+| [`0652`](src/game/scm_vm.cpp#L11507) | `GET_INT_STAT` | Partial | Unverified |
 | [`0653`](src/game/scm_vm.cpp#L11511) | `GET_FLOAT_STAT` | Unverified | Unverified |
 | [`0656`](src/game/scm_vm.cpp#L5675) | `LIMIT_ANGLE` | Unverified | Unverified |
 | [`065B`](src/game/scm_vm.cpp#L11358) | `GET_PICKUP_COORDINATES` | Done | Unverified |

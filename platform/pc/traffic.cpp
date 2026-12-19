@@ -1,10 +1,12 @@
 #include "platform/pc/police.h"
+#include "platform/pc/police_chase.h"
 #ifdef __3DS__
 #include "platform/3ds/pack.h"
 #endif
 #include "platform/pc/population.h"
 #include "platform/pc/car.h"
 #include "game/player.h"
+#include "game/collision.h"
 #include "platform/pc/scm.h"
 #include "game/scm_rules.h"
 #include "platform/pc/road_rules.h"
@@ -32,6 +34,8 @@ struct Driver {
     Node *from,*to,*next;
     veh::TrafficRoute route;
     unsigned stopped;
+    int stars,reverse,barrierTicks;
+    bool direct;
     Junction junction;
     Passing pass;
 };
@@ -184,11 +188,57 @@ void advance(int i,float r) {
     auto& c=cars[i];
     auto& d=drivers[i];
     if (!c.health || (c.supported && !c.contacts)) { c.speed=0; ++d.stopped; return; }
-    bool chase=c.mission==2 && pc_police::driver(i+1);
+    using namespace pc_police;
+    const bool chase=pursuitMission(c.mission) && driver(i+1);
+    const auto& target=current();
+    const auto& p=player::g;
+    const bool driving=target.occupied;
+    const float speed=driving ? magnitude(target) : p.speed;
+    const float tx=driving ? target.x : p.x,ty=driving ? target.y : p.y;
+    const float dx=tx-c.x,dy=ty-c.y;
+    const float distance=chase ? hypotf(dx,dy) : 0;
+    const bool moving=driving && speed>=2;
+    const bool pullUp=chase && driving && !moving;
+    const float forward=dy*cosf(c.heading)-dx*sinf(c.heading);
+    if (d.barrierTicks) {
+        // Release the cross-lane stop if the player passes, turns away,
+        // hits the barrier or loses the required wanted level.
+        if (chase && moving && p.wantedLevel>=3 && magnitude(c)<.5f &&
+            dx*vx(target)+dy*vy(target)<0 && --d.barrierTicks) return;
+        d.barrierTicks=0;
+    }
+    if (chase) {
+        if (d.stars!=p.wantedLevel) {
+            d.stars=p.wantedLevel;
+            c.cruise=cruiseSpeed(d.stars,modelFor(c.type).handling.max_vel);
+        }
+        if (driving && modelFor(target.type).bike() && (c.mission==RamFar || c.mission==RamClose))
+            c.mission=BlockFar;
+        // CCarAI::FindSwitchDistanceClose/Far. Keep the lane route while
+        // a wall, a height difference or a blind corner separates the cars.
+        bool close=distance<=(d.direct ? 50 : 20);
+        // A fast patrol needs more than the normal 20 m switch distance
+        // to stop. Commit to a clear approach before the next lane bend.
+        if (pullUp && distance<50 && forward>.8f*distance) close=true;
+        if (!close && moving && distance<40)
+            close=vx(target)*dx+vy(target)*dy<-.65f*speed*distance;
+        if (close) {
+            float a[]={c.x,c.y,c.z+.45f},b[]={tx,ty,p.z+(driving ? .45f : 1.f)};
+            col::Hit wall;
+            close=fabsf(a[2]-b[2])<3 && !col::castSegment(a,b,wall);
+        }
+        if (close!=d.direct) {
+            d.direct=close;
+            d.pass={}; d.junction={}; d.reverse=0;
+            if (c.mission!=HandbrakeStop)
+                c.mission=c.mission<=RamClose ? (close ? RamClose : RamFar) : (close ? BlockClose : BlockFar);
+        }
+    } else { d.direct=false; d.reverse=0; }
     auto& route=d.route;
     float x=route.targetX-c.x,y=route.targetY-c.y;
     // A blended turn can bypass the lane endpoint. Also check its normal plane.
     if (x*x+y*y<9 || x*(route.bx-route.ax)+y*(route.by-route.ay)<=0) {
+        if (!d.next && chase) d.next=d.from;
         if (!d.next) { c.speed=0; ++d.stopped; return; }
         d.junction={}; d.pass={};
         d.from=d.to; d.to=d.next;
@@ -198,13 +248,29 @@ void advance(int i,float r) {
     }
     float remaining=x*x+y*y;
     float bend=route.lookAhead(d.next ? &d.next->p : nullptr,remaining,x,y);
-    float wanted=chase ? c.cruise : veh::streetSpeed(i%3)*75;
+    float wanted=chase ? chaseSpeed(c.cruise,p.wantedLevel,distance,driving,speed) : veh::streetSpeed(i%3)*75;
+    if (d.direct) {
+        x=dx; y=dy;
+        if (moving) {
+            // Lead a crossing target. A blocking car aims ahead of the
+            // bonnet, a ram mission aims for the vehicle itself.
+            float lead=fminf(1.25f,distance/fmaxf(8,wanted+speed*.5f));
+            if (c.mission!=RamClose) lead+=3.5f/speed;
+            x+=vx(target)*lead; y+=vy(target)*lead;
+            if (c.mission==HandbrakeStop && distance<10 &&
+                dx*vx(target)+dy*vy(target)<0) wanted=0;
+        } else {
+            const float gap=driving ? 6.f : 5.f;
+            wanted=fminf(wanted,sqrtf(16*fmaxf(0,distance-gap)));
+        }
+    } else if (remaining<196) wanted/=1+bend;
+    // v² = 2as. Reserve braking distance on the road graph too, before
+    // a direct line opens. steerTraffic can brake at 10.8 m/s² at full grip.
+    if (pullUp && (distance>20 || d.direct)) wanted=fminf(wanted,sqrtf(16*fminf(1,c.aiTraction)*fmaxf(0,distance-7)));
     wanted*=1-.15f*c.flatCount();
-    if (remaining<196) wanted/=1+bend;
     bool east=fabsf(route.laneY)>fabsf(route.laneX);
     if (!chase || c.style!=2) wanted=fminf(wanted,d.junction.limit(ticks,east,d.to->signal,remaining,c.speed));
-    if (chase && r<20*20) wanted=fminf(wanted,fmaxf(0,(sqrtf(r)-9)*1.5f));
-    float offset=d.pass.steer(c,route,remaining,d.junction.waiting,i%3);
+    float offset=d.direct ? 0 : d.pass.steer(c,route,remaining,d.junction.waiting,i%3);
     if (d.pass.target) {
         // Aim at a point a few metres ahead on the parallel lane.
         float rx=route.laneX/1.35f,ry=route.laneY/1.35f;
@@ -220,12 +286,28 @@ void advance(int i,float r) {
     };
     for (const auto& b:cars)
         if (b.exists && !b.noCollision && &b!=&c) {
+            if (d.direct && moving && &b==&target) continue;
             if (d.pass.target && !d.pass.returning && &b==&cars[d.pass.target-1]) continue;
             yieldTo(b.x,b.y,b.z,6,2.25f);
         }
     if (!current().occupied) yieldTo(player::g.x,player::g.y,player::g.z,3.5f,1.55f);
     Car next=c;
     float turn=remainderf(atan2f(-x,y)-c.heading,6.2831853f);
+    if (pullUp && d.direct && distance<=9 && fabsf(c.z-target.z)<3) {
+        // Already in arrest range. Hold the heading even when the target
+        // passes the bumper or the line trace clips a nearby street prop.
+        wanted=turn=0;
+        d.reverse=0;
+        next.brakeLights=true;
+    } else if (d.direct) {
+        if (fabsf(turn)>1.1f) wanted=fminf(wanted,6.f);
+        if (d.reverse) {
+            --d.reverse;
+            wanted=-4;
+            turn=-turn;
+        }
+        next.brakeLights=c.speed>wanted+.5f;
+    }
     steerTraffic(next,wanted,turn,chase);
     applyAirResistance(next);
     float travel=next.speed/60;
@@ -243,6 +325,8 @@ void advance(int i,float r) {
     if (!contact(next,c)) {
         next.spin=remainderf(c.spin+2*travel/modelFor(c.type).ide.wheel_front,6.2831853f);
         c=next;
+    } else if (d.direct && !d.reverse && c.speed>=0) {
+        d.reverse=moving && distance<6 ? 3 : 48;
     }
     d.stopped=!d.junction.waiting && c.speed<.1f ? d.stopped+1 : 0;
 }
@@ -301,6 +385,7 @@ void trafficStep(bool lowEnd) {
     pc_police::tick();
     for (int i=0;i<Capacity;i++) {
         auto& c=cars[i];
+        if (c.exists && c.type==pc_police::Heli) continue;
         if (c.exists && !c.occupied && c.noCollision) {
             freeMotion(c);
             if (c.traffic) ++count;
@@ -376,13 +461,45 @@ extern "C" void pc_draw_signal(int id,const float* matrix) {
 }
 
 namespace pc_police {
+// CCarCtrl::ChoosePoliceCarModel. Ordinary patrols cover missing assets.
+int chooseUnit(int stars,unsigned roll) {
+    if (stars==6) {
+        int type=roll%2 ? Rhino : Barracks;
+        if (available(type)) return type;
+        if (available(type==Rhino ? Barracks : Rhino)) return type==Rhino ? Barracks : Rhino;
+    }
+    if (stars==5 && available(Rancher)) return Rancher;
+    if (stars==4 && roll%3==2 && available(Enforcer)) return Enforcer;
+    if (stars<3 && bikeShift() && available(Bike)) {
+        // Keep a two-seat backup available once a beat officer joins.
+        for (auto& patrol:patrols) if (patrol.cop.model && !patrol.unit) return Cruiser;
+        return Bike;
+    }
+    return Cruiser;
+}
+
 bool plan(pc_car::Car& spawn) {
     using namespace pc_car;
-    if (modelFor(Cruiser).ide.id!=Vehicle || pc_scm::rules().traffic.blocked(Vehicle)) return false;
+    int type=chooseUnit(player::g.wantedLevel,randomIndex(6));
+    if (type==Cruiser && (modelFor(Cruiser).ide.id!=Vehicle || pc_scm::rules().traffic.blocked(Vehicle))) return false;
     bool free=false;
     for (const auto& c:cars) if (!c.exists) free=true;
     if (!free) return false;
     const auto& p=player::g;
+    const auto& target=current();
+    // Aim for an intercept on the road network, including side streets
+    // ahead of a fast player. Bound prediction on sharp turns.
+    float lead=target.occupied ? fminf(2.f,45.f/fmaxf(1,magnitude(target))) : 0;
+    float goalX=p.x+lead*vx(target),goalY=p.y+lead*vy(target);
+    // CWanted::UpdateWantedLevel roadblock weights. Roll once per
+    // reinforcement, not once per lane or frame. Keep one mobile pursuit.
+    bool mobile=false,barrier=false;
+    for (const auto& officer:patrols) if (officer.unit && !officer.passenger) {
+        if (drivers[officer.unit-1].barrierTicks) barrier=true;
+        else mobile=true;
+    }
+    bool tryBlock=mobile && !barrier && target.occupied && magnitude(target)>5 &&
+        p.wantedLevel>=3 && randomIndex(100)<unsigned(6*(p.wantedLevel-1));
     float best=1e6f;
     for (auto& area:areas) {
         if (area.left>p.x+145 || area.right<p.x-145 || area.bottom>p.y+145 || area.top<p.y-145) continue;
@@ -395,7 +512,7 @@ bool plan(pc_car::Car& spawn) {
                 if (!b || !d.route.segment(a.p,b->p)) continue;
                 d.from=&a; d.to=b;
                 Car c{};
-                c.type=Cruiser;
+                c.type=type;
                 c.x=(a.p.x+b->p.x)*.0625f+d.route.laneX;
                 c.y=(a.p.y+b->p.y)*.0625f+d.route.laneY;
                 float r=distance2(c.x,c.y);
@@ -403,11 +520,30 @@ bool plan(pc_car::Car& spawn) {
                 c.z=elevation(d,c);
                 if (fabsf(c.z-p.z)>6 || !offCamera(c.x,c.y,c.z,5)) continue;
                 c.heading=atan2f(a.p.x-b->p.x,b->p.y-a.p.y);
-                float toward=(p.y-c.y)*cosf(c.heading)-(p.x-c.x)*sinf(c.heading);
-                float score=sqrtf(r)-toward*.82f+fabsf(c.z-p.z);
-                if (toward<0 || score>=best || pc_pop::noCops(c.x,c.y)) continue;
+                float fx=-sinf(c.heading),fy=cosf(c.heading);
+                float toward=(goalX-c.x)*fx+(goalY-c.y)*fy;
+                if (toward<0 || !offCamera(c.x+fx*8,c.y+fy*8,c.z,5)) continue;
+                float score=hypotf(goalX-c.x,goalY-c.y)-toward*.82f+fabsf(c.z-p.z);
+                // CRoadBlocks. A single cruiser can span the player's lane
+                // if the road ahead is aligned and still out of view.
+                if (tryBlock && fabsf(c.z-p.z)<3) {
+                    float ux=vx(target)/magnitude(target),uy=vy(target)/magnitude(target);
+                    float x=c.x-p.x,y=c.y-p.y;
+                    if (x*ux+y*uy>45 && fabsf(x*uy-y*ux)<5 && fx*ux+fy*uy<-.9f) {
+                        d.barrierTicks=8*60;
+                        c.heading+=1.57079633f;
+                        score-=100;
+                    }
+                }
+                if (score>=best || pc_pop::noCops(c.x,c.y)) continue;
+                // Prefer another approach over a convoy in the first lane.
+                for (auto& other:patrols) if (other.unit && !other.passenger) {
+                    float dot=(other.cop.x-p.x)*(c.x-p.x)+(other.cop.y-p.y)*(c.y-p.y);
+                    if (dot>.7f*sqrtf(r)*other.distance()) score+=24;
+                }
+                if (score>=best) continue;
                 bool clear=true;
-                for (auto& other:cars) if (other.exists && hypotf(c.x-other.x,c.y-other.y)<(other.type==Cruiser ? 38 : 10)) clear=false;
+                for (auto& other:cars) if (other.exists && hypotf(c.x-other.x,c.y-other.y)<(groundUnit(other.type) ? 38 : 10)) clear=false;
                 if (!clear) continue;
                 d.next=onward(a,*b,true);
                 if (!d.next) continue;
@@ -417,16 +553,47 @@ bool plan(pc_car::Car& spawn) {
             }
         }
     }
-    return best<1e6f;
+    if (best>=1e6f) return false;
+    spawn.mission=chooseMission(p.wantedLevel,randomIndex(4));
+    return true;
 }
 void assign(Patrol& patrol,int h) {
     using namespace pc_car;
     patrol.unit=h;
     auto& c=cars[h-1];
     drivers[h-1]=pendingPatrol;
+    drivers[h-1].stars=player::g.wantedLevel;
     c.paint=5;
-    c.speed=7;
+    c.speed=pendingPatrol.barrierTicks ? 0 : 7;
     c.traffic=true;
     patrol.cop.motion=pc_ped::Seated;
+    // CCopPed::CCopPed and CCarAI::AddPoliceCarOccupants.
+    auto equip=[&](Patrol& member) {
+        auto& s=member.cop;
+        s.model=uniform(c.type);
+        if (s.model>=285) {
+            s.armour=s.model==285 ? 50 : 100;
+            s.weapons.give(s.model==285 ? 28 : s.model==286 ? 29 : 31,1000);
+        }
+    };
+    equip(patrol);
+    int stars=player::g.wantedLevel;
+    if (stars<2 || c.type==Bike || c.type==Rhino || partner(h)) return;
+    int active=0;
+    for (auto& other:patrols) if (other.cop.model) ++active;
+    int seats=c.type==Enforcer || c.type==Rancher ? 3 : 1;
+    for (int seat=1;seat<=seats && active<limits[stars>6 ? 6 : stars].officers;++seat) {
+        auto* mate=officer(create(c.x,c.y,c.z));
+        if (!mate) break;
+        ++active;
+        mate->unit=h;
+        mate->passenger=seat;
+        mate->cop.motion=pc_ped::Seated;
+        equip(*mate);
+        if (stars>2 && c.type==Cruiser) {
+            if (!randomIndex(4)) patrol.cop.weapons.give(25,1000);
+            else if (!randomIndex(4)) mate->cop.weapons.give(25,1000);
+        }
+    }
 }
 }

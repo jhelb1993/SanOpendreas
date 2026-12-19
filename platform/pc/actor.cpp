@@ -1,4 +1,5 @@
 #include "platform/pc/fight.h"
+#include "src/multiplayer/hit.h"
 #include "platform/pc/custom_models.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/preview_assets.h"
@@ -339,7 +340,7 @@ static const char* const actionNames[]={
 		"FIGHTIDLE","FightA_1","FightA_2","FightA_3","HIT_front","KO_skid_back",
         "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw",
         "KILL_Knife_Player","KILL_Knife_Ped_Damage","KILL_Knife_Ped_Die","Jetpack_Idle",
-        "FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
+        "FightA_G","FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
         "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land"
 	};
 static const char* activePedName;
@@ -508,6 +509,7 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     if (movement>=PC_FIGHT && movement<=PC_PUNCH3)
         clip=pc_fight::clip(pc_fight::active(),movement==PC_FIGHT ? 3 : movement-PC_PUNCH1);
     const char* name=movement<PC_TREAD ? pedNames[movement] : nullptr;
+    if (movement==PC_STOMP) name=actionNames[movement-PC_OPEN_L];
     if (movement>=PC_FIGHT && movement<=PC_KNIFE_DOWN) {
         name=actionNames[movement-PC_OPEN_L];
         if (movement<=PC_PUNCH3) {
@@ -1181,7 +1183,8 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	const char* names[]={female ? "WOMAN_walknorm" : "WALK_civi","IDLE_chat",
 	                     female ? "woman_run" : "run_civi","IDLE_stance","CAR_jackedLHS","getup","CAR_sit",
 	                     "HIT_front","FightA_1","KO_skid_back","WEAPON_crouch","CAR_getin_LHS","CAR_getin_RHS",
-                         "CAR_getout_LHS","CAR_getout_RHS","CAR_shuffle_RHS"};
+                         "CAR_getout_LHS","CAR_getout_RHS","CAR_shuffle_RHS",
+                         "KO_skid_front","KO_skid_back","FLOOR_hit","FLOOR_hit_f","getup","getup_front"};
 	static_assert(sizeof names/sizeof *names==BladeIdle);
 	for (int i=0;i<BladeIdle;i++) m.motions[i]=animstore::acquire(block,names[i]);
 	if (!m.motions[Walk] || !m.motions[Idle] || glGetError()!=GL_NO_ERROR) return false;
@@ -1311,6 +1314,33 @@ static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* cu
         aimArms(rig,world,s.weapons.selected,s.aimPitch,s.shotAge,
                 s.motion!=Seated && pc_weapons::twin(s.weapons.selected,&s),s.aimBlend,s.seatYaw);
     if (s.special==24) cuffPose(rig,world,weights[0]/4096.f);
+}
+// Sample independently of visibility. Off-screen actors may never have
+// rendered, and the 3DS renderer can skip poses at long distances.
+bool sampleHitPose(int slot,const State& state,anim::Player& playback,mp::HitPose& body) {
+    if (slot<0 || slot>=PlayerSkin || !playback.clip.data) return false;
+    auto& m=civilians[slot];
+    anim::Local locals[N];
+    s32 world[N*12];
+    if (state.motion==Chat) {
+        memcpy(locals,m.standing,m.rig.numBones*sizeof(*locals));
+        anim::Local* base=locals;
+        anim::overlayRotations(&m.rig,playback,&base,1);
+    } else sampleBody(&m.rig,playback,locals);
+    if (state.aiming) pc_weapons::npcPose(state,m.rig,locals);
+    composePose(state,m.rig,locals,world);
+    body.mask=0;
+    for (int i=0;i<m.rig.numBones;i++) {
+        const auto* v=world+i*12+9;
+        body.set(m.rig.nodes[i].boneId,v[0]/4096.f,v[1]/4096.f,
+                 v[2]/4096.f+(state.motion==Seated ? 0.f : m.height));
+    }
+    if (body.mask!=0x1ffff) return false;
+    // The upper torso capsule has a 15 cm end cap. Stop its axis below
+    // the neck so the cap cannot swallow the head on shorter skeletons.
+    for (int i=0;i<3;i++)
+        body.joint[3][i]+=.35f*(body.joint[2][i]-body.joint[3][i]);
+    return true;
 }
 void render(int slot,const State& state,anim::Player& playback,const unsigned char light[3]) {
     const bool localPlayer=&playback==&alternatePose || (mp_playing() && mp_game::localClimber(state));

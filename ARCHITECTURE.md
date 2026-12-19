@@ -773,6 +773,19 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   boats. 01F3 checks online airborne vehicles even without a local driver.
   The Linux PC_TEST_MODELS test cycles through IDs 400–611 and checks
   dynamics for 446, 487, 522 and 593.
+  Bikes use wheel_front and wheel_rear transformed through the fork hierarchy
+  for axle spacing and rotating wheels. The centre rises around the supporting
+  axle during wheelies and stoppies. Front lift limits steering authority.
+  Braking while leaning forward feathers the front brake above 3 m/s.
+  The contact mask feeds SCM 04FC, 07F1, 07F2 and 09D0. A leading wheel
+  segment checks walls and COL spheres feed the vehicle impulse solver.
+  CBike::DamageKnockOffRider weights the impulse by mass, direction, model
+  and player skill (stat 229 via 0629 and 0652). 08C6 protects individual
+  riders. A local driver releases after the contact solver, shares the
+  existing rollout and get-up sequence and sends the normal SA:MP exit.
+  Offline NPCs use the pedestrian launch and recovery path. Remote seats
+  remain server-controlled. PC_TEST_RULES with PC_TEST_BIKE checks BMX
+  and NRG-500 handling and repeats an impact with rider protection toggled.
   During gameplay, RPC 157 and 158 override the render camera only.
   RPC 162 releases the override. Position and look target are independent.
   Look-at changes are cuts, including requests for a smooth move.
@@ -1249,9 +1262,24 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Opcode 0851 updates health. Civilian fear and temper in pedstats.dat
   influence the choice between 05DD (flee) and 05E2 (fight). A fighter
   follows the player between swings and rechecks sight and reach at
-  contact. Each swing renews pursuit for twelve seconds. The task ends
+  contact. A surviving hit interrupts any pending contact and plays
+  HIT_front through its full duration. CTaskSimpleFightingControl supplies
+  the random attack interval at 60 Hz using pedstats.dat field J or
+  the SCM 07DD override. The first counter waits for recovery before
+  counting down. Later intervals include the swing itself. The melee
+  random stream is independent of pedestrian spawns and path choices.
+  Each swing renews pursuit for twelve seconds. The task ends
   beyond 25 m, on a large height change, or if the player dies, enters
   a vehicle or swims.
+  Offline standard fist contacts use UNARMED_1 damage (6, 9, 15) from
+  game/melee.h. The PCMELEE thread tests 0118 after 0851 and runs 05BB
+  on surviving knockdown hits before issuing the fight or flee order.
+  Street NPCs and foot patrols finish the fall, wait for the requested
+  ground interval, then get up. A negative interval holds the pose until
+  cancellation. A separate offline FightA_G checks the target handle,
+  forward reach, height and line of sight again at tick 21. A surviving
+  floor hit plays FLOOR_hit or FLOOR_hit_f and extends recovery. SA:MP
+  keeps its own hit reporting and does not run the offline fall task.
   A fatal hit suppresses both responses and holds the final fall pose
   for up to ten seconds. Vehicle initialization failure leaves a direct
   host fallback for on-foot damage and reactions.
@@ -1299,16 +1327,56 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Select an off-camera path node 23–44 m away outside no-cop zones.
   The officer joins a pursuit in place and counts against its budget.
   01F7 and 03BF suppress pursuit. Online sessions use server actors.
-- Desktop policing shares the LAPD officer (280) and cruiser (596)
-  models across ten patrol slots with SCM handles 17–26 for officers.
+- Offline Unix, Vita and 3DS patrols share ten officer slots with SCM
+  handles 17–26. The resident LAPD officer (280) and cruiser (596)
+  cover missing assets. car_model.cpp streams one stage per frame into
+  six slots after the online cache, retaining occupied or parked models.
+  Police skins share the script actor cache.
+  CStreaming::StreamCopModels alternates city bike shifts below three
+  stars (072C, HPV1000 523 with officer 284). CCarCtrl::ChoosePoliceCarModel
+  selects an Enforcer (427) one time in three at four stars, an FBI
+  Rancher (490) at five, and a Barracks or Rhino (433/432) at six.
+  Enforcers and Ranchers carry up to four officers. CCopPed equipment
+  for skins 285–287 includes a Micro-Uzi, MP5 or M4 and 50/100/100 armour.
+  CWanted::NumOfHelisRequired requests one Police Maverick (497) at
+  three stars and two above that. 096A controls dispatch and withdrawal.
+  Aircraft share the car pool and use separate 12/18 second response
+  clocks, orbital follow targets and line-tested bursts from four stars.
+  These flight paths, weapons timing and obstacle checks are local
+  approximations. There is no tank cannon or helicopter rappel task.
   The [CWanted pursuit limits](https://github.com/gta-reversed/gta-reversed/blob/master/source/game_sa/Wanted.cpp#L90-L126)
   allow 1/3/4/6/8/10 officers and 1/2/2/2/3/3 cars for stars 1–6.
   The desktop scheduler waits six seconds before the first dispatch and
   10/7/5 seconds between reinforcements at stars 1–2/3–4/5–6 respectively.
   Nearby unoccupied cruisers still count against the car budget within
-  65 m. Each officer owns their arrest timer, pose, pursuit state and blip.
+  65 m. Each officer owns their arrest timer, pose and pursuit state.
+  CCarAI::AddPoliceCarOccupants pairs a driver with a front passenger
+  from two stars if the officer budget permits. Above two stars the
+  driver and then the partner get successive 25% shotgun rolls, with
+  at most one shotgun per pair. Use one radar trace for the car and
+  individual traces after dismounting through 05CD and 06E4.
   traffic.cpp selects an approaching lane 60–120 m away with an onward
   link, outside restricted zones and at least 38 m from other cruisers.
+  Rank lanes against up to two seconds (45 m) of vehicle motion and
+  penalize repeated approaches from the same direction. Both the spawn
+  and a point eight metres down the lane must be outside the view.
+  Above two stars, a reinforcement can deploy across an off-screen
+  lane ahead of a moving vehicle if another unit is already chasing.
+  Use CWanted weights 12/18/24/30 per hundred at stars 3–6, sampled
+  once per eligible dispatch. Keep the lane route so the barrier car
+  can resume driving on a diversion, impact or eight-second timeout.
+  Scripted roadblock lines (04C0/04C1) are a separate system.
+  Placement and dispatch timing are local approximations. The reference
+  CCarCtrl::GenerateOneRandomCar delegates to the original executable.
+  police_chase.h adapts CCarAI mission weights, cruise speeds and
+  MellowOutChaseSpeed to the shared Unix, Vita and 3DS traffic loop.
+  Change from road links to a clear intercept at 20 m (40 m head-on)
+  and back at 50 m or when obstructed. A clear approach to a stopped
+  vehicle can start at 50 m. Limit speed by remaining braking distance
+  and hold heading inside 9 m to prevent repeated U-turns. Officers wait for about 2.5 s
+  of slow target motion before exiting near an upright player vehicle.
+  When pursuit ends, nearby cruisers lose their siren and resume lane
+  following. Offline dispatch is disabled during multiplayer.
   The camera check uses the current view pose and rendered aspect ratio
   with extra clearance at the edges. Foot backup requires an off-camera
   floor hit 14–24 m away and a player on foot. SCM creates and directs
@@ -1357,6 +1425,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   up to 32 COL2/COL3 spheres from the vehicle's DFF clump extension in
   the same pass. A missing or invalid body uses eight fallback spheres.
   The transformed spheres check world geometry and other cars in 3D.
+  The in-memory DFF body holds up to 128 spheres (bus 34, Marquis 117).
+  Each model caches the enclosing radius of its collision spheres about
+  the model origin. The pair test rejects disjoint bounds before testing
+  individual spheres, including long vehicles such as buses.
   Pair contacts weight the normals and contact points by squared penetration.
   CPhysical::ApplyCollision and ApplyCollisionAlt use mass and turn mass
   to transfer linear and angular momentum at the contact point. The SDL player car uses a 60 Hz adaptation of
@@ -1367,6 +1439,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The limiter uses the dry tarmac coefficient and forward speed along
   the chassis. Opposite lock requires lateral chassis speed above 2.5 m/s
   against the steering input. Rear slip alone does not lift the limit.
+  Handling flag 0x10 disables the handbrake. Flag 0x20 steers the rear
+  axle alone. Flag 0x40 uses the handbrake for opposite rear steering
+  with gradual release. Wheel rendering uses both axle angles, including
+  SA:MP driver sync (packet 200) with separate handbrake input.
   cTransmission gear thresholds and acceleration are cached per model.
   Pedal direction, gear selection and engine inertia use velocity projected
   onto the pitched forward axis, including the vertical part of SCM 04BA.
@@ -1375,6 +1451,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   tick. 0918 overrides automatic ignition for a vehicle. 081D blocks
   restarts while broken. FIX_CAR restores automatic ignition. The same
   engine state gates traction, traffic acceleration and engine audio.
+  Player nitrous doubles thrust and halves engine inertia except during
+  a gear change. With nitrous fitted, tyre heat adds no rear grip.
   Traffic spends 09E9 charge only when accelerating above 2.5 m/s. It
   doubles the acceleration limit for up to 60 ticks without bypassing
   route speed targets. This approximates nitrous on the path controller.
@@ -1397,9 +1475,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   limit. Reverse wheelspin is cleared after resolving the contact impulse.
   Anti-dive uses the actual brake or drive state of each wheel.
   Suspension and tyres use the 3D velocity and moment arm at each patch.
+  SCM 01EC scales spring support by 0.75 and doubles damping before
+  the damping cap. Below 7.5 m/s hydraulics cap the damping coefficient
+  at 0.1 and hydraulic geometry increases spring force by 50%.
   A 0.1 degree/s yaw dead zone applies only with straight steering and
   four intact, rolling tyres without slip.
-  The handbrake locks the rear wheels. Simultaneous gas and brake can
+  On conventional cars the handbrake locks the rear wheels. Simultaneous gas and brake can
   spin driven rear wheels from rest. Steering during a rear burnout
   generates yaw based on axle position and turn mass. Hot rear tyres
   do not boost grip while the handbrake is engaged. Independent wheel rates
@@ -1448,8 +1529,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and resets the drive response to 0.1 for touchdown.
   Gravity continues past full suspension travel. A longer ground query
   tracks the landing surface and limits falls into unloaded geometry.
-  Pitch and roll wrap through full turns. Motion uses up to 16 collision
-  substeps per tick based on linear and angular speed. ApplyTurnSpeed
+  Pitch and roll wrap through full turns. Motion uses up to 32 collision
+  substeps per tick based on linear speed and the angular travel of
+  the hull about the centre of mass. ApplyTurnSpeed
   rotates the entire basis about the centre of mass using Rodrigues'
   formula. The renderer and camera use the closest equivalent Euler heading.
   02F8 and 02F9 use the horizontal components of the pitched forward axis.
@@ -1464,7 +1546,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The player can enter at the nearest unobstructed front door below 1.5 m/s
   and exit at low speed onto clear ground. An overturned car uses a checked
   landing without the upright door animation. The player approaches the door,
-  opens it, pulls out any driver, enters, closes the door and takes control.
+  opens it, pulls out an eligible driver, enters, closes the door and takes control.
+  Offline entry rechecks driver protection (039E and 0526) after opening.
+  SCM drivers keep their actor handles and inventory. Passengers without
+  stay or exit restrictions get a leave task. Ambient drivers use pedestrian
+  temperament to flee or pursue the car for up to six seconds after recovery.
+  A pursuer can force a checked player exit at low speed and resume traffic
+  with the original skin through the driver entry task (05CB). Theft requires
+  a nearby officer with line of sight. SA:MP keeps server-controlled seats
+  and wanted levels.
   Entering an empty car from the right adds the seat shuffle. Approaching
   an occupied car on the right tries a path around the rear or front.
   Each animation advances at 60 Hz. During the door clips the car renderer
@@ -1529,8 +1619,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   component stores a bounded displacement in centimetres. Local and full
   repairs clear it. Shared DFF geometry and collision spheres stay intact.
   A 12-entry cosmetic fragment pool reuses the original
-  meshes for 150 ticks. Hard side impacts can puncture a tyre and repeated
-  severe collisions can knock off a door or bumper. SCM tyre masks are
+  meshes for 150 ticks. Hard side impacts can puncture a tyre. Repeated
+  severe impacts remove bumpers and progress doors, bonnet and boot
+  from damaged to loose. Each further severe hit on a loose hinge has
+  a one-in-eight chance to tear it off (CDamageManager::ProgressDoorDamage).
+  Collision, SCM and SA:MP share removePart. The online clock advances
+  hinges and fragments independently of offline traffic and fire damage.
+  RPC 106 spawns debris only on removal of an attached, loaded component.
+  Stream-in snapshots and duplicate updates do not generate fragments.
+  SA:MP damage bytes cover the bonnet, boot and two front doors only.
+  SCM tyre masks are
   shared in scm_rules.h. Wheel rendering remaps FL/RL/FR/RR to FL/FR/RL/RR.
   Flats reduce grip and acceleration, add drag and pull toward the flat side.
   NPC traffic also lowers cruise speed. The shared carBurning rule drives
@@ -1614,8 +1712,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   per step. Skip the gunflash atomic and attach the body to bone 24.
   The 3DS staging script includes the firing set, pickup meshes and anim.img.
   Walk updates run the magazine, aim and reload timers at 60 Hz. Shots
-  test map geometry, actors and car spheres in distance order. PCMELEE
-  passes a nonzero armour flag for gunfire to 0851. The damage log records
+  test map geometry, actors and car spheres in distance order. Offline
+  NPCs use the same 17-joint HitPose capsules as multiplayer. Nearby
+  ray candidates sample animation on demand, sharing one local pose per
+  simulation tick across camera, muzzle and shotgun pellet traces.
+  CPedDamageResponseCalculator::ComputeWillForceDeath makes NPC head
+  hits lethal with free aim, rifle 33/34 or an exposed vehicle occupant.
+  Other eligible gun hits to the head have a one-in-eight chance. SCM
+  0446 can disable forced death. Bullet immunity still blocks all damage.
+  PCMELEE passes an armour flag for ordinary shots to 0851. Critical
+  hits deduct the normal armour amount first and pass remaining health
+  to 0851 without a second armour deduction. The damage log records
   the weapon ID and player attacker. Up to 16 drops can trigger PCGUN
   (01B2 and 01B9). Each actor owns an SCM inventory. Offline YOLO keeps
   a separate snapshot and parks alternate guns outside occupied slots.
@@ -1623,6 +1730,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   selectable. SCM grants, selection, ammo writes and removal include
   parked guns. Each gun retains its own magazine across switches.
   Types 22 through 34 and 38 use standard-skill weapon.dat values.
+  Offline NPC bullets hitting the player use the 0.33 multiplier from
+  CPedDamageResponseCalculator::AccountForPedDamageStats before armour.
+  VehicleHost carries fractional damage in hundredths until the next hit
+  and clears it on death or script startup. Explicit SCM 0851 amounts,
+  vehicle damage and SA:MP damage retain their original units.
+  NPC fire checks the intended line before aiming, then traces the fired
+  round with an approximate angular spread. 02E2 overrides the default
+  accuracy of 60 (68 for SWAT, 76 for FBI and 84 for soldiers). A clear
+  shot can miss or strike intervening geometry without refunding ammo.
   CWeapon::Reload caps the clip by total ammo. CWeapon::FireInstantHit
   supplies the reference pellet counts (15 for pump and sawn-off, four
   for SPAS-12). Cadence, reload timing and spread are approximations.

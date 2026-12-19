@@ -114,7 +114,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 103 | ClientCheck | Yes | Yes | Partial | Type 2 samples native player or occupied vehicle physics and SCM proofs. Unrepresented solver bits stay clear. Type 72 reports uptime. Checksums for Windows process memory (5, 69) and runtime model or collision structures (70, 71) remain unsupported. |
 | 104 | EnableStuntBonusForPlayer | Yes | - | Handled |  |
 | 105 | PlayerTextDrawSetString | Yes | - | Handled |  |
-| 106 | SetVehicleDamageStatus | Yes | Yes | Handled |  |
+| 106 | SetVehicleDamageStatus | Yes | Yes | Handled | Live bumper and hinge removal emits debris once. Initial snapshots only set damage. Rear doors have no damage byte. |
 | 107 | SetCheckpoint | Yes | - | Handled |  |
 | 108 | ShowGangZone | Yes | - | Handled |  |
 | 111 | ToggleWidescreen | Yes | - | Handled |  |
@@ -190,7 +190,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 
 | ID | Name | RX | TX | Status | Notes |
 |---:|---|---|---|---|---|
-| 200 | PlayerVehicleSync | Yes | Yes | Handled | Driver input, steering, three-axis prediction, landing gear and shared thrust/train word. Physics and aircraft visuals remain engine-specific. |
+| 200 | PlayerVehicleSync | Yes | Yes | Handled | Driver input, distinct brake and handbrake bits, axle steering, three-axis prediction, landing gear and shared thrust/train word. Physics and aircraft visuals remain engine-specific. |
 | 201 | PlayerRconCommand | - | Yes | Handled | /rcon sends packet 201 with a 32-bit byte count. Server replies arrive as messages. |
 | 203 | PlayerAimSync | Yes | Yes | Handled | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. Ignore late pre-shot aim. |
 | 204 | PlayerWeaponsUpdate | - | Yes | Handled |  |

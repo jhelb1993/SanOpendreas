@@ -7,11 +7,12 @@ extern "C" {
 #include "tools/portable/pedparse.h"
 }
 
+namespace mp { struct HitPose; }
 namespace scm { struct Combat; struct AimOrder; }
 namespace pc_ped {
 constexpr int Civilians=32, GangCount=8, GangSkins=3;
 constexpr int Models=Civilians+GangCount*GangSkins+1, Capacity=15;
-enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, Stealth, Stabbed, KnifeDown, Jetpack, MotionCount };
+enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, FallBack, FallFace, FloorHit, FloorFace, GetUp, GetUpFront, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, Stealth, Stabbed, KnifeDown, Jetpack, MotionCount };
 struct State {
     int model;
     float x,y,z,heading,speed;
@@ -35,6 +36,10 @@ struct State {
     float gunTravel=0;
     int area=0;
     bool frozen=false,skipCollision=false;
+    bool stayOnBike=false,bikeFall=false;
+    int groundTicks=0;
+    bool prone() const { return motion>=FallBack && motion<=FloorFace; }
+    bool recovering() const { return prone() || motion==GetUp || motion==GetUpFront; }
     struct Barrel { float angle{},speed{}; } barrel{};
     int reloadAge=-1;
     float aimBlend=0; // Visual only, independent of the network firing flags.
@@ -66,7 +71,11 @@ void alertGang(int handle,int enemy=1);
 void changeAttitude(int handle,int value,int to,bool clear);
 void attack(int handle,int enemy,bool passive=false);
 int target(float heading,float range);
-void strike(float heading,int damage);
+int floorTarget(float heading);
+void strike(float heading,int damage,bool knock=false,int stomp=0);
+void fall(int h,bool front,int ms);
+bool recoveryStep(State& s,int slot,anim::Player& pose);
+void endRecovery(int h);
 void addArmour(int handle,int amount);
 void setCash(int handle,int amount);
 void scriptWallet(int handle,int amount);
@@ -75,7 +84,9 @@ void setHealth(int handle,int hp);
 void setRules(int handle,uint16_t mask,uint16_t bits);
 void setMaxHealth(int handle,int hp);
 void respond(int handle,bool fight,int milliseconds);
-void scriptHit(int handle,int damage,bool retaliate,int weapon=0,int attacker=1);
+void scriptHit(int handle,int damage,bool retaliate,int weapon=0,int attacker=1,bool knock=false,bool critical=false);
+const mp::HitPose* shotPose(int handle);
+bool sampleHitPose(int slot,const State& s,anim::Player& pose,mp::HitPose& body);
 void playerHit();
 int chooseSkin();
 int loadedSkin(unsigned model);
@@ -102,7 +113,8 @@ void releaseModel(int slot);
 void snapshot(int slot,anim::Player& pose,anim::Local* out);
 bool bindAnimation(int slot,anim::Player& pose,anim::Clip clip);
 bool drawDriver(int id,const unsigned char light[3]);
-void pullDriver(int id,float x,float y,float z,float heading);
+bool canTakeDriverSeat(int car);
+bool pullDriver(int id,float x,float y,float z,float heading);
 void seated(int slot,const unsigned char light[3]);
 void separate(float& x,float& y,float z);
 bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def);

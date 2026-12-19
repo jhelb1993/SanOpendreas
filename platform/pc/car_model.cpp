@@ -34,6 +34,7 @@ struct Part {
     unsigned bit;
     int hinge;
     bool intact,damaged,lod;
+    bool bikeWheel{};
     uint8_t extra{};
 };
 struct Fragment {
@@ -346,11 +347,17 @@ bool readModel(original_world& world) {
             }
         }
     }
+    // Bound the collision spheres about the rotation origin, including
+    // fallback bodies and long vehicles whose COL centre is offset.
+    for (float& axis:model.body.bound_center) axis=0;
+    model.body.bound_radius=0;
     for (unsigned i=0;i<model.body.count;i++) {
         const auto& sphere=model.body.spheres[i];
+        const float reach=sqrtf(sphere.x*sphere.x+sphere.y*sphere.y+sphere.z*sphere.z)+sphere.r;
+        model.body.bound_radius=fmaxf(model.body.bound_radius,reach);
 #ifdef __3DS__
         // Allow extra space for open doors and the projected footprint.
-        drawRadius=fmaxf(drawRadius,sqrtf(sphere.x*sphere.x+sphere.y*sphere.y+sphere.z*sphere.z)+sphere.r+1.f);
+        drawRadius=fmaxf(drawRadius,reach+1.f);
 #endif
         model.roofZ=fmaxf(model.roofZ,sphere.z+sphere.r);
     }
@@ -429,11 +436,25 @@ bool readModel(original_world& world) {
     if (model.bike()) {
         model.wheelbase=1.4f;
         model.rideHeight=.55f;
+        // Wheel dummies are relative to the fork, not the chassis.
         for (unsigned i=0;i<mesh.frame_count;i++) {
-            auto& f=mesh.frames[i];
-            if (!strcmp(f.name,"wheel_front"))
-                model.rideHeight=fmaxf(.32f,model.ide.wheel_front*.5f-f.pos[2]);
+            const auto& f=mesh.frames[i];
+            int axle=!strcmp(f.name,"wheel_front") ? 0 : !strcmp(f.name,"wheel_rear") ? 2 : -1;
+            if (axle<0) continue;
+            parts[i].bikeWheel=true;
+            auto& hub=model.wheel[axle];
+            for (int j=0;j<3;j++) hub[j]=f.pos[j];
+            for (int k=f.parent;k>=0;k=mesh.frames[k].parent) {
+                const auto& parent=mesh.frames[k];
+                const auto& r=parent.rot;
+                const float x=hub[0],y=hub[1],z=hub[2];
+                for (int j=0;j<3;j++) hub[j]=parent.pos[j]+r[j]*x+r[j+3]*y+r[j+6]*z;
+            }
+            if (!axle) model.rideHeight=fmaxf(.32f,model.ide.wheel_front*.5f-hub[2]);
         }
+        float length=model.wheel[0][1]-model.wheel[2][1];
+        if (length>.75f && length<3.f) model.wheelbase=length;
+        else { model.wheel[0][1]=.7f; model.wheel[2][1]=-.7f; }
     } else if (model.rotor() || model.plane()) model.rideHeight=1.2f;
     if (model.wheelbase<=1 || wheel<0) road=false;
     if (!road) {
@@ -598,6 +619,13 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
         const GLdouble m[]={r[0],r[1],r[2],0,r[3],r[4],r[5],0,r[6],r[7],r[8],0,
                             f.pos[0],f.pos[1],f.pos[2],1};
         glMultMatrixd(m);
+        if (model.rotor() && car.spin) {
+            if (!strcmp(f.name,"moving_rotor") || !strcmp(f.name,"static_rotor"))
+                glRotatef(car.spin*57.29578f,0,0,1);
+            if (!strcmp(f.name,"moving_rotor2") || !strcmp(f.name,"static_rotor2"))
+                glRotatef(car.spin*114.59156f,1,0,0);
+        }
+        if (parts[frame].bikeWheel) glRotatef(-car.spin*57.29578f,1,0,0);
         int hinge=parts[frame].hinge;
         if (hinge>=0 && car.doors[hinge]>0) {
             float angle=doorDegrees(model.handling.model_flags,hinge)*car.doors[hinge];
@@ -870,7 +898,8 @@ void draw(const Car& car,const unsigned char light[3]) {
         glPushMatrix();
         glTranslatef(0,0,car.travel[i]);
         applyFrame(dummies[i],car);
-        if (i<2) glRotatef(car.steer*57.29578f,0,0,1);
+        const float angle=car.wheelAngle(model.handling.handling_flags,i<2);
+        if (angle) glRotatef(angle*57.29578f,0,0,1);
         // DFF order FL,FR,RL,RR differs from eCarWheel FL,RL,FR,RR.
         static constexpr unsigned bits[]={1,4,2,8};
         if (car.burst&bits[i]) {
@@ -1062,7 +1091,8 @@ void unload() {
     remap=0; memset(exhaust,0,sizeof exhaust);
     mesh={}; model={}; road=false; stage=loaded=textureCount=0; wheel=-1;
 }
-} assets[ModelCount+Capacity];
+} assets[pc_police::End];
+int unitState[pc_police::End-pc_police::Bike];
 int requests[Capacity],states[Capacity];
 int loading;
 bool surfacesLoaded;
@@ -1263,8 +1293,51 @@ void unload() {
     for (auto& p:partsByID) p.release();
     for (auto& piece:pieces) piece={};
     for (auto& asset:assets) asset.unload();
+    memset(unitState,0,sizeof unitState);
     loading=0;
     surfacesLoaded=false;
     clearRoads();
+}
+}
+
+namespace pc_police {
+bool available(int type) {
+    return type>=Bike && type<End && pc_car::unitState[type-Bike]>0 &&
+           !pc_scm::rules().traffic.blocked(vehicles[type-Bike]);
+}
+
+// One existing DFF/TXD loader stage per frame. Keep models pinned while
+// any spawned, parked or stolen vehicle still references that slot.
+void stream(original_world& world) {
+    using namespace pc_car;
+    int stars=wanted() ? player::g.wantedLevel : 0;
+    bool loaded=false;
+    for (int type=Bike;type<End;++type) {
+        int id=vehicles[type-Bike];
+        auto& state=unitState[type-Bike];
+        auto& asset=assets[type];
+        bool need=type==Bike ? stars && stars<3 && bikeShift() :
+            type==Enforcer ? stars==4 : type==Rancher ? stars==5 :
+            type==Heli ? pc_scm::rules().pursuitHeli(stars) : stars==6;
+        if (!need || pc_scm::rules().traffic.blocked(id)) {
+            if (!state && !asset.stage) continue;
+            bool used=false;
+            for (auto& c:cars) if (c.exists && c.type==type) used=true;
+            if (!used) {
+                for (auto& part:pieces) if (part.source.type==type) part={};
+                asset.unload();
+                state=0;
+            }
+            continue;
+        }
+        if (loaded || state) continue;
+        loaded=true;
+        state=asset.load(world,id);
+        if (state>0 && !asset.road && !asset.model.specialized()) state=-1;
+        if (state<0) {
+            fprintf(stderr,"Police vehicle %d unavailable\n",id);
+            asset.unload();
+        }
+    }
 }
 }

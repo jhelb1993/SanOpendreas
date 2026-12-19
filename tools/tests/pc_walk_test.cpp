@@ -3,6 +3,7 @@
 #include "platform/pc/fight.h"
 #include "platform/pc/vehicle_pose.h"
 #include "src/multiplayer/session.h"
+#include "src/multiplayer/hit.h"
 #include "game/animstore.h"
 #include "platform/pc/jetpack.h"
 extern "C" {
@@ -39,6 +40,7 @@ extern "C" {
 #include "platform/pc/road_rules.h"
 #include "platform/pc/pedestrians.h"
 #include "platform/pc/police.h"
+#include "platform/pc/police_chase.h"
 #include "platform/pc/population.h"
 #include "game/collision.h"
 #include "game/world.h"
@@ -393,6 +395,30 @@ static void roadTest() {
     assert((a.damaged&(Front|Hood|Glass))==(Front|Hood|Glass));
     b={}; a=original;
 
+    // Repeated longitudinal impacts strike both the bonnet and boot.
+    // Reset the approach velocities, preserving the actual damage state.
+    auto crash=[&]() {
+        a.speed=25; b.speed=-25;
+        for (Car* car:{&a,&b}) {
+            car->yawRate=car->pitchRate=car->rollRate=car->lateral=car->vertical=0;
+        }
+        assert(contact(a,a));
+    };
+    b=a; b.x-=5;
+    crash();
+    assert((a.damaged&Hood) && (b.damaged&Trunk) && !a.freeDoors && !b.freeDoors);
+    crash();
+    assert((a.missing&Front) && (b.missing&Rear));
+    assert((a.freeDoors&1) && (b.freeDoors&2) && a.doors[0]>0 && b.doors[1]>0);
+    a.speed=b.speed=0;
+    for (int i=0;i<60;i++) stepDamageVisuals();
+    assert(!a.doors[0] && !b.doors[1] && (a.freeDoors&1) && (b.freeDoors&2));
+    for (int i=0;i<256 && (!(a.missing&Hood) || !(b.missing&Trunk));i++) crash();
+    assert((a.missing&Hood) && (b.missing&Trunk) && !a.freeDoors && !b.freeDoors);
+    repair(a); repair(b);
+    assert(!a.missing && !b.missing && !a.damaged && !b.damaged);
+    b={}; a=original;
+
     // Look directly at a signal in the original exterior map.
     bool found=false;
     for (size_t i=0;i<view.world.instance_count;i++) {
@@ -484,6 +510,159 @@ static void rulesTest() {
         assert(!vm.thread(id)->faulted && !vm.thread(id)->active);
         return vm.thread(id)->condResult;
     };
+    if (getenv("PC_TEST_ACCURACY_RULES")) {
+        while (!pc_peds_step(&view)) {}
+        int h=pc_police::create(p.x,p.y-10,p.z);
+        assert(h>1 && h<128);
+        auto* rules=pc_ped::combatRules(h);
+        assert(rules && !rules->accuracy);
+        run({0xe2,2,I,uint8_t(h),I,0});
+        assert(rules->accuracy==1);
+        run({0xe2,2,I,uint8_t(h),I,100});
+        assert(rules->accuracy==101);
+        p.health=100; p.armour=0;
+        run({0x51,8,I,1,I,25,I,1});
+        assert(p.health==75);
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("SCM 02E2 accuracy and unscaled 0851 damage OK");
+        return;
+    }
+    if (getenv("PC_TEST_CRITICAL_RULES")) {
+        while (!pc_peds_step(&view)) {}
+        int h=pc_ped::createScript(4,-1,p.x+2,p.y,p.z);
+        assert(h>1 && h<128);
+        const auto* actor=pc_ped::lookup(h);
+        run({0x46,4,I,uint8_t(h),I,0});
+        assert(actor->rules&scm::EntityRules::NoCritical);
+        run({0x46,4,I,uint8_t(h),I,1});
+        assert(!(actor->rules&scm::EntityRules::NoCritical));
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("SCM 0446 critical hit protection OK");
+        return;
+    }
+    if (getenv("PC_TEST_JACK")) {
+        while (!pc_peds_step(&view)) {}
+        auto& c=current();
+        auto seat=[&](int slot) {
+            int h=pc_ped::createScript(4,-1,p.x+2,p.y,p.z);
+            assert(h>1 && h<128);
+            pc_ped::board(h,1,slot);
+            assert(pc_ped::lookup(h)->car==1);
+            return uint8_t(h);
+        };
+        const auto driver=seat(-2),passenger=seat(0);
+        auto& d=*pc_ped::scriptActor(driver);
+        const auto before=d;
+        pc_walk_resume(c.x,c.y-1.9f,p.z);
+        run({0x9e,3,I,driver,I,1});
+        assert(!pc_vehicle_near());
+        run({0x9e,3,I,driver,I,0,0x26,5,I,driver,I,1});
+        assert(!pc_vehicle_near());
+        run({0x26,5,I,driver,I,0,0x26,5,I,passenger,I,1});
+        auto frame=[&](bool use=false) {
+            pc_actions a{};
+            a.interact=use;
+            pc_play_move(&view,&a,0,0,0,1.f/60);
+        };
+        for (int attempt=0;attempt<2;attempt++) {
+            assert(pc_vehicle_near());
+            frame(true);
+            for(int n=0;n<300 && c.stage==Stage::Approach;n++) frame();
+            assert(c.stage==Stage::Open);
+            if (!attempt) run({0x9e,3,I,driver,I,1});
+            for(int n=0;n<200 && c.stage==Stage::Open;n++) frame();
+            if (!attempt) {
+                assert(c.stage==Stage::Free && !c.occupied && d.car==1);
+                run({0x9e,3,I,driver,I,0});
+            }
+        }
+        assert(c.stage==Stage::Pull && d.motion==pc_ped::Pulled && !d.car);
+        assert(d.health==before.health && d.model==before.model);
+        for(int n=0;n<400 && !c.occupied;n++) frame();
+        assert(c.occupied && pc_ped::lookup(passenger)->car==1);
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("SCM driver protection, takeover and passenger retention OK");
+        return;
+    }
+    if (getenv("PC_TEST_BIKE")) {
+        auto& rider=current();
+        const auto initial=rider;
+        int ids[Capacity]={481,522};
+        for (int slot=0;slot<2;slot++) {
+            int model=ids[slot];
+            for (int i=0;i<100 && modelFor(onlineType(model)).ide.id!=model;i++)
+                streamOnline(view.world,ids,slot);
+            rider=initial;
+            rider.type=onlineType(model);
+            auto& m=modelFor(rider.type);
+            assert(m.ide.id==model && m.bike());
+            rider.occupied=true;
+            rider.z=initial.groundZ+m.rideHeight;
+            assert(settle(rider) && rider.contacts==5);
+            const auto base=rider;
+            auto steer=[&](unsigned keys,int frames) {
+                for (int i=0;i<frames;i++) {
+                    specialStep(rider,keys);
+                    pc_scm::sampleStunt(true);
+                }
+            };
+            for (int sign:{-1,1}) {
+                rider=base;
+                rider.speed=7;
+                steer(sign>0 ? SA_INPUT_LEFT : SA_INPUT_RIGHT,20);
+                assert(rider.roll*sign<-.1f && rider.yawRate*sign>0);
+            }
+            rider=base;
+            rider.speed=6;
+            steer(SA_INPUT_UP|SA_INPUT_NOSE_UP,38);
+            fprintf(stderr,"Bike %d base %.2f wheelie %.3f mask %d lift %.2f\n",
+                    model,m.wheelbase,rider.pitch,rider.contacts,rider.z-base.z);
+            assert(rider.contacts==4 && rider.z>base.z+.05f && run({0xf1,7,I,0}));
+            assert(!run({0xd0,9,I,1}));
+            rider.speed=16;
+            steer(SA_INPUT_DOWN|SA_INPUT_NOSE_DOWN,32);
+            fprintf(stderr,"Stoppie %.3f mask %d\n",rider.pitch,rider.contacts);
+            assert(rider.contacts==1 && run({0xf2,7,I,0}));
+            rider=base;
+            assert(run({0xd0,9,I,1}));
+        }
+        auto& target=cars[1];
+        assert(&rider!=&target);
+        const auto base=rider;
+        while (!pc_peds_step(&view)) {}
+        int actor=pc_ped::createScript(4,-1,p.x+2,p.y,p.z);
+        assert(actor>1 && actor<128);
+        pc_ped::board(actor,1,0);
+        auto* npc=pc_ped::scriptActor(actor);
+        assert(npc && npc->car==1);
+        run({0x29,6,S,229,0,S,232,3,0x52,6,S,229,0,G,80,0});
+        assert(vm.globalInt(80)==1000 && pc_scm::bikeSkill()==1);
+        run({0x29,6,S,229,0,I,0});
+        for (int protect:{1,0}) {
+            run({0xc6,8,I,uint8_t(actor),I,uint8_t(protect)});
+            run({0xc6,8,I,1,I,uint8_t(protect)});
+            rider=base;
+            rider.speed=22;
+            target=initial;
+            target.x-=5;
+            pc_actions neutral{};
+            for (int i=0;i<12 && rider.occupied && !target.coast;i++)
+                pc_play_move(&view,&neutral,0,0,0,1.f/60);
+            fprintf(stderr,"Bike crash protected %d mounted %d target %.2f\n",protect,rider.occupied,target.speed);
+            assert(target.coast && rider.occupied==bool(protect));
+            assert(npc->stayOnBike==bool(protect) && npc->car==protect);
+            if (!protect) assert(npc->launch.active && npc->bikeFall);
+        }
+        assert(pc_actor_motion()==PC_ROLLOUT_L || pc_actor_motion()==PC_ROLLOUT_R);
+        assert(!rider.damaged && rider.coast);
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("Bike lean, wheel contacts, crash and SCM protection OK");
+        return;
+    }
     if (getenv("PC_TEST_IMMERSION")) {
         // 018C controls the same helicopter gate as network sound 1000/1001.
         run({0x8c,1,I,0,I,0,I,0,S,0xe8,3});
@@ -549,7 +728,27 @@ static void rulesTest() {
         assert(pc_actor_motion()==PC_PUNCH3 && pc_fight::active()==1);
         run({0xfe,7,I,1,I,4,I,0});
         assert(pc_fight::active()==0);
-        puts("SCM 07FE style and move masks OK");
+        while (!pc_peds_step(&view)) {}
+        auto fighter=[&](float side,uint8_t rate) {
+            int h=pc_ped::createScript(4,-1,p.x+side,p.y,p.z);
+            assert(h>1 && h<128);
+            run({0xdd,7,I,uint8_t(h),I,rate});
+            assert(pc_ped::combatRules(h)->rate==rate+1);
+            pc_ped::attack(h,1);
+            return h;
+        };
+        const int slow=fighter(-1,0),fast=fighter(1,100);
+        // The first swing starts after 100..500 ticks at rate 0 and
+        // 15..74 at rate 100, independent of the random sample.
+        bool swung=false;
+        for (int n=0;n<80;n++) {
+            pc_ped::tick(false);
+            assert(pc_ped::lookup(slow)->motion!=pc_ped::Counter);
+            swung|=pc_ped::lookup(fast)->motion==pc_ped::Counter;
+        }
+        assert(swung);
+        pc_peds_close(&view);
+        puts("SCM 07DD melee cadence and 07FE style and move masks OK");
         return;
     }
     {
@@ -634,6 +833,10 @@ static void rulesTest() {
     assert(mp_game::widescreen() && !vm.rules().canPause());
     run({0xa3,2,I,0});
     assert(!mp_game::widescreen() && mp_game::showClock());
+    run({0x2c,7,I,0,0x6a,9,I,0});
+    assert(!vm.rules().copsOnBikes && !vm.rules().pursuitHeli(4));
+    run({0x2c,7,I,1,0x6a,9,I,1});
+    assert(vm.rules().copsOnBikes && vm.rules().pursuitHeli(3));
     if (getenv("PC_TEST_WANTED_RULES")) {
         using namespace pc_street;
         run({0xf0,1,I,3,0x0d,1,I,0,I,6,0x0f,5,G,80,0,0xc0,1,I,0,G,84,0});
@@ -2008,7 +2211,7 @@ static void driveTest() {
                 for (int j=0;j<48;j++) pc_car::specialStep(c,keys);
                 fprintf(stderr,"Class %d speed %.2f height %.2f pitch %.2f roll %.2f heading %.2f\n",
                         id,c.speed,c.z,c.pitch,c.roll,c.heading);
-                if (id==522) assert(c.roll>.1f && c.heading>.05f && c.speed>6);
+                if (id==522) assert(c.roll<-.1f && c.heading>.05f && c.speed>6);
                 if (id==446) assert(c.z>-.1f && c.z<.6f && c.speed>1 && c.heading>0);
                 if (id==487) assert(c.z>61 && c.heading>0);
                 if (id==593) {
@@ -4750,6 +4953,47 @@ static void driveTest() {
         puts("Cover, staggered shots, ducking, passenger and driver weapons OK");
         return;
     }
+    if (getenv("PC_TEST_HEAD")) {
+        while (!pc_peds_step(&view)) {}
+        step(0,0,2);
+        auto& p=player::g;
+        auto& actor=*pc_ped::scriptActor(2);
+        pc_weapon_toggle();
+        assert(p.weaponType==22);
+        auto fireAt=[&](unsigned bone) {
+            const auto* pose=pc_ped::shotPose(2);
+            assert(pose);
+            const auto* joint=pose->joint[bone];
+            actor.heading=0;
+            actor.x=p.x+.95f-joint[0];
+            actor.y=p.y+2.5f-joint[1];
+            actor.z=p.z;
+            float yaw=0,pitch=atan2f(1.15f-joint[2],2.5f);
+            pc_actions input{};
+            input.aim=input.free_aim=1;
+            for (int n=0;n<22;n++) pc_weapons::tick(input,yaw,pitch);
+            input.attack=1;
+            pc_weapons::tick(input,yaw,pitch);
+            pc_car::updateScript(17);
+            fprintf(stderr,"Joint %u at %.2f, hp %d armour %d\n",bone,joint[2],actor.health,actor.armour);
+        };
+        actor.armour=100;
+        actor.rules=scm::EntityRules::Bullet;
+        fireAt(4);
+        assert(actor.health==100 && actor.armour==100);
+        actor.rules=scm::EntityRules::NoCritical;
+        fireAt(4);
+        assert(actor.health==100 && actor.armour==75);
+        actor.rules=0;
+        fireAt(2);
+        assert(actor.health==100 && actor.armour==50);
+        fireAt(4);
+        assert(!actor.health && actor.armour==25 && actor.motion==pc_ped::Down);
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("Free-aim headshots, normal armour loss and critical immunity OK");
+        return;
+    }
     if (getenv("PC_TEST_SHOOTING")) {
         do result=pc_peds_step(&view); while (!result);
         step(0,0,2);
@@ -4762,7 +5006,7 @@ static void driveTest() {
         step(0,0,35);
         assert(actor.aiming && !actor.fired && actor.weapons.ammo(22)==2);
         step(0,0,1);
-        assert(actor.fired && actor.weapons.ammo(22)==1 && p.armour==5 && p.health==100);
+        assert(actor.fired && actor.weapons.ammo(22)==1 && p.armour==22 && p.health==100);
         auto& vm=pc_scm::runtime();
         constexpr uint8_t I=scm::PARAM_INT8,G=scm::PARAM_GLOBAL_VAR;
         uint8_t code[128]={0xe0,2,I,2,0x4e,0,
@@ -5207,6 +5451,94 @@ static void driveTest() {
         }
         const auto& model=pc_car::modelFor(initial.type);
         assert(model.handling.gears==4 && model.handling.drive=='R');
+        // Load stock handling profiles through the same model jobs as SA:MP.
+        {
+            using namespace pc_car;
+            int requests[Capacity]={530,444,431};
+            for (int i=0;i<3;i++) {
+                const int id=requests[i];
+                for (int j=0;j<100 && modelFor(onlineType(id)).ide.id!=id;j++)
+                    streamOnline(view.world,requests,i);
+                assert(modelFor(onlineType(id)).ide.id==id);
+            }
+            for (int id:{530,444}) {
+                vehicle=initial;
+                vehicle.type=onlineType(id);
+                const auto& m=modelFor(vehicle.type);
+                vehicle.z=vehicle.groundZ+m.rideHeight;
+                assert(settle(vehicle));
+                vehicle.occupied=true;
+                vehicle.speed=5;
+                const unsigned keys=SA_INPUT_LEFT|(id==444 ? SA_INPUT_JUMP : 0);
+                step(keys,keys,8);
+                const unsigned flags=m.handling.handling_flags;
+                const float front=vehicle.wheelAngle(flags,true),rear=vehicle.wheelAngle(flags,false);
+                fprintf(stderr,"Model %d front %.3f rear %.3f yaw %.3f locked %u\n",
+                        id,front,rear,vehicle.yawRate,unsigned(vehicle.locked));
+                assert(rear<0 && vehicle.yawRate>0 && !(vehicle.locked&12));
+                if (id==530) assert(!front && rear==-vehicle.steer);
+                else {
+                    assert(front>0);
+                    step(0,0,12);
+                    assert(fabsf(vehicle.rearSteer)<fabsf(rear)*.5f);
+                }
+            }
+            // Long buses can touch before their origins are seven metres apart.
+            auto& other=cars[1];
+            const auto saved=other;
+            vehicle=initial;
+            vehicle.type=onlineType(431);
+            vehicle.heading=0;
+            other=vehicle;
+            assert(modelFor(vehicle.type).body.count>32);
+            float gap=14;
+            for (;gap>7;gap-=.05f) {
+                other.y=vehicle.y+gap;
+                if (overlaps(vehicle,vehicle)) break;
+            }
+            fprintf(stderr,"Bus contact at %.2f m\n",gap);
+            assert(gap>7);
+            vehicle.speed=10;
+            assert(contact(vehicle,vehicle) && other.speed>0);
+            other=saved;
+            vehicle=initial;
+            clearOnlineModels();
+        }
+        auto throttle=[&](bool nitro,bool shift) {
+            vehicle=initial;
+            vehicle.occupied=true;
+            vehicle.speed=shift ? model.gears[1].up+.25f : 4.f;
+            // Keep both engine responses above the inertia floor and below tyre saturation.
+            const float offset=model.handling.max_vel*50/(3*model.handling.gears);
+            vehicle.engineRatio=(offset+vehicle.speed)/(offset+model.gears[1].up)
+                                -.6f/model.handling.engine_inertia;
+            vehicle.power=.2f;
+            vehicle.applyUpgrade(8,10);
+            const unsigned input=SA_INPUT_UP|(nitro ? SA_INPUT_PRIMARY : 0);
+            step(input,input,1);
+            assert(vehicle.boosting==nitro && vehicle.gear==(shift ? 2 : 1));
+            return vehicle;
+        };
+        const auto standard=throttle(false,false),boosted=throttle(true,false);
+        assert(boosted.power>standard.power && boosted.speed>standard.speed);
+        const auto shiftNormal=throttle(false,true),shiftBoosted=throttle(true,true);
+        assert(fabsf(shiftNormal.speed-shiftBoosted.speed)<.0001f);
+        auto stopDistance=[&](bool hand) {
+            vehicle=initial;
+            vehicle.occupied=true;
+            vehicle.speed=12;
+            float distance=0;
+            for (int i=0;i<240 && vehicle.speed>.5f;i++) {
+                const unsigned keys=hand ? SA_INPUT_JUMP : SA_INPUT_DOWN;
+                step(keys,keys,1);
+                distance+=fabsf(vehicle.speed)/60;
+            }
+            assert(vehicle.speed<=.5f);
+            return distance;
+        };
+        const float foot=stopDistance(false),hand=stopDistance(true);
+        fprintf(stderr,"12 m/s braking: foot %.2f hand %.2f m\n",foot,hand);
+        assert(foot>0 && hand>foot);
         assert(pc_car::tyreGrip(1,1)<pc_car::tyreGrip(1,0));
         assert(pc_car::tyreGrip(9,0)<pc_car::tyreGrip(1,0));
         {
@@ -5553,7 +5885,13 @@ static void driveTest() {
         float x=cop.x,y=cop.y;
         for (int i=0;i<35;i++) pc_ped::tick(false);
         assert(hypotf(cop.x-x,cop.y-y)>.1f);
-        cop.x=p.x; cop.y=p.y+5; cop.z=p.z;
+        cop.x=p.x+30; cop.y=p.y; cop.z=p.z;
+        for (int i=1;i<=6;i++) report(Crime::Theft,-i);
+        pc_car::updateScript(600);
+        assert(!p.wantedLevel);
+        cop.x=p.x; cop.y=p.y+2;
+        report(Crime::Theft,-1);
+        assert(p.wantedLevel==1);
         report(Crime::Assault,2);
         assert(p.wantedLevel==1);
         pc_ped::tick(false);
@@ -5583,6 +5921,100 @@ static void driveTest() {
         step(0,0,2);
         assert(ready && !unit && !cop.model);
         auto& p=player::g;
+        if (getenv("PC_TEST_BULLETS")) {
+            // Move the pair above the street so only aim error affects hits.
+            p.z+=100;
+            int h=create(p.x,p.y-15,p.z);
+            assert(h==Officer);
+            cop.weapons.give(22,500);
+            cop.gunType=22;
+            auto shot=[&] {
+                cop.delay=0;
+                int ammo=cop.weapons.ammo(22);
+                assert(pc_weapons::engage(cop,h,p.y-cop.y));
+                assert(cop.weapons.ammo(22)==ammo-1);
+                pc_car::updateScript(0);
+            };
+            auto& accuracy=patrols[0].combat.accuracy;
+            accuracy=scm::Combat::percent(100);
+            p.health=100; p.armour=25;
+            for (int i=1;i<=4;i++) {
+                shot();
+                int dmg=825*i/100;
+                assert(p.health==100-(dmg>25 ? dmg-25 : 0));
+                assert(p.armour==(dmg>25 ? 0 : 25-dmg));
+            }
+            auto hits=[&](int model) {
+                int count=0;
+                cop.model=model;
+                for (int i=0;i<100;i++) {
+                    p.health=100;
+                    shot();
+                    count+=p.health<100;
+                }
+                return count;
+            };
+            accuracy=0;
+            int normal=hits(280),army=hits(287);
+            accuracy=scm::Combat::percent(0);
+            int poor=hits(280);
+            fprintf(stderr,"15 m hits per 100 rounds: low %d, police %d, army %d\n",poor,normal,army);
+            assert(poor<normal && normal<army && army<=100);
+            accuracy=scm::Combat::percent(100);
+            p.health=100;
+            for (int i=0;i<12;i++) shot();
+            assert(p.health==1);
+            shot();
+            assert(!p.health);
+            pc_peds_close(&view);
+            pc_vehicle_close(&view);
+            puts("Pistol damage, armour, misses and 13-hit survival threshold OK");
+            return;
+        }
+        if (getenv("PC_TEST_UNITS")) {
+            auto load=[&](int stars) {
+                p.wantedLevel=stars;
+                for (int n=0;n<180;n++) pc_police::stream(view.world);
+            };
+            for (int type:{Bike,Enforcer,Rancher,Barracks,Rhino}) {
+                int stars=type==Bike ? 2 : type==Enforcer ? 4 : type==Rancher ? 5 : 6;
+                load(stars);
+                fprintf(stderr,"Police model %d available=%d shift=%d\n",vehicles[type-Bike],available(type),bikeShift());
+                assert(available(type));
+                assert(chooseUnit(stars,type==Rhino ? 1 : 2)==type);
+                pc_car::Car spawn{};
+                for (int n=0;n<40 && spawn.type!=type;n++) assert(plan(spawn));
+                assert(spawn.type==type && dispatch(spawn));
+                pc_car::updateScript(0);
+                assert(unit && pc_car::cars[unit-1].type==type);
+                pc_ped::streamScripts(view.world);
+                assert(cop.model==uniform(type) && patrols[0].skin()!=Skin);
+                int count=0;
+                for (auto& q:patrols) if (q.unit==unit) {
+                    ++count;
+                    assert(q.cop.model==uniform(type));
+                    if (type!=Bike) assert(q.cop.armour>=50 && q.cop.weapons.selected>=28);
+                }
+                assert(count==(type==Bike || type==Rhino ? 1 : type==Barracks ? 2 : 4));
+                pc_car::cars[unit-1].x=p.x+95;
+                pc_police::standDown();
+                pc_car::updateScript(0);
+            }
+            load(3);
+            assert(available(Heli));
+            for (int i=0;i<720;++i) pc_police::tick();
+            assert(flights()==1);
+            p.wantedLevel=4;
+            for (int i=0;i<1080;++i) pc_police::tick();
+            assert(flights()==2);
+            p.wantedLevel=0;
+            for (int i=0;i<1200;++i) pc_police::tick();
+            assert(!flights());
+            pc_peds_close(&view);
+            pc_vehicle_close(&view);
+            puts("Police bike, SWAT, FBI, military and air support OK");
+            return;
+        }
         float yaw=view.yaw;
         for (int i=0;i<8;i++) {
             view.yaw=i*.78539816f;
@@ -5590,6 +6022,7 @@ static void driveTest() {
             pc_car::Car candidate{};
             if (plan(candidate)) {
                 assert(offCamera(candidate.x,candidate.y,candidate.z,5));
+                assert(offCamera(candidate.x-8*sinf(candidate.heading),candidate.y+8*cosf(candidate.heading),candidate.z,5));
                 assert(hypotf(candidate.x-p.x,candidate.y-p.y)>=60);
             }
         }
@@ -5609,7 +6042,7 @@ static void driveTest() {
         step(0,0,350);
         assert(!unit && !cop.model);
         step(0,0,10);
-        assert(unit && cop.model==280);
+        assert(unit && cop.model==uniform(pc_car::cars[unit-1].type));
         step(0,0,1); // Bind the trace after the SCM spawn pass.
         auto& cruiser=pc_car::cars[unit-1];
         assert(offCamera(cruiser.x,cruiser.y,cruiser.z,5));
@@ -5619,7 +6052,123 @@ static void driveTest() {
         float oldX=blip->x;
         step(0,0,30);
         assert(blip->x==cruiser.x && blip->y==cruiser.y && blip->x!=oldX);
-        assert(cruiser.type==Cruiser && cruiser.mission==2 && cruiser.style==2 && cruiser.cruise>10);
+        assert((cruiser.type==Cruiser || cruiser.type==Bike) && cruiser.mission==BlockFar && cruiser.style==2 && cruiser.signal());
+        assert(fabsf(cruiser.cruise-25.f*50/60)<.001f);
+        if (getenv("PC_TEST_APPROACH")) {
+            // An oncoming patrol on the other lane must stop beside a
+            // stationary stolen cruiser even at three-star approach speeds.
+            auto& target=pc_car::current();
+            target.type=Cruiser;
+            target.occupied=true;
+            p.x=target.x; p.y=target.y; p.z=target.z;
+            for (int i=1;i<=8;i++) pc_street::report(pc_street::Crime::Wreck,-i);
+            pc_car::updateScript(501);
+            assert(p.wantedLevel==3);
+            cruiser.type=Cruiser;
+            cruiser.x=p.x-38; cruiser.y=p.y+5; cruiser.z=p.z;
+            cruiser.heading=-1.57079633f; cruiser.speed=24;
+            float start=cruiser.heading;
+            float turn=0,nearest=100;
+            for (int t=0;t<420 && unit;t++) {
+                pc_car::trafficStep(false);
+                pc_car::updateScript(17);
+                nearest=fminf(nearest,hypotf(cruiser.x-p.x,cruiser.y-p.y));
+                turn=fmaxf(turn,fabsf(remainderf(cruiser.heading-start,6.2831853f)));
+            }
+            fprintf(stderr,"Approach min %.1f m, max turn %.1f deg, unit %d, speed %.2f\n",
+                    nearest,turn*57.29578f,unit,cruiser.speed);
+            assert(!unit && patrols[0].chasing && turn<1.57f && nearest>=4 && nearest<=10);
+            pc_peds_close(&view);
+            pc_vehicle_close(&view);
+            puts("Stopped player vehicle: brake and exit without U-turn OK");
+            return;
+        }
+        if (getenv("PC_TEST_BLOCK")) {
+            pc_car::Car lane{};
+            assert(plan(lane));
+            auto& target=pc_car::current();
+            target.occupied=true;
+            target.heading=lane.heading+3.14159265f;
+            target.speed=14; target.lateral=0;
+            float ux=pc_car::vx(target)/14,uy=pc_car::vy(target)/14;
+            view.x=p.x=target.x=lane.x-75*ux;
+            view.y=p.y=target.y=lane.y-75*uy;
+            view.z=p.z=target.z=lane.z;
+            view.yaw=atan2f(-ux,-uy);
+            cruiser.x=p.x+8; cruiser.y=p.y;
+            for (int i=1;i<=8;++i) pc_street::report(pc_street::Crime::Wreck,-i);
+            pc_car::updateScript(501);
+            assert(p.wantedLevel==3);
+            pc_car::Car block{};
+            bool found=false;
+            for (int tries=0;tries<64 && !found;tries++) {
+                assert(plan(block));
+                found=fabsf(cosf(block.heading-target.heading))<.45f &&
+                    fabsf((block.x-p.x)*uy-(block.y-p.y)*ux)<5;
+            }
+            assert(found && offCamera(block.x,block.y,block.z,5));
+            assert(dispatch(block));
+            pc_car::updateScript(0);
+            int id=patrols[1].unit;
+            assert(id && partner(id));
+            auto& barrier=pc_car::cars[id-1];
+            assert(!barrier.speed);
+            pc_car::trafficStep(false);
+            assert(!barrier.speed);
+            target.heading+=3.14159265f;
+            pc_car::trafficStep(false);
+            assert(barrier.speed>0);
+            pc_peds_close(&view);
+            pc_vehicle_close(&view);
+            puts("Off-camera police roadblock and pursuit after diversion OK");
+            return;
+        }
+        if (getenv("PC_TEST_CHASE")) {
+            for (int level=1;level<=6;level++) {
+                int count=0;
+                for (int roll=0;roll<4;roll++) count+=chooseMission(level,roll)==BlockFar;
+                assert(count==(level<4 ? 5-level : 1));
+            }
+            assert(chaseSpeed(30,1,8,true,8)<chaseSpeed(30,2,8,true,8));
+            assert(chaseSpeed(30,1,8,false,0)<chaseSpeed(30,1,8,true,8));
+            auto& target=pc_car::current();
+            target.occupied=true;
+            p.x=target.x; p.y=target.y; p.z=target.z;
+            target.heading=0; target.speed=10;
+            cruiser.x=p.x+12; cruiser.y=p.y; cruiser.z=p.z;
+            cruiser.heading=1.57079633f; cruiser.speed=6;
+            pc_car::trafficStep(false);
+            // The target is crossing north. Lead it instead of braking on its old position.
+            assert(cruiser.mission==BlockClose && cruiser.signal());
+            assert(cruiser.steer<-.1f && cruiser.speed>6);
+            p.wantedLevel=2;
+            pc_car::trafficStep(false);
+            assert(fabsf(cruiser.cruise-34.f*50/60)<.001f);
+            cruiser.x=p.x+7; cruiser.speed=0;
+            p.wantedLevel=0;
+            pc_police::tick();
+            assert(unit && cruiser.exists && !cruiser.signal() && !cruiser.mission);
+            p.wantedLevel=2;
+            pc_police::tick();
+            assert(unit && cruiser.signal() && cruiser.mission==BlockFar);
+            target.speed=0;
+            auto hold=[&](int frames) {
+                while (frames--) { patrols[0].advance(); pc_car::updateScript(0); }
+            };
+            hold(120);
+            assert(unit);
+            target.speed=5;
+            hold(1);
+            target.speed=0;
+            hold(150);
+            assert(unit);
+            hold(1);
+            assert(!unit && cop.model && !detained);
+            pc_peds_close(&view);
+            pc_vehicle_close(&view);
+            puts("Police interception, speed scaling and stop timer OK");
+            return;
+        }
         for (int i=0;i<900 && (unit || hypotf(cop.x-p.x,cop.y-p.y)>1.45f);i++) step(0,0,1);
         assert(!unit && nearby() && !detained);
         assert(!patrols[1].cop.model); // One star permits only one officer.
@@ -5657,7 +6206,9 @@ static void driveTest() {
             pc_police::tick();
             pc_car::updateScript(17);
         }
-        assert(patrols[1].cop.model && !patrols[2].cop.model);
+        assert(patrols[1].unit && patrols[2].unit==patrols[1].unit);
+        assert(pc_ped::occupant(patrols[1].unit,0)==patrols[2].actor());
+        assert(pc_ped::reserved(patrols[1].unit,0,1));
         for (int i=0;i<65;i++) {
             pc_police::tick();
             pc_car::updateScript(17);
@@ -5676,7 +6227,7 @@ static void driveTest() {
         for (auto& patrol: patrols) if (patrol.cop.model) {
             ++officers;
             assert(patrol.cop.model==280 && pc_ped::lookup(patrol.actor())==&patrol.cop);
-            if (patrol.unit) {
+            if (patrol.unit && !patrol.passenger) {
                 ++units;
                 assert(pc_police::driver(patrol.unit)==patrol.actor());
             }
@@ -5685,13 +6236,70 @@ static void driveTest() {
         assert(officers==4 && units<=2);
         for (const auto& m:pc_radar::traces().slots)
             if (m.target==Radar::Char || m.target==Radar::Car) ++traces;
-        assert(traces==4);
+        assert(traces==3);
+        int car=patrols[1].unit;
+        auto& parked=pc_car::cars[car-1];
+        parked.x=p.x+5; parked.y=p.y; parked.z=p.z; parked.speed=0;
+        patrols[1].advance();
+        pc_car::updateScript(0);
+        patrols[2].advance();
+        pc_car::updateScript(0);
+        assert(!driver(car) && !partner(car) && patrols[1].chasing && patrols[2].chasing);
         pc_police::standDown();
         pc_car::updateScript(0);
         onlyBlip(Radar::Free);
         pc_peds_close(&view);
         pc_vehicle_close(&view);
         puts("Police dispatch, pursuit, arrest and restart OK");
+        return;
+    }
+    if (getenv("PC_TEST_STOMP")) {
+        using namespace pc_ped;
+        do result=pc_peds_step(&view); while (!result);
+        step(0,0,2);
+        auto& cj=player::g;
+        auto& s=*scriptActor(2);
+        const int wallet=s.cash;
+        view.yaw=0;
+        auto place=[&] { s.x=cj.x; s.y=cj.y+1; s.z=cj.z; };
+        place();
+        step(SA_INPUT_PRIMARY,SA_INPUT_PRIMARY,10);
+        assert(s.health==94);
+        step(SA_INPUT_PRIMARY,0,26);
+        assert(s.health==85);
+        step(SA_INPUT_PRIMARY,0,38);
+        fprintf(stderr,"Finisher hp=%d motion=%d ground=%d\n",s.health,s.motion,s.groundTicks);
+        assert(s.health==70 && s.prone() && s.cash==wallet);
+        assert(!target(0,1.65f) && floorTarget(0)==2);
+        step(SA_INPUT_PRIMARY,0,21);
+        assert(pc_actor_motion()==PC_STOMP && s.health==70);
+        step(0,0,20);
+        assert(s.health==45 && s.motion==FloorHit && s.cash==wallet);
+        step(0,0,28);
+        step(SA_INPUT_PRIMARY,SA_INPUT_PRIMARY,1);
+        assert(pc_actor_motion()==PC_STOMP);
+        s.y=cj.y+3;
+        step(0,0,22);
+        assert(s.health==45);
+        bool rose=false;
+        for (int i=0;i<300 && s.recovering();i++) {
+            step(0,0,1);
+            rose|=s.motion==GetUp;
+        }
+        assert(rose && !s.recovering() && s.health==45 && !cj.money);
+        place();
+        fall(2,true,-1);
+        step(0,0,180);
+        assert(s.motion==FallFace);
+        step(SA_INPUT_PRIMARY,SA_INPUT_PRIMARY,21);
+        assert(s.health==20 && s.motion==FloorFace && s.cash==wallet);
+        step(SA_INPUT_PRIMARY,0,46);
+        assert(!s.health && s.motion==Down && !s.cash);
+        step(0,0,65);
+        assert(cj.money==wallet && s.motion==Down);
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("Fist combo, knockdown, floor contact, miss, recovery and fatal stomp OK");
         return;
     }
     if (getenv("PC_TEST_MELEE")) {
@@ -5722,12 +6330,19 @@ static void driveTest() {
         step(0,0,9);
         assert(a->health==100);
         step(0,0,1);
-        assert(a->health==82 && a->motion==Hurt && b->health==100);
+        assert(a->health==94 && a->motion==Hurt && b->health==100);
         assert(!cj.wantedLevel);
         capture("punch");
         scriptHit(2,1,true);
         step(0,0,18);
-        fprintf(stderr,"Counter %d, range %.2f\n",a->motion,hypotf(cj.x-a->x,cj.y-a->y));
+        assert(a->motion!=Counter && cj.health==100);
+        // Interrupt the first wind-up before contact. No stale hit may land.
+        for (int i=0;i<500 && a->motion!=Counter;i++) step(0,0,1);
+        assert(a->motion==Counter);
+        scriptHit(2,1,true);
+        step(0,0,22);
+        assert(a->motion!=Counter && cj.health==100);
+        for (int i=0;i<500 && a->motion!=Counter;i++) step(0,0,1);
         assert(a->motion==Counter);
         step(0,0,10);
         assert(cj.health==92);
@@ -5735,13 +6350,13 @@ static void driveTest() {
         // close the gap and land another blow on their own.
         const float startY=fixture.y;
         cj.y-=3;
-        step(0,0,110);
+        for (int i=0;i<500 && cj.health>84;i++) step(0,0,1);
         assert(fixture.y<startY-1 && cj.health<=84);
         cj.y+=3;
         fixture.y=cj.y+1;
         step(0,0,20);
         scriptHit(2,1,false);
-        step(0,0,18);
+        for (int i=0;i<100 && a->motion!=Run;i++) step(0,0,1);
         assert(a->motion==Run);
         fixture.x=cj.x+.9f; fixture.y=cj.y+.3f; fixture.z=cj.z;
         scriptHit(2,100,true);
@@ -5766,17 +6381,17 @@ static void driveTest() {
         auto& second=*const_cast<State*>(b);
         second.x=cj.x; second.y=cj.y+.8f; second.z=cj.z;
         step(SA_INPUT_PRIMARY,SA_INPUT_PRIMARY,10);
-        assert(b->health==82);
+        assert(b->health==94);
         step(SA_INPUT_PRIMARY,0,25);
         // Hold the target in reach for contact two, then move it out
         // during the windup of the third punch.
         second.x=cj.x; second.y=cj.y+1; second.z=cj.z;
         step(SA_INPUT_PRIMARY,0,1);
-        assert(b->health==58);
+        assert(b->health==85);
         step(SA_INPUT_PRIMARY,0,37);
         second.y=cj.y+3;
         step(SA_INPUT_PRIMARY,0,1);
-        assert(b->health==58);
+        assert(b->health==85);
         scriptHit(3,100,false);
         step(0,0,2);
         assert(!cj.wantedLevel);
@@ -5816,8 +6431,8 @@ static void driveTest() {
         b.x=cj.x+1; b.y=cj.y; b.z=cj.z;
         strike(0,18);
         step(0,0,3);
-        assert(a.health==82 && b.health==100 && b.motion==Counter);
-        step(0,0,12);
+        assert(a.health==82 && b.health==100 && b.motion!=Counter);
+        for (int i=0;i<500 && cj.health==100;i++) step(0,0,1);
         assert(cj.health<100);
         auto& vm=pc_scm::runtime();
         uint8_t code[128]={0x9f,8,scm::PARAM_INT8,uint8_t(pair[1]),scm::PARAM_GLOBAL_VAR,100,0,0x4e,0};
@@ -6028,6 +6643,9 @@ static void driveTest() {
             assert(cars[i].driverSkin>=0);
             for (int k=1;k<i;k++) if (cars[k].traffic) assert(cars[k].driverSkin!=cars[i].driverSkin);
         }
+        // Civilian slots are shuffled on every load. Gang drivers always resist.
+        if (getenv("PC_TEST_RECLAIM")) npc.driverSkin=pc_ped::Civilians;
+        const int owner=npc.driverSkin;
         bool opposite=getenv("PC_TEST_OPPOSITE")!=nullptr;
         pc_walk_resume(car.x,car.y+(opposite ? 1.9f : -1.9f),player::g.z);
         assert(pc_vehicle_near());
@@ -6062,6 +6680,14 @@ static void driveTest() {
         auto taken=pc_vehicle_state();
         assert(taken.occupied_handle==other+1 && taken.handle==other+1 && !npc.traffic);
         assert(taken.model==before[other].model && pc_vehicle_by_handle(1).model==492);
+        if (getenv("PC_TEST_RECLAIM")) {
+            for(int n=0;n<800 && !npc.traffic;n++) step(0,0,1);
+            assert(npc.traffic && npc.driverSkin==owner && !npc.occupied);
+            pc_peds_close(&view);
+            pc_vehicle_close(&view);
+            puts("Traffic driver reclaimed car OK");
+            return;
+        }
         step(SA_INPUT_UP,0,150);
         assert(npc.x<car.x-2 && npc.x>cars[0].x+4 && !overlaps(npc,npc));
         pc_peds_close(&view);
@@ -6101,7 +6727,7 @@ static void driveTest() {
         pc_vehicle_close(&view);
         return;
     }
-    step(SA_INPUT_INTERACT,SA_INPUT_INTERACT,1);
+    // Keep driving here. Interact at speed starts the separately tested rollout.
     assert(pc_vehicle_state().occupied_handle==car.handle);
     step(SA_INPUT_RIGHT,SA_INPUT_RIGHT,20);
     assert(pc_vehicle_state().heading<85);
