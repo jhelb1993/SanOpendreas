@@ -16,7 +16,7 @@ void pc_actor_draw(const unsigned char light[3]);
 enum pc_motion { PC_IDLE, PC_WALK, PC_RUN, PC_SPRINT, PC_JUMP, PC_LAUNCH, PC_LAND,
                  PC_DUCK, PC_SNEAK, PC_DUCK_FWD, PC_DUCK_BACK, PC_GUN_BACK, PC_GUN_FWD, PC_GUN_LEFT, PC_GUN_RIGHT, PC_ROLL_LEFT, PC_ROLL_RIGHT,
                  PC_PULL_UP, PC_STAND_UP, PC_REACH, PC_VAULT, PC_CLIMB_FINISH,
-                 PC_FALL, PC_PLANT, PC_COLLAPSE, PC_KNOCKDOWN, PC_GETUP,
+                 PC_FALL, PC_PLANT, PC_COLLAPSE, PC_KNOCKDOWN, PC_GETUP, PC_ROLLOUT_L, PC_ROLLOUT_R, PC_GETUP_FRONT,
                  PC_TREAD, PC_BREAST, PC_CRAWL, PC_DIVE, PC_UNDER, PC_GLIDE, PC_SEATED,
                  PC_OPEN_L, PC_OPEN_R, PC_PULL, PC_ENTER_L, PC_ENTER_R,
                  PC_SHUT_L, PC_SHUT_R, PC_SHUFFLE, PC_EXIT_L, PC_EXIT_R,
@@ -52,6 +52,7 @@ int pc_vehicle_busy(void);
 void pc_play_move(pc_world_view *view, const pc_actions *input, uint32_t buttons, float turn, float look, float dt);
 void pc_walk_camera(pc_world_view* view,float turn,float look,float dt);
 void pc_walk_restart(pc_world_view* view,float x,float y,float z,float heading);
+void pc_walk_rollout(float x,float y,float z,float initialSpeed,int elapsed,int shiftTicks);
 void pc_walk_launch(float x,float y,float z);
 void pc_walk_velocity(float* v);
 void pc_walk_resume(float x, float y, float z);

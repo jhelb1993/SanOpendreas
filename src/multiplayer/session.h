@@ -482,7 +482,10 @@ class Session {
     void shoot(int target,int weapon,const float* origin,const float* hit,unsigned car=0);
     // RPC 103 type 2 needs a live local entity.
     bool (*physicalFlags)(uint32_t& flags)=nullptr;
-    // Resolve a target against the live rendered vehicle or occupant.
+    // Test the transmitted shot segment against stationary cover before
+    // correcting the impact to the current (possibly moving) target frame.
+    bool (*shotBlocked)(const float* from,const float* to)=nullptr;
+    // Resolve a target against the rendered player, vehicle or occupant.
     bool (*targetFrame)(unsigned number,bool car,Spawn& out)=nullptr;
     unsigned (*posePart)(int player,const float* local)=nullptr;
     float damageRemainder{};

@@ -34,7 +34,8 @@ struct Movement {
     float x,y,z,tx,ty,tz,crest,travelOffset,gunSide,gunForward;
     player::Grip hands[2];
     bool falling;
-    int recovery,hold,roll,rollFrame;
+    int recovery,hold,roll,rollFrame,rollout,shiftTicks;
+    float exitSpeed;
     int deck;
     float anchor[3];
     float jetX,jetY,launchX,launchY;
@@ -337,11 +338,14 @@ static void gunStep(float heading,float& dx,float& dy) {
     dy=s*side+c*forward;
 }
 
-void advance(const pc_actions& input,float& yaw,float& pitch) {
+void advance(const pc_actions& controls,float& yaw,float& pitch) {
 	auto& p=player::g;
 	const auto& rules=pc_scm::rules();
     if (p.health<=0) move={};
     if (recovering()) return;
+    const pc_actions neutral{};
+    const auto& input=move.rollout ? neutral : controls;
+    if (move.rollout) jump=move.duckEdge=move.diveEdge=false;
     const bool flying=pc_jetpack::active();
     auto& gear=*pc_weapons::inventory(1);
     if (flying || swimming || grounded || !p.health) move.skydive=move.open=false;
@@ -393,7 +397,7 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     if (move.roll && !pc_weapons::rollDelta(move.roll,move.rollFrame++,rollX,rollY)) move.roll=0;
     const bool wasAirborne=!grounded && !swimming;
 	int action=-1;
-    if (!flying && !move.skydive) action=fight(input,yaw,pitch);
+    if (!flying && !move.skydive && !move.rollout) action=fight(input,yaw,pitch);
     else if (flying && pc_jetpack::canShoot(p.weaponType)) {
         pc_weapons::tick(input,yaw,pitch);
         if (pc_weapons::aiming()) { action=PC_FIGHT; p.heading=-yaw; }
@@ -471,11 +475,24 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 	jump=false;
     // SET_CHAR_VELOCITY (083C) uses metres per second, unlike the network vector.
     const bool launched=move.launchX || move.launchY;
-    if (launched) {
+    if (launched && !move.rollout) {
         dx=move.launchX*Step; dy=move.launchY*Step;
         const float drag=grounded ? .84f : .998f;
         move.launchX*=drag; move.launchY*=drag;
         if (hypotf(move.launchX,move.launchY)<.04f) move.launchX=move.launchY=0;
+    } else if (move.rollout) {
+        // CTaskSimpleCarJumpOut adds a decaying speed shift to the local
+        // PED animation velocity for .45 s in cars and .733 s on saddles.
+        float side=0,forward=0;
+        pc_weapons::rollDelta(move.rollout,move.rollFrame,side,forward);
+        if (move.rollFrame<move.shiftTicks) {
+            move.exitSpeed*=powf(.96f,50*Step);
+            forward+=move.exitSpeed*Step;
+        }
+        move.launchX=move.launchY=0;
+        ++move.rollFrame;
+        dx=side*cosf(p.heading)-forward*sinf(p.heading);
+        dy=side*sinf(p.heading)+forward*cosf(p.heading);
     }
 	p.x+=dx; p.y+=dy;
 	if (!mp_playing()) pc_ped::separate(p.x,p.y,p.z);
@@ -500,7 +517,7 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
         if (hit&2) move.launchY=0;
     }
 	p.speed=hypotf(p.x-x,p.y-y)/Step;
-    move.travelOffset=(gunMove || move.roll || launched) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
+    move.travelOffset=(gunMove || move.roll || move.rollout || launched) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
 	if (!flying && !move.open) vertical=fminf(200.f,fmaxf(-55.f,vertical-20.f*Step*mp_game::gravityScale()));
 	float next=p.z+vertical*Step;
 	col::Hit hit;
@@ -594,6 +611,16 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     if (grounded && !hit.onlineSlot && !move.deck && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
 		if (++drySteps>=30) { safe={p.x,p.y,p.z}; drySteps=0; }
 	} else drySteps=0;
+    if (impact || swimming || move.skydive) move.rollout=0;
+    if (move.rollout) {
+        if (grounded && pc_actor_motion()==move.rollout && pc_actor_phase()>=1) {
+            move.rollout=0;
+            move.launchX=move.launchY=p.speed=0;
+            move.recovery=PC_GETUP_FRONT;
+            recovering();
+        } else pc_actor_tick(move.rollout,Step);
+        return;
+    }
     if (impact) {
         hardLanding(impactSpeed);
         if (recovering()) return;
@@ -630,12 +657,29 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 bool pc_chute::airborne() { return move.skydive; }
 extern "C" void pc_walk_launch(float x,float y,float z) {
     pc_car::clearSurf(0);
-    move.climb=move.roll=move.deck=move.recovery=0;
+    move.climb=move.roll=move.deck=move.recovery=move.rollout=0;
     move.open=move.skydive=swimming=jump=false;
     move.launchX=x; move.launchY=y; vertical=z;
     if (z) grounded=false;
     player::g.speed=hypotf(x,y);
     move.travelOffset=player::g.speed>0 ? atan2f(-x,y)-player::g.heading : 0;
+}
+extern "C" void pc_walk_rollout(float x,float y,float z,float initialSpeed,int elapsed,int shiftTicks) {
+    // Preserve the clip cursor when control passes from car to walker.
+    const auto& car=pc_car::current();
+    combat={};
+    move={};
+    accumulator=0;
+    drySteps=0;
+    auto& p=player::g;
+    p.x=x; p.y=y; p.z=z;
+    p.heading=car.heading+(car.upZ()<0 ? 3.14159265f : 0);
+    pc_walk_launch(pc_car::vx(car),pc_car::vy(car),car.vertical);
+    grounded=vertical<=0;
+    move.rollout=pc_actor_motion();
+    move.rollFrame=elapsed;
+    move.shiftTicks=shiftTicks;
+    move.exitSpeed=initialSpeed*powf(.96f,elapsed*50*Step);
 }
 extern "C" void pc_walk_velocity(float* v) {
     float a=player::g.heading+move.travelOffset;
@@ -682,7 +726,7 @@ void pc_ped::playerHit() {
 }
 
 namespace player {
-bool isDown() { return move.recovery || g.health<=0; }
+bool isDown() { return move.rollout || move.recovery || g.health<=0; }
 bool isSwimming() { return swimming; }
 bool isDiving() { return move.diving || move.surfacing; }
 int swimState() { return move.swim; }

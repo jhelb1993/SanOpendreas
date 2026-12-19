@@ -898,7 +898,7 @@ void draw(const Car& car,const unsigned char light[3]) {
 #ifndef __3DS__
             glDisable(GL_ALPHA_TEST);
 #endif
-            bool local=car.stage!=Stage::Free && car.stage!=Stage::Approach;
+            bool local=car.stage!=Stage::Free && car.stage!=Stage::Approach && car.stage!=Stage::JumpOut;
             if (local) {
                 float at[3];
                 doorPoint(car,at);
@@ -908,7 +908,7 @@ void draw(const Car& car,const unsigned char light[3]) {
                 glPopMatrix();
             }
             if (!low && mp_playing()) mp_game::seats(int(&car-cars),model.seat,light);
-            else if (!low && !local && car.occupied && model.visibleSeat(car.doorSeat)) {
+            else if (!low && !local && car.stage!=Stage::JumpOut && car.occupied && model.visibleSeat(car.doorSeat)) {
                 float at[3];
                 seatPoint(model,car.doorSeat,at);
                 if (car.shuffleTicks) at[0]*=car.shuffleTicks/18.f-1;

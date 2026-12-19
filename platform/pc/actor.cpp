@@ -327,7 +327,7 @@ static const char* const pedNames[]={"IDLE_stance","WALK_player","run_player","s
                              "GunMove_BWD","GunMove_FWD","GunMove_L","GunMove_R",
                              "Crouch_Roll_L","Crouch_Roll_R","CLIMB_Pull","CLIMB_Stand",
                              "CLIMB_Jump","CLIMB_Jump_B","CLIMB_Stand_Finish",
-                             "FALL_fall","FALL_land","FALL_collapse","KO_skid_back","getup"};
+                             "FALL_fall","FALL_land","FALL_collapse","KO_skid_back","getup","CAR_rollout_LHS","CAR_rollout_RHS","getup_front"};
 static animstore::Clip* stops[2];
 static const char* const stopNames[]={"RUN_STOP","RUN_STOPR"};
 static unsigned gaitId;
@@ -478,7 +478,9 @@ float pc_weapons::gunStrideSpeed(int motion) {
 // Crouch rolls are one-shot clips. Apply the authored XY delta to the
 // collision body, leaving vertical translation to the animated root.
 bool pc_weapons::rollDelta(int motion,int frame,float& side,float& forward) {
-    if ((motion!=PC_ROLL_LEFT && motion!=PC_ROLL_RIGHT) || !clips[motion]) return false;
+    if (motion!=PC_ROLL_LEFT && motion!=PC_ROLL_RIGHT &&
+        motion!=PC_ROLLOUT_L && motion!=PC_ROLLOUT_R) return false;
+    if (!clips[motion]) return false;
     auto clip=animstore::entry(clips[motion]);
     s32 a[3],b[3],q[4];
     if (frame>=anim::objectDuration(clip) || !anim::clipRootPose(clip,frame,a,q) ||
@@ -562,7 +564,7 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
 		playback.extractRoot=movement<PC_OPEN_L || movement>=PC_FIGHT;
 		playback.loop=(movement<PC_OPEN_L && movement!=PC_LAUNCH && movement!=PC_LAND && movement!=PC_DIVE &&
                        movement!=PC_ROLL_LEFT && movement!=PC_ROLL_RIGHT &&
-                       (movement<PC_PLANT || movement>PC_GETUP) &&
+                       (movement<PC_PLANT || movement>PC_GETUP_FRONT) &&
                        (movement<PC_PULL_UP || movement>PC_CLIMB_FINISH)) || movement==PC_FIGHT || movement==PC_KNIFE_IDLE || movement==PC_JETPACK ||
                        (movement>=PC_SKYDIVE && movement<PC_PARA_LAND && movement!=PC_PARA_OPEN);
         // Ordinary PED cycles run at their authored rate, even online.

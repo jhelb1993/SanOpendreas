@@ -225,11 +225,12 @@ void syncCars(float dt) {
     auto& target=current();
     if (target.stage!=Stage::Free) {
         const auto& v=g.cars[selected];
-        const bool entering=target.stage!=Stage::Leave && target.stage!=Stage::Close;
+        const bool departing=target.stage==Stage::Leave || target.stage==Stage::JumpOut;
+        const bool entering=!departing && target.stage!=Stage::Close;
         const bool stale=entering ? (g.boarding!=v.id || !g.canBoard(v.id,g.boardSeat)) :
-            (target.stage==Stage::Leave ? g.riding!=v.id || g.seat!=target.doorSeat : g.riding!=0);
+            (departing ? g.riding!=v.id || g.seat!=target.doorSeat : g.riding!=0);
         if (!v.id || v.id!=carIDs[selected] || !v.hp || g.health<=0 || stale ||
-            hypotf(target.x-v.pos.x,target.y-v.pos.y)>.65f || fabsf(target.z-v.pos.z)>.6f) {
+            (target.stage!=Stage::JumpOut && (hypotf(target.x-v.pos.x,target.y-v.pos.y)>.65f || fabsf(target.z-v.pos.z)>.6f))) {
             target.entryDoor()=0;
             target.stage=Stage::Free;
             g.boarding=g.boardSeat=0;
@@ -612,7 +613,7 @@ constexpr unsigned fightIdle=1142, firstPunch=1136;
 constexpr unsigned glide=1195, land=1196, launch=1197, launchRight=1198;
 bool runStop(unsigned id) { return id==1234 || id==1235; }
 // PED, then SWIM, in pc_motion order from PC_DUCK through PC_GLIDE.
-constexpr unsigned extraMovement[]={1274,1216,1159,1158,1160,1161,1162,1163,1069,1070,1065,1066,1062,1064,1067,1130,1133,1129,1208,1155,1543,1538,1539,1540,1544,1541};
+constexpr unsigned extraMovement[]={1274,1216,1159,1158,1160,1161,1162,1163,1069,1070,1065,1066,1062,1064,1067,1130,1133,1129,1208,1155,1052,1053,1156,1543,1538,1539,1540,1544,1541};
 static_assert(sizeof extraMovement/sizeof *extraMovement==PC_SEATED-PC_DUCK);
 bool duckMotion(unsigned id) { return id==1274 || id==1216 || id==1159 || id==1158 || id==1069 || id==1070; }
 bool locomotion(unsigned id) {
@@ -830,7 +831,7 @@ struct Avatar {
             bool punch=false;
             const char* fight=pc_fight::pose(animation,punch);
             oneShot=punch || animation==1175 || runStop(animation) || animation==971 || animation==967 || animation==1069 || animation==1070 || (animation>=land && animation<=launchRight) || (animation>=1062 && animation<=1067) ||
-                    animation==1133 || animation==1129 || animation==1208 || animation==1155 || animation==1540;
+                    animation==1052 || animation==1053 || animation==1133 || animation==1129 || animation==1208 || animation==1155 || animation==1156 || animation==1540;
             if (fight) name=fight;
             else name=mp::animationName(animation);
         }
@@ -2841,7 +2842,26 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         offline = player::g;
         pc_weapons::network(true);
         g.physicalFlags=physicalFlags;
-        g.targetFrame=targetFrame;
+        g.shotBlocked=[](const float* from,const float* to) {
+            // Moving objects and cars may have crossed the ray since the
+            // shooter fired. Only static map geometry is safe to recheck.
+            col::Hit hit;
+            return col::castSegment(from,to,hit,true,false) && hit.t<1.f;
+        };
+        g.targetFrame=[](unsigned number,bool vehicle,mp::Spawn& out) {
+            if (!vehicle && number!=game().id) {
+                auto* r=game().findRemote(number);
+                if (r && !r->car) {
+                    // traceBody uses the displayed pose, including surf offsets.
+                    const auto& avatar=avatars[r-game().peers];
+                    if (avatar.slot<0 || avatar.id!=int(number)) return false;
+                    const auto& s=avatar.state;
+                    out={s.x,s.y,s.z+.9f,s.heading*57.29578f};
+                    return true;
+                }
+            }
+            return targetFrame(number,vehicle,out);
+        };
         g.posePart=[](int id,const float* local)->unsigned {
             if (id==int(game().id)) return localAvatar.hits.part(local,previousTick);
             if (auto* a=actorAvatar(id)) return a->hits.part(local,previousTick);

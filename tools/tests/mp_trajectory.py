@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def compare(port, impaired, weapon):
+def run_pair(port, impaired, weapon):
     server = ("127.0.0.1", port)
     clients = {}
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
@@ -30,7 +30,8 @@ def compare(port, impaired, weapon):
             (config / "multiplayer.cfg").write_text(f"{host} {port} Pair{int(impaired)}{role}\n")
             env = dict(os.environ, XDG_DATA_HOME=str(root), SDL_VIDEODRIVER="offscreen",
                        SDL_AUDIODRIVER="dummy", PC_TEST_FRONTEND="1", PC_TEST_DRIVE="1",
-                       PC_TEST_JOIN="1", PC_TEST_MP_TRAJECTORY=role, PC_TEST_PROJECTILE=str(weapon))
+                       PC_TEST_JOIN="1", PC_TEST_PROJECTILE=str(weapon))
+            env["PC_TEST_MP_COMBAT" if weapon == 22 else "PC_TEST_MP_TRAJECTORY"] = role
             with (root / "client.log").open("w") as log:
                 clients[role] = subprocess.Popen(
                     ["build/linux/pc_walk_test", "game", str(root / "shot")],
@@ -70,27 +71,37 @@ def compare(port, impaired, weapon):
                     process.kill()
                 process.wait()
 
-        paths = []
+        logs, errors = [], []
         for role, process in clients.items():
             log = (Path(tmp) / role / "client.log").read_text(errors="replace")
             if os.getenv("TRAJECTORY_LOG"):
                 (Path(os.environ["TRAJECTORY_LOG"]) / f"{weapon}-{int(impaired)}-{role}.log").write_text(log)
             if process.returncode:
-                raise RuntimeError(f"{role} failed\n{log[-1200:]}")
-            samples = {}
-            for line in log.splitlines():
-                if line.startswith("Trajectory "):
-                    _, _, kind, life, *xyz = line.split()
-                    samples[(int(kind), int(life))] = tuple(map(float, xyz))
-            paths.append(samples)
-        a, b = paths
-        flight = [math.dist(a[k], b[k]) for k in a.keys() & b.keys() if k[0] == weapon]
-        impact = math.dist(next(v for k, v in a.items() if k[0] == 51),
-                           next(v for k, v in b.items() if k[0] == 51))
-        print(f"Weapon {weapon}, jitter {impaired}, dropped {dropped}/{received}, shared ticks {len(flight)}, "
-              f"max flight error {max(flight, default=math.inf):.4f} m, impact error {impact:.4f} m")
-        if (impaired and not dropped) or len(flight) < 2 or max(flight) > .1 or impact > .1:
-            raise RuntimeError("Projectile paths diverged or too few matching samples")
+                errors.append(f"{role} failed\n{log[-1200:]}")
+            logs.append(log)
+        if errors:
+            raise RuntimeError("\n".join(errors))
+        return logs, received, dropped
+
+
+def compare(port, impaired, weapon):
+    logs, received, dropped = run_pair(port, impaired, weapon)
+    paths = []
+    for log in logs:
+        samples = {}
+        for line in log.splitlines():
+            if line.startswith("Trajectory "):
+                _, _, kind, life, *xyz = line.split()
+                samples[(int(kind), int(life))] = tuple(map(float, xyz))
+        paths.append(samples)
+    a, b = paths
+    flight = [math.dist(a[k], b[k]) for k in a.keys() & b.keys() if k[0] == weapon]
+    impact = math.dist(next(v for k, v in a.items() if k[0] == 51),
+                       next(v for k, v in b.items() if k[0] == 51))
+    print(f"Weapon {weapon}, jitter {impaired}, dropped {dropped}/{received}, shared ticks {len(flight)}, "
+          f"max flight error {max(flight, default=math.inf):.4f} m, impact error {impact:.4f} m")
+    if (impaired and not dropped) or len(flight) < 2 or max(flight) > .1 or impact > .1:
+        raise RuntimeError("Projectile paths diverged or too few matching samples")
 
 
 if __name__ == "__main__":

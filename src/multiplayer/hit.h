@@ -95,12 +95,14 @@ struct HitPose {
             float rr=s.radius*s.radius;
             auto cap=[&](float dot,float sq) {
                 float disc=dot*dot-sq+rr;
-                if (disc>=0 && dot<=0) range=fminf(range,fmaxf(0,-dot-sqrtf(disc)));
+                if (sq<=rr) range=0;
+                else if (disc>=0 && dot<=0) range=fminf(range,fmaxf(0,-dot-sqrtf(disc)));
             };
             cap(od,oo);
             if (ll<1e-8f) continue;
             cap(od-ld,oo-2*lo+ll);
             float a=ll-ld*ld,b=ll*od-ld*lo,c=ll*(oo-rr)-lo*lo;
+            if (c<=0 && lo>=0 && lo<=ll) { range=0; return; }
             float disc=b*b-a*c;
             if (a<=1e-8f || disc<0) continue;
             float t=(-b-sqrtf(disc))/a,along=lo+t*ld;

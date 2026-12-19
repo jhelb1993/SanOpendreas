@@ -127,6 +127,28 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Missing or stale poses (over 150 ms) use fallback zones. Integer SCM health
   carries fractional damage forward until spawn or a server health/armour
   update. InitGame instagib applies to peer firearm hits after team checks.
+  Aim and bullet sequence checks preserve newer aim and reload state across
+  reordering. On foot, outgoing offsets use the displayed peer transform.
+  Incoming damage checks the original ray against loaded static map geometry
+  before applying damage to the local player or driven vehicle. Dynamic
+  cover is resolved on the shooting client. SCM 06BD and weapons share the
+  vehicle sphere trace including pitch and roll, and use fresh peer poses.
+  Manual exits from moving road vehicles check door access and landing
+  clearance. CVehicle::CanPedJumpOutCar speed limits are converted from
+  50 Hz units to m/s. Cars use squared speeds 250–1250 and bikes start
+  at 175. Stage::JumpOut keeps driving until CTaskSimpleCarJumpOut's
+  release threshold (70 ms for cars, 350 ms for bikes and quads). The
+  walker keeps the PED rollout cursor (1052/1053) and applies both IFP
+  root axes plus the initial speed shift, decayed by 0.96 per 50 Hz tick
+  through 450 ms or 733 ms respectively. Getup uses GETUP_FRONT (1156).
+  A clean exit has no fixed damage charge. Hard landings use the normal
+  fall rules. Tests check forward travel in each quarter. Drivers leave
+  their vehicle coasting. Online exits use RPC 154 and on-foot sync.
+  PC_TEST_DRIVE=1 PC_TEST_ROLLOUT=1 exercises the offline exit in pc_walk_test.
+  Run `python3 tools/tests/mp_combat.py ~/OmpServer` after building the Linux
+  walk test for two-client cover, motion, damage and exit checks. The second
+  trial delays server traffic to the target by 65–105 ms and drops every
+  seventeenth datagram during play. Lost BulletSync can reduce TAKE reports.
   Local chat radius filters RPC 101 when both positions are known. Server
   messages and commands stay independent of proximity.
   The online HUD respects zone visibility and weapon input checks the

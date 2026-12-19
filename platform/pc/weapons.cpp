@@ -245,6 +245,7 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
     col::Hit wall;
     if (col::castSegment(a,b,wall)) range*=wall.t;
     int victim=0;
+    const float direction[]={dx,dy,dz};
     auto sphere=[&](float x,float y,float z,float r,int id) {
         x-=a[0]; y-=a[1]; z-=a[2];
         float t=x*dx+y*dy+z*dz;
@@ -257,7 +258,6 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         for (int i=0;i<mp_game::capacity();i++) {
             auto* s=mp_game::actor(i);
             if (!s || s->health<=0 || (vehicleAim && s->car==pc_car::selected+1)) continue;
-            const float direction[]={dx,dy,dz};
             float before=range;
             if (mp_game::traceBody(i,a,direction,range)) {
                 if (range<before) victim=i+1;
@@ -278,12 +278,8 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
     for (int i=0;i<pc_car::Capacity;i++) {
         auto& c=pc_car::cars[i];
         if (!c.exists || c.noCollision || i+1==ownCar || (shooter==1 && vehicleAim && c.occupied)) continue;
-        const auto& body=pc_car::modelFor(c.type).body;
-        float co=cosf(c.heading),si=sinf(c.heading);
-        for (unsigned j=0;j<body.count;j++) {
-            auto& v=body.spheres[j];
-            sphere(c.x+co*v.x-si*v.y,c.y+si*v.x+co*v.y,c.z+v.z,v.r,-i-1);
-        }
+        float before=range;
+        if (pc_car::traceBody(c,a,direction,range) && range<before) victim=-i-1;
     }
     if (depth) *depth=range;
     return victim;

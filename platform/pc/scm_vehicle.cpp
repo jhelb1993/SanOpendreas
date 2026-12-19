@@ -696,14 +696,11 @@ struct VehicleHost final : scm::Host {
             x-=t*d[0]; y-=t*d[1]; z-=t*d[2];
             return x*x+y*y+z*z<=r*r;
         };
+        float range=sqrtf(length2);
+        const float scale=range>0 ? 1.f/range : 0.f;
+        const float ray[]={d[0]*scale,d[1]*scale,d[2]*scale};
         if (mask&S::Cars) for (auto& c:cars) {
-            if (!c.exists || c.noCollision) continue;
-            auto& body=modelFor(c.type).body;
-            float co=cosf(c.heading),si=sinf(c.heading);
-            for (unsigned j=0;j<body.count;j++) {
-                const auto& v=body.spheres[j];
-                if (sphere(c.x+co*v.x-si*v.y,c.y+si*v.x+co*v.y,c.z+v.z,v.r)) return false;
-            }
+            if (c.exists && !c.noCollision && traceBody(c,a,ray,range)) return false;
         }
         if (mask&S::Chars) {
             auto body=[&](const auto& p,bool duck) {
@@ -715,7 +712,11 @@ struct VehicleHost final : scm::Host {
             const int count=online ? mp_game::capacity() : pc_police::Officer+pc_police::Capacity-2;
             for (int i=0;i<count;i++) {
                 auto* p=online ? mp_game::actor(i) : pc_ped::lookup(i+2);
-                if (p && body(*p,p->duck)) return false;
+                if (!p) continue;
+                float limit=range;
+                if (online && range>0 && mp_game::traceBody(i,a,ray,limit)) {
+                    if (limit<range) return false;
+                } else if (body(*p,p->duck)) return false;
             }
         }
         if (mask&S::Particles) for (const auto& s:pc_scm::runtime().effects.slots)

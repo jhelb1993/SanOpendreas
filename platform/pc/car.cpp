@@ -1187,6 +1187,27 @@ void deckOffset(int handle,float (&local)[3],float x,float y,float z) {
     Vec delta=Vec{x,y,z}-origin(car);
     local[0]=delta.dot(f.right); local[1]=delta.dot(f.forward); local[2]=delta.dot(f.up);
 }
+bool traceBody(const Car& car,const float* from,const float* direction,float& range) {
+    const Frame frame(car);
+    const auto& body=modelFor(car.type).body;
+    const Vec offset=origin(car)-Vec{from[0],from[1],from[2]};
+    const Vec ray{direction[0],direction[1],direction[2]};
+    bool hit=false;
+    for (unsigned i=0;i<body.count;++i) {
+        const auto& b=body.spheres[i];
+        const Vec centre=offset+frame.rotate(b.x,b.y,b.z);
+        const float along=centre.dot(ray);
+        if (along < -b.r || along > range+b.r) continue;
+        const Vec lateral=centre-ray*along;
+        const float disc=b.r*b.r-lateral.dot(lateral);
+        if (disc<0) continue;
+        const float extent=sqrtf(disc);
+        if (along+extent<0 || along-extent>range) continue;
+        range=fmaxf(0,along-extent);
+        hit=true;
+    }
+    return hit;
+}
 bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z) {
     if (handle<1 || handle>Capacity || !supports(cars[handle-1])) return false;
     const auto& car=cars[handle-1];
@@ -1334,6 +1355,8 @@ struct Approach {
 Approach route;
 Landing landing;
 int action;
+int exitTicks;
+float exitSpeed;
 
 bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
     const auto& m=modelFor(c.type);
@@ -1356,7 +1379,7 @@ bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
 }
 
 void begin(Stage stage,int motion) {
-    if ((stage==Stage::Open || stage==Stage::Leave) && !modelFor(current().type).bike() && !modelFor(current().type).boat()) pc_audio::event(current(),aeveh::EV_DOOR_OPEN);
+    if ((stage==Stage::Open || stage==Stage::Leave || stage==Stage::JumpOut) && !modelFor(current().type).bike() && !modelFor(current().type).boat()) pc_audio::event(current(),aeveh::EV_DOOR_OPEN);
     if (current().stage==Stage::Shut || current().stage==Stage::Close)
         pc_audio::event(current(),aeveh::EV_DOOR_CLOSE);
     if (stage==Stage::Free && current().occupied && current().engineOn()) pc_audio::event(current(),aeveh::EV_START_ENGINE);
@@ -1365,7 +1388,7 @@ void begin(Stage stage,int motion) {
     pc_actor_tick(motion,0);
 }
 
-bool leave(bool immediate) {
+bool leave(bool immediate,bool manual=false) {
     auto& c=current();
     if (!immediate && !c.access.canPlayerExit()) return false;
     const auto& aircraft=modelFor(c.type);
@@ -1393,6 +1416,27 @@ bool leave(bool immediate) {
                 return true;
             }
         }
+    }
+    // CVehicle::CanPedJumpOutCar uses squared horizontal speed at 50 Hz.
+    // Scripted exits keep their normal stop requirement.
+    const float speed2=c.speed*c.speed+c.lateral*c.lateral;
+    if (manual && c.stage==Stage::Free && !c.shuffleTicks &&
+        (!aircraft.specialized() || aircraft.bike()) &&
+        (aircraft.bike() ? speed2>=175.f : speed2>=250.f && speed2<=1250.f)) {
+        const int seat=mp_playing() ? mp_game::seat() : c.doorSeat;
+        if (aircraft.bike() && !seat && mp_playing() && mp_game::passengerCount(selected+1)) return false;
+        const int preferred=aircraft.doorSide(seat);
+        for (int side:{preferred,-preferred}) {
+            if (side!=preferred && seat && aircraft.bus()) break;
+            if (!clearDoor(c,side,landing,seat)) continue;
+            c.side=side;
+            c.doorSeat=seat;
+            exitTicks=0;
+            exitSpeed=sqrtf(speed2+c.vertical*c.vertical);
+            begin(Stage::JumpOut,side<0 ? PC_ROLLOUT_L : PC_ROLLOUT_R);
+            return true;
+        }
+        return false;
     }
     if (c.stage!=Stage::Free || c.shuffleTicks || magnitude(c)>1 || (!c.contacts && !c.supported && !(mp_playing() && mp_game::passenger())) ||
         fabsf(c.vertical)>1 || fabsf(c.pitchRate)+fabsf(c.rollRate)>1) return false;
@@ -1428,6 +1472,38 @@ void boardStep() {
     if ((!c.occupied && c.stage!=Stage::Close && !c.access.canEnter(true)) ||
         !c.health || (c.entryTimeout>=0 && c.entryTimeout--==0)) {
         cancelBoard();
+        return;
+    }
+    if (c.stage==Stage::JumpOut) {
+        // CTaskSimpleCarJumpOut::ProcessPed and CVehicle::ProcessOpenDoor.
+        const auto& model=modelFor(c.type);
+        const bool saddle=model.bike() || model.ide.type==2;
+        if (!c.doorSeat && !col::nearPending()) {
+            if (model.bike()) specialStep(c,0);
+            else drive(0);
+        }
+        if (mp_playing()) mp_game::drive(vx(c),vy(c),0,0);
+        pc_actor_tick(action,Step);
+        const float elapsed=++exitTicks*Step;
+        const float release=saddle ? .35f : .07f;
+        if (!saddle) c.entryDoor()=fmaxf(c.entryDoor(),fminf(1,(elapsed-.01f)/.09f));
+        // Recheck the door at the moving vehicle, not at the input position.
+        if (!clearDoor(c,c.side,landing,c.doorSeat)) { cancelBoard(); return; }
+        float at[3],sx,sy;
+        seatPoint(model,c.doorSeat,at);
+        point(c,at[0],at[1],sx,sy);
+        const float t=fminf(1,elapsed/release);
+        p.x=sx+(landing.x-sx)*t;
+        p.y=sy+(landing.y-sy)*t;
+        p.z=landing.z;
+        p.heading=c.heading;
+        if (exitTicks<=(saddle ? 21 : 4)) return;
+        c.stage=Stage::Free;
+        c.occupied=false;
+        if (!c.doorSeat) c.coast=70;
+        if (!saddle) c.entryDoor()=1;
+        if (mp_playing()) mp_game::leaveCar();
+        pc_walk_rollout(p.x,p.y,p.z,exitSpeed,exitTicks,saddle ? 44 : 27);
         return;
     }
     if (c.stage==Stage::Approach) {
@@ -1725,7 +1801,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         if (current().stage==Stage::Free && input->interact && !mp_typing() && !player::isDown() && !player::inAir() && !player::isClimbing()) {
             if (current().occupied) {
                 if (input->aim) mp_game::switchSeat();
-                else if (leave(false)) {
+                else if (leave(false,true)) {
                     if (!current().occupied) mp_game::leaveCar();
                     view->yaw=-current().heading;
                     view->pitch=.18f;
@@ -1754,6 +1830,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         }
         auto& c=current();
         if (c.stage!=Stage::Free) {
+            const bool jumping=c.stage==Stage::JumpOut;
             col::update(c.x,c.y,c.z);
             accumulator+=dt;
             while (accumulator>=Step && c.stage!=Stage::Free) {
@@ -1770,9 +1847,11 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                     view->yaw=-angle;
                     view->pitch=.31f;
                 }
-                if (c.stage!=Stage::Approach) view->draw_actor=nullptr;
+                if (c.stage!=Stage::Approach && c.stage!=Stage::JumpOut) view->draw_actor=nullptr;
                 return;
             }
+            // Only the remainder of the release frame belongs to the walker.
+            if (jumping && !c.occupied) dt=accumulator;
             accumulator=0;
         }
         if (!c.occupied) { pc_walk_move(view,input,turn,look,dt); return; }
@@ -1837,7 +1916,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     input=&allowed;
     if (input->interact && !player::isDown() && !player::inAir() && !player::isClimbing() && current().stage==Stage::Free) {
         if (current().occupied) {
-            if (leave(false)) { view->yaw=-current().heading; view->pitch=.18f; }
+            if (leave(false,true)) { view->yaw=-current().heading; view->pitch=.18f; }
         } else if (int i=nearDoor(route); i>=0 && cosf(cars[i].roll)*cosf(cars[i].pitch)>.65f && settle(cars[i])) {
             selected=i;
             landing=route.points[route.count-1];
@@ -1862,12 +1941,16 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         col::update(p.x,p.y,p.z);
     }
     int steps=0;
+    float walkDt=dt;
     if (view->draw_vehicle || view->draw_peds) {
         accumulator+=dt;
         while (accumulator>=Step) {
             ++steps;
-            if (car.stage!=Stage::Free) boardStep();
-            else if (car.occupied && car.shuffleTicks) {
+            if (car.stage!=Stage::Free) {
+                const bool jumping=car.stage==Stage::JumpOut;
+                boardStep();
+                if (jumping && !car.occupied) walkDt=accumulator-Step;
+            } else if (car.occupied && car.shuffleTicks) {
                 if (!--car.shuffleTicks) ++car.doorSeat;
             }
             else if (car.occupied && car.doorSeat) {
@@ -1890,14 +1973,14 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     }
     if (car.stage!=Stage::Free) {
         pc_walk_camera(view,turn,look,dt);
-        if (car.stage!=Stage::Approach) view->draw_actor=nullptr;
+        if (car.stage!=Stage::Approach && car.stage!=Stage::JumpOut) view->draw_actor=nullptr;
     } else if (car.occupied) {
         auto& p=player::g;
         p.x=car.x; p.y=car.y; p.z=car.z; p.heading=car.heading; p.speed=magnitude(car);
         pc_actor_tick(car.shuffleTicks ? PC_SHUFFLE : PC_SEATED,dt);
         camera(*view,turn,look,dt,input->aim);
         pc_weapons::vehicleTick(*view,*input,steps);
-    } else pc_walk_move(view,input,turn,look,dt);
+    } else pc_walk_move(view,input,turn,look,walkDt);
     if (view->draw_vehicle) updateScript(unsigned(dt*1000+.5f));
     pc_audio::update(*view,held);
 }

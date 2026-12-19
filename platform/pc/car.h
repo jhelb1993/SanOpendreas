@@ -17,7 +17,7 @@ constexpr bool emergencyVehicle(unsigned model) {
 }
 constexpr int Greenwood=492;
 constexpr int Capacity=entity_limits::Vehicles,ModelCount=4;
-enum class Stage { Free, Approach, Open, Pull, Enter, Shut, Shuffle, Leave, Close };
+enum class Stage { Free, Approach, Open, Pull, Enter, Shut, Shuffle, Leave, Close, JumpOut };
 enum Damage : unsigned {
     Front=1,Rear=2,Hood=4,Trunk=8,Glass=16,LeftFront=32,LeftRear=64,RightFront=128,RightRear=256,
     WingLF=512,WingRF=1024,WingLR=2048,WingRR=4096
@@ -183,6 +183,8 @@ void orbitCamera(pc_world_view& view);
 void clearSurf(int handle);
 void followDeck();
 void deckOffset(int handle,float (&local)[3],float x,float y,float z);
+// Unit direction, nearest distance in world units. Shares the physics frame.
+bool traceBody(const Car& car,const float* from,const float* direction,float& range);
 bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z);
 bool exitCar();
 bool scriptBoard(int car,int place,int timeout,bool warp);

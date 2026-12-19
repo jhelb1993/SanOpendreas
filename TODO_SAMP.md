@@ -153,7 +153,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 149 | DetachTrailer | Yes | - | Handled |  |
 | 152 | SetPlayerWeather | Yes | - | Handled |  |
 | 153 | SetPlayerSkin | Yes | - | Handled | Validated stock skin IDs for local, active and queued players. Extra skins require local SA:MP assets. |
-| 154 | OnPlayerExitVehicle / ExitVehicle | Yes | Yes | Handled |  |
+| 154 | OnPlayerExitVehicle / ExitVehicle | Yes | Yes | Handled | Manual road vehicle bailouts send one exit and sync the rollout on foot. |
 | 155 | SendPlayerScoresAndPings / OnPlayerRequestScoresAndPings | Yes | Yes | Handled |  |
 | 156 | SetPlayerInterior | Yes | - | Handled |  |
 | 157 | SetPlayerCameraPosition | Yes | - | Handled |  |
@@ -192,10 +192,10 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 |---:|---|---|---|---|---|
 | 200 | PlayerVehicleSync | Yes | Yes | Handled | Driver input, steering, three-axis prediction, landing gear and shared thrust/train word. Physics and aircraft visuals remain engine-specific. |
 | 201 | PlayerRconCommand | - | Yes | Handled | /rcon sends packet 201 with a 32-bit byte count. Server replies arrive as messages. |
-| 203 | PlayerAimSync | Yes | Yes | Handled | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. |
+| 203 | PlayerAimSync | Yes | Yes | Handled | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. Ignore late pre-shot aim. |
 | 204 | PlayerWeaponsUpdate | - | Yes | Handled |  |
 | 205 | PlayerStatsSync | - | Yes | Handled |  |
-| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered vehicle and seat frames, articulated hit zones. Missing or stale skeletons still use fallback zones. |
+| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Recheck loaded static cover on receipt. Missing or stale skeletons still use fallback zones. |
 | 207 | PlayerFootSync | Yes | Yes | Handled | Negotiated movement interval, support changes, bounded prediction and animation flags. Clip availability depends on the installed assets. |
 | 208 | PlayerMarkersSync | Yes | - | Handled |  |
 | 209 | PlayerUnoccupiedSync | Yes | Yes | Handled | World angular velocity, right/forward basis, source checks, bounded extrapolation and final stop. |

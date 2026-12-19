@@ -1825,6 +1825,56 @@ static void driveTest() {
     int result;
     do result=pc_vehicle_step(&view); while (!result);
     assert(result==1);
+    auto rollout=[&](unsigned* clock) {
+        auto& car=pc_car::current();
+        auto& p=player::g;
+        const float health=p.health;
+        car.occupied=true;
+        car.speed=18;
+        const float x=car.x,y=car.y;
+        pc_actions exit{};
+        exit.interact=1;
+        pc_play_move(&view,&exit,0,0,0,1.f/60);
+        const pc_actions idle{};
+        for (int frame=1;frame<=5;frame++) {
+            if (frame>1) {
+                if (clock) { SDL_Delay(16); *clock+=16; mp_tick(*clock,&view); }
+                pc_play_move(&view,&idle,0,0,0,1.f/60);
+            }
+            if (frame<5) assert(car.occupied && car.stage==pc_car::Stage::JumpOut);
+        }
+        assert(!car.occupied && car.coast && player::isDown());
+        assert(pc_actor_motion()==PC_ROLLOUT_L || pc_actor_motion()==PC_ROLLOUT_R);
+        assert(car.speed>15);
+        const float startX=p.x,startY=p.y;
+        bool stood=false;
+        float distance[4]{};
+        const float forwardX=-sinf(car.heading),forwardY=cosf(car.heading);
+        for (int i=0;i<250;i++) {
+            const float prevX=p.x,prevY=p.y;
+            if (clock) { SDL_Delay(16); *clock+=16; mp_tick(*clock,&view); }
+            pc_play_move(&view,&idle,0,0,0,1.f/60);
+            if (pc_actor_motion()==PC_ROLLOUT_L || pc_actor_motion()==PC_ROLLOUT_R) {
+                const int quarter=int(pc_actor_phase()*4);
+                if (quarter<4) distance[quarter]+=(p.x-prevX)*forwardX+(p.y-prevY)*forwardY;
+            }
+            if (pc_actor_motion()==PC_GETUP_FRONT) stood=true;
+            if (!player::isDown()) break;
+        }
+        fprintf(stderr,"Combat rollout forward by quarter %.2f %.2f %.2f %.2f m\n",
+                distance[0],distance[1],distance[2],distance[3]);
+        for (float d:distance) assert(d>.15f);
+        assert(stood && !player::isDown() && !car.occupied && p.health==health);
+        assert(hypotf(car.x-x,car.y-y)>1);
+        // Original PED:CAR_ROLLOUT_LHS from key time 5 to 98 gives
+        // (-3.203, 4.827) m. At 18 m/s the remaining speed shift adds 3.853 m.
+        const float forward=(p.x-startX)*forwardX+(p.y-startY)*forwardY;
+        const float side=(p.x-startX)*forwardY-(p.y-startY)*forwardX;
+        fprintf(stderr,"Combat rollout displacement %.3f sideways, %.3f forward\n",side,forward);
+        assert(fabsf(side+3.203f)<.08f && fabsf(forward-8.680f)<.08f);
+        fprintf(stderr,"Combat rollout OK, health %.2f, car travel %.2f m\n",p.health,hypotf(car.x-x,car.y-y));
+    };
+    if (getenv("PC_TEST_ROLLOUT")) { rollout(nullptr); return; }
     if (getenv("PC_TEST_STUNT_JUMP")) {
         auto& c=pc_car::current();
         auto& events=pc_scm::runtime().events;
@@ -2039,6 +2089,89 @@ static void driveTest() {
         if (!getenv("PC_TEST_MP_PICKUPS")) assert(player::g.health==100);
         fprintf(stderr,"Network spawn %.2f %.2f %.2f\n",player::g.x,player::g.y,player::g.z);
         assert(player::g.x!=before.x || player::g.y!=before.y);
+        if (const char* role=getenv("PC_TEST_MP_COMBAT")) {
+            const bool shooter=!strcmp(role,"shooter");
+            auto step=[&](int n) {
+                while (n--) {
+                    SDL_Delay(15);
+                    mp_tick(t+=15,&view);
+                    pc_play_move(&view,&controls,0,0,0,.015f);
+                    col::update(player::g.x,player::g.y,player::g.z);
+                }
+                assert(mp_playing());
+            };
+            auto cover=[] {
+                for (const auto& car:pc_car::cars) if (car.exists) return true;
+                return false;
+            };
+            auto& p=player::g;
+            if (!shooter) pc_walk_resume(2495,-1656.5f,p.z);
+            int index=-1;
+            for (int i=0;i<1500 && index<0;i++) {
+                step(1);
+                for (int j=0;j<mp_game::capacity();j++)
+                    if (auto* peer=mp_game::actor(j); peer && fabsf(peer->y-p.y)>5) { index=j; break; }
+            }
+            assert(index>=0 && cover());
+            auto trace=[&](bool fire,float height) {
+                auto* peer=mp_game::actor(index);
+                assert(peer);
+                const float a[]={p.x,p.y,p.z+height};
+                float x=peer->x-a[0],y=peer->y-a[1],z=peer->z+(peer->duck ? .65f : height)-a[2];
+                float distance=sqrtf(x*x+y*y+z*z),depth=30;
+                float yaw=atan2f(x,y),pitch=atan2f(-z,hypotf(x,y));
+                int victim=pc_weapons::cameraTrace(a,yaw,pitch,depth,0);
+                if (fire && victim==index+1) {
+                    float b[]={a[0]+x*depth/distance,a[1]+y*depth/distance,a[2]+z*depth/distance};
+                    mp_game::fire(index,22,a,b,0);
+                }
+                return victim;
+            };
+            if (shooter) {
+                assert(p.weaponType==22);
+                step(20);
+                assert(trace(false,.65f)<0);
+                mp_chat_open(); mp_text("/clear"); mp_chat_send();
+            }
+            for (int i=0;i<350 && cover();i++) step(1);
+            assert(!cover());
+            if (shooter) {
+                int phases=0,last=-30;
+                for (int i=0;i<420 && phases!=7;i++) {
+                    step(1);
+                    auto* peer=mp_game::actor(index);
+                    assert(peer);
+                    int phase=peer->duck ? 2 : peer->z>p.z+.45f ? 4 : peer->speed>.4f ? 1 : 0;
+                    if (!phase || (phase&phases) || i-last<24) continue;
+                    capture("combat",true);
+                    if (trace(true,1.05f)==index+1) {
+                        phases|=phase;
+                        last=i;
+                        fprintf(stderr,"Combat hit phase %d at %.2f %.2f %.2f\n",phase,peer->x,peer->y,peer->z);
+                    }
+                }
+                assert(phases==7);
+                step(70);
+                mp_chat_open(); mp_text("/drive"); mp_chat_send();
+                for (int i=0;i<200 && !pc_car::current().occupied;i++) step(1);
+                assert(pc_car::current().occupied);
+                step(10);
+                rollout(&t);
+                step(20);
+            } else {
+                for (int i=0;i<350;i++) {
+                    controls={};
+                    if (i<65) controls.world_x=1;
+                    controls.duck=i==85 || i==165;
+                    controls.jump=i==210;
+                    step(1);
+                }
+                fprintf(stderr,"Combat health %.2f\n",p.health);
+                assert(p.health<100 && p.health>=75);
+            }
+            mp_close();
+            return;
+        }
         if (getenv("PC_TEST_CLASS_CAMERA")) assert(fabsf(player::g.x-2495.f)<.01f);
         if (getenv("PC_TEST_MP_STUNTS")) {
             const auto& g=mp_game::radarSession();

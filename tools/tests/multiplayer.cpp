@@ -889,6 +889,15 @@ void combatChecks() {
     pose.trace(from,ray,distance);
     assert(distance==.5f);
     assert(pose.part(raised,100)==6 && !pose.part(raised,200));
+    // An origin inside a limb hits immediately, even pointing away.
+    float inside[]={.25f,.125f,.425f};
+    distance=5;
+    pose.trace(inside,ray,distance);
+    assert(distance==0);
+    float head[]={0,.05f,.6f};
+    distance=5;
+    pose.trace(head,ray,distance);
+    assert(distance==0);
     assert(hitPart(0,.6f,false)==9 && hitPart(0,.12f,true)==9);
     assert(hitPart(-.24f,.25f,false)==5 && hitPart(.24f,.25f,false)==6);
     assert(hitPart(-.1f,-.4f,false)==7 && hitPart(.1f,-.4f,false)==8);
@@ -2232,6 +2241,34 @@ static void syncFrameChecks() {
     put(1); put(2); put(3); bits(4,0); le(4,0); le(2,0);
     le(1,240); le(2,0); put(0); bits(2,1); le(2,1189); le(2,260); send();
     assert(!peer.car && peer.blendMs==15 && peer.animation==1189 && peer.animationFlags==260);
+    // The reported hit was at x=4. The target has since moved to x=1.
+    auto shoot=[&](unsigned serial,float offset) {
+        begin(serial,206,43); le(1,1); le(2,0);
+        put(1); put(2); put(3); put(4); put(2.25f); put(3);
+        put(offset); put(.25f); put(0); le(1,22); send();
+    };
+    g.shotBlocked=[](const float* from,const float* to) {
+        assert(from[0]==1 && to[0]==4);
+        return true;
+    };
+    const int hp=g.health;
+    shoot(10,0);
+    assert(peer.lastBullet==10 && g.health==hp);
+    aim(9,1,0,8);
+    assert(peer.aimSerial==0 && !peer.weaponState);
+    g.shotBlocked=nullptr;
+    shoot(10,0);
+    assert(g.health==hp);
+    aim(13,0,1,6);
+    shoot(12,0);
+    assert(peer.lastBullet==12 && peer.weaponState==3 && peer.aimOrigin[0]==6);
+    assert(g.health<hp);
+    const int after=g.health;
+    shoot(14,NAN);
+    assert(g.health==after && peer.lastBullet==12);
+    g.settings.lagComp=0;
+    shoot(15,0);
+    assert(g.health==after && peer.lastBullet==12);
     g.leave();
 #endif
 }

@@ -2788,6 +2788,8 @@ void Session::dispatch(uint16_t serial,const uint8_t* p,unsigned n) {
     else if (*p==203 && phase==Phase::Playing) {
         if (n==34) if (auto* r=incomingPeer(integer(p+1,2))) {
             if (r->aimSeen && uint16_t(serial-r->aimSerial-1)>=32767) return;
+            // Delayed pre-shot aim must not restore a stale reload or yaw.
+            if (r->shotSeen && now-r->shotTime<500 && uint16_t(serial-r->lastBullet-1)>=32767) return;
             float x=real(p+4),y=real(p+8),z=real(p+12),horizontal=hypotf(x,y);
             if (fabsf(horizontal*horizontal+z*z-1)<.05f && std::isfinite(real(p+28)) &&
                 inWorld(real(p+16),real(p+20),real(p+24))) {
@@ -3369,7 +3371,9 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     float tx=real(p+18),ty=real(p+22),tz=real(p+26);
     if (!inWorld(x,y,z) || !inWorld(tx,ty,tz) || hypotf(x-r->to.x,y-r->to.y)>12 ||
         fabsf(z-r->to.z)>12 || hypotf(x-tx,y-ty)>350 || fabsf(tz-z)>350) return;
+    const float start[]={x,y,z},reported[]={tx,ty,tz};
     float offset[]={real(p+30),real(p+34),real(p+38)};
+    for (float v:offset) if (!std::isfinite(v)) return;
     const unsigned number=integer(p+4,2);
     const auto* car=p[3]==2 ? vehicle(number) : nullptr;
     const auto* peer=p[3]==1 && number!=id ? findRemote(number) : nullptr;
@@ -3387,13 +3391,17 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     }
     r->lastBullet=serial;
     r->shotSeen=true;
-    r->weaponState=0;
     r->shotTime=now;
     r->fired=true;
     r->weapon=weapon;
-    r->aimHeading=atan2f(x-tx,ty-y);
-    r->pitch=atan2f(z-tz,hypotf(tx-x,ty-y));
-    r->aimTime=now;
+    // A newer AimSync may already have arrived. Still process damage once.
+    if (!r->aimSeen || now-r->aimTime>=500 || uint16_t(serial-r->aimSerial-1)<32767) {
+        r->weaponState=0;
+        const float horizontal=hypotf(tx-x,ty-y);
+        if (horizontal>.00001f) r->aimHeading=atan2f(x-tx,ty-y);
+        r->pitch=atan2f(z-tz,horizontal);
+        r->aimTime=now;
+    }
     // Only the driver publishes car health in packet 200. Passengers
     // and observers wait for that update instead of applying damage twice.
     if (p[3]==2) {
@@ -3403,6 +3411,7 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         const float radius=v->passengers()>3 ? 13.f : 8.f;
         if (!(hypotf(tx-v->pos.x,ty-v->pos.y)<=radius && fabsf(tz-v->pos.z)<=5 &&
               hypotf(real(p+30),real(p+34))<=radius && fabsf(real(p+38))<=5)) return;
+        if (shotBlocked && shotBlocked(start,reported)) return;
         v->hp=int(fmaxf(0,v->hp-roundf(amount)));
         v->hitBy=r->id;
         v->hitWeapon=weapon;
@@ -3411,6 +3420,7 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     if (p[3]!=1 || integer(p+4,2)!=id || health<=0) return;
     float ox=offset[0],oy=offset[1],oz=offset[2];
     if (!(hypotf(ox,oy)<2 && fabsf(oz)<2)) return;
+    if (shotBlocked && shotBlocked(start,reported)) return;
     impact(r->id,id,weapon,amount,bodyPart(id,offset,footDuck && !riding));
 }
 void Session::impact(int attacker,int target,int weapon,float amount,int part,bool stealth) {
