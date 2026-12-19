@@ -1,4 +1,5 @@
 #pragma once
+#include "game/entity_limits.h"
 #include "game/scm_inventory.h"
 #include "game/anim.h"
 extern "C" {
@@ -10,7 +11,7 @@ namespace scm { struct Combat; struct AimOrder; }
 namespace pc_ped {
 constexpr int Civilians=32, GangCount=8, GangSkins=3;
 constexpr int Models=Civilians+GangCount*GangSkins+1, Capacity=15;
-enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, Jetpack, MotionCount };
+enum Motion { Walk, Chat, Run, Idle, Pulled, Rise, Seated, Hurt, Counter, Down, Crouch, EnterLeft, EnterRight, ExitLeft, ExitRight, Shuffle, BladeIdle, Slash1, Slash2, Slash3, Windup, Throw, Stealth, Stabbed, KnifeDown, Jetpack, MotionCount };
 struct State {
     int model;
     float x,y,z,heading,speed;
@@ -33,6 +34,7 @@ struct State {
     float gunTravel=0;
     int area=0;
     bool frozen=false,skipCollision=false;
+    struct Barrel { float angle{},speed{}; } barrel{};
     float aimBlend=0; // Visual only, independent of the network firing flags.
 };
 const State* lookup(int handle);
@@ -81,10 +83,11 @@ constexpr int ExtraSkins=8;
 constexpr int ExtraSkins=16;
 #else
 // One skin per visible participant, including the local player and server actors.
-constexpr int ExtraSkins=83;
+constexpr int ExtraSkins=1+entity_limits::Players+50;
 #endif
 constexpr int PlayerSkin=Models+ExtraSkins;
-void requestSkins(original_world& world,const unsigned* models,unsigned count);
+void requestSkins(original_world& world,const unsigned* models,unsigned count,unsigned pinned=1,
+                  unsigned budget=ExtraSkins);
 void clearSkins();
 bool femaleSkin(unsigned model);
 struct GaitClip { unsigned id; const char* name; anim::Clip clip; };

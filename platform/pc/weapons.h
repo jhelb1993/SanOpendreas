@@ -42,6 +42,8 @@ bool rolling();
 bool rollDelta(int motion,int frame,float& side,float& forward);
 float travelOffset();
 float aimBlend();
+pc_ped::State::Barrel localBarrel();
+void spinBarrel(pc_ped::State::Barrel& barrel,bool active,float dt);
 float advanceAim(float weight,float seconds,bool aim,bool fired);
 const char* name();
 bool reloading();

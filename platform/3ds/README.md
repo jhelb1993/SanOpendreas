@@ -132,7 +132,8 @@ Legacy join requires the shared open.mp build tables from
 ../open.mp/lib/RakNet/SAMPRakNet.cpp (override OMP_RAKNET).
 Without them only server queries are available. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
-joining. Up to 32 remote players can appear on foot. Skins load on demand.
+joining. Up to 40 remote players can appear on foot. Skins load on demand.
+Global objects, player objects and accessories share 320 slots.
 When holding a drink or cigarette, use A to use it and X to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
 Skin-specific movement requires `game/data/animgrp.dat`. Older SD installs
@@ -150,7 +151,9 @@ Hold aim while interacting to board as a passenger or change seats.
 The vehicle fixture's `/tests` menu includes Bus passengers, Coach passengers
 and Van rear seats. Bus passengers enter through the front right door
 and disappear from view while seated. Both buses support eight passengers.
-The twelve vehicle slots stream original meshes, textures and colours by model ID.
+The 16 vehicle slots stream original meshes, textures and colours by model ID.
+Server upgrades include rims, body parts and numbered paintjobs.
+Hold B + R + A for nitrous. L + R toggles the raised suspension. Hold L and press D-pad up or down to tilt. Refresh the staged game archive to include upgrade meshes and paintjobs.
 A fallback car may appear while loading. Bikes, boats and aircraft still
 use generic driving physics. Knife combos and throws use the original
 animation clips. Grenades use a fixed 60 Hz simulation on each client.

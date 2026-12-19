@@ -1,4 +1,5 @@
 #pragma once
+#include "game/entity_limits.h"
 #include <math.h>
 #include "game/scm_rules.h"
 extern "C" {
@@ -15,7 +16,7 @@ constexpr bool emergencyVehicle(unsigned model) {
     }
 }
 constexpr int Greenwood=492;
-constexpr int Capacity=12,ModelCount=4;
+constexpr int Capacity=entity_limits::Vehicles,ModelCount=4;
 enum class Stage { Free, Approach, Open, Pull, Enter, Shut, Shuffle, Leave, Close };
 enum Damage : unsigned {
     Front=1,Rear=2,Hood=4,Trunk=8,Glass=16,LeftFront=32,LeftRear=64,RightFront=128,RightRear=256,
@@ -29,7 +30,7 @@ struct Car {
     bool heavy,noCollision;
     scm::CarAccess access{};
     scm::CarLights lightControl{};
-    bool siren{},alarm{},remoteDriver{},hornHeld{};
+    bool siren{},alarm{},remoteDriver{},hornHeld{},brakeLights{};
     uint8_t brokenLights{},openWindows{};
     bool objective{};
     float alarmTime{};
@@ -76,6 +77,16 @@ struct Car {
     uint8_t sliding,spinning,locked;
     float wheelSpin[4],wheelRate[4];
     scm::CarMods mods{};
+    int paintjob=-1;
+    uint8_t extras{}; // 0506, bit 7 distinguishes an explicit empty selection.
+    int16_t savedColours[2]{};
+    bool boosting{},hydraulicHigh{},hydraulicHeld{};
+    void applyUpgrade(int slot,int part) {
+        if (mods.fitted[slot]==part) return;
+        mods.fitted[slot]=part;
+        if (slot==8) mods.boostTicks=part==10 ? 120 : part==9 ? 300 : part==11 ? 600 : 0;
+        if (slot==9) { mods.lower(); hydraulicHigh=hydraulicHeld=false; }
+    }
     int gear=1;
     uint8_t surface[4];
     unsigned coast;
@@ -121,6 +132,9 @@ extern Car cars[Capacity];
 extern int selected;
 inline Car& current() { return cars[selected]; }
 const Model& modelFor(int type);
+void streamTuning(original_world&);
+bool upgradeReady(int part);
+bool paintReady(int model,int job);
 void streamOnline(original_world&,const int (&models)[Capacity],int priority);
 int onlineType(int id);
 void clearOnlineModels();
@@ -135,6 +149,7 @@ void stepDebris();
 bool burning(const Car& car);
 void lightClock(int hour,float dt);
 bool flashPhase();
+void explode(Car& c);
 void stepDamage();
 bool reportImpact(Car& victim,const Car* source,bool& visual);
 void resetDamage(int slot);
@@ -146,6 +161,8 @@ inline float vx(const Car& c) { return c.lateral*cosf(c.heading)-c.speed*sinf(c.
 inline float vy(const Car& c) { return c.lateral*sinf(c.heading)+c.speed*cosf(c.heading); }
 inline float magnitude(const Car& c) { return hypotf(c.speed,c.lateral); }
 bool overlaps(const Car& candidate,const Car& ignore);
+enum class WaterState { Dry, Touching, Drowning };
+WaterState waterState(const Car& car);
 bool settle(Car& car);
 bool trafficSuspension(Car& next,const Car& previous);
 int load(original_world& world);

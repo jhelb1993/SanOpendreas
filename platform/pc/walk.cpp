@@ -1,3 +1,4 @@
+#include "platform/pc/fight.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/jetpack.h"
 #include "engine/input_bits.h"
@@ -47,7 +48,7 @@ struct Movement {
 static struct { float x,y,z; } safe;
 static unsigned drySteps;
 struct Combat {
-	int punch,frame,queued,hurt,weapon;
+	int punch,frame,queued,hurt,weapon,group,mask,recover,knifeTicks,knifeId;
 	bool held;
 } combat;
 
@@ -61,6 +62,7 @@ void recover() {
 	combat={};
 	vertical=accumulator=0;
 	swimming=jump=false;
+    pc_car::clearSurf(0);
     move={};
 	grounded=true;
 	drySteps=0;
@@ -121,7 +123,19 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
 		--c.hurt;
 		return PC_HURT;
 	}
-	if (!grounded || swimming || (jump && !c.frame)) {
+    if (!mp_playing() || p.weaponType!=4 || swimming || !grounded) c.knifeTicks=0;
+    if (c.knifeTicks) {
+        // CTaskSimpleStealthKill. KNIFE.IFP victim contact ends at tick
+        // 134, while the attacker finishes the follow-through at 160.
+        if (++c.knifeTicks==134) mp_game::finishKnife(c.knifeId,p.heading);
+        if (c.knifeTicks>=160) { c.knifeTicks=0; c.recover=5; }
+        c.queued=0;
+        return PC_STEALTH;
+    }
+    if (mp_playing() && !c.frame && !input.attack && !input.aim &&
+        !input.world_x && !input.world_y && grounded && !swimming && mp_game::knifeVictim())
+        return PC_STABBED;
+    if (!grounded || swimming || (jump && !c.frame)) {
 		c.frame=c.queued=0;
 		return -1;
 	}
@@ -140,24 +154,45 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
     constexpr int bladeHit[]={16,18,20},bladeChain[]={40,48,52},bladeEnd[]={60,56,52};
     bool knife=mp_playing() && p.weaponType==4;
     bool grenade=mp_playing() && p.weaponType==16;
-    if (c.weapon!=p.weaponType) { c.frame=0; c.weapon=p.weaponType; }
+    int group=pc_fight::active();
+    int mask=mp_playing() || p.weaponType ? 7 : pc_scm::rules().playerCombat.moves;
+    if (c.weapon!=p.weaponType || c.group!=group || c.mask!=mask) {
+        c.recover=c.frame=c.punch=0; c.weapon=p.weaponType; c.group=group; c.mask=mask;
+    }
+    // Give repeated single-move attacks a distinct idle packet so peers
+    // can restart the same one-shot animation.
+    if (c.recover>0) { --c.recover; return PC_FIGHT; }
+    auto chainAt=[&] {
+        if (!group) return (knife ? bladeChain : chain)[c.punch];
+        return melee::chainTicks(pc_fight::move(group,c.punch));
+    };
     if (grenade && !c.frame && !p.weapon.total) return -1;
     bool start=(c.queued || input.attack) && (!c.frame ||
-        (!grenade && c.frame>=(knife ? bladeChain : chain)[c.punch]));
+        (!grenade && c.frame>=chainAt() && (!group || pc_fight::next(group,mask,c.punch)>=0)));
 	if (start || (!c.frame && input.aim)) {
 		p.heading=-yaw;
 		if (!input.free_aim && !mp_playing()) if (auto* t=pc_ped::lookup(pc_ped::target(p.heading,input.aim ? 5.f : 1.65f)))
 			p.heading=atan2f(p.x-t->x,t->y-p.y);
 	}
+    if (start && !c.frame && knife && input.aim && !move.duck) {
+        c.knifeId=mp_game::knifeTarget(p.heading);
+        if (c.knifeId>=0) {
+            c.queued=0;
+            c.knifeTicks=1;
+            return PC_STEALTH;
+        }
+    }
 	if (start) {
-		c.punch=c.frame ? (c.punch+1)%3 : 0;
+		c.punch=pc_fight::next(group,mask,c.frame ? c.punch : -1);
+        if (c.punch<0) c.punch=pc_fight::next(group,mask,-1);
 		c.frame=c.queued=0;
 	} else if (c.queued) --c.queued;
 	if (!start && !c.frame) return input.aim ? (knife ? PC_KNIFE_IDLE : PC_FIGHT) : -1;
 	if (++c.frame==4 && audio::enabled()) aeped::swing(0,{p.x,p.y,p.z+1});
 	if (grenade && c.frame<24) mp_game::windup(p.heading,pitch);
-    if (c.frame==(grenade ? 24 : (knife ? bladeHit : contact)[c.punch])) {
-        if (!mp_playing()) pc_ped::strike(p.heading,damage[c.punch]);
+    const auto& hit=pc_fight::move(group,c.punch);
+    if (c.frame==(grenade ? 24 : group ? melee::hitTicks(hit) : (knife ? bladeHit : contact)[c.punch])) {
+        if (!mp_playing()) pc_ped::strike(p.heading,group ? hit.damage : damage[c.punch]);
         else if (p.weaponType==16) {
             auto& inv=*pc_weapons::inventory(1);
             if (inv.ammo(16)>0) {
@@ -168,7 +203,16 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
     }
 	int action=grenade ? (c.frame<=12 ? PC_WINDUP : PC_THROW) :
                (knife ? PC_KNIFE1 : PC_PUNCH1)+c.punch;
-    if (c.frame>=(grenade ? 64 : (knife ? bladeEnd : end)[c.punch])) c.frame=0;
+    int finish=grenade ? 64 : (knife ? bladeEnd : end)[c.punch];
+    if (group) {
+        finish=pc_fight::duration(group,c.punch);
+        if (finish<=melee::hitTicks(hit)) finish=melee::hitTicks(hit)+12;
+        if (chainAt()<198 && finish<=chainAt()) finish=chainAt()+1;
+    }
+    if (c.frame>=finish) {
+        c.frame=0;
+        if (!p.weaponType && pc_fight::next(group,mask,-1)==c.punch) c.recover=5;
+    }
     return action;
 }
 
@@ -546,7 +590,8 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 		vertical=0;
 		timecycle::setSurfaceLight(hit.light);
 	} else p.z=next;
-	if (grounded && !move.deck && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
+    if (mp_playing()) mp_game::standOnObject(grounded ? hit.onlineSlot : 0,p.x,p.y,p.z);
+    if (grounded && !hit.onlineSlot && !move.deck && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
 		if (++drySteps>=30) { safe={p.x,p.y,p.z}; drySteps=0; }
 	} else drySteps=0;
     if (impact) {
@@ -583,6 +628,7 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 
 bool pc_chute::airborne() { return move.skydive; }
 extern "C" void pc_walk_launch(float x,float y,float z) {
+    pc_car::clearSurf(0);
     move.climb=move.roll=move.deck=move.recovery=0;
     move.open=move.skydive=swimming=jump=false;
     move.launchX=x; move.launchY=y; vertical=z;
@@ -753,6 +799,7 @@ extern "C" int pc_walk_spawn(pc_world_view* view) {
 	combat={};
 	vertical=accumulator=0;
 	jump=swimming=false; grounded=true;
+    pc_car::clearSurf(0);
     move={}; p.maxBreath=p.breath=100;
 	safe={p.x,p.y,p.z}; drySteps=0;
 	view->yaw=0; view->pitch=.18f;
@@ -763,6 +810,7 @@ extern "C" int pc_walk_spawn(pc_world_view* view) {
 
 int pc_car::surfCar() { return move.deck; }
 void pc_car::clearSurf(int handle) {
+    if (!handle) mp_game::standOnObject(0,0,0,0);
     if (!handle || move.deck==handle) move.deck=0;
 }
 void pc_car::followDeck() {
@@ -846,6 +894,7 @@ extern "C" void pc_walk_resume(float x,float y,float z) {
 	combat={};
 	vertical=accumulator=0;
 	jump=swimming=false;
+    pc_car::clearSurf(0);
     move={};
 	grounded=true;
 	drySteps=0;

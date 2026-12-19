@@ -118,12 +118,40 @@ out-of-order split RPC and stale sequenced updates. The Linux gameplay
 test sends `Grüße` and captures the echo. The fixture should log bytes
 `71 114 252 223 101`.
 
+### Mission music and night lighting
+
+In the visibility fixture choose **Audio tests** from `/tests`. Select a
+mission track, reopen the panel to switch tracks or choose **Stop music**.
+The four effects below the music controls play once. See the PC README
+for the local sound pack. Use **Light camera** in the vehicle fixture
+for midnight lighting and **Reset camera** to return to noon.
+
+```sh
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_AUDIO=1 PC_TEST_MISSION_AUDIO=1 build/linux/pc_walk_test game
+```
+
 ### TextDraw sprites and model previews
 
 In the visibility fixture, open `/tests` and toggle **TextDraw demo** to
 compare the four text styles and skin 0. **Sign text** toggles a crate
-with a centred two-line material. Local font families approximate desktop
-fonts. The Linux `PC_TEST_MP_STUNTS` run captures both cases before the
+with a centred two-line material. The default renderer uses GTA glyphs. To match
+specific family names, generate a local pack before staging Vita or 3DS.
+Use Python with Pillow and FreeType support. The optional `--system`
+flag requires fontconfig and prints the resolved files. Explicit files
+override substitutions.
+
+```sh
+python3 tools/multiplayer/material_fonts.py --system game/data/mpfonts.bin
+python3 tools/multiplayer/material_fonts.py game/data/mpfonts.bin \
+    --font "Arial=/path/to/arial.ttf" --bold "Arial=/path/to/arialbd.ttf"
+```
+
+Each command writes a complete pack. Use locally licensed fonts. The game
+matches ASCII family names without regard to case. Regular faces can supply
+synthetic bold. Material text supports CP1252, CR/LF, tabs, `{RRGGBB}`,
+`{AARRGGBB}` and GTA colour and newline codes.
+
+The Linux `PC_TEST_MP_STUNTS` run captures both cases before the
 camera and bike checks.
 
 Run `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_STUNT_JUMP=1 build/linux/pc_walk_test game /tmp/stjump`
@@ -134,7 +162,7 @@ Load `tools/tests/mp_preview.pwn` alongside `mp_test_menu.inc` on the
 loopback server on port 17777. Open `/tests` and choose **Show previews**.
 Click the cyan sprite to change its dictionary and texture. Click either
 model to close the panel. The Linux test checks click boundaries, sprite
-colour, vehicle paint and the texture update.
+colour, vehicle paint, the texture update and all four font styles.
 
 ```sh
 make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
@@ -306,6 +334,32 @@ The shared client loads the optional `audio/sfx/SCRIPT` archive under the
 game directory. Copy it separately on Vita and 3DS for mission samples.
 The fixture uses GENRL only. Streaming music is separate from sound effects.
 
+## Fighting styles
+
+With `mp_visibility.pwn`, open `/tests` and select **Fighting style**.
+Choose Normal, Boxing, Kung Fu, Kneehead, Grabkick or Elbow. Applying a
+style equips fists. Hold attack to chain the available strikes. The test
+server only changes the requesting player. Normal restores the base combo.
+
+For the Linux walk test use `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1` with
+`PC_TEST_JOIN=1 PC_TEST_MP_STUNTS=1 PC_TEST_MP_FIGHT=1` to exercise the
+dialog and all six styles. Use `PC_TEST_RULES=1 PC_TEST_FIGHT_RULES=1`
+instead for offline opcode 07FE and move masks.
+
+## Object surfing
+
+In the visibility fixture, open `/tests` and select **Object surfing**.
+The crate waits 1.2 seconds before rising, moving north and rotating 90
+degrees. Jump off or walk over the edge to detach. Select the button again
+to delete the crate.
+
+For the two-client check, start `build/multiplayer-test --object-surf PORT`
+on the fixture port. Set the Linux client nickname to `LocalDrive` and
+use the same server with `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1
+PC_TEST_MP_STUNTS=1 PC_TEST_MP_PLATFORM=1` in the walk test. The observer
+checks the object ID, rotating offset and release. The rider also checks
+the vertical displacement and object recreation.
+
 ## Stunts and camera collision
 
 In `mp_visibility.pwn`, select **Camera crate** from `/tests` at spawn.
@@ -314,10 +368,21 @@ camera passage while the crate stays solid for movement and shots.
 **Stunt bike** puts the driver on an NRG-500 and enables stunt bonuses.
 Accelerate and lean back (K or D-pad down) for a wheelie. Brake and
 lean forward (I or D-pad up) for a stoppie. **Bonus off** disables payouts.
-The local estimate needs 2 seconds and 5 metres followed by a clean landing.
+Land cleanly after 5 seconds for wheelies or 2 seconds for stoppies and
+two-wheel driving. With whole metres and seconds, the respective payouts
+are metres / 5, metres / 2 and (metres + seconds) / 2, rounded down.
 Use `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_STUNTS=1`
 with the Linux walk harness against this fixture. The standalone
 `PC_TEST_STUNT_JUMP=1` drive test checks the offline jump camera and reward.
+
+## Vehicle comparisons
+
+Run the Linux walk harness with `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1`.
+Use `PC_TEST_RULES=1 PC_TEST_IMMERSION=1` for SCM 02BF and the Greenwood,
+NRG-500, Dinghy, Vortex and Sea Sparrow water checks. Compare the Greenwood
+lines from `PC_TEST_ROAD=1` and the online physics test below. Both use
+identical model 492 pairs at 2, 12 and 21 m/s against a stationary vehicle.
+Use `PC_TEST_STEER=1` separately for steering and throttle checks.
 
 ## Server physics
 
@@ -332,3 +397,100 @@ The Linux walk harness uses `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
 PC_TEST_JOIN=1 PC_TEST_MP_PHYSICS=1` with the client pointed at this
 fixture. Use an empty local server with default gravity and no spawn
 protection. The test includes a damaging explosion and two car jumps.
+
+## Entity streaming
+
+| Client | Remote players | Vehicles | Objects | Extra skin models |
+| --- | ---: | ---: | ---: | ---: |
+| Linux | 64 | 24 | 512 | 115 |
+| PS Vita | 48 | 20 | 384 | 16 |
+| 3DS | 40 | 16 | 320 | 8 |
+
+Objects include attached accessories. Players can share models. When a skin
+is unavailable the renderer uses a substitute. Full pools keep existing
+entries and ignore new IDs until the server streams them in again with
+space available.
+
+On the visibility test server, open `/tests` and click **Streaming test**
+to add 24 actors, 14 vehicles and 36 crates. Click again to remove them. These entities
+are visible to other clients and disappear when the owner disconnects.
+Set `PC_TEST_MP_STREAM=1` with `PC_TEST_MP_STUNTS=1` in the Linux join
+test to exercise two cycles. Each sample warms up for 12 frames and averages
+40 frames at 640×360, including world rendering, HUD and GPU completion.
+The log includes the process RSS high-water mark, session size and exact
+actor skin count. The test also limits the Linux skin cache to eight slots
+to verify shared model priority and recovery. The multiplayer unit test
+separately fills the player, vehicle and object pools and checks deferred
+updates, removal and slot reuse.
+
+## Sultan tuning
+
+On the visibility test server open `/tests` and choose **Sultan tuning**.
+Successive clicks spawn a Sultan with eight upgrades, switch its colours
+and paintjob, restore the stock car, then remove it. Disconnecting cleans
+up the test car. The kit includes side skirts, exhaust, rims, spoiler,
+both bumpers, nitrous and hydraulics.
+
+| Input | Nitrous while accelerating | Toggle height | Tilt |
+| --- | --- | --- | --- |
+| Linux | W + left mouse | H | I / K |
+| Controller | RT + LB + RB | Left stick click | D-pad up / down |
+| Vita | Cross + L + R | D-pad left | D-pad up / down |
+| 3DS | B + R + A | L + R | L + D-pad up / down |
+
+Use `PC_TEST_MP_TUNING=1` with the Linux join and stunt test flags to
+verify the four clicks. The offline driving test uses `PC_TEST_RULES=1`
+and `PC_TEST_TUNING=1` to exercise SCM requests, fitting, paint snapshots,
+model extras, charge consumption and actual chassis movement.
+
+### Teams and vehicle death
+
+Run the visibility fixture and open `/tests`. **Change team** cycles
+through blue (0), red (1) and no team (255). With two players, compare
+gunfire on the same team and on different teams. **Vehicle death**
+creates a Landstalker with 125 HP. Wait five seconds for the explosion
+and check the server log for a single vehicle death callback. Select
+the same button again to remove the vehicle.
+
+The Linux multiplayer test accepts `--team-target PORT` and
+`--team-shooter PORT` on two clients. For the driver and shooter test,
+compile the fixture with `TEST_TEAM_FF` set to 0 or 1 and set
+`PC_TEST_TEAM_FF` to the same value on both clients. The offline walk
+test uses `PC_TEST_WRECK` with drive and rules enabled. The online
+walk test uses `PC_TEST_MP_WRECK` with the stunts fixture enabled.
+
+### Paired knife attack
+
+Use two clients on the visibility server. In `/tests`, one player picks
+**Knife target** and stays still. The other picks **Knife attacker**,
+aims at the target's back and attacks. Both are on team 0 with 50 armour.
+The server should log one knife kill. Ordinary attacks remain subject to
+team protection. The clients identify the victim independently, so
+crowded scenes and delayed snapshots can disagree.
+
+For the Linux walk test use two separate configuration directories and
+nicknames, with `PC_TEST_FRONTEND=1 PC_TEST_JOIN=1 PC_TEST_DRIVE=1
+PC_TEST_MP_STUNTS=1`. Start `PC_TEST_MP_KNIFE=target` first, then
+`PC_TEST_MP_KNIFE=attacker`. The test selects both menu entries, checks
+the local clip name, phase and duration through the SCM host, and
+verifies the victim's reaction, death pose and weapon ID.
+
+### Motion and projectile regression tests
+
+Run `build/multiplayer-test` for synthetic foot and driver snapshots.
+The `--car-driver` and `--car-shooter` clients also test decoded velocities
+against the visibility fixture. The driver skips every fifth datagram
+and alternates 10 and 25 ms of extra send delay.
+
+For an end-to-end RPG comparison, run `tools/tests/mp_avatars.pwn` on an
+empty local server bound to 127.0.0.1. Build the Linux walk test, then
+run `python3 tools/tests/mp_trajectory.py PORT` from the repository root.
+The harness uses the same port on 127.0.0.2 and 127.0.0.3 for the observer, creates
+temporary profiles and selects **Rocket launcher** from `/tests`.
+Use `--weapon 36` for the heat seeker on the same fixed line of fire
+or `--weapon 39` for a satchel charge followed by its detonator.
+After a baseline run, the relay delays server traffic to the observer
+by 65–105 ms and drops every seventeenth datagram during the second run.
+It compares positions at matching projectile ages and the final blast
+positions within 10 cm. This measures spatial agreement for one fixed
+shot. It does not measure how long a remote client takes to see the shot.

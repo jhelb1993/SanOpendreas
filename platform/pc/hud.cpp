@@ -652,7 +652,15 @@ unsigned swapRB(unsigned c) {
 unsigned nextChar(const char*& p,unsigned& colour,unsigned initial) {
     while (*p) {
         unsigned ch=uint8_t(*p++);
-        if (ch=='\r') continue;
+        if (ch=='\r') {
+            if (*p=='\n') ++p;
+            return '\n';
+        }
+        if (ch=='{' && strspn(p,"0123456789abcdefABCDEF")==8 && p[8]=='}') {
+            colour=strtoul(p,nullptr,16);
+            p+=9;
+            continue;
+        }
         if (ch=='{' && strspn(p,"0123456789abcdefABCDEF")==6 && p[6]=='}') {
             colour=(colour&0xff000000u)|strtoul(p,nullptr,16);
             p+=7;
@@ -685,7 +693,14 @@ unsigned nextChar(const char*& p,unsigned& colour,unsigned initial) {
 // CFont::FindSubFontCharacter. Gothic and subtitles occupy the upper
 // atlas rows. Menu and Pricedown use the lower, single-case rows.
 int letterIndex(unsigned ch,unsigned style) {
-    if (ch<32 || ch>126) return glyphIndex(ch);
+    if (ch<32 || ch>126) {
+        int g=glyphIndex(ch);
+        if (style<2 || g<96) return g;
+        if (g<=118) return g+85;
+        if (g<=140) return g+62;
+        return g==143 ? 205 : 204;
+    }
+    if (ch=='_') return 0;
     if (style<2) return ch-32;
     if (ch>='A' && ch<='Z') return 155+ch-'A';
     if (ch>='a' && ch<='z') return 155+ch-'a';
@@ -719,9 +734,11 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
     if (l.image()) return {x,y,l.right*sx,l.bottom*sy};
     unsigned style=l.style<4 ? l.style : 1;
     int face=(style==0 || style==2) && alternateFont ? 0 : 1;
-    const bool center=l.flags&8,right=l.flags&4,prop=l.flags&16;
-    const float sw=fminf(8,fabsf(l.w))*sx,sh=fminf(12,fabsf(l.h))*sy;
-    const float limit=center ? l.bottom*sx : right ? x-l.right*sx : l.right*sx-x;
+    const bool right=l.flags&4,center=!right && (l.flags&8),prop=l.flags&16;
+    const float advanceScale=fminf(8,fabsf(l.w));
+    const float sw=advanceScale*sx,sh=fminf(12,fabsf(l.h))*sy*.5f;
+    // Break lines before scaling, even for fractional pixel advances.
+    const float limit=center ? l.bottom : right ? fabsf(l.right-l.x) : l.right-l.x;
     const float row=18*sh;
     auto start=[&](float span) { return x-(center ? span*.5f : right ? span : 0); };
     static Letter letters[801];
@@ -731,7 +748,7 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
         unsigned ch=nextChar(p,colour,swapRB(l.colour));
         if (!ch) break;
         int glyph=letterIndex(ch=='\t' ? ' ' : ch,style);
-        float advance=letterWidth(face,glyph,prop)*sw*(ch=='\t' ? 4 : 1);
+        float advance=(letterWidth(face,glyph,prop)+fminf(8,l.outline))*advanceScale*(ch=='\t' ? 4 : 1);
         letters[count++]={colour,advance,uint8_t(ch=='\n' ? 255 : glyph)};
     }
     float widest=0;
@@ -752,13 +769,13 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
             widest=fmaxf(widest,span);
             if (render) {
                 auto pass=[&](float dx,float dy,bool edge) {
-                    float px=start(span)+dx,py=y+line*row+dy;
+                    float px=start(span*sx)+dx,py=y+line*row+dy;
                     if (py>height || py+20*sh<0) return;
                     for (unsigned j=first;j<end;j++) {
                         const auto& a=letters[j];
                         int g=a.index;
                         if (g && px<width && px+32*sw>0) {
-                            tint(edge ? swapRB(l.background) : selected ? 0xff000000u|highlight : a.colour);
+                            tint(edge ? swapRB(l.background) : selected ? (a.colour&0xff000000u)|(highlight&0xffffffu) : a.colour);
                             float u=(g%16*16+.5f)/256,v=(g/16*20+.5f)/256;
                             float h=g>=192 ? 16 : 20,r=u+15.f/256,b=v+(h-1)/256;
                             glTexCoord2f(u,v); glVertex2f(px,py);
@@ -766,7 +783,7 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
                             glTexCoord2f(r,b); glVertex2f(px+sw*32,py+sh*h);
                             glTexCoord2f(u,b); glVertex2f(px,py+sh*h);
                         }
-                        px+=a.advance;
+                        px+=a.advance*sx;
                     }
                 };
                 if (l.outline) {
@@ -784,12 +801,20 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
     layoutLines(false);
     float span=limit>0 && ((l.flags&1) || l.selectable) ? limit : widest;
     float high=lines*row;
-    Bounds result{start(span)-2*sx,y-2*sy,span+4*sx,fmaxf(high,center ? 0 : l.bottom*sy)+4*sy};
+    span*=sx;
+    // TextSize uses horizontal HUD units on both axes for fonts 0–3.
+    // Only the painted box has padding. Sprite coordinates use separate axes.
+    Bounds result{start(span),y,span,high};
+    if (l.selectable) {
+        float clickable=(center ? l.right : l.bottom)*sx;
+        result.h=clickable>0 ? clickable : 0;
+        if (limit<=0) result.w=0;
+    }
     if (draw) {
         if ((l.flags&1) && l.box>>24) {
             glDisable(GL_TEXTURE_2D);
             tint(swapRB(l.box));
-            glRectf(result.x,result.y,result.x+result.w,y+high+2*sy);
+            glRectf(result.x-2*sx,y-2*sy,result.x+span+2*sx,y+high+2*sy);
         }
         if (count && sw && sh && font) {
             glEnable(GL_TEXTURE_2D);
@@ -801,6 +826,40 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
         }
     }
     return result;
+}
+
+namespace {
+// MPF1 records are byte arrays, independent of target endianness and alignment.
+struct MaterialFont {
+    uint8_t advance[256],mask[256][24][24];
+};
+const MaterialFont* materialFont(mem::Scratch& scratch,const char* name,bool& bold) {
+    FILE* f=files::open("game:/data/mpfonts.bin","rb");
+    if (!f) return nullptr;
+    uint8_t header[5];
+    long offset=-1;
+    bool exactBold=false;
+    if (fread(header,1,5,f)==5 && !memcmp(header,"MPF1",4) && header[4]<=32) {
+        for (unsigned i=0;i<header[4];++i) {
+            char face[65];
+            if (fread(face,1,sizeof face,f)!=sizeof face || face[63]) break;
+            if (!strcasecmp(face,name) && (bold || !face[64])) {
+                offset=ftell(f);
+                exactBold=face[64]!=0;
+                if (exactBold==bold) break;
+            }
+            if (fseek(f,sizeof(MaterialFont),SEEK_CUR)) break;
+        }
+    }
+    MaterialFont* result=nullptr;
+    if (offset>=0 && !fseek(f,offset,SEEK_SET)) {
+        result=static_cast<MaterialFont*>(scratch.alloc(sizeof(MaterialFont)));
+        if (result && fread(result,1,sizeof *result,f)!=sizeof *result) result=nullptr;
+    }
+    fclose(f);
+    if (result && exactBold) bold=false;
+    return result;
+}
 }
 
 // Rasterize from the same atlas on GL, VitaGL and PICA. No platform font paths.
@@ -824,6 +883,9 @@ unsigned mp_text_texture(const mp_material* m) {
     if (height<5) height=5;
     // Resolve font names locally. Never open a path supplied by a server.
     const char* name=m->texture;
+    mem::Scratch scratch;
+    bool syntheticBold=m->bold;
+    auto native=materialFont(scratch,name,syntheticBold);
     bool fixed=!strncasecmp(name,"Courier",7) || !strcasecmp(name,"monospace") || !strcasecmp(name,"Consolas");
     unsigned style=1;
     if (!strcasecmp(name,"Gothic") || !strncasecmp(name,"Old English",11)) style=0;
@@ -839,8 +901,14 @@ unsigned mp_text_texture(const mp_material* m) {
         const char* start=p;
         unsigned scan=colour;
         float width=0;
-        auto glyph=[&](unsigned ch) { return letterIndex(ch=='\t' ? ' ' : ch,style); };
-        auto advance=[&](unsigned ch) { return unit*letterWidth(face,glyph(ch),!fixed)*(ch=='\t' ? 4 : 1); };
+        auto glyph=[&](unsigned ch) {
+            if (ch=='\t') ch=' ';
+            return native ? int(ch) : letterIndex(ch,style);
+        };
+        auto advance=[&](unsigned ch) {
+            float width=native ? native->advance[glyph(ch)]*height/24.f : unit*letterWidth(face,glyph(ch),!fixed);
+            return width*(ch=='\t' ? 4 : 1);
+        };
         while (*p) {
             unsigned ch=nextChar(p,scan,m->color);
             if (!ch || ch=='\n') break;
@@ -851,13 +919,13 @@ unsigned mp_text_texture(const mp_material* m) {
             unsigned ch=nextChar(start,colour,m->color);
             if (!ch || ch=='\n') break;
             int g=glyph(ch),left=g%16*16,top=g/16*20;
-            int x=lroundf(pen),step=int(fmaxf(1,32*unit));
+            int x=lroundf(pen),step=native ? height : int(fmaxf(1,32*unit));
             pen+=advance(ch);
             if (!g || x>=w || x+step<=0) continue;
             int rows=g>=192 ? 16 : 20;
             for (int j=0;j<height && j+y<h;j++) for (int i=0;i<step;i++) {
                 if (x+i<0 || x+i>=w) continue;
-                unsigned alpha=fontMask[face][top+j*rows/height][left+i*16/step];
+                unsigned alpha=native ? native->mask[g][j*24/height][i*24/step] : fontMask[face][top+j*rows/height][left+i*16/step];
                 if (alpha<32) continue;
                 auto& pix=pixels[(y+j)*w+x+i];
                 unsigned ink=swapRB(colour);
@@ -868,7 +936,7 @@ unsigned mp_text_texture(const mp_material* m) {
                 for (int k=0;k<24;k+=8)
                     result|=((((ink>>k)&255)*a+((pix>>k)&255)*b)/(a+b))<<k;
                 pix=result;
-                if (m->bold && x+i+1<w) pixels[(y+j)*w+x+i+1]=result;
+                if (syntheticBold && x+i+1<w) pixels[(y+j)*w+x+i+1]=result;
             }
         }
         y+=height;

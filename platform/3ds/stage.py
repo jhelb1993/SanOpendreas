@@ -42,7 +42,7 @@ def stage(root, dest):
         if not script.is_file() or script.stat().st_size != size:
             raise SystemExit(f'Expected GTA San Andreas PC 1.0 file {script} ({size} bytes)')
     sprites = sorted(str(f.relative_to(root)) for f in (root/'models/txd').glob('[Ll][Dd]_*.txd'))
-    for name in (*sprites, 'data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
+    for name in (*sprites, 'audio/sfx/SCRIPT', 'audio/streams/ambience.dsst', 'data/mpfonts.bin','data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
         source=root/name
         if source.is_file():
             target=dest/name
@@ -74,6 +74,12 @@ def stage(root, dest):
                 continue
             if ide == 'peds' or 400 <= int(fields[0]) <= 611:
                 models.update((fields[1]+'.dff',fields[2]+'.txd'))
+                if ide == 'vehicles':
+                    models.update(f'{fields[1]}{i}.txd' for i in range(1,6))
+    for line in (root/'data/maps/veh_mods/veh_mods.ide').read_text(encoding='latin1').splitlines():
+        fields = line.lower().replace(',', ' ').split()
+        if len(fields)>=3 and fields[0].isdigit() and 1000 <= int(fields[0]) <= 1193:
+            models.update((fields[1]+'.dff',fields[2]+'.txd'))
     pickups = Path(__file__).resolve().parents[2]/'platform/pc/pickup_meshes.inc'
     for name in re.findall(r'"([a-z0-9_]+)"', pickups.read_text()):
         models.update((name+'.dff', name+'.txd'))

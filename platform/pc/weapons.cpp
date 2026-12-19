@@ -97,7 +97,7 @@ struct Loadout {
     int parked[Count];
 } active,backup;
 struct Drop { float x,y,z; int type,count,life; } drops[16];
-int cooldown,loading,duration,hold;
+int cooldown,loading,duration,hold,recoilTicks;
 constexpr int HoldTicks=27;
 bool yolo,sight,freeAim,sprinting;
 // CWeaponInfo::LoadWeaponData, columns O/P/R and Z (hex flags).
@@ -159,6 +159,7 @@ void sync() {
 // samples. Keep their lifetime separate from one-shot gunfire.
 constexpr int MiniEvent=3800;
 float miniTime;
+pc_ped::State::Barrel localSpin;
 void stopMini() {
     if (miniTime>0) aesound::cancelEvent(MiniEvent,aesound::OWNER_WEAPON);
     miniTime=0;
@@ -180,9 +181,10 @@ void miniFire() {
 }
 void equip() {
     stopMini();
+    localSpin={};
     meleeTarget=0;
     raise=0;
-    cooldown=loading=duration=hold=0;
+    cooldown=loading=duration=hold=recoilTicks=0;
     sight=freeAim=sprinting=false;
     sync();
     if (selected()>=0 && audio::enabled()) aeweapon::prepare(player::g.weaponType);
@@ -222,6 +224,7 @@ void lock(float& yaw,float& pitch,float range) {
     float a[3]; muzzlePoint(a);
     bool online=mp_playing();
     for (int h=online ? 0 : 2;h<(online ? mp_game::capacity() : pc_police::Officer+pc_police::Capacity);h++) {
+        if (online && mp_game::teammate(h)) continue;
         auto* s=online ? mp_game::actor(h) : pc_ped::lookup(h);
         if (!s || s->health<=0 || s->motion==pc_ped::Seated || (s->rules&scm::EntityRules::NoTarget)) continue;
         float x=s->x-a[0],y=s->y-a[1],z=s->z+(s->duck ? .65f : 1.f)-a[2],d=sqrtf(x*x+y*y+z*z);
@@ -229,7 +232,7 @@ void lock(float& yaw,float& pitch,float range) {
         float score=((x*sy+y*cy)*cp-z*sp)/d;
         if (score<=best) continue;
         col::Hit wall;
-        const float b[]={s->x,s->y,s->z+1};
+        const float b[]={s->x,s->y,a[2]+z};
         if (col::castSegment(a,b,wall)) continue;
         best=score;
         yaw=atan2f(x,y);
@@ -256,7 +259,7 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         for (int i=0;i<mp_game::capacity();i++) {
             auto* s=mp_game::actor(i);
             if (!s || s->health<=0 || (vehicleAim && s->car==pc_car::selected+1)) continue;
-            for (int n=0;n<4;n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,i+1);
+            for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,i+1);
         }
     } else {
         if (shooter!=1 && !pc_car::current().occupied) {
@@ -547,8 +550,16 @@ void reset(bool newGame) {
 }
 bool armed() { return selected()>=0 && available(); }
 bool driving() { return vehicleAim && available(); }
+pc_ped::State::Barrel localBarrel() { return localSpin; }
+// CPlayerPed::ProcessControl and CPed::PreRender use 50 Hz time units.
+void spinBarrel(pc_ped::State::Barrel& barrel,bool active,float dt) {
+    const float ticks=fminf(.25f,dt)*50.f;
+    barrel.speed=fminf(.45f,fmaxf(0.f,barrel.speed+ticks*(active ? .025f : -.003f)));
+    barrel.angle=fmodf(barrel.angle+ticks*barrel.speed,6.2831853f);
+}
 void beginFrame(const pc_actions& input,float dt) {
     pc_heavy::update(dt);
+    if (player::g.weaponType==38) spinBarrel(localSpin,aiming(),dt);
     // CPed::RemoveWeaponWhenEnteringVehicle(true). Borrow the SMG
     // or pistol slot for the task, keeping the inventory and clips intact.
     if (pc_jetpack::active()) {
@@ -619,7 +630,7 @@ float advanceAim(float weight,float seconds,bool aim,bool fired) {
 float aimBlend() { return !rolling() && armed() ? raise : 0.f; }
 float shotYaw() { return aimYaw; }
 float shotPitch() { return aimPitch; }
-int shotAge() { return hold ? HoldTicks-hold : -1; }
+int shotAge() { return recoilTicks ? HoldTicks-recoilTicks : -1; }
 bool reloading() { return loading>0; }
 const char* name() {
     if (!vehicleAim && active.inv.selected==46) return "PARACHUTE";
@@ -694,6 +705,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     aimYaw=yaw; aimPitch=pitch;
     if (cooldown) --cooldown;
     if (hold) --hold;
+    if (recoilTicks) --recoilTicks;
     raise=advanceAim(raise,1.f/60,aiming(),false);
     if (loading) {
         if (!--loading) {
@@ -707,6 +719,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     if (!active.rounds[i]) { reload(); return; }
     if (rolling() || sprinting || !input.attack || (vehicleAim && !input.aim) || !pc_scm::rules().controls.fire) return;
     cooldown=g.interval;
+    recoilTicks=HoldTicks;
     if (!vehicleAim) hold=HoldTicks;
     raise=1;
     if (g.type!=40) {
@@ -825,7 +838,8 @@ bool loadStep(original_world& world) {
     for (unsigned j=0;j<a.mesh.atomic_count;j++) {
         const auto& atom=a.mesh.atomics[j];
         if (atom.frame>=a.mesh.frame_count || atom.geometry>=a.mesh.geometry_count) continue;
-        if (!strcmp(a.mesh.frames[atom.frame].name,"gunflash")) continue;
+        if (!strcmp(a.mesh.frames[atom.frame].name,"gunflash") ||
+            !strcmp(a.mesh.frames[atom.frame].name,"minigun2")) continue;
         a.body=&a.mesh.geometries[atom.geometry];
         break;
     }
@@ -884,8 +898,34 @@ void npcPose(const pc_ped::State& s,const anim::Skeleton& rig,anim::Local* local
     const int i=indexOf(s.weapons.selected);
     if (i>=0) overlay(rig,&locals,1,i,0,s.shotAge>=0 && s.shotAge<guns[i].interval ? guns[i].interval-s.shotAge : 0,mp_playing() ? s.aimBlend : 1.f);
 }
-static void draw(int i,const dff_geometry* geometry=nullptr) {
+static void draw(int i,const dff_geometry* geometry=nullptr,float spin=0) {
     if (i<0 || !assets[i].body) return;
+    // The barrel is a separate atomic. Align its authored axis with
+    // the wrist's +X direction, then spin only the child geometry.
+    if (!geometry && i<Count && guns[i].type==38) {
+        const auto& mesh=assets[i].mesh;
+        for (unsigned j=0;j<mesh.atomic_count;j++) {
+            const auto& atom=mesh.atomics[j];
+            if (atom.frame>=mesh.frame_count || atom.geometry>=mesh.geometry_count) continue;
+            const auto& frame=mesh.frames[atom.frame];
+            if (strcmp(frame.name,"minigun2")) continue;
+            double inverse[16]={},child[16]={};
+            inverse[15]=child[15]=1;
+            for (int k=0;k<9;k++) {
+                inverse[k%3*4+k/3]=frame.rot[k];
+                child[k/3*4+k%3]=frame.rot[k];
+            }
+            for (int k=0;k<3;k++) child[12+k]=frame.pos[k];
+            glPushMatrix();
+            glMultMatrixd(inverse);
+            draw(i,assets[i].body);
+            glMultMatrixd(child);
+            glRotatef(spin*57.29578f,1,0,0);
+            draw(i,&mesh.geometries[atom.geometry]);
+            glPopMatrix();
+            return;
+        }
+    }
     const auto& g=geometry ? *geometry : *assets[i].body;
     if (!g.vertices || !g.triangles) return;
     bool textured=g.uvs && assets[i].texture;
@@ -948,7 +988,7 @@ static void drawPack(int i,bool running) {
         glPopMatrix();
     }
 }
-static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=24) {
+static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=24,float spin=0) {
     for (int j=0;j<rig.numBones;j++) if (rig.nodes[j].boneId==bone) {
         double m[16]={};
         m[15]=1;
@@ -977,7 +1017,7 @@ static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=2
         }
         if (i>=PropStart && props[i-PropStart].action==2) {
             drawPack(i,true);
-        } else draw(i);
+        } else draw(i,nullptr,spin);
         glPopMatrix();
         break;
     }
@@ -988,7 +1028,7 @@ void drawProp(unsigned special,const anim::Skeleton& rig,const s32* world) {
 void hand(const anim::Skeleton& rig,const s32* world) {
     if ((armed() || mp_playing()) && !pc_scm::rules().playerCombat.hideWeapon) {
         int type=player::g.weaponType;
-        drawHand(rig,world,heldMesh(type));
+        drawHand(rig,world,heldMesh(type),24,localSpin.angle);
         if (!vehicleAim && twin(type)) drawHand(rig,world,heldMesh(type),34);
     }
 }
@@ -999,7 +1039,7 @@ void npcHand(const pc_ped::State& s,const anim::Skeleton& rig,const s32* world) 
         if (combat && combat->hideWeapon) return;
         break;
     }
-    drawHand(rig,world,heldMesh(s.weapons.selected));
+    drawHand(rig,world,heldMesh(s.weapons.selected),24,s.barrel.angle);
     if (s.motion!=pc_ped::Seated && twin(s.weapons.selected,&s)) drawHand(rig,world,heldMesh(s.weapons.selected),34);
 }
 static int pickupIndex(int model) {

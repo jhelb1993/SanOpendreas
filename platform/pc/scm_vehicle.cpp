@@ -10,6 +10,7 @@
 #include "platform/pc/radar.h"
 #include "platform/pc/pedestrians.h"
 #include "platform/pc/car.h"
+#include "game/tuning.h"
 #include "game/player.h"
 #include "game/world.h"
 #include "game/waterlevel.h"
@@ -227,6 +228,7 @@ struct VehicleHost final : scm::Host {
             cars[i].exists=true;
             cars[i].rules|=scm::EntityRules::ProvidesCover;
             cars[i].type=type;
+            cars[i].extras=pc_scm::runtime().extras().take(id);
             setCarPos(i+1,x,y,z);
             return i+1;
         }
@@ -258,6 +260,9 @@ struct VehicleHost final : scm::Host {
     }
     bool doesCarExist(int h) override { return h>0 && h<=Capacity && cars[h-1].exists; }
     bool isCarDead(int h) override { return !doesCarExist(h) || !cars[h-1].health; }
+    bool carInWater(int h) override {
+        return doesCarExist(h) && waterState(cars[h-1])!=WaterState::Dry;
+    }
     float carMass(int h) override {
         return doesCarExist(h) ? modelFor(cars[h-1].type).handling.mass : 0.f;
     }
@@ -275,6 +280,9 @@ struct VehicleHost final : scm::Host {
             car.coast=70;
     }
     int getCarHealth(int h) override { return doesCarExist(h) ? cars[h-1].health : 0; }
+    void explodeCar(int h) override {
+        if (doesCarExist(h) && cars[h-1].health>0) pc_car::explode(cars[h-1]);
+    }
     void setCarHealth(int h,int hp) override {
         if (!doesCarExist(h)) return;
         auto& c=cars[h-1];
@@ -393,6 +401,33 @@ struct VehicleHost final : scm::Host {
     }
     scm::CarMods* carMods(int h) override {
         return doesCarExist(h) ? &cars[h-1].mods : nullptr;
+    }
+    bool upgradeReady(int part) override { return pc_car::upgradeReady(part); }
+    void paintjob(int h,int job) override {
+        if (doesCarExist(h)) cars[h-1].paintjob=job>=0 && job<scm::paintCount(carInfo(h).model) ? job : -1;
+    }
+    int currentPaint(int h) override {
+        if (!doesCarExist(h)) return -1;
+        const int job=cars[h-1].paintjob;
+        return paintReady(carInfo(h).model,job) ? job : -1;
+    }
+    void changeCarColour(int h,int first,int second) override {
+        if (!doesCarExist(h)) return;
+        if (unsigned(first)<256) cars[h-1].primaryColor=first;
+        if (unsigned(second)<256) cars[h-1].secondaryColor=second;
+    }
+    // Preserve the desktop -1 palette sentinel alongside all 256 network colours.
+    void snapshotPaint(int h,bool restore) override {
+        auto& c=cars[h-1];
+        if (restore) {
+            c.primaryColor=c.savedColours[0];
+            c.secondaryColor=c.savedColours[1];
+            c.paintjob=int(c.mods.savedPaint)-1;
+        } else {
+            c.savedColours[0]=c.primaryColor;
+            c.savedColours[1]=c.secondaryColor;
+            c.mods.savedPaint=c.paintjob+1;
+        }
     }
     void setCarLock(int h,int mode) override {
         if (!doesCarExist(h) || unsigned(mode)>scm::CarAccess::DamageableLock) return;

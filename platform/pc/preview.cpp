@@ -104,49 +104,64 @@ struct Rotation {
     }
 };
 
-// Bake a small orthographic thumbnail once. This also works on the 3DS
+// Bake a small perspective thumbnail once. This also works on the 3DS
 // immediate-mode shim without an offscreen GL framebuffer.
 struct Canvas {
     uint8_t rgba[Side*Side][4];
     float depth[Side*Side];
-    float left,right,top,bottom,scale;
+    static constexpr float focal=Side*1.5f;
+    float left=1e30f,right=-1e30f,top=1e30f,bottom=-1e30f,nearY=1e30f,farY=-1e30f;
+    float cx,cy,cz,distance;
+    bool vehicle;
     Rotation rx,ry,rz;
-    explicit Canvas(const Label& l):rx(l.rotation[0]),ry(l.rotation[1]),rz(l.rotation[2]) {
-        left=top=1e30f; right=bottom=-1e30f;
-    }
+    explicit Canvas(const Label& l):vehicle(l.model>=400 && l.model<=611),
+        rx(l.rotation[0]),ry(l.rotation[1]),rz(vehicle ? -l.rotation[2] : l.rotation[2]) {}
     void project(Vertex& out,int pass,float x,float y,float z,float u,float v) {
-        rx.apply(y,z); ry.apply(z,x); rz.apply(x,y);
         if (!pass) {
             left=fminf(left,x); right=fmaxf(right,x);
-            top=fminf(top,-z); bottom=fmaxf(bottom,-z);
-        } else {
-            out={Side*.5f+(x-(left+right)*.5f)*scale,Side*.5f+(-z-(top+bottom)*.5f)*scale,
-                 -y*scale,u,v};
+            top=fminf(top,z); bottom=fmaxf(bottom,z);
+            nearY=fminf(nearY,y); farY=fmaxf(farY,y);
+            return;
         }
+        x-=cx; y-=cy; z-=cz;
+        rx.apply(y,z); ry.apply(z,x); rz.apply(x,y);
+        float depthZ=fmaxf(distance*.05f,distance-y);
+        out={Side*.5f+x*focal/depthZ,Side*.5f-z*focal/depthZ,depthZ,u,v};
     }
     void begin(float zoom) {
         memset(rgba,0,sizeof rgba);
         for (float& d:depth) d=1e30f;
-        scale=Side*.91f/(fmaxf(.001f,fmaxf(right-left,bottom-top))*fmaxf(.1f,zoom));
+        // Fit the unrotated model once so turning it doesn't change camera distance.
+        cx=(left+right)*.5f; cy=(nearY+farY)*.5f; cz=(top+bottom)*.5f;
+        float extent=fmaxf(.001f,fmaxf(farY-nearY,fmaxf(right-left,bottom-top)));
+        distance=extent*(vehicle ? 1.93f : 1.83f)*fmaxf(.1f,zoom);
     }
     void triangle(Vertex a,Vertex b,Vertex c,const uint8_t* color,const Image& tex) {
         float dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
         float ex=c.x-a.x,ey=c.y-a.y,ez=c.z-a.z;
         float area=dx*ey-dy*ex;
         if (fabsf(area)<.001f) return;
-        float nx=dy*ez-dz*ey,ny=dz*ex-dx*ez;
-        float light=.44f+.56f*fabsf(.3f*nx+.76f*ny+.57f*area)/sqrtf(nx*nx+ny*ny+area*area);
+        // Reconstruct camera-space edges before shading. Orient two-sided faces
+        // towards the lens, then light them from above and to the left.
+        float bx=(dx*b.z+(a.x-Side*.5f)*dz)/focal,by=(dy*b.z+(a.y-Side*.5f)*dz)/focal;
+        float cx=(ex*c.z+(a.x-Side*.5f)*ez)/focal,cy=(ey*c.z+(a.y-Side*.5f)*ez)/focal;
+        float nx=by*ez-dz*cy,ny=dz*cx-bx*ez,nz=bx*cy-by*cx;
+        float diffuse=(area<0 ? -1.f : 1.f)*(.3f*nx+.76f*ny+.57f*nz)/
+                      sqrtf(fmaxf(1e-20f,nx*nx+ny*ny+nz*nz));
+        float light=.49f+.51f*fminf(1,fmaxf(0,diffuse));
+        float ia=1/a.z,ib=1/b.z,ic=1/c.z;
         int x0=int(fmaxf(0,fminf(a.x,fminf(b.x,c.x)))),x1=int(fminf(Side-1,fmaxf(a.x,fmaxf(b.x,c.x))));
         int y0=int(fmaxf(0,fminf(a.y,fminf(b.y,c.y)))),y1=int(fminf(Side-1,fmaxf(a.y,fmaxf(b.y,c.y))));
         for (int y=y0;y<=y1;y++) for (int x=x0;x<=x1;x++) {
             float px=x+.5f-a.x,py=y+.5f-a.y;
             float u=(px*ey-py*ex)/area,v=(py*dx-px*dy)/area;
             if (u<0 || v<0 || u+v>1) continue;
-            float z=a.z+dz*u+ez*v;
+            float z=1/((1-u-v)*ia+u*ib+v*ic);
             int i=y*Side+x;
             if (z>=depth[i]) continue;
             const uint8_t* sample=nullptr;
             if (tex.pixels && tex.w && tex.h) {
+                u*=ib*z; v*=ic*z;
                 float s=a.u+u*(b.u-a.u)+v*(c.u-a.u),t=a.v+u*(b.v-a.v)+v*(c.v-a.v);
                 unsigned col=unsigned((s-floorf(s))*tex.w)%tex.w,row=unsigned((t-floorf(t))*tex.h)%tex.h;
                 sample=tex.pixels+4*(row*tex.w+col);
@@ -283,6 +298,9 @@ struct Canvas {
                         auto paint=pc_car::previewPaint(primary ? l.primary : l.secondary);
                         static const uint8_t neutral[]={195,198,205};
                         c=paint ? paint : neutral;
+                    } else if (vehicle && c[3]<255 && c[0]>200 && c[1]>200 && c[2]>200) {
+                        static constexpr uint8_t window[]={86,96,108};
+                        c=window;
                     } else if (*mat.texture && g.uvs)
                         original_world_load_texture(&world,obj.txd,mat.texture,&tex.pixels,&tex.w,&tex.h);
                     for (unsigned k=0;k<g.triangle_count;k++) {

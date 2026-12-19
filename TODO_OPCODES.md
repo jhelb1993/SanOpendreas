@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 208 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Done | 227 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
 | Partial | 76 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1336 | 712 | Platform support has not been reviewed. |
+| Unverified | 1317 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -568,7 +568,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | [`0A28`](src/game/scm_vm.cpp#L5752) | `SET_SWIM_SPEED` | Partial | Done |
 | [`07E1`](src/game/scm_vm.cpp#L8378) | `TASK_SWIM_TO_COORD` | Unverified | Done |
 | [`04D8`](src/game/scm_vm.cpp#L7176) | `SET_CHAR_DROWNS_IN_WATER` | Partial | Done |
-| [`02BF`](src/game/scm_vm.cpp#L9836) | `IS_CAR_IN_WATER` | Unverified | Done |
+| [`02BF`](src/game/scm_vm.cpp#L9836) | `IS_CAR_IN_WATER` | Done | Done |
 | [`039C`](src/game/scm_vm.cpp#L7177) | `SET_CAR_WATERTIGHT` | Unverified | Done |
 | [`02D3`](src/game/scm_vm.cpp#L6988) | `BOAT_GOTO_COORDS` | Unverified | Done |
 | [`02DB`](src/game/scm_vm.cpp#L6994) | `SET_BOAT_CRUISE_SPEED` | Unverified | Done |
@@ -604,17 +604,17 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`06E5`](src/game/scm_vm.cpp#L6747) | `GET_AVAILABLE_VEHICLE_MOD` | Unverified | Done |
-| [`06E6`](src/game/scm_vm.cpp#L6748) | `GET_VEHICLE_MOD_TYPE` | Unverified | Done |
-| [`06E7`](src/game/scm_vm.cpp#L6749) | `ADD_VEHICLE_MOD` | Unverified | Done |
-| [`06E8`](src/game/scm_vm.cpp#L6750) | `REMOVE_VEHICLE_MOD` | Unverified | Done |
-| [`06E9`](src/game/scm_vm.cpp#L6751) | `REQUEST_VEHICLE_MOD` | Unverified | Done |
-| [`06EA`](src/game/scm_vm.cpp#L6752) | `HAS_VEHICLE_MOD_LOADED` | Unverified | Done |
-| [`06EB`](src/game/scm_vm.cpp#L6753) | `MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED` | Unverified | Done |
-| [`06ED`](src/game/scm_vm.cpp#L6473) | `GIVE_VEHICLE_PAINTJOB` | Unverified | Done |
-| [`0988`](src/game/scm_vm.cpp#L6917) | `GET_CURRENT_VEHICLE_PAINTJOB` | Unverified | Done |
-| [`096B`](src/game/scm_vm.cpp#L6737) | `STORE_CAR_MOD_STATE` | Unverified | Done |
-| [`096C`](src/game/scm_vm.cpp#L6738) | `RESTORE_CAR_MOD_STATE` | Unverified | Done |
+| [`06E5`](src/game/scm_vm.cpp#L6747) | `GET_AVAILABLE_VEHICLE_MOD` | Done | Done |
+| [`06E6`](src/game/scm_vm.cpp#L6748) | `GET_VEHICLE_MOD_TYPE` | Done | Done |
+| [`06E7`](src/game/scm_vm.cpp#L6749) | `ADD_VEHICLE_MOD` | Done | Done |
+| [`06E8`](src/game/scm_vm.cpp#L6750) | `REMOVE_VEHICLE_MOD` | Done | Done |
+| [`06E9`](src/game/scm_vm.cpp#L6751) | `REQUEST_VEHICLE_MOD` | Done | Done |
+| [`06EA`](src/game/scm_vm.cpp#L6752) | `HAS_VEHICLE_MOD_LOADED` | Done | Done |
+| [`06EB`](src/game/scm_vm.cpp#L6753) | `MARK_VEHICLE_MOD_AS_NO_LONGER_NEEDED` | Done | Done |
+| [`06ED`](src/game/scm_vm.cpp#L6473) | `GIVE_VEHICLE_PAINTJOB` | Done | Done |
+| [`0988`](src/game/scm_vm.cpp#L6917) | `GET_CURRENT_VEHICLE_PAINTJOB` | Done | Done |
+| [`096B`](src/game/scm_vm.cpp#L6737) | `STORE_CAR_MOD_STATE` | Done | Done |
+| [`096C`](src/game/scm_vm.cpp#L6738) | `RESTORE_CAR_MOD_STATE` | Done | Done |
 
 ## Mod shops and touch menus
 
@@ -715,7 +715,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`07FE`](src/game/scm_vm.cpp#L8267) | `GIVE_MELEE_ATTACK_TO_CHAR` | Unverified | Done |
+| [`07FE`](src/game/scm_vm.cpp#L8267) | `GIVE_MELEE_ATTACK_TO_CHAR` | Done | Done |
 | [`05BB`](src/game/scm_vm.cpp#L8377) | `TASK_FALL_AND_GET_UP` | Unverified | Done |
 | [`0673`](src/game/scm_vm.cpp#L8377) | `TASK_DIVE_AND_GET_UP` | Unverified | Done |
 | [`0946`](src/game/scm_vm.cpp#L8261) | `SET_CHAR_USES_UPPERBODY_DAMAGE_ANIMS_ONLY` | Unverified | Done |
@@ -990,7 +990,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`048A`](src/game/scm_vm.cpp#L5871) | `SET_ENABLE_RC_DETONATE` | Unverified | Partial |
 | [`04D6`](src/game/scm_vm.cpp#L5872) | `SET_ENABLE_RC_DETONATE_ON_CONTACT` | Unverified | Partial |
 | [`04DB`](src/game/scm_vm.cpp#L5868) | `REMOVE_RC_BUGGY` | Unverified | Partial |
-| [`0506`](src/game/scm_vm.cpp#L6855) | `SET_CAR_MODEL_COMPONENTS` | Unverified | Partial |
+| [`0506`](src/game/scm_vm.cpp#L6855) | `SET_CAR_MODEL_COMPONENTS` | Done | Partial |
 | [`0594`](src/game/scm_vm.cpp#L6895) | `SET_VEHICLE_TO_FADE_IN` | Unverified | Partial |
 | [`06FD`](src/game/scm_vm.cpp#L8862) | `SET_PLAYBACK_SPEED` | Unverified | Partial |
 | [`0705`](src/game/scm_vm.cpp#L8860) | `START_PLAYBACK_RECORDED_CAR_USING_AI` | Unverified | Partial |
@@ -1615,7 +1615,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0112`](src/game/scm_vm.cpp#L5299) | `HAS_DEATHARREST_BEEN_EXECUTED` | Done | Unverified |
 | [`0117`](src/game/scm_vm.cpp#L7237) | `IS_PLAYER_DEAD` | Done | Unverified |
 | [`0118`](src/game/scm_vm.cpp#L7249) | `IS_CHAR_DEAD` | Done | Unverified |
-| [`0119`](src/game/scm_vm.cpp#L8896) | `IS_CAR_DEAD` | Unverified | Unverified |
+| [`0119`](src/game/scm_vm.cpp#L8896) | `IS_CAR_DEAD` | Done | Unverified |
 | [`0122`](src/game/scm_vm.cpp#L6227) | `IS_PLAYER_PRESSING_HORN` | Unverified | Unverified |
 | [`0137`](src/game/scm_vm.cpp#L8550) | `IS_CAR_MODEL` | Unverified | Unverified |
 | [`014B`](src/game/scm_vm.cpp#L10502) | `CREATE_CAR_GENERATOR` | Unverified | Unverified |
@@ -1639,7 +1639,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0177`](src/game/scm_vm.cpp#L10498) | `SET_OBJECT_HEADING` | Unverified | Unverified |
 | [`0180`](src/game/scm_vm.cpp#L5302) | `DECLARE_MISSION_FLAG` | Unverified | Unverified |
 | [`0184`](src/game/scm_vm.cpp#L7241) | `IS_CHAR_HEALTH_GREATER` | Done | Unverified |
-| [`0185`](src/game/scm_vm.cpp#L7241) | `IS_CAR_HEALTH_GREATER` | Unverified | Unverified |
+| [`0185`](src/game/scm_vm.cpp#L7241) | `IS_CAR_HEALTH_GREATER` | Done | Unverified |
 | [`0186`](src/game/scm_vm.cpp#L12472) | `ADD_BLIP_FOR_CAR` | Done | Done |
 | [`0187`](src/game/scm_vm.cpp#L7865) | `ADD_BLIP_FOR_CHAR` | Done | Done |
 | [`0188`](src/game/scm_vm.cpp#L7875) | `ADD_BLIP_FOR_OBJECT` | Unverified | Unverified |
@@ -1695,7 +1695,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0207`](src/game/scm_vm.cpp#L8749) | `LOCATE_CHAR_IN_CAR_CAR_3D` | Unverified | Unverified |
 | [`0208`](src/game/scm_vm.cpp#L5608) | `GENERATE_RANDOM_FLOAT_IN_RANGE` | Unverified | Unverified |
 | [`0209`](src/game/scm_vm.cpp#L5614) | `GENERATE_RANDOM_INT_IN_RANGE` | Unverified | Unverified |
-| [`020B`](src/game/scm_vm.cpp#L9175) | `EXPLODE_CAR` | Unverified | Unverified |
+| [`020B`](src/game/scm_vm.cpp#L9175) | `EXPLODE_CAR` | Done | Unverified |
 | [`0213`](src/game/scm_vm.cpp#L11301) | `CREATE_PICKUP` | Partial | Unverified |
 | [`0214`](src/game/scm_vm.cpp#L11313) | `HAS_PICKUP_BEEN_COLLECTED` | Done | Unverified |
 | [`0215`](src/game/scm_vm.cpp#L11317) | `REMOVE_PICKUP` | Done | Unverified |
@@ -1703,7 +1703,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0223`](src/game/scm_vm.cpp#L7229) | `SET_CHAR_HEALTH` | Done | Unverified |
 | [`0226`](src/game/scm_vm.cpp#L7233) | `GET_CHAR_HEALTH` | Done | Unverified |
 | [`0227`](src/game/scm_vm.cpp#L9011) | `GET_CAR_HEALTH` | Done | Unverified |
-| [`0229`](src/game/scm_vm.cpp#L9088) | `CHANGE_CAR_COLOUR` | Unverified | Unverified |
+| [`0229`](src/game/scm_vm.cpp#L9088) | `CHANGE_CAR_COLOUR` | Done | Unverified |
 | [`023C`](src/game/scm_vm.cpp#L9711) | `LOAD_SPECIAL_CHARACTER` | Unverified | Unverified |
 | [`023D`](src/game/scm_vm.cpp#L9647) | `HAS_SPECIAL_CHARACTER_LOADED` | Unverified | Unverified |
 | [`0241`](src/game/scm_vm.cpp#L6228) | `IS_PLAYER_IN_REMOTE_MODE` | Unverified | Unverified |
@@ -1945,7 +1945,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`06D9`](src/game/scm_vm.cpp#L6955) | `DELETE_MISSION_TRAINS` | Unverified | Unverified |
 | [`06DA`](src/game/scm_vm.cpp#L6956) | `MARK_MISSION_TRAINS_AS_NO_LONGER_NEEDED` | Unverified | Unverified |
 | [`06DB`](src/game/scm_vm.cpp#L6454) | `DELETE_ALL_TRAINS` | Unverified | Unverified |
-| [`06EC`](src/game/scm_vm.cpp#L6591) | `GET_NUM_AVAILABLE_PAINTJOBS` | Unverified | Unverified |
+| [`06EC`](src/game/scm_vm.cpp#L6591) | `GET_NUM_AVAILABLE_PAINTJOBS` | Done | Unverified |
 | [`06EE`](src/game/scm_vm.cpp#L9598) | `IS_GROUP_MEMBER` | Unverified | Unverified |
 | [`06EF`](src/game/scm_vm.cpp#L9599) | `IS_GROUP_LEADER` | Unverified | Unverified |
 | [`06F5`](src/game/scm_vm.cpp#L6101) | `GET_SCRIPT_FIRE_COORDS` | Unverified | Unverified |

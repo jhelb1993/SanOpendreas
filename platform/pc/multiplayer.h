@@ -7,6 +7,9 @@ namespace anim { struct Skeleton; }
 namespace mp { class Session; struct MapIcon; }
 namespace mp_game {
 const mp::Session& radarSession();
+void standOnObject(unsigned slot,float x,float y,float z);
+void followObject();
+int surfObject();
 void streamError();
 void captureBones(const pc_ped::State* actor,const anim::Skeleton& rig,const int32_t* matrices,float lift);
 int capacity();
@@ -40,6 +43,9 @@ bool controllable();
 void drown();
 void fall(int points);
 void windup(float heading,float pitch);
+int knifeTarget(float heading);
+bool knifeVictim();
+void finishKnife(int target,float heading);
 void strike(float heading,int weapon,float pitch);
 int freeSeat(int slot,bool passenger);
 bool startBoard(int slot,unsigned seat);
@@ -58,7 +64,8 @@ void seats(int slot,const float* seat,const unsigned char* light);
 const pc_ped::State* actor(int index);
 int actorHandle(int index);
 void heavyImpact(int owner,int target,int weapon,int damage);
-void heavyCar(int slot,int damage,bool local);
+bool teammate(int index);
+void heavyCar(int slot,int damage,int owner);
 void fire(int index,int weapon,const float* origin,const float* hit,int car);
 }
 #endif

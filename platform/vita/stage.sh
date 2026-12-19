@@ -12,12 +12,12 @@ if ! [ "$(wc -c < "$source_dir/data/script/main.scm")" -eq 3079599 ] ||
     exit 1
 fi
 mkdir -p "$dest"
-for path in SAMP/SAMP.img movies/Logo.mpg models/fronten2.txd models/txd/LOADSCS.txd data models/gta3.img models/gta_int.img models/player.img models/particle.txd \
+for path in audio/sfx/SCRIPT audio/streams/ambience.dsst SAMP/SAMP.img movies/Logo.mpg models/fronten2.txd models/txd/LOADSCS.txd data models/gta3.img models/gta_int.img models/player.img models/particle.txd \
   models/fonts.txd models/hud.txd models/generic/vehicle.txd anim/anim.img anim/ped.ifp \
   text/american.gxt audio/CONFIG/EventVol.dat audio/CONFIG/BankLkup.dat audio/CONFIG/PakFiles.dat \
   audio/sfx/GENRL audio/sfx/FEET audio/sfx/PAIN_A; do
     case "$path" in
-        SAMP/SAMP.img|movies/*|models/fronten2.txd|models/txd/LOADSCS.txd)
+        audio/sfx/SCRIPT|audio/streams/ambience.dsst|SAMP/SAMP.img|movies/*|models/fronten2.txd|models/txd/LOADSCS.txd)
             [ -f "$source_dir/$path" ] || continue ;;
     esac
     mkdir -p "$dest/$(dirname "$path")"

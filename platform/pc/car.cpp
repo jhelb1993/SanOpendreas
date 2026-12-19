@@ -219,6 +219,19 @@ bool burning(const Car& c) {
     return c.wreckTicks || (c.health>0 && pc_scm::rules().carBurning({c.rules},c.health,c.playerDamage));
 }
 
+// Shared by CAutomobile::BlowUpCar, SCM 020B and the network bridge.
+void explode(Car& c) {
+    if (c.wreckTicks) return;
+    pc_audio::event(c,aeveh::EV_EXPLOSION);
+    c.health=0;
+    c.burnTicks=0;
+    c.wreckTicks=20*60;
+    c.power=0;
+    c.boosting=false;
+    if (!(c.rules&scm::EntityRules::HideDamage)) c.damaged|=Hood|Front|Glass;
+    if (magnitude(c)>.1f) c.coast=60;
+}
+
 void stepDamage() {
     stepDebris();
     for (auto& c:cars) if (c.exists) {
@@ -241,13 +254,7 @@ void stepDamage() {
         if (!burning(c)) { c.burnTicks=0; continue; }
         if (++c.burnTicks>=5*60) {
             if (c.playerDamage) pc_street::report(pc_street::Crime::Wreck,-1-int(&c-cars));
-            pc_audio::event(c,aeveh::EV_EXPLOSION);
-            c.health=0;
-            c.burnTicks=0;
-            c.wreckTicks=20*60;
-            c.power=0;
-            if (!(c.rules&scm::EntityRules::HideDamage)) c.damaged|=Hood|Front|Glass;
-            if (magnitude(c)>.1f) c.coast=60;
+            explode(c);
         }
     }
 }
@@ -370,6 +377,49 @@ bool contact(const Car& next,Car& c) {
     if (n.z<-.35f) c.supported=true;
     if (n.z>.35f) b->supported=true;
     return true;
+}
+
+// cBuoyancy::SimpleCalcBuoyancy and CAutomobile/CBike::ProcessBuoyancy.
+// Sample the rotated COL footprint. Water contact (02BF) can precede
+// the immersion level at which the driver reports a drowned vehicle.
+WaterState waterState(const Car& c) {
+    float level;
+    if (!water::levelAt(c.x,c.y,level)) return WaterState::Dry;
+    const auto& m=modelFor(c.type);
+    const auto& body=m.body;
+    Vec lo{body.lower[0],body.lower[1],body.lower[2]};
+    Vec hi{body.upper[0],body.upper[1],body.upper[2]};
+    if (m.ide.id==417) { lo.y*=.4f; hi.y*=1.15f; }
+    else if (m.ide.id==460) {
+        lo.x*=.3f; hi.x*=.3f; lo.y=-.6f*hi.y; hi.y*=1.4f; lo.z-=.1f;
+    } else if (m.rotor()) {
+        lo.y=-hi.y; hi.z=-1.1f*lo.z; lo.z*=.85f;
+    }
+    const float height=hi.z-lo.z;
+    if (!(height>0)) return WaterState::Dry;
+    const Frame frame(c);
+    float depth=0;
+    for (int i=0;i<3;i++) for (int j=0;j<3;j++) {
+        Vec offset=frame.rotate(lo.x+(hi.x-lo.x)*(.5f*i),lo.y+(hi.y-lo.y)*(.5f*j),0);
+        float surface=level;
+        if (!water::levelAt(c.x+offset.x,c.y+offset.y,surface)) continue;
+        depth+=fminf(height,fmaxf(0,surface-c.z-offset.z-lo.z));
+    }
+    if (depth<=0) return WaterState::Dry;
+    if (m.boat() || (m.ide.id==539 && c.occupied && c.upZ()>.3f)) return WaterState::Touching;
+    // Handling buoyancy is mass * 0.8 / percentSubmerged, normalized
+    // by mass / 125. Models heavier than their buoyancy use the 1.05 correction.
+    const int percent=m.handling.submerged;
+    if (percent<=0) return WaterState::Touching;
+    const float ratio=depth/(9*height)*(percent>100 ? 1.05f : 100.f/percent);
+    if ((m.ide.id==417 || m.ide.id==447) && ratio<3 && (c.upZ()>-.5f || ratio<.6f))
+        return WaterState::Touching;
+    const bool bike=m.bike();
+    const int mask=bike ? 5 : 15;
+    const bool partial=(c.contacts&mask)!=mask;
+    const bool drowned=bike ? ratio>.8f || (partial && ratio>.4f)
+                            : ratio>=1 || (partial && ratio>.6f);
+    return drowned ? WaterState::Drowning : WaterState::Touching;
 }
 
 namespace {
@@ -528,7 +578,7 @@ struct WheelContact {
 bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
     const auto& h=model.handling;
     const auto& spring=h.suspension;
-    const float upper=spring[3],lower=spring[4],span=upper-lower;
+    const float span=spring[3]-spring[4];
     const Frame frame(c);
     const float axis=frame.up.z;
     const float forward=c.speed*cosf(c.pitch)+c.vertical*sinf(c.pitch);
@@ -540,6 +590,9 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
     for (int i=0;i<4;i++) {
         const auto& w=model.wheel[i];
         const float radius=.5f*(i<2 ? model.ide.wheel_front : model.ide.wheel_rear);
+        // Move both spring limits together, keeping the original stroke.
+        const float lift=c.mods.lift[(i%2)*2+i/2]/1024.f;
+        const float upper=spring[3]-lift,lower=spring[4]-lift;
         // CAutomobile::SetupSuspensionLines / ProcessEntityCollision.
         // Cast along the spring, including the tyre radius below full droop.
         c.travel[i]=lower;
@@ -696,6 +749,21 @@ void drive(uint32_t held) {
     const auto& h=model.handling;
     const int steer=!!(held&SA_INPUT_LEFT)-!!(held&SA_INPUT_RIGHT);
     updateBalance(c,steer);
+    c.boosting=false;
+    if (c.mods.hydraulics() && c.engineOn()) {
+        const bool horn=held&SA_INPUT_HORN;
+        if (horn && !c.hydraulicHeld) c.hydraulicHigh=!c.hydraulicHigh;
+        c.hydraulicHeld=horn;
+        const int tilt=!!(held&SA_INPUT_NOSE_UP)-!!(held&SA_INPUT_NOSE_DOWN);
+        for (int i=0;i<4;i++) {
+            auto& level=c.mods.lift[i];
+            const int target=(tilt ? (i%2 ? tilt<0 : tilt>0) : c.hydraulicHigh) ? 240 : 0;
+            level+=int(fmaxf(-12,fminf(18,target-level)));
+        }
+    } else {
+        c.hydraulicHeld=c.hydraulicHigh=false;
+        c.mods.lower();
+    }
     WheelContact wheels[4]{};
     if (!suspension(c,model,wheels)) {
         c.speed=c.lateral=c.yawRate=c.vertical=c.pitchRate=c.rollRate=0;
@@ -714,6 +782,7 @@ void drive(uint32_t held) {
     const bool burnout=!scripted && !hand && running && fabsf(forward)<.5f &&
                        (held&SA_INPUT_UP) && (held&SA_INPUT_DOWN);
     const bool braking=scripted || burnout || pedal*forward<=-.5f;
+    c.brakeLights=braking || hand;
     const int gas=burnout ? 1 : braking || !running ? 0 : pedal;
     c.rawSteer+=(steer-c.rawSteer)*(50*Step/5);
     if (!steer && fabsf(c.rawSteer)<.005f) c.rawSteer=0;
@@ -722,7 +791,12 @@ void drive(uint32_t held) {
     if (forward>.5f && (c.contacts&5) && !hand && !counter)
         lock=fminf(lock,asinf(fminf(1,tyreGrip(1,0)*h.traction_mult*40/(forward*forward))));
     c.steer=lock*c.rawSteer*fabsf(c.rawSteer);
-    const float thrust=running ? driveAcceleration(c,model,gas,forward) : 0;
+    float thrust=running ? driveAcceleration(c,model,gas,forward) : 0;
+    if (gas>0 && (held&SA_INPUT_PRIMARY) && !(held&SA_INPUT_DOWN) &&
+        c.mods.fitted[8] && c.mods.boost(false)) {
+        thrust*=2;
+        c.boosting=true;
+    }
     const float brake=braking ? h.brake_decel*2500*Step : 0;
     Vec delta{},turn{};
     const Vec rightAxis{cosf(c.heading),sinf(c.heading),0};
@@ -1644,6 +1718,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     dt=fminf(.1f,fmaxf(0,dt));
     if (pc_scm::jumpActive()) dt*=.3f;
     lightClock(view->clock.hour,dt);
+    streamTuning(view->world);
     if (!current().occupied || current().stage!=Stage::Free || current().doorSeat)
         pc_scm::sampleStunt(false);
     if (mp_playing()) {
@@ -1727,7 +1802,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         camera(*view,turn,look,dt,input->aim && !input->interact);
         pc_weapons::vehicleTick(*view,*input,steps);
         int axis=128*(!!(held&SA_INPUT_RIGHT)-!!(held&SA_INPUT_LEFT));
-        int keys=(held&SA_INPUT_HORN ? 2 : 0)|(held&SA_INPUT_UP ? 8 : 0)|(held&SA_INPUT_DOWN ? 32 : 0)|(held&SA_INPUT_JUMP ? 128 : 0);
+        int keys=(c.boosting && !passenger ? 4 : 0)|(held&SA_INPUT_HORN ? 2 : 0)|(held&SA_INPUT_UP ? 8 : 0)|(held&SA_INPUT_DOWN ? 32 : 0)|(held&SA_INPUT_JUMP ? 128 : 0);
         mp_game::drive(vx(c),vy(c),axis,keys);
         return;
     }

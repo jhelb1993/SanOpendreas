@@ -174,7 +174,19 @@ wheels can emit smoke and squeal. Opcode 07EE forces tracks alone.
 ### Sound effects
 
 The SDL targets read the original game directory's audio/CONFIG and
-audio/sfx files, including in Low-End mode. No conversion is needed.
+audio/sfx files, including in Low-End mode. Keep audio/sfx/SCRIPT for
+mission samples. For optional streamed mission music, prepare the local
+16 kHz ambience pack before staging the handheld data.
+
+```sh
+make -j4 -f tools/portable/Makefile build/asset_build
+build/asset_build --source game --output build/mission-audio --section audio_streams
+cp build/mission-audio/audio/streams/ambience.dsst game/audio/streams/
+```
+
+An existing 16 kHz `nitrofs/audio/streams/ambience.dsst` also works.
+The external MP3 stream has a separate playback channel.
+
 The stereo mix includes player and traffic engines, horns, police sirens,
 doors, impacts, tyre sounds, surface footsteps, landings, melee, weather
 and city ambience. F3 and the volume keys apply to this session. Losing
@@ -418,7 +430,8 @@ and Enter to spawn. F4 leaves and restores the offline player. The legacy
 client requires the [open.mp protocol tables](../../MULTIPLAYER-TODO.md)
 at build time. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
-joining. Up to 32 remote players can appear on foot. Skins load on demand.
+joining. Up to 64 remote players can appear on foot. Skins load on demand.
+Global objects, player objects and accessories share 512 slots.
 On foot, use WASD to run, hold Left Shift to sprint or Left Alt to walk,
 and press Space to jump. Other players receive the movement animations.
 Jump facing a ledge to climb it. Toggle crouch with C or the left stick
@@ -444,7 +457,9 @@ Hold aim while interacting to board as a passenger or change seats.
 The vehicle fixture's `/tests` menu includes Bus passengers, Coach passengers
 and Van rear seats. Bus passengers enter through the front right door
 and disappear from view while seated. Both buses support eight passengers.
-The twelve vehicle slots stream original meshes, textures and colours by model ID.
+The 24 vehicle slots stream original meshes, textures and colours by model ID.
+Server upgrades include rims, body parts and numbered paintjobs.
+Hold W and the left mouse button for nitrous. H toggles the raised suspension. I and K tilt the car. On a controller use RT with both shoulder buttons for nitrous, click the left stick for hydraulics and use the D-pad for tilt.
 A fallback car may appear while loading. Manual entry and exit animate
 for local and streamed players. Server seat assignments take effect
 immediately. The vehicle test server's /tests menu has separate motorcycle,

@@ -54,6 +54,7 @@ typedef struct {
 
 typedef struct {
     unsigned count;
+    float lower[3],upper[3];
     struct { float x,y,z,r; } spheres[32];
 } dff_body;
 

@@ -1,4 +1,5 @@
 #include "platform/pc/audio.h"
+#include "platform/pc/mission_stream.h"
 #include "platform/pc/audio_stream.h"
 #include "platform/pc/jetpack.h"
 #include "platform/pc/multiplayer.h"
@@ -24,6 +25,7 @@
 
 namespace {
 float height;
+pc_audio::MissionStream mission;
 audio::Stats counters;
 #ifdef __3DS__
 bool device;
@@ -61,6 +63,7 @@ void mix(void*,Uint8* buffer,int bytes) {
             v.position+=v.step;
         }
     }
+    mission.mix(out,frames);
     pc_stream::mix(out,frames);
     if (muted) { SDL_memset(buffer,0,bytes); return; }
     for (int i=0;i<frames*2;i++) out[i]=fmaxf(-1,fminf(1,out[i]));
@@ -106,13 +109,14 @@ extern "C" void pc_sound_level(int level) {
     Lock guard;
     muted=level==0;
 #endif
+    mission.volume(level);
     pc_stream::volume(level);
     aesound::setEffectsVolume(level);
 }
 
 extern "C" void pc_sound_pause(int paused) {
 #ifdef __3DS__
-    if(device)for(int i=0;i<=aehw::SFX_CHANNELS;i++)ndspChnSetPaused(i,paused);
+    if(device)for(int i=0;i<=15;i++)ndspChnSetPaused(i,paused);
 #else
     if (device) device.pause(paused);
 #endif
@@ -211,35 +215,93 @@ static void jetSound(JetLoops& loops,bool flying,float x,float y,float z,float s
 // Queue samples through the normal bank service, never read PCM in an RPC.
 struct PendingCue { aesound::Params params; int event; };
 static PendingCue pending[16];
+static bool crane;
+static unsigned variation;
+static void music(int command) {
+#ifndef __3DS__
+    Lock guard;
+#endif
+    mission.command(command);
+}
 void stopScriptSounds() {
+    crane=false;
+    variation=0;
     for (auto& cue:pending) cue={};
-    if (device) aesound::cancelOwner(aesound::OWNER_SCRIPT);
+    if (device) {
+        music(0);
+        aesound::cancelOwner(aesound::OWNER_SCRIPT);
+    }
 }
 void scriptSound(int event,float x,float y,float z) {
     using E=scm::ScriptEvent;
     if (!device || !isfinite(x) || !isfinite(y) || !isfinite(z)) return;
-    if (const int stop=E::stops(event)) {
+    if (int track=E::track(event)) { music(track); return; }
+    int stop=E::stops(event);
+    auto clip=E::clip(event);
+    float speed=E::speed(event);
+    bool loop=E::loop(event);
+    // CAEScriptAudioEntity::ProcessMissionAudioEvent. Control events have
+    // no sample of their own. Bank zero is FEET, also used by ped falls.
+    switch (event) {
+    case 1002: clip={39,64}; speed=.79f; break;
+    case 1019: crane=true; aebank::requestBank(44,true); return;
+    case 1020: if (!crane) return; clip={44,1}; loop=true; break;
+    case 1021: case 1022:
+        if (!crane) return;
+        if (event==1022) crane=false;
+        stop=1020; clip={44,uint16_t(event-1019)}; break;
+    case 1027: clip={39,19}; break;
+    case 1031: clip={310,uint16_t(2+variation++%5)}; break;
+    case 1100: case 1101:
+        clip={39,uint16_t(70-(variation++&1))};
+        if (event==1101) speed=.94f;
+        break;
+    case 1113: case 1118: loop=true; break;
+    case 1114: case 1119: stop=event-1; break;
+    case 1126: clip={345,0}; loop=true; break;
+    case 1127: stop=1126; clip={345,2}; break;
+    case 1147: clip={74,7}; loop=true; break;
+    case 1009: case 1140: case 1148: clip={39,uint16_t(20+variation++%12)}; break;
+    case 1150: clip={59,16}; break;
+    case 1157: clip={143,3}; break;
+    case 1159: clip={52,3}; break;
+    case 1163: clip={0,0}; break;
+    case 1189: clip={39,29}; break;
+    case 1190: clip={143,uint16_t(78+variation++%3)}; break;
+    }
+    if (stop) {
         for (auto& cue:pending) if (cue.event==stop) cue={};
         aesound::cancelEvent(stop,aesound::OWNER_SCRIPT);
     }
-    auto clip=E::clip(event);
-    if (!clip.bank || clip.whole() || E::track(event)) return;
-    if (E::loop(event)) {
+    if ((!clip.bank && event!=1163) || clip.whole()) return;
+    if (loop) {
         if (aesound::playing(event,aesound::OWNER_SCRIPT)) return;
         for (auto& cue:pending) if (cue.event==event) return;
     }
-    for (auto& cue:pending) if (!cue.event) {
-        cue.event=event;
-        auto& p=cue.params;
-        p.bank=clip.bank; p.id=clip.sample;
-        p.owner=aesound::OWNER_SCRIPT;
-        p.event=event<=32767 ? event : -1;
-        p.speed=E::speed(event);
-        if ((!x && !y && !z) || clip.bank==59 || clip.bank==60 || event==1134 || event==1164)
-            p.flags=aesound::SOUND_FRONT_END;
-        else { p.x=x; p.y=y; p.z=z; }
-        aebank::pin(p.bank,p.id);
-        break;
+    auto queue=[&](scm::VoiceClip sound,float volume=0.f) {
+        for (auto& cue:pending) if (!cue.event) {
+            cue.event=event;
+            auto& p=cue.params;
+            p.bank=sound.bank; p.id=sound.sample;
+            p.owner=aesound::OWNER_SCRIPT;
+            p.event=event<=32767 ? event : -1;
+            p.speed=speed;
+            p.volume=volume;
+            if ((!x && !y && !z) || sound.bank==59 || sound.bank==60 || event==1134 || event==1164)
+                p.flags=aesound::SOUND_FRONT_END;
+            else { p.x=x; p.y=y; p.z=z; }
+            aebank::pin(p.bank,p.id);
+            break;
+        }
+    };
+    queue(clip,event==1113 || event==1118 ? -18.f : 0.f);
+    switch (event) {
+    case 1007: case 1108: case 1126: queue({clip.bank,1}); break;
+    case 1128: queue({351,2}); break;
+    case 1130: case 1135: queue({143,40}); break;
+    case 1131: speed=.79f; queue({39,50}); break;
+    case 1141: queue({39,uint16_t(20+variation++%12)}); break;
+    case 1159: queue({52,2}); queue({52,1},-6); break;
     }
 }
 void station(const char* url,bool spatial,float x,float y,float z,float radius) {
@@ -259,10 +321,12 @@ void close() {
 #ifdef __3DS__
         for(int i=0;i<aehw::SFX_CHANNELS;i++)aehw::stop(i);
         pc_stream::close();
+        mission.close();
         ndspExit();
         device=false;
 #else
         device.close();
+        mission.close();
         pc_stream::close();
         for (auto& v:voices) v={};
 #endif
@@ -279,6 +343,7 @@ void event(const Car& c,aeveh::Event kind,float strength) {
 
 void update(const pc_world_view& view,unsigned held) {
     if (!device) return;
+    mission.service();
     aebank::service(800);
     for (auto& cue:pending) if (cue.event) {
         const auto& p=cue.params;
@@ -349,7 +414,7 @@ void update(const pc_world_view& view,unsigned held) {
         a.engineOn=car.engineOn();
         a.wrecked=!car.health;
         a.onFire=burning(car);
-        a.horn=!car.alarm && a.player && (held&SA_INPUT_HORN);
+        a.horn=!car.alarm && !car.mods.hydraulics() && a.player && (held&SA_INPUT_HORN);
         a.alarmHorn=car.alarmHorn();
         a.siren=car.signal();
         a.skid=a.player ? tyres::volume()*3 : 0;

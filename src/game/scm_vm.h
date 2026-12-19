@@ -1,4 +1,5 @@
 #pragma once
+#include "game/entity_limits.h"
 
 #include "game/contact_log.h"
 #include "game/vehicle_types.h"
@@ -804,7 +805,12 @@ struct Host {
 		void advance(unsigned ms);
 	};
 	Hoist hoists[4]{};
+#if defined(ARM9)
 	uint16_t liftCars{}, liftObjects{};
+#else
+	uint32_t liftCars{}, liftObjects{};
+#endif
+	static_assert(entity_limits::Vehicles <= sizeof(liftCars) * 8);
 	uint8_t craneControls = 7;
 	bool inCrane() const { return hoists[0].kind == Parent::Hook; }
 	Hoist* hoist(Parent kind, int source, bool create = false);
@@ -816,7 +822,7 @@ struct Host {
 	virtual bool hookActor(int actor) {
 		return doesCharExist(actor) && !isCharDead(actor) && !carUsing(actor) && actorVisible(actor);
 	}
-	static constexpr int CarSlots=12;
+	static constexpr int CarSlots=entity_limits::Vehicles;
 	struct CarLink {
 		ObjectPose local;
 		Parent kind;

@@ -35,6 +35,9 @@ struct Vehicle {
     uint32_t updated{};
     bool correction{};
     uint8_t primary{},secondary{};
+    uint8_t upgrades[17]{};
+    int8_t paintjob=-1;
+    bool tuningDirty{},remoteBoost{},remoteBrake{},deathReported{};
     float velocity[3]{};
     unsigned trailer{};
     uint32_t sentMotion{};
@@ -51,6 +54,9 @@ struct Vehicle {
     int8_t hinges[6]={-1,-1,-1,-1,-1,-1};
     static unsigned capacity(unsigned model);
     unsigned passengers() const { return capacity(model); }
+    unsigned driverId=65535;
+    float turnRate{}; // degrees per second, driver snapshots only
+    void driverSnapshot(unsigned driver,const Spawn& next,const float* speed,uint32_t now);
     Spawn predicted(uint32_t now) const;
 };
 struct Action {
@@ -64,8 +70,10 @@ struct Action {
 const char* animationName(unsigned index);
 enum class GaitKey { None, Walk, Sprint };
 struct Surf {
+    static constexpr unsigned ObjectBase=2000;
     unsigned vehicle{};
     float offset[3]{};
+    unsigned object{};
 };
 struct MapIcon {
     float x{},y{},z{};
@@ -74,6 +82,8 @@ struct MapIcon {
     unsigned style{};
 };
 struct Remote {
+    uint8_t team=255;
+    uint8_t fightingStyle=4;
     struct Bubble {
         unsigned rgba{};
         float range{};
@@ -91,12 +101,13 @@ struct Remote {
     int contactWeapon{};
     Spawn release{};
     float releasePitch{},releaseAngle{};
-    bool released{},hasAim{};
+    bool released{},hasAim{},releaseCrouched{};
     float aimOrigin[3]{};
     float gunTravel{};
     bool attacking{},contact{};
     float pitch{};
     uint32_t strikeTime{};
+    bool knifeFinish{},knifeContact{};
     int id=-1;
     Spawn from{}, to{};
     uint32_t time{};
@@ -108,10 +119,16 @@ struct Remote {
     float aimHeading{};
     uint16_t lastBullet{};
     bool shotSeen{};
+    float travel[3]{}; // metres per second from packet 207
+    void footSnapshot(const Spawn& next,const float* velocity,uint32_t now);
     Spawn sample(uint32_t now) const;
 };
 class Session {
     Transport &io;
+    Deferred<Remote,32> waitingPeers;
+    Deferred<Vehicle,32> waitingCars;
+    Remote* incomingPeer(unsigned player);
+    Vehicle* incomingCar(unsigned number);
     Config config;
     uint32_t sync{}, last{}, started{}, ping{}, sent{}, now{};
     uint16_t port{}, number{}, pending{}, cookie{};
@@ -157,9 +174,10 @@ class Session {
     scm::Inventory classGear{}, sentGear{};
     uint32_t aimSent{}, gearSent{}, died{};
     uint32_t statsTime{},sentMoney{},sentDrunk{};
-    bool trigger{}, sight{},throwing{};
+    bool trigger{}, sight{};
+    uint8_t repeatWeapon{},releaseAim[32]{};
     void sendGear();
-    uint32_t throwTime{};
+    uint32_t releaseTime{};
     struct Reliable { uint8_t data[256]; unsigned size, attempts; uint16_t seq; uint32_t time; };
     Reliable outstanding[16]{};
     void damage(bool taking,unsigned who,float amount,int weapon,int part,bool actor=false);
@@ -230,6 +248,7 @@ class Session {
     void sendEdit(bool local,unsigned object,unsigned response,const float* pos,const float* rot);
     void sendAccessory(unsigned response,unsigned index,int model,int bone,const float* pos,const float* rot,const float* scale);
     uint32_t money{},drunk{};
+    uint8_t fightingStyle=4;
     Action action{};
     struct Text3D {
         int id=-1;
@@ -304,9 +323,15 @@ class Session {
         bool position{},heading{},camera{},look{};
     } preview;
     unsigned index{}, classes{}, id{};
-    static constexpr int MaxCars=12;
+    static constexpr int MaxCars=entity_limits::Vehicles;
     Vehicle cars[MaxCars]{};
-    bool manualEngineLights{}, usePlayerPedAnims{};
+    // Zero means absent. Keep server IDs separate from compact slot indices.
+    uint8_t carSlot[2000]{}, peerSlot[1000]{};
+    bool manualEngineLights{}, usePlayerPedAnims{},vehicleFriendlyFire{};
+    uint8_t team=255,spawnTeam=255;
+    bool teammate(unsigned player) const;
+    bool protectedVehicle(unsigned number,unsigned attacker) const;
+    void reportVehicleDeath(unsigned number);
     struct Velocity {
         float x{},y{},z{};
         unsigned vehicle{};
@@ -345,9 +370,10 @@ class Session {
     bool finishBoard();
     void exitCar();
     void drive(const Spawn&,const float* velocity,int hp,int steering,int keys);
-    void impact(int attacker,int target,int type,float amount,int part=3);
+    bool knifeDeath{};
+    void impact(int attacker,int target,int type,float amount,int part=3,bool stealth=false);
     void attack() { if (!wasted && !spectating) trigger=true; }
-    void releaseGrenade() { if (wasted || spectating) return; throwing=true; throwTime=now; trigger=true; }
+    void releaseGrenade() { if (wasted || spectating) return; repeatWeapon=16; releaseTime=now; trigger=true; }
     scm::Inventory gear{};
     bool gearChanged{}, resetGear{}, respawned{};
     int lastAttacker=-1, lastWeapon=255;
@@ -390,7 +416,7 @@ class Session {
     bool chat(const char* text);
     void notice(const char* text);
     int health = 100, armour = 0;
-    static constexpr unsigned MaxRemote=32;
+    static constexpr unsigned MaxRemote=entity_limits::Players;
     Remote peers[MaxRemote]{};
     // Actor IDs and player IDs can overlap. Keep a separate handle range.
     static constexpr int ActorBase=3000, MaxActors=50;

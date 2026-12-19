@@ -2338,7 +2338,7 @@ static void testHoists() {
 		scm::VehicleInfo carInfo(int h) override {
 			return {h==1 ? scm::VehicleInfo::Heli : scm::VehicleInfo::Other};
 		}
-		bool doesCarExist(int h) override { return h==1 || h==2; }
+		bool doesCarExist(int h) override { return h==1 || h==2 || h==CarSlots; }
 		bool getCarPos(int h,float& x,float& y,float& z) override {
 			x=y=0; z=h==1 ? 8 : height;
 			return doesCarExist(h);
@@ -2351,6 +2351,10 @@ static void testHoists() {
 		}
 		bool isButtonPressed(int,int button) override { return button==16; }
 	} h;
+	h.setLiftable(Parent::Car, h.CarSlots, true);
+	assert(h.liftCars == (1u << (h.CarSlots-1)));
+	h.setLiftable(Parent::Car, h.CarSlots, false);
+	assert(!h.liftCars);
 	Builder b;
 	auto one=[&](int op,int a) { b.op(op); b.pI8(a); };
 	auto wait=[&] { one(1,0); };

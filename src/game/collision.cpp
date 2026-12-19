@@ -387,6 +387,9 @@ static bool segmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool
 	hit.light = best.light;
 	hit.model = bestN->model;
 	hit.object = bestN->object;
+#ifndef ARM9
+	hit.onlineSlot = bestN->onlineSlot;
+#endif
 	return true;
 }
 
@@ -415,6 +418,9 @@ static bool segment(const float a[3], const float b[3], Hit& hit, bool buildings
 	hit.light = h.light;
 	hit.model = h.model;
 	hit.object = h.object;
+#ifndef ARM9
+	hit.onlineSlot = h.onlineSlot;
+#endif
 	return true;
 }
 
@@ -884,6 +890,7 @@ static void gather(float x, float y, float z) {
 #ifdef ARM9
 			colBuildNear(&n, &in, rf.data);
 #else
+			n.onlineSlot=sv.onlineSlots ? sv.onlineSlots[i] : 0;
 			n.noCamera=sv.noCamera && sv.noCamera[i];
 			memcpy(n.pos, in.pos, sizeof n.pos);
 			for (int k = 0; k < 3; k++) {     // GL rows (x, z, -y) -> SA rows

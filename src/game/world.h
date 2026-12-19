@@ -50,6 +50,7 @@ struct SectorView {
 	int32_t c[3], reach;      // bounding sphere (render radii), 1/16 m
 	uint16_t object = 0;      // SCM handle for a single script prop
 #ifndef ARM9
+	const uint16_t* onlineSlots = nullptr; // 1-based SA:MP scene slots
 	const bool* noCamera = nullptr; // optional per-instance SA:MP flags
 #endif
 };

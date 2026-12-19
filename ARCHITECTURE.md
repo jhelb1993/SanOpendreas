@@ -90,16 +90,35 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   0B3A the InitGame hostname at bit 395, using 16-byte SCM text labels.
   `src/multiplayer/session.cpp`
   handles framing, session negotiation, class selection, spawn RPCs and
-  outgoing on-foot snapshots. The shared client tracks 32 remote players
+  outgoing on-foot snapshots. `src/game/entity_limits.h` sets the remote
+  player, vehicle and object capacities to 64/24/512 on desktop,
+  48/20/384 on Vita and 40/16/320 on 3DS. DS keeps 12 vehicle handles.
+  Server IDs index one-based slot maps, with zero meaning absent.
+  When a pool fills, Deferred keeps decoded state for up to 32 more
+  players, 32 vehicles and 128 objects (including accessories). Incoming
+  updates can reach queued state while gameplay sees only active handles.
+  Stream-out cancels queued entries or promotes the oldest waiting entry
+  to the freed slot. Other live handles stay stable. If both pools fill,
+  a new stream-in is required for additional entities. Disconnect clears
+  the queues. The client tracks remote players
   using RPC 32, 163, 138, 153 and 166. Packet 207 updates position,
   quaternion heading, health, armour, speed and weapon. Discard stale
   message numbers and interpolate for 50 ms except on teleports.
+  FootSync decodes the compressed velocity in metres per second. After
+  the interpolation period, predict at most 100 ms or 1 m of extra
+  movement. Hold that position until the next update. Reset on teleports,
+  long gaps and vehicle exits. Riders on moving objects or vehicles use
+  the support transform instead of a second velocity prediction.
   Online players have separate animation cursors. Skin 0 uses the local
   player rig. Other IDs use resident pedestrians or an on-demand pool
-  (8 extra skins on 3DS, 16 on Vita, 83 on desktop for one local
-  player, 32 peers and 50 actors). Load one missing model per tick,
-  local player first. Retry failed loads after 300 streaming ticks.
-  Pending, missing or excess models use a stable substitute.
+  (8 extra skins on 3DS, 16 on Vita, 115 on desktop for one local
+  player, 64 peers and 50 actors). Load one missing model per tick,
+  local player first, followed by a spectated player. When demand exceeds
+  capacity, shared models take priority, with distance breaking ties.
+  Retry failed loads after 300 streaming ticks. Pending, missing or excess
+  models use a stable substitute of the same pedestrian type when possible.
+  Every update resolves the requested skin again so a newly loaded model
+  replaces its substitute without a new server event.
   src/multiplayer/skins.inc maps IDs absent from peds.ide, including
   smokev (149), and optional multiplayer skins. PC_TEST_SKINS checks
   the 311 assigned IDs and fills the desktop pool with distinct models.
@@ -195,7 +214,22 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   per press (1069/1070). Apply its XY root delta through walking collision
   and suppress firing until the last key. PC_TEST_AIM checks acceleration,
   four directions, diagonal travel, both rolls, ammo and sprint suppression.
-  For local PED locomotion, 0611, 0613 and 061A read the active clip,
+  Online fallback poses accumulate fractional ticks between frames.
+  Local combat clips blend over 125 ms, with the previous pose weight
+  normalized by the selected transition length. The recoil timer runs
+  independently of the post-shot stance, including drive-by shots.
+  Crouching peers use the lower two hit spheres for weapon traces.
+  Minigun rendering draws the body and the minigun2 child separately.
+  The child's inverse rest rotation aligns the barrel to the wrist, and
+  each player tracks spin speed and angle using 50 Hz time units.
+  The paired knife attack uses animation 747 for 160 ticks. A stationary
+  victim can play 745 during the approach. The attacker's fire edge at
+  tick 134 triggers a fresh distance, facing and line-of-sight check.
+  Both clients infer the nearest eligible player from streamed poses.
+  The target can move away before contact. Only a validated finisher
+  bypasses team protection and armour. Local death plays 746. Ordinary
+  melee damage triggers HIT_front (1175) when the victim survives.
+  For local locomotion and combat, 0611, 0613 and 061A read the active clip,
   normalized phase and duration in milliseconds from the actor controller.
   Scripted multiplayer actions keep their own animation cursor. The roll
   test toggles crouch with 04EB, reads 0597, checks both animation
@@ -276,6 +310,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   beside each Pawn source when compiling. Register future demo actions
   in TestActions so the same handler serves clicks and automated chat
   commands. The menu uses selectable TextDraws in two side columns.
+  The visibility fixture opens audio dialog 815 from the right header.
+  For gun poses the head's bind-space +X axis is transformed through the
+  skin matrix before aiming. The crouched neck offset is preserved.
   Close or cancel restores normal controls.
   To test on Linux, host tools/tests/mp_avatars.pwn on 127.0.0.1 port
   17779. Start build/multiplayer-test --avatars just before running
@@ -373,9 +410,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Eligible landings can award a local jump bonus based on height, range
   and yaw. At 60 Hz, pc_scm::sampleStunt remaps tyre order, roll and speed
   to the VM's StuntStats for 04FC/07F1/07F2. A wheelie, stoppie or two-wheel
-  run lasting at least 2 s and 5 m pays once on a controlled landing when
-  bonuses are enabled. The local estimate gives $1 per full metre plus
-  $10 per second. The server can replace the balance. Offline, the desktop host reads
+  run pays once on a controlled landing when bonuses are enabled.
+  CPlayerInfo::Process in SA 1.0 qualifies wheelies after 5 s, stoppies
+  and two-wheel driving after 2 s. The main.scm WHEEL thread (04FC at
+  byte 159922) truncates metres and seconds before integer division.
+  Wheelies pay metres / 5, stoppies metres / 2, two-wheel driving
+  (metres + seconds) / 2. The server can replace the balance. Offline, the desktop host reads
   70 ADD_STUNT_JUMP records from the SA 1.0 main.scm at byte 206815.
   Opcode 0814 registers additional zones in the same WorldEvents table.
   CStuntJumpManager logic in scm_vehicle.cpp checks driver, ground contact
@@ -408,7 +448,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   PCM. Zero coordinates select the listener, other positions use world
   attenuation except for front-end events. Script voices stop on leave.
   The optional game/audio/sfx/SCRIPT archive supplies mission samples.
-  Streamed ambience and unmapped events are outside this path.
+  ScriptEvent track commands feed MissionStream independently of HTTP
+  radio. The game thread decodes 16 kHz mono IMA ADPCM from the optional
+  audio/streams/ambience.dsst pack. SDL consumes the 8192-sample ring
+  at 48 kHz and 3DS queues four 1024-sample blocks on NDSP channel 15.
+  A negative command stops only its matching track. Disconnect stops
+  all script music and clears crane and queued sound state.
 - SA:MP audio RPCs 41 and 42 set or clear a single stream in `mp::Session`.
   The client asks before contacting a new HTTP(S) origin. Disconnect clears
   consent and playback. `platform/pc/audio_stream.cpp` fetches direct MP3
@@ -425,13 +470,19 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
   One dialog, 96 TextDraws and 128 pickups share the online HUD.
   Styles 0–3 share textdraw.h layout and hit testing. The HUD uses
-  fonts.dat metrics and both fonts.txd atlases. Object material text
-  maps font families to local glyphs. Opcode 0BCA sends the same RPC 83
+  fonts.dat metrics and both fonts.txd atlases. Line breaks and outline
+  advances use 640 by 448 units before scaling. Centered selections swap
+  the TextSize axes. Material text looks up CP1252 masks and advances in
+  optional data/mpfonts.bin, generated by tools/multiplayer/material_fonts.py.
+  A sign cache miss loads one 24 by 24 pixel face into scratch memory.
+  Missing families use the GTA atlases. Opcode 0BCA sends the same RPC 83
   as a pointer selection. Skin 0 thumbnails use the loaded outfit with
   four retained 48 by 48 RGBA textures and a separate idle pose.
   Styles 4 and 5 use TextSize as width and height in 640 by 448 units.
   The shared PC, Vita and 3DS preview renderer resolves local TXD entries
-  and bakes static model thumbnails with rotation, zoom and vehicle colours.
+  and bakes perspective thumbnails with rotation, zoom and vehicle colours.
+  Camera distance uses the unrotated model bounds. The rasterizer interpolates
+  reciprocal depth and texture coordinates and shades in camera space.
   It loads at most one new image per tick and retains up to 24 distinct
   images of at most 128 by 128 pixels. Handheld map objects can also use
   validated world.vw geometry and RGBA4 textures. Disconnect releases the
@@ -450,7 +501,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   build/multiplayer-test --interface and the Linux walk test using
   PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_UI=1.
 - Multiplayer world edits live in mp::Scene. RPCs 44/45/46/47/99/122
-  share 256 slots between global and player objects. Position and Euler
+  share the object pool with player accessories (RPC 113). Position and Euler
   angles advance from a timestamped start pose at the server speed.
   platform/pc/multiplayer.cpp builds render matrices and a Q12 collision
   sector from the same scm::ObjectPose rotation as SCM 0453. Network IDs
@@ -476,6 +527,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   applying the same heading transform as radar markers. The local
   tools/tests/mp_world.pwn fixture uses port 17778 with PC_TEST_DRIVE=1,
   PC_TEST_JOIN=1 and PC_TEST_MP_WORLD=1 in the Linux walk test.
+- Linux, Vita and 3DS share pc_fight in platform/pc/fight.h. The actor
+  loading job opens fight_b through fight_e from anim.img. The gym combos
+  use the same melee.dat tables as DS. KICK_STD and PISTOL_WHIP supply
+  styles 15 and 16. Offline 07FE selects the style and three-bit moves
+  mask for the player or scripted pedestrians. The network session keeps
+  its style separate from story progress. RPC 32 supplies the initial
+  remote style and RPC 89 updates the local player or a streamed peer.
+  On-foot sync carries the specific strike animation. Server animations
+  take priority. Online fist contact still uses the existing 5.28 damage.
 - Multiplayer melee uses the walk controller's contact frames. Knife
   attacks use the three KNIFE combo clips and melee.dat contact and
   chaining times. The actor job opens knife.ifp and grenade.ifp once.
@@ -485,6 +545,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the fire bit for 150 ms. The receiver latches one release, retains its
   position and waits up to 100 ms for reordered aim (203). Each of 16
   projectiles advances at 60 Hz from the release time for 150 steps.
+  Rockets, satchels and the detonator repeat the fire key and initial
+  aim for 250 ms. A 350 ms guard rejects duplicate releases caused by
+  reordered neutral packets. Detonation clears the stuck flag so that
+  the blast expires after 18 ticks and frees its projectile slot.
+  The receiver waits up to 100 ms for aim and replays those elapsed
+  60 Hz ticks with collision checks. The release position uses the
+  transmitted muzzle if close to the player, otherwise the standing
+  or crouching muzzle height. Packet 207 has no projectile timestamp,
+  so this recovers local waiting time only.
   Stock servers use client collision prediction. The optional open.mp
   [GTG1 side script](tools/multiplayer/README.md) integrates the throw on
   the server using camera direction and the rising fire edge. RPC 93 on
@@ -493,12 +562,46 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Tick 150 sets the blast position. Prediction resumes after a 350 ms grace
   period if the final sample is missing. Damage and line of sight still run
   on clients and RPC 115 reports hits.
-- Vehicle RPCs 164/165 populate twelve slots. The bridge saves the
+- Multiplayer teams come from class and spawn data, peer streaming and
+  SetPlayerTeam (RPC 69). Team 255 disables team protection. Team 0 is
+  valid. Target selection and damage checks share Session::teammate.
+  InitGame controls whether players may damage a teammate's vehicle.
+- Online vehicle fires advance at 60 Hz in syncCars because ambient traffic
+  is disabled. The driver or an observer of an empty car reports vehicle
+  death once per client (RPC 136). Passengers follow the driver's health.
+  A repair or a new vehicle stream resets the report flag. pc_car::waterState
+  samples nine points across the rotated COL2/3 bounding box, falling back
+  to collision sphere extents for missing bounds. SCM 02BF detects contact.
+  For drowning, normalize immersed volume by handling.cfg percent submerged
+  and apply the SA mass correction above 100 percent. Cars use a ratio
+  of at least 1, or above 0.6 with incomplete tyre contact. Bikes use
+  above 0.8 or above 0.4 respectively. Boats, upright player hovercraft
+  and amphibious helicopters have separate exemptions. This evaluates
+  static water levels for reports and scripts. Dynamic buoyancy forces,
+  rotor damage and progressive sinking are outside this test.
+  pc_car::explode also handles SCM 020B.
+- Vehicle tuning uses the SCM component table in `scm_car_mods.inc`.
+  RPC 164 carries fourteen one-based component bytes and a one-based
+  paintjob, followed by two 32-bit colour overrides. RPC 96 carries
+  zero-based paintjobs, component model IDs or colours. RPC 57 removes
+  individual components. Convert IDs to the 17 SCM slots before applying
+  changes. Preserve the remaining nitrous charge on unrelated updates.
+  `pc_car::streamTuning` reads the VM request mask and fitted parts, loads
+  at most one upgrade mesh or paint dictionary per frame, and shares
+  remaps by vehicle model and job. Draw both sides of paired parts,
+  replace stock bumpers and rims, and honour the next matching 0506
+  extra selection through the DFF parent chain. The 3DS staging script
+  selects the local upgrade DFFs and numbered vehicle TXDs.
+  At 60 Hz, each boosted forward step uses one charge tick and doubles
+  drive thrust before tyre grip. Hydraulics shift both suspension limits
+  per wheel. Driver sync carries key presses and the resulting car pose,
+  without a separate authoritative charge counter or wheel-height packet.
+- Vehicle RPCs 164/165 populate the shared vehicle slots. The bridge saves the
   offline car pool and restores it on disconnect. Four traffic models
-  stay resident. The online cache shares up to twelve additional DFFs
+  stay resident. The online cache shares one additional DFF per distinct streamed model
   by model ID and reclaims them after the last reference leaves.
-  Each tick advances one load stage, prioritizing the occupied or closest
-  vehicle. Use the original TXD and carcols.dat palette. The Greenwood
+  Each tick advances one load stage, prioritizing boarding or occupied
+  vehicles, then the spectated vehicle, then distance. Use the original TXD and carcols.dat palette. The Greenwood
   is a temporary fallback during loading or missing data. Online bikes,
   boats, planes and helicopters use pc_car::specialStep with class rows
   (!, %, $) from handling.cfg. Bikes probe two contact patches, boats
@@ -528,6 +631,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   DFF dummy positions. Near cars cast additive strips on the local ground
   mesh using up to six samples per light and a center ray for obstacles.
   The beam peaks near 3.6 m and fades by 12 m. Obstacles clip this profile.
+  timecyc.dat controls beam intensity and ground shadow opacity. Rear
+  light pools follow the ground normal. Driver keys supply remote brake
+  state for 350 ms. Reverse lights use signed longitudinal speed.
   Online civilian vehicles can sound a siren without a roof beacon.
   This approximates the footprint without per-pixel lighting or shadows. SCM 0397 and the horn
   on emergency or siren-equipped vehicles control the packet 200 siren bit.
@@ -581,6 +687,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   player over a car. Run PC_TEST_MP_SURF with multiplayer-test --surf PORT
   for two-client movement, fire and jump checks. PC_TEST_RULES with
   PC_TEST_SURF checks free contact and fixed SCM mounts separately.
+- Object surfing uses the same packet with support ID 2000 + object ID.
+  A 1-based online scene slot travels from SectorView through Near to the
+  ground hit on Linux, Vita and 3DS. The walker records its foot position
+  in the object's basis and transforms it after scene movement each tick.
+  A generation counter prevents a reused slot or ID from carrying a rider.
+  The wire offset uses world axes and the ped centre. Vehicle support takes
+  precedence. Attachments carried by players or vehicles have no independent
+  collision support. No SCM attachment is created by standing on a platform.
   Unix, Vita and 3DS compile the gameplay files listed in platform/pc/sources.mk.
   The Unix and Vita world renderer and the 3DS draw loop call mp_fixed_view
   before drawing and restore the gameplay view afterwards. RPCs 157, 158
@@ -596,13 +710,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Driver sync carries WXYZ orientation and
   3D velocity. Remote vehicles interpolate heading, pitch and roll.
   Extrapolate remote driving and loose vehicle positions for up to
-  150 ms or 6 m. Freeze the target during longer gaps. Apply explicit
+  150 ms or 6 m. Consecutive driver snapshots 20–200 ms apart supply
+  a yaw rate across the shortest arc. Integrate horizontal velocity
+  along the turn for moving vehicles. Discard the rate on driver
+  changes, stops, large corrections and unoccupied sync.
+  Freeze the target during longer gaps. Apply explicit
   server corrections immediately and keep the local driver authoritative.
   A vehicle hit in packet 206 carries type 2 and the server vehicle ID.
   The driver reports updated health via 200. Empty cars use 209 from
   the shooter subject to server ownership checks. Reject duplicate shots
   and record the weapon and attacker for SCM damage queries.
-  Use local car handles 1..12 and streamed actor handles 1001 + player ID
+  Use local car handles 1..Host::CarSlots and streamed actor handles 1001 + player ID
   for SCM queries. 046C addresses the driver and 0431/0432 use passenger
   zero-based indices up to the model-specific passenger capacity. The
   offline and online SCM hosts share Vehicle::capacity for all 212
@@ -1324,7 +1442,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and player driver for 051C/051D. Collision proof and visual damage rules
   apply independently of the physical impulse.
   The window title and vehicle tests consume these SCM results.
-  Handles 1–12 address the shared vehicle pool. Taking a traffic car stops
+  Handles 1 through Host::CarSlots address the shared vehicle pool.
+  Hoist masks cover every handle, including slots above 16 on Vita and PC. Taking a traffic car stops
   its AI and redirects the SCM queries without changing its handle. Original MAIN and script.img threads remain disabled.
 - `build/harness export-web` generates `web/profiles.json` from the same
   profiles for the browser target selector. The installer retains its DS/DSi
@@ -3583,7 +3702,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   elapsed time inside a 3D radius from a saved position. Crossing the
   radius starts a new interval. 018F requires 0190 and more than 2000 ms
   continuously upside down. 072F has independent recovery triggers for
-  displacement, inversion and water. 02BF compares the vehicle origin to
+  displacement, inversion and water. 02BF checks the rotated hull against
   the exterior water surface. Recovery considers up to eight loaded road
   nodes within 60 m, checks nearby traffic, the player and available wall
   collision, then restores the vehicle upright with zero velocity. Failed

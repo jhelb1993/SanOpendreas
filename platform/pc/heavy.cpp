@@ -91,7 +91,7 @@ void damage(const Projectile& b) {
         }
         int hp=int(strength*(flame ? 3 : 9));
         if (!hp) continue;
-        if (mp_playing()) { mp_game::heavyCar(i,hp,b.owner==1); continue; }
+        if (mp_playing()) { mp_game::heavyCar(i,hp,b.owner); continue; }
         c.health=c.health>hp ? c.health-hp : 0;
         c.playerDamage=b.owner==1;
         auto& log=pc_scm::runtime().damage;
@@ -120,6 +120,7 @@ void explode(Projectile& b,bool audible=true) {
     if (audible) sound(b.pos,ae::BANK_GENRL_EXPLOSIONS,3);
     damage(b);
     b.type=51;
+    b.stuck=false;
     b.life=18;
     b.attached=0;
 }
@@ -203,7 +204,15 @@ void clear(int actor) {
     if (!actor) elapsed=0;
     for (auto& b:shots) if (!actor || b.owner==actor) b={};
 }
-void fire(int actor,int type,const float* origin,float yaw,float pitch) {
+bool sample(int actor,float* xyz,int& type,int& life) {
+    for (const auto& b:shots) if (b.life && b.owner==actor) {
+        xyz[0]=b.pos.x; xyz[1]=b.pos.y; xyz[2]=b.pos.z;
+        type=b.type; life=b.life;
+        return true;
+    }
+    return false;
+}
+void fire(int actor,int type,const float* origin,float yaw,float pitch,unsigned ageMs) {
     if (type==40) {
         sound({origin[0],origin[1],origin[2]},ae::BANK_GENRL_WEAPONS,49);
         if (actor==1 && !mp_playing()) pc_scm::runtime().useDetonator();
@@ -248,6 +257,10 @@ void fire(int actor,int type,const float* origin,float yaw,float pitch) {
                 b.model=c.type;
             }
         }
+        // Foot and aim sync arrive separately. Replay the time spent
+        // waiting for aim through the normal collision and damage path.
+        unsigned ticks=(ageMs>100 ? 100 : ageMs)*60/1000;
+        while (ticks-- && b.life && !b.stuck && b.type!=51) step(b);
         return;
     }
 }

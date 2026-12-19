@@ -1,7 +1,7 @@
 #include <open.mp>
 // The local open.mp server exports only the short SA:MP native name.
 native bool:CameraPassThrough(playerid,objectid) = SetPlayerObjectNoCameraCol;
-const TestRows = 14;
+const TestRows = 20;
 new TestActions[][][] = {
     {"Hide names", "/hide"}, {"Show names", "/show"},
     {"Hide markers", "/off"}, {"Show markers", "/on"},
@@ -11,6 +11,11 @@ new TestActions[][][] = {
     {"Read targets", "/read"},
     {"3D pickups", "/models"},
     {"TextDraw demo", "/letters"}, {"Sign text", "/sign"},
+    {"Fighting style", "/fightstyle"},
+    {"Object surfing", "/platform"},
+    {"Streaming test", "/streamtest"},
+    {"Sultan tuning", "/tune"},
+    {"Change team", "/teamtest"}, {"Vehicle death", "/wrecktest"},
     {"Contact test", "/contact"},
     {"Clear", "/clear"},
     {"Stars and clock", "/stars"},
@@ -23,14 +28,51 @@ new TestActions[][][] = {
     {"Play radio", "/radio"}, {"3D radio", "/radio3d"},
     {"Stop radio", "/radiooff"},
     {"Stunt bike", "/stuntbike"}, {"Bonus off", "/bonusoff"},
-    {"Camera crate", "/camcrate"}, {"Close", "/"}
+    {"Camera crate", "/camcrate"},
+    {"Knife attacker", "/blade"}, {"Knife target", "/victim"}, {"Audio tests  >", "/sounds"}, {"Close", "/"}
 };
+#define TEST_AUDIO_MENU
 #include "mp_test_menu.inc"
 #define VISIBILITY_MENU
 #include "mp_pickups.pwn"
 new camera[MAX_PLAYERS],crate,personal[MAX_PLAYERS];
 new bike[MAX_PLAYERS],blocker[MAX_PLAYERS];
 new Text:letters[5], bool:showing[MAX_PLAYERS], signId[MAX_PLAYERS];
+new platform[MAX_PLAYERS], rideTimer[MAX_PLAYERS];
+stock RemovePlatform(playerid) {
+    if (rideTimer[playerid]) KillTimer(rideTimer[playerid]);
+    if (platform[playerid]) DestroyObject(platform[playerid]);
+    rideTimer[playerid]=platform[playerid]=0;
+}
+forward RidePlatform(playerid);
+public RidePlatform(playerid) {
+    rideTimer[playerid]=0;
+    if (!platform[playerid]) return 0;
+    MoveObject(platform[playerid],2491.0,-1657.0,16.0,1.6,0.0,0.0,90.0);
+    return 1;
+}
+new wreck[MAX_PLAYERS];
+public OnVehicleDeath(vehicleid,killerid) {
+    for (new i=0;i<MAX_PLAYERS;i++) if (wreck[i]==vehicleid) {
+        printf("Vehicle death test vehicle=%d reporter=%d",vehicleid,killerid);
+        SendClientMessage(i,-1,"OnVehicleDeath received. Click Vehicle death again to clear.");
+        break;
+    }
+    return 1;
+}
+new tuned[MAX_PLAYERS], tuneStage[MAX_PLAYERS];
+new const kit[]={1026,1028,1073,1138,1141,1169,1010,1087};
+stock ClearTuning(playerid) {
+    if (tuned[playerid] && IsValidVehicle(tuned[playerid])) DestroyVehicle(tuned[playerid]);
+    tuned[playerid]=tuneStage[playerid]=0;
+}
+new streamOwner=INVALID_PLAYER_ID,streamCars[14],streamCrates[36],streamActors[24];
+stock RemoveStreamTest() {
+    for (new i=0;i<sizeof streamActors;i++) if (IsValidActor(streamActors[i])) DestroyActor(streamActors[i]);
+    for (new i=0;i<sizeof streamCars;i++) if (streamCars[i]!=INVALID_VEHICLE_ID) DestroyVehicle(streamCars[i]);
+    for (new i=0;i<sizeof streamCrates;i++) if (streamCrates[i]!=INVALID_OBJECT_ID) DestroyObject(streamCrates[i]);
+    streamOwner=INVALID_PLAYER_ID;
+}
 main() {}
 public OnGameModeInit() {
     CreateTestMenu();
@@ -53,7 +95,14 @@ public OnGameModeInit() {
     ShowNameTags(true);
     ShowPlayerMarkers(PLAYER_MARKERS_MODE_GLOBAL);
     SetNameTagDrawDistance(42.0);
-    AddPlayerClass(0,2495.0,-1663.5,13.25,0.0,WEAPON_COLT45,100,WEAPON_KNIFE,1,WEAPON_GRENADE,3);
+    #if defined TEST_TEAM_FF
+        #if TEST_TEAM_FF
+            EnableVehicleFriendlyFire();
+        #endif
+        AddPlayerClassEx(0,0,2495.0,-1663.5,13.25,0.0,WEAPON_COLT45,100,WEAPON_KNIFE,1,WEAPON_GRENADE,3);
+    #else
+        AddPlayerClass(0,2495.0,-1663.5,13.25,0.0,WEAPON_COLT45,100,WEAPON_KNIFE,1,WEAPON_GRENADE,3);
+    #endif
     CreateActor(285,2492.0,-1659.0,13.35,180.0);
     CreateVehicle(411,2499.0,-1659.0,13.45,90.0,1,1,-1);
     crate=CreateObject(1271,2497.0,-1661.0,13.5,0.0,0.0,0.0);
@@ -70,6 +119,11 @@ public OnPlayerSpawn(playerid) {
     return 1;
 }
 public OnPlayerDisconnect(playerid,reason) {
+    if (wreck[playerid]) DestroyVehicle(wreck[playerid]);
+    wreck[playerid]=0;
+    ClearTuning(playerid);
+    if (streamOwner==playerid) RemoveStreamTest();
+    RemovePlatform(playerid);
     showing[playerid]=false;
     signId[playerid]=0;
     if (camera[playerid]) DestroyObject(camera[playerid]);
@@ -78,8 +132,131 @@ public OnPlayerDisconnect(playerid,reason) {
     bike[playerid]=blocker[playerid]=0;
     return 1;
 }
+public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {
+    if (dialogid==815) {
+        static const cues[]={1062,1068,1076,1097,1142,1181,1183,1185,1187,0,1031,1150,1159,1163};
+        if (!response || listitem<0 || listitem>=sizeof cues) return 1;
+        if (cues[listitem]) PlayerPlaySound(playerid,cues[listitem]);
+        else for (new i=0;i<9;i++) PlayerPlaySound(playerid,cues[i]+1);
+        return 1;
+    }
+    if (dialogid!=814) return 0;
+    static const FIGHT_STYLE:styles[]={FIGHT_STYLE_NORMAL,FIGHT_STYLE_BOXING,FIGHT_STYLE_KUNGFU,
+        FIGHT_STYLE_KNEEHEAD,FIGHT_STYLE_GRABKICK,FIGHT_STYLE_ELBOW};
+    if (response && listitem>=0 && listitem<sizeof styles) {
+        SetPlayerArmedWeapon(playerid,WEAPON_FIST);
+        SetPlayerFightingStyle(playerid,styles[listitem]);
+        SendClientMessage(playerid,-1,"Style applied. Hold attack to perform a combo.");
+    }
+    return 1;
+}
 public OnPlayerCommandText(playerid,cmdtext[]) {
+    if (!strcmp(cmdtext,"/blade") || !strcmp(cmdtext,"/victim")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        new bool:attacker=!strcmp(cmdtext,"/blade");
+        SetPlayerTeam(playerid,0);
+        SetPlayerPos(playerid,2495.0,attacker ? -1663.5 : -1662.4,13.25);
+        SetPlayerFacingAngle(playerid,0.0);
+        SetCameraBehindPlayer(playerid);
+        SetPlayerHealth(playerid,100.0);
+        SetPlayerArmour(playerid,50.0);
+        if (attacker) {
+            GivePlayerWeapon(playerid,WEAPON_KNIFE,1);
+            SetPlayerArmedWeapon(playerid,WEAPON_KNIFE);
+            SendClientMessage(playerid,-1,"Aim and attack behind the target. Both players are on team 0.");
+        } else SendClientMessage(playerid,-1,"Stand still facing north. Have another player choose Knife attacker.");
+        return 1;
+    }
+    if (!strcmp(cmdtext,"/teamtest")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        new team=GetPlayerTeam(playerid);
+        team=team==0 ? 1 : team==1 ? NO_TEAM : 0;
+        SetPlayerTeam(playerid,team);
+        SetPlayerColor(playerid,team==0 ? 0x28AAFFFF : team==1 ? 0xFF6040FF : 0x28FF80FF);
+        SendClientMessage(playerid,-1,team==0 ? "Team 0 (blue)" : team==1 ? "Team 1 (red)" : "No team (255)");
+        return 1;
+    }
+    if (!strcmp(cmdtext,"/wrecktest")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        if (wreck[playerid]) {
+            DestroyVehicle(wreck[playerid]);
+            wreck[playerid]=0;
+        } else {
+            new car=CreateVehicle(400,2490.0,-1657.0,13.45,90.0,3,3,-1);
+            if (car==INVALID_VEHICLE_ID) return SendClientMessage(playerid,-1,"Vehicle pool full.");
+            wreck[playerid]=car;
+            SetVehicleHealth(car,125.0);
+            SendClientMessage(playerid,-1,"Watch the burning Landstalker for five seconds.");
+        }
+        return 1;
+    }
+    if (!strcmp(cmdtext,"/tune")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        new car=tuned[playerid];
+        if (!car || !IsValidVehicle(car)) {
+            car=CreateVehicle(560,2492.0,-1663.5,13.55,0.0,1,1,-1);
+            if (car==INVALID_VEHICLE_ID) return SendClientMessage(playerid,-1,"Vehicle pool full.");
+            tuned[playerid]=car;
+            tuneStage[playerid]=1;
+            for (new i=0;i<sizeof kit;i++) AddVehicleComponent(car,kit[i]);
+            ChangeVehiclePaintjob(car,0);
+            SendClientMessage(playerid,-1,"Sultan ready. Accelerate + fire for nitro, horn for hydraulics. Click again for a new paintjob.");
+        } else if (tuneStage[playerid]==1) {
+            ChangeVehicleColours(car,3,6);
+            ChangeVehiclePaintjob(car,1);
+            tuneStage[playerid]=2;
+            SendClientMessage(playerid,-1,"Paintjob changed. Click again to remove the kit.");
+        } else if (tuneStage[playerid]==2) {
+            for (new i=0;i<sizeof kit;i++) RemoveVehicleComponent(car,kit[i]);
+            ChangeVehiclePaintjob(car,3);
+            ChangeVehicleColours(car,1,1);
+            tuneStage[playerid]=3;
+            SendClientMessage(playerid,-1,"Stock Sultan. Click again to remove it.");
+        } else ClearTuning(playerid);
+        return 1;
+    }
+    if (!strcmp(cmdtext,"/streamtest")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        if (streamOwner==playerid) RemoveStreamTest();
+        else if (streamOwner!=INVALID_PLAYER_ID) SendClientMessage(playerid,-1,"Another player is running the streaming test.");
+        else {
+            streamOwner=playerid;
+            for (new i=0;i<sizeof streamActors;i++)
+                streamActors[i]=CreateActor(100+i,2486.0+float(i%12)*1.5,-1665.0-float(i/12)*1.4,13.25,0.0);
+            for (new i=0;i<sizeof streamCars;i++)
+                streamCars[i]=CreateVehicle(i%2 ? 411 : 560,2473.0+float(i%7)*6.0,-1662.0-float(i/7)*6.0,13.55,90.0,i+1,i+2,-1);
+            for (new i=0;i<sizeof streamCrates;i++)
+                streamCrates[i]=CreateObject(1271,2470.0+float(i)*1.2,-1672.0,13.0,0.0,0.0,0.0);
+            SendClientMessage(playerid,-1,"24 actors, 14 vehicles and 36 crates added. Select Streaming test again to remove them.");
+        }
+        return 1;
+    }
+    if (!strcmp(cmdtext,"/platform")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        if (platform[playerid]) RemovePlatform(playerid);
+        else {
+            platform[playerid]=CreateObject(1271,2491.0,-1664.0,14.5,0.0,0.0,0.0);
+            if (platform[playerid]==INVALID_OBJECT_ID) {
+                platform[playerid]=0;
+                return 1;
+            }
+            SetPlayerPos(playerid,2491.2,-1664.0,16.4);
+            rideTimer[playerid]=SetTimerEx("RidePlatform",1200,false,"i",playerid);
+            SendClientMessage(playerid,-1,"Ride the rotating crate. Jump off or select Object surfing again to remove it.");
+        }
+        return 1;
+    }
+    if (!strcmp(cmdtext,"/fightstyle")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        ShowPlayerDialog(playerid,814,DIALOG_STYLE_LIST,"Fighting style","Normal\nBoxing\nKung Fu\nKneehead\nGrabkick\nElbow","Apply","Back");
+        return 1;
+    }
     if (TestMenu(playerid,cmdtext)) return 1;
+    if (!strcmp(cmdtext,"/sounds")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall","Select","Back");
+        return 1;
+    }
     if (!strcmp(cmdtext,"/letters")) {
         if (TestActive(playerid)) TestClose(playerid);
         showing[playerid]=!showing[playerid];

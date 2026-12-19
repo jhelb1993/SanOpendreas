@@ -5,7 +5,7 @@ new TestActions[][][] = {
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
-new Text:sprite, Text:car, Text:skin;
+new Text:sprite, Text:car, Text:skin, Text:styles[4];
 main() {}
 stock Text:MakePreview(Float:x, model) {
     new Text:b=TextDrawCreate(x,160.0,"_");
@@ -29,6 +29,16 @@ public OnGameModeInit() {
     car=MakePreview(300.0,411);
     TextDrawSetPreviewVehicleColours(car,3,1);
     skin=MakePreview(410.0,285);
+    for (new i=0;i<4;i++) {
+        new Text:b=TextDrawCreate(224.0,275.0+i*35.0,"~g~Grove ~w~Street");
+        TextDrawFont(b,TEXT_DRAW_FONT:i);
+        TextDrawLetterSize(b,0.48,1.5);
+        TextDrawSetProportional(b,true);
+        TextDrawSetOutline(b,i%2);
+        TextDrawSetShadow(b,2*(1-i%2));
+        TextDrawTextSize(b,422.0,30.0);
+        styles[i]=b;
+    }
     return 1;
 }
 public OnPlayerSpawn(playerid) {
@@ -44,6 +54,7 @@ public OnPlayerClickTextDraw(playerid,Text:clickedid) {
     if (clickedid==car || clickedid==skin) result=TestClose(playerid);
     else result=TestClick(playerid,clickedid);
     if (!TestActive(playerid)) {
+        for (new i=0;i<4;i++) TextDrawHideForPlayer(playerid,styles[i]);
         TextDrawHideForPlayer(playerid,car);
         TextDrawHideForPlayer(playerid,skin);
         TextDrawHideForPlayer(playerid,sprite);
@@ -56,6 +67,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     TextDrawShowForPlayer(playerid,sprite);
     TextDrawShowForPlayer(playerid,car);
     TextDrawShowForPlayer(playerid,skin);
+    for (new i=0;i<4;i++) TextDrawShowForPlayer(playerid,styles[i]);
     SendClientMessage(playerid,-1,"Click sprite to change it, or a model to close.");
     return 1;
 }

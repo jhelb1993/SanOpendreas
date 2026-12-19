@@ -1,3 +1,4 @@
+#include "platform/pc/fight.h"
 #include "game/world.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/street.h"
@@ -50,6 +51,7 @@ struct Ped {
     bool passive=false,riding=false,firstBurst=false;
     scm::Attitudes attitudes{};
     scm::Combat combat{};
+    int combo=-1,contact=10,damage=8;
     scm::AimOrder aim{};
     int command=0,remaining=0;
     bool duck=false;
@@ -645,8 +647,17 @@ bool fight(Ped& p) {
         s.speed=0;
         if (!p.swingDelay && (p.enemy!=1 || !pc_vehicle_busy())) {
             s.motion=Counter;
-            p.timer=19;
-            p.swingDelay=52;
+            const int group=pc_fight::index(p.combat.style);
+            if (!group && !p.combat.moves) p.combo=-1;
+            p.combo=pc_fight::next(group,p.combat.moves,p.combo);
+            if (p.combo<0) p.combo=pc_fight::next(group,p.combat.moves,-1);
+            const auto& hit=pc_fight::move(group,p.combo);
+            p.timer=group ? pc_fight::duration(group,p.combo) : 19;
+            const int tick=melee::hitTicks(hit);
+            if (p.timer<=tick) p.timer=tick+10;
+            p.contact=p.timer-tick+1;
+            p.damage=group ? hit.damage : 8;
+            p.swingDelay=p.timer>52 ? p.timer : 52;
             p.combatTicks=12*60;
         } else s.motion=Idle;
     } else {
@@ -660,7 +671,10 @@ bool fight(Ped& p) {
         }
         moveTo(s,x,y);
     }
-    animate(p.type,s.motion,p.player,before!=s.motion);
+    if (s.motion==Counter && p.combo>=0 && bindAnimation(p.type,p.player,pc_fight::clip(pc_fight::index(p.combat.style),p.combo))) {
+        p.player.loop=false;
+        p.player.extractRoot=true;
+    } else animate(p.type,s.motion,p.player,before!=s.motion);
     return true;
 }
 
@@ -826,11 +840,11 @@ void advance(Ped& p) {
     if (s.motion==Hurt || s.motion==Counter) {
         float x,y,z;
         anim::advance(p.player,1);
-        if (s.motion==Counter && p.timer==10 && p.response<0 && opponent(p.enemy,x,y,z) &&
+        if (s.motion==Counter && p.timer==p.contact && p.response<0 && opponent(p.enemy,x,y,z) &&
             (p.enemy!=1 || !pc_vehicle_busy()) && hypotf(x-s.x,y-s.y)<1.65f &&
             (!p.passive || attitude(p,actorType(p.enemy))==scm::Attitudes::Hate) &&
             (s.x-x)*sinf(s.heading)+(y-s.y)*cosf(s.heading)>0 && visible(s,x,y,z))
-            scriptHit(p.enemy,8,true,0,int(&p-people)+2);
+            scriptHit(p.enemy,p.damage,true,0,int(&p-people)+2);
         if (--p.timer>0) return;
         if (p.response<0 && fight(p)) return;
         p.escapeX=sinf(s.heading);
@@ -1033,22 +1047,36 @@ void clearSkins() {
         onlineModels[i]=0;
     }
 }
-void requestSkins(original_world& world,const unsigned* models,unsigned count) {
+void requestSkins(original_world& world,const unsigned* models,unsigned count,unsigned pinned,unsigned budget) {
+    if (budget>ExtraSkins) budget=ExtraSkins;
     // Local skin first, then the closest distinct nonresident skins.
     ++skinFrame;
     unsigned wanted[ExtraSkins]{},n=0;
     bool requested[312]{};
-    for (unsigned i=0;i<count && n<ExtraSkins;i++) {
+    // Prefer shared models under pressure. Input order breaks ties by
+    // distance and keeps the local and spectated players ahead of crowds.
+    unsigned char uses[312]{};
+    if (count>budget) for (unsigned i=0;i<count;i++) {
+        unsigned id=models[i];
+        if (id<312 && uses[id]<254) uses[id]=i<pinned ? 255 : uses[id]+1;
+    }
+    for (unsigned i=0;i<count;i++) {
         unsigned id=models[i];
         if (!id || id>=312 || requested[id] || !*skins[id].model) continue;
         if (retrySkin[id] && int32_t(skinFrame-retrySkin[id])<0) continue;
         if (id>=300 && !pc_weapons::multiplayerAssets().archives[0]) continue;
         if (loadedSkin(id)>=0) continue;
+        unsigned at=n;
+        while (at && uses[wanted[at-1]]<uses[id]) --at;
+        if (at==budget) continue;
+        if (n<budget) ++n;
+        else requested[wanted[n-1]]=false;
+        for (unsigned j=n-1;j>at;--j) wanted[j]=wanted[j-1];
+        wanted[at]=id;
         requested[id]=true;
-        wanted[n++]=id;
     }
     int free=-1;
-    for (int i=0;i<ExtraSkins;i++) {
+    for (unsigned i=0;i<budget;i++) {
         if (!onlineModels[i]) { free=i; continue; }
         if (requested[onlineModels[i]]) requested[onlineModels[i]]=false;
         else if (free<0) free=i;
@@ -1099,7 +1127,14 @@ int networkSkin(unsigned model,unsigned id) {
         // Extra SA-MP skins are optional. Prefer an available local officer.
         if (pc_police::ready && (model<308 || model>=310)) return pc_police::Skin;
     }
-    return !loaded ? -1 : types[id%loaded];
+    if (!loaded) return -1;
+    if (model<312 && *skins[model].type) {
+        for (int i=0;i<loaded;i++) {
+            int slot=types[(id+i)%loaded];
+            if (!strcmp(defs[slot].type,skins[model].type)) return slot;
+        }
+    }
+    return types[id%loaded];
 }
 
 int chooseSkin() {

@@ -1,3 +1,5 @@
+#include "platform/pc/fight.h"
+#include "multiplayer/session.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/preview_assets.h"
 #include "platform/pc/jetpack.h"
@@ -63,9 +65,11 @@ static size_t count;
 static int job,block=-1,current=-1;
 static float lift,ticks;
 static anim::Player playback,previous;
-static float blendTime,swimLift;
+static float blendTime,blendDuration,swimLift;
 constexpr float Transition=.14f;
 static animstore::Clip* clips[PC_MOTION_COUNT];
+static animstore::Clip* strikes[6][4];
+static int lengths[6][4];
 static int swimBlock=-1,knifeBlock=-1,grenadeBlock=-1,paraBlock=-1;
 
 bool openArchive() {
@@ -328,6 +332,16 @@ static animstore::Clip* stops[2];
 static const char* const stopNames[]={"RUN_STOP","RUN_STOPR"};
 static unsigned gaitId;
 unsigned pc_ped::activeGaitId() { return gaitId; }
+static const char* const actionNames[]={
+		"CAR_open_LHS","CAR_open_RHS","CAR_pullout_LHS","CAR_getin_LHS","CAR_getin_RHS",
+		"CAR_closedoor_LHS","CAR_closedoor_RHS","CAR_shuffle_RHS","CAR_getout_LHS",
+		"CAR_getout_RHS","CAR_close_LHS","CAR_close_RHS",
+		"FIGHTIDLE","FightA_1","FightA_2","FightA_3","HIT_front","KO_skid_back",
+        "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw",
+        "KILL_Knife_Player","KILL_Knife_Ped_Damage","KILL_Knife_Ped_Die","Jetpack_Idle",
+        "FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
+        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land"
+	};
 static const char* activePedName;
 static float cycleSpeed(anim::Clip clip,int duration);
 static float gunSpeeds[PC_GUN_RIGHT-PC_DUCK_FWD+1];
@@ -369,22 +383,14 @@ extern "C" int pc_actor_step() {
 		++job;
 		return 0;
 	}
-	static const char* const names[]={
-		"CAR_open_LHS","CAR_open_RHS","CAR_pullout_LHS","CAR_getin_LHS","CAR_getin_RHS",
-		"CAR_closedoor_LHS","CAR_closedoor_RHS","CAR_shuffle_RHS","CAR_getout_LHS",
-		"CAR_getout_RHS","CAR_close_LHS","CAR_close_RHS",
-		"FIGHTIDLE","FightA_1","FightA_2","FightA_3","HIT_front","KO_skid_back",
-        "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw","Jetpack_Idle",
-        "FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
-        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land"
-	};
+	const auto& names=actionNames;
 	static_assert(sizeof names/sizeof *names==PC_MOTION_COUNT-PC_OPEN_L);
 	if (job<7+PC_MOTION_COUNT-PC_OPEN_L) {
 		int i=job++-7;
 		int motion=PC_OPEN_L+i;
         int archive=block;
-        if (motion>=PC_KNIFE_IDLE && motion<=PC_THROW) {
-            bool grenade=motion>=PC_WINDUP;
+        if (motion>=PC_KNIFE_IDLE && motion<=PC_KNIFE_DOWN) {
+            bool grenade=motion==PC_WINDUP || motion==PC_THROW;
             int& index=grenade ? grenadeBlock : knifeBlock;
             if (index<0) index=animstore::openArchive(grenade ? "grenade.ifp" : "knife.ifp");
             archive=index;
@@ -397,7 +403,23 @@ extern "C" int pc_actor_step() {
         if (!clips[motion] && motion>=PC_KNIFE_IDLE) fprintf(stderr,"Missing animation %s\n",names[i]);
 		return 0;
 	}
-    constexpr int firstRide=7+PC_MOTION_COUNT-PC_OPEN_L;
+    constexpr int firstStyle=7+PC_MOTION_COUNT-PC_OPEN_L;
+    constexpr int firstRide=firstStyle+5;
+    if (job<firstRide) {
+        int group=1+job++-firstStyle;
+        const auto& style=pc_fight::styles[group];
+        int source=style.archive ? animstore::openArchive(style.archive) : block;
+        for (int i=0;i<4;i++) if (style.names[i]) {
+            auto* name=strchr(style.names[i],':')+1;
+            auto* c=source<0 ? nullptr : animstore::acquire(source,name);
+            anim::Player sample{};
+            if (c && anim::play(sample,&skeleton,animstore::entry(c))) {
+                strikes[group][i]=c;
+                lengths[group][i]=sample.duration;
+            } else fprintf(stderr,"Missing fight clip %s\n",name);
+        }
+        return 0;
+    }
     if (job<firstRide+RideCount) {
         auto& group=rides[job++-firstRide];
         const int source=group.file ? animstore::openArchive(group.file) : block;
@@ -412,14 +434,25 @@ extern "C" int pc_actor_step() {
 	return current>=0 ? 1 : -1;
 }
 
+int pc_fight::active() {
+    if (player::g.weaponType) return 0;
+    return index(mp_playing() ? mp_game::radarSession().fightingStyle : pc_scm::rules().playerCombat.style);
+}
+anim::Clip pc_fight::clip(int group,int step) {
+    auto* c=strikes[group][step];
+    return animstore::entry(c ? c : clips[step==3 ? PC_FIGHT : PC_PUNCH1+step]);
+}
+int pc_fight::duration(int group,int step) {
+    return lengths[group][step];
+}
 extern "C" int pc_actor_motion() { return current; }
 extern "C" float pc_actor_phase() {
 	return playback.duration ? float(playback.time)/playback.duration : 0;
 }
 
-// Read the actual PED playback cursor for native locomotion (0611/0613/061A).
+// Read the native locomotion or combat playback cursor (0611/0613/061A).
 extern "C" float pc_actor_query(int op,const char* name) {
-    if (!name || current<0 || current>=PC_TREAD || !activePedName || strcasecmp(activePedName,name)) return 0;
+    if (!name || current<0 || !activePedName || strcasecmp(activePedName,name)) return 0;
     if (op==0x0611) return 1;
     if (op==0x0613) return pc_actor_phase();
     if (op==0x061a) return playback.duration*1000.f/60;
@@ -470,7 +503,17 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
 	}
 	if (!clips[movement]) movement=clips[PC_TREAD] ? PC_TREAD : PC_IDLE;
     auto clip=animstore::entry(clips[movement]);
+    if (movement>=PC_FIGHT && movement<=PC_PUNCH3)
+        clip=pc_fight::clip(pc_fight::active(),movement==PC_FIGHT ? 3 : movement-PC_PUNCH1);
     const char* name=movement<PC_TREAD ? pedNames[movement] : nullptr;
+    if (movement>=PC_FIGHT && movement<=PC_KNIFE_DOWN) {
+        name=actionNames[movement-PC_OPEN_L];
+        if (movement<=PC_PUNCH3) {
+            const int group=pc_fight::active(),step=movement==PC_FIGHT ? 3 : movement-PC_PUNCH1;
+            const char* key=pc_fight::styles[group].names[step];
+            if (key && strikes[group][step]) name=strchr(key,':')+1;
+        }
+    }
     unsigned nextId=0;
     int stop=-1;
     if (movement<=PC_SPRINT) {
@@ -507,7 +550,13 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
 		previous=playback;
 		blendTime=current<0 || current>=PC_SEATED || movement>=PC_SEATED ? 0.f : Transition;
 		if (current==PC_IDLE && (movement==PC_RUN || movement==PC_SPRINT)) blendTime=.05f;
-		if (!anim::play(playback,&skeleton,clip)) return 0;
+		if (current>=0 && (movement!=PC_DOWN && current!=PC_DOWN) &&
+            (movement<PC_SEATED || (movement>=PC_FIGHT && movement<=PC_KNIFE_DOWN)) &&
+            (current<PC_SEATED || (current>=PC_FIGHT && current<=PC_KNIFE_DOWN)) &&
+            (movement>=PC_FIGHT || current>=PC_FIGHT))
+            blendTime=.125f;
+        blendDuration=blendTime;
+        if (!anim::play(playback,&skeleton,clip)) return 0;
         activePedName=name;
         gaitId=nextId;
 		playback.extractRoot=movement<PC_OPEN_L || movement>=PC_FIGHT;
@@ -765,11 +814,17 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
         const float lean[]={0,sinf(look*.55f),cosf(look*.55f)};
         rotateJoint(rig,world,chest,upAxis,lean,weight);
     }
-    if (neck>=0 && head>=0) {
-        float upright[3];
-        for (int k=0;k<3;k++) upright[k]=world[head*12+9+k]-world[neck*12+9+k];
-        const float gaze[]={0,sinf(look*.65f),cosf(look*.65f)};
-        rotateJoint(rig,world,neck,upright,gaze,weight);
+    if (neck>=0 && head>=0 && rig.invBone) {
+        // The neck-to-head offset bends forward when crouching. It is not
+        // the face direction. Transform bind-space +X by the head skin
+        // matrix and pivot at the skull, leaving the neck translation intact.
+        const auto* forward=rig.invBone+head*12;
+        const auto* basis=world+head*12;
+        float face[3]{};
+        for (int j=0;j<3;j++) for (int k=0;k<3;k++)
+            face[j]+=forward[k]*(basis[3*k+j]/4096.f);
+        const float gaze[]={0,cosf(look*.85f),-sinf(look*.85f)};
+        rotateJoint(rig,world,head,face,gaze,weight);
     }
     auto pointArm=[&](int wrist,float sign) {
         int elbow=rig.nodes[wrist].parent;
@@ -1004,7 +1059,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
 	if (current<0) return;
 	anim::Local locals[N],prior[N];
 	const anim::Local* poses[]={locals,prior};
-	const s32 oldWeight=lroundf(4096.f*blendTime/Transition);
+	const s32 oldWeight=blendDuration>0 ? lroundf(4096.f*blendTime/blendDuration) : 0;
 	const s32 weights[]={4096-oldWeight,oldWeight};
 	s32 world[N*12];
 	sampleBody(&skeleton,playback,locals);
@@ -1013,7 +1068,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
     }
 	if (oldWeight) sampleBody(&skeleton,previous,prior);
 	const bool climbing=player::isClimbing();
-	const bool gun=!climbing && !player::isDown() && ((mp_playing() && ((current>=PC_PUNCH1 && current<=PC_PUNCH3) || (current>=PC_KNIFE_IDLE && current<=PC_THROW))) || current<PC_TREAD || current==PC_FIGHT || (current==PC_JETPACK && pc_jetpack::canShoot(player::g.weaponType)) || (current==PC_SEATED && pc_weapons::driving()));
+	const bool gun=!climbing && !player::isDown() && ((mp_playing() && ((current>=PC_PUNCH1 && current<=PC_PUNCH3) || (current>=PC_KNIFE_IDLE && current<=PC_STEALTH))) || current<PC_TREAD || current==PC_FIGHT || (current==PC_JETPACK && pc_jetpack::canShoot(player::g.weaponType)) || (current==PC_SEATED && pc_weapons::driving()));
 	anim::Local* layers[]={locals,prior};
 	if (gun) pc_weapons::pose(skeleton,layers,oldWeight ? 2 : 1);
 	anim::blendWorld(&skeleton,poses,weights,oldWeight ? 2 : 1,world);
@@ -1166,13 +1221,13 @@ void animate(int slot,Motion motion,anim::Player& playback,bool restart) {
     if (slot==PlayerSkin) {
         if (restart) {
             int index=motion==Walk ? PC_WALK : motion==Run ? PC_RUN : motion==Seated ? PC_SEATED :
-                motion==Down ? PC_DOWN : motion==Counter ? PC_PUNCH1 :
+                motion==Hurt ? PC_HURT : motion==Down ? PC_DOWN : motion==Counter ? PC_PUNCH1 :
                 motion==EnterLeft ? PC_ENTER_L : motion==EnterRight ? PC_ENTER_R :
                 motion==ExitLeft ? PC_EXIT_L : motion==ExitRight ? PC_EXIT_R : motion==Shuffle ? PC_SHUFFLE :
                 motion>=BladeIdle ? PC_KNIFE_IDLE+int(motion)-int(BladeIdle) : PC_IDLE;
             bindAnimation(slot,playback,animstore::entry(clips[index] ? clips[index] : clips[PC_IDLE]));
             playback.extractRoot=true;
-            playback.loop=motion==Jetpack || (motion!=Down && motion!=Counter && motion<=BladeIdle);
+            playback.loop=motion==Jetpack || (motion!=Hurt && motion!=Down && motion!=Counter && motion<=BladeIdle);
         }
         anim::advance(playback,1);
         return;

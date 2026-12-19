@@ -166,10 +166,11 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
    SetPlayerCameraPos(playerid,x-5*c,y-5*s,z+1);
    SetPlayerCameraLookAt(playerid,x,y,z+1,CAMERA_CUT);
   } else {
+   SetPlayerTime(playerid,0,0);
    SetPlayerCameraPos(playerid,x+3*s,y-3*c,z+5);
    SetPlayerCameraLookAt(playerid,x-7*s,y+7*c,z-0.2,CAMERA_CUT);
   }
- } else if (!strcmp(cmdtext,"/resetcam")) SetCameraBehindPlayer(playerid);
+ } else if (!strcmp(cmdtext,"/resetcam")) { SetPlayerTime(playerid,12,0); SetCameraBehindPlayer(playerid); }
  else if (!strcmp(cmdtext,"/lock")) SetVehicleParamsEx(v,engine,lights,alarm,1,bonnet,boot,objective);
  else if (!strcmp(cmdtext,"/unlock")) SetVehicleParamsEx(v,engine,lights,alarm,0,bonnet,boot,objective);
  else if (!strcmp(cmdtext,"/off")) SetVehicleParamsEx(v,0,lights,alarm,doors,bonnet,boot,objective);

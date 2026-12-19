@@ -7,6 +7,8 @@
 #include "platform/pc/tyre_effects.h"
 #include "platform/pc/pedestrians.h"
 #include "game/player.h"
+#include "game/tuning.h"
+#include "game/scm_vm.h"
 #include "game/timecycle.h"
 #include "game/collision.h"
 #include "mem/mem.h"
@@ -31,6 +33,7 @@ struct Part {
     unsigned bit;
     int hinge;
     bool intact,damaged,lod;
+    uint8_t extra{};
 };
 struct Fragment {
     Car source;
@@ -95,7 +98,73 @@ struct SurfaceLight {
         glColor4f(channel(0),channel(1),channel(2),alpha);
     }
 };
+// A component is shared by all cars. Only fitted or recently requested parts
+// retain their DFFs. Zero is the empty SCM slot.
+struct UpgradeMesh {
+    dff_model mesh{};
+    float radius{};
+    unsigned keep{};
+    bool attempted{};
+    void release() { dff_free_model(&mesh); *this={}; }
+    void load(original_world& world,int part) {
+        attempted=true;
+        ide_object obj{};
+        snprintf(obj.name,sizeof obj.name,"%s",scm::partName(part));
+        if (!original_world_load_mesh(&world,&obj,&mesh)) return;
+        for (unsigned i=0;i<mesh.atomic_count;i++) {
+            const auto& a=mesh.atomics[i];
+            if (a.geometry>=mesh.geometry_count || a.frame>=mesh.frame_count) {
+                dff_free_model(&mesh); mesh={}; return;
+            }
+            const auto& g=mesh.geometries[a.geometry];
+            for (unsigned j=0;g.vertices && j<g.vertex_count;j++) {
+                const auto* v=g.vertices+3*j;
+                radius=fmaxf(radius,hypotf(v[1],v[2]));
+            }
+        }
+    }
+} partsByID[195];
+
+struct Remap {
+    int model{},job{};
+    GLuint texture{};
+    bool wanted{};
+    void release() { if (texture) glDeleteTextures(1,&texture); *this={}; }
+    void load(original_world& world,const Model& m,int index) {
+        model=m.ide.id; job=index; wanted=true;
+        char name[64];
+        snprintf(name,sizeof name,"%.40s%d.txd",m.ide.model,job+1);
+        // CVehicleModelInfo uses the first texture in the numbered dictionary.
+        for (size_t i=0;i<world.archive_count[0];i++) {
+            const auto& entry=world.archives[0][i];
+            if (strcasecmp(name,entry.name)) continue;
+            auto* data=(uint8_t*)mem::alloc(entry.size,mem::TAG_WORLD);
+            if (!data) return;
+            txd_texture tex{};
+            uint8_t* rgba=nullptr;
+            uint16_t width=0,height=0;
+            if (gamefiles_read_range(&world.files,0,uint32_t(entry.offset),uint32_t(entry.offset>>32),entry.size,data) &&
+                txd_get(data,entry.size,0,&tex) && txd_decode(&tex,0,&rgba,&width,&height)) {
+                glGenTextures(1,&texture);
+                glBindTexture(GL_TEXTURE_2D,texture);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+                glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+            }
+            free(rgba);
+            mem::free(data);
+            return;
+        }
+    }
+} remaps[Capacity];
+Remap* remapFor(int model,int job) {
+    if (job>=0 && model) for (auto& r:remaps) if (r.model==model && r.job==job) return &r;
+    return nullptr;
+}
 struct RenderModel {
+GLuint remap=0;
+int mounts[13];
+float exhaust[3]{};
 bool road=false;
 int primaryIndex=-1,secondaryIndex=-1;
 Model model{};
@@ -192,6 +261,17 @@ bool readModel(original_world& world) {
             model.body.spheres[model.body.count++]={x,row*2.14f,.17f,.55f};
         for (float y:{-.8f,.6f}) model.body.spheres[model.body.count++]={0,y,.25f,.65f};
     }
+    if (model.body.upper[2]<=model.body.lower[2]) {
+        for (unsigned i=0;i<model.body.count;i++) {
+            const auto& sphere=model.body.spheres[i];
+            const float xyz[]={sphere.x,sphere.y,sphere.z};
+            for (int j=0;j<3;j++) {
+                float lo=xyz[j]-sphere.r,hi=xyz[j]+sphere.r;
+                if (!i || lo<model.body.lower[j]) model.body.lower[j]=lo;
+                if (!i || hi>model.body.upper[j]) model.body.upper[j]=hi;
+            }
+        }
+    }
     for (unsigned i=0;i<model.body.count;i++) {
         const auto& sphere=model.body.spheres[i];
 #ifdef __3DS__
@@ -204,9 +284,15 @@ bool readModel(original_world& world) {
     parts=(Part*)mem::alloc(sizeof(Part)*mesh.frame_count,mem::TAG_WORLD);
     if (!parts) return false;
     for (int& id:dummies) id=-1;
+    for (int& mount:mounts) mount=-1;
     for (unsigned i=0;i<mesh.frame_count;i++) {
         const auto& f=mesh.frames[i];
         if (f.parent>=int(i)) return false;
+        if (!strcmp(f.name,"exhaust")) for (int k=0;k<3;k++) exhaust[k]=f.pos[k];
+        static constexpr const char* sockets[]={"ug_bonnet","ug_bonnet_left","ug_spoiler","ug_wing_left",
+            "ug_frontbullbar","ug_backbullbar","ug_lights","ug_roof","ug_nitro","ug_bonnet_right",
+            "ug_wing_right","bump_front_dummy","bump_rear_dummy"};
+        for (int k=0;k<13;k++) if (!strcasecmp(f.name,sockets[k])) mounts[k]=i;
         // CVehicleModelInfo component names. Classify once, not per draw pass.
         static constexpr const char* namesByPart[]={
             "bonnet_","boot_","door_lf_","door_rf_","door_lr_","door_rr_",
@@ -214,6 +300,8 @@ bool readModel(original_world& world) {
         };
         auto& part=parts[i];
         part={0,-1,strstr(f.name,"_ok")!=nullptr,strstr(f.name,"_dam")!=nullptr,strstr(f.name,"_vlo")!=nullptr};
+        if (!strncasecmp(f.name,"extra",5) && f.name[5]>='1' && f.name[5]<='6' && !f.name[6])
+            part.extra=1u<<(f.name[5]-'1');
         for (int k=0;k<13;k++) if (!strncmp(f.name,namesByPart[k],strlen(namesByPart[k]))) {
             part.bit=k<6 ? Doors[k] : Panels[k-6];
             if (k<6 && strstr(f.name,"_dummy")) part.hinge=k;
@@ -313,13 +401,13 @@ void loadTexture(original_world& world,Texture& t) {
     free(pixels);
 }
 
-void geometry(const dff_geometry& g,const unsigned char* light,bool glass) {
+void geometry(const dff_geometry& g,const unsigned char* light,bool glass,[[maybe_unused]] bool extra=false) {
     if (!g.vertices || !g.triangles) return;
     unsigned batches=g.material_count;
     SurfaceLight surface{};
     bool transformed=false;
 #ifdef __3DS__
-    const auto* cache=indexed ? indexed+(&g-mesh.geometries) : nullptr;
+    const auto* cache=indexed && !extra ? indexed+(&g-mesh.geometries) : nullptr;
     bool bound=false;
     if (cache && cache->fixed) batches=cache->count;
 #endif
@@ -347,6 +435,7 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass) {
         if (g.uvs && *mat.texture && !(reflective && pane) && !(painted && !strcasecmp(mat.texture,"vehiclegrunge256")))
             for (unsigned k=0;k<textureCount;k++)
                 if (!strcmp(textures[k].name,mat.texture)) { id=textures[k].id; break; }
+        if (remap && g.uvs && !strncasecmp(mat.texture,"remap",5)) id=remap;
         if (id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,id); }
         else glDisable(GL_TEXTURE_2D);
         // CVehicleModelInfo primary and secondary paint placeholders.
@@ -406,6 +495,7 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
     unsigned component=0;
     for (int i=index;i>=0;i=mesh.frames[i].parent) {
         const auto& part=parts[i];
+        if (part.extra && (car.extras&0x80) && !(car.extras&part.extra)) return false;
         if (n==32 || (part.lod && !low) || (part.bit&car.missing)) return false;
         // Door glass can be a child of the hinge or share the door atomic.
         if (glass && part.hinge>=2 && (car.openWindows&(1u<<(part.hinge-2)))) return false;
@@ -494,6 +584,7 @@ void projectLights(const Car& car) const {
     static constexpr float distance[]={1.24f,2.35f,3.6f,5.5f,8.f,12.f};
     static constexpr float opacity[]={0,.33f,.35f,.17f,.055f,0};
     constexpr float range=distance[5];
+    const float intensity=timecycle::loaded() ? fminf(1.25f,.30f+.07f*timecycle::current().lightOnGround) : 1;
     const float* lamp=model.lamps[0];
     if (!lamp[1] || !col::inWindow(car.x,car.y) || fabsf(car.roll)>1.1f) return;
     const float s=sinf(car.heading),c=cosf(car.heading);
@@ -523,7 +614,7 @@ void projectLights(const Car& car) const {
                 float t=(d-distance[i-1])/(distance[i]-distance[i-1]);
                 alpha=opacity[i-1]+t*(alpha-opacity[i-1]);
             }
-            rows[n++]={x,y,z+.04f,r,-r*(c*hit.nx+s*hit.ny)/hit.nz,alpha};
+            rows[n++]={x,y,z+.04f,r,-r*(c*hit.nx+s*hit.ny)/hit.nz,alpha*intensity};
             if (d>=reach) break;
         }
         if (n<2) continue;
@@ -535,6 +626,40 @@ void projectLights(const Car& car) const {
         for (int i=1;i<n;i++) for (int j=-1;j<1;j++) {
             vertex(rows[i-1],j); vertex(rows[i-1],j+1); vertex(rows[i],j);
             vertex(rows[i],j); vertex(rows[i-1],j+1); vertex(rows[i],j+1);
+        }
+        glEnd();
+    }
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
+}
+
+// CVehicle::DoTailLightEffect. Project each intact rear lamp onto the
+// local road plane so the reflection fades on slopes and vanishes in air.
+void rearPool(const Car& car,bool brake,bool reverse) const {
+    const auto* lamp=model.lamps[1];
+    if (!lamp[1] || (car.brokenLights&64) || fabsf(car.roll)>1.1f || !col::inWindow(car.x,car.y)) return;
+    float s=sinf(car.heading),c=cosf(car.heading);
+    const float strength=(brake ? .42f : reverse ? .25f : .17f)*(1-.85f*finish.day);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glDepthMask(GL_FALSE);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE);
+    for (int side:{-1,1}) {
+        if (side>0 && fabsf(lamp[0])<.05f) continue;
+        float x=car.x+c*side*fabsf(lamp[0])-s*(lamp[1]-.48f);
+        float y=car.y+s*side*fabsf(lamp[0])+c*(lamp[1]-.48f);
+        col::Hit hit;
+        float ground=car.z-model.rideHeight;
+        if (!col::groundAt(x,y,ground+.66f,ground-.8f,hit) || hit.nz<.7f) continue;
+        glBegin(GL_TRIANGLE_FAN);
+        glColor4f(1,reverse ? .92f : .055f,reverse ? .8f : .02f,strength);
+        glVertex3f(x,hit.z+.04f,-y);
+        glColor4f(1,reverse ? .92f : .055f,reverse ? .8f : .02f,0);
+        for (int i=0;i<=10;i++) {
+            float u=.78f*cosf(i*.628319f),v=1.35f*sinf(i*.628319f);
+            float dx=c*u-s*v,dy=s*u+c*v;
+            glVertex3f(x+dx,hit.z+.04f-(hit.nx*dx+hit.ny*dy)/hit.nz,-y-dy);
         }
         glEnd();
     }
@@ -555,7 +680,8 @@ void drawShadow(const Car& car) const {
     float s=sinf(car.heading),c=cosf(car.heading);
     const float* sun=timecycle::vectorToSun();
     float offset=(.42f+lift)*finish.day;
-    float opacity=(.36f+.26f*finish.day)*(1-lift/1.8f);
+    float strength=timecycle::loaded() ? timecycle::current().shadow/255.f : 1;
+    float opacity=(.22f+strength*(.22f+.28f*finish.day))*fmaxf(0,1-lift/1.8f);
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
@@ -589,7 +715,41 @@ void drawShadow(const Car& car) const {
     glDisable(GL_BLEND);
 }
 
+void drawPart(int part,const unsigned char* light,bool glass,bool damaged) {
+    const auto& upgrade=partsByID[part].mesh;
+    for (unsigned i=0;i<upgrade.atomic_count;i++) {
+        const auto& a=upgrade.atomics[i];
+        const char* name=upgrade.frames[a.frame].name;
+        if (strstr(name,damaged ? "_ok" : "_dam")) continue;
+        geometry(upgrade.geometries[a.geometry],light,glass,true);
+    }
+}
+unsigned drawUpgrades(const Car& car,const unsigned char* light,bool glass) {
+    unsigned replaced=0;
+    for (int slot=0;slot<17;slot++) {
+        int part=car.mods.fitted[slot];
+        if (!part || slot==9 || slot==10 || slot==12 || part>=195) continue;
+        const unsigned bit=slot==14 ? Front : slot==15 ? Rear : slot==2 ? Trunk : slot<2 ? Hood : 0u;
+        if (bit&car.missing) continue;
+        int pair=scm::pairedPart(part);
+        if (!partsByID[part].mesh.atomic_count || (pair && !partsByID[pair].mesh.atomic_count)) continue;
+        if (slot==14 || slot==15) replaced|=bit;
+        for (int id:{part,pair}) if (id) {
+            int mount=slot;
+            if (slot==1 && scm::partName(id)[3]=='r') mount=9;
+            if (slot==3 && scm::partName(id)[3]=='r') mount=10;
+            if (slot==14 || slot==15) mount-=3;
+            glPushMatrix();
+            if (mount>=13 || mounts[mount]<0 || applyFrame(mounts[mount],car))
+                drawPart(id,light,glass,(car.damaged&bit)!=0);
+            glPopMatrix();
+        }
+    }
+    return replaced;
+}
 void draw(const Car& car,const unsigned char light[3]) {
+    auto* job=remapFor(model.ide.id,car.paintjob);
+    remap=job ? job->texture : 0;
     bool low=false;
     bool shadow=car.contacts || (car.traffic && !car.coast && !car.vertical) || mp_playing();
 #ifdef __3DS__
@@ -602,7 +762,12 @@ void draw(const Car& car,const unsigned char light[3]) {
     if (low) for (float door:car.doors) if (door>0) low=false;
 #endif
     if (shadow) drawShadow(car);
-    if (!low && car.headlights()) projectLights(car);
+    const bool lit=car.headlights();
+    const bool powered=road && car.engineOn() && !pc_scm::rules().vehicleBlackout;
+    const bool reverse=powered && car.speed<-.4f;
+    const bool brake=powered && car.brakeLights && !reverse;
+    if (!low && lit) projectLights(car);
+    if (!low && (lit || brake || reverse)) rearPool(car,brake,reverse);
     paint=car.paint;
     primaryIndex=car.primaryColor; secondaryIndex=car.secondaryColor;
     glPushMatrix();
@@ -631,9 +796,17 @@ void draw(const Car& car,const unsigned char light[3]) {
         }
         glRotatef(-(car.occupied ? car.wheelSpin[i] : car.spin)*57.29578f,1,0,0);
         if (!(i&1)) glScalef(-1,1,1);
-        float scale=wheelScale[i/2];
-        glScalef(scale,scale,scale);
-        geometry(mesh.geometries[wheel],light,false);
+        int rim=car.mods.fitted[12];
+        if (rim && rim<195 && partsByID[rim].radius>.05f) {
+            float size=i<2 || model.ide.wheel_rear<=.1 ? model.ide.wheel_front : model.ide.wheel_rear;
+            float scale=size/(2*partsByID[rim].radius);
+            glScalef(scale,scale,scale);
+            drawPart(rim,light,false,false);
+        } else {
+            float scale=wheelScale[i/2];
+            glScalef(scale,scale,scale);
+            geometry(mesh.geometries[wheel],light,false);
+        }
         glPopMatrix();
     }
     for (int pass=0;pass<2;pass++) {
@@ -674,8 +847,10 @@ void draw(const Car& car,const unsigned char light[3]) {
             glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             glDepthMask(GL_FALSE);
         }
+        const unsigned replaced=low ? 0 : drawUpgrades(car,light,pass!=0);
         for (unsigned i=0;i<mesh.atomic_count;i++) {
             const auto& a=mesh.atomics[i];
+            if (parts[a.frame].bit&replaced) continue;
 #ifdef __3DS__
             if (low && int(i)!=lodAtomic) continue;
 #endif
@@ -686,10 +861,10 @@ void draw(const Car& car,const unsigned char light[3]) {
         }
     }
     glDisable(GL_TEXTURE_2D);
-    const bool lit=car.headlights();
     const bool emergency=car.signal() && !pc_scm::rules().vehicleBlackout;
     const bool fire=burning(car);
-    if (lit || emergency || fire) {
+    const bool nitro=car.boosting && (car.occupied || car.remoteDriver) && car.engineOn() && car.mods.fitted[8] && exhaust[1];
+    if (lit || brake || reverse || emergency || fire || nitro) {
         // Camera-facing, soft-edged puffs. Use eye-space offsets so the
         // flames stay upright as the vehicle pitches and rolls.
         GLfloat m[16];
@@ -707,13 +882,25 @@ void draw(const Car& car,const unsigned char light[3]) {
             for (int j=0;j<=10;j++) glVertex3f(u+r*cosf(j*.628319f),v+h*sinf(j*.628319f),w);
             glEnd();
         };
-        if (lit) for (int end=0;end<2;end++) {
+        if (nitro) {
+            for (int side:{1,-1}) {
+                if (side<0 && (!(model.handling.model_flags&0x2000) || fabsf(exhaust[0])<.05f)) break;
+                puff(side*exhaust[0],exhaust[1]-.13f,exhaust[2],.17f,.12f,.12f,.42f,1,.85f);
+                puff(side*exhaust[0],exhaust[1]-.05f,exhaust[2],.085f,.07f,.64f,.91f,1,1);
+            }
+        }
+        if (lit || brake || reverse) for (int end=lit ? 0 : 1;end<2;end++) {
             const float* pos=model.lamps[end];
             if (!pos[1]) continue;
             for (int side:{-1,1}) {
                 if (side>0 && fabsf(pos[0])<.05f) continue;
                 if (car.brokenLights & (end ? 64 : side<0 ? 1 : 4)) continue;
                 const float x=side*fabsf(pos[0]),y=pos[1]+(end ? -.05f : .05f);
+                if (end && reverse) {
+                    puff(x*.82f,y,pos[2],.16f,.09f,1,1,.91f,1);
+                    if (!lit) continue;
+                }
+                if (end && brake) puff(x,y,pos[2],.31f,.18f,1,.04f,.01f,.88f);
                 puff(x,y,pos[2],.20f,.115f,1,end ? .08f : .95f,end ? .04f : .72f,.65f);
                 puff(x,y,pos[2],.115f,.065f,1,end ? .16f : 1.f,end ? .08f : .9f,1);
             }
@@ -788,6 +975,7 @@ void unload() {
     free(generic); generic=nullptr; genericSize=0;
     for (auto& t:textures) { if (t.id) glDeleteTextures(1,&t.id); t={}; }
     dff_free_model(&mesh);
+    remap=0; memset(exhaust,0,sizeof exhaust);
     mesh={}; model={}; road=false; stage=loaded=textureCount=0; wheel=-1;
 }
 } assets[ModelCount+Capacity];
@@ -819,6 +1007,47 @@ void loadSurfaces(original_world& world) {
 }
 }
 
+bool upgradeReady(int part) {
+    if (!scm::partName(part)) return false;
+    if (scm::partSlot(part)==9 || scm::partSlot(part)==10) return true;
+    return partsByID[part].mesh.atomic_count!=0;
+}
+bool paintReady(int model,int job) {
+    const auto* r=remapFor(model,job);
+    return r && r->texture;
+}
+void streamTuning(original_world& world) {
+    auto request=[](int part) {
+        const int slot=scm::partSlot(part);
+        if (slot<0 || slot==9 || slot==10) return;
+        partsByID[part].keep=120;
+        if (int pair=scm::pairedPart(part)) partsByID[pair].keep=120;
+    };
+    const auto* requested=pc_scm::runtime().requestedMods();
+    for (int byte=0;byte<25;byte++)
+        for (unsigned mask=requested[byte];mask;mask&=mask-1)
+            request(1+8*byte+__builtin_ctz(mask));
+    for (auto& r:remaps) r.wanted=false;
+    const Model* pending=nullptr;
+    int job=-1;
+    for (const auto& c:cars) if (c.exists) {
+        for (int part:c.mods.fitted) if (part) request(part);
+        if (c.paintjob<0) continue;
+        const auto& m=modelFor(c.type);
+        if (c.paintjob>=scm::paintCount(m.ide.id)) continue;
+        if (auto* r=remapFor(m.ide.id,c.paintjob)) r->wanted=true;
+        else if (!pending || c.occupied) { pending=&m; job=c.paintjob; }
+    }
+    for (auto& r:remaps) if (r.model && !r.wanted) r.release();
+    if (pending) for (auto& r:remaps) if (!r.model) { r.load(world,*pending,job); return; }
+    bool loaded=false;
+    for (int id=1;id<=194;id++) {
+        auto& part=partsByID[id];
+        if (!part.keep) continue;
+        if (!--part.keep) part.release();
+        else if (!loaded && !part.attempted) { part.load(world,id); loaded=true; }
+    }
+}
 int skidSurface(uint8_t surface) { return surfaces[surface].skid; }
 bool sandSurface(uint8_t surface) { return surfaces[surface].group==4; }
 
@@ -945,6 +1174,8 @@ void draw(const unsigned char light[3]) {
 
 void unload() {
     clearOnlineModels();
+    for (auto& r:remaps) r.release();
+    for (auto& p:partsByID) p.release();
     for (auto& piece:pieces) piece={};
     for (auto& asset:assets) asset.unload();
     loading=0;

@@ -291,7 +291,7 @@ void dff_free_model(dff_model *model) {
 // to the size field, and each record ends with four surface bytes.
 int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
     if (!body) return 0;
-    body->count = 0;
+    memset(body,0,sizeof *body);
     chunk clump, extension, col;
     if (!data || !first(data, 0, length, 0x10, &clump) ||
         !first(data, clump.start, clump.end, 3, &extension) ||
@@ -315,6 +315,16 @@ int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
         body->spheres[i].z=z;
         body->spheres[i].r=r;
     }
+    // COL2/3 bounds precede the bounding sphere. Preserve the individual
+    // collision spheres even if a custom model lacks usable box bounds.
+    int valid=1;
+    for (int i=0;i<3;i++) {
+        float lo=read_float(p+32+4*i,0), hi=read_float(p+44+4*i,0);
+        if (!(lo>=-200 && hi<=200 && hi-lo>.001f)) valid=0;
+        body->lower[i]=lo;
+        body->upper[i]=hi;
+    }
+    if (!valid) body->upper[2]=body->lower[2]=0;
     body->count = count;
     return 1;
 }

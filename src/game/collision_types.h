@@ -34,6 +34,7 @@ struct Near {
 	int32_t lo[3], hi[3];
 #ifndef ARM9
 	bool noCamera;
+	uint16_t onlineSlot;
 #endif
 };
 
