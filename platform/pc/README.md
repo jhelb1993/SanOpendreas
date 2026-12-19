@@ -398,6 +398,13 @@ shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
 
 ### Multiplayer
 
+For a 0.3.DL server, select the server first and enable **0.3.DL DOWNLOADS**
+in its details before joining. Switching servers resets this option.
+The client accepts HTTP from the server IP on its game port or 7777 and
+caches files in `~/.sanopendreas-dl`. Rendering supports standard PC DFF/TXD
+files up to 16 MiB each. Unsupported meshes and textures fall back to
+base models. Objects use the base model for collision.
+
 The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
 Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
 Press Up on the first row for search, sorting and refresh. Confirm a server
@@ -443,8 +450,9 @@ breath bar refills at the surface. Swim faster with Sprint.
 When holding a drink or cigarette, use left click to use it and E to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
 The built-in multiplayer client can join servers without installing the
-Windows SA:MP client. Only the extra skins 300–311 and the handcuff
-model require the optional local `SAMP/SAMP.img`.
+Windows SA:MP client. The extra skins 300–311, handcuff model and
+`SAMP:FishingIdle` require the optional local `SAMP/SAMP.img`.
+Online play always uses manual aim, including controller input and rockets.
 Place it under the game directory. Missing skins use a fallback.
 Run `PC_TEST_DRIVE=1 PC_TEST_SKINS=1 build/linux/pc_walk_test game`
 with the archive installed to check every assigned ID and the desktop cache.
@@ -500,6 +508,17 @@ The HUD supports German umlauts, sharp S and other accented Latin letters.
 Characters missing from the font use a substitute. Server messages can
 switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
+
+For servers you administer, use the in-game RCON console.
+Type `/rcon login <password>` in chat. The editor masks the password.
+Wait for the server to confirm login before using `/rcon players`.
+The legacy connection is unencrypted. Use a trusted network. RCON
+passwords are separate from saved server passwords and are never saved.
+
+ClientCheck type 2 reports native physics flags for the player on foot or
+the occupied vehicle. Type 72 reports system uptime in milliseconds.
+Servers requiring Windows memory or runtime model checksums may refuse
+the connection.
 
 
 Run `make -j4 multiplayer-test` for offline checks. With a local server

@@ -136,7 +136,7 @@ int clipSize(int i) {
 }
 float muzzleHeight() { return vehicleAim ? .58f : player::isCrouching() ? .77f : 1.15f; }
 bool available() {
-    if (mp_playing()) return vehicleAim==pc_car::current().occupied && !player::isSwimming() &&
+    if (mp_playing()) return mp_game::weaponsAllowed() && vehicleAim==pc_car::current().occupied && !player::isSwimming() &&
         player::g.health>0 && !mp_typing() && !mp_modal() && !pc_vehicle_busy() && mp_game::controllable();
     return !player::isSwimming() && !pc_police::detained && player::g.health>0 &&
            (vehicleAim==pc_car::current().occupied) && !pc_vehicle_busy() && pc_scm::controlEnabled();
@@ -222,10 +222,8 @@ void muzzlePoint(float (&out)[3]) {
 void lock(float& yaw,float& pitch,float range) {
     float best=.96f,sy=sinf(yaw),cy=cosf(yaw),cp=cosf(pitch),sp=sinf(pitch);
     float a[3]; muzzlePoint(a);
-    bool online=mp_playing();
-    for (int h=online ? 0 : 2;h<(online ? mp_game::capacity() : pc_police::Officer+pc_police::Capacity);h++) {
-        if (online && mp_game::teammate(h)) continue;
-        auto* s=online ? mp_game::actor(h) : pc_ped::lookup(h);
+    for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
+        auto* s=pc_ped::lookup(h);
         if (!s || s->health<=0 || s->motion==pc_ped::Seated || (s->rules&scm::EntityRules::NoTarget)) continue;
         float x=s->x-a[0],y=s->y-a[1],z=s->z+(s->duck ? .65f : 1.f)-a[2],d=sqrtf(x*x+y*y+z*z);
         if (d>range || d<.1f) continue;
@@ -259,7 +257,11 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         for (int i=0;i<mp_game::capacity();i++) {
             auto* s=mp_game::actor(i);
             if (!s || s->health<=0 || (vehicleAim && s->car==pc_car::selected+1)) continue;
-            for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,i+1);
+            const float direction[]={dx,dy,dz};
+            float before=range;
+            if (mp_game::traceBody(i,a,direction,range)) {
+                if (range<before) victim=i+1;
+            } else for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,i+1);
         }
     } else {
         if (shooter!=1 && !pc_car::current().occupied) {
@@ -699,7 +701,8 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     sprinting=!vehicleAim && input.sprint && !input.walk && (input.world_x || input.world_y);
     if (sprinting || rolling()) hold=0;
     sight=input.aim && !sprinting && !rolling();
-    freeAim=input.free_aim;
+    // Online aim is manual on every input device, including drive-bys.
+    freeAim=mp_playing() || input.free_aim;
     if (sight && !freeAim) lock(yaw,pitch,g.range);
     if (!vehicleAim) pc_scm::limitMountedAim(1,yaw,pitch);
     aimYaw=yaw; aimPitch=pitch;
@@ -845,6 +848,24 @@ bool loadStep(original_world& world) {
     }
     if (!a.body) return false;
     auto& mesh=*a.body;
+    // Normalize the cuff mesh once. Its longest axis spans both hands,
+    // independent of the pivot and axis convention in the local DFF.
+    if (prop && prop->action==24 && mesh.vertex_count && mesh.vertices) {
+        double lo[3]={},hi[3]={};
+        for (unsigned v=0;v<mesh.vertex_count;v++) for (int k=0;k<3;k++) {
+            double value=mesh.vertices[3*v+k];
+            if (!v || value<lo[k]) lo[k]=value;
+            if (!v || value>hi[k]) hi[k]=value;
+        }
+        int axis=0;
+        for (int k=1;k<3;k++) if (hi[k]-lo[k]>hi[axis]-lo[axis]) axis=k;
+        for (unsigned v=0;v<mesh.vertex_count;v++) {
+            auto* p=mesh.vertices+3*v;
+            double q[3];
+            for (int k=0;k<3;k++) q[k]=p[k]-.5*(hi[k]+lo[k]);
+            for (int k=0;k<3;k++) p[k]=q[(axis+k)%3];
+        }
+    }
     for (unsigned m=0;m<mesh.material_count;m++) {
         uint8_t* pixels=nullptr;
         uint16_t w,h;
@@ -874,10 +895,10 @@ void close() {
     original_world_close(&extra);
     job=0;
 }
-static void overlay(const anim::Skeleton& rig,anim::Local** poses,int count,int i,int loading,int cooldown,float weight) {
+static void overlay(const anim::Skeleton& rig,anim::Local** poses,int count,int i,int loading,int cooldown,float weight,int remoteAge=-1) {
     if (i<0) return;
     auto& a=assets[i];
-    auto* clip=loading && a.reload ? a.reload : a.fire;
+    auto* clip=(loading || remoteAge>=0) && a.reload ? a.reload : a.fire;
     anim::Player playback{};
     if (!clip || !anim::play(playback,&rig,animstore::entry(clip))) return;
     // Only rotate torso and arms. Locomotion continues to own root and legs.
@@ -885,7 +906,8 @@ static void overlay(const anim::Skeleton& rig,anim::Local** poses,int count,int 
         int id=rig.nodes[j].boneId;
         if (id<2 || id>=40) playback.nodeSeq[j]={};
     }
-    int time=loading ? (duration-loading)*playback.duration/duration :
+    int time=remoteAge>=0 && a.reload ? int(fminf(1.f,float(remoteAge)/guns[i].load)*playback.duration) :
+             loading ? (duration-loading)*playback.duration/duration :
              12+(cooldown ? guns[i].interval-cooldown : 0);
     playback.time=time<playback.duration ? time : playback.duration;
     anim::overlayRotations(&rig,playback,poses,count,lroundf(4096*weight));
@@ -896,7 +918,7 @@ void pose(const anim::Skeleton& rig,anim::Local** poses,int count) {
 }
 void npcPose(const pc_ped::State& s,const anim::Skeleton& rig,anim::Local* locals) {
     const int i=indexOf(s.weapons.selected);
-    if (i>=0) overlay(rig,&locals,1,i,0,s.shotAge>=0 && s.shotAge<guns[i].interval ? guns[i].interval-s.shotAge : 0,mp_playing() ? s.aimBlend : 1.f);
+    if (i>=0) overlay(rig,&locals,1,i,0,s.shotAge>=0 && s.shotAge<guns[i].interval ? guns[i].interval-s.shotAge : 0,mp_playing() ? s.aimBlend : 1.f,s.reloadAge);
 }
 static void draw(int i,const dff_geometry* geometry=nullptr,float spin=0) {
     if (i<0 || !assets[i].body) return;
@@ -993,6 +1015,25 @@ static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=2
         double m[16]={};
         m[15]=1;
         for (int k=0;k<12;k++) m[k/3*4+k%3]=world[12*j+k]/4096.;
+        if (i>=PropStart && props[i-PropStart].action==24) {
+            // Keep the chain centred between the two wrists across skin sizes.
+            for (int k=0;k<rig.numBones;k++) if (rig.nodes[k].boneId==34) {
+                double d[3];
+                for (int axis=0;axis<3;axis++) {
+                    d[axis]=world[12*k+9+axis]/4096.-m[12+axis];
+                    m[12+axis]+=.5*d[axis];
+                }
+                // Construct an orthonormal frame from the wrist line and
+                // actor up. Avoid unstable roll if the hands are vertical.
+                double xy=hypot(d[0],d[1]),len=hypot(xy,d[2]);
+                if (xy>.001) {
+                    for (int axis=0;axis<3;axis++) m[axis]=d[axis]/len;
+                    m[4]=-d[1]/xy; m[5]=d[0]/xy; m[6]=0;
+                    m[8]=-m[2]*m[5]; m[9]=m[2]*m[4]; m[10]=xy/len;
+                }
+                break;
+            }
+        }
         glPushMatrix();
         glMultMatrixd(m);
         if (bone==34 && i<Count) glRotatef(180,1,0,0);
@@ -1008,7 +1049,6 @@ static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=2
                 glRotatef(90,0,1,0);
                 break;
             case 11: break;
-            case 24: glTranslatef(.04f,0,0); break;
             // 070A, right-hand bone space with the full hand rotation.
             case 20: glTranslatef(.05f,.03f,-.30f); break;
             case 22: glTranslatef(.05f,.03f,-.05f); break;

@@ -6109,7 +6109,9 @@ static void testCreditsAndWorldPresentation() {
 	b.op(0x04FA); b.pI8(1); wait();
 	b.op(0x0434); toggle(0x0418,1,0); toggle(0x0654,1,0); toggle(0x09D7,1,0); wait();
 	finished(12); toggle(0x04F9,0,0); wait();
-	b.op(0x04FA); b.pI8(0); b.op(0x004E);
+	b.op(0x04FA); b.pI8(0);
+	b.op(0x02CE); b.pF32(1); b.pF32(2); b.pF32(3); b.pGlobal(16);
+	b.op(0x004E);
 	scm::Vm vm;
 	vm.setHost(&host);
 	assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
@@ -6138,6 +6140,7 @@ static void testCreditsAndWorldPresentation() {
 	vm.update((Credits::height+Credits::rows()*Credits::spacing)*Credits::pixelMs);
 	assert(vm.globalInt(12) && !fx.credits.running && !mark.life && fx.extraColour.weight==1000);
 	vm.update(16);
+	assert(host.samples==2 && vm.globalFloat(16)==1);
 	assert(!fx.extraColour.weight && !vm.stats().stubbedOpcodes && !vm.stats().unknownOpcodes);
 	particles::enabled=previous;
 	printf("  [PASS] Credits, extra colours, object flags, interior light, water and particle settings\n");
@@ -8490,11 +8493,16 @@ static void testPlatesAndTrains() {
 	assert(vm.startThread(0) >= 0 && vm.rules().randomTrains);
 	vm.update(16);
 	assert(!vm.rules().randomTrains && vm.globalInt(40) == 461);
+	assert(!strcmp(vm.takePlate(492).text,"DS 12345"));
+	assert(!*vm.takePlate(492).text && !strcmp(vm.takePlate(400).text,"KEEP"));
+	assert(!strcmp(vm.takePlate(581).text,"_IMY_AK"));
 	vm.update(16);
 	assert(vm.rules().randomTrains);
+	auto plate461=vm.takePlate(461);
+	assert(!strcmp(plate461.text,"PREACHER") && plate461.design==2);
 	vm.update(16);
 	assert(!vm.stats().stubbedOpcodes && !vm.stats().unknownOpcodes);
-	puts("  [PASS] DS plate dummies preserve script alignment and model variables");
+	puts("  [PASS] Per-model plates, design, replacement and one-shot consumption");
 }
 
 static void testCharProofs() {
@@ -11246,14 +11254,31 @@ static void testSceneStreaming() {
 
 static void testJumpAndTextDraw() {
     struct Host : scm::Host {
-        unsigned clicked=0;
+        unsigned clicked=0,sent=0;
+        void networkChat(const char* line) override {
+            assert(!strcmp(line,"07 xyz"));
+            ++sent;
+        }
+        int special=0;
+        void setNetworkAction(unsigned action) override { special=int(action); }
+        int networkAction(unsigned id) override { return id==5 ? special : -1; }
+        bool tuned=false;
+        void networkTuning(const scm::Param* args) override {
+            tuned=args[0].i==1750 && args[1].i==4 && args[2].i==1 && args[3].i==3;
+        }
         void clickTextDraw(unsigned id) override { clicked=id; }
     } host;
     Builder b;
     b.op(0x0814);
     for (int i=1;i<=15;i++) b.pF32(float(i));
     b.pI16(550);
+    b.op(0x0AF9); b.pShortStr("%n"); b.pI8(7); b.u8(0);
+    b.op(0x0AF9); b.pShortStr("%02d %s"); b.pI8(7); b.pShortStr("xyz"); b.u8(0);
+    b.op(0x0AFD); b.pI8(25);
+    b.op(0x0B62); b.pI8(5); b.pGlobal(200);
+    b.op(0x0B62); b.pI8(6); b.pGlobal(204);
     b.op(0x0BCA); b.pI16(2050);
+    b.op(0x0AFC); b.pI16(1750); b.pI16(4); b.pI16(1); b.pI16(3);
     b.op(0x004E);
     scm::Vm vm;
     vm.setHost(&host);
@@ -11262,7 +11287,8 @@ static void testJumpAndTextDraw() {
     vm.update(16);
     assert(vm.events.jumpCount==1 && vm.events.jumps[0].reward==550);
     for (int i=0;i<15;i++) assert(vm.events.jumps[0].xyz[i]==8*(i+1));
-    assert(host.clicked==2050);
+    assert(vm.globalInt(200)==25 && vm.globalInt(204)==0);
+    assert(host.clicked==2050 && host.tuned && host.sent==1);
 }
 
 int main(int argc, char** argv) {

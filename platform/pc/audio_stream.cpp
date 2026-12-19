@@ -29,6 +29,17 @@ extern char** environ;
 #define MINIMP3_IMPLEMENTATION
 #include "tools/portable/vendor/minimp3.h"
 
+// Use the bundled converter decoder in push mode with fixed memory.
+#define STB_VORBIS_NO_STDIO
+#define STB_VORBIS_NO_PULLDATA_API
+#define STB_VORBIS_NO_INTEGER_CONVERSION
+#define STB_VORBIS_MAX_CHANNELS 2
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#include "tools/portable/vendor/stb_vorbis.c"
+#pragma GCC diagnostic pop
+
 namespace pc_stream {
 namespace {
 constexpr unsigned Rate=48000,Capacity=16384;
@@ -61,6 +72,97 @@ struct Decoder {
     unsigned phase;
     Frame prev;
     bool started;
+    enum Format { Detect, Mp3, WaveHeader, Pcm, Ogg } format;
+    stb_vorbis* vorbis{};
+    bool ogg() {
+        // The only stream worker owns the arena until stop/join.
+        alignas(16) static char arena[256*1024];
+        int at=0;
+        if (!vorbis) {
+            int error=0;
+            stb_vorbis_alloc pool{arena,int(sizeof arena)};
+            vorbis=stb_vorbis_open_pushdata(bytes,used,&at,&error,&pool);
+            if (!vorbis) return error==VORBIS_need_more_data;
+            auto info=stb_vorbis_get_info(vorbis);
+            hz=info.sample_rate;
+            if (hz<8000 || hz>96000) return false;
+        }
+        while (at<used) {
+            float** pcm=nullptr;
+            int count=0,ch=0;
+            int n=stb_vorbis_decode_frame_pushdata(vorbis,bytes+at,used-at,&ch,&pcm,&count);
+            if (n<=0) break;
+            at+=n;
+            if (!count) continue;
+            if ((ch!=1 && ch!=2) || !pcm) return false;
+            for (int base=0;base<count;) {
+                int frames=count-base;
+                if (frames>MINIMP3_MAX_SAMPLES_PER_FRAME/ch) frames=MINIMP3_MAX_SAMPLES_PER_FRAME/ch;
+                for (int j=0;j<frames;j++) for (int c=0;c<ch;c++)
+                    samples[j*ch+c]=int16_t(fmaxf(-32768,fminf(32767,pcm[c][base+j]*32768)));
+                if (!push(frames,ch,hz)) return false;
+                base+=frames;
+            }
+        }
+        used-=at;
+        memmove(bytes,bytes+at,used);
+        return true;
+    }
+    unsigned channels{},hz{},width{},remaining{};
+    static unsigned le(const uint8_t* p) {
+        return p[0]|unsigned(p[1])<<8|unsigned(p[2])<<16|unsigned(p[3])<<24;
+    }
+    // Bound RIFF metadata to the existing decoder buffer. Never allocate
+    // storage using a radio server's chunk size.
+    bool wave() {
+        if (format==WaveHeader) {
+            for (unsigned at=12;;) {
+                if (at+8>sizeof bytes) return false;
+                if (at+8>unsigned(used)) return true;
+                auto* tag=bytes+at;
+                unsigned n=le(tag+4);
+                at+=8;
+                if (!memcmp(tag,"data",4)) {
+                    if (!width || !n) return false;
+                    remaining=n;
+                    format=Pcm;
+                    used-=at;
+                    memmove(bytes,bytes+at,used);
+                    break;
+                }
+                if (n>sizeof bytes-at) return false;
+                if (n>unsigned(used)-at) return true;
+                if (!memcmp(tag,"fmt ",4)) {
+                    if (n<16 || (le(bytes+at)&65535)!=1) return false;
+                    channels=le(bytes+at)>>16;
+                    hz=le(bytes+at+4);
+                    unsigned info=le(bytes+at+12),bits=info>>16;
+                    if ((channels!=1 && channels!=2) || hz<8000 || hz>96000 ||
+                        (bits!=8 && bits!=16) || (info&65535)!=channels*bits/8) return false;
+                    width=bits/8;
+                }
+                at+=n+(n&1);
+            }
+        }
+        const unsigned step=width*channels;
+        unsigned consumed=0;
+        while (remaining>=step && unsigned(used)-consumed>=step) {
+            unsigned frames=(unsigned(used)-consumed)/step;
+            if (frames>remaining/step) frames=remaining/step;
+            if (frames>MINIMP3_MAX_SAMPLES_PER_FRAME/channels)
+                frames=MINIMP3_MAX_SAMPLES_PER_FRAME/channels;
+            for (unsigned i=0;i<frames*channels;i++) {
+                auto* p=bytes+consumed+i*width;
+                samples[i]=width==1 ? int16_t((int(*p)-128)*256) : int16_t(p[0]|p[1]<<8);
+            }
+            if (!push(frames,channels,hz)) return false;
+            consumed+=frames*step;
+            remaining-=frames*step;
+        }
+        used-=consumed;
+        if (used) memmove(bytes,bytes+consumed,used);
+        return remaining>=step;
+    }
     bool push(int count,int channels,int rate) {
         for (int i=0;i<count;i++) {
             Frame cur{samples[i*channels],samples[i*channels+channels-1]};
@@ -83,7 +185,14 @@ struct Decoder {
     }
     bool feed(const uint8_t* data,int size) {
         if (cancel.load()) return false;
+        if (unsigned(size)>sizeof bytes-unsigned(used)) return false;
         if (size) { memcpy(bytes+used,data,size); used+=size; }
+        if (format==Detect) {
+            if (used<12) return size!=0;
+            format=!memcmp(bytes,"OggS",4) ? Ogg : !memcmp(bytes,"RIFF",4) && !memcmp(bytes+8,"WAVE",4) ? WaveHeader : Mp3;
+        }
+        if (format==Ogg) return size && ogg();
+        if (format!=Mp3) return wave();
         int offset=0;
         while (used-offset>=(size ? 8192 : 1)) {
             mp3dec_frame_info_t info{};
@@ -188,7 +297,7 @@ void fetch() {
             int n=read(fd.fd,chunk,sizeof chunk);
             if (n<=0 || !decoder.feed(chunk,n)) break;
         }
-        if (cancel.load()) kill(pid,SIGTERM);
+        if (cancel.load() || decoder.format==Decoder::Pcm) kill(pid,SIGTERM);
         ::close(pipes[0]);
         while (waitpid(pid,nullptr,0)<0 && errno==EINTR) {}
     } else ::close(pipes[0]);
@@ -200,6 +309,7 @@ void run() {
     mp3dec_init(&decoder.mp3);
     fetch();
     decoder.feed(nullptr,0);
+    if (decoder.vorbis) stb_vorbis_close(decoder.vorbis);
     done=true;
 }
 void join() {

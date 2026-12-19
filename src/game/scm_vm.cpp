@@ -6857,8 +6857,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		extras() = {m_params[0].i,m_params[1].i,m_params[2].i};
 		return 0;
-	case 0x0771: // CUSTOM_PLATE_DESIGN_FOR_NEXT_CAR (DS dummy)
-		return skipOneParam(t, false) && skipOneParam(t, false) ? 0 : 2;
+	case 0x0771: return customPlate(t,true); // CUSTOM_PLATE_DESIGN_FOR_NEXT_CAR
+
 	case 0x078A: // GET_TRAIN_CARRIAGE
 	case 0x08E6: { // SET_PLANE_UNDERCARRIAGE_UP
 		collectParams(t,2);
@@ -6945,12 +6945,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		else m_host->heliFollow(m_params[0].i,m_params[1].i,m_params[2].i,m_params[3].f);
 		return 0;
 	case 0x0674: { // CUSTOM_PLATE_FOR_NEXT_CAR
-		// DS dummy. The model can be an array reference and the label
-		// can be a length-prefixed string. Neither operand is an output.
-		const bool model = skipOneParam(t, false);
-		if (!model) return 2;
-		const bool label = skipOneParam(t, false);
-		return label ? 0 : 2;
+		// Keep the DS operand-only path. The shared desktop and console
+		// renderer consumes a pending plate when its model is spawned.
+		// A second request for a different model does not replace it.
+		// Labels can be fixed-width, length-prefixed or script variables.
+		return customPlate(t,false);
+
 	}
 	case 0x06D9: // DELETE_MISSION_TRAINS
 	case 0x06DA: // MARK_MISSION_TRAINS_AS_NO_LONGER_NEEDED
@@ -7274,6 +7274,76 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,1);
 		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(m_host ? m_host->networkStat(m_params[0].i,op==0x0B2A) : 0);
+		return 0;
+	case 0x0AF9: { // SAMP_SEND_CHAT_MESSAGE, terminated by PARAM_END
+		char format[130],line[129]={};
+		readTextLabel(t,format,sizeof format);
+		unsigned used=0;
+		bool ok=!t.faulted;
+		for (const char* p=format;ok && *p;++p) {
+			if (used==128) { ok=false; break; }
+			if (*p!='%') { line[used++]=*p; continue; }
+			if (*++p=='%') { line[used++]='%'; continue; }
+			// Construct a bounded, typed conversion. Never use a script as
+			// a printf format or dereference a number as a string pointer.
+			char spec[12]={'%'};
+			int len=1;
+			if (*p=='-' || *p=='+') spec[len++]=*p++;
+			for (int i=0;i<3 && *p>='0' && *p<='9';i++) spec[len++]=*p++;
+			if (*p=='.') {
+				spec[len++]=*p++;
+				if (*p>='0' && *p<='9') spec[len++]=*p++;
+			}
+			uint8_t type=0;
+			if (!*p || !strchr("sdiufxXc",*p) || !readBytes(t.ip,&type,1,t.codeSlot()) || !type) {
+				ok=false;
+				break;
+			}
+			spec[len]=*p;
+			int n=0;
+			if (*p=='s') {
+				char text[130];
+				readTextLabel(t,text,sizeof text);
+				n=snprintf(line+used,sizeof line-used,spec,text);
+			} else {
+				collectParams(t,1);
+				if (t.faulted) return 2;
+				const auto& value=m_params[0];
+				if (*p=='f') n=snprintf(line+used,sizeof line-used,spec,double(value.f));
+				else if (strchr("uxX",*p)) n=snprintf(line+used,sizeof line-used,spec,unsigned(value.u));
+				else n=snprintf(line+used,sizeof line-used,spec,int(value.i));
+			}
+			if (n<0 || unsigned(n)>128-used) ok=false;
+			else used+=unsigned(n);
+		}
+		// Even rejected messages must leave the next opcode aligned.
+		for (;;) {
+			uint8_t type=0;
+			if (t.faulted || !readBytes(t.ip,&type,1,t.codeSlot())) { t.faulted=true; return 2; }
+			if (type==PARAM_END) { ++t.ip; break; }
+			ok=false;
+			if (!skipOneParam(t,false)) { t.faulted=true; return 2; }
+		}
+		if (ok && used && !memchr(line,0,used) && m_host) m_host->networkChat(line);
+		return 0;
+	}
+	case 0x0AFD: // SAMP_SET_SPECIAL_ACTION
+		collectParams(t,1);
+		if (t.faulted) return 2;
+		if (m_host) m_host->setNetworkAction(m_params[0].u);
+		return 0;
+	case 0x0B62: { // SAMP_GET_PLAYER_SPECIAL_ACTION
+		collectParams(t,1);
+		if (t.faulted) return 2;
+		const int action=m_host ? m_host->networkAction(m_params[0].u) : -1;
+		storeGlobalOrLocalInt(action<0 ? 0 : action);
+		updateCompareFlag(t,action>=0);
+		return 0;
+	}
+	case 0x0AFC: // SAMP_SEND_SCM_EVENT (network car ID, type, arg1, arg2)
+		collectParams(t,4);
+		if (t.faulted) return 2;
+		if (m_host) m_host->networkTuning(m_params);
 		return 0;
 	case 0x0BCA: // SAMP_SEND_CLICK_TEXTDRAW
 		collectParams(t,1);
@@ -11476,9 +11546,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (op==0x075E) readTextLabel(t,name,sizeof name);
 		else m_prices=nullptr;
 		if (t.faulted) return 2;
-		memset(m_shopName,0,sizeof m_shopName);
-		m_shop=shopByName(name);
-		if (m_shop) memcpy(m_shopName,name,sizeof name);
+		// Online interior scripts use the same selection. Keep the original
+		// case for GET_LOADED_SHOP even though stock lookup ignores it.
+		selectShop(name);
 		return 0;
 	}
 	case 0x075F: // GET_NUMBER_OF_ITEMS_IN_SHOP
@@ -12915,6 +12985,31 @@ void Vm::orderFood(bool near, bool interact) {
 		a.lockX=a.lockY=true;
 		m_host->playAnimation(1,a);
 	}
+}
+
+int Vm::customPlate(Thread& t,bool design) {
+#ifdef ARM9
+	(void)design;
+	return skipOneParam(t,false) && skipOneParam(t,false) ? 0 : 2;
+#else
+	collectParams(t,design ? 2 : 1);
+	if (t.faulted) return 2;
+	int id=m_params[0].i;
+	char text[9]{};
+	if (!design) readTextLabel(t,text,sizeof text);
+	if (t.faulted) return 2;
+	if (auto* plate=m_rules.plates.reserve(id)) {
+		if (design) plate->design=unsigned(m_params[1].i)<3 ? m_params[1].i : -1;
+		else memcpy(plate->text,text,sizeof text);
+	}
+	return 0;
+#endif
+}
+
+void Vm::selectShop(const char* name) {
+	m_shop=shopByName(name);
+	memset(m_shopName,0,sizeof m_shopName);
+	if (m_shop) memcpy(m_shopName,name,strlen(m_shop->name));
 }
 
 } // namespace scm

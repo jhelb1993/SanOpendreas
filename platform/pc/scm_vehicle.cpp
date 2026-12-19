@@ -42,6 +42,12 @@ struct UniqueJump {
     char text[96]{};
 } jump;
 struct VehicleHost final : scm::Host {
+    unsigned syncedTrailers{};
+    void placeLinked(int h,const scm::ObjectPose& pose,int parent) override {
+        // Keep SCM towing queries intact while packet 210 owns the transform.
+        if (links[h-1].trailer && (syncedTrailers&(1u<<(h-1)))) return;
+        scm::Host::placeLinked(h,pose,parent);
+    }
     void clipCamera(scm::CameraView& view) const override {
         col::Hit hit;
         if (col::castCamera(view.target,view.eye,hit)) view.shorten(hit.t);
@@ -229,6 +235,7 @@ struct VehicleHost final : scm::Host {
             cars[i].rules|=scm::EntityRules::ProvidesCover;
             cars[i].type=type;
             cars[i].extras=pc_scm::runtime().extras().take(id);
+            cars[i].plate=pc_scm::runtime().takePlate(id);
             setCarPos(i+1,x,y,z);
             return i+1;
         }
@@ -670,8 +677,8 @@ struct VehicleHost final : scm::Host {
     bool charSwimming(int h) override { return h==1 && player::isSwimming(); }
     int swimState(int h) override { return h==1 ? player::swimState() : 0; }
     float getGroundZ(float x,float y,float z) override {
-        col::Hit hit;
-        return col::groundAt(x,y,z+.08f,-150.f,hit) ? hit.z : z;
+        float floor;
+        return pc_scm::groundZ(x,y,z,floor) ? floor : z;
     }
     bool inAir(int h) override {
         if (!doesCharExist(h) || carUsing(h) || charSwimming(h)) return false;
@@ -743,6 +750,10 @@ struct VehicleHost final : scm::Host {
     }
     const char* serverInfo(bool name,int& port) override { return mp_game::serverInfo(name,port); }
     void clickTextDraw(unsigned id) override { mp_game::clickTextDraw(id); }
+    void networkChat(const char* line) override { mp_game::networkChat(line); }
+    void setNetworkAction(unsigned action) override { mp_game::setNetworkAction(action); }
+    int networkAction(unsigned id) override { return mp_game::networkAction(id); }
+    void networkTuning(const scm::Param* args) override { mp_game::networkTuning(args); }
     void networkEdit(bool attached,const scm::Param* args) override { mp_game::networkEdit(attached,args); }
     int networkStat(int id,bool ping) override { return mp_game::playerStat(id,ping); }
     bool scoreboardVisible() override { return mp_scores_open(); }
@@ -1626,7 +1637,17 @@ void sampleStunt(bool driver) {
     stats.sample(id,id>=0 && pc_car::modelFor(c.type).bike(),mask,c.pitch,-c.roll,
                  c.speed/50.f,ms,c.x,c.y);
 }
+bool groundZ(float x,float y,float z,float& floor) {
+    col::Hit hit{};
+    if (!col::groundAt(x,y,z+.08f,-150.f,hit)) return false;
+    floor=hit.z;
+    return true;
+}
 void onlineLinks(bool entering) {
+    pc_car::host.syncedTrailers=0;
+    static char savedShop[9];
+    if (entering) memcpy(savedShop,runtime().loadedShopName(),sizeof savedShop);
+    runtime().selectShop(entering ? "" : savedShop);
     static scm::StuntStats savedStats;
     if (entering) {
         savedStats=runtime().stunts;
@@ -1657,7 +1678,8 @@ void onlineLinks(bool entering) {
     }
 }
 // Use the same hitch, drawbar, angle limits and query state as 0893/07AB/07AC.
-void towVehicles(const int* parents) {
+void towVehicles(const int* parents,unsigned synced) {
+    pc_car::host.syncedTrailers=synced;
     auto& h=pc_car::host;
     for (int i=0;i<pc_car::Capacity;i++) {
         auto& l=h.links[i];

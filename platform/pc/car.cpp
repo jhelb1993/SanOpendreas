@@ -1671,7 +1671,7 @@ extern "C" int pc_vehicle_near() { pc_car::Approach path; return nearDoor(path)>
 extern "C" int pc_vehicle_busy() { return pc_car::current().stage!=pc_car::Stage::Free; }
 
 extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_t held,float turn,float look,float dt) {
-    if (mp_spectating()) return;
+    if (mp_spectating() || mp_pending_ground()) return;
     if (mp_dead()) {
         if (input->jump && !mp_typing() && !mp_modal()) mp_choose_class();
         return;
@@ -1691,7 +1691,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             filtered.jump=filtered.sprint=0;
         }
         input=&filtered;
-    } else if (mp_playing() && mp_game::localSkin() &&
+    } else if (mp_playing() &&
         (mp_game::specialAction()==24 || mp_game::specialAction()==25)) {
         filtered=*input;
         filtered.sprint=filtered.jump=filtered.attack=filtered.aim=0;

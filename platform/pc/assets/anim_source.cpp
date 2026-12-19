@@ -25,6 +25,8 @@ static gamefiles s_game;
 static bool s_rootReady;
 static img_entry* s_index;
 static size_t s_indexCount;
+static img_entry s_samp;
+static bool s_sampChecked;
 
 static bool same(const char* a, const char* b) {
 	while (*a && *b) {
@@ -176,10 +178,9 @@ Reader* openFile(const char* path, Directory& out) {
 	       parsed(bytes, length, out) : nullptr;
 }
 
-static bool loadIndex() {
-	if (s_index) return true;
+static bool loadIndex(const char* archive,img_entry*& index,size_t& count) {
 	char path[PATH_MAX];
-	if (!gamefiles_resolve(&s_game, "anim/anim.img", path)) return false;
+	if (!gamefiles_resolve(&s_game, archive, path)) return false;
 	FILE* file = fopen(path, "rb");
 	if (!file) return false;
 	uint8_t header[8];
@@ -191,7 +192,7 @@ static bool loadIndex() {
 	if (ok) {
 		memcpy(bytes, header, sizeof header);
 		ok = fread(bytes + sizeof header, 1, length - sizeof header, file) == length - sizeof header &&
-		     img_parse_index(bytes, length, &s_index, &s_indexCount);
+		     img_parse_index(bytes, length, &index, &count);
 	}
 	free(bytes);
 	fclose(file);
@@ -199,13 +200,29 @@ static bool loadIndex() {
 }
 
 Reader* openArchive(const char* name, Directory& out) {
-	if (!s_rootReady || !name || !loadIndex()) return nullptr;
-	const img_entry* entry = nullptr;
-	for (size_t i = 0; i < s_indexCount; i++)
-		if (same(s_index[i].name, name)) { entry = &s_index[i]; break; }
-	if (!entry || entry->offset > LONG_MAX) return nullptr;
+	if (!s_rootReady || !name) return nullptr;
+	const bool samp=same(name,"samp.ifp");
+	const char* archive=samp ? "SAMP/SAMP.img" : "anim/anim.img";
+	// Keep only the animation entry from the much larger multiplayer index.
+	if (samp && !s_sampChecked) {
+		s_sampChecked=true;
+		img_entry* entries=nullptr;
+		size_t count=0;
+		if (loadIndex(archive,entries,count)) {
+			for (size_t i=0;i<count;i++) if (same(entries[i].name,name)) {
+				s_samp=entries[i];
+				break;
+			}
+			img_free(entries);
+		}
+	}
+	if (!samp && !s_index && !loadIndex(archive,s_index,s_indexCount)) return nullptr;
+	const img_entry* entry=samp ? &s_samp : nullptr;
+	if (!samp) for (size_t i=0;i<s_indexCount;i++)
+		if (same(s_index[i].name,name)) { entry=&s_index[i]; break; }
+	if (!entry || !entry->size || entry->offset>LONG_MAX) return nullptr;
 	char path[PATH_MAX];
-	if (!gamefiles_resolve(&s_game, "anim/anim.img", path)) return nullptr;
+	if (!gamefiles_resolve(&s_game, archive, path)) return nullptr;
 	FILE* file = fopen(path, "rb");
 	if (!file) return nullptr;
 	uint8_t* bytes = (uint8_t*)malloc(entry->size);
@@ -291,5 +308,7 @@ bool read(Reader* reader, uint32_t index, void* dst, uint32_t bytes) {
 extern "C" void pc_anim_set_root(const char* path) {
 	using namespace anim_source;
 	if (s_index) { img_free(s_index); s_index = nullptr; s_indexCount = 0; }
+	s_samp={};
+	s_sampChecked=false;
 	s_rootReady = gamefiles_init(&s_game, path) != 0;
 }

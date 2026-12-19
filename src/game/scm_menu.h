@@ -63,13 +63,19 @@ struct ScriptMenu {
 		for (int i=0; i<count; ++i) if (columns[i].cells[row].key[0]) return true;
 		return false;
 	}
-	void move(int delta) {
+	// Shared with SA:MP menus, whose labels are literal strings instead of GXT keys.
+	template<class Enabled>
+	static int nextRow(int selected,int delta,int span,Enabled enabled) {
 		int row=selected;
-		for (int i=0; i<size(); ++i) {
-			const int span=grid && (delta==Across || delta==-Across) ? 128 : size();
+		for (int i=0; i<span; ++i) {
 			row=(row+span+delta)%span;
-			if (enabled(row)) { selected=row; return; }
+			if (enabled(row)) return row;
 		}
+		return selected;
+	}
+	void move(int delta) {
+		const int span=grid && (delta==Across || delta==-Across) ? 128 : size();
+		selected=nextRow(selected,delta,span,[this](int row){ return enabled(row); });
 	}
 	void refresh() {
 		if (!enabled(selected)) { selected=-1; move(1); }

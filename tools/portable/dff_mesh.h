@@ -55,10 +55,14 @@ typedef struct {
 typedef struct {
     unsigned count;
     float lower[3],upper[3];
+    float bound_center[3],bound_radius;
     struct { float x,y,z,r; } spheres[32];
 } dff_body;
 
 int dff_parse_body(const uint8_t *bytes, size_t length, dff_body *body);
+// Server files have tighter limits before allocation than local archives.
+int dff_parse_server_model(const uint8_t *bytes, size_t length, dff_model *model,
+                           uint32_t triangles, uint32_t vertices);
 int dff_parse_model(const uint8_t *bytes, size_t length, dff_model *model);
 void dff_free_model(dff_model *model);
 

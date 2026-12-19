@@ -603,7 +603,8 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
     const bool landing=grounded && wasAirborne && impactSpeed>3;
     const bool follow=(previous==PC_LAND || previous==PC_PLANT) && pc_actor_phase()<1.f;
     const int land=landing ? (p.speed>3 ? PC_LAND : PC_PLANT) : follow ? previous : -1;
-    const int duck=p.speed>.1f ? (move.gunForward<0 ? PC_DUCK_BACK : PC_DUCK_FWD) : PC_DUCK;
+    const int duck=p.speed<=.1f ? PC_DUCK : move.gunForward<0 ? PC_DUCK_BACK :
+        mp_playing() && input.walk && !gunMove ? PC_SNEAK : PC_DUCK_FWD;
     const float side=-sinf(move.travelOffset),forward=cosf(move.travelOffset);
     const int strafe=fabsf(side)>fabsf(forward) ? (side>0 ? PC_GUN_RIGHT : PC_GUN_LEFT) :
                      forward<0 ? PC_GUN_BACK : PC_GUN_FWD;

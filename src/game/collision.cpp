@@ -833,8 +833,10 @@ static void gather(float x, float y, float z) {
 	static_assert(offsetof(Model, bmin) == 0 && offsetof(Model, bmax) == 6 &&
 	              offsetof(Box, min) == 0 && offsetof(Box, max) == 6);
 	const int32_t focusQ4[] = {p[0], p[1], p[2], streamRange * 16};
-#endif
 	const int ns = world::sectors(s_sv, WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity);
+#else
+	const int ns = world::sectorsAt(s_sv, WORLD_SECTOR_SLOTS + scm::ObjectPool::Capacity, x, y);
+#endif
 	for (int si = 0; si < ns; si++) {
 		const world::SectorView& sv = s_sv[si];
 		const int32_t dx = sv.c[0] - p[0], dy = sv.c[1] - p[1];

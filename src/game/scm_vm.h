@@ -336,6 +336,10 @@ struct Host {
 #ifndef ARM9
 	virtual const char* serverInfo(bool,int& port) { port=0; return ""; }
 	virtual void clickTextDraw(unsigned) {}
+	virtual void networkChat(const char*) {}
+	virtual void setNetworkAction(unsigned) {}
+	virtual int networkAction(unsigned) { return -1; }
+	virtual void networkTuning(const Param*) {}
 	virtual void networkEdit(bool,const Param*) {}
 	virtual int networkStat(int, bool) { return 0; }
 	virtual bool scoreboardVisible() { return false; }
@@ -1257,6 +1261,9 @@ public:
 	void setRandomTrains(bool enabled) { m_rules.randomTrains = enabled; }
 	Roadblocks& roadblocks() { return m_rules.roadblocks; }
 	CarExtras& extras() { return m_rules.extras; }
+#ifndef ARM9
+	Plate takePlate(int model) { return m_rules.plates.take(model); }
+#endif
 	Presentation& presentation() { return m_rules.presentation; }
 	bool gangCasualty(int gang,float x,float y,float z);
 	void enableGangWars(bool on) {
@@ -1370,6 +1377,9 @@ public:
 	void conversationActorRemoved(int actor);
 	const ScriptMenu* panel(int slot) const { return unsigned(slot)<2 ? m_panels[slot] : nullptr; }
 	const ScriptMenu* activePanel() const;
+	void selectShop(const char* name);
+	const Shop* loadedShop() const { return m_shop; }
+	const char* loadedShopName() const { return m_shopName; }
 	static const Shop* shopByName(const char* name);
 	static const ShopItem* stockAt(const Shop* shop,unsigned index);
 	static int workshopParts(int branch,int model,const ShopItem** out,int capacity);
@@ -1854,6 +1864,7 @@ private:
 	const Shop* barberShop() const;
 	const ShopItem* haircutItem(bool fade) const;
 	uint32_t m_barberDeadline=0;
+	int customPlate(Thread& t,bool design);
 	void initClothes();
 	int fitUpgrade(int car, int model);
 	const Shop* m_shop = nullptr;

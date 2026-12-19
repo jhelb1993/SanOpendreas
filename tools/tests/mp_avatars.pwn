@@ -37,6 +37,8 @@ new TestActions[][][] = {
     {"310  Sheriff", "/skin 310"},
     {"311  Deputy", "/skin 311"},
     {"Sober up", "/sober"},
+    {"Sit down", "/sit"},
+    {"Urinate", "/urinate"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -98,6 +100,8 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     else if (!strcmp(cmdtext,"/hands")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_HANDSUP);
     else if (!strcmp(cmdtext,"/phone")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_USECELLPHONE);
     else if (!strcmp(cmdtext,"/hangup")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_STOPUSECELLPHONE);
+    else if (!strcmp(cmdtext,"/sit")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_SITTING);
+    else if (!strcmp(cmdtext,"/urinate")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_PISSING);
     else if (!strcmp(cmdtext,"/beer")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_DRINK_BEER);
     else if (!strcmp(cmdtext,"/wine")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_DRINK_WINE);
     else if (!strcmp(cmdtext,"/sprunk")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_DRINK_SPRUNK);

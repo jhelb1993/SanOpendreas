@@ -1,0 +1,90 @@
+"""Linux loopback regression. Run from the repository root with the open.mp server directory."""
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+server = Path(sys.argv[1]).resolve()
+compiler = server / "qawno"
+port = 18317
+host = "127.0.0.1"
+
+
+def run(root, broken):
+    models = root / "models"
+    for sub in ("models", "gamemodes", "filterscripts", "scriptfiles", "sanopendreas"):
+        (root / sub).mkdir(parents=True)
+    (root / "components").symlink_to(server / "components", target_is_directory=True)
+    (root / "config.json").write_text(json.dumps({
+        "announce": False, "network": {"bind": host, "port": port},
+        "artwork": {"enable": True, "port": port, "web_server_bind": host},
+        "pawn": {"main_scripts": ["test 1"], "side_scripts": []},
+        "rcon": {"enable": False},
+    }))
+    names = {"swat.dff", "swat.txd", "trafficcone.dff", "dyncones.txd"}
+    with open("game/models/gta3.img", "rb") as archive:
+        magic, count = struct.unpack("<4sI", archive.read(8))
+        assert magic == b"VER2"
+        for offset, blocks, _, entry in struct.iter_unpack("<IHH24s", archive.read(32 * count)):
+            name = entry.split(b"\0")[0].decode("latin1").lower()
+            if name in names:
+                archive.seek(offset * 2048)
+                (models / name).write_bytes(archive.read(blocks * 2048))
+                names.remove(name)
+    assert not names, names
+    if broken:
+        (models / "swat.dff").write_bytes(b"bad mesh")
+        (models / "dyncones.txd").write_bytes(b"bad texture")
+    (models / "artconfig.txt").write_text(
+        'AddCharModel(7, 20001, "swat.dff", "swat.txd");\n'
+        'AddSimpleModel(-1, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n')
+    (root / "gamemodes/test.pwn").write_text('''#include <open.mp>
+main() {}
+public OnGameModeInit() {
+    CreateObject(-1000,2496.0,-1663.5,12.8,0.0,0.0,0.0);
+    AddPlayerClass(20001,2495.0,-1663.5,13.25,0.0);
+    return 1;
+}
+public OnPlayerFinishedDownloading(playerid,virtualworld) {
+    printf("Models confirmed %d world %d", playerid, virtualworld);
+    return 1;
+}
+''')
+    subprocess.run([compiler / "pawncc", "test.pwn", f"-i{compiler}/include", "-otest.amx"],
+                   cwd=root / "gamemodes", env=dict(os.environ, LD_LIBRARY_PATH=str(compiler)), check=True)
+    (root / "sanopendreas/multiplayer.cfg").write_text(f"{host} {port} LocalDrive\n")
+    with subprocess.Popen([server / "omp-server"], cwd=root) as proc:
+        try:
+            time.sleep(1)
+            assert proc.poll() is None
+            env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root), SDL_VIDEODRIVER="offscreen",
+                       SDL_AUDIODRIVER="dummy", PC_TEST_DRIVE="1", PC_TEST_FRONTEND="1", PC_TEST_JOIN="1",
+                       PC_TEST_MP_DL="1", PC_TEST_DL_FIXTURE="broken" if broken else "valid")
+            subprocess.run(["build/linux/pc_walk_test", "game", root / "view"], env=env, check=True, timeout=90)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    assert "Models confirmed 0 world 0" in (root / "log.txt").read_text()
+    # Count red pixels in the cone region of the fixed 640x360 spawn view.
+    image = (root / "view-joined.ppm").read_bytes().split(b"\n", 3)[3]
+    assert len(image) == 640 * 360 * 3
+    reds = 0
+    for y in range(175, 260):
+        for x in range(345, 415):
+            i = (y * 640 + x) * 3
+            r, g, b = image[i:i + 3]
+            reds += r > 140 and g < 75 and b < 75
+    assert (reds > 100) == (not broken), reds
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    for broken in (False, True):
+        run(Path(tmp) / str(broken), broken)
+print("0.3.DL skin, textured object and malformed-file fallback OK")

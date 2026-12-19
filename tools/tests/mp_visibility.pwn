@@ -32,6 +32,7 @@ new TestActions[][][] = {
     {"Knife attacker", "/blade"}, {"Knife target", "/victim"}, {"Audio tests  >", "/sounds"}, {"Close", "/"}
 };
 #define TEST_AUDIO_MENU
+#define TEST_LEGACY_MENU
 #include "mp_test_menu.inc"
 #define VISIBILITY_MENU
 #include "mp_pickups.pwn"
@@ -73,9 +74,37 @@ stock RemoveStreamTest() {
     for (new i=0;i<sizeof streamCrates;i++) if (streamCrates[i]!=INVALID_OBJECT_ID) DestroyObject(streamCrates[i]);
     streamOwner=INVALID_PLAYER_ID;
 }
+new Menu:shopMenu,Menu:confirmMenu;
+public OnPlayerSelectedMenuRow(playerid,row) {
+    new Menu:current=GetPlayerMenu(playerid);
+    printf("Legacy menu %d selected row %d",_:current,row);
+    HideMenuForPlayer(current,playerid);
+    if (current==shopMenu && row==2) ShowMenuForPlayer(confirmMenu,playerid);
+    else if (current==confirmMenu && row==0) ShowMenuForPlayer(shopMenu,playerid);
+    else SendClientMessage(playerid,0x74E8C4FF,"Menu selection received.");
+    return 1;
+}
+public OnPlayerExitedMenu(playerid) {
+    printf("Legacy menu exit %d",playerid);
+    SendClientMessage(playerid,0x74E8C4FF,"Menu exit received.");
+    return 1;
+}
 main() {}
 public OnGameModeInit() {
     CreateTestMenu();
+    shopMenu=CreateMenu("Garage",2,160.0,112.0,200.0,120.0);
+    SetMenuColumnHeader(shopMenu,0,"Service");
+    SetMenuColumnHeader(shopMenu,1,"Status");
+    AddMenuItem(shopMenu,0,"Repair");
+    AddMenuItem(shopMenu,1,"Available");
+    AddMenuItem(shopMenu,0,"Nitro");
+    AddMenuItem(shopMenu,1,"Locked");
+    DisableMenuRow(shopMenu,1);
+    AddMenuItem(shopMenu,0,"More options");
+    AddMenuItem(shopMenu,1,">");
+    confirmMenu=CreateMenu("Options",1,220.0,112.0,200.0);
+    AddMenuItem(confirmMenu,0,"Back to garage");
+    AddMenuItem(confirmMenu,0,"Finish test");
     for (new i=0;i<4;i++) {
         new Text:b=TextDrawCreate(224.0,125.0+i*40.0,"~g~Grove ~w~Street");
         letters[i]=b;
@@ -135,6 +164,14 @@ public OnPlayerDisconnect(playerid,reason) {
 public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {
     if (dialogid==815) {
         static const cues[]={1062,1068,1076,1097,1142,1181,1183,1185,1187,0,1031,1150,1159,1163};
+        if (response && listitem==sizeof cues+1) {
+            PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/radio.ogg");
+            return 1;
+        }
+        if (response && listitem==sizeof cues) {
+            PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/radio.wav");
+            return 1;
+        }
         if (!response || listitem<0 || listitem>=sizeof cues) return 1;
         if (cues[listitem]) PlayerPlaySound(playerid,cues[listitem]);
         else for (new i=0;i<9;i++) PlayerPlaySound(playerid,cues[i]+1);
@@ -252,9 +289,14 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         return 1;
     }
     if (TestMenu(playerid,cmdtext)) return 1;
+    if (!strcmp(cmdtext,"/menus")) {
+        if (TestActive(playerid)) TestClose(playerid);
+        ShowMenuForPlayer(shopMenu,playerid);
+        return 1;
+    }
     if (!strcmp(cmdtext,"/sounds")) {
         if (TestActive(playerid)) TestClose(playerid);
-        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall","Select","Back");
+        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall\nPCM WAV stream\nOgg Vorbis stream","Select","Back");
         return 1;
     }
     if (!strcmp(cmdtext,"/letters")) {

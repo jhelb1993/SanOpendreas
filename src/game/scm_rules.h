@@ -172,6 +172,30 @@ struct CarGenerator {
 	bool forceSpawn, owned, parkingLot;
 };
 
+#ifndef ARM9
+struct Plate {
+	char text[9]{};
+	int design=-1;
+};
+struct PlateRequests {
+	struct Entry { int model{}; Plate plate{}; } entries[16]{};
+	Plate* reserve(int id) {
+		if (id<400 || id>611) return nullptr;
+		for (auto& e:entries) if (e.model==id) return &e.plate;
+		for (auto& e:entries) if (!e.model) { e.model=id; return &e.plate; }
+		return nullptr;
+	}
+	Plate take(int id) {
+		for (auto& e:entries) if (e.model && e.model==id) {
+			auto plate=e.plate;
+			e={};
+			return plate;
+		}
+		return {};
+	}
+};
+#endif
+
 struct CarExtras {
 	int model;
 	int first, second;
@@ -505,6 +529,9 @@ struct WorldRules {
 	bool canPause() const { return !scriptWidescreen || pauseInWidescreen; }
 	bool copsOnBikes = true, stayOnBike = false;
 	Roadblocks roadblocks{};
+#ifndef ARM9
+	PlateRequests plates{};
+#endif
 	CarExtras extras{};
 	PathRequest pathRequest{};
 	float railResistance = 1.f;

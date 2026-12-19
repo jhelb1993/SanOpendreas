@@ -189,8 +189,11 @@ namespace world {
 int numModels() { return source ? int(source->model_count) : 0; }
 const Stats& stats() { return ::stats; }
 int sectors(SectorView* out,int capacity) {
+    return sectorsAt(out,capacity,player::g.x,player::g.y);
+}
+int sectorsAt(SectorView* out,int capacity,float focusX,float focusY) {
 	int count=mp_game::objectSector(out,capacity);
-	const int cx=cell(player::g.x),cy=cell(player::g.y);
+	const int cx=cell(focusX),cy=cell(focusY);
 	for (int y=cy-5;y<=cy+5;++y) for (int x=cx-5;x<=cx+5;++x) {
 		if (unsigned(x)>=Grid || unsigned(y)>=Grid || count>=capacity) continue;
 		const auto& b=buckets[y*Grid+x];

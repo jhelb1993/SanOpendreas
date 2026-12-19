@@ -1,11 +1,14 @@
 #pragma once
 #include "client.h"
+#include "download.h"
 #include "scene.h"
 #include "../game/scm_inventory.h"
+#include "../game/scm_menu.h"
 
 namespace mp {
 enum class Phase {
     Idle,
+    Retry,
     Opening,
     Connecting,
     Authenticating,
@@ -40,6 +43,9 @@ struct Vehicle {
     bool tuningDirty{},remoteBoost{},remoteBrake{},deathReported{};
     float velocity[3]{};
     unsigned trailer{};
+    uint32_t thrustOrTrainSpeed{};
+    int16_t steering{};
+    bool landingGear{};
     uint32_t sentMotion{};
     float angular[3]{};
     bool loose{},receivedMotion{};
@@ -50,6 +56,8 @@ struct Vehicle {
     bool damageDirty{},healthDirty{},paramsDirty{},siren{},sirenCapable{},sirenDirty{},spawned{};
     int8_t engine=-1,lights=-1,alarm=-1,locked=-1;
     bool objective{};
+    uint8_t interior{};
+    char plate[17]{};
     uint8_t openWindows{};
     int8_t hinges[6]={-1,-1,-1,-1,-1,-1};
     static unsigned capacity(unsigned model);
@@ -82,6 +90,8 @@ struct MapIcon {
     unsigned style{};
 };
 struct Remote {
+    bool inModShop{};
+    unsigned shopInterior{};
     uint8_t team=255;
     uint8_t fightingStyle=4;
     struct Bubble {
@@ -92,7 +102,8 @@ struct Remote {
     } bubble;
     Surf surf{};
     Action action{};
-    unsigned car{},seat{},animation{};
+    unsigned car{},seat{};
+    uint16_t animation{},animationFlags{};
     struct DoorTask {
         unsigned vehicle{},seat{};
         uint32_t start{};
@@ -114,8 +125,13 @@ struct Remote {
     int health=100, armour=0, weapon=0;
     float speed{};
     uint16_t serial{};
-    bool synced{}, aiming{}, fired{};
+    bool synced{}, aiming{}, fired{}, cuffed{};
     uint32_t aimTime{},shotTime{};
+    uint16_t aimSerial{},blendMs=50;
+    uint32_t reloadStart{};
+    bool aimSeen{};
+    uint8_t cameraMode{},weaponState{},zoom{},aspect{};
+    float aimZ{};
     float aimHeading{};
     uint16_t lastBullet{};
     bool shotSeen{};
@@ -125,8 +141,8 @@ struct Remote {
 };
 class Session {
     Transport &io;
-    Deferred<Remote,32> waitingPeers;
-    Deferred<Vehicle,32> waitingCars;
+    Deferred<Remote,200-entity_limits::Players> waitingPeers;
+    Deferred<Vehicle,700-entity_limits::Vehicles> waitingCars;
     Remote* incomingPeer(unsigned player);
     Vehicle* incomingCar(unsigned number);
     Config config;
@@ -162,7 +178,12 @@ class Session {
     uint8_t retry[256]{};
     uint16_t seen[128]{};
     bool received[128]{};
-    void fail(const char *);
+    void fail(const char *,bool transient=false);
+    void resetGame();
+    bool retryable{};
+    uint32_t retryStart{};
+    uint8_t seenUnknown[2][32]{};
+    void unsupported(bool rpc,unsigned code,unsigned bytes);
     void openRequest();
     bool wire(const uint8_t *, unsigned);
     void message(const uint8_t *, unsigned, bool reliable = true);
@@ -197,7 +218,9 @@ class Session {
         return skill==0 ? 1 : skill==4 ? 2 : skill==6 ? 4 : 0;
     }
     void chatLine(const char* name,const uint8_t* text,unsigned size,unsigned color);
-    char queued[129]{};
+    char queued[4][129]{};
+    unsigned queuedCount{},streamTick{};
+    Vehicle* activateVehicle(unsigned number);
 
     void motionSync(const uint8_t*,unsigned,uint16_t);
     void carSync(const uint8_t*,unsigned,uint16_t);
@@ -214,12 +237,26 @@ class Session {
         unsigned bit=type==32 ? twinBit(6) : type>=22 && type<=28 ? twinBit(type-22) : 0;
         return who<1000 && bit && !(singleOnly[who]&bit);
     }
+    void prioritize(const Spawn& eye,const Surf& support={});
     Remote* findRemote(unsigned player);
     MapIcon icons[100];
     struct GameText {
         uint32_t start{},duration{};
         char text[1025]{};
     } banners[7];
+    struct Traffic {
+        uint32_t sent{},received{},bytesOut{},bytesIn{};
+    } traffic;
+    struct ServerStats {
+        unsigned sent{},received{},resends{},invalid{},duplicates{};
+        uint32_t time{};
+        bool valid{};
+    } serverStats;
+    struct Report {
+        unsigned suspect{},model{},colour{},crime{};
+        float x{},y{},z{};
+    } reports[4];
+    unsigned reportCount{};
     struct SoundCue {
         unsigned event{};
         float x{},y{},z{};
@@ -257,8 +294,24 @@ class Session {
         bool los{};
         char text[1025]{};
     } text3d[128];
+    Downloads downloads;
+    bool readModel(const Downloads::Model& m,unsigned kind,uint8_t* out) const {
+        return downloads.read(config,m,kind,out);
+    }
     explicit Session(Transport &socket) : io(socket) {}
     unsigned dialogRevision{};
+    struct Menu {
+        static constexpr int Rows=scm::ScriptMenu::Rows;
+        char title[33]{},header[2][33]{},cell[2][Rows][33]{};
+        float x{},y{},width[2]{};
+        uint16_t selectable{};
+        uint8_t columns{},rows{};
+        bool enabled(int row) const { return unsigned(row)<rows && (selectable&(1u<<row)); }
+        bool decode(const uint8_t*,unsigned);
+    } menus[128];
+    int menuId=-1,menuRow=-1;
+    const Menu* menu() const { return menuId>=0 ? &menus[menuId] : nullptr; }
+    void moveMenu(int delta);
     struct Dialog {
         int id=-1,style{},row{},rows{};
         char title[256]{},yes[256]{},no[256]{},body[4097]{};
@@ -276,17 +329,25 @@ class Session {
         bool image() const { return style==4 || style==5; }
         bool selectable{};
         char text[801]{};
-    } labels[96];
+    };
+    static constexpr int MaxLabels=2048+256;
+    Pages<Label,MaxLabels,96,mem::TAG_HUD> labels;
     struct Marker {
         int id=-1,model{},type{};
         float x{},y{},z{},radius{},nextX{},nextY{},nextZ{};
         bool inside{};
+        int droppedBy=-1;
     } checkpoints[2],pickups[128];
     bool selecting{};
     int focus=-1;
     unsigned highlight{};
     void navigate(int delta);
     void respond(bool accept,const char* text);
+    struct CashDrop {
+        float x{},y{},z{};
+        unsigned amount{},start{},interior{};
+    } cashDrops[32]{};
+    unsigned sendInterval(bool vehicle) const;
     void collect(float x,float y,float z,bool driving);
     bool interfaceRpc(unsigned code,const uint8_t*,unsigned);
     struct Projectile {
@@ -310,7 +371,8 @@ class Session {
     void spectatorSync(const Spawn& eye,unsigned keys=0);
     Phase phase = Phase::Idle;
     const char *error = "";
-    Spawn spawn{};
+    Spawn spawn{},footPose{};
+    bool footPoseValid{},footDuck{};
     // OnPlayerRequestClass can stage the preview away from the actual spawn.
     struct ClassView {
         Spawn actor{},eye{},target{};
@@ -320,7 +382,7 @@ class Session {
             void sample(Spawn& p,uint32_t now);
         } positionTrack,lookTrack;
         int object=-1;
-        bool position{},heading{},camera{},look{};
+        bool position{},heading{},camera{},look{},findZ{};
     } preview;
     unsigned index{}, classes{}, id{};
     static constexpr int MaxCars=entity_limits::Vehicles;
@@ -331,6 +393,18 @@ class Session {
     uint8_t team=255,spawnTeam=255;
     bool teammate(unsigned player) const;
     bool protectedVehicle(unsigned number,unsigned attacker) const;
+    struct InitSettings {
+        bool zones=true, interiorWeapons=true, localChat{}, noEntrances{}, lan{}, instagib{};
+        float chatRadius{};
+        unsigned deathDrop{}, footMs=50, carMs=50, aimMs=50, multiplier=1, lagComp=1;
+        uint8_t models[212]{};
+    } settings;
+    struct PassengerShop {
+        unsigned car{},driver{};
+        uint8_t previousArea{},previousCarArea{},area{};
+    } passengerShop;
+    void leavePassengerShop();
+    bool tuning(unsigned car,unsigned event,unsigned a,unsigned b=0);
     void reportVehicleDeath(unsigned number);
     struct Velocity {
         float x{},y{},z{};
@@ -399,8 +473,20 @@ class Session {
     void cameraTarget(unsigned kind,unsigned number);
     void requestScores();
     void clickPlayer(unsigned who);
+    void clickMap(float x,float y,float z);
+    bool visibleCar(const Vehicle& v) const { return v.id && (v.interior==world.interior || v.id==riding); }
+    char shopName[33]{};
+    bool shopChanged{},findZ{};
+    uint32_t findStarted{};
     void aim(bool aiming,bool firing,const float* eye,float yaw,float pitch,int clip,bool reload);
     void shoot(int target,int weapon,const float* origin,const float* hit,unsigned car=0);
+    // RPC 103 type 2 needs a live local entity.
+    bool (*physicalFlags)(uint32_t& flags)=nullptr;
+    // Resolve a target against the live rendered vehicle or occupant.
+    bool (*targetFrame)(unsigned number,bool car,Spawn& out)=nullptr;
+    unsigned (*posePart)(int player,const float* local)=nullptr;
+    float damageRemainder{};
+    unsigned bodyPart(int player,const float* local,bool crouched) const;
     void (*applyHit)(int& hp,int& shield,int amount)=nullptr;
     bool moved{}, turned{};
     struct Line {
@@ -434,6 +520,12 @@ class Session {
     char serverName[65]{};
     void join(const Config &, uint32_t, const char* password="");
     void update(uint32_t);
+    // Only the frontend retries. Offline tests and tools can use update alone.
+    void service(uint32_t,const char* password);
+    unsigned retries{},gameRevision{},unknownRpcs{},unknownPackets{};
+    bool restarting{};
+    uint32_t serverTime(uint32_t local) const { return local+clockOffset; }
+    uint32_t clockOffset{};
     void onFoot(float x, float y, float z, float angle, float speed,unsigned animation=0,float travelOffset=0,Surf surf={},float climbRate=0,
                 GaitKey gait=GaitKey::None);
     void datagram(const uint8_t *, unsigned);

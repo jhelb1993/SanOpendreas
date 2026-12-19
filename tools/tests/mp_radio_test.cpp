@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdio>
 
-int main() {
-    constexpr auto url="http://127.0.0.1:17932/radio.mp3";
+int main(int argc,char** argv) {
+    char url[80];
+    const char* port=argc>1 ? argv[1] : "17932";
+    snprintf(url,sizeof url,"http://127.0.0.1:%s/radio.mp3",port);
     const float eye[3]{},right[]={1,0,0};
     auto check=[&](float x,bool spatial,bool audibleLeft,bool audibleRight) {
         pc_stream::request(url,spatial,x,0,0,10);
@@ -32,8 +34,24 @@ int main() {
     check(5,true,false,true);
     check(-5,true,true,false);
     check(11,true,false,false);
+    snprintf(url,sizeof url,"http://127.0.0.1:%s/radio.ogg",port);
+    check(0,false,true,true);
+    check(-5,true,true,false);
+    snprintf(url,sizeof url,"http://127.0.0.1:%s/radio.wav",port);
+    check(0,false,true,true);
+    check(5,true,false,true);
+    snprintf(url,sizeof url,"http://127.0.0.1:%s/mono.wav",port);
+    check(0,false,true,true);
     pc_stream::volume(0);
     check(0,false,false,false);
+    snprintf(url,sizeof url,"http://127.0.0.1:%s/bad.wav",port);
+    pc_stream::request(url,false,0,0,0,10);
+    bool rejected=false;
+    for (int t=0;t<1500 && !rejected;t++) {
+        rejected=pc_stream::update(eye,right);
+        SDL_Delay(2);
+    }
+    assert(rejected);
     pc_stream::stop();
     float silence[128]{};
     pc_stream::mix(silence,64);

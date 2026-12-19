@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <new>
 #include "platform/pc/preview.h"
 #include "mem/mem.h"
@@ -109,12 +110,14 @@ struct Rotation {
 struct Canvas {
     uint8_t rgba[Side*Side][4];
     float depth[Side*Side];
-    static constexpr float focal=Side*1.5f;
+    static constexpr float focal=Side; // RwCamera view window (0.5, 0.5)
     float left=1e30f,right=-1e30f,top=1e30f,bottom=-1e30f,nearY=1e30f,farY=-1e30f;
     float cx,cy,cz,distance;
+    unsigned model;
+    dff_body bounds{};
     bool vehicle;
     Rotation rx,ry,rz;
-    explicit Canvas(const Label& l):vehicle(l.model>=400 && l.model<=611),
+    explicit Canvas(const Label& l):model(l.model),vehicle(l.model>=400 && l.model<=611),
         rx(l.rotation[0]),ry(l.rotation[1]),rz(vehicle ? -l.rotation[2] : l.rotation[2]) {}
     void project(Vertex& out,int pass,float x,float y,float z,float u,float v) {
         if (!pass) {
@@ -125,18 +128,66 @@ struct Canvas {
         }
         x-=cx; y-=cy; z-=cz;
         rx.apply(y,z); ry.apply(z,x); rz.apply(x,y);
-        float depthZ=fmaxf(distance*.05f,distance-y);
-        out={Side*.5f+x*focal/depthZ,Side*.5f-z*focal/depthZ,depthZ,u,v};
+        out={x,-z,distance-y,u,v};
     }
     void begin(float zoom) {
         memset(rgba,0,sizeof rgba);
         for (float& d:depth) d=1e30f;
         // Fit the unrotated model once so turning it doesn't change camera distance.
         cx=(left+right)*.5f; cy=(nearY+farY)*.5f; cz=(top+bottom)*.5f;
-        float extent=fmaxf(.001f,fmaxf(farY-nearY,fmaxf(right-left,bottom-top)));
-        distance=extent*(vehicle ? 1.93f : 1.83f)*fmaxf(.1f,zoom);
+        // CSnapShotHelper uses the collision sphere. Packed meshes have
+        // no COL header, so bound the mesh by its unrotated box diagonal.
+        float radius=.5f*hypotf(hypotf(right-left,farY-nearY),bottom-top);
+        if (bounds.bound_radius>0) {
+            radius=bounds.bound_radius;
+            // Vehicle snapshots rotate about the chassis origin.
+            cx=vehicle ? 0 : bounds.bound_center[0];
+            cy=vehicle ? 0 : bounds.bound_center[1];
+            cz=vehicle ? 0 : bounds.bound_center[2];
+        }
+        if (radius<=.1f) radius=1;
+        if (model<=311) {
+            distance=fminf(20,2.25f*zoom);
+            if (distance<.5f) distance=1;
+            cz-=model==162 ? .15f : .05f;
+        } else if (vehicle) {
+            distance=fminf(30,(1+2*radius)*zoom);
+            if (distance<.5f) distance=1;
+            switch (model) {
+            case 430: case 446: case 452: case 453: case 454:
+            case 472: case 473: case 484: case 493: case 595:
+                distance=5.5f+2.5f*radius;
+            }
+        } else {
+            if (radius>100) radius=10;
+            distance=fminf(50,(.1f+2.25f*radius)*zoom);
+            if (distance<.5f) distance=2;
+        }
     }
     void triangle(Vertex a,Vertex b,Vertex c,const uint8_t* color,const Image& tex) {
+        // Clip in camera space before perspective division. Clamping depth
+        // stretched triangles behind the camera across zoomed previews.
+        const float plane=.01f;
+        Vertex poly[4];
+        int n=0;
+        Vertex prev=c;
+        for (Vertex v:{a,b,c}) {
+            if ((v.z>=plane)!=(prev.z>=plane)) {
+                float t=(plane-prev.z)/(v.z-prev.z);
+                poly[n++]={prev.x+t*(v.x-prev.x),prev.y+t*(v.y-prev.y),plane,
+                           prev.u+t*(v.u-prev.u),prev.v+t*(v.v-prev.v)};
+            }
+            if (v.z>=plane) poly[n++]=v;
+            prev=v;
+        }
+        for (int i=0;i<n;i++) {
+            auto& v=poly[i];
+            v.x=Side*.5f+v.x*focal/v.z;
+            v.y=Side*.5f+v.y*focal/v.z;
+        }
+        for (int i=2;i<n;i++) raster(poly[0],poly[i-1],poly[i],color,tex);
+    }
+    void raster(Vertex a,Vertex b,Vertex c,const uint8_t* color,const Image& tex) {
         float dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
         float ex=c.x-a.x,ey=c.y-a.y,ez=c.z-a.z;
         float area=dx*ey-dy*ex;
@@ -373,7 +424,7 @@ struct Entry {
             return;
         }
         auto& source=model>=300 && model<=311 ? pc_weapons::multiplayerAssets() : world;
-        if (definition(world,model,obj) && original_world_load_mesh(&source,&obj,&mesh)) {
+        if (definition(world,model,obj) && original_world_load_vehicle_mesh(&source,&obj,&mesh,&canvas->bounds)) {
             auto& textures=model>=300 && model<=302 ? world : source;
             if (canvas->render(textures,l,obj,mesh)) upload(Side,Side,canvas->rgba);
             dff_free_model(&mesh);
@@ -396,7 +447,8 @@ void clear() {
 void update(original_world& world,const mp::Session& session) {
     for (auto& e:cache) e.visible=false;
     const Label* next=nullptr;
-    for (const auto& l:session.labels) {
+    for (int i=0;i<session.labels.size();i++) {
+        const auto& l=session.labels[i];
         if (l.id<0 || !l.image() || l.right<=0 || l.bottom<=0 ||
             (l.style==4 && strlen(l.text)>=sizeof cache[0].name)) continue;
         if (auto e=lookup(l)) e->visible=true;

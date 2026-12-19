@@ -32,7 +32,7 @@ static int next(const uint8_t *data, size_t limit, size_t *pos, chunk *c) {
     c->start = p + 12;
     size_t n = read32(data + p + 4);
     c->end = n < limit - c->start ? c->start + n : limit;
-    *pos = c->start + n;
+    *pos = c->end;
     return 1;
 }
 
@@ -54,12 +54,13 @@ static void read_name(char *out, size_t capacity, const uint8_t *src, size_t n) 
     out[i] = 0;
 }
 
-static int append_nodes(const uint8_t *data, chunk c, dff_model *m) {
+static int append_nodes(const uint8_t *data, chunk c, dff_model *m, int limited) {
     if (c.end - c.start < 20) return 1;
     int32_t count = (int32_t)read32(data + c.start + 8);
     if (count <= 0 || (size_t)count > (c.end - c.start - 20) / 12) return 1;
     if ((size_t)count > UINT32_MAX - m->hanim_count) return 0;
     size_t old = m->hanim_count, total = old + (size_t)count;
+    if (limited && total > 128) return 0;
     dff_hanim *nodes = realloc(m->hanim, total * sizeof *nodes);
     if (!nodes) return 0;
     m->hanim = nodes;
@@ -71,12 +72,12 @@ static int append_nodes(const uint8_t *data, chunk c, dff_model *m) {
     return 1;
 }
 
-static int parse_frames(const uint8_t *data, chunk list, dff_model *m) {
+static int parse_frames(const uint8_t *data, chunk list, dff_model *m, int limited) {
     chunk raw;
     if (!first(data, list.start, list.end, 1, &raw) ||
         raw.end - raw.start < 4) return 0;
     uint32_t n = read32(data + raw.start);
-    if (n > (raw.end - raw.start - 4) / 56) return 0;
+    if (m->frames || (limited && n > 512) || n > (raw.end - raw.start - 4) / 56) return 0;
     m->frames = n ? calloc(n, sizeof *m->frames) : NULL;
     if (n && !m->frames) return 0;
     m->frame_count = n;
@@ -102,7 +103,7 @@ static int parse_frames(const uint8_t *data, chunk list, dff_model *m) {
                           data + c.start, c.end - c.start);
             else if (c.type == 0x11e) {
                 if (c.end - c.start < 8 ||
-                    !append_nodes(data, c, m)) return 0;
+                    !append_nodes(data, c, m, limited)) return 0;
                 m->frames[index].bone_id = (int32_t)read32(data + c.start + 4);
             }
         }
@@ -124,13 +125,13 @@ static int parse_material(const uint8_t *data, chunk c, dff_material *material) 
     return 1;
 }
 
-static int parse_materials(const uint8_t *data, chunk geometry, dff_geometry *g) {
+static int parse_materials(const uint8_t *data, chunk geometry, dff_geometry *g, int limited) {
     chunk list, body;
     if (!first(data, geometry.start, geometry.end, 8, &list)) return 1;
     if (!first(data, list.start, list.end, 1, &body) ||
         body.end - body.start < 4) return 0;
     uint32_t n = read32(data + body.start);
-    if (n > (body.end - body.start - 4) / 4) return 0;
+    if ((limited && n > 16) || n > (body.end - body.start - 4) / 4) return 0;
     g->materials = n ? calloc(n, sizeof *g->materials) : NULL;
     if (n && !g->materials) return 0;
     g->material_count = n;
@@ -192,12 +193,18 @@ static int parse_skin(const uint8_t *data, chunk geometry, dff_geometry *g) {
     return 1;
 }
 
-static int parse_geometry(const uint8_t *data, chunk geometry, dff_geometry *g) {
+typedef struct { uint32_t triangles, vertices; } mesh_budget;
+static int parse_geometry(const uint8_t *data, chunk geometry, dff_geometry *g, mesh_budget *budget) {
     chunk body;
     if (!first(data, geometry.start, geometry.end, 1, &body) ||
         body.end - body.start < 16) return 0;
     const uint8_t *p = data + body.start;
     uint32_t flags = read32(p), ntris = read32(p + 4), nverts = read32(p + 8);
+    if (budget) {
+        if (ntris > budget->triangles || nverts > budget->vertices) return 0;
+        budget->triangles -= ntris;
+        budget->vertices -= nverts;
+    }
     uint32_t nmorph = read32(p + 12);
     size_t pos = body.start + 16;
     g->flags = flags;
@@ -260,7 +267,7 @@ static int parse_geometry(const uint8_t *data, chunk geometry, dff_geometry *g) 
                 g->normals[i] = read_float(data + pos + i * 4, 1);
         }
     }
-    return parse_materials(data, geometry, g) && parse_skin(data, geometry, g);
+    return parse_materials(data, geometry, g, budget != NULL) && parse_skin(data, geometry, g);
 }
 
 void dff_free_model(dff_model *model) {
@@ -301,6 +308,17 @@ int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
     if (size < 108 || (memcmp(p,"COL3",4) && memcmp(p,"COL2",4)) ||
         read32(p+4) > size-8 || read32(p+4) < 100) return 0;
     size = read32(p+4) + 8;
+    // COL2/3 bounding sphere is valid even for triangle-only models.
+    // Preview cameras consume this independently of the physics spheres.
+    const float radius=read_float(p+68,0);
+    if (radius>.1f && radius<=300.f) {
+        body->bound_radius=radius;
+        for (unsigned i=0;i<3;i++) {
+            float c=read_float(p+56+4*i,0);
+            if (!(fabsf(c)<=300.f)) body->bound_radius=0;
+            body->bound_center[i]=c;
+        }
+    }
     unsigned count = read16(p+72);
     size_t offset = read32(p+84);
     if (!count || count > sizeof body->spheres / sizeof body->spheres[0] ||
@@ -329,7 +347,7 @@ int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
     return 1;
 }
 
-int dff_parse_model(const uint8_t *data, size_t length, dff_model *model) {
+static int parse_model(const uint8_t *data, size_t length, dff_model *model, mesh_budget *budget) {
     if (!data || !model) return 0;
     memset(model, 0, sizeof *model);
     chunk clump;
@@ -338,25 +356,26 @@ int dff_parse_model(const uint8_t *data, size_t length, dff_model *model) {
     chunk c;
     while (next(data, clump.end, &pos, &c)) {
         if (c.type == 0x0e) {
-            if (!parse_frames(data, c, model)) goto fail;
+            if (!parse_frames(data, c, model, budget != NULL)) goto fail;
         } else if (c.type == 0x1a) {
             size_t inner = c.start;
             chunk g;
             while (next(data, c.end, &inner, &g)) {
                 if (g.type != 0x0f) continue;
-                if (model->geometry_count == UINT32_MAX) goto fail;
+                if (model->geometry_count == UINT32_MAX || (budget && model->geometry_count >= 16)) goto fail;
                 dff_geometry *next_geoms = realloc(model->geometries,
                     ((size_t)model->geometry_count + 1) * sizeof *model->geometries);
                 if (!next_geoms) goto fail;
                 model->geometries = next_geoms;
                 dff_geometry *current = &next_geoms[model->geometry_count++];
                 memset(current, 0, sizeof *current);
-                if (!parse_geometry(data, g, current)) goto fail;
+                if (!parse_geometry(data, g, current, budget)) goto fail;
             }
         } else if (c.type == 0x14) {
             chunk raw;
             if (!first(data, c.start, c.end, 1, &raw) ||
-                raw.end - raw.start < 8 || model->atomic_count == UINT32_MAX)
+                raw.end - raw.start < 8 || model->atomic_count == UINT32_MAX ||
+                (budget && model->atomic_count >= 128))
                 goto fail;
             dff_atomic *next_atoms = realloc(model->atomics,
                 ((size_t)model->atomic_count + 1) * sizeof *model->atomics);
@@ -370,4 +389,14 @@ int dff_parse_model(const uint8_t *data, size_t length, dff_model *model) {
 fail:
     dff_free_model(model);
     return 0;
+}
+
+int dff_parse_model(const uint8_t *data, size_t length, dff_model *model) {
+    return parse_model(data, length, model, NULL);
+}
+
+int dff_parse_server_model(const uint8_t *data, size_t length, dff_model *model,
+                           uint32_t triangles, uint32_t vertices) {
+    mesh_budget budget = {triangles, vertices};
+    return parse_model(data, length, model, &budget);
 }

@@ -243,7 +243,7 @@ void fire(int actor,int type,const float* origin,float yaw,float pitch,unsigned 
         if (type!=39) sound(b.pos,ae::BANK_GENRL_WEAPONS,68);
         b.velocity=dir*(type==39 ? 12.f : 48.f);
         if (type==39) b.velocity.z+=3.f;
-        if (type==36) {
+        if (type==36 && !mp_playing()) {
             float best=.95f;
             for (int i=0;i<pc_car::Capacity;i++) {
                 const auto& c=pc_car::cars[i];

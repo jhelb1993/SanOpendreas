@@ -1,4 +1,8 @@
+#include "game/zones.h"
+#include <string.h>
 #include "platform/pc/audio.h"
+#include "platform/pc/scm.h"
+#include "multiplayer/session.h"
 #include "platform/pc/mission_stream.h"
 #include "platform/pc/audio_stream.h"
 #include "platform/pc/jetpack.h"
@@ -214,9 +218,85 @@ static void jetSound(JetLoops& loops,bool flying,float x,float y,float z,float s
 // CAEScriptAudioEntity events shared by SCM 018C and PlayerPlaySound.
 // Queue samples through the normal bank service, never read PCM in an RPC.
 struct PendingCue { aesound::Params params; int event; };
-static PendingCue pending[16];
-static bool crane;
+// RPC 16 permits 16 events per tick. A layered event uses up to three voices.
+static PendingCue pending[48];
+static bool crane,muteHelicopters;
+static bool muteInterior,ambientPaused;
+static int ambientTrack;
+// RPC 16 owns a single replaceable mission voice (SCM slot 1).
+static constexpr int NetworkVoice=32002;
 static unsigned variation;
+// CAEPoliceScannerAudioEntity sequences speech on one frontend voice.
+// Queue the next clips up front so disk latency doesn't interrupt a word.
+namespace scanner {
+#include "platform/pc/scanner.inc"
+constexpr int Event=32001;
+struct Queue {
+    scm::VoiceClip clips[44]{};
+    unsigned head{},count{};
+    void add(uint16_t bank,int id) {
+        if (id<0 || count==44) return;
+        clips[(head+count++)%44]={bank,uint16_t(id)};
+        aebank::pin(bank,id);
+    }
+    void step() {
+        if (!count || aesound::playing(Event,aesound::OWNER_SCRIPT)) return;
+        auto clip=clips[head];
+        const auto* data=aebank::sample(aebank::find(clip.bank,clip.sample,false));
+        if (!data && !aebank::idle()) return;
+        head=(head+1)%44;
+        --count;
+        if (!data) return;
+        aesound::Params p;
+        p.owner=aesound::OWNER_SCRIPT;
+        p.event=Event;
+        p.flags=aesound::SOUND_FRONT_END;
+        p.bank=clip.bank;
+        p.id=clip.sample;
+        aesound::play(p);
+    }
+} queue;
+void location(float x,float y,float z) {
+    char key[9]{};
+    zones::scriptName(x,y,z,false,key);
+    for (const auto& d:districts) if (!strcmp(d.key,key)) {
+        int16_t bounds[4];
+        zones::scriptName(x,y,z,true,key);
+        if (d.directions && zones::findInfo(key,bounds)>=0) {
+            float dx=4*x-2*(bounds[0]+bounds[2]),dy=4*y-2*(bounds[1]+bounds[3]);
+            bool vertical=fabsf(dy)>bounds[3]-bounds[1];
+            if (vertical) queue.add(149,dy>0 ? 2 : 3);
+            if (fabsf(dx)>bounds[2]-bounds[0]) queue.add(149,dx>0 ? 1 : 4);
+            else if (!vertical) queue.add(149,0);
+        }
+        queue.add(147,d.sample);
+        break;
+    }
+}
+}
+void crimeReport(unsigned crime,unsigned model,unsigned colour,float x,float y,float z) {
+    using namespace scanner;
+    static constexpr int numbers[]={0,7,5,8,2,1,1,1,0,8,10,3,8,3,10,4,5,8,9,6,6};
+    static constexpr int intro[]={0,5,8,0};
+    if (!device || crime<2 || crime>22 || queue.count>33) return;
+    queue.add(59,24);
+    queue.add(150,intro[variation++%4]);
+    queue.add(151,numbers[crime-2]);
+    location(x,y,z);
+    if (!model) {
+        queue.add(150,7);
+        queue.add(150,4);
+    } else if (model>=400 && model<=611) {
+        const auto& v=descriptions[model-400];
+        if (v.sample>=0) {
+            queue.add(150,7);
+            queue.add(150,v.on ? 3 : 1);
+            if (v.colour && colour && colour<sizeof colours) queue.add(148,colours[colour]);
+            queue.add(152,v.sample);
+        }
+    }
+    queue.add(59,24);
+}
 static void music(int command) {
 #ifndef __3DS__
     Lock guard;
@@ -224,6 +304,9 @@ static void music(int command) {
     mission.command(command);
 }
 void stopScriptSounds() {
+    scanner::queue={};
+    muteHelicopters=muteInterior=ambientPaused=false;
+    ambientTrack=0;
     crane=false;
     variation=0;
     for (auto& cue:pending) cue={};
@@ -232,17 +315,64 @@ void stopScriptSounds() {
         aesound::cancelOwner(aesound::OWNER_SCRIPT);
     }
 }
+void networkSound(unsigned event,float x,float y,float z) {
+    if (!device) return;
+    if (!event || event>=2000) {
+        // CLEAR_MISSION_AUDIO before LOAD, POSITION and PLAY. This also
+        // cancels a sample still waiting in the bank loader.
+        for (auto& cue:pending) if (cue.event==NetworkVoice) cue={};
+        aesound::cancelEvent(NetworkVoice,aesound::OWNER_SCRIPT);
+        if (!event) {
+            muteInterior=false;
+            ambientTrack=0;
+            music(0);
+            return;
+        }
+        const auto clip=scm::VoiceClip::script(event);
+        if (!clip.bank || clip.sample>=aebank::numSounds(clip.bank)) return;
+        for (auto& cue:pending) if (!cue.event) {
+            cue.event=NetworkVoice;
+            auto& p=cue.params;
+            p.bank=clip.bank; p.id=clip.sample;
+            p.event=NetworkVoice; p.owner=aesound::OWNER_SCRIPT;
+            if (!x && !y && !z) p.flags=aesound::SOUND_FRONT_END;
+            else { p.x=x; p.y=y; p.z=z; p.rollOff=2; }
+            aebank::pin(p.bank,p.id);
+            break;
+        }
+    } else if (event==1) {
+        muteInterior=true;
+        ambientPaused=mp_game::radarSession().world.interior!=0;
+        if (ambientTrack && ambientPaused) music(-ambientTrack);
+    } else if (event<1000) {
+        ambientTrack=int(event);
+        ambientPaused=muteInterior && mp_game::radarSession().world.interior;
+        music(ambientPaused ? 0 : ambientTrack);
+    } else scriptSound(int(event),x,y,z);
+}
 void scriptSound(int event,float x,float y,float z) {
     using E=scm::ScriptEvent;
     if (!device || !isfinite(x) || !isfinite(y) || !isfinite(z)) return;
-    if (int track=E::track(event)) { music(track); return; }
+    if (int track=E::track(event)) { ambientTrack=0; music(track); return; }
     int stop=E::stops(event);
     auto clip=E::clip(event);
+    if (event>=1800 && event<=1829) {
+        // Mission slot events name a bank, never a playable sample.
+        const auto bank=scm::VoiceClip::mission(event);
+        if (bank.whole()) aebank::requestBank(bank.bank,false);
+        return;
+    }
     float speed=E::speed(event);
     bool loop=E::loop(event);
     // CAEScriptAudioEntity::ProcessMissionAudioEvent. Control events have
     // no sample of their own. Bank zero is FEET, also used by ped falls.
     switch (event) {
+    case 1000: case 1001: muteHelicopters=event==1000; return;
+    // CAEScriptAudioEntity::ProcessMissionAudioEvent intentionally ignores
+    // these IDs. They are not SCRIPT archive sample numbers.
+    case 1003: case 1004: case 1013: case 1015: case 1023: case 1024: case 1037: case 1038:
+    case 1040: case 1091: case 1092: case 1093: case 1094: case 1096:
+    case 1099: case 1106: case 1112: case 1146: case 1160: return;
     case 1002: clip={39,64}; speed=.79f; break;
     case 1019: crane=true; aebank::requestBank(44,true); return;
     case 1020: if (!crane) return; clip={44,1}; loop=true; break;
@@ -289,7 +419,12 @@ void scriptSound(int event,float x,float y,float z) {
             p.volume=volume;
             if ((!x && !y && !z) || sound.bank==59 || sound.bank==60 || event==1134 || event==1164)
                 p.flags=aesound::SOUND_FRONT_END;
-            else { p.x=x; p.y=y; p.z=z; }
+            else {
+                p.x=x; p.y=y; p.z=z;
+                // CAEScriptAudioEntity::PlayMissionBankSound uses twice
+                // the resident range. Crane sounds use a 2.5 multiplier.
+                p.rollOff=sound.bank==44 ? 2.5f : sound.bank>=147 ? 2.f : 1.f;
+            }
             aebank::pin(p.bank,p.id);
             break;
         }
@@ -343,8 +478,14 @@ void event(const Car& c,aeveh::Event kind,float strength) {
 
 void update(const pc_world_view& view,unsigned held) {
     if (!device) return;
+    if (muteInterior && ambientTrack && mp_playing()) {
+        bool inside=mp_game::radarSession().world.interior!=0;
+        if (inside!=ambientPaused) music(inside ? -ambientTrack : ambientTrack);
+        ambientPaused=inside;
+    }
     mission.service();
     aebank::service(800);
+    scanner::queue.step();
     for (auto& cue:pending) if (cue.event) {
         const auto& p=cue.params;
         const auto* sample=aebank::sample(aebank::find(p.bank,p.id,false));
@@ -388,6 +529,7 @@ void update(const pc_world_view& view,unsigned held) {
         for (int i=0;i<Capacity;i++) {
             const Car& car=cars[i];
             if (chosen[i] || !car.exists) continue;
+            if ((muteHelicopters || pc_scm::rules().muteHelis) && modelFor(car.type).rotor()) continue;
             const float dx=car.x-view.x,dy=car.y-view.y;
             if (car.occupied) { best=i; break; }
             if (!car.traffic && !car.engineOn() && !car.signal() && !car.alarm && !car.wreckTicks && !burning(car) && car.stage==Stage::Free) continue;

@@ -1,0 +1,135 @@
+#pragma once
+#include "session.h"
+#include <cmath>
+
+namespace mp {
+// Same right/forward axes as unoccupied sync. A mode-1 hit is expressed
+// in the victim's frame. Mode 2 carries a translation in world axes.
+struct HitFrame {
+    float right[3],forward[3],up[3];
+    explicit HitFrame(const Spawn& pos) {
+        float h=pos.angle*.01745329252f,c=cosf(h),s=sinf(h);
+        float p=sinf(pos.pitch),q=cosf(pos.pitch),r=sinf(pos.roll),t=cosf(pos.roll);
+        right[0]=c*t-s*p*r; right[1]=s*t+c*p*r; right[2]=-q*r;
+        forward[0]=-s*q; forward[1]=c*q; forward[2]=p;
+        up[0]=c*r+s*p*t; up[1]=s*r-c*p*t; up[2]=q*t;
+    }
+    // Angular velocity on the wire is a world-space vector in radians
+    // per simulation tick. The renderer uses Z-X-Y Euler angles.
+    // The road solver stores horizontal components relative to heading.
+    // Aircraft and finite differences of network poses use Euler rates.
+    static void worldRates(const Spawn& p,float* rates,bool euler=true) {
+        float h=p.angle*.01745329252f,c=cosf(h),s=sinf(h);
+        float x=rates[0],y=rates[1];
+        if (euler) { rates[2]+=y*sinf(p.pitch); y*=cosf(p.pitch); }
+        rates[0]=c*x-s*y; rates[1]=s*x+c*y;
+    }
+    static void localRates(const Spawn& p,const float* omega,float& pitch,float& roll,float& yaw,bool euler=true) {
+        float h=p.angle*.01745329252f,c=cosf(h),s=sinf(h),q=cosf(p.pitch);
+        pitch=c*omega[0]+s*omega[1];
+        roll=c*omega[1]-s*omega[0];
+        yaw=omega[2];
+        if (euler) {
+            roll=fabsf(q)>.01f ? roll/q : 0;
+            yaw-=roll*sinf(p.pitch);
+        }
+    }
+    void advance(Spawn& out,const float* omega,float dt) const {
+        float speed=sqrtf(omega[0]*omega[0]+omega[1]*omega[1]+omega[2]*omega[2]);
+        if (speed*dt<.000001f) return;
+        float c=cosf(speed*dt),s=sinf(speed*dt)/speed,k=(1-c)/(speed*speed);
+        auto rotate=[&](const float* v,int i) {
+            int j=(i+1)%3,l=(i+2)%3;
+            float dot=v[0]*omega[0]+v[1]*omega[1]+v[2]*omega[2];
+            return c*v[i]+s*(omega[j]*v[l]-omega[l]*v[j])+k*dot*omega[i];
+        };
+        float x=rotate(forward,0),y=rotate(forward,1);
+        out.pitch=atan2f(rotate(forward,2),hypotf(x,y));
+        if (x*x+y*y>1e-10f) {
+            out.angle=atan2f(-x,y)*57.29578f;
+            out.roll=atan2f(-rotate(right,2),rotate(up,2));
+        } else {
+            out.angle=atan2f(rotate(right,1),rotate(right,0))*57.29578f;
+            out.roll=0;
+        }
+    }
+    void local(float* v) const {
+        auto dot=[&](const float* axis) { return axis[0]*v[0]+axis[1]*v[1]+axis[2]*v[2]; };
+        float x=dot(right),y=dot(forward),z=dot(up);
+        v[0]=x; v[1]=y; v[2]=z;
+    }
+    void world(float* v) const {
+        float x=v[0],y=v[1],z=v[2];
+        for (int i=0;i<3;i++) v[i]=right[i]*x+forward[i]*y+up[i]*z;
+    }
+};
+// HAnim joints in the same local coordinate frame as a mode-1 impact.
+// Compare distance to the surface of each limb, including bent elbows/knees.
+struct HitPose {
+    static constexpr int tags[]={1,2,3,4,5,32,33,34,22,23,24,41,42,43,51,52,53};
+    float joint[17][3]{};
+    unsigned mask{},stamp{};
+    void set(int tag,float x,float y,float z) {
+        for (unsigned i=0;i<17;i++) if (tags[i]==tag) {
+            joint[i][0]=x; joint[i][1]=y; joint[i][2]=z;
+            mask|=1u<<i;
+            return;
+        }
+    }
+    struct Segment { unsigned char a,b,part; float radius; };
+    static constexpr Segment segments[]={
+        {0,1,4,.16f},{1,2,3,.19f},{2,3,3,.15f},{4,4,9,.135f},
+        {5,6,5,.085f},{6,7,5,.075f},{8,9,6,.085f},{9,10,6,.075f},
+        {11,12,7,.11f},{12,13,7,.085f},{14,15,8,.11f},{15,16,8,.085f}
+    };
+    // Ray versus finite cylinders capped with spheres. The direction is
+    // unit length and range already includes walls and earlier intersections.
+    void trace(const float* origin,const float* dir,float& range) const {
+        for (auto s:segments) {
+            if (!(mask&(1u<<s.a)) || !(mask&(1u<<s.b))) continue;
+            float ll=0,ld=0,lo=0,od=0,oo=0;
+            for (int i=0;i<3;i++) {
+                float l=joint[s.b][i]-joint[s.a][i],o=origin[i]-joint[s.a][i];
+                ll+=l*l; ld+=l*dir[i]; lo+=l*o; od+=o*dir[i]; oo+=o*o;
+            }
+            float rr=s.radius*s.radius;
+            auto cap=[&](float dot,float sq) {
+                float disc=dot*dot-sq+rr;
+                if (disc>=0 && dot<=0) range=fminf(range,fmaxf(0,-dot-sqrtf(disc)));
+            };
+            cap(od,oo);
+            if (ll<1e-8f) continue;
+            cap(od-ld,oo-2*lo+ll);
+            float a=ll-ld*ld,b=ll*od-ld*lo,c=ll*(oo-rr)-lo*lo;
+            float disc=b*b-a*c;
+            if (a<=1e-8f || disc<0) continue;
+            float t=(-b-sqrtf(disc))/a,along=lo+t*ld;
+            if (t>=0 && t<range && along>=0 && along<=ll) range=t;
+        }
+    }
+    unsigned part(const float* hit,unsigned now) const {
+        if (now-stamp>150 || (mask&31)!=31) return 0;
+        float best=.12f;
+        unsigned result=0;
+        for (auto s:segments) {
+            if (!(mask&(1u<<s.a)) || !(mask&(1u<<s.b))) continue;
+            float length=0,dot=0,distance=0;
+            for (int i=0;i<3;i++) {
+                float d=joint[s.b][i]-joint[s.a][i],v=hit[i]-joint[s.a][i];
+                length+=d*d; dot+=v*d; distance+=v*v;
+            }
+            float t=length>0 ? fminf(1,fmaxf(0,dot/length)) : 0;
+            float gap=sqrtf(fmaxf(0,distance+t*(t*length-2*dot)))-s.radius;
+            if (gap<best) { best=gap; result=s.part; }
+        }
+        return result;
+    }
+};
+inline unsigned hitPart(float side,float height,bool crouched) {
+    if (crouched) height+=.46f;
+    if (height>.54f) return 9;
+    if (height<-.25f) return side>0 ? 8 : 7;
+    if (height>.02f && fabsf(side)>.21f) return side>0 ? 6 : 5;
+    return height<-.10f ? 4 : 3;
+}
+}

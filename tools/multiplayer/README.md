@@ -118,6 +118,48 @@ out-of-order split RPC and stale sequenced updates. The Linux gameplay
 test sends `Grüße` and captures the echo. The fixture should log bytes
 `71 114 252 223 101`.
 
+### Session recovery and protocol coverage
+
+See [TODO_SAMP.md](../../TODO_SAMP.md) for the shared protocol inventory.
+Run `python3 tools/multiplayer/check_samp.py` to check receive dispatch and
+totals. The optional `--netcode ../open.mp/Shared/NetCode` also checks
+message names and IDs. Send directions and parity notes are manually reviewed.
+The log prints the first occurrence of each unhandled RPC or packet ID per
+connection. The two counters include repeats. IDs 251 and 252 in the
+offline test output are synthetic probes.
+
+`make -j4 multiplayer-test` covers cancellation, server changes, retry limits,
+rejections, the server clock, legacy vehicle parameters and mode resets.
+For the following tests use a dedicated private loopback server with no
+password, one spawnable class and no required dialogs. Each command selects
+and spawns the player automatically. Replace 18217 with the test port.
+
+* Run `build/multiplayer-test --restart 18217`. After the first spawn,
+  enter `gmx` in the test server console. The same socket must reach a
+  second spawn. The test uses the non-reconnecting session API.
+* Run `build/multiplayer-test --reconnect 18217`. After the first spawn,
+  simulate an abrupt outage of that isolated server and restart it on
+  the same port. A graceful server disconnect deliberately ends the session.
+
+The frontend retries after 2, 4 and 8 seconds. Back cancels the wait.
+Explicit disconnects, bans, invalid passwords and rejected joins end the
+attempt. Changing servers clears the previous server's gameplay state.
+
+### Legacy SA:MP menus
+
+Run `tools/tests/mp_visibility.pwn` with `mp_pickups.pwn` and
+`mp_test_menu.inc`. Enter `/tests` and choose **Menu tests** at the top left.
+The garage menu uses two columns. Nitro is disabled. Move down from Repair
+to More options and confirm. Select Back to garage in the one-column menu.
+Cancel to receive the server's exit message.
+
+Use the arrows and Enter or Esc on Linux. A left click selects and a
+right click cancels. Vita supports front touch and controller input.
+3DS uses the D-pad, A and B. The fixture logs selection and exit events.
+The Linux walk test accepts `PC_TEST_LEGACY_MENU=1` alongside
+`PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_STUNTS=1`.
+Use `PC_TEST_800=1` to capture both menus at 800×600.
+
 ### Mission music and night lighting
 
 In the visibility fixture choose **Audio tests** from `/tests`. Select a
@@ -194,6 +236,12 @@ PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_PICKUPS=1 build/linux/pc_walk_test game
 
 ### Jetpack flight
 
+In `mp_avatars.pwn`, select **Sit down** or **Urinate** from `/tests`,
+wait for the loop and select **Clear action** to see the exit. **Phone**
+also plays the exit when cleared. SAMPFUNCS 0AFD selects a local action
+through the same handler as RPC 88. 0B62 queries a player ID. An unknown
+player returns zero and a false condition.
+
 With the `mp_avatars.pwn` fixture, open `/tests` and click **Jetpack**.
 The menu closes so you can steer immediately. Release the controls to
 hover. The server logs the start of each ascent from on-foot sync.
@@ -242,7 +290,42 @@ the police station and Grove Street. The fixture sends position and
 interior in both orders. For the Linux walk harness set
 `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_INTERIORS=1`
 and configure the client for that server. It checks area IDs, position,
-ground collision and disconnect from inside the house.
+ground collision and shop closure on leaving the interior. The Tuning
+driver entry puts the player in a Sultan. The automated Linux test
+syncs the driver, enters and leaves the shop with SCM 0AFC and
+runs SCM 0229, 06ED and 06E7 inside. The server reports
+paint 1, colours 45 and 120 and component 1010 through three callbacks.
+The test checks the combined cash reward and echoed vehicle state to
+detect missing or duplicate submissions. **Manual aim** places a target
+off centre for the controller free-aim check. The harness also casts a
+ray at the rendered actor and checks the first intersection distance. **Animation test** plays
+timed player and actor animations. **Fishing idle** requires the optional
+local SAMP archive. Set `PC_TEST_MP_FISH=1` to include it and
+`PC_TEST_MP_CLIPS=1` to check every indexed animation through the loader.
+The same menu
+tests SetPlayerPosFindZ, LinkVehicleToInterior, food and weapon purchases
+and OnPlayerClickMap. The shop opens on the server request and uses
+local stock and prices. Clerk animations and counter triggers are absent.
+Server scripts can override cash, health or weapons.
+
+Press M on Unix or hold D-pad Down and press Back (controller) or Select
+(Vita/3DS). Move with the D-pad or arrows and confirm, or click the map
+on Unix or tap it on Vita. Back cancels. The callback reports X/Y with
+local ground height where loaded and zero elsewhere. No client warp occurs.
+
+### Police radio, plates and statistics
+
+In the same fixture, choose **Police radio** for a report on the local
+player. **Plate camera** and **Change plate** set two different plates on
+the same Infernus. Use **Reset camera** afterwards. Open the scoreboard
+to see local packet totals. Set `PC_TEST_AUDIO=1` alongside the interior
+test to check the scanner banks and mixer voice with the Linux dummy audio
+driver. Both the scanner SCRIPT archive and vehicle.txd are part of the
+existing game data.
+
+`make -j4 multiplayer-test` exercises legacy owner removal and server
+statistics using synthetic frames. Stock open.mp does not need either
+legacy message. The client never substitutes local totals for server data.
 
 ## Server actors
 
@@ -297,7 +380,17 @@ and checks the server responses in chat.
 
 ## Audio streams
 
-`PlayAudioStreamForPlayer` accepts direct HTTP(S) MP3 URLs. Unix clients
+Local SCM scripts can use 0AF9 to send chat and slash commands through
+the same four-line queue as keyboard input. Each line allows 128 bytes.
+Incoming RPC 50 text is displayed without executing commands.
+
+`PlayerPlaySound` uses one replaceable mission voice for IDs 2000 and up.
+ID 0 stops the voice and ambience. ID 1 mutes interior ambience and IDs
+2–999 request tracks from the local ambience pack. Script effects use
+the same handler as SCM 018C.
+
+`PlayAudioStreamForPlayer` accepts direct HTTP(S) MP3, Ogg Vorbis and PCM WAV URLs.
+WAV supports 8/16-bit mono or stereo from 8 to 96 kHz. Unix clients
 need the `curl` executable on PATH. Vita and 3DS use their system HTTP
 services. Use the final URL without redirects, playlists, HLS or AAC.
 The first request prompts for permission to contact the displayed origin.
@@ -306,7 +399,9 @@ Switching origins asks again. Declining blocks streams until disconnect.
 
 Run `python3 tools/tests/mp_radio.py` with ffmpeg and lame installed alongside
 the `mp_visibility.pwn` test mode. On the same machine open `/tests` and
-select **Play radio** for a 24-second synthetic clip, **3D radio** for a
+select **Audio tests > PCM WAV stream** for a one-second clip or
+**Audio tests > Ogg Vorbis stream** for a two-second clip. Select
+**Play radio** for a 24-second synthetic clip, **3D radio** for a
 source near the Infernus with a 22-unit radius, or **Stop radio**. Reopen
 `/tests` between actions. The fixture listens on 127.0.0.1:17932. For
 another device, serve an MP3 at a reachable address and change the URL

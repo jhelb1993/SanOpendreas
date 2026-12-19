@@ -69,6 +69,8 @@ void loadMetrics() {
             }
         } else if (face<2 && !strncmp(line,"[UNPROP]",8) && fgets(line,sizeof line,f))
             metrics[face][209]=atoi(line);
+        else if (face<2 && !strncmp(line,"[REPLACEMENT_SPACE_CHAR]",24) && fgets(line,sizeof line,f))
+            metrics[face][208]=atoi(line);
     }
     fclose(f);
 }
@@ -409,7 +411,7 @@ void names(float right,float dt) {
     const auto& car=pc_car::current();
     p.zoneName=zones::nameAt(p.x,p.y);
     p.vehicleName=car.occupied ? TheText.get(pc_car::modelFor(car.type).ide.gxt) : nullptr;
-    const auto* area=visible.areaMs ? TheText.get(visible.areaKey) : p.zoneName;
+    const auto* area=visible.areaMs ? TheText.get(visible.areaKey) : (mp_game::showZones() ? p.zoneName : nullptr);
     int ms=int(fminf(1,fmaxf(0,dt))*1000+.5f);
     zone.draw(visible.zones ? area : nullptr,vehicle,ms,right,644,false);
     vehicle.draw(visible.cars ? p.vehicleName : nullptr,zone,ms,right,601,true);
@@ -706,8 +708,9 @@ int letterIndex(unsigned ch,unsigned style) {
     if (ch>='a' && ch<='z') return 155+ch-'a';
     if (ch=='?') return 91;
     if (ch=='&') return 10;
+    if (ch=='^') return 32;
     if (style==3) switch (ch) {
-    case '!': return 1;
+    case '!': return 208;
     case '$': return 93;
     case 39: return 206;
     case '(': case ')': return ch+54;
@@ -761,8 +764,9 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
             float span=0,before=0;
             while (end<count && letters[end].index!=255) {
                 if (!letters[end].index) { space=end; before=span; }
-                if (limit>0 && span+letters[end].advance>limit && space>first) {
-                    end=space; span=before; break;
+                if (limit>0 && span+letters[end].advance>limit && end>first) {
+                    if (space>first) { end=space; span=before; }
+                    break;
                 }
                 span+=letters[end++].advance;
             }
@@ -774,7 +778,7 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
                     for (unsigned j=first;j<end;j++) {
                         const auto& a=letters[j];
                         int g=a.index;
-                        if (g && px<width && px+32*sw>0) {
+                        if (g && g<208 && px<width && px+32*sw>0) {
                             tint(edge ? swapRB(l.background) : selected ? (a.colour&0xff000000u)|(highlight&0xffffffu) : a.colour);
                             float u=(g%16*16+.5f)/256,v=(g/16*20+.5f)/256;
                             float h=g>=192 ? 16 : 20,r=u+15.f/256,b=v+(h-1)/256;
@@ -794,7 +798,9 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
                 pass(0,0,false);
             }
             line++;
-            first=end+1;
+            // Keep the overflow glyph when a single long word wraps.
+            first=end;
+            if (first<count && (!letters[first].index || letters[first].index==255)) ++first;
         } while (first<count);
         lines=line;
     };
@@ -882,10 +888,25 @@ unsigned mp_text_texture(const mp_material* m) {
     int height=(m->fontSize+scale-1)/scale;
     if (height<5) height=5;
     // Resolve font names locally. Never open a path supplied by a server.
+    // Prefer an installed face, then a metric-compatible local alias.
     const char* name=m->texture;
     mem::Scratch scratch;
     bool syntheticBold=m->bold;
     auto native=materialFont(scratch,name,syntheticBold);
+    if (!native) {
+        static constexpr struct { const char *alias,*face; } fonts[]={
+            {"Helvetica","Arial"},{"Arial Black","Arial"},{"sans-serif","Arial"},
+            {"Microsoft Sans Serif","Tahoma"},{"MS Sans Serif","Tahoma"},
+            {"Times","Times New Roman"},{"serif","Times New Roman"},
+            {"Courier","Courier New"},{"monospace","Courier New"},{"Consolas","Courier New"}
+        };
+        for (auto f:fonts) if (!strcasecmp(name,f.alias)) {
+            if (!strcasecmp(name,"Arial Black")) syntheticBold=true;
+            name=f.face;
+            native=materialFont(scratch,name,syntheticBold);
+            break;
+        }
+    }
     bool fixed=!strncasecmp(name,"Courier",7) || !strcasecmp(name,"monospace") || !strcasecmp(name,"Consolas");
     unsigned style=1;
     if (!strcasecmp(name,"Gothic") || !strncasecmp(name,"Old English",11)) style=0;
@@ -954,6 +975,18 @@ unsigned mp_text_texture(const mp_material* m) {
     return slot->id;
 }
 
+extern "C" void pc_hud_map(float x,float y,float size) {
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D,map);
+    glColor3ub(255,255,255);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0,0); glVertex2f(x,y);
+    glTexCoord2f(1,0); glVertex2f(x+size,y);
+    glTexCoord2f(1,1); glVertex2f(x+size,y+size);
+    glTexCoord2f(0,1); glVertex2f(x,y+size);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+}
 extern "C" void pc_hud_close() {
     for (auto& s:signs) { if (s.id) glDeleteTextures(1,&s.id); s={}; }
     zone={}; vehicle={};

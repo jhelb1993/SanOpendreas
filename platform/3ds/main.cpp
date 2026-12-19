@@ -238,6 +238,9 @@ int main() {
         if (mp_playing() && (down&KEY_START)) {
             mp_close();
             down=held=0;
+        } else if (mp_playing() && (down&KEY_SELECT) && (mp_map_open() || (held&KEY_DDOWN)) && !mp_typing()) {
+            mp_map_toggle();
+            down=held=0;
         } else if (mp_playing() && (down&KEY_SELECT) && (mp_scores_open() || (held&KEY_DUP)) && !mp_typing()) {
             mp_scores(!mp_scores_open());
             down=held=0;

@@ -149,7 +149,10 @@ int main(int argc, char **argv) {
                 int button=event.cbutton.button;
                 if (choice==FRONT_WAIT) front_keys|=pc_pad_menu(button);
                 else if (stage==READY && mp_playing() && button==SDL_CONTROLLER_BUTTON_BACK)
-                    mp_scores(!mp_scores_open());
+                {
+                    if (mp_map_open() || SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_DOWN)) mp_map_toggle();
+                    else mp_scores(!mp_scores_open());
+                }
                 else if (stage==READY && (mp_visible() || mp_modal())) {
                     switch (pc_pad_menu(button)) {
                     case FRONT_OK: mp_keypress(MP_ACCEPT,SDL_GetTicks()); break;
@@ -207,6 +210,12 @@ int main(int argc, char **argv) {
                     front_keys|=event.wheel.y>0 ? FRONT_UP : FRONT_DOWN;
                 if (event.type==SDL_MOUSEBUTTONDOWN)
                     front_keys|=event.button.button==SDL_BUTTON_LEFT ? FRONT_OK : FRONT_BACK;
+                continue;
+            }
+            if (stage==READY && mp_playing() && !mp_typing() && event.type==SDL_KEYDOWN &&
+                !event.key.repeat && event.key.keysym.sym==SDLK_m) {
+                mp_map_toggle();
+                attack=aim=clicked=0;
                 continue;
             }
             if (stage==READY && mp_playing() && !mp_typing() &&

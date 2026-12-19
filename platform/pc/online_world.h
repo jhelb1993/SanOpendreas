@@ -11,7 +11,7 @@ extern "C" {
 #endif
 typedef struct {
     const mp_material* materials[16];
-    int model;
+    int model,custom;
     float matrix[16],distance;
 } mp_placement;
 static inline const uint8_t* mp_tint(const mp_material* mat,const uint8_t* base,uint8_t* rgba) {
@@ -19,6 +19,7 @@ static inline const uint8_t* mp_tint(const mp_material* mat,const uint8_t* base,
     for (int i=0;i<4;i++) rgba[i]=mat->kind==2 ? 255 : (uint8_t)(mat->color>>(8*i));
     return rgba;
 }
+int mp_draw_custom(const mp_placement*,const unsigned char* light);
 unsigned mp_text_texture(const mp_material* material);
 unsigned mp_map_texture(const mp_material* material,unsigned fallback);
 const mp_placement* mp_placements(int* count);

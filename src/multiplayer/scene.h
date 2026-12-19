@@ -5,9 +5,10 @@
 
 namespace mp {
 // Both player-specific and global objects arrive in the same client ID space.
+struct Downloads;
 struct Scene {
     struct Object {
-        int id=-1,model{};
+        int id=-1,model{},custom{};
         uint32_t generation{};
         float pos[3]{},rot[3]{},distance{};
         enum Target { None,Vehicle,Parent,Player } target{};
@@ -35,7 +36,7 @@ struct Scene {
     };
     static constexpr int Capacity=entity_limits::Objects;
     Object objects[Capacity]{};
-    Deferred<Object,128> waiting;
+    Deferred<Object,1000-Capacity> waiting;
     void refill(Object& slot);
     struct Material { int owner=-1,index{}; mp_material value{}; };
     Material materials[Capacity]{};
@@ -56,7 +57,7 @@ struct Scene {
     bool dirty{};
     void reset();
     void removeAccessories(int player);
-    bool rpc(unsigned code,const uint8_t* data,unsigned size,uint32_t now);
+    bool rpc(unsigned code,const uint8_t* data,unsigned size,uint32_t now,const Downloads* dl=nullptr);
     void advance(uint32_t now);
     bool removed(int model,float x,float y,float z) const;
 };

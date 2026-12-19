@@ -177,11 +177,14 @@ bool model(const col::ModelIndex &r, col::Model *m) {
 namespace world {
 int numModels() { return header.numModels; }
 const Stats &stats() { return ::stats; }
-int sectors(SectorView *out, int capacity) {
+int sectors(SectorView* out,int capacity) {
+    return sectorsAt(out,capacity,player::g.x,player::g.y);
+}
+int sectorsAt(SectorView* out,int capacity,float focusX,float focusY) {
     int n = mp_game::objectSector(out,capacity);
     const int side = header.sectorSize;
-    const int cx = int(floorf((player::g.x - header.originX) / side));
-    const int cy = int(floorf((player::g.y - header.originY) / side));
+    const int cx = int(floorf((focusX - header.originX) / side));
+    const int cy = int(floorf((focusY - header.originY) / side));
     for (int y = cy - 7; y <= cy + 7; y++)
         for (int x = cx - 7; x <= cx + 7; x++) {
             if (unsigned(x) >= header.gridW || unsigned(y) >= header.gridH || n >= capacity)

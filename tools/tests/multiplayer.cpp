@@ -1,4 +1,6 @@
 #include "src/multiplayer/session.h"
+#include "src/multiplayer/hit.h"
+#include "src/multiplayer/rcon.h"
 #include "platform/pc/server_browser.h"
 #include "build/mp/protocol.h"
 #include <initializer_list>
@@ -14,11 +16,12 @@ using namespace mp;
 struct Fake final : Transport {
     bool opened = false, game = false;
     unsigned sends = 0;
+    uint16_t expectedPort=7777;
     bool capture=false, footOnly=false;
     uint8_t reply[96]{};
     int n = 0;
     bool open(const char *ip, uint16_t port) override {
-        assert(!opened && !strcmp(ip, "127.0.0.1") && port == 7777);
+        assert(!opened && !strcmp(ip, "127.0.0.1") && port == expectedPort);
         return opened = true;
     }
     void close() override {
@@ -174,6 +177,287 @@ static auto shortRpc(Session& g) {
     };
 }
 #endif
+static void recoveryChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    auto send=shortRpc(g);
+    g.join({},100);
+    g.phase=Phase::Joining;
+    {
+        // Full unaligned InitGame including 212 model bytes and trailing flag.
+        uint8_t packet[300]{};
+        unsigned bit=0;
+        auto bits=[&](unsigned value,int width) {
+            while (width--) {
+                packet[bit/8]|=((value>>width)&1)<<(7-bit%8);
+                ++bit;
+            }
+        };
+        auto word=[&](unsigned v) { bits(v,8); bits(v>>8,8); };
+        auto dword=[&](unsigned v) { word(v); word(v>>16); };
+        constexpr unsigned payload=403+3*8+212*8+32;
+        bits(0,1); word(0); bits(6,4); bits(0,1); bits(0,1);
+        word(16+19+payload);
+        bit=(bit+7)&~7u;
+        bits(20,8); bits(139,8); bits(6,3); word(payload);
+        unsigned start=bit;
+        bits(0x90,8);
+        bit=start+72; dword(3); word(9);
+        bit=start+201; bits(1,1); dword(321); bits(1,1);
+        dword(30); dword(60); dword(0); dword(2); dword(2);
+        bits(3,8); bits('T',8); bits('s',8); bits('t',8);
+        for (int i=0;i<212;i++) bits(i,8);
+        dword(1);
+        assert(bit==start+payload);
+        g.datagram(packet,(bit+7)/8);
+        const auto& init=g.settings;
+        assert(g.phase==Phase::LoadingClass && g.id==9 && g.classes==3);
+        assert(init.zones && !init.interiorWeapons && init.localChat && init.lan && init.instagib);
+        assert(g.sendInterval(true)==15 && g.sendInterval(false)==15);
+        assert(init.footMs==30 && init.carMs==60 && init.aimMs==50 && init.deathDrop==321);
+        assert(init.multiplier==2 && init.lagComp==2 && init.models[211]==211 && g.vehicleFriendlyFire);
+        assert(!strcmp(g.serverName,"Tst"));
+        uint8_t selection[23]={1,255,55,1};
+        send(128,selection,sizeof selection);
+        assert(g.phase==Phase::Selecting && g.spawn.skin==311);
+        g.select(1);
+        selection[2]=74; selection[3]=0;
+        send(128,selection,sizeof selection);
+        assert(g.phase==Phase::Selecting && g.spawn.skin==0);
+        uint8_t outfit[8]={9,0,0,0,44,1};
+        send(153,outfit,8);
+        assert(g.spawn.skin==300);
+        outfit[4]=56;
+        send(153,outfit,8);
+        assert(g.spawn.skin==300);
+    }
+    g.join({},100);
+    assert(g.settings.footMs==50 && !g.settings.models[211]);
+    g.phase=Phase::Playing;
+    uint8_t cmd[]={3,0,0,0,'/','o','k'};
+    auto beforeLines=g.lines;
+    auto writes=io.sends;
+    send(50,cmd,6);
+    assert(g.lines==beforeLines);
+    send(50,cmd,sizeof cmd);
+    assert(g.lines==beforeLines+1 && io.sends==writes && !strcmp(g.history[beforeLines%Session::History].text,"Server: /ok"));
+    float xyz[]={2495,-1663,55};
+    send(13,xyz,12);
+    assert(g.findZ && g.moved && g.spawn.z==55);
+    send(12,xyz,12);
+    assert(!g.findZ && g.spawn.z==55);
+    uint8_t shop[32]="FDCHICK";
+    g.interfaceRpc(33,shop,32);
+    assert(g.shopChanged && !strcmp(g.shopName,"FDCHICK"));
+    shop[0]=0;
+    g.interfaceRpc(33,shop,31);
+    assert(*g.shopName);
+    g.interfaceRpc(33,shop,32);
+    assert(!*g.shopName);
+    unsigned before=io.sends;
+    g.clickMap(NAN,0,0);
+    g.clickMap(3001,0,0);
+    assert(io.sends==before);
+    g.clickMap(1000,-500,0);
+    assert(io.sends==before+1);
+    const uint8_t tick[]={0xe8,3,0,0};
+    send(60,tick,4);
+    assert(g.serverTime(120)==1020);
+    send(60,tick,3);
+    assert(g.serverTime(120)==1020);
+    send(251,tick,4);
+    send(251,tick,4);
+    const uint8_t packet[]={0,0,50,16,252,0};
+    g.datagram(packet,sizeof packet);
+    assert(g.unknownRpcs==2 && g.unknownPackets==1);
+    const uint8_t player[]={8,0,255,0,0,0,0,3,'A','n','n'};
+    send(137,player,sizeof player);
+    g.dialog.id=12;
+    g.checkpoints[0].id=2;
+    g.world.wanted=4;
+    g.index=1;
+    g.riding=42;
+    auto sent=io.sends;
+    send(40,tick,1);
+    assert(g.phase==Phase::Playing);
+    send(40,nullptr,0);
+    assert(g.restarting && g.phase==Phase::Joining && io.opened && io.sends==sent);
+    assert(!g.riding && !g.world.wanted && !g.index && g.dialog.id<0 && g.checkpoints[0].id<0);
+    assert(!strcmp(g.nickname(8),"Ann") && g.serverTime(130)==1030);
+    const uint8_t keepAlive[]={0,0,50,16,23,0};
+    g.update(6100);
+    g.datagram(keepAlive,sizeof keepAlive);
+    g.update(12100);
+    assert(g.restarting && g.phase==Phase::Joining && g.unknownPackets==1);
+    uint8_t init[15]={};
+    init[9]=2;
+    sent=io.sends; // Exclude keepalive traffic.
+    send(139,init,sizeof init);
+    assert(g.phase==Phase::LoadingClass && g.classes==2 && !g.restarting && io.sends==sent+1);
+    g.phase=Phase::Playing;
+    g.service(22200,"");
+    assert(!io.opened && g.phase==Phase::Retry && !g.unknownRpcs && !g.unknownPackets);
+    unsigned t=22200;
+    for (unsigned i=1;i<=3;i++) {
+        assert(g.retries==i);
+        t+=2000u<<(i-1);
+        g.service(t-1,"");
+        assert(!io.opened);
+        g.service(t,"");
+        assert(io.opened && g.phase==Phase::Opening);
+        t+=10001;
+        g.service(t,"");
+    }
+    assert(!io.opened && g.phase==Phase::Failed);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    g.service(10001,"");
+    g.leave();
+    g.service(15000,"");
+    assert(g.phase==Phase::Idle && !io.opened);
+    for (int reason:{32,36,37}) {
+        g.join({},0);
+        g.phase=Phase::Playing;
+        uint8_t end[]={0,0,50,16,uint8_t(reason),0};
+        g.datagram(end,sizeof end);
+        g.service(10,"");
+        assert(!io.opened && g.phase==Phase::Failed);
+    }
+    g.join({},0);
+    g.phase=Phase::Playing;
+    g.world.wanted=6;
+    g.dialog.id=12;
+    g.service(10001,"");
+    Config next;
+    io.expectedPort=7778;
+    strcpy(next.port,"7778");
+    g.join(next,10002);
+    g.service(12002,"");
+    assert(g.phase==Phase::Opening && !g.retries && !g.world.wanted && g.dialog.id<0);
+    g.leave();
+    puts("Restart, clock sync, unhandled IDs, retry limits, cancellation and server change OK");
+#endif
+}
+static void legacyMenuChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    const uint8_t id=127,other=1;
+    uint8_t data[101+33+12*32]={id};
+    memset(data+5,'A',32); // Non-terminated title at maximum wire size.
+    data[49]=1;
+    data[53+4*11]=1;
+    data[133]=12;
+    memcpy(data+134+11*32,"Last",4);
+    auto send=[&](uint8_t code,const uint8_t* bytes,unsigned n) {
+        assert(g.interfaceRpc(code,bytes,n));
+    };
+    send(77,&id,1);
+    assert(!g.menu());
+    for (unsigned n=0;n<sizeof data;n++) send(76,data,n);
+    send(77,&id,1);
+    assert(!g.menu());
+    send(76,data,sizeof data);
+    send(77,&id,1);
+    assert(g.menu() && strlen(g.menu()->title)==32 && g.menuRow==11);
+    assert(!strcmp(g.menu()->cell[0][11],"Last"));
+    data[133]=13;
+    send(76,data,sizeof data);
+    send(78,&other,1);
+    g.navigate(1);
+    assert(g.menuRow==11 && g.menu()->rows==12);
+    const unsigned initial=io.sends;
+    send(78,&id,1);
+    assert(!g.menu() && io.sends==initial);
+    data[133]=12;
+    data[49]=0;
+    send(76,data,sizeof data);
+    send(77,&id,1);
+    g.navigate(-1);
+    g.respond(true,"");
+    assert(g.menu() && g.menuRow==-1 && io.sends==initial);
+    g.respond(false,"");
+    g.respond(false,"");
+    assert(!g.menu() && io.sends==initial+1);
+    shortRpc(g)(40,nullptr,0);
+    send(77,&id,1);
+    assert(!g.menu());
+    g.leave();
+    puts("Legacy menu cache, invalid replacements, blocked rows, server hide and exit OK");
+#endif
+}
+static void reportChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},10);
+    g.phase=Phase::Playing;
+    auto send=shortRpc(g);
+    uint8_t peer[28]={7};
+    send(32,peer,28);
+    auto* remote=g.findRemote(7);
+    assert(remote);
+    assert(g.sendInterval(false)==g.settings.footMs+1);
+    assert(g.sendInterval(true)==g.settings.carMs+1);
+    remote->weapon=22;
+    g.settings.deathDrop=75;
+    send(95,peer,24);
+    send(166,peer,2);
+    send(166,peer,2);
+    assert(g.cashDrops[0].amount==75 && !g.cashDrops[1].amount);
+    unsigned balance=g.money;
+    g.collect(0,0,0,false);
+    assert(g.money==balance+75 && !g.cashDrops[0].amount);
+    g.settings.deathDrop=0;
+    assert(g.pickups[1].id<0);
+    remote->health=100;
+    send(166,peer,1);
+    assert(g.pickups[1].droppedBy==7 && g.pickups[1].model==346);
+    send(97,peer,2);
+    assert(g.pickups[1].id>=0);
+    send(97,peer,1);
+    assert(g.pickups[0].id==7 && g.pickups[1].id<0);
+    uint8_t report[30]={7,0,1,0,0,0,155,1,0,0,4,0,0,0,3};
+    g.interfaceRpc(112,report,29);
+    assert(!g.reportCount);
+    g.interfaceRpc(112,report,30);
+    assert(g.reportCount==1 && g.reports[0].model==411 && g.reports[0].colour==4);
+    report[14]=255;
+    g.interfaceRpc(112,report,30);
+    assert(g.reportCount==1);
+    uint8_t stats[200]{};
+    stats[28*4]=12;
+    stats[35*4]=91;
+    g.interfaceRpc(102,stats,195);
+    assert(!g.serverStats.valid);
+    g.interfaceRpc(102,stats,196);
+    assert(g.serverStats.sent==12 && g.serverStats.received==91);
+    stats[28*4]=5;
+    g.interfaceRpc(102,stats,200);
+    assert(g.serverStats.sent==5 && g.traffic.received>0);
+    uint8_t car[28]={1,0,155,1};
+    send(164,car,28);
+    auto* v=g.vehicle(1);
+    assert(v);
+    uint8_t plate[]={1,0,2,'A','B'};
+    send(123,plate,5);
+    assert(!strcmp(v->plate,"AB"));
+    send(123,plate,4);
+    assert(!strcmp(v->plate,"AB"));
+    plate[2]=0;
+    send(123,plate,3);
+    assert(!v->plate[0]);
+    g.leave();
+    assert(!g.serverStats.valid && !g.reportCount);
+    puts("Weapon drop ownership, plate changes, crime reports and legacy statistics OK");
+#endif
+}
 static void physicsChecks() {
 #ifdef MP_LEGACY
     Fake io;
@@ -196,6 +480,9 @@ static void physicsChecks() {
     const unsigned queuedPlayer=999-Session::MaxRemote;
     uint8_t skin[8]={};
     setId(skin,queuedPlayer); setId(skin+4,285); send(153,skin,8);
+    for (unsigned bad : {74u,312u,65535u}) {
+        setId(skin+4,bad); send(153,skin,8);
+    }
     setId(ent,7); send(32,ent,28); send(163,ent,2);
     setId(ent,999); send(163,ent,2);
     assert(g.findRemote(queuedPlayer)==&g.peers[0] && g.peers[0].to.skin==285);
@@ -205,7 +492,33 @@ static void physicsChecks() {
     assert(!g.findRemote(999) && g.findRemote(1)==&g.peers[0]);
     setId(ent,1); send(163,ent,2);
     for (unsigned i=1;i<Session::MaxRemote;i++) { setId(ent,999-i); send(163,ent,2); }
+    // Fill the stock streamed pools and force the last deferred ID through
+    // every overflow page, including indices beyond the old byte limit.
+    for (int i=1;i<=200;i++) { setId(ent,i); send(32,ent,28); }
+    setId(skin,200); setId(skin+4,311); send(153,skin,8);
+    g.peers[0].to.x=100;
+    g.watch.rpc=126; g.watch.target=200;
+    g.prioritize({});
+    assert(g.findRemote(200)==&g.peers[0] && !g.findRemote(1));
+    g.watch={};
+    for (int i=1;i<200;i++) { setId(ent,i); send(163,ent,2); }
+    assert(g.findRemote(200) && g.findRemote(200)->to.skin==311);
+    setId(ent,200); send(163,ent,2);
     setId(ent+2,411);
+    for (int i=1;i<=700;i++) { setId(ent,i); send(164,ent,28); }
+    uint8_t lock[]={188,2,1,1};
+    send(161,lock,sizeof lock);
+    g.cars[0].pos.x=200; g.cars[1].pos.x=100;
+    g.prioritize({},Surf{1});
+    assert(g.vehicle(1)==&g.cars[0] && g.vehicle(Session::MaxCars+1)==&g.cars[1]);
+    uint8_t forced[]={188,2,0};
+    send(70,forced,sizeof forced);
+    assert(g.riding==700 && g.vehicle(700));
+    send(71,nullptr,0);
+    for (int i=1;i<700;i++) { setId(ent,i); send(165,ent,2); }
+    assert(g.vehicle(700) && g.vehicle(700)->locked==1);
+    setId(ent,700); send(165,ent,2);
+    puts("200 peers, 700 vehicles and deferred changes through final promotion OK");
     for (int i=0;i<=Session::MaxCars;i++) {
         setId(ent,1999-i);
         send(164,ent,28);
@@ -245,6 +558,18 @@ static void physicsChecks() {
         for (auto byte:vehicle) bits(byte,8);
         g.datagram(packet,(bit+7)/8);
         auto* v=g.vehicle(99);
+        const uint8_t params[]={99,0,1,1};
+        send(161,params,3);
+        assert(v && !v->objective);
+        send(161,params,sizeof params);
+        assert(v->objective && v->locked==1 && v->paramsDirty);
+        uint8_t doors[]={99,0,1,0,1,0,1,0,1,1,0,1,0,1,0,1,1,0};
+        send(24,doors,17);
+        assert(v->locked==1);
+        send(24,doors,18);
+        assert(!v->locked && v->siren && v->alarm==1 && v->engine==1 && !v->lights);
+        assert(v->hinges[0]==1 && !v->hinges[1] && !v->hinges[2] && v->hinges[3]==1);
+        assert(!v->hinges[4] && v->hinges[5]==1 && v->openWindows==9);
         assert(v && v->paintjob==1 && v->primary==3 && v->secondary==2);
         assert(v->upgrades[2]==139 && v->upgrades[8]==11 && v->upgrades[12]==74);
         uint8_t event[18]={255,255,2,0,0,0,99};
@@ -267,9 +592,19 @@ static void physicsChecks() {
         assert(io.sends==prior && !v->deathReported);
         g.peers[0]={};
         g.riding=99; g.seat=1;
+        v->hp=1000;
+        assert(!g.tuning(99,1,0));
+        v->hp=0;
         g.reportVehicleDeath(99);
         assert(io.sends==prior);
         g.seat=0;
+        assert(!g.tuning(99,1,1));
+        v->hp=1000;
+        assert(!g.tuning(98,1,0) && !g.tuning(99,3,256,0) && !g.tuning(99,2,999));
+        assert(g.tuning(99,1,1) && g.tuning(99,2,1010) && g.tuning(99,3,45,120));
+        assert(v->paintjob==1 && v->upgrades[8]==11 && v->primary==45 && v->secondary==120);
+        v->hp=0;
+        prior+=3;
         g.reportVehicleDeath(99); g.reportVehicleDeath(99);
         assert(io.sends==prior+1 && v->deathReported);
         uint8_t repair[6]={99};
@@ -280,6 +615,26 @@ static void physicsChecks() {
         g.riding=0;
         g.reportVehicleDeath(99);
         assert(io.sends==prior+2);
+        uint8_t driver[28]={8};
+        send(32,driver,28);
+        auto* peer=g.findRemote(8);
+        assert(peer);
+        peer->car=99;
+        g.riding=99;
+        g.seat=1;
+        g.controllable=false;
+        uint8_t shop[18]={8,0,4,0,0,0,99,0,0,0,1,0,0,0,3};
+        send(96,shop,18);
+        assert(g.passengerShop.car==99 && g.world.interior==3 && v->interior==3);
+        shop[10]=0;
+        send(96,shop,18);
+        assert(!g.passengerShop.car && !g.world.interior && !v->interior && !g.controllable);
+        shop[10]=1;
+        send(96,shop,18);
+        send(71,nullptr,0);
+        g.update(2);
+        assert(!g.passengerShop.car && !g.world.interior && !v->interior);
+        send(163,driver,2);
         send(165,vehicle,2);
         puts("Vehicle death ownership, duplicate suppression and repair OK");
         puts("Full tuning stream-in, updates, malformed events, removal and ID reuse OK");
@@ -310,6 +665,27 @@ static void physicsChecks() {
     assert(g.scene.waiting.count==1);
     g.scene.reset();
     assert(!g.scene.waiting.count && g.scene.findSlot(1)<0);
+    for (int i=1;i<=1000;i++) {
+        setId(crate,i);
+        g.scene.rpc(44,crate,sizeof crate,0);
+    }
+    assert(g.scene.waiting.full() && g.scene.waiting.find(1000));
+    for (int i=1;i<=1000-Scene::Capacity;i++) {
+        setId(crate,i);
+        g.scene.rpc(47,crate,2,0);
+    }
+    assert(!g.scene.waiting.count && g.scene.findSlot(1000)>=0);
+    g.scene.reset();
+    assert(g.scene.waiting.entries.size()==32);
+    for (int i=1;i<=Scene::Capacity+1;i++) {
+        setId(crate,i);
+        g.scene.rpc(44,crate,sizeof crate,0);
+    }
+    g.scene.objects[0].pos[0]=100; g.scene.objects[1].pos[0]=80;
+    g.update(303);
+    g.prioritize({},Surf{0,{},1});
+    assert(g.scene.findSlot(1)==0 && g.scene.findSlot(Scene::Capacity+1)==1);
+    g.scene.reset();
     printf("Stream capacity %u peers, %d vehicles, %d objects, deferred updates, cancellation and reuse OK\n",
            Session::MaxRemote,Session::MaxCars,Scene::Capacity);
     uint8_t style[]={0,0,5};
@@ -354,6 +730,14 @@ static void physicsChecks() {
     assert(g.preview.object<0);
     setId(crate,9);
     assert(g.scene.rpc(44,crate,sizeof crate,0));
+    uint8_t material[]={9,0,1,2,0xf7,4,7,'b','o','x','.','T','x','D',3,'o','a','k',1,2,3,4};
+    send(84,material,sizeof material);
+    const auto& applied=g.scene.materials[0];
+    assert(applied.owner==9 && applied.index==2 && !strcmp(applied.value.txd,"box"));
+    assert(!strcmp(applied.value.texture,"oak") && applied.value.color==0x04030201);
+    material[8]='/';
+    send(84,material,sizeof material);
+    assert(!strcmp(applied.value.txd,"box"));
     send(81,object,2);
     assert(g.preview.object==9);
     float point[]={1,2,3};
@@ -483,10 +867,54 @@ void combatChecks() {
     assert(g.gear.ammo(22)==9);
     g.datagram(reset,sizeof reset);
     assert(!g.gear.has(22) && g.resetGear);
+    // Full lag compensation rotates the offset into target axes.
+    for (float heading : {0.f,90.f,-165.f}) {
+        Spawn rotated{0,0,0,heading,0,.46f,-.37f};
+        float rel[]={.21f,-.73f,.4f};
+        HitFrame frame(rotated);
+        frame.local(rel);
+        frame.world(rel);
+        assert(fabsf(rel[0]-.21f)<.0001f && fabsf(rel[1]+.73f)<.0001f && fabsf(rel[2]-.4f)<.0001f);
+    }
+    HitPose pose;
+    for (int k=1;k<=5;k++) pose.set(k,0,0,.15f*k-.15f);
+    pose.set(22,.2f,0,.34f);
+    pose.set(23,.3f,.25f,.51f);
+    pose.set(24,.08f,.5f,.58f);
+    const float raised[]={.08f,.46f,.58f};
+    float from[]={.3f,-1.f,.51f},ray[]={0,1,0},distance=10;
+    pose.trace(from,ray,distance);
+    assert(distance>1 && distance<1.25f);
+    distance=.5f;
+    pose.trace(from,ray,distance);
+    assert(distance==.5f);
+    assert(pose.part(raised,100)==6 && !pose.part(raised,200));
+    assert(hitPart(0,.6f,false)==9 && hitPart(0,.12f,true)==9);
+    assert(hitPart(-.24f,.25f,false)==5 && hitPart(.24f,.25f,false)==6);
+    assert(hitPart(-.1f,-.4f,false)==7 && hitPart(.1f,-.4f,false)==8);
+    assert(hitPart(0,-.2f,false)==4 && hitPart(0,0,false)==3);
+    for (uint8_t special : {1,2,3,4,5,6,7,8,10,11,12,13,20,21,22,23,24,25,68,0}) {
+        send(88,&special,1);
+        assert(g.action.special==special);
+    }
+    uint8_t invalid=99;
+    send(88,&invalid,1);
+    assert(!g.action.special);
     // One streamed player firing a Colt at us. Check truncation, armour
     // absorption and suppression of duplicate bullet sequence numbers.
     g.peers[0].id=1; g.peerSlot[1]=1;
     g.id=0;
+    g.settings.localChat=true; g.settings.chatRadius=5;
+    g.footPoseValid=true; g.footPose={};
+    uint8_t nearby[]={1,0,2,'h','i'};
+    auto chatBefore=g.lines;
+    g.peers[0].to.z=6;
+    send(101,nearby,sizeof nearby);
+    assert(g.lines==chatBefore);
+    g.peers[0].to.z=5;
+    send(101,nearby,sizeof nearby);
+    assert(g.lines==chatBefore+1);
+    g.peers[0].to.z=0; g.settings.localChat=false; g.footPoseValid=false;
     g.armour=5;
     uint8_t shot[48]={0,0,48,176,2,206,1,0,1};
     shot[47]=22;
@@ -538,6 +966,11 @@ void combatChecks() {
     g.gear.give(22,5);
     g.gear.selected=22;
     const float point[3]{};
+    g.settings.lagComp=0;
+    const auto sentBefore=io.sends;
+    g.shoot(-1,22,point,point);
+    assert(io.sends==sentBefore);
+    g.settings.lagComp=1;
     g.shoot(-1,22,point,point,target.id);
     ownTeam[2]=255;
     send(69,ownTeam,3);
@@ -547,6 +980,10 @@ void combatChecks() {
     actor[2]=25;
     float hp=100;
     memcpy(actor+22,&hp,4);
+    actor[2]=74;
+    g.actorRpc(171,actor,sizeof actor);
+    assert(!g.findActor(0));
+    actor[2]=25;
     g.actorRpc(171,actor,26);
     assert(!g.findActor(0));
     g.actorRpc(171,actor,sizeof actor);
@@ -575,8 +1012,11 @@ void combatChecks() {
     g.armour=25;
     g.impact(g.id,g.id,54,18,3);
     assert(g.health==79 && g.armour==25 && g.lastWeapon==54);
+    for (int i=0;i<4;i++) g.impact(1,g.id,22,8.25f);
+    assert(g.health==71 && g.armour==0);
     g.riding=3;
-    g.impact(1,g.id,22,120);
+    g.settings.instagib=true;
+    g.impact(1,g.id,22,8.25f);
     assert(g.dead() && !g.health && !g.armour && !g.riding && g.lastAttacker==1 && g.lastWeapon==22);
     auto sent=io.sends;
     g.impact(1,g.id,22,120);
@@ -742,8 +1182,60 @@ void chatChecks() {
     };
     expect("hi",{0,0,66,52,20,101,225,128,38,134,144});
     expect("/help",{0,0,66,100,20,50,228,128,80,0,0,2,246,134,86,199,0});
+    expect("/rcon players",{0,0,66,96,201,7,0,0,0,'p','l','a','y','e','r','s'});
+    expect("  /RCON   LOGIN Case",{0,0,66,120,201,10,0,0,0,'l','o','g','i','n',' ','C','a','s','e'});
+    assert(!Rcon("/rconhelp").command && !Rcon("/rcon loginx").password);
+    assert(!session.chat("/rcon") && !session.chat("/rcon login  "));
+    assert(!session.chat("/a\n/b"));
+    for (int i=0;i<4;i++) assert(session.chat("/help"));
+    assert(!session.chat("/overflow"));
     session.leave();
     assert(!session.lines && !session.chat("offline"));
+    session.join({},0);
+    session.phase=Phase::Joining;
+    auto check=shortRpc(session);
+    unsigned before=io.sends;
+    uint8_t probe[10]={72,255,255,255,255,255,255,255,255};
+    check(103,probe,8); check(103,probe,10);
+    for (int type:{2,5,69,70,71,255}) {
+        probe[0]=type;
+        check(103,probe,9);
+    }
+    assert(io.sends==before);
+    probe[0]=72;
+    io.capture=true;
+    check(103,probe,9);
+    assert(io.sends==before+1 && io.n==15);
+    const uint8_t header[]={0,0,66,76,20,103,227,4};
+    for (unsigned i=0;i<sizeof header;i++)
+        assert(io.reply[i+1]==uint8_t(encodeByte[header[i]]^((i&1) ? (7777^0xcc) : 0)));
+    io.capture=false; io.n=0;
+    session.leave();
+    session.join({},0);
+    session.phase=Phase::Playing;
+    before=io.sends;
+    probe[0]=2;
+    check(103,probe,9); // No runtime bound.
+    session.physicalFlags=[](uint32_t&){ return false; };
+    check(103,probe,9); // Entity not ready.
+    session.physicalFlags=[](uint32_t& flags){ flags=0x12345678; return true; };
+    session.spectating=true;
+    check(103,probe,9);
+    session.spectating=false;
+    check(103,probe,8); check(103,probe,10);
+    for (int type:{5,69,70,71}) { probe[0]=type; check(103,probe,9); }
+    assert(io.sends==before);
+    io.capture=true;
+    probe[0]=2;
+    check(103,probe,9);
+    // Compressed RPC size occupies twelve bits, followed by type,
+    // the little-endian mask and a zero result byte.
+    const uint8_t flagsFrame[]={0,0,66,76,20,103,227,0,0x27,0x85,0x63,0x41,0x20,0};
+    assert(io.sends==before+1 && io.n==int(sizeof flagsFrame+1));
+    for (unsigned i=0;i<sizeof flagsFrame;i++)
+        assert(io.reply[i+1]==uint8_t(encodeByte[flagsFrame[i]]^((i&1) ? (7777^0xcc) : 0)));
+    io.capture=false;
+    session.leave();
 #endif
 }
 void sessionChecks() {
@@ -1541,6 +2033,20 @@ static void previewChecks() {
     uint8_t update[]={7,0,3,0,'a',':','b'};
     assert(g.interfaceRpc(105,update,sizeof update) && !strcmp(l.text,"a:b"));
     assert(g.interfaceRpc(135,p,2) && l.id<0 && !l.image());
+    for (int i=0;i<Session::MaxLabels;i++) {
+        p[0]=i; p[1]=i>>8;
+        assert(g.interfaceRpc(134,p,79) && g.labels[i].id==i);
+    }
+    g.selecting=true;
+    g.focus=Session::MaxLabels-1;
+    g.navigate(1);
+    assert(g.focus==0);
+    g.navigate(-1);
+    assert(g.focus==Session::MaxLabels-1);
+    assert(g.interfaceRpc(135,p,2) && g.focus==0);
+    g.leave();
+    assert(g.labels.size()==96 && g.labels[0].id<0);
+    puts("Global and per-player TextDraw limits, focus wrap and reset OK");
 }
 
 static void sceneChecks() {
@@ -1628,6 +2134,107 @@ static void releaseChecks() {
     }
     g.leave();
 }
+static void syncFrameChecks() {
+#ifdef MP_LEGACY
+    Fake socket;
+    socket.game=true;
+    Session g(socket);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    g.id=0;
+    auto& peer=g.peers[0];
+    peer.id=1; g.peerSlot[1]=1;
+    auto& cab=g.cars[0]; cab.id=9; cab.model=560; g.carSlot[9]=1;
+    auto& trailer=g.cars[1]; trailer.id=10; trailer.model=435; g.carSlot[10]=2;
+    // A single unreliable RakNet message. Keep the transport sequence
+    // independent from the contents to inject repeats and out-of-order frames.
+    uint8_t packet[96]{};
+    unsigned bit=0;
+    auto bits=[&](unsigned n,unsigned v) {
+        while (n--) {
+            packet[bit/8]|=((v>>n)&1)<<(7-bit%8);
+            ++bit;
+        }
+    };
+    auto le=[&](unsigned n,unsigned v) {
+        while (n--) { bits(8,v); v>>=8; }
+    };
+    auto put=[&](float f) { unsigned w; memcpy(&w,&f,4); le(4,w); };
+    auto begin=[&](unsigned serial,unsigned id,unsigned length) {
+        memset(packet,0,sizeof packet); bit=0;
+        bits(1,0); le(2,serial); bits(4,6); bits(1,0);
+        if (length<32) { bits(2,2); bits(8,length*8); }
+        else { bits(1,0); le(2,length*8); }
+        bit=(bit+7)&~7u;
+        le(1,id); le(2,1);
+    };
+    auto send=[&] { g.datagram(packet,(bit+7)/8); };
+    auto aim=[&](unsigned serial,float y,float z,float origin) {
+        begin(serial,203,34); le(1,53);
+        put(0); put(y); put(z); put(origin); put(2); put(3); put(z);
+        le(1,193); le(1,42); send();
+    };
+    aim(65535,1,0,1); aim(0,0,1,4);
+    aim(65534,1,0,8); aim(1,0,0,9); aim(1,1,0,NAN);
+    assert(peer.hasAim && peer.aimSerial==0 && peer.aimOrigin[0]==4);
+    assert(fabsf(peer.pitch+1.5707963f)<.0001f && peer.weaponState==3);
+    assert(peer.cameraMode==53 && peer.zoom==1 && peer.aspect==42 && peer.aimZ==1);
+    auto passenger=[&](unsigned serial,unsigned seat) {
+        begin(serial,211,27); le(2,9); le(1,64|seat); le(1,28);
+        le(1,85); le(1,21); le(4,0); le(2,4);
+        put(2); put(3); put(4); send();
+    };
+    passenger(1,1); passenger(2,129);
+    assert(peer.seat==1 && peer.cuffed && !peer.aiming && !peer.attacking);
+    passenger(3,2); passenger(2,1); passenger(4,4);
+    assert(peer.car==9 && peer.seat==2 && peer.health==85 && peer.armour==21);
+    assert(!peer.cuffed && peer.attacking && peer.aiming && peer.serial==3);
+    begin(4,209,70); le(2,9); le(1,2);
+    put(1); put(0); put(0); put(0); put(1); put(0);
+    put(1); put(2); put(3); put(.1f); put(0); put(0);
+    put(0); put(0); put(.02f); put(875); send();
+    assert(cab.loose && cab.hp==875 && cab.predicted(100).angle>5);
+    auto driver=[&](unsigned serial) {
+        // Optional thrust/train data precedes the trailer presence bit.
+        begin(serial,200,44); le(2,9); le(2,128); le(2,0); le(2,0);
+        bits(4,0); le(4,0); le(2,0); put(1); put(2); put(3); put(0);
+        le(2,850); le(1,240); le(1,0); bits(3,3); le(4,12345); bits(1,1); le(2,10); send();
+    };
+    driver(5);
+    assert(!peer.seat && !cab.loose && cab.trailer==10 && cab.hp==850);
+    assert(cab.landingGear && cab.thrustOrTrainSpeed==12345 && cab.steering==128);
+    begin(6,210,57); le(2,10);
+    put(1); put(-3); put(3); put(1); put(0); put(0); put(0);
+    put(0); put(.1f); put(0); put(.02f); put(0); put(0); send();
+    driver(7);
+    assert(trailer.loose && fabsf(trailer.predicted(100).pitch-.1f)<.001f);
+    assert(fabsf(trailer.predicted(100).y+2.5f)<.001f);
+    // Mode 2 impact in world axes on a seated local passenger. RPC 115
+    // needs the lateral position in the turned vehicle's own frame.
+    g.riding=9; g.seat=1; g.settings.lagComp=2;
+    g.targetFrame=[](unsigned number,bool car,Spawn& out) {
+        if (car || number) return false;
+        out={1,2,3,90};
+        return true;
+    };
+    static bool classified=false;
+    g.posePart=[](int id,const float* local)->unsigned {
+        classified=id==0 && fabsf(local[0]-.25f)<.001f && fabsf(local[1])<.001f;
+        return 6;
+    };
+    begin(7,206,43); le(1,1); le(2,0);
+    put(1); put(2); put(3); put(1); put(2.25f); put(3);
+    put(0); put(.25f); put(0); le(1,22); send();
+    assert(classified);
+    g.riding=g.seat=0;
+    g.settings.lan=true;
+    begin(8,207,35); bits(2,0); le(2,0);
+    put(1); put(2); put(3); bits(4,0); le(4,0); le(2,0);
+    le(1,240); le(2,0); put(0); bits(2,1); le(2,1189); le(2,260); send();
+    assert(!peer.car && peer.blendMs==15 && peer.animation==1189 && peer.animationFlags==260);
+    g.leave();
+#endif
+}
 static void predictionChecks() {
     mp::Remote r{};
     r.synced=true;
@@ -1669,12 +2276,141 @@ static void predictionChecks() {
     assert(v.turnRate==0);
     v.driverSnapshot(8,{200,201,0,-166},north,400);
     assert(v.turnRate==0);
+    v.driverSnapshot(8,{200,201.1f,0,-165,0,.03f,.015f},north,415);
+    auto bank=v.predicted(430);
+    assert(bank.pitch>.059f && bank.roll>.029f && bank.angle>-164.1f);
+    float rates[]={1,2,3},a,b,c;
+    HitFrame::worldRates(bank,rates);
+    HitFrame::localRates(bank,rates,a,b,c);
+    assert(fabsf(a-1)+fabsf(b-2)+fabsf(c-3)<.0001f);
+    float chassis[]={1,2,3};
+    HitFrame::worldRates(bank,chassis,false);
+    HitFrame::localRates(bank,chassis,a,b,c,false);
+    assert(fabsf(a-1)+fabsf(b-2)+fabsf(c-3)<.0001f && chassis[2]==3);
+    r.blendMs=15; r.from={}; r.to={.075f,0,0}; r.time=0xfffffff0;
+    r.travel[0]=5;
+    assert(fabsf(r.sample(0xffffffff).x-.075f)<.0001f && fabsf(r.sample(200).x-.225f)<.0001f);
     puts("Foot and driver prediction, packet gaps, turns, stops, teleports and clock wrap OK");
 }
+// Run against a private loopback server and issue gmx from its console.
+static int restartTest(const char* port,bool reconnect) {
+    mp::Config cfg;
+    strcpy(cfg.nick,"LocalRestart");
+    if (strlen(port)>=sizeof cfg.port) return 2;
+    strcpy(cfg.port,port);
+    mp::Session g(mp::udp());
+    g.join(cfg,0);
+    bool playing=false;
+    const auto revision=g.gameRevision;
+    for (unsigned t=0;t<30000 && g.live();t+=10) {
+        if (reconnect) g.service(t,"");
+        else g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing) {
+            if (playing && g.gameRevision!=revision) {
+                printf("Respawn after %s OK, unhandled RPCs %u, packets %u\n",
+                       reconnect ? "reconnect" : "mode restart",g.unknownRpcs,g.unknownPackets);
+                g.leave();
+                return 0;
+            }
+            if (!playing) {
+                puts(reconnect ? "First spawn OK, ready for outage" : "First spawn OK, ready for gmx");
+                fflush(stdout);
+            }
+            playing=true;
+            g.onFoot(g.spawn.x,g.spawn.y,g.spawn.z-.9f,0,0);
+        }
+        usleep(10000);
+    }
+    fprintf(stderr,"Restart failed, phase %d, %s\n",int(g.phase),g.error);
+    g.leave();
+    return 1;
+}
+static void downloadChecks() {
+    mp::Config cfg;
+    assert(!cfg.dl);
+    cfg.dl=true;
+    mp::Downloads d;
+    uint8_t model[39]={0,0,0,0,1,0,0,0,2,1,0,0,0,0x39,5,0,0,0x18,0xfc,0xff,0xff};
+    model[29]=model[33]=9;
+    assert(d.receive(179,model,38,cfg,0));
+    assert(!d.receive(179,model,sizeof model,cfg,0));
+    assert(d.base(-1000)==-1);
+    uint8_t world[4]={1};
+    assert(!d.receive(48,world,4,cfg,1) && d.base(-1000)==1337);
+    world[0]=0;
+    assert(!d.receive(48,world,4,cfg,2));
+    unsigned action=0;
+    uint32_t checksum=0;
+    assert(!d.tick(cfg,101,action,checksum) && !action);
+    assert(!d.tick(cfg,102,action,checksum) && action==184);
+    assert(!d.tick(cfg,103,action,checksum) && !action);
+    world[0]=1;
+    assert(!d.receive(48,world,4,cfg,104) && d.pending);
+    assert(!d.receive(185,nullptr,0,cfg,105) && d.stage==mp::Downloads::Scan);
+    d.stage=mp::Downloads::Url;
+    uint8_t link[64]={6,1};
+    const char* url="http://127.0.0.10:7777/test.dff";
+    link[6]=strlen(url);
+    memcpy(link+7,url,link[6]);
+    assert(d.receive(183,link,7+link[6],cfg,120) && d.fd<0);
+    assert(d.tick(cfg,20106,action,checksum));
+    d.reset();
+    assert(d.stage==mp::Downloads::Idle && !d.total && !d.world);
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    auto send=shortRpc(g);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    send(48,world,4);
+    assert(!g.downloads.world);
+    g.join(cfg,0);
+    g.phase=Phase::Playing;
+    send(48,world,4);
+    assert(g.downloads.world==1);
+    const uint8_t skin[]={0,0,7,0,0,0,0x21,0x4e,0,0};
+    g.id=0;
+    send(153,skin,sizeof skin);
+    assert(g.spawn.skin==7);
+    g.leave();
+#endif
+    puts("DL world filtering, URL policy, acknowledgement, reset and skin layout OK");
+}
+static int downloadTest(const char* port) {
+    mp::Config cfg;
+    cfg.dl=true;
+    if (strlen(port)>=sizeof cfg.port) return 2;
+    strcpy(cfg.nick,"LocalDL");
+    strcpy(cfg.port,port);
+    mp::Session g(mp::udp());
+    g.join(cfg,0);
+    for (unsigned t=0;t<25000 && g.live();t+=10) {
+        g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing && g.downloads.total && g.downloads.stage==mp::Downloads::Idle) {
+            printf("DL spawn OK, %u models, %u bytes requested, %u unknown RPCs\n",
+                   g.downloads.total,g.downloads.budget,g.unknownRpcs);
+            g.leave();
+            return 0;
+        }
+        usleep(10000);
+    }
+    fprintf(stderr,"DL failed, phase %d, stage %d, %u models, %s\n",int(g.phase),
+            int(g.downloads.stage),g.downloads.total,g.error ? g.error : "");
+    g.leave();
+    return 1;
+}
 int main(int argc, char **argv) {
+    if (argc==3 && !strcmp(argv[1],"--dl")) return downloadTest(argv[2]);
+    if (argc==3 && !strcmp(argv[1],"--restart")) return restartTest(argv[2],false);
+    if (argc==3 && !strcmp(argv[1],"--reconnect")) return restartTest(argv[2],true);
     if (argc==3 && !strcmp(argv[1],"--visibility-peer")) return visibilityPeer(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--hud-send")) return hudPeer(argv[2],true);
     if (argc==3 && !strcmp(argv[1],"--hud-watch")) return hudPeer(argv[2],false);
+    downloadChecks();
+    reportChecks();
     physicsChecks();
     audioStreamChecks();
     serverHudChecks();
@@ -1701,9 +2437,12 @@ int main(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"--target")) return combatTest(false);
     if (argc==3 && !strcmp(argv[1],"--peer")) return peerTest(argv[2]);
     releaseChecks();
+    syncFrameChecks();
     predictionChecks();
     checks();
     sessionChecks();
+    recoveryChecks();
+    legacyMenuChecks();
     orderingChecks();
     chatChecks();
     combatChecks();

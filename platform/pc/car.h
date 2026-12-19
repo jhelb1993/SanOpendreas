@@ -78,6 +78,7 @@ struct Car {
     float wheelSpin[4],wheelRate[4];
     scm::CarMods mods{};
     int paintjob=-1;
+    scm::Plate plate{};
     uint8_t extras{}; // 0506, bit 7 distinguishes an explicit empty selection.
     int16_t savedColours[2]{};
     bool boosting{},hydraulicHigh{},hydraulicHeld{};

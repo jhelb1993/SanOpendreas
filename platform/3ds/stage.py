@@ -87,7 +87,7 @@ def stage(root, dest):
     for name in re.findall(r'"([a-z0-9_]+)"', aliases.read_text()):
         models.update((name+'.dff', name+'.txd'))
     if (root/'SAMP/SAMP.img').is_file():
-        extra = {'handcuffs01.dff', 'police_things.txd'}
+        extra = {'handcuffs01.dff', 'police_things.txd', 'samp.ifp'}
         for name in re.findall(r'[{]3[01]\d, "([a-z0-9_]+)"', aliases.read_text()):
             extra.update((name+'.dff', name+'.txd'))
         (dest/'SAMP').mkdir(exist_ok=True)

@@ -24,6 +24,9 @@ stock CreateTestMenu() {
         new title[48];
         if (testColumns==1) format(title,sizeof title,"  TEST MENU");
         else format(title,sizeof title,"  TESTS    %02d / %02d",i+1,testColumns);
+        #if defined TEST_LEGACY_MENU
+            format(title,sizeof title,"  Menu tests  >");
+        #endif
         new Text:h=TextDrawCreate(x,53.0,title);
         testHeader[i]=h;
         TextDrawFont(h,TEXT_DRAW_FONT_1);
@@ -34,6 +37,9 @@ stock CreateTestMenu() {
         TextDrawBoxColour(h,0x62E5C4FF);
         TextDrawColour(h,0x09202AFF);
         TextDrawSetShadow(h,0);
+        #if defined TEST_LEGACY_MENU
+            TextDrawSetSelectable(h,true);
+        #endif
     }
     for (new i=0;i<sizeof TestActions;i++) {
         new Float:x=i<TestRows ? 14.0 : 489.0;
@@ -90,6 +96,12 @@ stock TestMenu(playerid, const cmdtext[]) {
 }
 stock TestClick(playerid, Text:clickedid) {
     if (!testsOpen[playerid]) return 0;
+    #if defined TEST_LEGACY_MENU
+        if (clickedid==testHeader[0]) {
+            new command[]="/menus";
+            return OnPlayerCommandText(playerid,command);
+        }
+    #endif
     new i=0;
     while (i<sizeof TestActions && clickedid!=testButtons[i]) i++;
     if (i==sizeof TestActions && clickedid!=INVALID_TEXT_DRAW) return 0;

@@ -12,7 +12,7 @@ namespace {
 constexpr unsigned Header=4804, Limit=16*1024*1024;
 struct Bank {
     unsigned pack,offset,size,count;
-    bool checked;
+    bool checked,preloaded;
 };
 struct Entry {
     uint16_t bank,id;
@@ -21,7 +21,7 @@ struct Entry {
 Bank banks[1024];
 FILE* packs[16];
 Entry entries[512];
-unsigned requested,processed;
+unsigned requested,processed,preloadBytes;
 Stats state;
 bool ready;
 
@@ -69,7 +69,7 @@ void releaseSamples() {
     for (auto& b:banks) b={};
     ready=false;
     state={};
-    requested=processed=0;
+    requested=processed=preloadBytes=0;
 }
 
 void init() {
@@ -88,7 +88,7 @@ void init() {
             uint8_t rec[12];
             if (fread(rec,1,12,lookup)!=12) break;
             if (rec[0]>=16 || !packs[rec[0]] || dword(rec+8)>UINT_MAX-Header) continue;
-            b={rec[0],dword(rec+4),dword(rec+8),0,false};
+            b={rec[0],dword(rec+4),dword(rec+8),0,false,false};
             if (b.size) ready=true;
         }
     }
@@ -128,8 +128,17 @@ const aehw::Sample* sample(int h) {
 void addRef(int) {}
 void release(int) {}
 void pin(uint16_t b,uint16_t id) { find(b,id); }
-void requestBank(uint16_t b,bool) {
+void requestBank(uint16_t b,bool pinned) {
     const int count=numSounds(b);
+    // Optional SCRIPT preloads share the resident cache with one-shot SFX.
+    // Reserve the last quarter for on-demand sounds, even with modded banks.
+    if (!pinned && b>=147 && count>0) {
+        auto& bank=banks[b];
+        if (bank.preloaded || requested+unsigned(count)>384 ||
+            bank.size>Limit/4-preloadBytes || state.bytes+bank.size>Limit*3/4) return;
+        preloadBytes+=bank.size;
+        bank.preloaded=true;
+    }
     for (int i=0;i<count;i++) find(b,i);
 }
 bool bankReady(uint16_t b) {

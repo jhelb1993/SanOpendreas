@@ -31,10 +31,12 @@ struct State {
     struct Launch { float x{},y{},z{}; bool active{}; } launch{};
     const anim::Local* prior=nullptr;
     int priorWeight=0;
+    anim::Player* lowerBody=nullptr;
     float gunTravel=0;
     int area=0;
     bool frozen=false,skipCollision=false;
     struct Barrel { float angle{},speed{}; } barrel{};
+    int reloadAge=-1;
     float aimBlend=0; // Visual only, independent of the network firing flags.
 };
 const State* lookup(int handle);

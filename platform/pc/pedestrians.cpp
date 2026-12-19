@@ -2,7 +2,7 @@
 #include "game/world.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/street.h"
-#include "src/multiplayer/session.h"
+#include "platform/pc/custom_models.h"
 #include "game/animstore.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
@@ -133,7 +133,8 @@ static_assert(ExtraSkins==1+mp::Session::MaxRemote+mp::Session::MaxActors);
 unsigned onlineModels[ExtraSkins];
 // A failed GPU allocation or an interrupted read must not blacklist a skin
 // for the rest of the session. Back off while other IDs continue streaming.
-uint32_t skinFrame, retrySkin[312];
+constexpr unsigned SkinKeys=312+mp::Downloads::Capacity;
+uint32_t skinFrame, retrySkin[SkinKeys];
 int job,types[Models],loaded;
 int temper[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
 unsigned lastUse[Models],serial,groupSeed;
@@ -1042,6 +1043,7 @@ int loadedSkin(unsigned model) {
     return -1;
 }
 void clearSkins() {
+    memset(retrySkin+312,0,sizeof retrySkin-sizeof(*retrySkin)*312);
     for (int i=0;i<ExtraSkins;i++) if (onlineModels[i]) {
         releaseModel(Models+i);
         onlineModels[i]=0;
@@ -1052,19 +1054,30 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
     // Local skin first, then the closest distinct nonresident skins.
     ++skinFrame;
     unsigned wanted[ExtraSkins]{},n=0;
-    bool requested[312]{};
+    bool requested[SkinKeys]{};
+    const auto& dl=mp_game::modelSession().downloads;
+    auto key=[&](unsigned model)->unsigned {
+        if (model<312) return model;
+        if (model<20001 || model>30000) return 0;
+        int i=dl.index(int(model));
+        if (i<0) return 0;
+        unsigned k=312u+i;
+        if (dl.models[i].ready!=3 || (retrySkin[k] && int32_t(skinFrame-retrySkin[k])<0))
+            return unsigned(dl.models[i].base);
+        return k;
+    };
     // Prefer shared models under pressure. Input order breaks ties by
     // distance and keeps the local and spectated players ahead of crowds.
-    unsigned char uses[312]{};
+    unsigned char uses[SkinKeys]{};
     if (count>budget) for (unsigned i=0;i<count;i++) {
-        unsigned id=models[i];
-        if (id<312 && uses[id]<254) uses[id]=i<pinned ? 255 : uses[id]+1;
+        unsigned id=key(models[i]);
+        if (uses[id]<254) uses[id]=i<pinned ? 255 : uses[id]+1;
     }
     for (unsigned i=0;i<count;i++) {
-        unsigned id=models[i];
-        if (!id || id>=312 || requested[id] || !*skins[id].model) continue;
+        unsigned id=key(models[i]);
+        if (!id || requested[id] || (id<312 && !*skins[id].model)) continue;
         if (retrySkin[id] && int32_t(skinFrame-retrySkin[id])<0) continue;
-        if (id>=300 && !pc_weapons::multiplayerAssets().archives[0]) continue;
+        if (id>=300 && id<312 && !pc_weapons::multiplayerAssets().archives[0]) continue;
         if (loadedSkin(id)>=0) continue;
         unsigned at=n;
         while (at && uses[wanted[at-1]]<uses[id]) --at;
@@ -1078,7 +1091,8 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
     int free=-1;
     for (unsigned i=0;i<budget;i++) {
         if (!onlineModels[i]) { free=i; continue; }
-        if (requested[onlineModels[i]]) requested[onlineModels[i]]=false;
+        auto k=key(onlineModels[i]);
+        if (requested[k]) requested[k]=false;
         else if (free<0) free=i;
     }
     if (free<0) return;
@@ -1086,12 +1100,13 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
         int slot=Models+free;
         if (onlineModels[free]) releaseModel(slot);
         pedparse_ide_entry entry{};
-        entry.id=id;
-        memcpy(entry.model,skins[id].model,32);
-        memcpy(entry.txd,skins[id].txd,32);
-        memcpy(entry.type,skins[id].type,32);
+        entry.id=id<312 ? int(id) : dl.models[id-312].id;
+        auto base=mp_game::baseSkin(entry.id);
+        memcpy(entry.model,skins[base].model,32);
+        memcpy(entry.txd,skins[base].txd,32);
+        memcpy(entry.type,skins[base].type,32);
         if (loadModel(world,slot,entry)) {
-            onlineModels[free]=id;
+            onlineModels[free]=entry.id;
             retrySkin[id]=0;
         } else {
             releaseModel(slot);
@@ -1102,6 +1117,7 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
     }
 }
 GaitClip gaitClip(unsigned skin,int motion) {
+    skin=mp_game::baseSkin(skin);
     if (!skin || skin>=312 || unsigned(motion)>PC_SPRINT) return {};
     const auto& c=cycles[groups[skins[skin].group].slots[motion]];
     if (!c.handle) return {};
@@ -1113,6 +1129,7 @@ bool gaitAnimation(unsigned id) {
     return false;
 }
 bool femaleSkin(unsigned model) {
+    model=mp_game::baseSkin(model);
     return model<312 && !strcmp(skins[model].type,"CIVFEMALE");
 }
 int cachedSkin(unsigned model) {
@@ -1123,6 +1140,7 @@ int cachedSkin(unsigned model) {
 int networkSkin(unsigned model,unsigned id) {
     int slot=cachedSkin(model);
     if (slot>=0) return slot;
+    if (model>=312) return networkSkin(mp_game::baseSkin(model),id);
     if (model>=300 && model<=311) {
         // Extra SA-MP skins are optional. Prefer an available local officer.
         if (pc_police::ready && (model<308 || model>=310)) return pc_police::Skin;

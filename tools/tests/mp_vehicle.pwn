@@ -52,6 +52,7 @@ new TestActions[][][] = {
     {"Side camera", "/watchside"},
     {"Camera path", "/watchpath"},
     {"Stop watching", "/watchoff"},
+    {"Physical flags", "/physics"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -76,7 +77,18 @@ public OnGameModeInit() {
  CreateVehicle(413,1770.0,-2330.0,13.85,0.0,3,1,-1);
  return 1;
 }
+public OnClientCheckResponse(playerid, actionid, memaddr, retndata) {
+ if (actionid==2) {
+  printf("Physical flags %08x result %d",memaddr,retndata);
+  SendClientMessage(playerid,-1,"Physical flags %08x",memaddr);
+ }
+ return 1;
+}
 public OnPlayerCommandText(playerid,cmdtext[]) {
+ if (!strcmp(cmdtext,"/physics")) {
+  SendClientCheck(playerid,2,0,0,4);
+  return 1;
+ }
  if (TestMenu(playerid,cmdtext)) return 1;
  if (!strcmp(cmdtext,"/watchoff")) {
   TogglePlayerSpectating(playerid,false);

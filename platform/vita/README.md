@@ -93,6 +93,13 @@ For an installed Vita3K build, run `vita3k --frontend sdl -r GTASD0001`.
 
 ## Multiplayer
 
+For a 0.3.DL server, select the server first and enable **0.3.DL DOWNLOADS**
+in its details before joining. Switching servers resets this option.
+The client accepts HTTP from the server IP on its game port or 7777 and
+caches files in `ux0:data/sanopendreas/dl`. Rendering supports standard PC DFF/TXD
+files up to 4 MiB each. Unsupported meshes and textures fall back to
+base models. Objects use the base model for collision.
+
 The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
 Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
 Press Up on the first row for search, sorting and refresh. Confirm a server
@@ -122,8 +129,9 @@ Global objects, player objects and accessories share 384 slots.
 When holding a drink or cigarette, use Circle or R to use it and Triangle to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
 The built-in multiplayer client can join servers without installing the
-Windows SA:MP client. Only the extra skins 300–311 and the handcuff
-model require the optional local `SAMP/SAMP.img`.
+Windows SA:MP client. The extra skins 300–311, handcuff model and
+`SAMP:FishingIdle` require the optional local `SAMP/SAMP.img`.
+Online play always uses manual aim, including controller input and rockets.
 Refresh the staged game directory to include the optional archive. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
 aim, hit reports, armour, death and respawn. Nearby players in view have
 name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
@@ -146,3 +154,15 @@ The HUD supports German umlauts, sharp S and other accented Latin letters.
 Characters missing from the font use a substitute. Server messages can
 switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
+
+For servers you administer, use the in-game RCON console.
+Submit `/rcon login` alone to open the masked Vita password keyboard.
+Typing the entire command in the normal keyboard shows the password.
+Wait for the server to confirm login before using `/rcon players`.
+The legacy connection is unencrypted. Use a trusted network. RCON
+passwords are separate from saved server passwords and are never saved.
+
+ClientCheck type 2 reports native physics flags for the player on foot or
+the occupied vehicle. Type 72 reports system uptime in milliseconds.
+Servers requiring Windows memory or runtime model checksums may refuse
+the connection.

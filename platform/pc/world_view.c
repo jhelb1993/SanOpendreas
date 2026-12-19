@@ -260,7 +260,12 @@ static unsigned replacement(pc_world_view* view,const mp_material* mat,unsigned 
     if (!mat) return fallback;
     if (mat->kind==2) return mp_text_texture(mat);
     if (mat->model==65535 || !*mat->texture) return fallback;
-    unsigned id=texture_for(view,mat->txd,mat->texture);
+    unsigned id=*mat->txd ? texture_for(view,mat->txd,mat->texture) : 0;
+    if (!id) {
+        const ide_object* source=original_world_model(&view->world,mat->model);
+        if (source && *source->txd && strcmp(source->txd,mat->txd))
+            id=texture_for(view,source->txd,mat->texture);
+    }
     return id ? id : fallback;
 }
 static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
@@ -360,6 +365,7 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
         float x=m[12]-view->x,y=-m[14]-view->y,z=m[13]-view->z;
         float range=fminf(view->view_range,p->distance);
         if (x*x+y*y+z*z>range*range) continue;
+        if (p->custom && mp_draw_custom(p,light)) continue;
         const ide_object *obj=original_world_model(&view->world,p->model);
         pc_model_slot* slot=obj ? mesh_for(view,obj) : NULL;
         if (!slot) continue;

@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "src/multiplayer/rcon.h"
 #include "platform/pc/multiplayer.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
@@ -22,7 +23,7 @@ namespace {
 pc_world_view view;
 bool dialog, ownIme;
 unsigned keyboardRevision;
-bool serverInput;
+bool serverInput,consolePassword;
 SceWChar16 text[129],initial[129];
 void endKeyboard() {
     if (dialog) {
@@ -30,9 +31,10 @@ void endKeyboard() {
         sceImeDialogTerm();
         dialog=false;
     }
+    for (auto& ch:text) ch=0;
     mp_chat_cancel();
 }
-void openKeyboard() {
+void openKeyboard(bool password=false) {
     if (sceSysmoduleIsLoaded(SCE_SYSMODULE_IME)!=0) {
         if (sceSysmoduleLoadModule(SCE_SYSMODULE_IME)<0) {
             mp_chat_notice("IME MODULE UNAVAILABLE");
@@ -48,9 +50,11 @@ void openKeyboard() {
     static const SceWChar16 prompt[]={'S','A',':','M','P',' ','I','n','p','u','t',0};
     serverInput=mp_dialog_input();
     keyboardRevision=mp_dialog_revision();
-    param.title=serverInput ? prompt : title;
-    if (mp_password()) param.textBoxMode=SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD;
-    param.maxTextLength=128;
+    static const SceWChar16 login[]={'R','C','O','N',' ','P','a','s','s','w','o','r','d',0};
+    consolePassword=password;
+    param.title=password ? login : serverInput ? prompt : title;
+    if (password || mp_password()) param.textBoxMode=SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD;
+    param.maxTextLength=password ? 116 : 128;
     initial[0]=text[0]=0;
     param.initialText=initial;
     param.inputTextBuffer=text;
@@ -70,15 +74,24 @@ void keyboardTick() {
     sceImeDialogTerm();
     dialog=false;
     if (send) {
+        if (consolePassword) mp_text("/rcon login ");
         for (unsigned i=0;i<128 && text[i];i++) {
             unsigned cp=text[i];
             if (cp>=0xd800 && cp<=0xdbff && text[i+1]>=0xdc00 && text[i+1]<=0xdfff)
                 ++i; // A surrogate pair needs only one fallback glyph.
             mp_text_codepoint(cp);
         }
+        for (auto& ch:text) ch=0;
+        if (!serverInput && !consolePassword) {
+            const auto* password=mp::Rcon(mp_draft()).password;
+            if (password && !*password) {
+                mp_chat_cancel();
+                return openKeyboard(true);
+            }
+        }
         mp_chat_send();
     } else if (serverInput) mp_keypress(MP_BACK,0);
-    mp_chat_cancel();
+    endKeyboard();
 }
 enum Stage { Open, Collision, Actor, Spawn, Vehicle, Peds, Hud, Ready, Explorer };
 Stage stage = Open;
@@ -198,7 +211,7 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
     }
     mp_tick(now,&view);
     static bool touching=false,sampling=false;
-    if (mp_object_editor() && !dialog) {
+    if ((mp_object_editor() || mp_server_menu() || mp_map_open()) && !dialog) {
         if (!sampling) sampling=sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT,SCE_TOUCH_SAMPLING_STATE_START)>=0;
         SceTouchData touch{};
         if (sceTouchPeek(SCE_TOUCH_PORT_FRONT,&touch,1)>0) {
@@ -207,6 +220,12 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
             touching=touch.reportNum!=0;
         }
     } else touching=false;
+    if (!dialog && mp_playing() && (pressed & SA_INPUT_SCREEN) && (mp_map_open() || (held & SA_INPUT_NOSE_UP)) && !mp_typing()) {
+        mp_map_toggle();
+        pc_world_draw(&view,Width,Height);
+        pc_hud_draw(&view,Width,Height,0);
+        return;
+    }
     if (!dialog && mp_playing() && (pressed & SA_INPUT_SCREEN) && (held & SA_INPUT_NOSE_DOWN) &&
         (mp_scores_open() || !mp_modal())) {
         mp_scores(!mp_scores_open());

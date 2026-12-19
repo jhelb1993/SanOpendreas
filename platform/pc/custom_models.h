@@ -1,0 +1,15 @@
+#pragma once
+#include "platform/pc/online_world.h"
+#include "src/multiplayer/session.h"
+
+namespace mp_game {
+const mp::Session& modelSession();
+void streamObjects(const mp_placement*,int,float,float,float,int);
+void clearObjects();
+inline unsigned baseSkin(unsigned id) {
+    if (id<312) return id;
+    if (id<20001 || id>30000) return 0;
+    int base=modelSession().downloads.base(int(id));
+    return base>=0 ? unsigned(base) : 0;
+}
+}

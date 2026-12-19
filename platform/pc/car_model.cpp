@@ -10,6 +10,7 @@
 #include "game/tuning.h"
 #include "game/scm_vm.h"
 #include "game/timecycle.h"
+#include "game/zones.h"
 #include "game/collision.h"
 #include "mem/mem.h"
 extern "C" {
@@ -161,7 +162,80 @@ Remap* remapFor(int model,int job) {
     if (job>=0 && model) for (auto& r:remaps) if (r.model==model && r.job==job) return &r;
     return nullptr;
 }
+// CCustomCarPlateMgr. The charset is shared, only the 64x16 text layer
+// varies per vehicle. Do not replace textures on the shared DFF model.
+struct PlateTextures {
+    uint8_t* letters{};
+    GLuint backs[3]{};
+    struct Slot { char text[9]; GLuint id; } slots[Capacity]{};
+    void load(const uint8_t* data,size_t size) {
+        if (!data || letters) return;
+        txd_texture t{};
+        for (size_t i=0;txd_get(data,size,i,&t);i++) {
+            bool chars=!strcasecmp(t.name,"platecharset");
+            int back=-1;
+            for (int j=0;j<3;j++) if (!strcasecmp(t.name,j==0 ? "plateback1" : j==1 ? "plateback2" : "plateback3")) back=j;
+            if (!chars && back<0) continue;
+            uint8_t* rgba=nullptr;
+            uint16_t w=0,h=0;
+            if (!txd_decode(&t,0,&rgba,&w,&h)) continue;
+            if (chars && w==32 && h>=160 && !letters) { letters=rgba; continue; }
+            if (back>=0 && !backs[back]) {
+                glGenTextures(1,&backs[back]);
+                upload(backs[back],w,h,rgba);
+            }
+            free(rgba);
+        }
+    }
+    static void upload(GLuint id,int w,int h,const uint8_t* rgba) {
+        glBindTexture(GL_TEXTURE_2D,id);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+    }
+    GLuint get(const Car& c) {
+        if (!letters || !*c.plate.text) return 0;
+        for (int i=0;i<Capacity;++i) if (&cars[i]==&c) {
+            auto& s=slots[i];
+            if (s.id && !strcmp(s.text,c.plate.text)) return s.id;
+            memcpy(s.text,c.plate.text,sizeof s.text);
+            // The 3DS backend allocates on every glTexImage2D.
+            if (s.id) glDeleteTextures(1,&s.id);
+            glGenTextures(1,&s.id);
+            if (!s.id) return 0;
+            uint8_t pixels[16*64*4];
+            for (int j=0;j<8;++j) {
+                unsigned ch=uint8_t(s.text[j]);
+                if (ch>='a' && ch<='z') ch-=32;
+                int glyph=ch>='A' && ch<='Z' ? ch-'A' : ch>='0' && ch<='9' ? 26+ch-'0' : 36;
+                for (int y=0;y<16;y++)
+                    memcpy(pixels+(64*y+j*8)*4,letters+((16*(glyph/4)+y)*32+8*(glyph%4))*4,32);
+            }
+            upload(s.id,64,16,pixels);
+            return s.id;
+        }
+        return 0;
+    }
+    void clear() {
+        for (auto& s:slots) if (s.id) glDeleteTextures(1,&s.id);
+        for (auto& id:backs) if (id) glDeleteTextures(1,&id);
+        free(letters);
+        *this={};
+    }
+} plates;
+// CAutomobile::CAutomobile configures CDoor::Init from handling.cfg.
+// Order matches SCM 095E and RPC 24 (bonnet, boot, LF, RF, LR, RR).
+constexpr int doorDegrees(unsigned flags,int hinge) {
+    if (!hinge) return flags&0x10 ? -54 : 54;
+    if (hinge==1) return flags&0x20 ? -72 : flags&0x40 ? 90 : -54;
+    const bool wide=flags&(hinge<4 ? 2u : 1u); // Bus front or van rear
+    return (hinge&1 ? 1 : -1)*(wide ? 90 : 72);
+}
+static_assert(doorDegrees(0x10,0)==-54 && doorDegrees(0x20,1)==-72 && doorDegrees(0x40,1)==90);
+static_assert(doorDegrees(2,2)==-90 && doorDegrees(1,5)==90 && doorDegrees(0,3)==72);
+
 struct RenderModel {
+GLuint plateText{},plateBack{};
 GLuint remap=0;
 int mounts[13];
 float exhaust[3]{};
@@ -351,6 +425,7 @@ bool readModel(original_world& world) {
         }
     }
     gamefiles_read_file(&world.files,"models/generic/vehicle.txd",&generic,&genericSize);
+    plates.load(generic,genericSize);
     if (model.bike()) {
         model.wheelbase=1.4f;
         model.rideHeight=.55f;
@@ -436,6 +511,8 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass,[[mayb
             for (unsigned k=0;k<textureCount;k++)
                 if (!strcmp(textures[k].name,mat.texture)) { id=textures[k].id; break; }
         if (remap && g.uvs && !strncasecmp(mat.texture,"remap",5)) id=remap;
+        if (plateText && !strcasecmp(mat.texture,"carplate")) id=plateText;
+        if (plateBack && !strcasecmp(mat.texture,"carpback")) id=plateBack;
         if (id) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,id); }
         else glDisable(GL_TEXTURE_2D);
         // CVehicleModelInfo primary and secondary paint placeholders.
@@ -498,7 +575,8 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
         if (part.extra && (car.extras&0x80) && !(car.extras&part.extra)) return false;
         if (n==32 || (part.lod && !low) || (part.bit&car.missing)) return false;
         // Door glass can be a child of the hinge or share the door atomic.
-        if (glass && part.hinge>=2 && (car.openWindows&(1u<<(part.hinge-2)))) return false;
+        if (part.hinge>=2 && ((model.handling.model_flags&0x100) ||
+            (glass && (car.openWindows&(1u<<(part.hinge-2)))))) return false;
         if (part.bit==isolated) matched=true;
         if (!component && part.bit) component=part.bit;
         if (part.damaged ? !(part.bit&car.damaged) : part.intact && (part.bit&car.damaged)) return false;
@@ -522,9 +600,8 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
         glMultMatrixd(m);
         int hinge=parts[frame].hinge;
         if (hinge>=0 && car.doors[hinge]>0) {
-            float ratio=car.doors[hinge];
-            if (hinge<2) glRotatef((hinge ? -65.f : 58.f)*ratio,1,0,0);
-            else glRotatef((hinge&1 ? 69.f : -69.f)*ratio,0,0,1);
+            float angle=doorDegrees(model.handling.model_flags,hinge)*car.doors[hinge];
+            glRotatef(angle,hinge<2 ? 1.f : 0.f,0,hinge<2 ? 0.f : 1.f);
         }
     }
     return true;
@@ -750,6 +827,13 @@ unsigned drawUpgrades(const Car& car,const unsigned char* light,bool glass) {
 void draw(const Car& car,const unsigned char light[3]) {
     auto* job=remapFor(model.ide.id,car.paintjob);
     remap=job ? job->texture : 0;
+    plateText=plates.get(car);
+    int design=car.plate.design;
+    if (plateText && design<0) {
+        int city=zones::cityAt(car.x,car.y,car.z);
+        design=city==1 ? 2 : city==3 ? 1 : 0;
+    }
+    plateBack=unsigned(design)<3 ? plates.backs[design] : 0;
     bool low=false;
     bool shadow=car.contacts || (car.traffic && !car.coast && !car.vertical) || mp_playing();
 #ifdef __3DS__
@@ -1174,6 +1258,7 @@ void draw(const unsigned char light[3]) {
 
 void unload() {
     clearOnlineModels();
+    plates.clear();
     for (auto& r:remaps) r.release();
     for (auto& p:partsByID) p.release();
     for (auto& piece:pieces) piece={};

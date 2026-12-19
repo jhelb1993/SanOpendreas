@@ -1,5 +1,5 @@
 #include "platform/pc/fight.h"
-#include "multiplayer/session.h"
+#include "platform/pc/custom_models.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/preview_assets.h"
 #include "platform/pc/jetpack.h"
@@ -1119,6 +1119,8 @@ extern "C" void pc_actor_close() {
 	skeleton={}; current=-1; job=0; lift=swimLift=0;
 }
 
+#include "custom_models.inc"
+
 namespace pc_ped {
 namespace {
 struct Civilian {
@@ -1147,7 +1149,10 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	ide_object object{};
 	memcpy(object.name,def.model,sizeof object.name);
 	auto& source=def.id>=300 && def.id<=311 ? pc_weapons::multiplayerAssets() : world;
-    if (!original_world_load_mesh(&source,&object,&p.model) || !p.model.geometry_count) return false;
+    CustomAsset asset;
+    bool custom=def.id>=20001;
+    if (custom ? !asset.load(def.id,p.model) :
+        !original_world_load_mesh(&source,&object,&p.model) || !p.model.geometry_count) return false;
 	p.mesh=p.model.geometries;
 	if (!preparePart(p) || !makeSkeleton(p,m.rig,m.bones,m.local,m.positions)) return false;
 	const auto& g=*p.mesh;
@@ -1158,7 +1163,10 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 		const auto* name=g.materials[i].texture;
 		Image image;
 		auto& txd=def.id>=300 && def.id<=302 ? world : source;
-        if (!*name || !original_world_load_texture(&txd,def.txd,name,&image.data,&image.w,&image.h)) continue;
+        if (!*name) continue;
+        if (custom) {
+            if (!asset.image(name,image)) return false;
+        } else if (!original_world_load_texture(&txd,def.txd,name,&image.data,&image.w,&image.h)) continue;
 		glGenTextures(1,&m.materials[i]);
 		glBindTexture(GL_TEXTURE_2D,m.materials[i]);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
@@ -1283,10 +1291,21 @@ static void cuffPose(const anim::Skeleton& rig,s32* world,float weight) {
     }
 }
 static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* current,s32* world) {
+    if (s.lowerBody) {
+        // HAnim pelvis, left leg and right leg. The upper-body action
+        // keeps its own clock while the feet follow the movement cycle.
+        anim::Local gait[N];
+        sampleBody(&rig,*s.lowerBody,gait);
+        for (int i=0;i<rig.numBones;i++) {
+            int bone=rig.nodes[i].boneId;
+            if (bone==0 || bone==1 || (bone>=41 && bone<=44) || (bone>=51 && bone<=54))
+                current[i]=gait[i];
+        }
+    }
     const anim::Local* layers[]={current,s.prior};
     const s32 weights[]={4096-s.priorWeight,s.priorWeight};
     anim::blendWorld(&rig,layers,weights,s.priorWeight ? 2 : 1,world);
-    if (mp_playing() && s.aimBlend>0 && !(mp_game::localClimber(s) && pc_weapons::reloading()))
+    if (mp_playing() && s.aimBlend>0 && s.reloadAge<0 && !(mp_game::localClimber(s) && pc_weapons::reloading()))
         aimArms(rig,world,s.weapons.selected,s.aimPitch,s.shotAge,
                 s.motion!=Seated && pc_weapons::twin(s.weapons.selected,&s),s.aimBlend,s.seatYaw);
     if (s.special==24) cuffPose(rig,world,weights[0]/4096.f);

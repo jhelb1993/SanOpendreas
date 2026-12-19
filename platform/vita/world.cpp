@@ -451,12 +451,13 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     int count;
     auto* online=mp_placements(&count);
     auto visibleObject=[&](const mp_placement& p) {
-        if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) return false;
+        if (!p.custom && (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model])) return false;
         float x=p.matrix[12]-c.x,y=p.matrix[13]-c.y,z=p.matrix[14]-c.z;
         float limit=fminf(radius,p.distance);
         return x*x+y*y+z*z<=limit*limit;
     };
-    for (int i=0;i<count;i++) if (visibleObject(online[i])) acquire(catalog.mesh[online[i].model]);
+    for (int i=0;i<count;i++) if (visibleObject(online[i]) && unsigned(online[i].model)<VW_MODELS && catalog.mesh[online[i].model])
+        acquire(catalog.mesh[online[i].model]);
 #endif
     // Resolve near detail first, then distant detail and finally LOD parents.
     for (int pass = 0; pass < 3; pass++)
@@ -518,7 +519,9 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     for (int i=0;i<count;i++) if (visibleObject(online[i])) {
         vw_place p{};
         p.instance=~0u;
+        if (online[i].custom && mp_draw_custom(&online[i],light)) { ++drawn; continue; }
         p.model=online[i].model;
+        if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) continue;
         p.mesh=catalog.mesh[p.model];
         if (meshes[p.mesh].stamp!=frame) continue;
         memcpy(p.matrix,online[i].matrix,sizeof p.matrix);
