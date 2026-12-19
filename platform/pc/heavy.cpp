@@ -33,6 +33,7 @@ struct Projectile {
     int owner,type,life,target,attached,model;
     Vec pos,velocity,offset;
     bool stuck;
+    float radius;
 };
 Projectile shots[48]{};
 float elapsed;
@@ -58,16 +59,17 @@ template<class F> void actors(F f) {
 // In multiplayer only the shooter and the affected local player report it.
 void damage(const Projectile& b) {
     const bool flame=b.type==37;
+    const float radius=b.radius>0 ? b.radius : 8;
     auto power=[&](Vec pos) {
         Vec d=pos-b.pos;
         float r=d.length();
         if (flame) {
             float along=d.dot(b.velocity);
             if (along<0 || along>5.1f || (d-b.velocity*along).length()>.55f+along*.17f) return 0.f;
-        } else if (r>=8) return 0.f;
+        } else if (r>=radius) return 0.f;
         col::Hit wall;
         if (cast(b.pos,pos,wall) && wall.t<.98f) return 0.f;
-        return flame ? 12.f : 140.f*(1-r/8);
+        return flame ? 12.f : 140.f*(1-r/radius);
     };
     actors([&](int h,Vec pos) {
         if ((flame && h==b.owner) || (mp_playing() && h!=1 && b.owner!=1)) return;
@@ -138,7 +140,7 @@ void step(Projectile& b) {
             b.velocity=(b.velocity+dir*5.f).unit()*48.f;
         } else b.target=0;
     }
-    if (b.type==39) b.velocity.z-=9.81f/60;
+    if (b.type==39) b.velocity.z-=9.81f/60*mp_game::gravityScale();
     Vec delta=b.velocity*(1.f/60);
     col::Hit wall;
     bool hit=cast(b.pos,b.pos+delta,wall);
@@ -179,10 +181,13 @@ void step(Projectile& b) {
     }
 }
 }
-void blast(float x,float y,float z,bool audible) {
+void blast(float x,float y,float z,bool audible,int type,float radius,bool server) {
+    // CExplosion::AddExplosion radii indexed by eExplosionType.
+    static constexpr float radii[]={9,6,10,10,9,9,25,25,10,10,10,3,3};
     Projectile event{};
+    event.radius=radius>0 ? fminf(100,radius) : unsigned(type)<13 ? radii[type] : 8;
     event.pos={x,y,z};
-    event.owner=1;
+    event.owner=server ? 0 : 1;
     event.type=51;
     explode(event,audible);
     for (auto& b:shots) if (!b.life) { b=event; break; }
@@ -278,7 +283,7 @@ void draw() {
         }
         glDisable(GL_TEXTURE_2D);
         glBegin(GL_TRIANGLES);
-        if (b.type==51) burst(b.pos,.35f+(18-b.life)*.15f,b.life>10);
+        if (b.type==51) burst(b.pos,(.35f+(18-b.life)*.15f)*(b.radius>0 ? fminf(b.radius,25)/8 : 1),b.life>10);
         else if (b.type==37) {
             col::Hit wall;
             float range=cast(b.pos,b.pos+b.velocity*5.1f,wall) ? wall.t*5.1f : 5.1f;

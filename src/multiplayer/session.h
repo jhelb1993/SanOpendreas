@@ -42,13 +42,16 @@ struct Vehicle {
     bool loose{},receivedMotion{};
     unsigned source{};
     uint16_t serial{};
+    int hitBy=-1,hitWeapon{};
     VehicleDamage damage{};
     bool damageDirty{},healthDirty{},paramsDirty{},siren{},sirenCapable{},sirenDirty{},spawned{};
     int8_t engine=-1,lights=-1,alarm=-1,locked=-1;
     bool objective{};
     uint8_t openWindows{};
     int8_t hinges[6]={-1,-1,-1,-1,-1,-1};
-    unsigned passengers() const;
+    static unsigned capacity(unsigned model);
+    unsigned passengers() const { return capacity(model); }
+    Spawn predicted(uint32_t now) const;
 };
 struct Action {
     char name[80]{};
@@ -64,7 +67,19 @@ struct Surf {
     unsigned vehicle{};
     float offset[3]{};
 };
+struct MapIcon {
+    float x{},y{},z{};
+    unsigned rgba{};
+    int sprite=-1;
+    unsigned style{};
+};
 struct Remote {
+    struct Bubble {
+        unsigned rgba{};
+        float range{};
+        uint32_t start{},duration{};
+        char text[256]{};
+    } bubble;
     Surf surf{};
     Action action{};
     unsigned car{},seat{},animation{};
@@ -135,6 +150,7 @@ class Session {
     bool wire(const uint8_t *, unsigned);
     void message(const uint8_t *, unsigned, bool reliable = true);
     void rpc(unsigned, const uint8_t * = nullptr, unsigned = 0);
+    void rpcBits(unsigned,const uint8_t*,unsigned);
     void handle(const uint8_t *, unsigned);
     void onRpc(unsigned, const uint8_t *, unsigned);
     void request();
@@ -146,7 +162,7 @@ class Session {
     uint32_t throwTime{};
     struct Reliable { uint8_t data[256]; unsigned size, attempts; uint16_t seq; uint32_t time; };
     Reliable outstanding[16]{};
-    void damage(bool taking,unsigned who,float amount,int weapon,int part);
+    void damage(bool taking,unsigned who,float amount,int weapon,int part,bool actor=false);
     void bullet(const uint8_t*,unsigned,uint16_t);
     void die(unsigned killer,int weapon);
     char names[1000][25]{};
@@ -164,7 +180,7 @@ class Session {
     }
     void chatLine(const char* name,const uint8_t* text,unsigned size,unsigned color);
     char queued[129]{};
-    Remote* findRemote(unsigned player);
+
     void motionSync(const uint8_t*,unsigned,uint16_t);
     void carSync(const uint8_t*,unsigned,uint16_t);
     void footSync(const uint8_t*,unsigned,uint16_t);
@@ -180,7 +196,39 @@ class Session {
         unsigned bit=type==32 ? twinBit(6) : type>=22 && type<=28 ? twinBit(type-22) : 0;
         return who<1000 && bit && !(singleOnly[who]&bit);
     }
+    Remote* findRemote(unsigned player);
+    MapIcon icons[100];
+    struct GameText {
+        uint32_t start{},duration{};
+        char text[1025]{};
+    } banners[7];
+    struct SoundCue {
+        unsigned event{};
+        float x{},y{},z{};
+    } sounds[16];
+    unsigned soundCount{};
+    struct Stream {
+        char url[256]{},origin[112]{};
+        float x{},y{},z{},range{};
+        bool spatial{},ask{},changed{};
+    } stream;
+    char allowedAudio[112]{};
+    bool denyAudio{};
+    void answerAudio(bool allow);
     Scene scene;
+    struct ObjectEditor {
+        unsigned mode{}; // RPC 27 (select), 117 (object), 116 (accessory)
+        int slot=-1,axis{};
+        bool local{},fine{};
+        Scene::Object original{};
+    } editor;
+    void closeEditor(bool restore);
+    void chooseObject(int slot,const float pos[3]);
+    void changeObject(int direction);
+    void finishObject(bool save);
+    void clickTextDraw(unsigned id);
+    void sendEdit(bool local,unsigned object,unsigned response,const float* pos,const float* rot);
+    void sendAccessory(unsigned response,unsigned index,int model,int bone,const float* pos,const float* rot,const float* scale);
     uint32_t money{},drunk{};
     Action action{};
     struct Text3D {
@@ -202,7 +250,7 @@ class Session {
     struct Label {
         int id=-1;
         float x{},y{},w{},h{},right{},bottom{};
-        unsigned colour{},box{},flags{},style{},shadow{},background{};
+        unsigned colour{},box{},flags{},style{},shadow{},outline{},background{};
         unsigned model{};
         float rotation[3]{},zoom{1};
         int primary{-1},secondary{-1};
@@ -252,16 +300,38 @@ class Session {
             uint32_t start{},duration{};
             void sample(Spawn& p,uint32_t now);
         } positionTrack,lookTrack;
+        int object=-1;
         bool position{},heading{},camera{},look{};
     } preview;
     unsigned index{}, classes{}, id{};
     static constexpr int MaxCars=12;
     Vehicle cars[MaxCars]{};
     bool manualEngineLights{}, usePlayerPedAnims{};
+    struct Velocity {
+        float x{},y{},z{};
+        unsigned vehicle{};
+        bool pending{};
+    } launch,linear,angular;
+    struct Blast {
+        float x,y,z,radius;
+        unsigned type;
+    } blasts[16];
+    unsigned blastCount{};
     struct WorldSettings {
+        float gravity=.008f;
+        bool stunts{},ghost{};
+        struct Bounds {
+            float xmax=3200,xmin=-3200,ymax=3200,ymin=-3200;
+            unsigned constrain(float& x,float& y) const {
+                unsigned hit=0;
+                if (x<xmin || x>xmax) { x=x<xmin ? xmin : xmax; hit|=1; }
+                if (y<ymin || y>ymax) { y=y<ymin ? ymin : ymax; hit|=2; }
+                return hit;
+            }
+        } bounds;
         int hour=-1, minute=0, weather=-1;
         bool ticking=false, timeChanged=false, widescreen=false;
-        uint8_t wanted=0;
+        uint8_t wanted=0, interior=0;
     } world;
     void reportDamage(const VehicleDamage& damage);
     unsigned riding{},seat{},boarding{},boardSeat{};
@@ -285,16 +355,26 @@ class Session {
     struct Score {
         int32_t points{};
         uint32_t pingMs{},rgb=0xffffff;
-        bool known{},npc{};
+        bool known{},npc{},hiddenTag{};
+        uint8_t alpha=255;
+        int16_t x{},y{},z{};
+        bool marked{};
     } scores[1000]{};
     const char* nickname(unsigned who) const {
         if (who>=1000) return "";
         return who==id && !names[who][0] ? config.nick : names[who];
     }
+    struct Visibility {
+        float distance=70;
+        bool tags=true,throughWalls{},snapshot{},targeting{},sent{};
+        unsigned mode{};
+        uint16_t last[4]{};
+    } visibility;
+    void cameraTarget(unsigned kind,unsigned number);
     void requestScores();
     void clickPlayer(unsigned who);
     void aim(bool aiming,bool firing,const float* eye,float yaw,float pitch,int clip,bool reload);
-    void shoot(int target,int weapon,const float* origin,const float* hit);
+    void shoot(int target,int weapon,const float* origin,const float* hit,unsigned car=0);
     void (*applyHit)(int& hp,int& shield,int amount)=nullptr;
     bool moved{}, turned{};
     struct Line {
@@ -312,6 +392,19 @@ class Session {
     int health = 100, armour = 0;
     static constexpr unsigned MaxRemote=32;
     Remote peers[MaxRemote]{};
+    // Actor IDs and player IDs can overlap. Keep a separate handle range.
+    static constexpr int ActorBase=3000, MaxActors=50;
+    struct Actor {
+        int id=-1;
+        Spawn pos{};
+        float health{};
+        bool invulnerable{};
+        Action action{};
+        unsigned revision{};
+    } actors[MaxActors]{};
+    unsigned actorRevision{};
+    Actor* findActor(int number);
+    void actorRpc(unsigned code,const uint8_t* p,unsigned n);
     char serverName[65]{};
     void join(const Config &, uint32_t, const char* password="");
     void update(uint32_t);

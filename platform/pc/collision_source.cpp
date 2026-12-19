@@ -68,7 +68,7 @@ bool readArchive(const img_entry& e) {
 int cell(double coord) { return int(floor(coord/Cell))+Grid/2; }
 
 int bucketFor(const ipl_instance& in) {
-	if (in.area || !(fabs(in.transform[0])<4096 && fabs(in.transform[1])<4096 && fabs(in.transform[2])<4096)) return -1;
+	if (!(fabs(in.transform[0])<4096 && fabs(in.transform[1])<4096 && fabs(in.transform[2])<4096)) return -1;
 	return cell(in.transform[1])*Grid+cell(in.transform[0]);
 }
 
@@ -96,6 +96,7 @@ bool makeGrid() {
 		auto& b=buckets[index];
 		auto& dst=placements[b.start+b.count++];
 		dst.model=model;
+		dst.area=in.area;
 		const double* t=in.transform;
 		double r[9];
 		ipl_rotation(t[3],t[4],t[5],t[6],r);
@@ -147,7 +148,7 @@ extern "C" int pc_collision_step(original_world* data) {
 	}
 	if (!placements) {
 		if (!matched || !makeGrid() || !col::initIndex() || !col::available()) return -1;
-		fprintf(stderr,"Collision: %u models, %u exterior placements\n",matched,stats.instances);
+		fprintf(stderr,"Collision: %u models, %u IPL placements\n",matched,stats.instances);
 	}
 	return 1;
 }
@@ -199,7 +200,7 @@ int sectors(SectorView* out,int capacity) {
 	}
 	return count;
 }
-int area() { return 0; }
+
 bool sectorsPending() { return false; }
 bool nearSectorsPending() { return false; }
 bool entityCollisionPending(float,float,float,uint16_t& ticket) { ticket=0; return false; }
@@ -207,7 +208,7 @@ bool entityCollisionModel(uint16_t) { return false; }
 bool releaseRam(uint32_t,bool,bool) { return false; }
 uint8_t detailFilter() { return 0; }
 bool detailVisible(int) { return true; }
-bool collisionEnabled(const Instance& in) { return in.ipl==65535 || (in.area==0 && !mp_removed(source->models[in.model].id,
+bool collisionEnabled(const Instance& in) { return in.ipl==65535 || (visibleInArea(in.area,area()) && !mp_removed(source->models[in.model].id,
         in.pos[0]/4096.f,in.pos[1]/4096.f,in.pos[2]/4096.f)); }
 bool uproot(const col::Near& n,roadprops::Impact& hit,int dx,int dy,int dz) {
     if (!source || n.model>=source->model_count) return false;
@@ -227,7 +228,7 @@ bool uproot(const col::Near& n,roadprops::Impact& hit,int dx,int dy,int dz) {
 }
 }
 
-// The exterior grid contains only IPL geometry until the PC SCM host lands.
+// Script objects are separate from the static IPL grid.
 namespace scm_host {
 bool objectIgnoresVehicle(int,int) { return false; }
 bool objectSolid(int) { return false; }

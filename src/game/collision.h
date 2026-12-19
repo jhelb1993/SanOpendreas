@@ -20,6 +20,8 @@ struct Near;
 struct Model;
 // Borrow a loaded record until the next collision update. Never reads from disk.
 const Model* residentModel(uint16_t model);
+// Normalized segment depth in model space, 1 for a miss.
+float modelDepth(const Model* model,const float from[3],const float to[3]);
 
 // CTempColModels::ms_colModelPed1: three 0.35 m spheres at -0.2 / 0.2 / 0.6
 // around the ped origin, which sits 1 m above the feet.
@@ -72,6 +74,7 @@ bool entityPending(float x, float y, float z, uint16_t& ticket);
 bool pendingAt(float x, float y);
 
 // First front-facing hit from a to b (SA world).
+bool castCamera(const float a[3], const float b[3], Hit& hit);
 bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings=true, bool objects=true, int ignoredObject = 0);
 // CWorld::ProcessVerticalLine: highest surface below zTop down to zBottom.
 bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit, int ignoredObject = 0);

@@ -1,11 +1,14 @@
 #include <open.mp>
 new truck, trailer;
-const TestRows = 24;
+const TestRows = 26;
 new TestActions[][][] = {
     {"Drive sedan", "/sedan"},
     {"Tow truck", "/tow"},
     {"Detach trailer", "/detach"},
     {"Attach trailer", "/attach"},
+    {"Bus passengers", "/busentry"},
+    {"Coach passengers", "/coachentry"},
+    {"Van rear seats", "/vanentry"},
     {"Motorcycle entry", "/bikeentry"},
     {"Boat entry", "/boatentry"},
     {"Plane entry", "/planeentry"},
@@ -68,6 +71,9 @@ public OnGameModeInit() {
  CreateVehicle(446,780.0,-2220.0,0.0,0.0,3,1,-1);
  CreateVehicle(593,1685.0,-2330.0,13.85,0.0,3,1,-1);
  CreateVehicle(487,1710.0,-2330.0,13.85,0.0,3,1,-1);
+ CreateVehicle(431,1730.0,-2330.0,13.85,0.0,3,1,-1);
+ CreateVehicle(437,1750.0,-2330.0,13.85,0.0,3,1,-1);
+ CreateVehicle(413,1770.0,-2330.0,13.85,0.0,3,1,-1);
  return 1;
 }
 public OnPlayerCommandText(playerid,cmdtext[]) {
@@ -195,6 +201,9 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
  } else if (!strcmp(cmdtext,"/detach")) DetachTrailerFromVehicle(truck);
  else if (!strcmp(cmdtext,"/attach")) AttachTrailerToVehicle(trailer,truck);
  else if (!strcmp(cmdtext,"/sedan")) PutPlayerInVehicle(playerid,3,0);
+ else if (!strcmp(cmdtext,"/vanentry")) SetPlayerPos(playerid,1771.6,-2330.0,13.7);
+ else if (!strcmp(cmdtext,"/busentry")) SetPlayerPos(playerid,1731.8,-2324.93,13.7);
+ else if (!strcmp(cmdtext,"/coachentry")) SetPlayerPos(playerid,1752.12,-2327.73,13.7);
  else if (!strcmp(cmdtext,"/bikeentry")) SetPlayerPos(playerid,2489.0,-1658.0,13.4);
  else if (!strcmp(cmdtext,"/boatentry")) SetPlayerPos(playerid,777.7,-2220.5,0.0);
  else if (!strcmp(cmdtext,"/planeentry")) SetPlayerPos(playerid,1683.5,-2330.0,13.7);

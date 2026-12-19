@@ -321,7 +321,15 @@ static inline void forSphere(const int32_t* w, int32_t rc, F&& fn) {
 	}
 }
 
-bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject) {
+float modelDepth(const Model* model,const float from[3],const float to[3]) {
+	const int32_t a[]={cu(from[0]),cu(from[1]),cu(from[2])};
+	const int32_t b[]={cu(to[0]),cu(to[1]),cu(to[2])};
+	LocalHit hit={1<<16,{0,0,0},0,0};
+	castLocal(model,a,b,hit);
+	return hit.t/65536.f;
+}
+
+static bool segmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject, [[maybe_unused]] bool camera) {
 	const perf::Tick t0 = perf::ticks();
 	LocalHit best = { 1 << 16, { 0, 0, 0 }, 0, 0 };
 	const Near* bestN = nullptr;
@@ -335,6 +343,9 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 	}
 #endif
 	auto test = [&](const Near& n) {
+#ifndef ARM9
+		if (camera && n.noCamera) return;
+#endif
 		// The cached near list can outlive a script collision change.
 		if (n.object ? (!objects || n.object==ignoredObject || !scm_host::objectSolid(n.object)) : !buildings) return;
 		int32_t O[3], E[3];
@@ -379,7 +390,11 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 	return true;
 }
 
-bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject) {
+bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject) {
+	return segmentCu(wa,wb,hit,buildings,objects,ignoredObject,false);
+}
+
+static bool segment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject, bool camera) {
 #ifdef ARM9
 	int32_t wa[3], wb[3];
 	colRayCu(a, b, wa, wb);
@@ -387,7 +402,7 @@ bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, b
 	const int32_t wa[3] = { cu(a[0]), cu(a[1]), cu(a[2]) }, wb[3] = { cu(b[0]), cu(b[1]), cu(b[2]) };
 #endif
 	HitCu h;
-	if (!castSegmentCu(wa, wb, h, buildings, objects, ignoredObject)) return false;
+	if (!segmentCu(wa, wb, h, buildings, objects, ignoredObject, camera)) return false;
 	const float t = (float)h.t * (1.0f / 65536.0f);
 	hit.t = t;
 	hit.x = a[0] + (b[0] - a[0]) * t;
@@ -401,6 +416,14 @@ bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, b
 	hit.model = h.model;
 	hit.object = h.object;
 	return true;
+}
+
+bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject) {
+	return segment(a,b,hit,buildings,objects,ignoredObject,false);
+}
+
+bool castCamera(const float a[3], const float b[3], Hit& hit) {
+	return segment(a,b,hit,true,true,0,true);
 }
 
 bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit, int ignoredObject) {
@@ -861,6 +884,7 @@ static void gather(float x, float y, float z) {
 #ifdef ARM9
 			colBuildNear(&n, &in, rf.data);
 #else
+			n.noCamera=sv.noCamera && sv.noCamera[i];
 			memcpy(n.pos, in.pos, sizeof n.pos);
 			for (int k = 0; k < 3; k++) {     // GL rows (x, z, -y) -> SA rows
 				n.r[k * 3] = in.m[k * 3];

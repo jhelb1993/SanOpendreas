@@ -1,9 +1,9 @@
 #pragma once
 #include "platform/vita/world_pack.h"
 
-// CTR2 stores raw meshes and tiled RGBA4. The directory CRC covers
+// CTR3 stores raw meshes and tiled RGBA4. The directory CRC covers
 // one model-space bounding sphere per record and the model catalog.
-constexpr uint32_t CTR_WORLD_MAGIC = 0x32525443;
+constexpr uint32_t CTR_WORLD_MAGIC = 0x33525443;
 struct CtrBounds {
     float x, y, z, radius;
 };

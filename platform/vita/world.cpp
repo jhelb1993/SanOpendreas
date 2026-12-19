@@ -1,5 +1,11 @@
 #include "platform/pc/preview_assets.h"
 #include "runtime.h"
+#include "src/game/world_area.h"
+#if defined(__vita__) || defined(__3DS__)
+extern "C" int pc_current_area();
+#else
+static int pc_current_area() { return 0; }
+#endif
 #include "platform/pc/online_world.h"
 #include "world_pack.h"
 #ifdef __vita__
@@ -27,7 +33,7 @@ namespace vita {
 const ipl_instance *instanceFor(unsigned index, int id);
 #endif
 namespace {
-static_assert(sizeof(vw_record) == 16 && sizeof(vw_place) == 92 && sizeof(pc_vertex) == 20 &&
+static_assert(sizeof(vw_record) == 16 && sizeof(vw_place) == 96 && sizeof(pc_vertex) == 20 &&
               sizeof(pc_batch) == 136);
 constexpr unsigned Grid = 64, GraceFrames = 3;
 #ifdef __3DS__
@@ -420,6 +426,7 @@ const vw_place *worldPlaces(unsigned &count) {
 bool hasWorld() { return file != nullptr; }
 unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float radius) {
     ++frame;
+    const int area=pc_current_area();
 #ifdef __3DS__
     // Reject whole models before SD reads. IPL matrices are rigid transforms.
     auto outside = [&](const vw_place &p) {
@@ -457,6 +464,7 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
             for (int x = cell(c.x - radius); x <= cell(c.x + radius); x++)
                 for (unsigned i = cells[x + Grid * z]; i; i = next[i]) {
                     auto &p = places[i];
+                    if (!world::visibleInArea(p.area,area)) continue;
                     if (p.on != p.off &&
                         (p.on < p.off ? hour < p.on || hour >= p.off : hour < p.on && hour >= p.off))
                         continue;

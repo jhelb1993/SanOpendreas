@@ -79,7 +79,7 @@ void init() {
         for (auto& f:packs) {
             char name[53]{};
             if (fread(name,1,52,names)!=52) break;
-            if (strcmp(name,"GENRL") && strcmp(name,"FEET") && strcmp(name,"PAIN_A")) continue;
+            if (strcmp(name,"GENRL") && strcmp(name,"FEET") && strcmp(name,"PAIN_A") && strcmp(name,"SCRIPT")) continue;
             char path[80];
             snprintf(path,sizeof path,"game:/audio/sfx/%s",name);
             f=files::open(path,"rb");

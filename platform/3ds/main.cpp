@@ -89,6 +89,14 @@ void chatTouch(u32 down) {
     }
 }
 void panel(bool ready, bool explore, unsigned fps, bool failed) {
+    if (mp_object_editor()) {
+        printf("\x1b[2J\x1b[2;3HOBJECT EDITOR");
+        printf("\x1b[6;5HAxis -              Axis +");
+        printf("\x1b[13;5HLeft / -            Right / +");
+        printf("\x1b[20;5HStep                Select / Save");
+        printf("\x1b[27;5HCancel");
+        return;
+    }
     if (mp_typing()) {
         auto s=mp_draft();
         size_t n=strlen(s);
@@ -219,6 +227,13 @@ int main() {
             C3D_FrameEnd(0);
             if (choice==FRONT_QUIT) break;
             continue;
+        }
+        if (mp_object_editor() && (down&KEY_TOUCH)) {
+            touchPosition pos{};
+            hidTouchRead(&pos);
+            const mp_key keys[]={MP_UP,MP_DOWN,MP_LEFT,MP_RIGHT,MP_DELETE,MP_ACCEPT,MP_BACK,MP_BACK};
+            if (pos.py>=16 && pos.py<240) mp_keypress(keys[2*((pos.py-16)/56)+(pos.px>=160)],now);
+            down=held=0;
         }
         if (mp_playing() && (down&KEY_START)) {
             mp_close();

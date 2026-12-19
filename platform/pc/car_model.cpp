@@ -651,12 +651,13 @@ void draw(const Car& car,const unsigned char light[3]) {
                 glPopMatrix();
             }
             if (!low && mp_playing()) mp_game::seats(int(&car-cars),model.seat,light);
-            else if (!low && !local && car.occupied) {
+            else if (!low && !local && car.occupied && model.visibleSeat(car.doorSeat)) {
                 float at[3];
                 seatPoint(model,car.doorSeat,at);
                 if (car.shuffleTicks) at[0]*=car.shuffleTicks/18.f-1;
                 glPushMatrix();
                 glTranslatef(at[0],at[1],at[2]);
+                if (model.vanRear(car.doorSeat)) glRotatef(model.seatYaw(car.doorSeat),0,0,1);
                 pc_actor_draw(light);
                 glPopMatrix();
             }

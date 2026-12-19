@@ -96,10 +96,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   message numbers and interpolate for 50 ms except on teleports.
   Online players have separate animation cursors. Skin 0 uses the local
   player rig. Other IDs use resident pedestrians or an on-demand pool
-  (8 extra skins on 3DS, 16 on Vita, 33 on desktop). Load one missing
-  model per tick, local player first, then nearest peers. Missing or
-  excess models use a stable substitute. src/multiplayer/skins.inc adds
-  aliases for IDs missing in peds.ide and optional multiplayer skins.
+  (8 extra skins on 3DS, 16 on Vita, 83 on desktop for one local
+  player, 32 peers and 50 actors). Load one missing model per tick,
+  local player first. Retry failed loads after 300 streaming ticks.
+  Pending, missing or excess models use a stable substitute.
+  src/multiplayer/skins.inc maps IDs absent from peds.ide, including
+  smokev (149), and optional multiplayer skins. PC_TEST_SKINS checks
+  the 311 assigned IDs and fills the desktop pool with distinct models.
   The weapon loading job indexes the optional local SAMP/SAMP.img in a
   separate archive so multiplayer names cannot shadow base models.
   IDs 300–302 share the stock police dictionaries. IDs 303–311 use
@@ -202,6 +205,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   0, 200 and 999. Check movement both before and during each shot.
   The 3DS staging script includes data/weapon.dat. If unavailable,
   the shared client uses the unscaled PED cycle speed.
+  The Micro Uzi uses the one-handed Colt clip. Silenced pistols and
+  Desert Eagles brace the firing hand. Long guns, launchers and heavy
+  weapons place the support wrist in the firing hand's coordinate frame
+  before rotating the fingers inward. PC_TEST_GRIPS captures three angles
+  per weapon in the Linux walk harness. Scoped views hide the player.
   Local pitch follows the firing camera. Remote pitch comes from aim or
   bullet sync. PC_TEST_AIM checks offline follow-through. PC_TEST_MP_POSE with PC_TEST_MP_CAR checks firing and the
   0613 run/sprint phase on a nonzero skin using the vehicle fixture.
@@ -293,6 +301,56 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPC 52 on approval and reapplies the class inventory. Under RPC 124 the
   spectator camera takes precedence and secondary attack in packet 212 asks
   for release. Online death never charges an offline hospital fee.
+- Interior changes on Unix, Vita and 3DS use one active area in the PC
+  SCM host. RPC 156 updates it even during class selection. RPC 118
+  reports each change once. Disconnect restores the offline area.
+  The server controls virtual-world streaming independently. SCM 04BB,
+  077E, 0860 and 09E8 use the same area state. 0972 and 088C place
+  actors and vehicles by centre. Player placement resets the collision
+  gather and walking waits for nearby collision. A blocked arrival
+  camera checks alternate angles once, unless the user turns first.
+  VW4 and CTR3 store 96-byte placements with the IPL area at offset 92.
+  Both renderers and the collision grids retain area 13 as shared scenery.
+  Rebuild both packs together. The 3DS still uses DWLD for collision.
+- Server actors have an independent 50-slot stream pool. RPCs 171/172
+  create and hide actors, 173/174 apply and clear animation, 175/176
+  set direction and position and 178 sets health. IDs 0 through 999 map
+  to handles 3000 through 3999. A new stream revision discards old pose
+  state even if an ID is reused between simulation ticks. Virtual worlds
+  are filtered by the server. Living, vulnerable actors take local hit
+  reports via RPC 177, with health updates controlled by the server.
+  Actors share the player skin cache, animation dictionaries and draw
+  path. Requested models are sorted by distance after the local player.
+- The PC SCM host reserves civilian slots for 009A until 009B or release,
+  retaining the patrol pool for police. Script actors use the same skin
+  queue during offline gameplay. 02AB gates damage by cause. 04D7 and
+  0575 hold position without stopping script poses. 0575 additionally
+  suspends player collision gathering or the held NPC's ground probes.
+  0605 uses the shared avatar animation player and releases its clip
+  on task cancellation, deletion or shutdown.
+- Linux, Vita and 3DS read tag distance, line of sight, global tag
+  visibility and marker mode from InitGame. RPC 80 gates individual
+  nameplates and health bars independently of chat bubbles. Player
+  colours retain the marker alpha. Packet 208 replaces the global radar
+  snapshot only after validation, including players outside the avatar
+  pool. Streamed mode draws directly from the current peers.
+- RPC 81 uses the resolved scene pose for the camera eye after movement
+  and parent attachment. Look-at interpolation remains independent.
+  RPC 170 enables camera targeting. The active view ray uses weapon
+  body tests and resident object COL in local coordinates. Changes send
+  RPC 168 with object, vehicle, player and actor IDs in that order.
+  While targeting is enabled, packet 204 mirrors the player slot because
+  open.mp reads its camera player getter from the weapons target. That
+  server path requires weapons to be allowed and shares the player ID
+  with GetPlayerTargetPlayer.
+- RPC 27 selects a streamed scene instance by its projected origin or
+  controller focus. The server resolves global vs player ownership from
+  ID and model. RPC 117 supplies the scope bit for object edits. The
+  editor previews a transform in the scene, snapshots the original for
+  cancel and sends updates plus a final or cancel response. RPC 116
+  edits local bone slots with offset, rotation and scale, returning only
+  a final or cancel response. RPC 28 and server replacement clear the
+  preview. SAMPFUNCS 0BCD and 0BCE use the same response encoders.
 - The SA:MP scoreboard uses join/quit (137/138), name and colour
   changes (11/72) and signed score plus ping pairs (155). Its roster
   holds 1000 IDs independently of the streamed actor pool. Only the
@@ -305,6 +363,59 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   For a two-client test, run multiplayer-test --spectated PORT first
   against mp_pickups.pwn and enable PC_TEST_MP_SCORES alongside
   PC_TEST_MP_PICKUPS for the Linux walk test.
+- Server physics uses InitGame gravity and stunt settings plus RPCs
+  17, 90, 91, 104, 146 and 167. Convert per-tick velocities to metres
+  or radians per second using the 50 Hz SA clock. Apply commands after
+  seat and position corrections, then consume them once. A driver command
+  carries its current vehicle ID so it cannot launch a different car.
+  The 60 Hz simulation clamps exterior movement to the server rectangle.
+  Ghost mode skips car pairs while keeping world and pedestrian contacts.
+  Eligible landings can award a local jump bonus based on height, range
+  and yaw. At 60 Hz, pc_scm::sampleStunt remaps tyre order, roll and speed
+  to the VM's StuntStats for 04FC/07F1/07F2. A wheelie, stoppie or two-wheel
+  run lasting at least 2 s and 5 m pays once on a controlled landing when
+  bonuses are enabled. The local estimate gives $1 per full metre plus
+  $10 per second. The server can replace the balance. Offline, the desktop host reads
+  70 ADD_STUNT_JUMP records from the SA 1.0 main.scm at byte 206815.
+  Opcode 0814 registers additional zones in the same WorldEvents table.
+  CStuntJumpManager logic in scm_vehicle.cpp checks driver, ground contact
+  and 20 m/s at takeoff. It tracks the car from the scripted camera at
+  0.3x movement speed, records airborne target crossings and waits 300 ms
+  after landing. Vehicle contacts and support approximate collision state.
+  Stats 144/145 and one-time rewards last for the current game. Completing
+  the last zone awards $10000. Online bonuses remain server-controlled.
+- Object creation RPC 44 carries the no-camera flag in byte 34. A per-instance
+  array accompanies the online collision sector. The near list copies the
+  bit so col::castCamera skips just those instances. Ground, weapon and
+  line-of-sight tests retain the original geometry. Offline fixed shots
+  use the same cast for 09EC and the VM camera position readback.
+- The shared walk controller handles 083C/083D and network launches.
+  Offline pedestrian and police impulses override their stride until
+  landing. 07DA/07DB and RPC 91 convert world angular rates to the
+  heading-relative axes used by the suspension and contact solver.
+- Server explosion RPC 79 uses the heavy weapon effect pool. A server
+  blast applies self damage locally and avoids claiming hits on remote
+  players. SCM 020C, 0565 and 0948 share type-specific blast radii,
+  with audio and camera shake controlled separately. The effect renderer
+  still shares a burst mesh across types.
+- Server map icons use 100 independent slots (56/144). The radar shares
+  its sprite table and clipping with 018A. Styles 2 and 3 also draw a
+  world marker. Chat bubbles (59) live on streamed peers and use their
+  range, expiry and line of sight. GameText (73) uses seven independent
+  timers for literal strings. PRINT_BIG (00BA) keeps its GXT queue.
+- PlayerPlaySound (16) and ADD_ONE_OFF_SOUND (018C) share ScriptEvent
+  mappings and the PC audio bank queue. Up to 16 pending cues wait for
+  PCM. Zero coordinates select the listener, other positions use world
+  attenuation except for front-end events. Script voices stop on leave.
+  The optional game/audio/sfx/SCRIPT archive supplies mission samples.
+  Streamed ambience and unmapped events are outside this path.
+- SA:MP audio RPCs 41 and 42 set or clear a single stream in `mp::Session`.
+  The client asks before contacting a new HTTP(S) origin. Disconnect clears
+  consent and playback. `platform/pc/audio_stream.cpp` fetches direct MP3
+  streams on a worker using curl on Unix, sceHttp on Vita and httpc on 3DS.
+  minimp3 decodes into a 16,384-frame stereo ring at 48 kHz. SDL mixes it
+  with effects on Unix and Vita. 3DS uses NDSP channel 14. Positional audio
+  uses camera-relative panning, distance attenuation and master volume.
 - SA:MP server UI uses RPC 61/62 for dialogs, 134/135/105 and 83 for
   TextDraws, 107/37 and 38/39 for normal and race checkpoints, and
   95/63/131 for pickups. These messages have their own online IDs and
@@ -313,6 +424,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   local open.mp RakNet frequency table. The session reassembles two split
   RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
   One dialog, 96 TextDraws and 128 pickups share the online HUD.
+  Styles 0–3 share textdraw.h layout and hit testing. The HUD uses
+  fonts.dat metrics and both fonts.txd atlases. Object material text
+  maps font families to local glyphs. Opcode 0BCA sends the same RPC 83
+  as a pointer selection. Skin 0 thumbnails use the loaded outfit with
+  four retained 48 by 48 RGBA textures and a separate idle pose.
   Styles 4 and 5 use TextSize as width and height in 640 by 448 units.
   The shared PC, Vita and 3DS preview renderer resolves local TXD entries
   and bakes static model thumbnails with rotation, zoom and vehicle colours.
@@ -350,7 +466,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   indices per object. Texture names resolve against local dictionaries.
   Text uses the game font, up to 256 bytes and a 16-entry texture cache.
   Linux uses original IDE meshes or PC cache v3. Batches retain the source
-  material index. VW3 and CTR2 append a CRC-covered model ID and texture
+  material index. VW4 and CTR3 append a CRC-covered model ID and texture
   key catalog after placements and optional CTR bounds. Conversion includes
   unplaced IDE meshes. Regenerate via make -j4 vita-assets followed by
   make -j4 3ds-stage. Custom server downloads are outside this catalog.
@@ -428,7 +544,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   task finishes and the requested seat is rechecked. RPC 154 releases
   the seat when the player steps out, before closing the door.
   Reuse the offline CAR clips, hinge timing and checked exit positions.
-  Seat changes, forced placement and extra rows skip the door sequence.
+  Seat changes and forced placement skip the door sequence. Manual
+  passengers use the same task for every valid seat. Bus and coach use
+  the front right door and hide seated passengers as in
+  CTaskSimpleCarSetPedInAsPassenger. CPed::GetSeatPositionInVehicle
+  maps extra slots to the front dummy. Group 13 vans turn rear occupants
+  sideways and offset the left seat by 0.6 m. The bus, coach and van
+  clips come from anim.img. Their last left entry root key, seat dummy
+  and handling seat offset determine the door approach point.
   Incoming 26/154 events drive remote vehicle-space clips and temporary
   hinge overrides. The initial passenger seat is estimated until 211
   supplies the index. Stream-out, death, seat sync and timeout clear
@@ -472,10 +595,19 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   SpawnPlayer (129 with value 2) produces only one spawn acknowledgement.
   Driver sync carries WXYZ orientation and
   3D velocity. Remote vehicles interpolate heading, pitch and roll.
+  Extrapolate remote driving and loose vehicle positions for up to
+  150 ms or 6 m. Freeze the target during longer gaps. Apply explicit
+  server corrections immediately and keep the local driver authoritative.
+  A vehicle hit in packet 206 carries type 2 and the server vehicle ID.
+  The driver reports updated health via 200. Empty cars use 209 from
+  the shooter subject to server ownership checks. Reject duplicate shots
+  and record the weapon and attacker for SCM damage queries.
   Use local car handles 1..12 and streamed actor handles 1001 + player ID
   for SCM queries. 046C addresses the driver and 0431/0432 use passenger
   zero-based indices up to the model-specific passenger capacity. The
-  online SCM host reads the same slots for 01E9 and 01EA. Aim plus
+  offline and online SCM hosts share Vehicle::capacity for all 212
+  stock models. 01EA returns passenger capacity and 01E9 counts
+  occupied passenger slots. Aim plus
   interact cycles through available seats while seated. Task 0676 can
   request a local seat change. A new 200 or 211 carries the seat to the
   server. Vehicle meshes supply front and rear seat anchors where present.

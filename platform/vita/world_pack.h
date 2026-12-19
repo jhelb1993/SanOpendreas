@@ -3,7 +3,7 @@
 #include <string.h>
 
 // Little endian, no pointers. Index zero denotes a missing model or texture.
-#define VW_MAGIC 0x33445756u
+#define VW_MAGIC 0x34445756u
 enum { VW_LIMIT = 65536, VW_PLACES = 65536, VW_MAX = 2 * 1024 * 1024, VW_SIDE = 128 };
 // Directory trailer. Model IDs are independent of map placements.
 // Texture lookup uses the same case-insensitive key as the PC cache.
@@ -23,6 +23,7 @@ typedef struct {
     float matrix[16], range;
     uint32_t mesh, parent, instance;
     int32_t model, on, off;
+    uint32_t area;
 } vw_place;
 
 // Same geometry as the PC cache, with a record index replacing the texture name.

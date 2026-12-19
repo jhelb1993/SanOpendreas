@@ -10,7 +10,7 @@ struct Scene {
         enum Target { None,Vehicle,Parent,Player } target{};
         int parent{};
         float offset[3]{},rotation[3]{};
-        bool sync=true;
+        bool sync=true, noCamera=false;
         int bone{};
         float scale[3]{1,1,1},matrix[12]{};
         bool sampled{};

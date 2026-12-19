@@ -55,7 +55,7 @@ struct Car {
     int entryTimeout=-1;
     unsigned shuffleTicks{};
     float doors[6];
-    float& entryDoor() { return doors[(doorSeat>=2 ? 4 : 2)+(side>0)]; }
+    float& entryDoor();
     int flatCount() const { return (burst&1)+((burst>>1)&1)+((burst>>2)&1)+((burst>>3)&1); }
     float lateral,yawRate,power;
     float vertical,pitchRate,rollRate;
@@ -99,6 +99,13 @@ struct Model {
     vehparse_ide_entry ide;
     vehparse_handling_entry handling;
     float special[21]{};
+    int passengers() const;
+    bool bus() const { return (handling.model_flags&2)!=0; }
+    bool vanRear(unsigned seat) const { return handling.anim_group==13 && seat>=2; }
+    float seatYaw(unsigned seat) const { return !vanRear(seat) ? 0.f : seat==2 ? -90.f : 90.f; }
+    bool visibleSeat(unsigned seat) const { return !bus() || !seat; }
+    int doorSide(unsigned place) const { return (bus() && place) || (place&1) ? 1 : -1; }
+    int doorIndex(unsigned place,int side) const { return (place>=2 && !bus() ? 4 : 2)+(side>0); }
     bool bike() const { return ide.type==9 || ide.type==10; }
     bool boat() const { return ide.type==5; }
     bool rotor() const { return ide.type==3 || ide.type==7; }

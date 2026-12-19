@@ -16,6 +16,7 @@ extern "C" {
 #include "audio/aepedaudio.h"
 #include "audio/audioengine.h"
 #include "game/player.h"
+#include "game/world.h"
 #include "game/timecycle.h"
 #include "game/waterlevel.h"
 #include <math.h>
@@ -26,6 +27,7 @@ namespace {
 static float vertical, accumulator;
 static bool grounded, jump, swimming;
 struct Movement {
+    bool frameArrival;
     bool duck,duckEdge,diveEdge,diving,surfacing;
     int swim,drowning,climb,total,reach,pull;
     float x,y,z,tx,ty,tz,crest,travelOffset,gunSide,gunForward;
@@ -34,7 +36,7 @@ struct Movement {
     int recovery,hold,roll,rollFrame;
     int deck;
     float anchor[3];
-    float jetX,jetY;
+    float jetX,jetY,launchX,launchY;
     bool skydive,open;
     float drift;
     bool flare;
@@ -79,10 +81,28 @@ void camera(pc_world_view& view) {
 	}
 	const float distance=move.open ? 9.f : move.skydive ? 6.f : 4.3f;
 	const float back=distance*cosf(view.pitch);
-	const float goal[]={p.x-back*sinf(view.yaw),p.y-back*cosf(view.yaw),pivot[2]+distance*sinf(view.pitch)};
-	col::Hit hit;
-	float t=1;
-	if (col::castSegment(pivot,goal,hit)) t=fmaxf(.02f,hit.t-.065f);
+	float goal[3]={0,0,pivot[2]+distance*sinf(view.pitch)};
+	auto clearance=[&](float yaw) {
+		goal[0]=p.x-back*sinf(yaw);
+		goal[1]=p.y-back*cosf(yaw);
+		col::Hit hit;
+		return col::castCamera(pivot,goal,hit) ? fmaxf(.02f,hit.t-.065f) : 1.f;
+	};
+	float t=clearance(view.yaw);
+	// At an interior doorway the wall is often directly behind the spawn.
+	// Choose a clear view once the destination collision has arrived.
+	if (move.frameArrival && !col::nearPending()) {
+		move.frameArrival=false;
+		const float initial=view.yaw;
+		for (int side : {1,-1,2,-2,3,-3,4}) {
+			if (distance*t>=2.5f) break;
+			const float yaw=initial+side*.78539816f;
+			const float candidate=clearance(yaw);
+			if (candidate>t) { view.yaw=yaw; t=candidate; }
+		}
+		goal[0]=p.x-back*sinf(view.yaw);
+		goal[1]=p.y-back*cosf(view.yaw);
+	}
 	// Hide the local body when a wall forces the eye inside the torso.
 	view.draw_actor=distance*t>.65f ? pc_actor_draw : nullptr;
 	view.x=pivot[0]+t*(goal[0]-pivot[0]);
@@ -405,6 +425,14 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 		grounded=false;
 	}
 	jump=false;
+    // SET_CHAR_VELOCITY (083C) uses metres per second, unlike the network vector.
+    const bool launched=move.launchX || move.launchY;
+    if (launched) {
+        dx=move.launchX*Step; dy=move.launchY*Step;
+        const float drag=grounded ? .84f : .998f;
+        move.launchX*=drag; move.launchY*=drag;
+        if (hypotf(move.launchX,move.launchY)<.04f) move.launchX=move.launchY=0;
+    }
 	p.x+=dx; p.y+=dy;
 	if (!mp_playing()) pc_ped::separate(p.x,p.y,p.z);
     pc_car::separateWalker(p.x,p.y,p.z,x,y,move.deck,!grounded);
@@ -422,9 +450,14 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
             }
         }
 	}
+    if (mp_playing()) {
+        unsigned hit=mp_game::constrain(p.x,p.y);
+        if (hit&1) move.launchX=0;
+        if (hit&2) move.launchY=0;
+    }
 	p.speed=hypotf(p.x-x,p.y-y)/Step;
-    move.travelOffset=(gunMove || move.roll) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
-	if (!flying && !move.open) vertical=fmaxf(-55.f,vertical-20.f*Step);
+    move.travelOffset=(gunMove || move.roll || launched) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
+	if (!flying && !move.open) vertical=fminf(200.f,fmaxf(-55.f,vertical-20.f*Step*mp_game::gravityScale()));
 	float next=p.z+vertical*Step;
 	col::Hit hit;
 	if (vertical>0) {
@@ -549,7 +582,21 @@ void advance(const pc_actions& input,float& yaw,float& pitch) {
 }
 
 bool pc_chute::airborne() { return move.skydive; }
-float pc_chute::verticalSpeed() { return move.skydive ? vertical : pc_jetpack::climbRate(); }
+extern "C" void pc_walk_launch(float x,float y,float z) {
+    move.climb=move.roll=move.deck=move.recovery=0;
+    move.open=move.skydive=swimming=jump=false;
+    move.launchX=x; move.launchY=y; vertical=z;
+    if (z) grounded=false;
+    player::g.speed=hypotf(x,y);
+    move.travelOffset=player::g.speed>0 ? atan2f(-x,y)-player::g.heading : 0;
+}
+extern "C" void pc_walk_velocity(float* v) {
+    float a=player::g.heading+move.travelOffset;
+    v[0]=-sinf(a)*player::g.speed;
+    v[1]=cosf(a)*player::g.speed;
+    v[2]=vertical;
+}
+float pc_chute::verticalSpeed() { return vertical; }
 void pc_chute::bail(float x,float y,float z,float heading,float speed,float vz) {
     pc_walk_resume(x,y,z);
     grounded=false;
@@ -733,11 +780,20 @@ void pc_car::followDeck() {
 extern "C" void pc_walk_move(pc_world_view* view,const pc_actions* input,float turn,float look,float dt) {
 	auto& p=player::g;
 	dt=fminf(dt,.1f);
+	if (turn || look) move.frameArrival=false;
 	pc_world_move(view,0,0,turn,-look,0,dt);
 	view->pitch=fminf(1.12f,fmaxf(-.35f,view->pitch));
     pc_car::followDeck();
 	if (outside(p.x,p.y,p.z)) recover();
-	col::update(p.x,p.y,p.z);
+    const auto& rules=pc_scm::rules();
+    if (mp_playing() || !rules.skipPlayerCollisionLoad) col::update(p.x,p.y,p.z);
+    if (!mp_playing() && rules.playerFrozen) {
+        accumulator=vertical=p.speed=0;
+        jump=false;
+        pc_actor_tick(PC_IDLE,dt);
+        camera(*view);
+        return;
+    }
 	jump|=input->jump!=0;
     if (pc_scm::mountedCar()) {
         move.deck=0;
@@ -779,6 +835,8 @@ extern "C" void pc_walk_restart(pc_world_view* view,float x,float y,float z,floa
 	player::g.heading=heading;
 	view->yaw=-heading;
 	view->pitch=.18f;
+	move.frameArrival=world::area()!=0;
+	col::update(x,y,z);
 	camera(*view);
 }
 
@@ -795,6 +853,7 @@ extern "C" void pc_walk_resume(float x,float y,float z) {
 }
 
 extern "C" void pc_walk_camera(pc_world_view* view,float turn,float look,float dt) {
+	if (turn || look) move.frameArrival=false;
 	pc_world_move(view,0,0,turn,-look,0,dt);
 	camera(*view);
 }

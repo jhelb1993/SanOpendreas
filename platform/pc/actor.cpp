@@ -1,4 +1,5 @@
 #include "platform/pc/parachute.h"
+#include "platform/pc/preview_assets.h"
 #include "platform/pc/jetpack.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/climb.h"
@@ -49,6 +50,9 @@ constexpr Outfit outfit[]={
 };
 static Part parts[5];
 static GLuint textures[5];
+// Retain small swatches during normal loading. The player IMG is closed
+// long before a multiplayer server requests a model-zero preview.
+static uint8_t outfitPixels[4][preview::OutfitSide*preview::OutfitSide*4];
 static anim::Skeleton skeleton;
 static anim::ShoulderBones shoulders[2];
 static anim::Node nodes[N];
@@ -114,6 +118,10 @@ bool loadTexture(int part) {
 			for (int k=0;k<3;++k) dst[k]=(src[k]*src[3]+dst[k]*(255-src[3])+127)/255;
 		}
 	}
+	constexpr unsigned side=preview::OutfitSide;
+	auto* pixels=outfitPixels[part<2 ? part : part-1];
+	for (unsigned y=0;y<side;y++) for (unsigned x=0;x<side;x++)
+		memcpy(pixels+4*(y*side+x),base.data+4*((y*base.h/side)*base.w+x*base.w/side),4);
 	glGenTextures(1,&textures[part]);
 	glBindTexture(GL_TEXTURE_2D,textures[part]);
 	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
@@ -271,8 +279,8 @@ namespace {
 // Optional vehicle groups from the existing anim.img. Load one group per job.
 struct RideGroup {
     const char* file;
-    const char* names[6]; // mount L/R, dismount L/R, driver, passenger
-    animstore::Clip* clip[6]{};
+    const char* names[12]; // enter, exit, ride, open, shut, close (pairs)
+    animstore::Clip* clip[12]{};
 };
 RideGroup rides[]={
     {"bikes.ifp",{"BIKEs_jumponL","BIKEs_jumponR","BIKEs_getoffLHS","BIKEs_getoffRHS","BIKEs_Ride","BIKEs_passenger"}},
@@ -281,13 +289,26 @@ RideGroup rides[]={
     {"rustler.ifp",{"Plane_getin","Plane_getin","Plane_getout","Plane_getout"}},
     {"shamal.ifp",{"SHAMAL_getin_LHS","SHAMAL_getin_LHS","SHAMAL_getout_LHS","SHAMAL_getout_LHS"}},
     {"nevada.ifp",{"NEVADA_getin","NEVADA_getin","NEVADA_getout","NEVADA_getout"}},
-    {nullptr,{nullptr,nullptr,nullptr,nullptr,"Drive_boat"}}
+    {nullptr,{nullptr,nullptr,nullptr,nullptr,"Drive_boat"}},
+    {"bus.ifp",{"BUS_getin_LHS","BUS_getin_RHS","BUS_getout_LHS","BUS_getout_RHS",
+        nullptr,nullptr,"BUS_open","BUS_open_RHS","BUS_close","BUS_close"}},
+    {"coach.ifp",{"COACH_inL","COACH_inR","COACH_outL","COACH_outR",
+        nullptr,nullptr,"COACH_opnL","COACH_opnR"}},
+    {"van.ifp",{"VAN_getin_Back_LHS","VAN_getin_Back_RHS","VAN_getout_back_LHS","VAN_getout_back_RHS",
+        nullptr,nullptr,"VAN_open_back_LHS","VAN_open_back_RHS",nullptr,nullptr,"VAN_close_back_LHS","VAN_close_back_RHS"}}
 };
 constexpr int RideCount=sizeof rides/sizeof *rides;
 }
 anim::Clip pc_car::vehicleClip(const Model& m,int motion,unsigned seat) {
     int index=motion==PC_ENTER_L ? 0 : motion==PC_ENTER_R ? 1 : motion==PC_EXIT_L ? 2 :
               motion==PC_EXIT_R ? 3 : motion==PC_SEATED ? (seat ? 5 : 4) : -1;
+    if (m.bus() || m.vanRear(seat)) {
+        auto& group=rides[m.vanRear(seat) ? 9 : m.handling.anim_group==15 ? 8 : 7];
+        if (motion==PC_OPEN_L || motion==PC_OPEN_R) index=6+(motion==PC_OPEN_R);
+        if (motion==PC_SHUT_L || motion==PC_SHUT_R) index=8+(motion==PC_SHUT_R);
+        if (motion==PC_CLOSE_L || motion==PC_CLOSE_R) index=10+(motion==PC_CLOSE_R);
+        if (index>=0 && group.clip[index]) return animstore::entry(group.clip[index]);
+    }
     if (index>=0 && m.specialized()) {
         int group=m.bike() ? (m.ide.type==10 ? 1 : 0) : m.boat() ? (index>=4 ? 6 : 2) :
             m.rotor() ? -1 : !strcasecmp(m.ide.anims,"shamal") ? 4 : !strcasecmp(m.ide.anims,"nevada") ? 5 : 3;
@@ -380,7 +401,7 @@ extern "C" int pc_actor_step() {
     if (job<firstRide+RideCount) {
         auto& group=rides[job++-firstRide];
         const int source=group.file ? animstore::openArchive(group.file) : block;
-        if (source>=0) for (int i=0;i<6;i++) if (group.names[i])
+        if (source>=0) for (unsigned i=0;i<sizeof group.names/sizeof *group.names;i++) if (group.names[i])
             group.clip[i]=animstore::acquire(source,group.names[i]);
         return 0;
     }
@@ -474,10 +495,10 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
             }
         }
     }
-    if (movement>=PC_SEATED && movement<=PC_CLOSE_R && mp_playing()) {
+    if (movement>=PC_SEATED && movement<=PC_CLOSE_R && (mp_playing() || pc_car::current().exists)) {
         const auto& c=pc_car::current();
         clip=pc_car::vehicleClip(pc_car::modelFor(c.type),movement,
-            movement==PC_SEATED ? mp_game::seat() : c.doorSeat);
+            movement==PC_SEATED && mp_playing() ? mp_game::seat() : c.doorSeat);
     }
     static float stride=0;
     const bool gait=isGait(movement);
@@ -547,6 +568,28 @@ static void sampleBody(const anim::Skeleton* rig,anim::Player& pose,anim::Local*
         (pose.clip.data==animstore::entry(clips[PC_PULL_UP]).data || pose.clip.data==animstore::entry(clips[PC_STAND_UP]).data ||
          pose.clip.data==animstore::entry(clips[PC_VAULT]).data))
         out[pose.rootNode].t[2]=rig->bonePos[pose.rootNode*3+2];
+}
+
+// Compose an independent idle snapshot. The live animation cursor is
+// untouched, and the renderer skins the mesh again before its next draw.
+const dff_geometry* preview::playerPart(int part,const float*& vertices,uint8_t*& texture) {
+    if (unsigned(part)>=5 || !parts[part].mesh || !clips[PC_IDLE]) return nullptr;
+    static s32 pose[N*12];
+    if (!part) {
+        anim::Player idle{};
+        if (!anim::play(idle,&skeleton,animstore::entry(clips[PC_IDLE]))) return nullptr;
+        anim::Local local[N];
+        sampleBody(&skeleton,idle,local);
+        const anim::Local* layer=local;
+        const s32 full=4096;
+        anim::blendWorld(&skeleton,&layer,&full,1,pose);
+        anim::shoulderBoneRotation(pose,shoulders);
+    }
+    auto& piece=parts[part];
+    skinPart(piece,skeleton,pose);
+    vertices=piece.vertices;
+    texture=outfitPixels[part==2 ? 0 : part<2 ? part : part-1];
+    return piece.mesh;
 }
 
 // Sample the other movement axis at the same foot phase. Keep the
@@ -706,7 +749,13 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
     float kick=age>=0 && age<10 ? sinf((age+1)*.2856f) : 0;
     pitch=fminf(1.25f,fmaxf(-1.25f,pitch-.09f*kick));
     const float dir[]={0,cosf(pitch),-sinf(pitch)};
-    bool both=weapon==25 || weapon==27 || weapon==29 || (weapon>=30 && weapon<=34 && weapon!=32);
+    // weapon.dat assigns the Micro Uzi and Tec-9 to the one-handed
+    // Colt group. Silenced and Python brace the shooting hand instead.
+    const bool brace=weapon==23 || weapon==24;
+    const bool launcher=weapon==35 || weapon==36;
+    const bool heavy=weapon==37 || weapon==38;
+    const bool both=brace || weapon==25 || weapon==27 || weapon==29 ||
+                    (weapon>=30 && weapon<=38 && weapon!=32);
     // CTaskSimpleUseGun::AimGun uses arm IK for sidearms and directs
     // the upper torso for long guns. Keep the head over the neck while
     // looking down the sights, independently of the idle head tilt.
@@ -729,9 +778,9 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
         auto* base=world+12*shoulder+9;
         // Keep a pistol in line with the firing shoulder. Pull long guns
         // inward so the other hand can still reach the fore-end.
-        const float reach=(both ? .29f : .565f)-.035f*kick;
-        const float rise=both ? .04f : .085f;
-        float target[]={both ? base[0]*.65f : base[0]+sign*.045f*4096,
+        const float reach=(brace ? .47f : heavy ? .19f : launcher ? .26f : both ? .29f : .565f)-.035f*kick;
+        const float rise=heavy ? -.28f : launcher ? -.025f : both ? .055f : .085f;
+        float target[]={brace ? base[0]*.18f : both ? base[0]*.6f : base[0]+sign*.045f*4096,
                         base[1]+4096*(reach*dir[1]-rise*dir[2]),
                         base[2]+4096*(reach*dir[2]+rise*dir[1])};
         const float outward[]={both ? .55f : sign*.85f,dir[2],-dir[1]};
@@ -755,9 +804,27 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
     if (twin && left>=0) pointArm(left,-1);
     auto* hand=world+12*right;
     if (both && left>=0) {
-        float grip[]={hand[9]-160.f,hand[10]+1100*dir[1],hand[11]+1100*dir[2]-130};
+        // Offsets in the firing wrist's local frame. Leave room for the
+        // palm between the wrist joint and the stock, including at steep aim.
+        float forward=.235f, height=.015f;
+        switch (weapon) {
+        case 23: case 24: forward=-.025f; height=-.035f; break;
+        case 25: case 27: forward=.245f; height=.035f; break;
+        case 29: forward=.145f; height=.02f; break;
+        case 35: case 36: forward=.125f; height=.049f; break;
+        case 37: forward=.18f; height=.025f; break;
+        case 38: forward=.23f; height=.025f; break;
+        }
+        float grip[3],fingers[3];
+        for (int k=0;k<3;k++) {
+            grip[k]=hand[9+k]+forward*hand[k]+height*hand[6+k]+(brace ? .085f : .06f)*hand[3+k];
+            fingers[k]=hand[k]-(brace ? 1.1f : .55f)*hand[3+k]+.25f*hand[6+k];
+        }
         const float support[]={-.45f,dir[2],-dir[1]};
         solveLimb(rig,world,left,grip,support,weight);
+        const auto* wrist=world+12*left;
+        const float axis[]={float(wrist[0]),float(wrist[1]),float(wrist[2])};
+        rotateJoint(rig,world,left,axis,fingers,weight);
     }
     // Keep hips in the seat. Share the turn between spine, chest and arms.
     if (seatYaw && spine>=0 && chest>=0) {
@@ -898,6 +965,7 @@ void pc_chute::draw(float x,float y,float z,float heading,unsigned id,float phas
 
 extern "C" void pc_actor_draw(const unsigned char light[3]) {
     if (mp_spectating()) return;
+    if (!mp_playing() && mp_game::drawScriptPose(1,light)) return;
     // Door clips are relative to the vehicle. Bind the same root motion
     // to the selected network skin without applying its world pose twice.
     if (mp_playing() && current>=PC_SEATED && current<=PC_CLOSE_R) {

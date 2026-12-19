@@ -107,7 +107,7 @@ int linkCollision() {
         for (unsigned i = 0; i < cell->count; ++i) {
             const auto &in = instances[cell->first + i];
             auto &prop = props[in.model];
-            if (prop.id || in.area || in.ipl || memcmp(pos, in.pos, sizeof pos))
+            if (prop.id || in.area!=p.area || in.ipl || memcmp(pos, in.pos, sizeof pos))
                 continue;
             if (roadside::crate(p.model))
                 prop.limit = 100;
@@ -156,7 +156,7 @@ bool index(col::ModelIndex *out, int count) {
         unsigned reach = 0;
         for (unsigned i = 0; i < cell.count; ++i) {
             const auto &in = instances[cell.first + i];
-            if (in.area || in.ipl || !out[in.model].offset)
+            if (in.ipl || !out[in.model].offset)
                 continue;
             unsigned r = header.sectorSize * 12 + out[in.model].radius + unsigned(abs(in.pos[2] / 256));
             if (r > reach)
@@ -196,14 +196,14 @@ int sectors(SectorView *out, int capacity) {
         }
     return n;
 }
-int area() { return 0; }
+
 bool sectorsPending() { return false; }
 bool nearSectorsPending() { return false; }
 bool entityCollisionModel(uint16_t) { return false; }
 bool releaseRam(uint32_t, bool, bool) { return false; }
 uint8_t detailFilter() { return 0; }
 bool detailVisible(int) { return true; }
-bool collisionEnabled(const Instance &in) { return in.ipl==65535 || (in.area==0 && !in.ipl &&
+bool collisionEnabled(const Instance &in) { return in.ipl==65535 || (visibleInArea(in.area,area()) && !in.ipl &&
         !mp_removed(props[in.model].id,in.pos[0]/4096.f,in.pos[1]/4096.f,in.pos[2]/4096.f)); }
 bool uproot(const col::Near &n, roadprops::Impact &hit, int dx, int dy, int dz) {
     if (!props || n.model >= header.numModels)

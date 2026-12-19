@@ -1,8 +1,12 @@
+#include "platform/pc/textdraw.h"
+#include <platform/files.h>
+#include "platform/pc/scm.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
 #include "platform/pc/online_world.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/radar.h"
+#include "src/multiplayer/session.h"
 extern "C" {
 #include "platform/pc/hud.h"
 #include "tools/portable/txd.h"
@@ -12,6 +16,7 @@ extern "C" {
 #include "game/zones.h"
 #include "mem/mem.h"
 #include <GL/gl.h>
+#include <initializer_list>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +26,7 @@ extern "C" {
 namespace {
 constexpr int Side=12,Tile=128,Size=Side*Tile;
 constexpr float Tau=6.283185307f;
-GLuint map,font;
+GLuint map,font,alternateFont;
 // Measure ink in the decoded atlas once. Some installations use replacement
 // fonts whose bearings differ from the original fonts.dat table.
 struct Glyph { float left=0,width=1; } glyphs[256];
@@ -47,12 +52,32 @@ int glyphIndex(unsigned ch) {
     default: return '?'-32;
     }
 }
-uint8_t fontMask[256][256];
+uint8_t fontMask[2][256][256],metrics[2][210];
+// CFont::LoadFontValues. The handheld packs can predate fonts.dat.
+void loadMetrics() {
+    memset(metrics,0,sizeof metrics);
+    FILE* f=files::open("game:/data/fonts.dat","rb");
+    if (!f) return;
+    char line[256];
+    unsigned face=2;
+    while (fgets(line,sizeof line,f)) {
+        if (!strncmp(line,"[FONT_ID]",9) && fgets(line,sizeof line,f)) face=atoi(line);
+        else if (face<2 && !strncmp(line,"[PROP]",6)) {
+            for (int i=0;i<208 && fgets(line,sizeof line,f);i+=8) {
+                char* end=line;
+                for (int k=0;k<8;k++) metrics[face][i+k]=strtoul(end,&end,10);
+            }
+        } else if (face<2 && !strncmp(line,"[UNPROP]",8) && fgets(line,sizeof line,f))
+            metrics[face][209]=atoi(line);
+    }
+    fclose(f);
+}
 struct Sign { GLuint id; mp_material style; unsigned age; } signs[16];
 unsigned signAge;
-void measureFont(const uint8_t* rgba,int w,int h) {
+void measureFont(const uint8_t* rgba,int w,int h,int face) {
     for (int y=0;y<256;y++) for (int x=0;x<256;x++)
-        fontMask[y][x]=rgba[4*((y*h/256)*w+x*w/256)+3];
+        fontMask[face][y][x]=rgba[4*((y*h/256)*w+x*w/256)+3];
+    if (!face) return;
     for (int ch=33;ch<=255;ch++) {
         int index=glyphIndex(ch),x0=(index%16)*w/16,y0=(index/16)*20*h/256;
         int left=w,right=-1;
@@ -126,12 +151,15 @@ void loadFont(gamefiles& files) {
     if (!gamefiles_read_file(&files,"models/fonts.txd",&data,&length)) return;
     txd_texture t{};
     for (int i=0;txd_get(data,length,i,&t);i++) {
-        if (strcasecmp(t.name,"font1")) continue;
+        int face=!strcasecmp(t.name,"font1");
+        if (!face && strcasecmp(t.name,"font2")) continue;
+        auto& texture=face ? font : alternateFont;
+        if (texture) continue;
         uint8_t* pixels=nullptr;
         uint16_t w,h;
         if (!txd_decode(&t,0,&pixels,&w,&h)) break;
-        measureFont(pixels,w,h);
-        bindNew(font);
+        measureFont(pixels,w,h,face);
+        bindNew(texture);
 #ifdef __vita__
         // Preserve the glyph mask when the driver ignores GL_ALPHA as an internal format.
         for (size_t j=0;j<size_t(w)*h;++j)
@@ -141,8 +169,8 @@ void loadFont(gamefiles& files) {
         glTexImage2D(GL_TEXTURE_2D,0,GL_ALPHA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
 #endif
         free(pixels);
-        break;
     }
+    loadMetrics();
     free(data);
 }
 
@@ -232,6 +260,32 @@ void markers(const original_world& world,float c,float s,float radius) {
     if (mp_playing()) {
         float x,y;
         mp_game::drawZones(c,s,radius,range);
+        // 018A / 018B semantics, indexed by the server's slot, independent of SCM handles.
+        const auto& session=mp_game::radarSession();
+        const auto& vis=session.visibility;
+        auto marker=[&](unsigned id,float mx,float my) {
+            const auto& score=session.scores[id];
+            if (id==session.id || !score.alpha) return;
+            unsigned col=score.rgb;
+            draw(mx,my,IconCount,4,false,{uint8_t(col>>16),uint8_t(col>>8),uint8_t(col),score.alpha});
+        };
+        if (vis.mode==2 || (vis.mode==1 && !vis.snapshot)) {
+            for (const auto& peer:session.peers)
+                if (unsigned(peer.id)<1000) marker(peer.id,peer.to.x,peer.to.y);
+        } else if (vis.mode==1) {
+            for (unsigned id=0;id<1000;id++) {
+                const auto& score=session.scores[id];
+                if (score.marked) marker(id,score.x,score.y);
+            }
+        }
+        const auto* icons=session.icons;
+        for (int i=0;i<100;i++) {
+            const auto& icon=icons[i];
+            if (icon.sprite<0) continue;
+            unsigned col=icon.rgba ? icon.rgba : 0xff4338ff;
+            draw(icon.x,icon.y,icon.sprite,6,!(icon.style&1),
+                 {uint8_t(col>>24),uint8_t(col>>16),uint8_t(col>>8),uint8_t(col)});
+        }
         if (mp_game::checkpoint(false,x,y)) draw(x,y,IconCount,6,false,{255,44,36,255});
         if (mp_game::checkpoint(true,x,y)) draw(x,y,IconCount,6,false,{255,186,36,255});
         return;
@@ -544,6 +598,11 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
         if (visible.hud) names(width/scale-40,dt);
         glLoadIdentity();
         if (visible.hud) stats(*view,width/scale-40);
+        if (visible.hud) if (auto* text=pc_scm::jumpNotice()) {
+            float x=(width/scale-pc_text_width(text,23,96))*.5f;
+            pc_menu_text(text,x+2,202,23,0);
+            pc_menu_text(text,x,200,23,0xffca72);
+        }
         if (visible.hud && player::g.health>0 && (!pc_car::current().occupied || pc_weapons::driving()) && !pc_vehicle_busy()) {
             if (pc_weapons::armed() || pc_weapon_yolo() || (mp_playing() && player::g.weaponType)) {
                 const float x=width/scale-478;
@@ -584,6 +643,166 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
     glPopAttrib();
 }
 
+namespace {
+// SA-MP sends ABGR for TextDraws and ARGB for object text. Store ARGB
+// while laying out a line, including colour changes across word wraps.
+unsigned swapRB(unsigned c) {
+    return (c&0xff00ff00u)|((c&255)<<16)|((c>>16)&255);
+}
+unsigned nextChar(const char*& p,unsigned& colour,unsigned initial) {
+    while (*p) {
+        unsigned ch=uint8_t(*p++);
+        if (ch=='\r') continue;
+        if (ch=='{' && strspn(p,"0123456789abcdefABCDEF")==6 && p[6]=='}') {
+            colour=(colour&0xff000000u)|strtoul(p,nullptr,16);
+            p+=7;
+            continue;
+        }
+        if (ch=='~' && *p && p[1]=='~') {
+            const char code=p[0]|32;
+            p+=2;
+            if (code=='n') return '\n';
+            if (code=='s') { colour=initial; continue; }
+            if (code=='h') {
+                for (unsigned shift:{0u,8u,16u}) {
+                    unsigned v=(colour>>shift)&255;
+                    colour+=((v>170 ? 255-v : v/2)<<shift);
+                }
+                continue;
+            }
+            static constexpr unsigned palette[]={0xff534b,0x68ec88,0x70aaff,0xffcf58,0xffffff,0xb978df,0xff9336,0,0xaaaaaa};
+            static constexpr char codes[]="rgbywpolt";
+            if (auto* q=strchr(codes,code)) {
+                colour=(colour&0xff000000u)|palette[q-codes];
+                continue;
+            }
+            p-=2;
+        }
+        return ch;
+    }
+    return 0;
+}
+// CFont::FindSubFontCharacter. Gothic and subtitles occupy the upper
+// atlas rows. Menu and Pricedown use the lower, single-case rows.
+int letterIndex(unsigned ch,unsigned style) {
+    if (ch<32 || ch>126) return glyphIndex(ch);
+    if (style<2) return ch-32;
+    if (ch>='A' && ch<='Z') return 155+ch-'A';
+    if (ch>='a' && ch<='z') return 155+ch-'a';
+    if (ch=='?') return 91;
+    if (ch=='&') return 10;
+    if (style==3) switch (ch) {
+    case '!': return 1;
+    case '$': return 93;
+    case 39: return 206;
+    case '(': case ')': return ch+54;
+    case '.': return 207;
+    case ':': return 154;
+    }
+    return glyphIndex(ch);
+}
+struct Letter {
+    unsigned colour;
+    float advance;
+    uint8_t index;
+};
+float letterWidth(unsigned face,int glyph,bool proportional) {
+    int width=metrics[face][proportional ? glyph : 209];
+    return width ? width : !proportional ? 22 : !glyph ? 10 : 19;
+}
+void tint(unsigned argb) { glColor4ub(argb>>16,argb>>8,argb,argb>>24); }
+}
+
+pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,float height,
+                                        bool draw,bool selected,unsigned highlight) {
+    float sx=width/640,sy=height/448,x=l.x*sx,y=l.y*sy;
+    if (l.image()) return {x,y,l.right*sx,l.bottom*sy};
+    unsigned style=l.style<4 ? l.style : 1;
+    int face=(style==0 || style==2) && alternateFont ? 0 : 1;
+    const bool center=l.flags&8,right=l.flags&4,prop=l.flags&16;
+    const float sw=fminf(8,fabsf(l.w))*sx,sh=fminf(12,fabsf(l.h))*sy;
+    const float limit=center ? l.bottom*sx : right ? x-l.right*sx : l.right*sx-x;
+    const float row=18*sh;
+    auto start=[&](float span) { return x-(center ? span*.5f : right ? span : 0); };
+    static Letter letters[801];
+    unsigned count=0,colour=swapRB(l.colour);
+    const char* p=l.text;
+    while (*p && count<800) {
+        unsigned ch=nextChar(p,colour,swapRB(l.colour));
+        if (!ch) break;
+        int glyph=letterIndex(ch=='\t' ? ' ' : ch,style);
+        float advance=letterWidth(face,glyph,prop)*sw*(ch=='\t' ? 4 : 1);
+        letters[count++]={colour,advance,uint8_t(ch=='\n' ? 255 : glyph)};
+    }
+    float widest=0;
+    unsigned lines=0;
+    // Same line breaks for the box, hit area and glyphs. Split at spaces.
+    auto layoutLines=[&](bool render) {
+        unsigned first=0,line=0;
+        do {
+            unsigned end=first,space=first;
+            float span=0,before=0;
+            while (end<count && letters[end].index!=255) {
+                if (!letters[end].index) { space=end; before=span; }
+                if (limit>0 && span+letters[end].advance>limit && space>first) {
+                    end=space; span=before; break;
+                }
+                span+=letters[end++].advance;
+            }
+            widest=fmaxf(widest,span);
+            if (render) {
+                auto pass=[&](float dx,float dy,bool edge) {
+                    float px=start(span)+dx,py=y+line*row+dy;
+                    if (py>height || py+20*sh<0) return;
+                    for (unsigned j=first;j<end;j++) {
+                        const auto& a=letters[j];
+                        int g=a.index;
+                        if (g && px<width && px+32*sw>0) {
+                            tint(edge ? swapRB(l.background) : selected ? 0xff000000u|highlight : a.colour);
+                            float u=(g%16*16+.5f)/256,v=(g/16*20+.5f)/256;
+                            float h=g>=192 ? 16 : 20,r=u+15.f/256,b=v+(h-1)/256;
+                            glTexCoord2f(u,v); glVertex2f(px,py);
+                            glTexCoord2f(r,v); glVertex2f(px+sw*32,py);
+                            glTexCoord2f(r,b); glVertex2f(px+sw*32,py+sh*h);
+                            glTexCoord2f(u,b); glVertex2f(px,py+sh*h);
+                        }
+                        px+=a.advance;
+                    }
+                };
+                if (l.outline) {
+                    float d=fminf(8,l.outline);
+                    for (int i=-1;i<=1;i++) for (int j=-1;j<=1;j++)
+                        if (i || j) pass(d*sx*i,d*sy*j,true);
+                } else if (l.shadow) pass(fminf(12,l.shadow)*sx,fminf(12,l.shadow)*sy,true);
+                pass(0,0,false);
+            }
+            line++;
+            first=end+1;
+        } while (first<count);
+        lines=line;
+    };
+    layoutLines(false);
+    float span=limit>0 && ((l.flags&1) || l.selectable) ? limit : widest;
+    float high=lines*row;
+    Bounds result{start(span)-2*sx,y-2*sy,span+4*sx,fmaxf(high,center ? 0 : l.bottom*sy)+4*sy};
+    if (draw) {
+        if ((l.flags&1) && l.box>>24) {
+            glDisable(GL_TEXTURE_2D);
+            tint(swapRB(l.box));
+            glRectf(result.x,result.y,result.x+result.w,y+high+2*sy);
+        }
+        if (count && sw && sh && font) {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D,face ? font : alternateFont);
+            glBegin(GL_QUADS);
+            layoutLines(true);
+            glEnd();
+            glDisable(GL_TEXTURE_2D);
+        }
+    }
+    return result;
+}
+
 // Rasterize from the same atlas on GL, VitaGL and PICA. No platform font paths.
 unsigned mp_text_texture(const mp_material* m) {
     if (!font) return 0;
@@ -600,26 +819,59 @@ unsigned mp_text_texture(const mp_material* m) {
     if (index<1 || index>14) index=8;
     int scale=(sizes[index][0]+255)/256;
     int w=sizes[index][0]/scale,h=sizes[index][1]/scale;
-    auto swapRB=[](uint32_t c) { return (c&0xff00ff00u)|((c&255)<<16)|((c>>16)&255); };
     for (int i=0;i<w*h;i++) pixels[i]=swapRB(m->background);
     int height=(m->fontSize+scale-1)/scale;
     if (height<5) height=5;
-    int step=height*3/5;
+    // Resolve font names locally. Never open a path supplied by a server.
+    const char* name=m->texture;
+    bool fixed=!strncasecmp(name,"Courier",7) || !strcasecmp(name,"monospace") || !strcasecmp(name,"Consolas");
+    unsigned style=1;
+    if (!strcasecmp(name,"Gothic") || !strncasecmp(name,"Old English",11)) style=0;
+    if (!strcasecmp(name,"Menu") || !strcasecmp(name,"Impact")) style=2;
+    if (!strncasecmp(name,"Pricedown",9)) style=3;
+    unsigned face=(style==0 || style==2) && alternateFont ? 0 : 1;
+    float aspect=!strcasecmp(name,"Arial Narrow") ? .63f : fixed ? .88f : 1.f;
+    float unit=height*aspect/28.f;
+    unsigned colour=m->color;
     int y=0;
-    for (const char* p=m->text;*p && y<h;y+=height) {
-        int width=strcspn(p,"\n")*step;
-        int x=m->align==1 ? (w-width)/2 : m->align==2 ? w-width : 0;
-        for (;*p && *p!=10;p++,x+=step) {
-            unsigned ch=(unsigned char)*p;
-            if (ch<33 || ch>126 || x>=w || x+step<=0) continue;
-            int g=glyphIndex(ch),left=g%16*16,top=g/16*20;
+    const char* p=m->text;
+    while (*p && y<h) {
+        const char* start=p;
+        unsigned scan=colour;
+        float width=0;
+        auto glyph=[&](unsigned ch) { return letterIndex(ch=='\t' ? ' ' : ch,style); };
+        auto advance=[&](unsigned ch) { return unit*letterWidth(face,glyph(ch),!fixed)*(ch=='\t' ? 4 : 1); };
+        while (*p) {
+            unsigned ch=nextChar(p,scan,m->color);
+            if (!ch || ch=='\n') break;
+            width+=advance(ch);
+        }
+        float pen=m->align==1 ? (w-width)*.5f : m->align==2 ? w-width : 0;
+        while (start<p) {
+            unsigned ch=nextChar(start,colour,m->color);
+            if (!ch || ch=='\n') break;
+            int g=glyph(ch),left=g%16*16,top=g/16*20;
+            int x=lroundf(pen),step=int(fmaxf(1,32*unit));
+            pen+=advance(ch);
+            if (!g || x>=w || x+step<=0) continue;
+            int rows=g>=192 ? 16 : 20;
             for (int j=0;j<height && j+y<h;j++) for (int i=0;i<step;i++) {
-                if (x+i<0 || x+i>=w || fontMask[top+j*19/height][left+i*15/step]<80) continue;
-                pixels[(y+j)*w+x+i]=swapRB(m->color);
-                if (m->bold && x+i+1<w) pixels[(y+j)*w+x+i+1]=swapRB(m->color);
+                if (x+i<0 || x+i>=w) continue;
+                unsigned alpha=fontMask[face][top+j*rows/height][left+i*16/step];
+                if (alpha<32) continue;
+                auto& pix=pixels[(y+j)*w+x+i];
+                unsigned ink=swapRB(colour);
+                // Blend coverage in straight-alpha space, including transparent signs.
+                unsigned a=(ink>>24)*alpha/255,b=(pix>>24)*(255-a)/255;
+                if (!a) continue;
+                unsigned result=(a+b)<<24;
+                for (int k=0;k<24;k+=8)
+                    result|=((((ink>>k)&255)*a+((pix>>k)&255)*b)/(a+b))<<k;
+                pix=result;
+                if (m->bold && x+i+1<w) pixels[(y+j)*w+x+i+1]=result;
             }
         }
-        if (*p) p++;
+        y+=height;
     }
     slot->style=*m;
     slot->age=signAge;
@@ -644,7 +896,8 @@ extern "C" void pc_hud_close() {
     memset(icons,0,sizeof icons);
     glDeleteTextures(1,&map);
     glDeleteTextures(1,&font);
-    map=font=job=missing=0;
+    glDeleteTextures(1,&alternateFont);
+    alternateFont=map=font=job=missing=0;
     memset(tiles,0,sizeof tiles);
     range=180;
 }

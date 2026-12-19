@@ -52,6 +52,8 @@ int pc_vehicle_busy(void);
 void pc_play_move(pc_world_view *view, const pc_actions *input, uint32_t buttons, float turn, float look, float dt);
 void pc_walk_camera(pc_world_view* view,float turn,float look,float dt);
 void pc_walk_restart(pc_world_view* view,float x,float y,float z,float heading);
+void pc_walk_launch(float x,float y,float z);
+void pc_walk_velocity(float* v);
 void pc_walk_resume(float x, float y, float z);
 int pc_walk_spawn(pc_world_view *view);
 void pc_walk_move(pc_world_view *view, const pc_actions *input, float turn, float look, float dt);

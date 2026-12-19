@@ -19,7 +19,7 @@ No Vita runtime is needed.
 | `make -j4 3ds-stage CTR_TEX=128` | Stage the higher resolution world |
 | `make -j4 3ds-run` | Launch Azahar with an isolated profile under build/3ds/azahar |
 
-Regenerate older CTR1 files for the CTR2 multiplayer model catalog.
+Regenerate older packs for CTR3. Each placement now includes its interior ID.
 Both profiles install the selected file as /3ds/sanopendreas/world.ctr.
 The old world.vw on the 3DS SD card is unused. Keep the host copy for
 conversion. Only world textures change resolution. The converter filters
@@ -137,13 +137,20 @@ When holding a drink or cigarette, use A to use it and X to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
 Skin-specific movement requires `game/data/animgrp.dat`. Older SD installs
 can copy this file from the PC game or run `make -j4 3ds-stage` again.
-Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
-Run 3ds-stage again to include the filtered archive and prop models. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
+The built-in multiplayer client can join servers without installing the
+Windows SA:MP client. Only the extra skins 300–311 and the handcuff
+model require the optional local `SAMP/SAMP.img`.
+Run `make -j4 3ds-stage` and recopy the staged game directory to the SD
+card to include smokev (149), the filtered multiplayer archive and prop models.
+Missing skins use a fallback. Online play supports on-foot firearms, ammo,
 aim, hit reports, armour, death and respawn. Nearby players in view have
 name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
 grenades when available and use attack. Interact enters or exits a car.
-Hold aim while interacting to request a passenger seat. The twelve
-vehicle slots stream original meshes, textures and colours by model ID.
+Hold aim while interacting to board as a passenger or change seats.
+The vehicle fixture's `/tests` menu includes Bus passengers, Coach passengers
+and Van rear seats. Bus passengers enter through the front right door
+and disappear from view while seated. Both buses support eight passengers.
+The twelve vehicle slots stream original meshes, textures and colours by model ID.
 A fallback car may appear while loading. Bikes, boats and aircraft still
 use generic driving physics. Knife combos and throws use the original
 animation clips. Grenades use a fixed 60 Hz simulation on each client.
@@ -166,6 +173,6 @@ Chat lines stay visible until newer messages push them off the screen.
 The port uses the PC free-roam SCM bridge. Traffic observes the shared
 junction phases. Loose crates move and poles fall when hit hard enough.
 Fallen objects return after at least 20 simulation seconds once the player
-is at least 110 m away. The exterior grid uses the staged DWLD data.
+is at least 110 m away. The collision grid uses the staged DWLD data.
 Full story playback and general SCM-created object collisions are pending
 across the three free-roam ports.

@@ -1,4 +1,5 @@
 #include "platform/pc/audio.h"
+#include "platform/pc/audio_stream.h"
 #include "platform/pc/jetpack.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/police.h"
@@ -12,6 +13,7 @@
 #include "audio/aepedaudio.h"
 #include "engine/input_bits.h"
 #include "game/player.h"
+#include "game/scm_dialogue.h"
 #ifdef __3DS__
 #include <3ds.h>
 #else
@@ -59,6 +61,7 @@ void mix(void*,Uint8* buffer,int bytes) {
             v.position+=v.step;
         }
     }
+    pc_stream::mix(out,frames);
     if (muted) { SDL_memset(buffer,0,bytes); return; }
     for (int i=0;i<frames*2;i++) out[i]=fmaxf(-1,fminf(1,out[i]));
 }
@@ -103,12 +106,13 @@ extern "C" void pc_sound_level(int level) {
     Lock guard;
     muted=level==0;
 #endif
+    pc_stream::volume(level);
     aesound::setEffectsVolume(level);
 }
 
 extern "C" void pc_sound_pause(int paused) {
 #ifdef __3DS__
-    if(device)for(int i=0;i<aehw::SFX_CHANNELS;i++)ndspChnSetPaused(i,paused);
+    if(device)for(int i=0;i<=aehw::SFX_CHANNELS;i++)ndspChnSetPaused(i,paused);
 #else
     if (device) device.pause(paused);
 #endif
@@ -203,7 +207,50 @@ static void jetSound(JetLoops& loops,bool flying,float x,float y,float z,float s
     }
 }
 
+// CAEScriptAudioEntity events shared by SCM 018C and PlayerPlaySound.
+// Queue samples through the normal bank service, never read PCM in an RPC.
+struct PendingCue { aesound::Params params; int event; };
+static PendingCue pending[16];
+void stopScriptSounds() {
+    for (auto& cue:pending) cue={};
+    if (device) aesound::cancelOwner(aesound::OWNER_SCRIPT);
+}
+void scriptSound(int event,float x,float y,float z) {
+    using E=scm::ScriptEvent;
+    if (!device || !isfinite(x) || !isfinite(y) || !isfinite(z)) return;
+    if (const int stop=E::stops(event)) {
+        for (auto& cue:pending) if (cue.event==stop) cue={};
+        aesound::cancelEvent(stop,aesound::OWNER_SCRIPT);
+    }
+    auto clip=E::clip(event);
+    if (!clip.bank || clip.whole() || E::track(event)) return;
+    if (E::loop(event)) {
+        if (aesound::playing(event,aesound::OWNER_SCRIPT)) return;
+        for (auto& cue:pending) if (cue.event==event) return;
+    }
+    for (auto& cue:pending) if (!cue.event) {
+        cue.event=event;
+        auto& p=cue.params;
+        p.bank=clip.bank; p.id=clip.sample;
+        p.owner=aesound::OWNER_SCRIPT;
+        p.event=event<=32767 ? event : -1;
+        p.speed=E::speed(event);
+        if ((!x && !y && !z) || clip.bank==59 || clip.bank==60 || event==1134 || event==1164)
+            p.flags=aesound::SOUND_FRONT_END;
+        else { p.x=x; p.y=y; p.z=z; }
+        aebank::pin(p.bank,p.id);
+        break;
+    }
+}
+void station(const char* url,bool spatial,float x,float y,float z,float radius) {
+    if (!device) return;
+#ifndef __3DS__
+    Lock guard;
+#endif
+    pc_stream::request(url,spatial,x,y,z,radius);
+}
 void close() {
+    stopScriptSounds();
     for (auto& loops:jets) loops={};
     if (device) {
         aeweather::reset();
@@ -211,10 +258,12 @@ void close() {
         aesound::cancelAll();
 #ifdef __3DS__
         for(int i=0;i<aehw::SFX_CHANNELS;i++)aehw::stop(i);
+        pc_stream::close();
         ndspExit();
         device=false;
 #else
         device.close();
+        pc_stream::close();
         for (auto& v:voices) v={};
 #endif
     }
@@ -231,9 +280,22 @@ void event(const Car& c,aeveh::Event kind,float strength) {
 void update(const pc_world_view& view,unsigned held) {
     if (!device) return;
     aebank::service(800);
+    for (auto& cue:pending) if (cue.event) {
+        const auto& p=cue.params;
+        const auto* sample=aebank::sample(aebank::find(p.bank,p.id,false));
+        if (!sample && !aebank::idle()) continue;
+        if (sample) aesound::play(p);
+        cue={};
+    }
     height=view.z;
     const float s=sinf(view.yaw),c=cosf(view.yaw),p=sinf(view.pitch),q=cosf(view.pitch);
     const float eye[]={view.x,view.y,view.z},right[]={c,-s,0},fwd[]={s*q,c*q,-p},up[]={s*p,c*p,q};
+    {
+#ifndef __3DS__
+        Lock guard;
+#endif
+        if (pc_stream::update(eye,right)) mp_game::streamError();
+    }
     const auto& player=player::g;
     float dist=hypotf(hypotf(view.x-player.x,view.y-player.y),view.z-player.z);
     aesound::setListener(eye,right,fwd,up,dist);

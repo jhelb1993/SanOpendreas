@@ -5,7 +5,8 @@ Regenerate world.vw and stage a fresh game directory after changing versions.
 
 The Vita build uses the Linux gameplay sources listed in
 `platform/pc/sources.mk`. The shared SCM VM starts the PC port's PCDRIVE
-script at Grove Street. Story missions, saving and interiors are still
+script at Grove Street. Server-directed interior changes use the shared SCM area and collision grid.
+Story missions, saving and automatic doorway transitions are still
 outside the PC free-roam implementation. The Vita uses a 960×544 display,
 the PC Low-End population limits and a separate streamed world pack.
 
@@ -25,7 +26,7 @@ sh platform/vita/stage.sh game build/vita/game
 1. Install `build/vita/sanopendreas.vpk` (GTASD0001). The shader compiler must
    be available separately at `ur0:/data/libshacccg.suprx`.
 2. Copy `build/vita/world.vw` to `ux0:/data/sanopendreas/world.vw`. Regenerate
-   the pack when upgrading to VW3 for the multiplayer model catalog.
+   the pack when upgrading to VW4 for per-placement interior IDs.
 3. Copy the staged directory to `ux0:/data/sanopendreas/game/`. Keep the local
    data private. The VPK contains only the executable and its SFO.
 
@@ -119,13 +120,18 @@ server, check its status or join. Back returns to the main menu before
 joining. Up to 32 remote players can appear on foot. Skins load on demand.
 When holding a drink or cigarette, use Circle or R to use it and Triangle to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
-Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
+The built-in multiplayer client can join servers without installing the
+Windows SA:MP client. Only the extra skins 300–311 and the handcuff
+model require the optional local `SAMP/SAMP.img`.
 Refresh the staged game directory to include the optional archive. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
 aim, hit reports, armour, death and respawn. Nearby players in view have
 name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
 grenades when available and use attack. Interact enters or exits a car.
-Hold aim while interacting to request a passenger seat. The twelve
-vehicle slots stream original meshes, textures and colours by model ID.
+Hold aim while interacting to board as a passenger or change seats.
+The vehicle fixture's `/tests` menu includes Bus passengers, Coach passengers
+and Van rear seats. Bus passengers enter through the front right door
+and disappear from view while seated. Both buses support eight passengers.
+The twelve vehicle slots stream original meshes, textures and colours by model ID.
 A fallback car may appear while loading. Bikes, boats and aircraft still
 use generic driving physics. Knife combos and throws use the original
 animation clips. Grenades use a fixed 60 Hz simulation on each client.

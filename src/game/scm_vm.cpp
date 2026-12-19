@@ -5962,7 +5962,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return 0;
 		effects.recordExplosion(x,y,z,m_params[3].i,m_host ? m_host->objectArea() : 0);
 		if (!m_host) return 0;
-		m_host->scriptExplosion(x,y,z,op!=0x0565);
+		m_host->typedExplosion(x,y,z,m_params[3].i,op!=0x0565);
 		float px,py,pz;
 		m_host->getPlayerPos(px,py,pz);
 		const float d2=(px-x)*(px-x)+(py-y)*(py-y)+(pz-z)*(pz-z);
@@ -7274,6 +7274,17 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,1);
 		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(m_host ? m_host->networkStat(m_params[0].i,op==0x0B2A) : 0);
+		return 0;
+	case 0x0BCA: // SAMP_SEND_CLICK_TEXTDRAW
+		collectParams(t,1);
+		if (t.faulted) return 2;
+		if (m_host) m_host->clickTextDraw(m_params[0].u & 65535);
+		return 0;
+	case 0x0BCD: // SAMP_SEND_EDIT_OBJECT
+	case 0x0BCE: // SAMP_SEND_EDIT_ATTACHED_OBJECT
+		collectParams(t,op==0x0BCD ? 9 : 13);
+		if (t.faulted) return 2;
+		if (m_host) m_host->networkEdit(op==0x0BCE,m_params);
 		return 0;
 	case 0x0BD5: // SAMP_IS_SCOREBOARD_VISIBLE
 		updateCompareFlag(t,m_host && m_host->scoreboardVisible());
@@ -10831,6 +10842,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			m_rules.muteHelis = event == 1000;
 			return 0;
 		}
+		if (op==0x018C && m_host->oneOffSound(event,src.xyz)) return 0;
 		if (const int track=ScriptEvent::track(event)) {
 			if (track<0 || m_host->scriptAudioAvailable()) m_host->missionAmbience(track);
 			return 0;

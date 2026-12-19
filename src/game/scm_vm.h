@@ -334,6 +334,8 @@ struct Host {
 	virtual void addMoney(int delta) { (void)delta; }
 #ifndef ARM9
 	virtual const char* serverInfo(bool,int& port) { port=0; return ""; }
+	virtual void clickTextDraw(unsigned) {}
+	virtual void networkEdit(bool,const Param*) {}
 	virtual int networkStat(int, bool) { return 0; }
 	virtual bool scoreboardVisible() { return false; }
 	virtual void showScoreboard(bool) {}
@@ -375,6 +377,7 @@ struct Host {
 	virtual bool prepareVendor(int model) { return hasModelLoaded(model); }
 	virtual int createVendor(int type,int model,float x,float y,float z) { return createChar(type,model,x,y,z); }
 	virtual void scriptExplosion(float,float,float,bool) {}
+	virtual void typedExplosion(float x,float y,float z,int,bool sound) { scriptExplosion(x,y,z,sound); }
 	virtual void scriptTrace(const float*,const float*,int,int) {}
 	virtual void detonateProjectiles() {}
 	virtual void triggerCharge(const WorldEffects::Charge&) {}
@@ -1059,6 +1062,7 @@ struct Host {
 	virtual int speechModel(int) { return -1; }
 	virtual void missionAmbience(int) {}
 	virtual void configureEvent(int, int) {}
+	virtual bool oneOffSound(int, const float*) { return false; }
 	virtual bool scriptAudioAvailable() { return false; }
 	virtual bool sampleReady(int, int) { return false; }
 	virtual bool retainMissionSample(int, int bank, int id) { return sampleReady(bank,id); }

@@ -56,6 +56,19 @@ For a two-client Linux test, start a fresh fixture, launch
 `PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_CAR=1 PC_TEST_MP_TOW=1 build/linux/pc_walk_test game /tmp/drive`.
 The observer checks all four sedan seats and packets 209 and 210.
 
+Open `/tests` and choose **Bus passengers**, **Coach passengers** or
+**Van rear seats**. Board with aim and interact. Cycle seats with the same
+combination and exit with interact alone. The bus and coach keep passengers
+hidden once seated. The driver remains visible. Set `PC_TEST_MP_BUS=1`
+alongside `PC_TEST_MP_CAR=1` to exercise these cases and check the SCM
+seat queries on Linux.
+
+For a vehicle hit regression, run `build/multiplayer-test --car-driver 17777`
+and then `build/multiplayer-test --car-shooter 17777` within a second on a
+fresh fixture. The driver delays outgoing updates by 10 or 25 ms and drops
+every fifth datagram during driving. Both clients must observe 992 HP
+after one pistol hit. The test leaves the shooter's bullet packet intact.
+
 ### Spectator cameras
 
 Run the vehicle fixture on localhost port 17777. Start a moving peer with
@@ -106,6 +119,16 @@ test sends `Grüße` and captures the echo. The fixture should log bytes
 `71 114 252 223 101`.
 
 ### TextDraw sprites and model previews
+
+In the visibility fixture, open `/tests` and toggle **TextDraw demo** to
+compare the four text styles and skin 0. **Sign text** toggles a crate
+with a centred two-line material. Local font families approximate desktop
+fonts. The Linux `PC_TEST_MP_STUNTS` run captures both cases before the
+camera and bike checks.
+
+Run `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_STUNT_JUMP=1 build/linux/pc_walk_test game /tmp/stjump`
+offline to check the 70 stock registrations, speed threshold, camera,
+missed landing, replay and final payout.
 
 Load `tools/tests/mp_preview.pwn` alongside `mp_test_menu.inc` on the
 loopback server on port 17777. Open `/tests` and choose **Show previews**.
@@ -182,3 +205,130 @@ Run `build/multiplayer-test --heavy PORT` on Linux before the
 The observer checks the weapon IDs on a second connection. Projectile
 flight and collision use local prediction. The optional grenade script
 does not correct these weapons.
+
+## Interior round trips
+
+Run `tools/tests/mp_interiors.pwn` with `mp_test_menu.inc` on a local
+open.mp server. Use `/tests` to visit the Johnson house, Burger Shot,
+the police station and Grove Street. The fixture sends position and
+interior in both orders. For the Linux walk harness set
+`PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_INTERIORS=1`
+and configure the client for that server. It checks area IDs, position,
+ground collision and disconnect from inside the house.
+
+## Server actors
+
+Run `tools/tests/mp_actors.pwn` with `mp_test_menu.inc` on a private
+open.mp server. Enter `/tests` for creation, movement, facing, animation,
+damage protection, health, virtual world and destruction controls.
+The fixture applies reported damage in OnPlayerGiveDamageActor. Other
+servers decide their own health rules.
+
+For the Linux walk harness use `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
+PC_TEST_JOIN=1 PC_TEST_MP_ACTORS=1` and a client configuration pointing at
+the fixture. Start with an empty server so player 0 and actor 0 coexist.
+The test checks animation state, position, angle, damage and stream changes.
+
+## Player visibility and camera targets
+
+Run `tools/tests/mp_visibility.pwn` with `mp_test_menu.inc` and `mp_pickups.pwn`
+in the same directory. This combined menu also includes pickups, HUD and
+scoreboard tests. Start with an empty
+open.mp server. Join with two clients and enter `/tests` on player 0.
+Toggle the second player's name and radar marker separately. Track the
+moving camera, reset it, then use the four look buttons and **Read targets**
+to inspect the server's current IDs. Objects need resident collision data.
+The target ray extends 100 metres from the active camera.
+
+For the Linux walk harness set `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
+PC_TEST_JOIN=1 PC_TEST_MP_VISIBILITY=1`. Start
+`build/multiplayer-test --visibility-peer PORT` on localhost after
+LocalDrive joins. The peer stands at the player test position.
+
+### Object editor
+
+In the same fixture, open `/tests` and choose **Select object** or
+**Edit crate**. **Personal crate** creates a player object and **Edit
+headwear** edits attachment slot 0. **Cancel in 2s** tests a server reset.
+Click a highlighted origin or cycle with left/right and confirm. The
+selection packet carries the network ID, model and resolved position.
+open.mp resolves object ownership. The shared create message does not
+specify scope, so selection defaults to global on the wire.
+
+Use up/down for the active coordinate and left/right to change it.
+Backspace switches step size. Enter saves and Escape restores the
+original transform. The controller uses the menu directions, delete,
+confirm and back. The Vita front touchscreen and mouse use the bottom
+toolbar. The 3DS bottom screen has a separate touch grid.
+Only accessories offer scale. Object edits send intermediate updates,
+while accessory edits report once on save or cancel.
+
+Set `PC_TEST_MP_EDITOR=1` instead of `PC_TEST_MP_VISIBILITY` for the
+single-client Linux walk test. It also sends 0BCD and 0BCE from SCM
+and checks the server responses in chat.
+
+## Audio streams
+
+`PlayAudioStreamForPlayer` accepts direct HTTP(S) MP3 URLs. Unix clients
+need the `curl` executable on PATH. Vita and 3DS use their system HTTP
+services. Use the final URL without redirects, playlists, HLS or AAC.
+The first request prompts for permission to contact the displayed origin.
+Switching origins asks again. Declining blocks streams until disconnect.
+`StopAudioStreamForPlayer` stops playback without changing permission.
+
+Run `python3 tools/tests/mp_radio.py` with ffmpeg and lame installed alongside
+the `mp_visibility.pwn` test mode. On the same machine open `/tests` and
+select **Play radio** for a 24-second synthetic clip, **3D radio** for a
+source near the Infernus with a 22-unit radius, or **Stop radio**. Reopen
+`/tests` between actions. The fixture listens on 127.0.0.1:17932. For
+another device, serve an MP3 at a reachable address and change the URL
+in the test mode before compiling it.
+
+With the loopback fixture running, check stereo balance, distance and mute
+using `make -j4 -f platform/pc/Makefile build/linux/mp_radio_test` followed
+by `build/linux/mp_radio_test`.
+
+## Server HUD and sound
+
+The actor fixture also provides the following buttons under `/tests`.
+
+- **HUD and sound** places a save icon with a world marker and a local
+  green dot, shows a two-line countdown and plays sound 1057.
+- **Clear icons** removes both slots. **3D sound** plays event 1131
+  at the actor spawn.
+- **Bubble (2 players)** shows a five-second message to nearby peers.
+
+For a two-client wire test, run `build/multiplayer-test --hud-watch 17949`
+and `build/multiplayer-test --hud-send 17949` concurrently. Replace 17949
+with the local fixture port. Both clients disconnect automatically.
+
+The shared client loads the optional `audio/sfx/SCRIPT` archive under the
+game directory. Copy it separately on Vita and 3DS for mission samples.
+The fixture uses GENRL only. Streaming music is separate from sound effects.
+
+## Stunts and camera collision
+
+In `mp_visibility.pwn`, select **Camera crate** from `/tests` at spawn.
+Rotate the camera behind the crate. Select the action again to toggle
+camera passage while the crate stays solid for movement and shots.
+**Stunt bike** puts the driver on an NRG-500 and enables stunt bonuses.
+Accelerate and lean back (K or D-pad down) for a wheelie. Brake and
+lean forward (I or D-pad up) for a stoppie. **Bonus off** disables payouts.
+The local estimate needs 2 seconds and 5 metres followed by a clean landing.
+Use `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_STUNTS=1`
+with the Linux walk harness against this fixture. The standalone
+`PC_TEST_STUNT_JUMP=1` drive test checks the offline jump camera and reward.
+
+## Server physics
+
+Run `tools/tests/mp_physics.pwn` with the shared `mp_test_menu.inc` and
+open `/tests`. Select **Low gravity**, **Limit area** and **Launch player**
+to test the eastern boundary. **Clear limits** removes the restriction.
+Select **Enter car** before testing **Launch car** and **Spin car**.
+**Ghost cars** disables vehicle pair collisions and keeps map collisions.
+**Reset** restores the fixture defaults.
+
+The Linux walk harness uses `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
+PC_TEST_JOIN=1 PC_TEST_MP_PHYSICS=1` with the client pointed at this
+fixture. Use an empty local server with default gravity and no spawn
+protection. The test includes a damaging explosion and two car jumps.

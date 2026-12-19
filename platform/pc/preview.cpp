@@ -196,6 +196,39 @@ struct Canvas {
         return true;
     }
 #endif
+    bool outfit(const Label& l) {
+        const float* points[5]{};
+        const dff_geometry* meshes[5]{};
+        uint8_t* swatch[5]{};
+        // Use one shared projection for all five skinned parts.
+        for (int pass=0;pass<2;pass++) {
+            if (pass) begin(l.zoom);
+            for (int i=0;i<5;i++) {
+                if (!pass) meshes[i]=playerPart(i,points[i],swatch[i]);
+                if (!meshes[i]) return false;
+                const auto& g=*meshes[i];
+                mem::Scratch scratch;
+                auto* v=static_cast<Vertex*>(scratch.alloc(g.vertex_count*sizeof(Vertex)));
+                if (!v) return false;
+                for (unsigned j=0;j<g.vertex_count;j++) {
+                    const float* p=points[i]+j*3;
+                    project(v[j],pass,p[0],p[1],p[2],g.uvs[j*2],g.uvs[j*2+1]);
+                }
+                if (!pass) continue;
+                Image tex;
+                tex.w=tex.h=OutfitSide;
+                tex.pixels=swatch[i];
+                const uint8_t white[]={255,255,255};
+                for (unsigned j=0;j<g.triangle_count;j++) {
+                    const auto* t=g.triangles+4*j;
+                    if (t[0]<g.vertex_count && t[1]<g.vertex_count && t[2]<g.vertex_count)
+                        triangle(v[t[0]],v[t[1]],v[t[2]],white,tex);
+                }
+                tex.pixels=nullptr;
+            }
+        }
+        return true;
+    }
     bool render(original_world& world,const Label& l,const ide_object& obj,const dff_model& m) {
         bool vehicle=l.model>=400 && l.model<=611;
         unsigned wheel=m.geometry_count;
@@ -316,6 +349,11 @@ struct Entry {
         void* storage=scratch.alloc(sizeof(Canvas));
         if (!storage) return;
         auto canvas=new(storage) Canvas(l);
+        if (!model) {
+            if (canvas->outfit(l)) upload(Side,Side,canvas->rgba);
+            else reset();
+            return;
+        }
         auto& source=model>=300 && model<=311 ? pc_weapons::multiplayerAssets() : world;
         if (definition(world,model,obj) && original_world_load_mesh(&source,&obj,&mesh)) {
             auto& textures=model>=300 && model<=302 ? world : source;

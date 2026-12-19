@@ -1,3 +1,4 @@
+#include "src/multiplayer/session.h"
 #include "platform/pc/street.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/jetpack.h"
@@ -143,7 +144,7 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit) {
     for (auto& b:cars) {
         if (!b.exists || b.noCollision || &b==&ignore || fabsf(c.z-b.z)>6 ||
             fabsf(c.x-b.x)>7 || fabsf(c.y-b.y)>7) continue;
-        if (mp_playing() && mp_game::coupled(int(&ignore-cars),int(&b-cars))) continue;
+        if (mp_playing() && (mp_game::ghostCars() || mp_game::coupled(int(&ignore-cars),int(&b-cars)))) continue;
         const auto& other=modelFor(b.type).body;
         Frame fa(c),fb(b);
         Vec centres[32];
@@ -591,7 +592,7 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
     }
     // CPhysical::ApplySpringCollisionAlt. Apply each reaction at the
     // actual contact patch, including the torque from banked surfaces.
-    c.vertical-=20*Step;
+    c.vertical-=20*Step*mp_game::gravityScale();
     for (int i=0;i<4;i++) if (support[i]>0)
         applyImpulse(c,wheels[i].arm,wheels[i].normal*support[i]);
     // CPhysical::ApplySpringDampening. Sample all dampers before applying
@@ -917,7 +918,7 @@ void specialStep(Car& c,uint32_t held) {
     c.roll+=Step*c.rollRate;
     c.heading=remainderf(c.heading+Step*c.yawRate,6.2831853f);
     applyAirResistance(c);
-    c.vertical+=Step*gravity;
+    c.vertical+=Step*(gravity-9.81f*(mp_game::gravityScale()-1.f));
     float a[]={c.x,c.y,c.z},b[]={c.x+Step*vx(c),c.y+Step*vy(c),c.z+Step*c.vertical};
     col::Hit hit;
     if (!c.noCollision && col::castSegment(a,b,hit)) {
@@ -1087,7 +1088,7 @@ void camera(pc_world_view& view,float turn,float look,float dt,bool aiming) {
     float back=distance*cosf(view.pitch);
     const float goal[]={car.x-back*sinf(view.yaw),car.y-back*cosf(view.yaw),pivot[2]+distance*sinf(view.pitch)};
     col::Hit h;
-    float t=col::castSegment(pivot,goal,h) ? fmaxf(.02f,h.t-.035f) : 1;
+    float t=col::castCamera(pivot,goal,h) ? fmaxf(.02f,h.t-.035f) : 1;
     view.x=pivot[0]+t*(goal[0]-pivot[0]);
     view.y=pivot[1]+t*(goal[1]-pivot[1]);
     view.z=pivot[2]+t*(goal[2]-pivot[2]);
@@ -1175,18 +1176,34 @@ void separateWalker(float& x,float& y,float z,float oldX,float oldY,int deck,boo
     }
 }
 
-// CTaskComplexEnterCarAsDriver. Original ped.ifp root motion ends at
-// (+/- .951, .486, -.350) relative to the approach point.
+int Model::passengers() const { return int(mp::Vehicle::capacity(ide.id)); }
+float& Car::entryDoor() { return doors[modelFor(type).doorIndex(doorSeat,side)]; }
+
 void seatPoint(const Model& m,unsigned seat,float (&at)[3]) {
-    bool rear=seat>=2 || (seat && m.bike());
-    const auto& base=rear && m.hasRearSeat ? m.rearSeat : m.seat;
-    at[0]=m.bike() ? 0.f : (seat&1 ? -base[0] : base[0]);
-    at[1]=base[1]-(rear && !m.hasRearSeat ? (m.bike() ? .42f : .85f) : 0.f);
-    if (seat>=4) at[1]-=.85f*(seat/2-1);
+    // CPed::GetSeatPositionInVehicle and CPed::SetPedPositionInCar.
+    // Seats beyond the first three passengers use the front dummy.
+    const bool tandem=m.bike() || m.ide.type==2;
+    const bool rear=seat==2 || seat==3 || (seat==1 && tandem);
+    const auto& base=rear ? m.rearSeat : m.seat;
+    at[0]=seat==2 || (!seat && !m.boat() && !m.bike()) ? base[0] : -base[0];
+    at[1]=base[1]+(m.vanRear(seat) && seat==2 ? .6f : 0.f);
     at[2]=base[2];
 }
 void entryPoint(const Model& m,unsigned seat,int side,float (&at)[3]) {
-    seatPoint(m,seat,at);
+    if (m.bus() || m.vanRear(seat)) {
+        // CVehicleAnimGroup::ComputeAnimDoorOffsets takes the last root key.
+        const auto clip=vehicleClip(m,PC_ENTER_L,seat);
+        s32 offset[3],q[4];
+        if (anim::clipRootPose(clip,anim::objectDuration(clip),offset,q)) {
+            const auto& anchor=m.bus() ? m.seat : m.rearSeat;
+            at[0]=side*(fabsf(anchor[0])+float(m.handling.seat_offset)+offset[0]/4096.f);
+            at[1]=anchor[1]-offset[1]/4096.f;
+            at[2]=anchor[2]-offset[2]/4096.f;
+            return;
+        }
+    }
+    // CTaskComplexEnterCarAsDriver. Standard PED door offsets.
+    seatPoint(m,m.bus() ? 0 : seat,at);
     at[0]=side*(m.bike() ? .79f : m.boat() ? 2.3f : fabsf(at[0])+.951f);
     at[1]-=m.bike() ? .12f : .486f;
     at[2]+=.350f;
@@ -1194,6 +1211,23 @@ void entryPoint(const Model& m,unsigned seat,int side,float (&at)[3]) {
 void poseOffset(const Model& m,unsigned seat,int side,int motion,float phase,float (&at)[3]) {
     if (motion==PC_SEATED) { seatPoint(m,seat,at); return; }
     entryPoint(m,seat,side,at);
+    if (m.bus() || m.vanRear(seat)) {
+        const bool enter=motion==PC_ENTER_L || motion==PC_ENTER_R;
+        const bool exit=motion==PC_EXIT_L || motion==PC_EXIT_R;
+        const bool shut=motion==PC_SHUT_L || motion==PC_SHUT_R;
+        if (!enter && !exit && !shut) return;
+        const float t=enter ? phase : exit ? 1-phase : 1.f;
+        const auto clip=vehicleClip(m,motion,seat);
+        s32 start[3],end[3],q[4],sit[3]{};
+        if (!anim::clipRootStart(clip,start) ||
+            !anim::clipRootPose(clip,anim::objectDuration(clip),end,q)) return;
+        anim::clipRootStart(vehicleClip(m,PC_SEATED,seat),sit);
+        float dest[3];
+        seatPoint(m,m.bus() && seat ? 1 : seat,dest);
+        for (int i=0;i<3;i++)
+            at[i]+=(dest[i]+sit[i]/4096.f-at[i])*t-(start[i]+(end[i]-start[i])*phase)/4096.f;
+        return;
+    }
     if (!m.specialized() || m.rotor()) return;
     // Preserve the curved IFP trajectory and correct its endpoints to the
     // actual model seat and the standing (or swimming) position.
@@ -1289,8 +1323,9 @@ bool leave(bool immediate) {
     if (c.stage!=Stage::Free || c.shuffleTicks || magnitude(c)>1 || (!c.contacts && !c.supported && !(mp_playing() && mp_game::passenger())) ||
         fabsf(c.vertical)>1 || fabsf(c.pitchRate)+fabsf(c.rollRate)>1) return false;
     if (mp_playing()) c.doorSeat=mp_game::seat();
-    const int preferred=c.doorSeat%2 ? 1 : -1;
+    const int preferred=modelFor(c.type).doorSide(c.doorSeat);
     for (int side:{preferred,-preferred}) {
+        if (side!=preferred && c.doorSeat && modelFor(c.type).bus()) break;
         if (!clearDoor(c,side,landing,c.doorSeat)) continue;
         c.side=side;
         c.speed=c.steer=c.lateral=c.yawRate=c.power=0;
@@ -1439,7 +1474,7 @@ static bool approach(const pc_car::Car& c,int side,pc_car::Approach& path,int pl
     using namespace pc_car;
     const auto& p=player::g;
     path={};
-    path.side=place ? (place%2 ? 1 : -1) : c.traffic ? -1 : side;
+    path.side=place ? modelFor(c.type).doorSide(place) : c.traffic ? -1 : side;
     bool around=side!=path.side;
     path.count=around ? 3 : 1;
     if (!clearDoor(c,path.side,path.points[path.count-1],place)) return false;
@@ -1450,7 +1485,7 @@ static bool approach(const pc_car::Car& c,int side,pc_car::Approach& path,int pl
             auto& next=path.points[i];
             col::Hit hit;
             if (i<path.count-1) {
-                point(c,(i ? -side : side)*1.65f,end*3.35f,next.x,next.y);
+                point(c,(i ? -side : side)*1.65f,end*fmaxf(3.35f,modelFor(c.type).wheelbase*.5f+2.5f),next.x,next.y);
                 if (!col::groundAt(next.x,next.y,c.z+.3f,c.z-1.6f,hit) || hit.nz<.65f) {
                     clear=false;
                     break;
@@ -1490,7 +1525,7 @@ void pc_car::scriptLeave() {
 bool pc_car::scriptBoard(int car,int place,int timeout,bool warp) {
     if (car<1 || car>Capacity || place<0) return false;
     auto& c=cars[car-1];
-    if (!c.exists || !c.health) return false;
+    if (!c.exists || !c.health || (!mp_playing() && place>modelFor(c.type).passengers())) return false;
     auto& p=player::g;
     if (warp) {
         if (mp_playing() && !mp_game::warpSeat(car-1,place)) return false;
@@ -1533,7 +1568,12 @@ static int nearDoor(pc_car::Approach& chosen) {
         float lateral=(p.x-car.x)*cosf(car.heading)+(p.y-car.y)*sinf(car.heading);
         int side=lateral<0 ? -1 : 1;
         float x,y;
-        point(car,side*1.3f,.15f,x,y);
+        const auto& m=modelFor(car.type);
+        if (m.bus()) {
+            float door[3];
+            entryPoint(m,side>0 ? 1 : 0,side,door);
+            point(car,door[0],door[1],x,y);
+        } else point(car,side*1.3f,.15f,x,y);
         float d=hypotf(p.x-x,p.y-y);
         if (mp_playing() && modelFor(car.type).boat() && d<=best) {
             float pos[3],level;
@@ -1602,12 +1642,15 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     pc_weapons::beginFrame(*input,dt);
     using namespace pc_car;
     dt=fminf(.1f,fmaxf(0,dt));
+    if (pc_scm::jumpActive()) dt*=.3f;
     lightClock(view->clock.hour,dt);
+    if (!current().occupied || current().stage!=Stage::Free || current().doorSeat)
+        pc_scm::sampleStunt(false);
     if (mp_playing()) {
         if (current().stage==Stage::Free && input->interact && !mp_typing() && !player::isDown() && !player::inAir() && !player::isClimbing()) {
             if (current().occupied) {
                 if (input->aim) mp_game::switchSeat();
-                else if (leave(mp_game::seat()>=4)) {
+                else if (leave(false)) {
                     if (!current().occupied) mp_game::leaveCar();
                     view->yaw=-current().heading;
                     view->pitch=.18f;
@@ -1617,23 +1660,19 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                 int seat=slot<0 ? -1 : mp_game::freeSeat(slot,input->aim);
                 if (seat>=0) {
                     auto& target=cars[slot];
-                    const bool instant=seat>=4;
-                    const bool reachable=instant || (cosf(target.roll)*cosf(target.pitch)>.65f &&
+                    const bool reachable=(cosf(target.roll)*cosf(target.pitch)>.65f &&
                         (!seat || modelFor(target.type).boat() || approach(target,route.side,route,seat)));
                     if (reachable && mp_game::startBoard(slot,seat)) {
                         selected=slot;
                         orbit=accumulator=0;
                         view->pitch=.23f;
                         target.doorSeat=seat;
-                        if (instant) target.occupied=mp_game::finishBoard();
-                        else {
-                            landing=route.points[route.count-1];
-                            target.side=route.side;
-                            if (modelFor(target.type).boat()) {
-                                player::g.heading=target.heading;
-                                begin(Stage::Enter,target.side<0 ? PC_ENTER_L : PC_ENTER_R);
-                            } else target.stage=Stage::Approach;
-                        }
+                        landing=route.points[route.count-1];
+                        target.side=route.side;
+                        if (modelFor(target.type).boat()) {
+                            player::g.heading=target.heading;
+                            begin(Stage::Enter,target.side<0 ? PC_ENTER_L : PC_ENTER_R);
+                        } else target.stage=Stage::Approach;
                     }
                 }
             }
@@ -1672,6 +1711,13 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             if (!passenger && !col::nearPending()) {
                 if (modelFor(c.type).specialized()) specialStep(c,held);
                 else drive(held);
+                unsigned hit=mp_game::constrain(c.x,c.y);
+                if (hit) {
+                    float x=hit&1 ? 0 : vx(c),y=hit&2 ? 0 : vy(c);
+                    c.speed=y*cosf(c.heading)-x*sinf(c.heading);
+                    c.lateral=x*cosf(c.heading)+y*sinf(c.heading);
+                }
+                mp_game::stuntStep();
             }
             accumulator-=Step;
         }
@@ -1699,8 +1745,10 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         pc_audio::update(*view,0);
         return;
     }
+    pc_ped::streamScripts(view->world);
+    mp_game::stepScripts(dt);
     pc_actions allowed=*input;
-    if (!pc_scm::controlEnabled()) {
+    if (!pc_scm::controlEnabled() || pc_scm::rules().playerFrozen) {
         allowed={};
         held=0;
         turn=look=0;
@@ -1751,7 +1799,11 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                 if (!car.traffic && car.coast) coastStep(car);
             }
             else if (car.occupied && car.noCollision) freeMotion(car);
-            else if (car.occupied && !col::nearPending()) drive(held);
+            else if (car.occupied && !col::nearPending()) {
+                if (modelFor(car.type).bike()) specialStep(car,held);
+                else drive(held);
+                pc_scm::sampleStunt(true);
+            }
             if (view->draw_vehicle) {
                 trafficStep(view->low_end);
                 forcedTrafficTrails();

@@ -348,6 +348,8 @@ static void draw_model(pc_world_view *view, const dff_model *model,
 
 static void draw_map(pc_world_view *view, const unsigned char light[3]) {
 #ifndef _WIN32
+    extern int pc_current_area(void);
+    const int area=pc_current_area();
     glEnable(GL_ALPHA_TEST);
     glAlphaFunc(GL_GREATER, .45f);
     int count=0;
@@ -368,6 +370,9 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
         glPopMatrix();
     }
 #endif
+#ifdef _WIN32
+    const int area=0;
+#endif
     // Resolve detailed meshes before their parent. Cache entries touched
     // this frame cannot be evicted until the following frame.
     for (size_t i = 0; i < view->world.instance_count; ++i) {
@@ -379,7 +384,7 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
             const ipl_instance *instance = &view->world.instances[i];
             struct pc_placement *item = view->placements + i;
             const ide_object *object = item->object;
-            if (!object || instance->area || (item->covered && !item->pending)) continue;
+            if (!object || (instance->area!=area && instance->area!=13) || (item->covered && !item->pending)) continue;
             if ((item->switch_distance > 0) != (pass == 2)) continue;
             const int hour = (int)view->clock.hour;
             if (object->on != object->off &&

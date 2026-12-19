@@ -3,6 +3,7 @@
 #include "build/mp/protocol.h"
 #include <initializer_list>
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -129,6 +130,14 @@ void spawnChecks() {
     Session g(io);
     g.join({},0);
     g.phase=Phase::Playing;
+    const uint8_t interior[]={0,0,50,32,20,156,248,3};
+    const auto initial=io.sends;
+    g.datagram(interior,sizeof interior-1);
+    assert(!g.world.interior && io.sends==initial);
+    g.datagram(interior,sizeof interior);
+    assert(g.world.interior==3 && io.sends==initial+1);
+    g.datagram(interior,sizeof interior);
+    assert(io.sends==initial+1);
     // Four-byte little-endian RPC payloads in legacy frames. The server
     // may release spectating alone or pair it with SpawnPlayer.
     uint8_t release[]={0,0,50,60,20,124,226,0,0,0,0,0};
@@ -148,6 +157,142 @@ void spawnChecks() {
     g.datagram(force,sizeof force);
     assert(g.respawned && io.sends==sent+3);
     g.leave();
+#endif
+}
+static void physicsChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    // Short legacy RPC with a 12-bit compressed size prefix.
+    auto send=[&](uint8_t rpc,const void* data,unsigned n) {
+        uint8_t frame[32]={0,0,50,uint8_t(28+n*8),20,rpc,uint8_t(0xe0|(n>>1)),uint8_t(n<<7)};
+        auto* src=static_cast<const uint8_t*>(data);
+        for (unsigned i=0;i<n;i++) {
+            frame[7+i]|=src[i]>>4;
+            frame[8+i]=src[i]<<4;
+        }
+        g.datagram(frame,n+8);
+    };
+    uint8_t tag[]={7,0,0};
+    send(80,tag,3);
+    assert(g.scores[7].hiddenTag);
+    tag[2]=1;
+    send(80,tag,3);
+    assert(!g.scores[7].hiddenTag);
+    uint8_t enabled=128;
+    send(170,&enabled,1);
+    unsigned before=io.sends;
+    g.cameraTarget(2,7);
+    g.cameraTarget(2,7);
+    assert(io.sends==before+2 && g.visibility.last[2]==7);
+    g.cameraTarget(4,65535);
+    assert(io.sends==before+4 && g.visibility.last[2]==65535);
+    enabled=0;
+    send(170,&enabled,1);
+    g.cameraTarget(1,1);
+    assert(io.sends==before+4);
+    uint8_t object[]={9,0};
+    send(81,object,2);
+    assert(g.preview.object<0);
+    g.scene.objects[0].id=9;
+    send(81,object,2);
+    assert(g.preview.object==9);
+    float point[]={1,2,3};
+    send(158,point,sizeof point);
+    assert(g.preview.object==9 && g.preview.look);
+    send(157,point,sizeof point);
+    assert(g.preview.object<0 && g.preview.camera);
+    send(81,object,2);
+    send(47,object,2);
+    assert(g.preview.object<0 && !g.preview.camera && !g.preview.look);
+    // Player object 9 follows an unaligned scope bit. A short edit
+    // request must not capture input or reuse a previously removed slot.
+    uint8_t begin[]={0x84,0x80,0};
+    send(117,begin,sizeof begin);
+    assert(!g.editor.mode);
+    auto& prop=g.scene.objects[0];
+    prop.id=9;
+    send(117,begin,2);
+    assert(!g.editor.mode);
+    send(117,begin,sizeof begin);
+    assert(g.editor.mode==117 && g.editor.local && g.editor.slot==0);
+    g.changeObject(1);
+    assert(prop.pos[0]>.09f);
+    send(28,nullptr,0);
+    assert(!g.editor.mode && prop.pos[0]==0);
+    send(117,begin,sizeof begin);
+    send(47,object,2);
+    assert(!g.editor.mode && prop.id<0);
+    uint8_t slot[]={10,0,0,0};
+    send(116,slot,sizeof slot);
+    assert(!g.editor.mode);
+    prop.id=65536+10*g.id;
+    prop.target=Scene::Object::Player;
+    prop.bone=2;
+    prop.model=1238;
+    slot[0]=0;
+    send(116,slot,sizeof slot);
+    assert(g.editor.mode==116);
+    unsigned count=io.sends;
+    g.editor.axis=6;
+    g.changeObject(1);
+    assert(prop.scale[0]>1 && io.sends==count);
+    g.finishObject(false);
+    assert(!g.editor.mode && prop.scale[0]==1 && io.sends==count+1);
+    prop={};
+    g.visibility.mode=1;
+    // Player 3 hidden, player 7 at (-2, 4, -1), packed after two presence bits.
+    uint8_t markers[]={0,0,50,122,208,2,0,0,0,3,0,3,128,127,191,193,0,63,255,192};
+    g.datagram(markers,sizeof markers);
+    assert(g.visibility.snapshot && !g.scores[3].marked && g.scores[7].marked);
+    assert(g.scores[7].x==-2 && g.scores[7].y==4 && g.scores[7].z==-1);
+    markers[4+1]=3;
+    markers[11]=4;
+    g.datagram(markers,sizeof markers);
+    assert(g.scores[7].marked && !g.scores[8].marked);
+    markers[3]=40; markers[5]=0;
+    g.datagram(markers,9);
+    assert(!g.scores[7].marked);
+    float bounds[]={20,-20,45,-12};
+    send(17,bounds,16);
+    float x=24,y=-20;
+    assert(g.world.bounds.constrain(x,y)==3 && x==20 && y==-12);
+    bounds[0]=-100;
+    send(17,bounds,16);
+    assert(g.world.bounds.xmax==20);
+    float v[]={.25f,-.5f,1};
+    send(90,v,11);
+    assert(!g.launch.pending);
+    send(90,v,12);
+    assert(g.launch.pending && g.launch.x==12.5f && g.launch.y==-25 && g.launch.z==50);
+    uint8_t car[13]={1};
+    memcpy(car+1,v,12);
+    g.riding=11; g.seat=1;
+    send(91,car,13);
+    assert(!g.angular.pending);
+    g.seat=0;
+    send(91,car,13);
+    assert(g.angular.pending && g.angular.vehicle==11 && g.angular.z==50);
+    car[0]=0; send(91,car,13);
+    assert(g.linear.pending && g.linear.x==12.5f);
+    float gravity=.003f;
+    send(146,&gravity,4);
+    assert(g.world.gravity==gravity);
+    float invalid=NAN;
+    send(146,&invalid,4);
+    assert(g.world.gravity==gravity);
+    uint8_t blast[20]{};
+    memcpy(blast,v,12); blast[12]=12;
+    send(79,blast,20);
+    blast[12]=13; send(79,blast,20);
+    assert(g.blastCount==1 && g.blasts[0].type==12);
+    g.leave();
+    assert(!g.launch.pending && !g.linear.pending && !g.angular.pending && !g.blastCount);
+    assert(g.world.gravity==.008f && !g.world.ghost && g.world.bounds.xmax>3000);
+    puts("World bounds, gravity, launch, driver velocity, explosion and reset OK");
 #endif
 }
 void combatChecks() {
@@ -193,6 +338,57 @@ void combatChecks() {
     g.datagram(shot,sizeof shot);
     g.datagram(shot,sizeof shot);
     assert(g.health==97 && !g.armour && g.lastAttacker==1);
+    // Lose a packet, then deliver the vehicle hit twice and a stale shot.
+    auto& target=g.cars[0];
+    target.id=g.riding=17;
+    target.model=560;
+    shot[8]=2; shot[9]=17;
+    shot[1]=2;
+    g.datagram(shot,sizeof shot);
+    g.datagram(shot,sizeof shot);
+    shot[1]=1;
+    g.datagram(shot,sizeof shot);
+    assert(target.hp==992 && target.hitBy==1 && target.hitWeapon==22 && g.health==97);
+    g.seat=1;
+    shot[1]=3;
+    g.datagram(shot,sizeof shot);
+    assert(target.hp==992);
+    g.riding=g.seat=0;
+    g.gear.give(22,5);
+    g.gear.selected=22;
+    const float point[3]{};
+    g.shoot(-1,22,point,point,target.id);
+    // Actor zero and player zero are independent. Reject truncated data and
+    // stale updates after stream-out, including when a slot is reused.
+    uint8_t actor[27]{};
+    actor[2]=25;
+    float hp=100;
+    memcpy(actor+22,&hp,4);
+    g.actorRpc(171,actor,26);
+    assert(!g.findActor(0));
+    g.actorRpc(171,actor,sizeof actor);
+    assert(g.findActor(0) && g.findActor(0)->health==100);
+    unsigned actorSends=io.sends;
+    g.shoot(Session::ActorBase,22,point,point);
+    assert(io.sends==actorSends+2);
+    actor[26]=1;
+    g.actorRpc(171,actor,sizeof actor);
+    g.shoot(Session::ActorBase,22,point,point);
+    assert(io.sends==actorSends+3);
+    g.actorRpc(172,actor,2);
+    g.actorRpc(176,actor,14);
+    assert(!g.findActor(0));
+    for (int i=0;i<=Session::MaxActors;i++) {
+        actor[0]=i;
+        g.actorRpc(171,actor,sizeof actor);
+        assert(bool(g.findActor(i))==(i<Session::MaxActors));
+    }
+    actor[0]=1;
+    g.actorRpc(172,actor,2);
+    actor[0]=231; actor[1]=3;
+    g.actorRpc(171,actor,sizeof actor);
+    assert(g.findActor(999) && !g.findActor(1));
+    assert(target.hp==984 && target.hitBy==0);
     g.armour=25;
     g.impact(g.id,g.id,54,18,3);
     assert(g.health==79 && g.armour==25 && g.lastWeapon==54);
@@ -609,6 +805,71 @@ static int spectated(const char* port) {
     g.leave();
     return 0;
 }
+// Keep the real UDP endpoint and perturb only the driver's sync traffic.
+// Connection setup and the shooter's single bullet are left intact.
+struct LossyDrive : Transport {
+    bool driving=false;
+    unsigned sent=0,dropped=0;
+    bool open(const char* host,uint16_t port) override { return udp().open(host,port); }
+    void close() override { udp().close(); }
+    int receive(uint8_t* data,unsigned cap) override { return udp().receive(data,cap); }
+    bool send(const uint8_t* data,unsigned size) override {
+        if (driving) {
+            ++sent;
+            if (!(sent%5)) { ++dropped; return true; }
+            usleep(sent%2 ? 10000 : 25000);
+        }
+        return udp().send(data,size);
+    }
+};
+static int vehicleHitTest(const char* port,bool driver) {
+    Config cfg;
+    strcpy(cfg.nick,driver ? "CarDriver" : "CarShooter");
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    LossyDrive network;
+    Session g(network);
+    g.join(cfg,0);
+    bool fired=false,passed=false;
+    unsigned confirmed=0;
+    for (unsigned t=0;t<12000 && g.live();t+=10) {
+        g.update(t);
+        if (g.phase==Phase::Selecting) g.accept();
+        if (g.phase==Phase::Playing) {
+            auto* v=g.vehicle(1);
+            if (driver && v) {
+                if (!g.riding && g.startBoard(1,0)) g.finishBoard();
+                if (g.riding && (t%250==0 || t%250==70 || t%250==200)) {
+                    const float velocity[3]={0,1,0};
+                    auto pos=v->pos;
+                    pos.y+=.08f;
+                    network.driving=true;
+                    g.drive(pos,velocity,v->hp,0,0);
+                    network.driving=false;
+                }
+                if (v->hp==992 && v->hitWeapon==22 && !confirmed) confirmed=t;
+                if (confirmed && t-confirmed>800) { passed=v->hp==992; break; }
+            } else {
+                g.onFoot(g.spawn.x-4,g.spawn.y,g.spawn.z-.9f,0,0);
+                if (!driver && v && !fired && t>1200 && g.driven(1) && g.gear.has(22)) {
+                    float a[]={g.spawn.x-4,g.spawn.y,g.spawn.z},b[]={v->pos.x,v->pos.y,v->pos.z};
+                    g.gear.selected=22;
+                    g.shoot(-1,22,a,b,1);
+                    fired=true;
+                }
+                if (fired && v && v->hp==992) { passed=true; break; }
+            }
+        }
+        usleep(10000);
+    }
+    auto* v=g.vehicle(1);
+    if (driver) {
+        printf("Dropped %u of %u driver datagrams\n",network.dropped,network.sent);
+        passed=passed && network.dropped>0;
+    }
+    printf("%s vehicle hp=%d %s\n",cfg.nick,v ? v->hp : -1,passed ? "OK" : "FAILED");
+    g.leave();
+    return passed ? 0 : 1;
+}
 static int surfDriver(const char* port) {
     mp::Config cfg;
     strcpy(cfg.nick,"SurfDriver");
@@ -835,12 +1096,145 @@ static void seatChecks() {
     assert(g.switchSeat() && g.seat==0);
     car.model=411;
     assert(!g.switchSeat() && !g.seat);
+    for (unsigned model:{431u,437u,449u,483u,409u}) {
+        car.model=model;
+        unsigned last=model==483 ? 2 : model==409 ? 3 : model==449 ? 5 : 8;
+        assert(car.passengers()==last);
+        g.seat=last-1;
+        assert(g.switchSeat() && g.seat==last);
+        assert(g.switchSeat() && !g.seat);
+    }
+    // A missing 20 Hz packet and jitter, then a longer outage and teleport.
+    car.velocity[0]=20;
+    car.updated=100;
+    for (unsigned age:{16u,43u,74u,117u,149u,230u,500u}) {
+        float expected=age<150 ? age*.02f : 3.f;
+        assert(fabsf(car.predicted(100+age).x-expected)<.001f);
+    }
+    car.correction=true;
+    assert(car.predicted(250).x==0);
     car.model=481;
     assert(!car.passengers() && !g.switchSeat());
     g.cars[1].id=10;
     assert(!g.hitch(9,9) && g.hitch(9,10));
     assert(!g.hitch(10,9) && car.trailer==10);
     assert(g.hitch(9,0) && !car.trailer);
+}
+// Run two clients against mp_actors.pwn. The sender never sees its own bubble.
+static int hudPeer(const char* port,bool sender) {
+    mp::Session g(mp::udp());
+    mp::Config cfg;
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    strcpy(cfg.nick,sender ? "HudSender" : "HudObserver");
+    g.join(cfg,0);
+    bool sent=false,requested=false,bubble=false,icons=false,banner=false,sound=false,cleared=false;
+    unsigned since=0;
+    for (unsigned t=0;t<15000 && g.live();t+=10) {
+        g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing) {
+            const auto& s=g.spawn;
+            g.onFoot(s.x+(sender ? 2.f : 0.f),s.y,s.z-.9f,0,0);
+            for (const auto& r:g.peers) if (r.id>=0 && r.synced) {
+                if (sender && !sent) {
+                    sent=g.chat("/bubble");
+                    since=t;
+                }
+                if (!sender && !strcmp(r.bubble.text,"Hello {50FF99}world!") && r.bubble.range==35) {
+                    bubble=true;
+                }
+            }
+            if (sender) {
+                if (sent && !requested && t-since>=400) requested=g.chat("/hudtest");
+                for (unsigned i=0;i<g.soundCount;i++) sound|=g.sounds[i].event==1057;
+                g.soundCount=0;
+                banner|=strstr(g.banners[4].text,"Ready")!=nullptr;
+                if (!icons && g.icons[99].sprite==35 && g.icons[98].rgba==0x00ff00ff)
+                    icons=g.chat("/clearicons");
+                cleared=icons && g.icons[99].sprite<0 && g.icons[98].sprite<0;
+                if (cleared && sound && banner && t-since>1500) break;
+            } else if (bubble) break;
+        }
+        usleep(10000);
+    }
+    printf("HUD peer %s bubble=%d icons=%d cleared=%d banner=%d sound=%d\n",
+        cfg.nick,bubble,icons,cleared,banner,sound);
+    g.leave();
+    return (sender ? cleared && sound && banner : bubble) ? 0 : 1;
+}
+static void audioStreamChecks() {
+    mp::Session g(mp::udp());
+    const char* url="https://example.org:8443/live.mp3";
+    auto play=[&](const char* path,float range=20,int trim=0) {
+        uint8_t packet[274]{};
+        packet[0]=uint8_t(strlen(path));
+        memcpy(packet+1,path,packet[0]);
+        memcpy(packet+13+packet[0],&range,4);
+        packet[17+packet[0]]=1;
+        assert(g.interfaceRpc(41,packet,18+packet[0]-trim));
+    };
+    play(url);
+    assert(g.stream.ask && !strcmp(g.stream.origin,"https://example.org:8443"));
+    g.answerAudio(true);
+    assert(!g.stream.ask && g.stream.spatial && g.stream.range==20);
+    play("file:///tmp/a.mp3");
+    play("http://user@example.org/song");
+    play("https://example.org:65536/a");
+    play("http://example.org/b",NAN);
+    play("http://example.org/b",20,1);
+    assert(!strcmp(g.stream.url,url) && !g.stream.ask);
+    assert(g.interfaceRpc(42,nullptr,0) && !g.stream.url[0] && g.stream.changed);
+    play("https://example.org:8443/other");
+    assert(!g.stream.ask && g.stream.url[0]);
+    play("https://example.org/other");
+    assert(g.stream.ask);
+    g.answerAudio(false);
+    play(url);
+    assert(!g.stream.url[0]);
+    g.leave();
+    play(url);
+    assert(g.stream.ask);
+}
+
+static void serverHudChecks() {
+    mp::Session g(mp::udp());
+    g.update(0xfffffff0u);
+    uint8_t p[24]={99};
+    auto put=[&](int i,float f) { memcpy(p+i,&f,4); };
+    put(1,12); put(5,-5); put(9,60); p[13]=35; p[14]=255; p[17]=0xaa; p[18]=3;
+    auto& icon=g.icons[99];
+    assert(g.interfaceRpc(56,p,19) && icon.sprite==35 && icon.style==3 && icon.rgba==0xaa0000ff);
+    p[13]=6;
+    g.interfaceRpc(56,p,18);
+    assert(icon.sprite==35);
+    g.interfaceRpc(56,p,19);
+    assert(icon.sprite==6);
+    put(1,NAN); g.interfaceRpc(56,p,19);
+    assert(icon.sprite==6);
+    assert(g.interfaceRpc(144,p,1) && icon.sprite<0);
+    p[0]=100; g.interfaceRpc(56,p,19);
+    auto& r=g.peers[0];
+    r.id=23;
+    uint8_t b[]={23,0,255,0,255,0,0,0,32,65,32,0,0,0,2,'H','i'};
+    assert(g.interfaceRpc(59,b,sizeof b) && !strcmp(r.bubble.text,"Hi") && r.bubble.range==10);
+    b[14]=4; g.interfaceRpc(59,b,sizeof b);
+    assert(!strcmp(r.bubble.text,"Hi"));
+    uint8_t line[]={6,0,0,0,32,0,0,0,2,0,0,0,'G','O'};
+    assert(g.interfaceRpc(73,line,sizeof line) && !strcmp(g.banners[6].text,"GO"));
+    line[0]=1; line[4]=50; g.interfaceRpc(73,line,sizeof line);
+    line[8]=255; g.interfaceRpc(73,line,sizeof line);
+    g.update(15);
+    assert(*g.banners[6].text && *r.bubble.text);
+    g.update(16);
+    assert(!*g.banners[6].text && !*r.bubble.text && *g.banners[1].text);
+    uint8_t sound[16]={33,4};
+    g.interfaceRpc(16,sound,15);
+    assert(!g.soundCount);
+    for(int i=0;i<18;i++) g.interfaceRpc(16,sound,16);
+    assert(g.soundCount==16 && g.sounds[0].event==1057);
+    g.leave();
+    assert(!g.soundCount && !*g.banners[1].text);
+    puts("Map icons, bubbles, GameText and sound queue OK");
 }
 static void previewChecks() {
     mp::Session g(mp::udp());
@@ -905,7 +1299,33 @@ static void sceneChecks() {
     assert(scene.rpc(47,object,2,0) && scene.objects[0].id<0);
     assert(scene.materials[0].owner<0);
 }
+static int visibilityPeer(const char* port) {
+    mp::Session g(mp::udp());
+    mp::Config cfg;
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    strcpy(cfg.nick,"MarkerPeer");
+    g.join(cfg,0);
+    bool seen=false;
+    for (unsigned t=0;t<30000 && g.live();t+=10) {
+        g.update(t);
+        if (g.phase==mp::Phase::Selecting) g.accept();
+        if (g.phase==mp::Phase::Playing) {
+            g.onFoot(2495,-1659,12.5f,0,0);
+            if (*g.nickname(0)) seen=true;
+            else if (seen) break;
+        }
+        usleep(10000);
+    }
+    g.leave();
+    return seen ? 0 : 1;
+}
 int main(int argc, char **argv) {
+    if (argc==3 && !strcmp(argv[1],"--visibility-peer")) return visibilityPeer(argv[2]);
+    if (argc==3 && !strcmp(argv[1],"--hud-send")) return hudPeer(argv[2],true);
+    if (argc==3 && !strcmp(argv[1],"--hud-watch")) return hudPeer(argv[2],false);
+    physicsChecks();
+    audioStreamChecks();
+    serverHudChecks();
     previewChecks();
     sceneChecks();
     seatChecks();
@@ -917,6 +1337,8 @@ int main(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"--interface")) return interfaceTest();
     if (argc==3 && !strcmp(argv[1],"--chat")) return chatBurst(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--spectated")) return spectated(argv[2]);
+    if (argc==3 && !strcmp(argv[1],"--car-driver")) return vehicleHitTest(argv[2],true);
+    if (argc==3 && !strcmp(argv[1],"--car-shooter")) return vehicleHitTest(argv[2],false);
     if (argc==3 && !strcmp(argv[1],"--surf")) return surfDriver(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--driveby")) return driveByObserver(argv[2]);
     if (argc==2 && !strcmp(argv[1],"--observe")) return observeTest();

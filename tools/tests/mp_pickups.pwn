@@ -1,4 +1,5 @@
 #include <open.mp>
+#if !defined VISIBILITY_MENU
 const TestRows = 8;
 new TestActions[][][] = {
     {"3D pickups", "/models"},
@@ -11,14 +12,15 @@ new TestActions[][][] = {
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
-new items[MAX_PLAYERS][4];
-new bool:contactOnly[MAX_PLAYERS];
 main() {}
 public OnGameModeInit() {
     CreateTestMenu();
     AddPlayerClass(0,2495.0,-1663.5,13.25,0.0);
     return 1;
 }
+#endif
+new items[MAX_PLAYERS][4];
+new bool:contactOnly[MAX_PLAYERS];
 stock ClearItems(playerid) {
     for (new i=0;i<4;i++) {
         if (items[playerid][i]!=INVALID_PICKUP) DestroyPlayerPickup(playerid,items[playerid][i]);
@@ -29,6 +31,7 @@ public OnPlayerConnect(playerid) {
     for (new i=0;i<4;i++) items[playerid][i]=INVALID_PICKUP;
     return 1;
 }
+#if !defined VISIBILITY_MENU
 public OnPlayerSpawn(playerid) {
     ClearItems(playerid);
     SetPlayerHealth(playerid,50.0);
@@ -41,6 +44,10 @@ public OnPlayerClickTextDraw(playerid,Text:clickedid) {
 }
 public OnPlayerCommandText(playerid,cmdtext[]) {
     if (TestMenu(playerid,cmdtext)) return 1;
+    return PickupCommand(playerid,cmdtext);
+}
+#endif
+stock PickupCommand(playerid, const cmdtext[]) {
     new Float:x,Float:y,Float:z;
     GetPlayerPos(playerid,x,y,z);
     if (!strcmp(cmdtext,"/scoretest")) {

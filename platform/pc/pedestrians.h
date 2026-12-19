@@ -27,13 +27,19 @@ struct State {
     bool duck=false;
     unsigned special=0;
     float jetFall=0;
+    struct Launch { float x{},y{},z{}; bool active{}; } launch{};
     const anim::Local* prior=nullptr;
     int priorWeight=0;
     float gunTravel=0;
+    int area=0;
+    bool frozen=false,skipCollision=false;
     float aimBlend=0; // Visual only, independent of the network firing flags.
 };
 const State* lookup(int handle);
 State* scriptActor(int handle);
+int createScript(int type,int model,float x,float y,float z);
+void removeScript(int handle,bool release);
+void streamScripts(original_world& world);
 void tick(bool lowEnd);
 bool jetStep(State& state,scm::Combat& combat,int slot,anim::Player& pose);
 int actorType(int handle);
@@ -74,7 +80,8 @@ constexpr int ExtraSkins=8;
 #elif defined(__vita__)
 constexpr int ExtraSkins=16;
 #else
-constexpr int ExtraSkins=33;
+// One skin per visible participant, including the local player and server actors.
+constexpr int ExtraSkins=83;
 #endif
 constexpr int PlayerSkin=Models+ExtraSkins;
 void requestSkins(original_world& world,const unsigned* models,unsigned count);
@@ -84,6 +91,7 @@ struct GaitClip { unsigned id; const char* name; anim::Clip clip; };
 GaitClip gaitClip(unsigned skin,int motion);
 bool gaitAnimation(unsigned id);
 unsigned activeGaitId();
+int cachedSkin(unsigned model);
 int networkSkin(unsigned model,unsigned id);
 void releaseModel(int slot);
 void snapshot(int slot,anim::Player& pose,anim::Local* out);

@@ -4,6 +4,9 @@ namespace scm { class Vm; struct WorldRules; }
 
 namespace scm { struct Inventory; struct CameraView; }
 namespace pc_scm {
+bool jumpActive();
+const char* jumpNotice();
+void sampleStunt(bool driver);
 void onlineLinks(bool entering);
 int mountedCar(int actor=1);
 void limitMountedAim(int actor,float& yaw,float& pitch);

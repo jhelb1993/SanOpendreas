@@ -1,3 +1,4 @@
+#include "platform/pc/vehicle_pose.h"
 #include "src/multiplayer/session.h"
 #include "platform/pc/jetpack.h"
 extern "C" {
@@ -22,6 +23,7 @@ extern "C" {
 #include "audio/audioengine.h"
 #include "audio/aesoundmanager.h"
 #include "platform/pc/audio.h"
+#include "platform/pc/audio_stream.h"
 #include "platform/pc/radar.h"
 #include "platform/pc/scm.h"
 #include "game/scm_vm.h"
@@ -32,6 +34,7 @@ extern "C" {
 #include "platform/pc/police.h"
 #include "platform/pc/population.h"
 #include "game/collision.h"
+#include "game/world.h"
 #include "platform/pc/online_world.h"
 #include "game/player.h"
 #include "game/waterlevel.h"
@@ -440,6 +443,84 @@ static void rulesTest() {
         assert(!vm.thread(id)->faulted && !vm.thread(id)->active);
         return vm.thread(id)->condResult;
     };
+    {
+        const auto old=current();
+        assert(old.exists && !old.occupied);
+        if (getenv("PC_TEST_HEAVY")) {
+            while (!pc_peds_step(&view)) {}
+            int h=pc_ped::createScript(4,-1,p.x+2,p.y,p.z);
+            assert(h>1);
+            vm.setGlobalFloat(16,3);
+            vm.setGlobalFloat(20,0);
+            vm.setGlobalFloat(24,5);
+            run({0x3c,8,I,uint8_t(h),G,16,0,G,20,0,G,24,0,0x3d,8,I,uint8_t(h),G,28,0,G,32,0,G,36,0});
+            assert(vm.globalFloat(28)==3 && vm.globalFloat(36)==5);
+            pc_ped::tick(false);
+            assert(pc_ped::lookup(h)->z>p.z);
+            pc_ped::removeScript(h,false);
+        }
+        vm.setGlobalFloat(16,2); vm.setGlobalFloat(20,-3); vm.setGlobalFloat(24,4);
+        run({0x3c,8,I,1,G,16,0,G,20,0,G,24,0,0x3d,8,I,1,G,28,0,G,32,0,G,36,0});
+        assert(fabsf(vm.globalFloat(28)-2)<.001f && fabsf(vm.globalFloat(32)+3)<.001f && vm.globalFloat(36)==4);
+        pc_walk_resume(p.x,p.y,p.z);
+        current().pitch=current().roll=0;
+        run({0xdb,7,I,uint8_t(selected+1),G,16,0,G,20,0,G,24,0});
+        assert(fabsf(current().pitchRate-2)<.001f && fabsf(current().rollRate+3)<.001f && current().yawRate==4);
+        run({0xda,7,I,uint8_t(selected+1),G,16,0,G,20,0,G,24,0});
+        assert(fabsf(current().pitchRate-4)<.001f && current().yawRate==8);
+        current()=old;
+        vm.setGlobalFloat(16,old.x+5); vm.setGlobalFloat(20,old.y); vm.setGlobalFloat(24,old.z+3);
+        run({0x8c,8,I,uint8_t(selected+1),G,16,0,G,20,0,G,24,0});
+        assert(current().x==old.x+5 && current().z==old.z+3 && !current().supported);
+        current().occupied=true;
+        vm.setGlobalFloat(24,old.z);
+        run({0x72,9,I,1,G,16,0,G,20,0,G,24,0});
+        assert(current().z==old.z && p.z==old.z);
+        current()=old;
+        vm.setGlobalFloat(16,2495); vm.setGlobalFloat(20,-1664); vm.setGlobalFloat(24,13.24f);
+        run({0x72,9,I,1,G,16,0,G,20,0,G,24,0});
+        assert(fabsf(p.z-12.34f)<.001f);
+    }
+    if (getenv("PC_TEST_SCRIPT_ACTORS")) {
+        while (!pc_peds_step(&view)) {}
+        while (!pc_hud_step(&view)) {}
+        vm.setGlobalFloat(16,p.x+1.6f);
+        vm.setGlobalFloat(20,p.y+3);
+        vm.setGlobalFloat(24,p.z);
+        vm.setGlobalFloat(28,4);
+        run({0x9a,0,I,4,S,29,1,G,16,0,G,20,0,G,24,0,G,32,0});
+        int h=vm.globalInt(32);
+        const auto* a=pc_ped::lookup(h);
+        assert(a && a->model==285 && pc_ped::actorType(h)==4);
+        run({0xab,2,G,32,0,I,1,I,1,I,1,I,1,I,1,0xd7,4,G,32,0,I,1});
+        assert(a->frozen && !a->skipCollision && (a->rules&scm::EntityRules::Proofs)==31);
+        for (int cause:{22,37,16,int(scm::RunOver),0}) pc_ped::scriptHit(h,10,false,cause);
+        assert(a->health==100);
+        run({0x75,5,G,32,0,I,1,5,6,G,32,0,14,9,'W','A','L','K','_','C','I','V','I',
+             14,3,'P','E','D',G,28,0,I,1,I,1,I,1,I,0,I,255});
+        assert(a->skipCollision && a->frozen);
+        for (int k=0;k<30;k++) {
+            pc_ped::streamScripts(view.world);
+            mp_game::stepScripts(1.f/60);
+            pc_ped::tick(view.low_end);
+        }
+        assert(mp_game::animationCommand(h,0x0611,"walk_civi",0));
+        assert(mp_game::animationCommand(h,0x0613,"walk_civi",0)>0);
+        assert(a->x==vm.globalFloat(16) && a->y==vm.globalFloat(20));
+        capture("script-actor",true);
+        run({0x75,5,G,32,0,I,0});
+        assert(!a->frozen && !a->skipCollision);
+        run({0x9b,0,G,32,0});
+        assert(!pc_ped::lookup(h) && !mp_game::animationCommand(h,0x0611,"walk_civi",0));
+        fprintf(stderr,"SCM actor lifecycle, proof masks, freeze and animation OK\n");
+        return;
+    }
+    run({0xbb,4,I,3,0x7e,7,G,4,0,0xe8,9,I,1,G,8,0});
+    assert(vm.globalInt(4)==3 && vm.globalInt(8)==3);
+    run({0x60,8,I,1,I,6,0xbb,4,I,99,0x7e,7,G,4,0});
+    assert(vm.globalInt(4)==6);
+    run({0xbb,4,I,0});
+    assert(world::area()==0);
     run({0xa3,2,I,1});
     assert(mp_game::widescreen() && !vm.rules().canPause());
     run({0xa3,2,I,0});
@@ -1576,6 +1657,86 @@ static void driveTest() {
     int result;
     do result=pc_vehicle_step(&view); while (!result);
     assert(result==1);
+    if (getenv("PC_TEST_STUNT_JUMP")) {
+        auto& c=pc_car::current();
+        auto& events=pc_scm::runtime().events;
+        assert(events.jumpCount==70);
+        events.jumpCount=1; // Keep one stock jump alongside the custom jump for the final bonus.
+        float coords[]={c.x,c.y,c.z,1,1,1, c.x+10,c.y,c.z,1,1,1, c.x,c.y-4,c.z+2};
+        assert(events.add(true,200,coords));
+        c.occupied=true;
+        const int cash=player::g.money;
+        for (int attempt=0;attempt<2;attempt++) {
+            c.x=coords[0];
+            c.supported=false; c.contacts=0;
+            c.speed=19;
+            pc_car::updateScript(16);
+            assert(!pc_scm::jumpActive());
+            c.speed=21;
+            pc_car::updateScript(16);
+            scm::CameraView shot;
+            assert(pc_scm::cameraView(shot));
+            if (!attempt) assert(fabsf(shot.eye[1]-coords[13])<.07f && shot.target[0]==c.x);
+            c.x=coords[6];
+            pc_car::updateScript(120);
+            c.contacts=15;
+            pc_car::updateScript(299);
+            assert(pc_scm::jumpActive());
+            pc_car::updateScript(1);
+            assert(!pc_scm::cameraView(shot) && player::g.money==cash+200);
+        }
+        assert(pc_scm::jumpNotice());
+        assert(events.done[0]==2);
+        const auto& first=events.jumps[0];
+        auto moveTo=[&](int offset) {
+            c.x=first.xyz[offset]*.125f;
+            c.y=first.xyz[offset+1]*.125f;
+            c.z=first.xyz[offset+2]*.125f;
+        };
+        moveTo(0);
+        c.contacts=0;
+        pc_car::updateScript(16);
+        assert(pc_scm::jumpActive());
+        pc_car::updateScript(120);
+        c.contacts=15;
+        pc_car::updateScript(300);
+        assert(events.done[0]==2 && !pc_scm::jumpActive());
+        c.contacts=0;
+        pc_car::updateScript(16);
+        moveTo(6);
+        pc_car::updateScript(120);
+        c.contacts=15;
+        pc_car::updateScript(300);
+        assert(events.done[0]==3 && player::g.money==cash+10200);
+        puts("70 stock SCM jumps, speed gate, camera, miss, replay and final reward OK");
+        return;
+    }
+    if (getenv("PC_TEST_SKINS")) {
+        while (!pc_peds_step(&view)) {}
+        int missing=0;
+        for (unsigned id=0;id<312;id++) {
+            if (id==74) continue; // Unassigned in the stock skin table.
+            pc_ped::requestSkins(view.world,&id,1);
+            int slot=pc_ped::networkSkin(id,0);
+            if (slot<0 || slot!=pc_ped::cachedSkin(id)) {
+                fprintf(stderr,"Missing skin %u (slot %d)\n",id,slot);
+                ++missing;
+            }
+        }
+        fprintf(stderr,"Stock SA-MP skins loaded: %d/311\n",311-missing);
+        assert(!missing);
+        assert(pc_ped::cachedSkin(74)<0);
+        pc_ped::clearSkins();
+        constexpr unsigned count=1+mp::Session::MaxRemote+mp::Session::MaxActors;
+        unsigned ids[count]{},n=0;
+        for (unsigned id=1;id<312 && n<count;id++)
+            if (id!=74 && pc_ped::loadedSkin(id)<0) ids[n++]=id;
+        assert(n==count);
+        for (unsigned i=0;i<count;i++) pc_ped::requestSkins(view.world,ids,count);
+        for (unsigned id:ids) assert(pc_ped::cachedSkin(id)>=pc_ped::Models);
+        fprintf(stderr,"Simultaneous distinct extra skins: %u\n",count);
+        return;
+    }
     auto car=pc_vehicle_state();
     fprintf(stderr,"SCM car %d model %d at %.2f %.2f %.2f heading %.2f\n",
             car.handle,car.model,car.x,car.y,car.z,car.heading);
@@ -1711,6 +1872,410 @@ static void driveTest() {
         fprintf(stderr,"Network spawn %.2f %.2f %.2f\n",player::g.x,player::g.y,player::g.z);
         assert(player::g.x!=before.x || player::g.y!=before.y);
         if (getenv("PC_TEST_CLASS_CAMERA")) assert(fabsf(player::g.x-2495.f)<.01f);
+        if (getenv("PC_TEST_MP_STUNTS")) {
+            const auto& g=mp_game::radarSession();
+            auto poll=[&](int frames) {
+                for (int i=0;i<frames;i++) {
+                    SDL_Delay(16); t+=16;
+                    mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                }
+                assert(mp_playing());
+            };
+            auto button=[&](int row) {
+                mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
+                assert(g.selecting && mp_pointer(510,82+20*row,640,448,1));
+                poll(35);
+            };
+            auto demo=[&](int row) {
+                mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
+                assert(g.selecting && mp_pointer(34,82+20*row,640,448,1));
+                poll(35);
+                assert(!g.selecting);
+            };
+            demo(12);
+            capture("textdraw",true);
+            demo(12);
+            demo(13);
+            capture("sign",true);
+            demo(13);
+            for (bool pass:{false,true,false}) {
+                button(16);
+                float a[]={2495,-1664.5f,14.1f},b[]={2495,-1666.5f,14.1f};
+                col::Hit h;
+                bool solid=col::castSegment(a,b,h),camera=col::castCamera(a,b,h);
+                fprintf(stderr,"crate pass=%d solid=%d camera=%d\n",pass,solid,camera);
+                assert(solid && camera!=pass);
+            }
+            button(14);
+            auto& c=pc_car::current();
+            assert(g.riding && !g.seat && g.world.stunts && pc_car::modelFor(c.type).bike());
+            // Exercise the real controller before injecting exact contact durations.
+            const auto parked=c;
+            for (int i=0;i<100;i++)
+                pc_play_move(&view,&controls,SA_INPUT_UP|SA_INPUT_NOSE_UP,0,0,1.f/60);
+            auto& live=pc_scm::runtime().stunts;
+            fprintf(stderr,"Bike speed %.2f pitch %.2f contacts %d stunt %d\n",c.speed,c.pitch,c.contacts,int(live.active));
+            assert(live.active==scm::StuntStats::Wheelie);
+            c.speed=16;
+            for (int i=0;i<32;i++)
+                pc_play_move(&view,&controls,SA_INPUT_DOWN|SA_INPUT_NOSE_DOWN,0,0,1.f/60);
+            assert(live.active==scm::StuntStats::Stoppie);
+            c=parked;
+            auto perform=[&](bool front) {
+                auto& stats=pc_scm::runtime().stunts;
+                c.speed=6;
+                c.contacts=5; c.pitch=0;
+                mp_game::stuntStep();
+                const auto kind=front ? scm::StuntStats::Stoppie : scm::StuntStats::Wheelie;
+                c.contacts=front ? 1 : 4;
+                c.pitch=front ? -.4f : .4f;
+                for (int i=0;i<150;i++) { c.x-=.1f; mp_game::stuntStep(); }
+                assert(stats.active==kind && stats.last[kind].ms==2500);
+                assert(fabsf(stats.last[kind].distance-15)<.1f);
+                c.contacts=5; c.pitch=0;
+                mp_game::stuntStep();
+                assert(stats.active==scm::StuntStats::None);
+                unsigned paid=g.money;
+                mp_game::stuntStep();
+                assert(g.money==paid);
+            };
+            unsigned start=g.money;
+            perform(false);
+            assert(g.money>start);
+            start=g.money;
+            perform(true);
+            assert(g.money>start);
+            const auto bikeType=c.type;
+            for (const auto& other:pc_car::cars)
+                if (other.exists && !pc_car::modelFor(other.type).specialized()) { c.type=other.type; break; }
+            assert(c.type!=bikeType);
+            for (int side:{-1,1}) {
+                start=g.money;
+                c.contacts=side<0 ? 5 : 10;
+                c.roll=side*.45f;
+                for (int i=0;i<150;i++) { c.x-=.1f; mp_game::stuntStep(); }
+                assert(live.active==scm::StuntStats::TwoWheels);
+                c.contacts=15; c.roll=0;
+                mp_game::stuntStep();
+                assert(g.money>start);
+            }
+            c.type=bikeType;
+            button(15);
+            assert(!g.world.stunts);
+            start=g.money;
+            perform(false);
+            assert(g.money==start);
+            mp_close();
+            return;
+        }
+        if (getenv("PC_TEST_MP_RADIO")) {
+            const auto& g=mp_game::radarSession();
+            auto poll=[&](int frames) {
+                for (int i=0;i<frames;i++) {
+                    SDL_Delay(16); t+=16;
+                    mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                }
+                assert(mp_playing());
+            };
+            auto button=[&](int row) {
+                mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
+                assert(g.selecting && mp_pointer(510,82+20*row,640,448,1));
+                poll(20);
+            };
+            button(11);
+            assert(mp_modal() && g.stream.ask && !pc_stream::played());
+            capture("audio-permission",true);
+            mp_keypress(MP_ACCEPT,t);
+            poll(65);
+            fprintf(stderr,"Radio frames %u source %s\n",pc_stream::played(),g.stream.origin);
+            assert(!mp_modal() && !g.stream.spatial && pc_stream::played()>4096);
+            button(12);
+            assert(!mp_modal() && g.stream.spatial && g.stream.range==22 && g.stream.x==2499);
+            poll(55);
+            assert(pc_stream::played()>4096);
+            button(13);
+            unsigned stopped=pc_stream::played();
+            poll(10);
+            assert(!g.stream.url[0] && stopped==pc_stream::played());
+            button(11);
+            poll(50);
+            assert(pc_stream::played()>4096);
+            mp_close();
+            assert(!g.allowedAudio[0] && !g.stream.url[0]);
+            return;
+        }
+        if (getenv("PC_TEST_MP_EDITOR")) {
+            const auto& g=mp_game::radarSession();
+            auto cmd=[&](const char* text,int frames=25) {
+                if (*text) { mp_chat_open(); mp_text(text); mp_chat_send(); }
+                for (int i=0;i<frames;i++) {
+                    SDL_Delay(16); t+=16;
+                    mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                }
+                assert(mp_playing());
+                fprintf(stderr,"editor %s mode %u slot %d last %s\n",text,g.editor.mode,g.editor.slot,
+                    g.lines ? g.history[(g.lines-1)%g.History].text : "");
+            };
+            auto reply=[&](const char* expected) {
+                cmd("");
+                assert(!mp_modal() && g.lines && strstr(g.history[(g.lines-1)%g.History].text,expected));
+            };
+            cmd("/tests");
+            assert(g.selecting && mp_pointer(510,82+20*6,640,448,1));
+            cmd("");
+            assert(mp_object_editor()==27);
+            capture("pick",true);
+            assert(mp_pointer(396,163,640,360,1));
+            cmd("");
+            assert(mp_object_editor()==117 && !g.editor.local);
+            int slot=g.editor.slot;
+            assert(mp_pointer(480,680,960,720,1));
+            assert(g.scene.objects[slot].pos[0]>2497.05f);
+            capture("edit",true);
+            mp_keypress(MP_BACK,t);
+            reply("response 0 x 2497.00");
+            assert(g.scene.objects[slot].pos[0]==2497);
+            cmd("/localedit");
+            assert(g.editor.local);
+            mp_keypress(MP_UP,t);
+            mp_keypress(MP_RIGHT,t);
+            mp_keypress(MP_ACCEPT,t);
+            reply("response 1 x 2493.50 rz 5.00");
+            cmd("/hat");
+            assert(mp_object_editor()==116);
+            for (int i=0;i<3;i++) mp_keypress(MP_UP,t);
+            mp_keypress(MP_RIGHT,t);
+            // Bone transforms are exported during the actor draw for the next frame.
+            pc_world_draw(&view,640,360);
+            cmd("",3);
+            assert(g.scene.objects[g.editor.slot].sampled);
+            int count=0;
+            auto* placements=mp_placements(&count);
+            bool cone=false;
+            for (int i=0;i<count;i++) if (placements[i].model==1238) cone=true;
+            assert(cone);
+            capture("accessory",true);
+            mp_keypress(MP_ACCEPT,t);
+            reply("response 1 scale 1.01");
+            cmd("/timeout");
+            mp_keypress(MP_LEFT,t);
+            cmd("",140);
+            assert(!mp_modal() && g.scene.objects[slot].pos[0]==2497);
+            auto& vm=pc_scm::runtime();
+            static uint8_t code[256]{};
+            assert(vm.openBuffer(code,sizeof code,128));
+            auto opcode=[&](bool attached) {
+                int n=0;
+                code[n++]=attached ? 0xce : 0xcd; code[n++]=11;
+                auto integer=[&](int i) {
+                    code[n++]=scm::PARAM_INT16;
+                    code[n++]=uint8_t(i); code[n++]=uint8_t(i>>8);
+                };
+                auto real=[&](float f) {
+                    code[n++]=scm::PARAM_FLOAT;
+                    memcpy(code+n,&f,4); n+=4;
+                };
+                if (attached) {
+                    integer(1); integer(0); integer(1238); integer(2);
+                    for (int i=0;i<9;i++) real(i<6 ? 0 : 1.25f);
+                } else {
+                    integer(0); integer(g.editor.original.id); integer(1);
+                    real(2497.5f); real(-1661); real(13.5f); real(0); real(0); real(90);
+                }
+                code[n++]=0x4e; code[n++]=0;
+                int tid=vm.startThread(0,0,"EDIT");
+                assert(tid>=0);
+                vm.update(0);
+                assert(!vm.thread(tid)->faulted && !vm.thread(tid)->active);
+            };
+            cmd("/edit"); opcode(false);
+            reply("response 1 x 2497.50 rz 90.00");
+            cmd("/hat"); opcode(true);
+            reply("response 1 scale 1.25");
+            mp_close();
+            return;
+        }
+        if (getenv("PC_TEST_MP_VISIBILITY")) {
+            const auto& session=mp_game::radarSession();
+            const auto& vis=session.visibility;
+            const auto& peer=session.scores[1];
+            auto cmd=[&](const char* s,int frames=20) {
+                if (*s) { mp_chat_open(); mp_text(s); mp_chat_send(); }
+                for (int i=0;i<frames;i++) {
+                    SDL_Delay(16); t+=16;
+                    mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                }
+                fprintf(stderr,"%s marker %d %d %d target %u %u %u %u camera %.2f\n",
+                    s,peer.marked,peer.x,peer.y,vis.last[0],vis.last[1],vis.last[2],vis.last[3],session.preview.eye.x);
+                assert(mp_playing());
+            };
+            cmd("",160);
+            assert(vis.mode==1 && vis.tags && vis.distance==42 && vis.targeting);
+            assert(peer.marked && peer.x==2495 && peer.y==-1659);
+            cmd("/hide"); assert(peer.hiddenTag && peer.alpha);
+            cmd("/show"); assert(!peer.hiddenTag);
+            cmd("/off"); assert(!peer.alpha);
+            cmd("/on"); assert(peer.alpha);
+            cmd("/track");
+            float x=session.preview.eye.x;
+            cmd("",35);
+            assert(session.preview.camera && session.preview.eye.x>x+.4f);
+            cmd("/reset"); assert(session.preview.object<0 && !session.preview.camera);
+            auto check=[&](const char* button,const char* expected) {
+                cmd(button);
+                unsigned lines=session.lines;
+                cmd("/read");
+                assert(session.lines>lines);
+                assert(!strcmp(session.history[(session.lines-1)%mp::Session::History].text,expected));
+            };
+            check("/actor","Camera object 65535 vehicle 65535 player 65535 actor 0");
+            check("/car","Camera object 65535 vehicle 1 player 65535 actor 65535");
+            check("/crate","Camera object 1 vehicle 65535 player 65535 actor 65535");
+            check("/peer","Camera object 65535 vehicle 65535 player 1 actor 65535");
+            mp_close();
+            return;
+        }
+        if (getenv("PC_TEST_MP_PHYSICS")) {
+            auto& p=player::g;
+            auto cmd=[&](const char* s,int frames=25) {
+                if (*s) { mp_chat_open(); mp_text(s); mp_chat_send(); }
+                for (int i=0;i<frames;i++) {
+                    SDL_Delay(16); t+=16;
+                    mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                }
+                auto& c=pc_car::current();
+                fprintf(stderr,"%s xyz %.2f %.2f %.2f gravity %.3f HP %d $%d car %d velocity %.2f spin %.2f\n",
+                        s,p.x,p.y,p.z,mp_game::gravityScale(),int(p.health),int(p.money),c.occupied,c.vertical,c.yawRate);
+                assert(mp_playing());
+            };
+            assert(fabsf(mp_game::gravityScale()-1)<.001f);
+            cmd("/low");
+            assert(fabsf(mp_game::gravityScale()-.5f)<.001f);
+            cmd("/bounds");
+            float z=p.z;
+            cmd("/launch");
+            assert(p.z>z+1 && fabsf(p.x-2496)<.05f);
+            cmd("",125);
+            cmd("/clear");
+            float x=2501,y=-1664;
+            assert(!mp_game::constrain(x,y));
+            cmd("/normal");
+            cmd("/boom");
+            assert(p.health>0 && p.health<100);
+            cmd("/ghost");
+            assert(mp_game::ghostCars());
+            auto testOverlap=[] {
+                for (auto& other:pc_car::cars) if (other.exists && &other!=&pc_car::current())
+                    return pc_car::overlaps(other,pc_car::current());
+                return false;
+            };
+            cmd("/car",60);
+            assert(pc_car::current().occupied && !testOverlap());
+            cmd("/solid");
+            assert(testOverlap());
+            cmd("/ghost");
+            cmd("/bonus");
+            int cash=p.money;
+            z=p.z;
+            cmd("/boost");
+            assert(p.z>z+1 && pc_car::vx(pc_car::current())>5);
+            cmd("/spin");
+            assert(fabsf(pc_car::current().yawRate)>1);
+            cmd("",100);
+            assert(int(p.money)>cash);
+            cmd("/solid");
+            assert(!mp_game::ghostCars());
+            cmd("/nobonus");
+            cash=p.money;
+            cmd("/boost",140);
+            assert(int(p.money)==cash);
+            cmd("/low");
+            cmd("/ghost");
+            mp_close();
+            assert(mp_game::gravityScale()==1 && !mp_game::ghostCars());
+            return;
+        }
+        if (getenv("PC_TEST_MP_ACTORS")) {
+            constexpr int h=mp::Session::ActorBase;
+            auto cmd=[&](const char* s) {
+                if (*s) { mp_chat_open(); mp_text(s); mp_chat_send(); }
+                // Stream changes are dispatched on the server's own timer.
+                const bool hide=!strcmp(s,"/hide") || !strcmp(s,"/destroy");
+                for (int k=0;k<160;k++) {
+                    SDL_Delay(16); t+=16; mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                    if (k>=30 && (mp_game::remote(h)==nullptr)==hide) break;
+                }
+                auto* a=mp_game::remote(h);
+                fprintf(stderr,"Actor %s model %d HP %d\n",s,a ? a->model : -1,a ? a->health : 0);
+                if (*s) capture(s+1,true);
+                return a;
+            };
+            auto* a=cmd("");
+            assert(a && a->model==285 && a->health==100 && !mp_game::remote(1001));
+            cmd("/hudtest");
+            assert(mp_game::radarSession().icons[99].sprite==35 && mp_game::radarSession().icons[98].rgba==0x00ff00ff);
+            assert(aebank::find(59,12,false)>=0);
+            cmd("/spatial");
+            assert(aebank::find(39,33,false)>=0);
+            cmd("/clearicons");
+            assert(mp_game::radarSession().icons[99].sprite<0 && mp_game::radarSession().icons[98].sprite<0);
+            cmd("/walk");
+            assert(mp_game::animationCommand(h,0x0611,"walk_civi",0));
+            cmd("/stop");
+            assert(!mp_game::animationCommand(h,0x0611,"walk_civi",0));
+            a=cmd("/move"); assert(a && fabsf(a->x-2493)<.01f);
+            a=cmd("/turn"); assert(a && fabsf(a->heading-1.570796f)<.01f);
+            assert(cmd("/protect")->rules&scm::EntityRules::Invulnerable);
+            mp_game::heavyImpact(1,h,16,25);
+            assert(cmd("")->health==100);
+            assert(!cmd("/expose")->rules);
+            mp_game::heavyImpact(1,h,16,25);
+            assert(cmd("")->health==75);
+            assert(!cmd("/killactor")->health);
+            assert(cmd("/heal")->health==100);
+            assert(!cmd("/hide"));
+            assert(cmd("/show"));
+            assert(!cmd("/destroy"));
+            assert(cmd("/create"));
+            for (auto test : {std::pair<const char*,int>{"/smoke",149}, {"/ogloc",293}, {"/extra",311}}) {
+                a=cmd(test.first);
+                assert(a && a->model==test.second);
+                assert(pc_ped::cachedSkin(test.second)>=0);
+            }
+            mp_close();
+            assert(!mp_game::remote(h));
+            return;
+        }
+        if (getenv("PC_TEST_MP_INTERIORS")) {
+            auto visit=[&](const char* cmd,int area,float x,float y,float z) {
+                mp_chat_open(); mp_text(cmd); mp_chat_send();
+                for (int i=0;i<65;i++) {
+                    SDL_Delay(16); t+=16; mp_tick(t,&view);
+                    pc_play_move(&view,&controls,0,0,0,.016f);
+                    if (i%10==0) capture(cmd+1,true);
+                }
+                const auto& p=player::g;
+                fprintf(stderr,"%s area %d at %.2f %.2f %.2f, %u colliders\n",cmd,world::area(),
+                        p.x,p.y,p.z,col::stats().nearCount);
+                assert(world::area()==area && hypotf(p.x-x,p.y-y)<1 && fabsf(p.z-z)<1);
+                col::Hit floor{};
+                assert(!col::nearPending() && col::groundAt(p.x,p.y,p.z+.2f,p.z-.2f,floor));
+            };
+            visit("/house",3,2496,-1695,1014);
+            visit("/burger",10,363,-75,1001);
+            visit("/lspd",6,247,64,1003);
+            visit("/outside",0,2495,-1663.5f,12.5f);
+            visit("/house",3,2496,-1695,1014);
+            mp_close();
+            assert(world::area()==0);
+            return;
+        }
         if (const char* expected=getenv("PC_TEST_MP_GAIT")) {
             // R5 alias overrides measured via GetPlayerAnimationIndex.
             assert(pc_ped::gaitClip(5,PC_RUN).id==1226);
@@ -2616,6 +3181,52 @@ static void driveTest() {
                 assert(towing());
                 fprintf(stderr,"Online seat changes, coasting and hitch OK\n");
             }
+            if (getenv("PC_TEST_MP_BUS")) {
+                const uint8_t check[]={0xea,1,G,80,0,G,96,0, 0xe9,1,G,80,0,G,100,0,
+                    0x32,4,G,80,0,I,7,G,104,0, 0x31,4,G,80,0,I,6, 0x4e,0};
+                memcpy(script+128,check,sizeof check);
+                for (const char* cmd:{"/busentry","/coachentry"}) {
+                    params(cmd);
+                    for (int i=0;i<90;i++) step({});
+                    fprintf(stderr,"%s at %.2f %.2f %.2f near=%d\n",cmd,p.x,p.y,p.z,pc_vehicle_near());
+                    use.aim=1;
+                    transition(true);
+                    assert(mp_game::seat()==1);
+                    const auto& bus=pc_car::modelFor(pc_car::current().type);
+                    assert(bus.bus() && !bus.visibleSeat(8) && bus.visibleSeat(0));
+                    assert(pc_car::vehicleClip(bus,PC_ENTER_R,8).data!=pc_car::vehicleClip(pc_car::modelFor(0),PC_ENTER_R,1).data);
+                    for (unsigned i=2;i<=8;i++) {
+                        for (int j=0;j<10;j++) step({});
+                        step(use);
+                        assert(mp_game::seat()==i && !pc_vehicle_busy());
+                    }
+                    seats(0,0);
+                    int tid=vm.startThread(128,0,"BUS");
+                    assert(tid>=0);
+                    vm.update(0);
+                    assert(!vm.thread(tid)->faulted && vm.thread(tid)->condResult);
+                    assert(vm.globalInt(96)==8 && vm.globalInt(100)==1 && vm.globalInt(104)==1);
+                    use.aim=0;
+                    transition(false);
+                    fprintf(stderr,"%s eight passenger seats and SCM queries OK\n",cmd);
+                }
+                params("/vanentry");
+                for (int i=0;i<90;i++) step({});
+                use.aim=1;
+                transition(true);
+                const auto& van=pc_car::modelFor(pc_car::current().type);
+                assert(van.ide.id==413 && van.passengers()==3 && van.vanRear(2));
+                assert(pc_car::vehicleClip(van,PC_ENTER_L,2).data!=pc_car::vehicleClip(van,PC_ENTER_L,1).data);
+                float left[3],right[3];
+                pc_car::seatPoint(van,2,left);
+                pc_car::seatPoint(van,3,right);
+                assert(fabsf(left[1]-right[1]-.6f)<.001f && van.seatYaw(2)==-90 && van.seatYaw(3)==90);
+                step(use);
+                assert(mp_game::seat()==2);
+                use.aim=0;
+                transition(false);
+                fprintf(stderr,"Van rear seat and door OK\n");
+            }
             fprintf(stderr,"Online knife, grenade, driver and passenger OK\n");
         }
         if (getenv("PC_TEST_MP_GUN")) {
@@ -3444,6 +4055,35 @@ static void driveTest() {
         }
         pc_hud_close(); pc_peds_close(&view); pc_vehicle_close(&view);
         puts("Mouse priority, centre ray, manual miss and controller lock OK");
+        return;
+    }
+    if (getenv("PC_TEST_GRIPS")) {
+        while (!pc_peds_step(&view)) {}
+        while (!pc_hud_step(&view)) {}
+        step(0,0,2);
+        auto& p=player::g;
+        pc_weapon_toggle();
+        pc_actions gun{};
+        gun.aim=gun.free_aim=1;
+        for (int i=0;i<17;i++) {
+            view.yaw=view.pitch=0;
+            for (int j=0;j<26;j++) pc_play_move(&view,&gun,0,0,0,1.f/60);
+            assert(pc_weapons::aimBlend()==1);
+            auto saved=view;
+            for (int side:{0,1,2}) {
+                float angle=side==0 ? 0.f : side==1 ? 1.5707963f : -2.5f;
+                view.yaw=angle-p.heading;
+                view.pitch=.015f;
+                view.x=p.x-1.65f*sinf(view.yaw);
+                view.y=p.y-1.65f*cosf(view.yaw);
+                view.z=p.z+1.34f;
+                char key[32];
+                snprintf(key,sizeof key,"grip%d-%d",p.weaponType,side);
+                capture(key);
+            }
+            view=saved;
+            pc_weapon_cycle(1);
+        }
         return;
     }
     if (getenv("PC_TEST_WEAPONS")) {

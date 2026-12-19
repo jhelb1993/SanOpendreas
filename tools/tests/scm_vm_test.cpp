@@ -11240,7 +11240,29 @@ static void testSceneStreaming() {
 	printf("  [PASS] scene streaming\n");
 }
 
+static void testJumpAndTextDraw() {
+    struct Host : scm::Host {
+        unsigned clicked=0;
+        void clickTextDraw(unsigned id) override { clicked=id; }
+    } host;
+    Builder b;
+    b.op(0x0814);
+    for (int i=1;i<=15;i++) b.pF32(float(i));
+    b.pI16(550);
+    b.op(0x0BCA); b.pI16(2050);
+    b.op(0x004E);
+    scm::Vm vm;
+    vm.setHost(&host);
+    assert(vm.openBuffer(b.buf.data(),b.pos(),1024,false));
+    assert(vm.startThread(0)>=0);
+    vm.update(16);
+    assert(vm.events.jumpCount==1 && vm.events.jumps[0].reward==550);
+    for (int i=0;i<15;i++) assert(vm.events.jumps[0].xyz[i]==8*(i+1));
+    assert(host.clicked==2050);
+}
+
 int main(int argc, char** argv) {
+    testJumpAndTextDraw();
 	if (argc == 2 && !strcmp(argv[1], "--audit")) return auditScripts();
 	if (argc == 2 && !strcmp(argv[1], "--trace")) {
 		for (int mission : {-1, 2, 11, 12}) traceStartup(mission);

@@ -69,7 +69,7 @@ development headers. A cross build also needs the target zlib library.
 Run from the project root, or copy the pack beside the executable. Set
 `SANOPENDREAS_PC_PACK` to select a different path. Keep the original game directory
 available for map placement, player clothes, text, weather and fallback data.
-The pack is shared across little-endian SDL targets. It contains exterior
+The pack is shared across little-endian SDL targets. It contains exterior and interior
 world geometry grouped by material, RGBA world textures up to 256×256,
 collision records and the full key data from `anim/ped.ifp`.
 
@@ -379,7 +379,7 @@ the first 145 m west along Grove Street. The traffic test checks independent han
 taking a stopped car, driver recovery and contact with another car.
 Add `PC_TEST_OPPOSITE=1` to the traffic test to approach the passenger
 side. Distant drivers use simple silhouettes. The full player
-state machine, diving, interiors,
+state machine, diving, automatic doorway transitions,
 vehicle recovery, zone-specific population, original campaign scripts, missions,
 in-game script menus, mission markers, subtitles, streamed music, dialogue and saves remain pending. The window title uses the
 shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
@@ -429,13 +429,22 @@ Look up or down while swimming underwater to change depth. The blue
 breath bar refills at the surface. Swim faster with Sprint.
 When holding a drink or cigarette, use left click to use it and E to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
-Skins 300–311 and handcuffs use the optional local SAMP/SAMP.img.
-Place it under the game directory. Missing skins use a fallback. Online play supports on-foot firearms, ammo,
+The built-in multiplayer client can join servers without installing the
+Windows SA:MP client. Only the extra skins 300–311 and the handcuff
+model require the optional local `SAMP/SAMP.img`.
+Place it under the game directory. Missing skins use a fallback.
+Run `PC_TEST_DRIVE=1 PC_TEST_SKINS=1 build/linux/pc_walk_test game`
+with the archive installed to check every assigned ID and the desktop cache.
+
+Online play supports on-foot firearms, ammo,
 aim, hit reports, armour, death and respawn. Nearby players in view have
 name and health bars. Leaving restores the offline loadout. Cycle to fists, a knife or
 grenades when available and use attack. Interact enters or exits a car.
-Hold aim while interacting to request a passenger seat. The twelve
-vehicle slots stream original meshes, textures and colours by model ID.
+Hold aim while interacting to board as a passenger or change seats.
+The vehicle fixture's `/tests` menu includes Bus passengers, Coach passengers
+and Van rear seats. Bus passengers enter through the front right door
+and disappear from view while seated. Both buses support eight passengers.
+The twelve vehicle slots stream original meshes, textures and colours by model ID.
 A fallback car may appear while loading. Manual entry and exit animate
 for local and streamed players. Server seat assignments take effect
 immediately. The vehicle test server's /tests menu has separate motorcycle,

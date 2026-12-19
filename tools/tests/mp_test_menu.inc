@@ -4,7 +4,9 @@ static Text:testButtons[sizeof TestActions];
 static bool:testsOpen[MAX_PLAYERS];
 
 stock CreateTestMenu() {
-    #if TestRows > 22
+    #if TestRows > 24
+        const Float:spacing=14.0;
+    #elseif TestRows > 22
         const Float:spacing=15.5;
     #elseif TestRows > 20
         const Float:spacing=18.0;

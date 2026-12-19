@@ -49,6 +49,9 @@ struct SectorView {
 	int count;
 	int32_t c[3], reach;      // bounding sphere (render radii), 1/16 m
 	uint16_t object = 0;      // SCM handle for a single script prop
+#ifndef ARM9
+	const bool* noCamera = nullptr; // optional per-instance SA:MP flags
+#endif
 };
 bool scriptModelDefined(int model);
 bool scriptModelAvailable(int model, bool resident);

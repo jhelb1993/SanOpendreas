@@ -1,3 +1,5 @@
+#include "game/world.h"
+#include "platform/pc/multiplayer.h"
 #include "platform/pc/street.h"
 #include "src/multiplayer/session.h"
 #include "game/animstore.h"
@@ -40,6 +42,7 @@ struct Area {
 } areas[64];
 struct Ped {
     State state;
+    int scriptType=-1;
     Node *from,*to;
     int type,partner,timer,cooldown,response,combatTicks,swingDelay;
     bool fightsBack;
@@ -122,8 +125,13 @@ void loadCycleClip(unsigned index) {
     if (skate && block<0) block=animstore::openArchive("skate.ifp");
     if (block>=0) cycle.handle=animstore::acquire(block,strchr(full,':')+1);
 }
+#if !defined(__vita__) && !defined(__3DS__)
+static_assert(ExtraSkins==1+mp::Session::MaxRemote+mp::Session::MaxActors);
+#endif
 unsigned onlineModels[ExtraSkins];
-bool unavailable[312];
+// A failed GPU allocation or an interrupted read must not blacklist a skin
+// for the rest of the session. Back off while other IDs continue streaming.
+uint32_t skinFrame, retrySkin[312];
 int job,types[Models],loaded;
 int temper[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
 unsigned lastUse[Models],serial,groupSeed;
@@ -148,7 +156,8 @@ void definitions(original_world& world,bool lowEnd) {
     pedparse_ide((char*)data,bytes,&entries,&n);
     readGroups(world);
     memset(skins,0,sizeof skins);
-    memset(unavailable,0,sizeof unavailable);
+    memset(retrySkin,0,sizeof retrySkin);
+    skinFrame=0;
     for (size_t i=0;i<n;i++) if (unsigned(entries[i].id)<312) {
         auto& s=skins[entries[i].id];
         memcpy(s.model,entries[i].model,31);
@@ -305,6 +314,7 @@ float distance(float x,float y) { return hypotf(x-player::g.x,y-player::g.y); }
 
 void ground(State& p,float z) {
     col::Hit hit;
+    if (p.skipCollision) return;
     if (distance(p.x,p.y)<12 && col::groundAt(p.x,p.y,z+.65f,z-.9f,hit) && hit.nz>.65f)
         z=hit.z;
     p.z=z;
@@ -675,7 +685,10 @@ static int targetCar(int enemy) {
     return target && target->health ? target->car : 0;
 }
 
-int entryDoor(int seat) { return seat+3; }
+int entryDoor(int car,int seat) {
+    const auto& m=pc_car::modelFor(pc_car::cars[car-1].type);
+    return m.doorIndex(seat+1,m.doorSide(seat+1));
+}
 bool approachDoor(Ped& p) {
     auto& e=p.entry;
     auto& c=pc_car::cars[e.car-1];
@@ -694,9 +707,13 @@ bool approachDoor(Ped& p) {
     if (p.remaining>0) --p.remaining;
     float x,y,z;
     seatPosition(c,e.seat,x,y,z);
-    float side=(e.seat==-1 || e.seat==1) ? -1.f : 1.f;
-    float dx=c.x+side*1.65f*cosf(c.heading)-y*sinf(c.heading);
-    float dy=c.y+side*1.65f*sinf(c.heading)+y*cosf(c.heading);
+    const auto& model=pc_car::modelFor(c.type);
+    float side=model.doorSide(e.seat+1);
+    float door[3]={side*1.65f,y,z};
+    if (model.bus() || model.vanRear(e.seat+1))
+        pc_car::entryPoint(model,e.seat+1,int(side),door);
+    float dx=c.x+door[0]*cosf(c.heading)-door[1]*sinf(c.heading);
+    float dy=c.y+door[0]*sinf(c.heading)+door[1]*cosf(c.heading);
     Motion before=s.motion;
     // Route around the collision rectangle before approaching the opposite door.
     if (!leaving && !e.frame) {
@@ -720,12 +737,12 @@ bool approachDoor(Ped& p) {
     float t=fminf(1.f,fmaxf(0.f,(e.frame-12)/36.f));
     if (leaving) s.motion=side<0 ? ExitLeft : ExitRight;
     else {
-        s.x=dx+(x-side*1.65f)*t*cosf(c.heading);
-        s.y=dy+(x-side*1.65f)*t*sinf(c.heading);
+        s.x=dx+((x-door[0])*cosf(c.heading)-(y-door[1])*sinf(c.heading))*t;
+        s.y=dy+((x-door[0])*sinf(c.heading)+(y-door[1])*cosf(c.heading))*t;
         s.motion=side<0 ? EnterLeft : EnterRight;
     }
     animate(p.type,s.motion,p.player,before!=s.motion);
-    pc_car::setDoor(c,entryDoor(e.seat),fminf(1.f,fminf(e.frame,60-e.frame)/12.f));
+    pc_car::setDoor(c,entryDoor(e.car,e.seat),fminf(1.f,fminf(e.frame,60-e.frame)/12.f));
     if (e.frame>=60) {
         if (leaving) dismount(actor);
         else board(actor,e.car,e.seat<0 ? -2 : e.seat);
@@ -944,7 +961,9 @@ void draw(const unsigned char light[3]) {
     drawCash();
     pc_weapons::drawDrops();
     pc_police::draw(light);
-    for (auto& p:people) if (p.state.model && !p.state.car) render(p.type,p.state,p.player,light);
+    for (auto& p:people) if (p.state.model && !p.state.car && world::visibleInArea(p.state.area,world::area())) {
+        if (!mp_game::drawScriptPose(int(&p-people)+2,light)) render(p.type,p.state,p.player,light);
+    }
 }
 }
 
@@ -952,6 +971,29 @@ void draw(const unsigned char light[3]) {
 // Without input, nominal thrust offsets 80 percent of gravity. Keep
 // the last known altitude if the local collision grid has no floor.
 bool jetStep(State& s,scm::Combat& combat,int slot,anim::Player& pose) {
+    // 083C overrides the AI stride until the ped lands and slides to rest.
+    auto& v=s.launch;
+    if (s.car || !s.health || combat.jetpack) v={};
+    if (v.active) {
+        float x=s.x+v.x/60,y=s.y+v.y/60;
+        if (!s.skipCollision) for (float h:col::PED_SPHERE_Z)
+            col::pushSphere(x,y,s.z+h,col::PED_RADIUS);
+        v.x=(x-s.x)*60; v.y=(y-s.y)*60;
+        v.z=fmaxf(-55.f,v.z-20.f/60);
+        float z=s.z+v.z/60;
+        col::Hit floor;
+        bool grounded=v.z<=0 && col::groundAt(x,y,s.z+.25f,z-.06f,floor) && floor.nz>.55f;
+        if (grounded) { z=floor.z; v.z=0; }
+        if (z< -100 || z>1500 || fabsf(x)>3200 || fabsf(y)>3200) { v={}; return false; }
+        s.x=x; s.y=y; s.z=z; s.jetFall=0;
+        float drag=grounded ? .84f : .998f;
+        v.x*=drag; v.y*=drag;
+        s.speed=hypotf(v.x,v.y);
+        if (grounded && s.speed<.04f) { v={}; s.speed=0; }
+        animate(slot,Idle,pose,s.motion!=Idle);
+        s.motion=Idle;
+        return true;
+    }
     if (s.car || !s.health) combat.jetpack=false;
     if (!combat.jetpack && s.special!=2 && !s.jetFall) return false;
     s.special=combat.jetpack ? 2 : 0;
@@ -993,24 +1035,26 @@ void clearSkins() {
 }
 void requestSkins(original_world& world,const unsigned* models,unsigned count) {
     // Local skin first, then the closest distinct nonresident skins.
+    ++skinFrame;
     unsigned wanted[ExtraSkins]{},n=0;
+    bool requested[312]{};
     for (unsigned i=0;i<count && n<ExtraSkins;i++) {
         unsigned id=models[i];
-        if (!id || id>=312 || unavailable[id] || !*skins[id].model || loadedSkin(id)>=0) continue;
-        unsigned j=0;
-        while (j<n && wanted[j]!=id) ++j;
-        if (j==n) wanted[n++]=id;
+        if (!id || id>=312 || requested[id] || !*skins[id].model) continue;
+        if (retrySkin[id] && int32_t(skinFrame-retrySkin[id])<0) continue;
+        if (id>=300 && !pc_weapons::multiplayerAssets().archives[0]) continue;
+        if (loadedSkin(id)>=0) continue;
+        requested[id]=true;
+        wanted[n++]=id;
     }
     int free=-1;
     for (int i=0;i<ExtraSkins;i++) {
         if (!onlineModels[i]) { free=i; continue; }
-        unsigned j=0;
-        while (j<n && wanted[j]!=onlineModels[i]) ++j;
-        if (j<n) wanted[j]=0;
+        if (requested[onlineModels[i]]) requested[onlineModels[i]]=false;
         else if (free<0) free=i;
     }
     if (free<0) return;
-    for (unsigned id:wanted) if (id) {
+    for (unsigned id:wanted) if (requested[id]) {
         int slot=Models+free;
         if (onlineModels[free]) releaseModel(slot);
         pedparse_ide_entry entry{};
@@ -1018,8 +1062,14 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count) {
         memcpy(entry.model,skins[id].model,32);
         memcpy(entry.txd,skins[id].txd,32);
         memcpy(entry.type,skins[id].type,32);
-        if (loadModel(world,slot,entry)) onlineModels[free]=id;
-        else { releaseModel(slot); onlineModels[free]=0; unavailable[id]=true; }
+        if (loadModel(world,slot,entry)) {
+            onlineModels[free]=id;
+            retrySkin[id]=0;
+        } else {
+            releaseModel(slot);
+            onlineModels[free]=0;
+            retrySkin[id]=skinFrame+300;
+        }
         break;
     }
 }
@@ -1037,10 +1087,13 @@ bool gaitAnimation(unsigned id) {
 bool femaleSkin(unsigned model) {
     return model<312 && !strcmp(skins[model].type,"CIVFEMALE");
 }
-int networkSkin(unsigned model,unsigned id) {
+int cachedSkin(unsigned model) {
     if (!model) return PlayerSkin;
     for (int i=0;i<ExtraSkins;i++) if (onlineModels[i]==model) return Models+i;
-    int slot=loadedSkin(model);
+    return loadedSkin(model);
+}
+int networkSkin(unsigned model,unsigned id) {
+    int slot=cachedSkin(model);
     if (slot>=0) return slot;
     if (model>=300 && model<=311) {
         // Extra SA-MP skins are optional. Prefer an available local officer.
@@ -1053,7 +1106,7 @@ int chooseSkin() {
     if (!loaded) return -1;
     // Prefer unused faces, then the least recently assigned among ties.
     int uses[Models]{};
-    for (auto& p:people) if (p.state.model) ++uses[p.type];
+    for (auto& p:people) if (p.state.model && p.type<Models) ++uses[p.type];
     for (auto& c:pc_car::cars)
         if (c.exists && c.traffic && c.driverSkin>=0) ++uses[c.driverSkin];
     int best=types[0];
@@ -1122,7 +1175,7 @@ void cancel(int h) {
             p->state.motion=Seated;
             animate(p->type,Seated,p->player,true);
         }
-        if (p->entry.frame && p->command!=0x0676) pc_car::setDoor(pc_car::cars[p->entry.car-1],entryDoor(p->entry.seat),0);
+        if (p->entry.frame && p->command!=0x0676) pc_car::setDoor(pc_car::cars[p->entry.car-1],entryDoor(p->entry.car,p->entry.seat),0);
         p->entry={};
         p->aim={};
         p->command=p->remaining=p->enemy=p->response=p->combatTicks=0;
@@ -1154,9 +1207,9 @@ int occupant(int car,int seat) {
 }
 // SCM seat -1 means "any passenger" on input. Internally -1 is the driver.
 bool reserved(int car,int seat,int except) {
-    if (car<1 || car>pc_car::Capacity || seat< -1 || seat>=3) return true;
+    if (car<1 || car>pc_car::Capacity || seat< -1) return true;
     auto& c=pc_car::cars[car-1];
-    if (!c.exists || !c.health) return true;
+    if (!c.exists || !c.health || seat>=pc_car::modelFor(c.type).passengers()) return true;
     if (seat<0 && (pc_police::driver(car) || c.traffic)) return true;
     if (except!=1 && (c.occupied || c.stage!=pc_car::Stage::Free) && int(c.doorSeat)==seat+1) return true;
     if (except!=1 && c.shuffleTicks && int(c.doorSeat)==seat) return true;
@@ -1182,9 +1235,11 @@ void shuffle(int h,int seat) {
 }
 void enterPassenger(int h,int car,int timeout,int seat) {
     auto* p=resident(h);
-    if (!p || !p->state.health || p->state.car || car<1 || car>pc_car::Capacity || seat>=3) return;
-    if (seat< -2) return;
-    for (int i=seat==-2 ? -1 : 0;i<(seat==-2 ? 0 : 3);i++) {
+    if (!p || !p->state.health || p->state.car || car<1 || car>pc_car::Capacity) return;
+    const auto& c=pc_car::cars[car-1];
+    if (!c.exists || seat< -2) return;
+    const int end=seat==-2 ? 0 : pc_car::modelFor(c.type).passengers();
+    for (int i=seat==-2 ? -1 : 0;i<end;i++) {
         if ((seat>=0 && seat!=i) || reserved(car,i,h)) continue;
         stopPair(*p);
         cancel(h);
@@ -1196,11 +1251,11 @@ void enterPassenger(int h,int car,int timeout,int seat) {
 }
 void board(int h,int car,int seat) {
     auto* p=resident(h);
-    if (!p || !p->state.health || car<1 || car>pc_car::Capacity || seat>=3) return;
+    if (!p || !p->state.health || car<1 || car>pc_car::Capacity) return;
     auto& c=pc_car::cars[car-1];
-    if (!c.exists || !c.health) return;
+    if (!c.exists || !c.health || seat< -2) return;
     if (seat==-1) {
-        for (int i=0;i<3;i++) if (!reserved(car,i,h)) { seat=i; break; }
+        for (int i=0;i<pc_car::modelFor(c.type).passengers();i++) if (!reserved(car,i,h)) { seat=i; break; }
         if (seat<0) return;
     } else if (seat==-2) seat=-1;
     if (reserved(car,seat,h)) return;
@@ -1219,8 +1274,13 @@ void dismount(int h) {
     auto& s=p->state;
     auto& c=pc_car::cars[s.car-1];
     if (c.exists) {
-        float side=(s.seat==-1 || s.seat==1) ? -1.6f : 1.6f;
-        s.x=c.x+side*cosf(c.heading); s.y=c.y+side*sinf(c.heading);
+        const auto& model=pc_car::modelFor(c.type);
+        int side=model.doorSide(s.seat+1);
+        float door[3]={side*1.6f,0,0};
+        if (model.bus() || model.vanRear(s.seat+1))
+            pc_car::entryPoint(model,s.seat+1,side,door);
+        s.x=c.x+door[0]*cosf(c.heading)-door[1]*sinf(c.heading);
+        s.y=c.y+door[0]*sinf(c.heading)+door[1]*cosf(c.heading);
         ground(s,c.z);
     }
     p->riding=false;
@@ -1240,6 +1300,8 @@ void drawPassengers(int car,const unsigned char light[3]) {
     for (auto& p:people) if (p.state.car==car) {
         auto& c=pc_car::cars[car-1];
         float x,y,z;
+        const auto& model=pc_car::modelFor(c.type);
+        if (!model.visibleSeat(p.state.seat+1) && p.command!=0x05CD) continue;
         seatPosition(c,p.state.seat,x,y,z);
         if (p.command==0x0676) x*=1-p.entry.frame/18.f;
         if (p.command==0x05CD) {
@@ -1249,11 +1311,13 @@ void drawPassengers(int car,const unsigned char light[3]) {
         glPushMatrix();
         glTranslatef(x,y,z);
         if (p.state.aiming) glRotatef((p.state.heading-c.heading)*57.29578f,0,0,1);
+        else if (model.vanRear(p.state.seat+1)) glRotatef(model.seatYaw(p.state.seat+1),0,0,1);
         render(p.type,p.state,p.player,light);
         glPopMatrix();
     }
 }
 void forget(int h) {
+    mp_game::stopScriptPose(h);
     pc_scm::releaseActor(h);
     cancel(h);
     for (auto& p:people) if (p.command && !p.entry.car && p.aim.actor==h) cancel(int(&p-people)+2);
@@ -1284,6 +1348,7 @@ void pullDriver(int id,float x,float y,float z,float heading) {
     float far=-1;
     for (auto& p:people) {
         if (!p.state.model) { slot=&p; break; }
+        if (p.scriptType>=0 || p.state.frozen) continue;
         float d=distance(p.state.x,p.state.y);
         if (d>far && p.state.motion!=Pulled && p.state.motion!=Rise) { slot=&p; far=d; }
     }
@@ -1315,11 +1380,69 @@ static State* findState(int h) {
 const State* lookup(int h) { return findState(h); }
 State* scriptActor(int h) { return findState(h); }
 
+int createScript(int type,int model,float x,float y,float z) {
+    if (unsigned(type)>31 || !isfinite(x+y+z) || !loaded) return 0;
+    if (model==-1) model=defs[chooseSkin()].id;
+    if (model<=0 || model>=312 || !*skins[model].model) return 0;
+    Ped* slot=nullptr;
+    for (auto& p:people) {
+        if (!p.state.model) { slot=&p; break; }
+        if (p.scriptType<0 && !p.state.frozen && !p.state.car && !p.command &&
+            (!slot || distance(p.state.x,p.state.y)>distance(slot->state.x,slot->state.y))) slot=&p;
+    }
+    if (!slot) return 0;
+    int h=int(slot-people)+2;
+    if (slot->state.model) { stopPair(*slot); forget(h); }
+    *slot={};
+    slot->scriptType=type;
+    slot->partner=-1;
+    slot->type=networkSkin(model,h);
+    slot->state={model,x,y,z,0,0,Idle};
+    slot->state.area=world::area();
+    animate(slot->type,Idle,slot->player,true);
+    return h;
+}
+void streamScripts(original_world& world) {
+    unsigned ids[Capacity],n=0;
+    for (auto& p:people) if (p.scriptType>=0) ids[n++]=p.state.model;
+    if (!n) return;
+    requestSkins(world,ids,n);
+    for (auto& p:people) if (p.scriptType>=0) {
+        int slot=networkSkin(p.state.model,unsigned(&p-people)+2);
+        if (slot!=p.type || !p.player.clip) {
+            p.type=slot;
+            animate(slot,p.state.motion,p.player,true);
+        }
+    }
+}
+void removeScript(int h,bool release) {
+    if (!findState(h)) return;
+    if (auto* cop=pc_police::officer(h)) {
+        if (!release) cop->dismiss();
+        return;
+    }
+    auto& p=people[h-2];
+    if (release) {
+        p.scriptType=-1;
+        p.state.frozen=p.state.skipCollision=false;
+        if (p.type>=Models) {
+            p.type=chooseSkin();
+            p.state.model=defs[p.type].id;
+            animate(p.type,p.state.motion,p.player,true);
+        }
+        return;
+    }
+    stopPair(p);
+    forget(h);
+    p={};
+}
+
 int actorType(int h) {
     if (h==1) return 0;
     if (!lookup(h)) return -1;
     if (pc_police::officer(h)) return 6;
     auto& p=people[h-2];
+    if (p.scriptType>=0) return p.scriptType;
     return p.gang>=0 ? 7+p.gang : !strcmp(defs[p.type].type,"CIVFEMALE") ? 5 : 4;
 }
 
@@ -1345,7 +1468,7 @@ void attack(int h,int enemy,bool passive) {
         q.radius=20;
         q.mode=55;
         q.driveStyle=8;
-        q.rightSeat=p.state.seat!=1;
+        q.rightSeat=(p.state.seat+1)&1;
         order(h,p.state.car ? 0x0713 : 0x0672,q);
         return;
     }
@@ -1466,7 +1589,7 @@ void respond(int h,bool fight,int ms) {
 void separate(float& x,float& y,float z) {
     for (auto& p:people) {
         auto& s=p.state;
-        if (!s.model || !s.health || s.car || s.motion==Pulled || fabsf(s.z-z)>1.5f) continue;
+        if (!world::visibleInArea(s.area,world::area()) || !s.model || !s.health || s.car || s.motion==Pulled || fabsf(s.z-z)>1.5f) continue;
         float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
         if (d>0 && d<.65f) { x=s.x+dx*.65f/d; y=s.y+dy*.65f/d; }
     }
@@ -1485,6 +1608,7 @@ static void patrolStreet() {
     if (beat.actor) {
         auto& unit=*officer(beat.actor);
         auto& s=unit.cop;
+        if (s.frozen && s.health) return;
         if (!s.model || unit.chasing || unit.unit || wanted()) {
             if (s.model && wanted()) unit.chasing=true;
             beat={};
@@ -1546,7 +1670,7 @@ static void patrolStreet() {
 }
 
 void tick(bool lowEnd) {
-    patrolStreet();
+    if (!world::area()) patrolStreet();
     pc_street::vehicleContacts();
     if (ticks%8==0 && !pc_scm::rules().ignoresPlayer(false) && pc_weapons::aiming())
         pc_street::aimAt(pc_weapons::target());
@@ -1555,8 +1679,16 @@ void tick(bool lowEnd) {
     for (int i=0;i<Capacity;i++) {
         auto& p=people[i];
         if (p.state.model) {
+            if (!world::visibleInArea(p.state.area,world::area())) continue;
             float d=distance(p.state.x,p.state.y);
-            if ((!p.state.health && p.timer>=600) || d>90 || (count>=limit && d>16)) {
+            if (p.state.frozen && p.state.health) {
+                p.state.speed=0;
+                animate(p.type,Idle,p.player,p.state.motion!=Idle);
+                p.state.motion=Idle;
+                ++count;
+                continue;
+            }
+            if (p.scriptType<0 && ((!p.state.health && p.timer>=600) || d>90 || (count>=limit && d>16))) {
                 forget(i+2);
                 stopPair(p);
                 p={};
@@ -1568,8 +1700,9 @@ void tick(bool lowEnd) {
             else if (second<0) second=i;
         }
     }
+    if (world::area()) { ++ticks; return; }
     if (ticks%15==0) meet();
-    if (ticks%12==0 && count<limit) {
+    if (ticks%12==0 && first>=0 && count<limit) {
         int mate=count+1<limit ? second : -1;
         int gang=gangForSpawn(limit,count,mate);
         if (gang>=0) spawn(first,mate,gang);

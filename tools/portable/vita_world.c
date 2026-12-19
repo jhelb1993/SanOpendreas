@@ -135,8 +135,6 @@ int main(int argc, char **argv) {
         fail("allocation");
     for (size_t i = 0; i < world.instance_count; i++) {
         const ipl_instance *in = &world.instances[i];
-        if (in->area)
-            continue;
         const ide_object *o = original_world_model(&world, in->model);
         if (!o)
             continue;
@@ -150,7 +148,7 @@ int main(int argc, char **argv) {
         places[h.places] = (vw_place){
             {r[0], r[2], -r[1], 0, r[6], r[8], -r[7], 0, -r[3], -r[5], r[4], 0, t[0], t[2], -t[1], 1},
             0,
-            model, 0, i, in->model, o->on, o->off};
+            model, 0, i, in->model, o->on, o->off, in->area};
     }
     for (size_t i = 0; i < world.instance_count; i++) {
         const ipl_instance *in = &world.instances[i];

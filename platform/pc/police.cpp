@@ -1,4 +1,6 @@
 #include "platform/pc/weapons.h"
+#include "platform/pc/multiplayer.h"
+#include "game/world.h"
 #include "platform/pc/scm.h"
 #include "game/scm_vm.h"
 #include "platform/pc/police.h"
@@ -98,7 +100,8 @@ void Patrol::hurt(int hp) {
 }
 
 void draw(const unsigned char light[3]) {
-    for (auto& patrol:patrols) if (patrol.cop.model && !patrol.unit)
+    for (auto& patrol:patrols) if (patrol.cop.model && !patrol.unit &&
+        world::visibleInArea(patrol.cop.area,world::area()) && !mp_game::drawScriptPose(patrol.actor(),light))
         pc_ped::render(Skin,patrol.cop,patrol.pose,light);
 }
 
@@ -173,6 +176,7 @@ void tick() {
 
 void Patrol::advance() {
     cop.aiming=false;
+    if (cop.frozen && cop.health) { cop.speed=0; motion(pc_ped::Idle); return; }
     if (unit) { combat.jetpack=false; cop.special=0; cop.jetFall=0; }
     else if (pc_ped::jetStep(cop,combat,Skin,pose)) {
         hold={};

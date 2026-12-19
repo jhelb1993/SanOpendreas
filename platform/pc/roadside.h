@@ -32,7 +32,7 @@ inline bool retire(world::Instance &in, int id, int limit, const col::Near &n, r
     float speed = hypotf(hit.vx, hit.vy);
     if (!speed)
         return false;
-    in.area = 1; // Retire just this exterior placement from subsequent gathers.
+    in.area = UINT16_MAX; // Retire just this exterior placement from subsequent gathers.
     auto &item = debris[debrisCount++];
     item = {&in,
             id,

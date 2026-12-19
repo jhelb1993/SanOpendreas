@@ -49,7 +49,7 @@ def stage(root, dest):
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists() or source.stat().st_mtime>target.stat().st_mtime:
                 shutil.copy2(source,target)
-    for name in ('text/american.gxt', 'models/fonts.txd', 'models/hud.txd', 'data/weapon.dat', 'data/water.dat', 'data/surfaud.dat', 'audio/CONFIG/PakFiles.dat',
+    for name in ('text/american.gxt', 'models/fonts.txd', 'data/fonts.dat', 'models/hud.txd', 'data/weapon.dat', 'data/water.dat', 'data/surfaud.dat', 'audio/CONFIG/PakFiles.dat',
                  'audio/CONFIG/BankLkup.dat', 'audio/CONFIG/EventVol.dat',
                  'audio/sfx/GENRL', 'audio/sfx/PAIN_A', 'audio/sfx/FEET', 'data/vehicles.ide', 'data/carcols.dat', 'data/handling.cfg', 'data/surface.dat', 'data/surfinfo.dat',
                  'data/popcycle.dat', 'data/peds.ide', 'data/animgrp.dat', 'data/pedgrp.dat', 'data/pedstats.dat',

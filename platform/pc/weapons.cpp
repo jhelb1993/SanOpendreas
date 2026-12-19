@@ -37,7 +37,7 @@ constexpr Gun guns[]={
     {25,1,10,40,14,54,"SHOTGUN","chromegun","shotgun.ifp","shotgun_fire",nullptr},
     {26,2,10,35,18,84,"SAWNOFF","sawnoff","colt45.ifp","colt45_fire","sawnoff_reload"},
     {27,7,15,40,20,88,"SPAS-12","shotgspa","buddy.ifp","buddy_fire","buddy_reload"},
-    {28,50,20,35,6,76,"UZI","micro_uzi","uzi.ifp","UZI_fire","UZI_reload"},
+    {28,50,20,35,6,76,"UZI","micro_uzi","colt45.ifp","colt45_fire","colt45_reload"},
     {29,30,25,45,6,76,"MP5","mp5lng","uzi.ifp","UZI_fire","UZI_reload"},
     {32,50,20,35,8,76,"TEC-9","tec9","colt45.ifp","colt45_fire","colt45_reload"},
     {30,30,30,70,7,90,"AK-47","ak47","rifle.ifp","RIFLE_fire","RIFLE_load"},
@@ -258,18 +258,17 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
             if (!s || s->health<=0 || (vehicleAim && s->car==pc_car::selected+1)) continue;
             for (int n=0;n<4;n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,i+1);
         }
-        if (depth) *depth=range;
-        return victim;
-    }
-    if (shooter!=1 && !pc_car::current().occupied) {
-        const auto& p=player::g;
-        for (int n=0;n<4;n++) sphere(p.x,p.y,p.z+.31f+.4f*n,.32f,1);
-    }
-    for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
-        if (h==shooter) continue;
-        auto* s=pc_ped::lookup(h);
-        if (!s || s->health<=0 || s->motion==pc_ped::Seated) continue;
-        for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,h);
+    } else {
+        if (shooter!=1 && !pc_car::current().occupied) {
+            const auto& p=player::g;
+            for (int n=0;n<4;n++) sphere(p.x,p.y,p.z+.31f+.4f*n,.32f,1);
+        }
+        for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
+            if (h==shooter) continue;
+            auto* s=pc_ped::lookup(h);
+            if (!s || s->health<=0 || s->motion==pc_ped::Seated) continue;
+            for (int n=0;n<(s->duck ? 2 : 4);n++) sphere(s->x,s->y,s->z+.31f+.4f*n,.32f,h);
+        }
     }
     for (int i=0;i<pc_car::Capacity;i++) {
         auto& c=pc_car::cars[i];
@@ -315,7 +314,7 @@ void fire(const Gun& g,float yaw,float pitch) {
         int h=trace(muzzle,yaw,pitch,g.range,&depth);
         float hit[]={muzzle[0]+depth*sinf(yaw)*cosf(pitch),
                      muzzle[1]+depth*cosf(yaw)*cosf(pitch),muzzle[2]-depth*sinf(pitch)};
-        mp_game::fire(h-1,g.type,muzzle,hit);
+        mp_game::fire(h-1,g.type,muzzle,hit,h<0 ? -h : 0);
         return;
     }
     // CWeapon::FireInstantHit pellet counts. Trace before applying damage
@@ -343,6 +342,9 @@ void fire(const Gun& g,float yaw,float pitch) {
         }
     }
 }
+}
+int cameraTrace(const float eye[3],float yaw,float pitch,float& depth,int ownCar) {
+    return trace(eye,yaw,pitch,depth,&depth,1,ownCar);
 }
 scm::Inventory* inventory(int h) {
     if (h==1) return &active.inv;
@@ -954,6 +956,11 @@ static void drawHand(const anim::Skeleton& rig,const s32* world,int i,int bone=2
         glPushMatrix();
         glMultMatrixd(m);
         if (bone==34 && i<Count) glRotatef(180,1,0,0);
+        // The flame DFF pipe is inclined relative to the wrist's +X axis.
+        if (i>=0 && i<Count && guns[i].type==37) {
+            glTranslatef(0,0,.065f);
+            glRotatef(30,0,1,0);
+        }
         if (i>=PropStart) {
             switch (props[i-PropStart].action) {
             case 2: // CTaskSimpleJetPack::RenderJetPack

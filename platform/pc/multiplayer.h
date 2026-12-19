@@ -2,11 +2,21 @@
 #include <stdint.h>
 #ifdef __cplusplus
 namespace pc_ped { struct State; }
-namespace scm { struct Animation; }
+namespace scm { union Param; struct Animation; }
 namespace anim { struct Skeleton; }
+namespace mp { class Session; struct MapIcon; }
 namespace mp_game {
+const mp::Session& radarSession();
+void streamError();
 void captureBones(const pc_ped::State* actor,const anim::Skeleton& rig,const int32_t* matrices,float lift);
 int capacity();
+void stepScripts(float dt);
+void stopScriptPose(int handle);
+bool drawScriptPose(int handle,const unsigned char* light);
+float gravityScale();
+bool ghostCars();
+unsigned constrain(float& x,float& y);
+void stuntStep();
 bool checkpoint(bool race,float& x,float& y);
 int occupant(int car,int seat);
 int carOf(int actor);
@@ -17,6 +27,8 @@ unsigned drunkLevel();
 bool widescreen();
 bool showClock();
 const char* serverInfo(bool name,int& port);
+void clickTextDraw(unsigned id);
+void networkEdit(bool attached,const scm::Param* args);
 int playerStat(unsigned id,bool ping);
 bool handleProp(bool fire,bool drop);
 bool drinking();
@@ -47,7 +59,7 @@ const pc_ped::State* actor(int index);
 int actorHandle(int index);
 void heavyImpact(int owner,int target,int weapon,int damage);
 void heavyCar(int slot,int damage,bool local);
-void fire(int index,int weapon,const float* origin,const float* hit);
+void fire(int index,int weapon,const float* origin,const float* hit,int car);
 }
 #endif
 #ifdef __cplusplus
@@ -66,6 +78,7 @@ int mp_fixed_view(pc_world_view *view,mp_camera *saved);
 int mp_connect_view(pc_world_view *view,mp_camera *saved);
 void mp_restore_view(pc_world_view *view,const mp_camera *saved);
 int mp_modal(void);
+int mp_object_editor(void);
 int mp_pointer(float x,float y,float width,float height,int clicks);
 int mp_dialog_input(void);
 int mp_password(void);

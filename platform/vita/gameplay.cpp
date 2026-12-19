@@ -11,6 +11,7 @@ extern "C" {
 #include <cstdio>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/ime_dialog.h>
+#include <psp2/touch.h>
 #include <psp2/sysmodule.h>
 #include <vitaGL.h>
 
@@ -196,6 +197,16 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         return;
     }
     mp_tick(now,&view);
+    static bool touching=false,sampling=false;
+    if (mp_object_editor() && !dialog) {
+        if (!sampling) sampling=sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT,SCE_TOUCH_SAMPLING_STATE_START)>=0;
+        SceTouchData touch{};
+        if (sceTouchPeek(SCE_TOUCH_PORT_FRONT,&touch,1)>0) {
+            if (!touching && touch.reportNum)
+                mp_pointer(touch.report[0].x*.5f,touch.report[0].y*.5f,Width,Height,1);
+            touching=touch.reportNum!=0;
+        }
+    } else touching=false;
     if (!dialog && mp_playing() && (pressed & SA_INPUT_SCREEN) && (held & SA_INPUT_NOSE_DOWN) &&
         (mp_scores_open() || !mp_modal())) {
         mp_scores(!mp_scores_open());
