@@ -1,3 +1,9 @@
+#include "game/server_collision.h"
+extern "C" {
+#include "tools/portable/server_col.h"
+#include "tools/portable/cluster.h"
+}
+
 // Shared desktop and handheld RenderWare loader. Never register server
 // names in the original world's archives or the global texture dictionary.
 namespace {
@@ -13,7 +19,7 @@ struct CustomAsset {
     const uint8_t* dictionary{};
     unsigned length{},pixels{};
 
-    bool load(int id,dff_model& mesh) {
+    bool load(int id,dff_model& mesh,worldcol_entry* collision=nullptr) {
         const auto& session=mp_game::modelSession();
         const auto& dl=session.downloads;
         int slot=dl.index(id);
@@ -24,6 +30,11 @@ struct CustomAsset {
             mem::Scratch tmp;
             auto* data=static_cast<uint8_t*>(tmp.alloc(m.size[0]));
             if (!session.readModel(m,0,data) || !dff_parse_server_model(data,m.size[0],&mesh,TriangleLimit,TriangleLimit*2)) return false;
+            if (collision) {
+                size_t size=0;
+                auto* chunk=dff_collision_chunk(data,m.size[0],&size);
+                if (chunk) worldcol_parse_server(chunk,size,collision);
+            }
         }
         if (!mesh.geometry_count || mesh.geometry_count>16 || (id>0 && mesh.geometry_count!=1)) return false;
         unsigned triangles=0,materials=0;
@@ -39,7 +50,7 @@ struct CustomAsset {
                     return false;
             }
             for (unsigned j=0;j<g.vertex_count*3;j++)
-                if (fabs(g.vertices[j])>4096) return false;
+                if (!(fabs(g.vertices[j])<=4096)) return false;
             if (id<0) continue;
             auto* skin=g.skin;
             if (!skin || !skin->num_bones || skin->num_bones>N || mesh.hanim_count!=skin->num_bones) return false;
@@ -49,6 +60,11 @@ struct CustomAsset {
                 if (!(skin->weights[j]>=0 && skin->weights[j]<=1) ||
                     (skin->weights[j] && skin->indices[j]>=skin->num_bones)) return false;
         }
+        return collision || loadDictionary(m);
+    }
+
+    bool loadDictionary(const mp::Downloads::Model& m) {
+        const auto& session=mp_game::modelSession();
         length=m.size[1];
         auto* bytes=static_cast<uint8_t*>(scratch.alloc(length));
         if (!session.readModel(m,1,bytes)) return false;
@@ -72,19 +88,63 @@ struct CustomAsset {
     }
 };
 
+static_assert(ObjectSlots<=col::ServerSlots);
+
+// Generate a reduced index list outside the draw call. Keep original UVs
+// and material assignments, even where coincident vertices have seams.
+void buildLod(const dff_geometry& g,cluster_result& lod) {
+    if (g.triangle_count<128 || g.triangle_count>8192 || g.vertex_count>12288) return;
+    mem::Scratch temp;
+    auto* vertices=static_cast<cluster_vertex*>(temp.alloc(sizeof(cluster_vertex)*g.vertex_count));
+    auto* faces=static_cast<cluster_face*>(temp.alloc(sizeof(cluster_face)*g.triangle_count));
+    if (!vertices || !faces) return;
+    for (unsigned i=0;i<g.vertex_count;i++) {
+        const auto* v=g.vertices+i*3;
+        vertices[i]={v[0],v[1],v[2]};
+    }
+    unsigned present=0;
+    for (unsigned i=0;i<g.triangle_count;i++) {
+        const auto* t=g.triangles+4*i;
+        faces[i]={t[0],t[1],t[2],t[3]};
+        present|=1u<<t[3];
+    }
+    if (!cluster_decimate(vertices,g.vertex_count,faces,g.triangle_count,g.triangle_count/2,&lod)) return;
+    unsigned retained=0;
+    for (size_t i=0;i<lod.count;i++) retained|=1u<<faces[lod.kept[i]].material;
+    if (!lod.representatives || retained!=present || lod.count<g.triangle_count/5)
+        cluster_free(&lod);
+}
+
 struct ServerObject {
     int id{};
     dff_model mesh{};
     GLuint textures[16]{};
+    worldcol_entry collision{};
+    int record=-1;
+    unsigned recordSlot{};
+    bool textured{};
+    unsigned nextLod{};
+    cluster_result lod[16]{};
     void clear() {
+        if (record>=0) col::bindServerModel(unsigned(recordSlot),nullptr,0);
+        free(collision.record);
+        for (auto& l:lod) cluster_free(&l);
         if (id) glDeleteTextures(16,textures);
         dff_free_model(&mesh);
         *this={};
     }
-    bool load(int model) {
+    bool geometry(int model,unsigned slot) {
         id=model;
         CustomAsset asset;
-        if (!asset.load(id,mesh)) return false;
+        if (!asset.load(id,mesh,&collision)) return false;
+        recordSlot=slot;
+        if (collision.record)
+            record=col::bindServerModel(slot,collision.record,collision.radius);
+        return true;
+    }
+    bool upload(const mp::Downloads::Model& model) {
+        CustomAsset asset;
+        if (!asset.loadDictionary(model)) return false;
         unsigned k=0;
         for (unsigned i=0;i<mesh.geometry_count;i++) {
             const auto& g=mesh.geometries[i];
@@ -113,37 +173,101 @@ void mp_game::clearObjects() {
     memset(rejected,0,sizeof rejected);
 }
 
-void mp_game::streamObjects(const mp_placement* list,int count,float x,float y,float z,int hour) {
-    serverHour=hour;
+static bool useLod(const ServerObject& o,unsigned i,float distance2) {
+    double threshold=fmax(42.0,6.0*o.mesh.geometries[i].sphere[3]);
+    return o.lod[i].count && distance2>threshold*threshold;
+}
+
+unsigned mp_game::customTriangles(int id,float distance) {
+    unsigned count=0;
+    for (const auto& o:serverObjects) if (o.id==id && o.textured)
+        for (unsigned i=0;i<o.mesh.geometry_count;i++)
+            count+=useLod(o,i,distance*distance) ? o.lod[i].count : o.mesh.geometries[i].triangle_count;
+    return count;
+}
+
+static bool inHours(const mp::Downloads::Model& m);
+
+int mp_game::customCollision(int id) {
     const auto& dl=modelSession().downloads;
-    ServerObject* available=nullptr;
-    bool pinned[ObjectSlots]{};
-    float best=1e30f;
-    int wanted=-1;
+    int key=dl.index(id);
+    if (key<0 || !inHours(dl.models[key])) return HiddenModel;
+    for (const auto& o:serverObjects) if (o.id==id) return o.record;
+    return -1;
+}
+
+static float focusX,focusY,focusZ;
+static bool inHours(const mp::Downloads::Model& m) {
+    return m.on==m.off || (m.on<m.off ? serverHour>=m.on && serverHour<m.off :
+                                         serverHour>=m.on || serverHour<m.off);
+}
+
+bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,float z,int hour) {
+    const bool timeChanged=serverHour!=hour;
+    serverHour=hour;
+    focusX=x; focusY=y; focusZ=z;
+    const auto& dl=modelSession().downloads;
+    // Rank distinct models, with a small eviction margin for resident ones.
+    // A full pool of distant visible props must not starve nearby collision.
+    struct Candidate { int key,slot; float score; } wanted[ObjectSlots]{};
+    unsigned n=0;
     for (int i=0;i<count;i++) {
         const auto& p=list[i];
         if (!p.custom) continue;
         float dx=p.matrix[12]-x,dy=-p.matrix[14]-y,dz=p.matrix[13]-z;
         float d=dx*dx+dy*dy+dz*dz;
-        if (d>p.distance*p.distance) continue;
+        float range=fmaxf(48,p.distance+12);
+        if (d>range*range) continue;
         int k=dl.index(p.custom);
-        if (k<0 || rejected[k] || dl.models[k].ready!=3) continue;
-        unsigned j=0;
-        while (j<ObjectSlots && serverObjects[j].id!=p.custom) ++j;
-        if (j<ObjectSlots) pinned[j]=true;
-        else if (d<best) { best=d; wanted=k; }
+        if (k<0 || rejected[k] || dl.models[k].ready!=3 || !inHours(dl.models[k])) continue;
+        int slot=-1;
+        for (unsigned j=0;j<ObjectSlots;j++) if (serverObjects[j].id==p.custom) { slot=int(j); break; }
+        if (slot>=0) d*=.81f;
+        unsigned pos=0;
+        while (pos<n && wanted[pos].key!=k) ++pos;
+        if (pos<n && wanted[pos].score<=d) continue;
+        if (pos==ObjectSlots) {
+            if (wanted[n-1].score<=d) continue;
+            --pos;
+        } else if (pos==n) ++n;
+        while (pos && d<wanted[pos-1].score) { wanted[pos]=wanted[pos-1]; --pos; }
+        wanted[pos]={k,slot,d};
     }
-    if (wanted<0) return;
-    for (unsigned i=0;i<ObjectSlots;i++) if (!pinned[i]) {
-        available=&serverObjects[i];
-        if (!available->id) break;
+    bool pinned[ObjectSlots]{};
+    for (unsigned i=0;i<n;i++) if (wanted[i].slot>=0) pinned[wanted[i].slot]=true;
+    // Split DFF/COL parsing, TXD upload and LOD generation across ticks.
+    for (unsigned i=0;i<n;i++) {
+        const auto& w=wanted[i];
+        if (w.slot>=0) {
+            auto& o=serverObjects[w.slot];
+            if (o.textured) continue;
+            if (o.upload(dl.models[w.key])) { o.textured=true; return timeChanged; }
+            rejected[w.key]=true;
+            o.clear();
+            return true;
+        }
+        unsigned victim=0;
+        for (unsigned j=0;j<ObjectSlots;j++) if (!pinned[j]) {
+            victim=j;
+            if (!serverObjects[j].id) break;
+        }
+        auto& o=serverObjects[victim];
+        o.clear();
+        if (!o.geometry(dl.models[w.key].id,victim)) {
+            o.clear();
+            rejected[w.key]=true;
+        }
+        return true;
     }
-    if (!available) return;
-    available->clear();
-    if (!available->load(dl.models[wanted].id)) {
-        available->clear();
-        rejected[wanted]=true;
+    for (unsigned i=0;i<n;i++) {
+        auto& o=serverObjects[wanted[i].slot];
+        if (o.nextLod<o.mesh.geometry_count) {
+            unsigned j=o.nextLod++;
+            buildLod(o.mesh.geometries[j],o.lod[j]);
+            break;
+        }
     }
+    return timeChanged;
 }
 
 int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
@@ -153,9 +277,9 @@ int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
     int index=dl.index(p->custom);
     if (index<0) return 1;
     const auto& m=dl.models[index];
-    if (m.on!=m.off && (m.on<m.off ? serverHour<m.on || serverHour>=m.off :
-                                     serverHour<m.on && serverHour>=m.off)) return 1;
-    for (const auto& o:serverObjects) if (o.id==p->custom) {
+    if (!inHours(m)) return 1;
+    float dx=p->matrix[12]-focusX,dy=-p->matrix[14]-focusY,dz=p->matrix[13]-focusZ;
+    for (const auto& o:serverObjects) if (o.id==p->custom && o.textured) {
         glPushMatrix();
 #ifdef __3DS__
         double transform[16];
@@ -167,6 +291,8 @@ int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
         unsigned k=0;
         for (unsigned i=0;i<o.mesh.geometry_count;i++) {
             const auto& g=o.mesh.geometries[i];
+            const auto& lod=o.lod[i];
+            bool far=useLod(o,i,dx*dx+dy*dy+dz*dz);
             for (unsigned j=0;j<g.material_count;j++,k++) {
                 const auto* mat=p->materials[k];
                 GLuint tex=mat && mat->kind==2 ? mp_text_texture(mat) : o.textures[k];
@@ -176,13 +302,16 @@ int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
                 auto c=mp_tint(mat,g.materials[j].rgba,rgba);
                 glColor4ub(c[0]*light[0]/255,c[1]*light[1]/255,c[2]*light[2]/255,c[3]);
                 glBegin(GL_TRIANGLES);
-                for (unsigned t=0;t<g.triangle_count;t++) {
-                    const auto* tri=g.triangles+t*4;
+                for (unsigned t=0;t<(far ? lod.count : g.triangle_count);t++) {
+                    const auto* tri=g.triangles+4*(far ? lod.kept[t] : t);
                     if (tri[3]!=j) continue;
                     for (int v=0;v<3;v++) {
                         auto pos=g.vertices+3*tri[v];
                         if (tex && g.uvs) glTexCoord2f(g.uvs[2*tri[v]],g.uvs[2*tri[v]+1]);
-                        glVertex3f(pos[0],pos[2],-pos[1]);
+                        if (far) {
+                            auto& r=lod.representatives[tri[v]];
+                            glVertex3f(r.x,r.z,-r.y);
+                        } else glVertex3f(pos[0],pos[2],-pos[1]);
                     }
                 }
                 glEnd();

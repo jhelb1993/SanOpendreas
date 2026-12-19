@@ -1727,6 +1727,11 @@ bool resolvePose(int i,int depth=0) {
     visited[i]=2;
     return true;
 }
+int sceneCollision(const mp::Scene::Object& o) {
+    int index=o.custom ? mp_game::customCollision(o.custom) : -1;
+    if (index==mp_game::HiddenModel) return -1;
+    return index>=0 ? index : mp_game::collisionModel(o.model);
+}
 void rebuildScene() {
     auto& scene=game().scene;
     objectCount=solidCount=0;
@@ -1758,7 +1763,7 @@ void rebuildScene() {
         }
         m[12]=pose.pos[0]; m[13]=pose.pos[2]; m[14]=-pose.pos[1]; m[15]=1;
         if (carried[indexObject]) continue;
-        int index=mp_game::collisionModel(o.model);
+        int index=sceneCollision(o);
         if (index<0) continue;
         solidSlots[solidCount]=indexObject+1;
         noCamera[solidCount]=o.noCamera;
@@ -2670,7 +2675,7 @@ static void reportCameraTarget(pc_world_view* view) {
     for (int i=0;i<mp::Scene::Capacity;i++) {
         const auto& o=g.scene.objects[i];
         if (visited[i]!=2 || unsigned(o.id)>=65535 || o.id==g.preview.object) continue;
-        int index=mp_game::collisionModel(o.model);
+        int index=sceneCollision(o);
         if (index<0) continue;
         auto* model=col::residentModel(index);
         if (!model) continue;
@@ -2758,8 +2763,10 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     unsigned revision=game().dialogRevision;
     unsigned gameRevision=game().gameRevision;
     unsigned manifest=game().downloads.revision;
+    const auto dlWorld=game().downloads.world;
     game().service(now,browser.password);
-    if (manifest!=game().downloads.revision) {
+    if (manifest!=game().downloads.revision || dlWorld!=game().downloads.world) {
+        game().scene.dirty=true;
         mp_game::clearObjects();
         pc_ped::clearSkins();
     }
@@ -2945,7 +2952,10 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     if (g.downloads.total) {
         int count;
         auto* places=mp_placements(&count);
-        mp_game::streamObjects(places,count,view->x,view->y,view->z,view->clock.hour);
+        if (mp_game::streamObjects(places,count,player::g.x,player::g.y,player::g.z,view->clock.hour)) {
+            g.scene.dirty=true;
+            rebuildScene();
+        }
     }
     if (!g.dead()) {
         pc_car::followDeck();

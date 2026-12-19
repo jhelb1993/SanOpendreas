@@ -676,6 +676,52 @@ struct VehicleHost final : scm::Host {
     }
     bool charSwimming(int h) override { return h==1 && player::isSwimming(); }
     int swimState(int h) override { return h==1 ? player::swimState() : 0; }
+    // 06BD shares the DS host's five category flags. Online scene slots
+    // belong to the object mask, including those with server-provided COL.
+    bool clearSight(const float* a,const float* b,int mask) override {
+        using S=scm::Sight;
+        float d[3],length2=0;
+        for (int k=0;k<3;k++) {
+            if (!(fabsf(a[k])<=16000 && fabsf(b[k])<=16000)) return false;
+            d[k]=b[k]-a[k];
+            length2+=d[k]*d[k];
+        }
+        col::Hit hit;
+        if ((mask&(S::Buildings|S::Objects)) &&
+            col::castSegment(a,b,hit,mask&S::Buildings,mask&S::Objects)) return false;
+        auto sphere=[&](float x,float y,float z,float r) {
+            x-=a[0]; y-=a[1]; z-=a[2];
+            float dot=x*d[0]+y*d[1]+z*d[2];
+            float t=dot<=0 ? 0 : dot>=length2 ? 1 : dot/length2;
+            x-=t*d[0]; y-=t*d[1]; z-=t*d[2];
+            return x*x+y*y+z*z<=r*r;
+        };
+        if (mask&S::Cars) for (auto& c:cars) {
+            if (!c.exists || c.noCollision) continue;
+            auto& body=modelFor(c.type).body;
+            float co=cosf(c.heading),si=sinf(c.heading);
+            for (unsigned j=0;j<body.count;j++) {
+                const auto& v=body.spheres[j];
+                if (sphere(c.x+co*v.x-si*v.y,c.y+si*v.x+co*v.y,c.z+v.z,v.r)) return false;
+            }
+        }
+        if (mask&S::Chars) {
+            auto body=[&](const auto& p,bool duck) {
+                return sphere(p.x,p.y,p.z+.4f,.43f) || (p.health>0 &&
+                    (sphere(p.x,p.y,p.z+.95f,.43f) || (!duck && sphere(p.x,p.y,p.z+1.5f,.35f))));
+            };
+            if (body(player::g,ducking(1))) return false;
+            const bool online=mp_playing();
+            const int count=online ? mp_game::capacity() : pc_police::Officer+pc_police::Capacity-2;
+            for (int i=0;i<count;i++) {
+                auto* p=online ? mp_game::actor(i) : pc_ped::lookup(i+2);
+                if (p && body(*p,p->duck)) return false;
+            }
+        }
+        if (mask&S::Particles) for (const auto& s:pc_scm::runtime().effects.slots)
+            if (s.area==world::area() && (s.playing || s.remaining) && sphere(s.x,s.y,s.z,.5f)) return false;
+        return true;
+    }
     float getGroundZ(float x,float y,float z) override {
         float floor;
         return pc_scm::groundZ(x,y,z,floor) ? floor : z;

@@ -177,7 +177,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 176 | SetActorPosForPlayer | Yes | - | Handled |  |
 | 177 | OnPlayerDamageActor | - | Yes | Handled |  |
 | 178 | SetActorHealthForPlayer | Yes | - | Handled |  |
-| 179 | ModelRequest | Yes | - | Handled | Up to 512 entries. Stream verified skins and objects with base model fallback. Collision uses base COL. |
+| 179 | ModelRequest | Yes | - | Handled | Up to 512 entries. Stream verified skins and objects with base model fallback. Stream embedded COL2–COL4 with base fallback and generate distance LODs. |
 | 181 | RequestDFF | - | Yes | Handled | DFF CRC32. |
 | 182 | RequestTXD | - | Yes | Handled | TXD CRC32. |
 | 183 | ModelUrl | Yes | - | Handled | HTTP on the selected IP and game port or 7777. No CDN or redirects. |

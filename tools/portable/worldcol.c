@@ -159,7 +159,7 @@ int worldcol_pack(const worldcol_model *m, uint8_t **output, size_t *length,
             input.c >= m->vertex_count) continue;
         const int16_t *a = vertices[input.a].xyz, *b = vertices[input.c].xyz;
         const int16_t *c = vertices[input.b].xyz;
-        int32_t u[3], v[3], normal[3];
+        int64_t u[3], v[3], normal[3];
         for (unsigned j = 0; j < 3; ++j) {
             u[j] = (int32_t)b[j] - a[j];
             v[j] = (int32_t)c[j] - a[j];

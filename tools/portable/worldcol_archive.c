@@ -1,4 +1,5 @@
-#include "worldcol.h"
+#include "server_col.h"
+#include <math.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,7 @@ static int legacy(const uint8_t *data, size_t end, size_t *cursor,
 }
 
 static int load_model(const uint8_t *source, size_t length, size_t base, size_t end,
-                      worldcol_entry *entry) {
+                      worldcol_entry *entry, int limited) {
     if (end > length || end < base + 72) return 0;
     int version = source[base + 3] == 'L' ? 1 :
                   source[base + 3] >= '2' && source[base + 3] <= '4' ?
@@ -66,6 +67,13 @@ static int load_model(const uint8_t *source, size_t length, size_t base, size_t 
         ns = u16(source + base + 72);
         nb = u16(source + base + 74);
         nf = u16(source + base + 76);
+        if (limited) {
+            uint32_t min_offset = version == 2 ? 104 : version == 3 ? 116 : 120;
+            if ((ns && u32(source + base + 84) < min_offset) ||
+                (nb && u32(source + base + 88) < min_offset) ||
+                (nf && (u32(source + base + 96) < min_offset ||
+                        u32(source + base + 100) < min_offset))) return 0;
+        }
         uint64_t rel = (uint64_t)base + 4;
         if (!section(source, end, rel + u32(source + base + 84), ns, 20, &spheres) ||
             !section(source, end, rel + u32(source + base + 88), nb, 28, &boxes) ||
@@ -78,6 +86,18 @@ static int load_model(const uint8_t *source, size_t length, size_t base, size_t 
             }
         if (!section(source, end, rel + u32(source + base + 96), nv, 6, &verts))
             return 0;
+    }
+    if (limited && (nv > 16384 || nf > 8192 || ns > 256 || nb > 256)) return 0;
+    if (limited) {
+        for (uint32_t i=0; i<ns; ++i) {
+            const uint8_t *p=spheres+i*20;
+            for (unsigned j=0; j<4; ++j)
+                if (!(fabsf(f32(p+4*j))<256)) return 0;
+            if (f32(p+12)<=0) return 0;
+        }
+        for (uint32_t i=0; i<nb; ++i)
+            for (unsigned j=0; j<6; ++j)
+                if (!(fabsf(f32(boxes+i*28+4*j))<256)) return 0;
     }
     worldcol_vec3 *points = nv ? malloc((size_t)nv * sizeof *points) : NULL;
     worldcol_face *triangles = nf ? malloc((size_t)nf * sizeof *triangles) : NULL;
@@ -127,6 +147,16 @@ static int load_model(const uint8_t *source, size_t length, size_t base, size_t 
     return ok;
 }
 
+// A DFF plugin contains one record. Do not scan arbitrary bytes for archives.
+int worldcol_parse_server(const uint8_t *source, size_t length, worldcol_entry *out) {
+    if (!source || !out || length < 108 || memcmp(source,"COL",3) ||
+        source[3]<'2' || source[3]>'4') return 0;
+    size_t size=u32(source+4);
+    if (size>length-8 || size>512*1024 || size<100) return 0;
+    memset(out,0,sizeof *out);
+    return load_model(source,length,0,size+8,out,1) && out->record;
+}
+
 void worldcol_free_archive(worldcol_entry *entries, size_t count) {
     for (size_t i = 0; i < count; ++i) free(entries[i].record);
     free(entries);
@@ -170,7 +200,7 @@ int worldcol_parse_archive(const uint8_t *source, size_t length,
             capacity = next_capacity;
         }
         memset(&result[used], 0, sizeof result[used]);
-        if (!load_model(source, length, offset, offset + 8 + size, &result[used])) {
+        if (!load_model(source, length, offset, offset + 8 + size, &result[used], 0)) {
             ok = 0;
             break;
         }

@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 238 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Done | 239 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
 | Partial | 75 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1307 | 712 | Platform support has not been reviewed. |
+| Unverified | 1306 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -1059,7 +1059,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`053E`](src/game/scm_vm.cpp#L8664) | `GET_RANDOM_CAR_OF_TYPE_IN_AREA_NO_SAVE` | Unverified | Partial |
 | [`0606`](src/game/scm_vm.cpp#L6814) | `LOAD_PATH_NODES_IN_AREA` | Unverified | Partial |
 | [`06BC`](src/game/scm_vm.cpp#L5940) | `FIRE_SINGLE_BULLET` | Unverified | Partial |
-| [`06BD`](src/game/scm_vm.cpp#L9163) | `IS_LINE_OF_SIGHT_CLEAR` | Unverified | Partial |
+| [`06BD`](src/game/scm_vm.cpp#L9163) | `IS_LINE_OF_SIGHT_CLEAR` | Done | Partial |
 | [`06F8`](src/game/scm_vm.cpp#L8545) | `GET_NTH_CLOSEST_CAR_NODE_WITH_HEADING` | Unverified | Partial |
 | [`0702`](src/game/scm_vm.cpp#L6815) | `GET_PERCENTAGE_TAGGED_IN_AREA` | Unverified | Partial |
 | [`0703`](src/game/scm_vm.cpp#L6816) | `SET_TAG_STATUS_IN_AREA` | Unverified | Partial |

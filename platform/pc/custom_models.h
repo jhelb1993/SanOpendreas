@@ -4,7 +4,10 @@
 
 namespace mp_game {
 const mp::Session& modelSession();
-void streamObjects(const mp_placement*,int,float,float,float,int);
+constexpr int HiddenModel=-2; // -1 selects the base collision instead.
+int customCollision(int id);
+unsigned customTriangles(int id,float distance);
+bool streamObjects(const mp_placement*,int,float,float,float,int);
 void clearObjects();
 inline unsigned baseSkin(unsigned id) {
     if (id<312) return id;

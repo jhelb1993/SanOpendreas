@@ -42,7 +42,7 @@ extern "C" {
 #include "platform/pc/population.h"
 #include "game/collision.h"
 #include "game/world.h"
-#include "platform/pc/online_world.h"
+#include "platform/pc/custom_models.h"
 #include "game/player.h"
 #include "game/waterlevel.h"
 #include <GL/gl.h>
@@ -3862,11 +3862,55 @@ static void driveTest() {
         }
         if (auto fixture=getenv("PC_TEST_DL_FIXTURE")) {
             const auto& session=mp_game::radarSession();
-            assert(session.spawn.skin==20001 && session.downloads.total==2);
-            assert((pc_ped::cachedSkin(20001)>=pc_ped::Models)==!strcmp(fixture,"valid"));
+            assert(session.spawn.skin==20001 && session.downloads.total==3);
+            // Object creation order and delivery relative to spawn can vary.
+            for (int i=0;i<20;i++) {
+                SDL_Delay(10);
+                mp_tick(t+=10,&view);
+            }
+            assert((pc_ped::cachedSkin(20001)>=pc_ped::Models)==(strcmp(fixture,"broken")!=0));
             int count=0;
             auto* objects=mp_placements(&count);
-            assert(count && objects[0].custom==-1000 && objects[0].model==1337);
+            bool found=false;
+            for (int i=0;i<count;i++)
+                found|=objects[i].custom==-1000 && objects[i].model==1337;
+            assert(found);
+            if (!strcmp(fixture,"valid")) {
+                col::update(player::g.x,player::g.y,player::g.z);
+                col::Hit h{};
+                assert(col::groundAt(2496,-1663.5f,16,14,h) && h.onlineSlot && h.surface==9);
+                assert(fabsf(h.z-14.55f)<.02f);
+                float floor=0;
+                assert(pc_scm::groundZ(2496,-1663.5f,16,floor) && fabsf(floor-h.z)<.02f);
+                auto& vm=pc_scm::runtime();
+                static uint8_t bytes[256]{};
+                assert(vm.openBuffer(bytes,sizeof bytes,128));
+                auto clear=[&](int mask) {
+                    int n=0;
+                    bytes[n++]=0xbd; bytes[n++]=6;
+                    for (float f:{2496.f,-1663.5f,16.f,2496.f,-1663.5f,14.f}) {
+                        bytes[n++]=scm::PARAM_FLOAT;
+                        memcpy(bytes+n,&f,4); n+=4;
+                    }
+                    for (int i=0;i<5;i++) {
+                        bytes[n++]=scm::PARAM_INT16; bytes[n++]=(mask>>i)&1; bytes[n++]=0;
+                    }
+                    bytes[n++]=0x4e; bytes[n++]=0;
+                    int tid=vm.startThread(0,0,"SIGHT");
+                    assert(tid>=0);
+                    vm.update(0);
+                    assert(!vm.thread(tid)->faulted);
+                    return vm.thread(tid)->condResult;
+                };
+                assert(!clear(scm::Sight::Objects) && clear(scm::Sight::Buildings));
+                unsigned near=mp_game::customTriangles(-1001,10);
+                unsigned far=mp_game::customTriangles(-1001,60);
+                fprintf(stderr,"Custom COL ground %.2f, SCM 06BD OK, LOD %u -> %u triangles\n",floor,near,far);
+                assert(far && far<near);
+            } else {
+                assert(mp_game::customCollision(-1000)==-1);
+                assert((mp_game::customTriangles(-1000,10)>0)==!strcmp(fixture,"badcol"));
+            }
         }
         capture("joined");
         if (!getenv("PC_TEST_MP_AVATARS")) while (!pc_hud_step(&view)) {}

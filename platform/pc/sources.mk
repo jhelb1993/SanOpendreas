@@ -15,6 +15,6 @@ SDL_AUDIO := src/audio/aeaudio.cpp src/audio/aesoundmanager.cpp src/audio/aetwin
     src/audio/aevehicleaudio.cpp src/audio/aepedaudio.cpp src/audio/aeweatheraudio.cpp
 SDL_CPP := platform/pc/atmosphere.cpp platform/pc/frontend.cpp platform/pc/weapons.cpp platform/pc/heavy.cpp src/audio/aeweaponaudio.cpp $(SHARED_CPP) $(SDL_AUDIO) platform/pc/audio.cpp platform/pc/audio_stream.cpp platform/pc/audio_banks.cpp src/game/skidmarks.cpp platform/pc/tyre_effects.cpp platform/pc/car_model.cpp platform/pc/scm_vehicle.cpp platform/pc/car.cpp platform/pc/traffic.cpp platform/pc/police.cpp platform/pc/pedestrians.cpp platform/pc/population.cpp platform/pc/hud.cpp src/game/scm_vm.cpp \
 	src/game/collision.cpp platform/pc/collision_source.cpp platform/pc/actor.cpp platform/pc/walk.cpp
-SDL_C := tools/portable/mpeg_video.c $(COMMON) tools/portable/pedpack.c tools/portable/pedscm.c tools/portable/pedpath.c tools/portable/pedparse.c platform/pc/assets/lowend.c tools/portable/worldcol.c tools/portable/worldcol_archive.c
+SDL_C := tools/portable/mpeg_video.c $(COMMON) tools/portable/pedpack.c tools/portable/pedscm.c tools/portable/pedpath.c tools/portable/pedparse.c platform/pc/assets/lowend.c tools/portable/worldcol.c tools/portable/worldcol_archive.c tools/portable/cluster.c
 
 SDL_CPP += platform/pc/directory.cpp src/multiplayer/session.cpp src/multiplayer/client.cpp platform/pc/multiplayer.cpp platform/pc/preview.cpp

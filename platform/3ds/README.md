@@ -114,7 +114,9 @@ in its details before joining. Switching servers resets this option.
 The client accepts HTTP from the server IP on its game port or 7777 and
 caches files in `sdmc:/3ds/sanopendreas/dl`. Rendering supports standard PC DFF/TXD
 files up to 2 MiB each. Unsupported meshes and textures fall back to
-base models. Objects use the base model for collision.
+base models. Nearby objects use embedded COL2–COL4 collision when available
+and base collision otherwise. Eligible meshes switch to a reduced triangle
+list at a distance. Collision stays at full detail.
 
 The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
 Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.

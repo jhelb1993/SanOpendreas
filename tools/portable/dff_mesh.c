@@ -1,4 +1,5 @@
 #include "dff_mesh.h"
+#include "server_col.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -294,18 +295,23 @@ void dff_free_model(dff_model *model) {
     memset(model, 0, sizeof *model);
 }
 
-// CClumpModelInfo collision plugin. COL2/3 sphere offsets are relative
-// to the size field, and each record ends with four surface bytes.
-int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
-    if (!body) return 0;
-    memset(body,0,sizeof *body);
+const uint8_t *dff_collision_chunk(const uint8_t *data, size_t length, size_t *size) {
     chunk clump, extension, col;
     if (!data || !first(data, 0, length, 0x10, &clump) ||
         !first(data, clump.start, clump.end, 3, &extension) ||
         !first(data, extension.start, extension.end, 0x253f2fa, &col)) return 0;
-    const uint8_t *p = data + col.start;
-    size_t size = col.end - col.start;
-    if (size < 108 || (memcmp(p,"COL3",4) && memcmp(p,"COL2",4)) ||
+    *size = col.end - col.start;
+    return data + col.start;
+}
+
+// CClumpModelInfo collision plugin. COL2/3 sphere offsets are relative
+// to the size field, and each record ends with four surface bytes.
+int dff_parse_body(const uint8_t *data, size_t length, dff_body *body) {
+    if (!data || !body) return 0;
+    memset(body,0,sizeof *body);
+    size_t size;
+    const uint8_t *p = dff_collision_chunk(data,length,&size);
+    if (!p || size < 108 || (memcmp(p,"COL3",4) && memcmp(p,"COL2",4)) ||
         read32(p+4) > size-8 || read32(p+4) < 100) return 0;
     size = read32(p+4) + 8;
     // COL2/3 bounding sphere is valid even for triangle-only models.

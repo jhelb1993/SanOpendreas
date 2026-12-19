@@ -1532,7 +1532,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   A separate pool streams one nearby object model per tick and honours
   time windows. The pool holds 24 models on desktop, 8 on Vita and 4
   on 3DS. File limits for rendering are 16, 4 and 2 MiB respectively.
-  Base meshes cover failed loads and base COL still drives collision.
+  Rank distinct models by distance with a retention margin for resident
+  objects. Each tick handles one DFF with its embedded COL, one TXD upload
+  or one geometry reduction. For eligible meshes the renderer selects the
+  reduced index list beyond 42 m or six bounding radii, whichever is larger.
+  Base meshes cover failed loads. Embedded COL2–COL4 records up to 512 KiB
+  use the shared world collision packer. Missing or invalid COL falls back
+  to the base collision. Server slots borrow records outside the world LRU
+  and discard near references before eviction. Time windows and virtual
+  worlds also control collision. The SDL host checks buildings and online
+  objects separately for SCM 06BD, plus vehicle, character and effect
+  volumes. Ground queries use the same full-detail records at either LOD.
   `python3 tools/tests/mp_custom_models.py ~/OmpServer` exercises valid
   and malformed files on Linux using a temporary loopback server on
   port 18317 and local GTA data. Build the Linux pc_walk_test first.

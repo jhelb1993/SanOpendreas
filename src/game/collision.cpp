@@ -1,6 +1,9 @@
 #include "game/contact_log.h"
 #include "game/road_props.h"
 #include "game/collision.h"
+#ifndef ARM9
+#include "game/server_collision.h"
+#endif
 
 #include <math.h>
 #include <string.h>
@@ -345,9 +348,14 @@ static bool segmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool
 	auto test = [&](const Near& n) {
 #ifndef ARM9
 		if (camera && n.noCamera) return;
+        const bool online=n.onlineSlot!=0;
+#else
+        constexpr bool online=false;
 #endif
-		// The cached near list can outlive a script collision change.
-		if (n.object ? (!objects || n.object==ignoredObject || !scm_host::objectSolid(n.object)) : !buildings) return;
+        // The cached near list can outlive a script collision change.
+        if (online) {
+            if (!objects) return;
+        } else if (n.object ? (!objects || n.object==ignoredObject || !scm_host::objectSolid(n.object)) : !buildings) return;
 		int32_t O[3], E[3];
 #ifdef ARM9
 		colLocalPair(&n, wa, O, wb, E);
@@ -993,6 +1001,25 @@ void resetScene() {
 	s_stats.missing = 1;
 }
 
+#ifndef ARM9
+int bindServerModel(unsigned slot,void* record,uint16_t radius) {
+    if (!s_index || slot>=ServerSlots || s_numModels<int(ServerSlots)) return -1;
+    const int id=s_numModels-int(ServerSlots)+int(slot);
+    if (s_refs[id].data) {
+        // A streaming tick can replace an object before the next gather.
+        // Drop borrowed pointers before the old allocation is released.
+        s_numSub=-1;
+        for (int i=0;i<s_numNear;)
+            if (s_near[i].model==id) s_near[i]=s_near[--s_numNear];
+            else ++i;
+    }
+    s_refs[id]={static_cast<Model*>(record),s_frame};
+    s_index[id]={record ? 1u : 0u,0,radius,UINT16_MAX};
+    invalidateObjects();
+    return record ? id : -1;
+}
+#endif
+
 void resetForNewGame() {
 	while (s_resident != UINT16_MAX) {
 		const uint16_t i = s_resident;
@@ -1028,8 +1055,13 @@ bool initIndex() {
 		logging::message("\x1b[33mcol: no collision data\x1b[39m");
 		return true;
 	}
-	s_index = (ModelIndex*)mem::alloc(sizeof(ModelIndex) * nm, mem::TAG_COL);
-	s_refs = (Ref*)mem::zalloc(sizeof(Ref) * nm, mem::TAG_COL);
+	int slots=nm;
+#ifndef ARM9
+    if (nm>int(UINT16_MAX-ServerSlots)) return false;
+    slots+=ServerSlots;
+#endif
+	s_index = (ModelIndex*)mem::alloc(sizeof(ModelIndex) * slots, mem::TAG_COL);
+	s_refs = (Ref*)mem::zalloc(sizeof(Ref) * slots, mem::TAG_COL);
 	if (!s_index || !s_refs || !collision_source::index(s_index, nm)) {
 		logging::message("\x1b[31mcol: index %s failed\x1b[39m", !s_index || !s_refs ? "allocation" : "read");
 		mem::free(s_index);
@@ -1038,7 +1070,10 @@ bool initIndex() {
 		s_refs = nullptr;
 		return true;
 	}
-	s_numModels = nm;
+#ifndef ARM9
+    memset(s_index+nm,0,sizeof(ModelIndex)*ServerSlots);
+#endif
+	s_numModels = slots;
 	return true;
 }
 

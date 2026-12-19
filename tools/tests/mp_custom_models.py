@@ -14,7 +14,27 @@ port = 18317
 host = "127.0.0.1"
 
 
-def run(root, broken):
+def add_collision(path, malformed):
+    # Give the cone a distinctive top at local Z=1.75. Only the temporary
+    # server fixture changes, and its base model remains a stock bin.
+    mesh = bytearray(path.read_bytes())
+    _, length, version = struct.unpack_from("<III", mesh)
+    end = length + 12
+    assert struct.unpack_from("<II", mesh, end - 12) == (3, 0)
+    col = bytearray(120)
+    col[:4] = b"COL3"
+    struct.pack_into("<H", col, 74, 1)
+    struct.pack_into("<I", col, 88, 0 if malformed else len(col) - 4)
+    col.extend(struct.pack("<6f4B", -.3, -.3, 0, .3, .3, 1.75, 9, 0, 0, 0))
+    struct.pack_into("<I", col, 4, len(col) - 8)
+    plugin = struct.pack("<III", 0x253F2FA, len(col), version) + col
+    struct.pack_into("<I", mesh, 4, length + len(plugin))
+    struct.pack_into("<I", mesh, end - 8, len(plugin))
+    path.write_bytes(mesh[:end] + plugin)
+
+
+def run(root, fixture):
+    broken = fixture == "broken"
     models = root / "models"
     for sub in ("models", "gamemodes", "filterscripts", "scriptfiles", "sanopendreas"):
         (root / sub).mkdir(parents=True)
@@ -36,16 +56,19 @@ def run(root, broken):
                 (models / name).write_bytes(archive.read(blocks * 2048))
                 names.remove(name)
     assert not names, names
+    add_collision(models / "trafficcone.dff", fixture == "badcol")
     if broken:
         (models / "swat.dff").write_bytes(b"bad mesh")
         (models / "dyncones.txd").write_bytes(b"bad texture")
     (models / "artconfig.txt").write_text(
         'AddCharModel(7, 20001, "swat.dff", "swat.txd");\n'
-        'AddSimpleModel(-1, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n')
+        'AddSimpleModel(-1, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n'
+        'AddSimpleModel(-1, 1337, -1001, "swat.dff", "swat.txd");\n')
     (root / "gamemodes/test.pwn").write_text('''#include <open.mp>
 main() {}
 public OnGameModeInit() {
     CreateObject(-1000,2496.0,-1663.5,12.8,0.0,0.0,0.0);
+    CreateObject(-1001,2495.0,-1724.0,12.8,0.0,0.0,0.0);
     AddPlayerClass(20001,2495.0,-1663.5,13.25,0.0);
     return 1;
 }
@@ -63,7 +86,7 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
             assert proc.poll() is None
             env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root), SDL_VIDEODRIVER="offscreen",
                        SDL_AUDIODRIVER="dummy", PC_TEST_DRIVE="1", PC_TEST_FRONTEND="1", PC_TEST_JOIN="1",
-                       PC_TEST_MP_DL="1", PC_TEST_DL_FIXTURE="broken" if broken else "valid")
+                       PC_TEST_MP_DL="1", PC_TEST_DL_FIXTURE=fixture)
             subprocess.run(["build/linux/pc_walk_test", "game", root / "view"], env=env, check=True, timeout=90)
         finally:
             proc.terminate()
@@ -85,6 +108,6 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    for broken in (False, True):
-        run(Path(tmp) / str(broken), broken)
-print("0.3.DL skin, textured object and malformed-file fallback OK")
+    for fixture in ("valid", "badcol", "broken"):
+        run(Path(tmp) / fixture, fixture)
+print("0.3.DL skin, object, COL, LOD and malformed-file fallback OK")

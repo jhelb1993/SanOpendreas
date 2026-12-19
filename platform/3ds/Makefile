@@ -12,7 +12,7 @@ FLAGS := $(ARCH) -O2 -mword-relocations -ffunction-sections -fdata-sections -D__
 OBJ := $(addprefix $(OUT)/,main.o game.o collision.o entities.o sound.o gpu.o world.o input.o shader.o client.o session.o udp.o)
 include platform/pc/sources.mk
 SHARED := $(filter-out platform/pc/collision_source.cpp src/multiplayer/%.cpp,$(SDL_CPP))
-SHARED_C := $(filter-out platform/pc/world_view.c tools/portable/worldcol.c tools/portable/worldcol_archive.c,$(SDL_C))
+SHARED_C := $(filter-out platform/pc/world_view.c,$(SDL_C))
 OBJ += $(addprefix $(OUT)/shared/,$(SHARED:.cpp=.o) $(SHARED_C:.c=.o))
 FLAGS += -Isrc -Iplatform/pc -Iplatform/3ds/compat
 LIBS := -L$(CTR)/lib -lcitro3d -lctru
