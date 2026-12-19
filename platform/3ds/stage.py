@@ -1,9 +1,11 @@
 """Select local assets needed by the shared free-roam jobs."""
 from pathlib import Path
 import re
-import shutil
 import struct
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from stage_files import copy_changed
 
 
 def archive(src, dest, wanted, dependency=Path(__file__)):
@@ -45,22 +47,15 @@ def stage(root, dest):
     for name in (*sprites, 'audio/sfx/SCRIPT', 'audio/streams/ambience.dsst', 'data/mpfonts.bin','data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
         source=root/name
         if source.is_file():
-            target=dest/name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists() or source.stat().st_mtime>target.stat().st_mtime:
-                shutil.copy2(source,target)
+            copy_changed(source, dest/name)
     for name in ('text/american.gxt', 'models/fonts.txd', 'data/fonts.dat', 'models/hud.txd', 'data/weapon.dat', 'data/water.dat', 'data/surfaud.dat', 'audio/CONFIG/PakFiles.dat',
                  'audio/CONFIG/BankLkup.dat', 'audio/CONFIG/EventVol.dat',
                  'audio/sfx/GENRL', 'audio/sfx/PAIN_A', 'audio/sfx/FEET', 'data/vehicles.ide', 'data/carcols.dat', 'data/handling.cfg', 'data/surface.dat', 'data/surfinfo.dat',
                  'data/popcycle.dat', 'data/peds.ide', 'data/animgrp.dat', 'data/pedgrp.dat', 'data/pedstats.dat',
                  'data/script/main.scm', 'data/map.zon', 'data/info.zon', 'data/timecyc.dat',
                  'anim/ped.ifp', 'models/generic/vehicle.txd'):
-        source = root/name
-        target = dest/name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists() or source.stat().st_size != target.stat().st_size or source.stat().st_mtime > target.stat().st_mtime:
-            shutil.copy2(source, target)
-    shutil.copytree(root/'data/Paths', dest/'data/Paths', dirs_exist_ok=True)
+        copy_changed(root/name, dest/name)
+    copy_changed(root/'data/Paths', dest/'data/Paths')
     models = {f'radar{i:02d}.txd' for i in range(144)}
     for name in ('knifecur','grenade','colt45','silenced','desert_eagle','chromegun','sawnoff','shotgspa',
                  'micro_uzi','mp5lng','tec9','ak47','m4','cuntgun','sniper','minigun','jetpack','cellphone'):
@@ -92,15 +87,19 @@ def stage(root, dest):
             extra.update((name+'.dff', name+'.txd'))
         (dest/'SAMP').mkdir(exist_ok=True)
         archive(root/'SAMP/SAMP.img', dest/'SAMP/SAMP.img', extra, aliases)
-    archive(root/'models/gta3.img', dest/'models/gta3.img', models, max((aliases,pickups), key=lambda p:p.stat().st_mtime))
+    deps = (aliases, pickups, root/'data/peds.ide', root/'data/vehicles.ide', root/'data/maps/veh_mods/veh_mods.ide')
+    archive(root/'models/gta3.img', dest/'models/gta3.img', models, max(deps, key=lambda p:p.stat().st_mtime))
     archive(root/'models/player.img', dest/'models/player.img',
             set('vest.dff head.dff hands.dff jeans.dff sneaker.dff player_torso.txd player_face.txd vest.txd jeansdenim.txd sneakerbincblk.txd'.split()))
     # Server animations may come from any original IFP library.
-    source=root/'anim/anim.img'
-    target=dest/'anim/anim.img'
-    if not target.exists() or target.stat().st_size!=source.stat().st_size or source.stat().st_mtime>target.stat().st_mtime:
-        shutil.copy2(source,target)
+    copy_changed(root/'anim/anim.img', dest/'anim/anim.img')
 
 
 if __name__ == '__main__':
-    stage(Path(sys.argv[1]), Path(sys.argv[2]))
+    dest = Path(sys.argv[2])
+    stage(Path(sys.argv[1]), dest)
+    if len(sys.argv) > 3:
+        app, world, collision = map(Path, sys.argv[3:])
+        copy_changed(app, dest.parent / app.name)
+        copy_changed(world, dest.parent / 'world.ctr')
+        copy_changed(collision, dest.parent / 'world.dwld')

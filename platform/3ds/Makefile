@@ -83,11 +83,8 @@ $(APP).3dsx: $(APP).elf $(APP).smdh
 	$(OUT)/visibility_test
 	3dsxdump $(APP).3dsx $(OUT)/dump.bin
 3ds-stage: 3ds 3ds-assets
-	mkdir -p $(OUT)/sd/3ds/sanopendreas
-	python3 platform/3ds/stage.py "$(SOURCE)" $(OUT)/sd/3ds/sanopendreas/game
-	cp $(APP).3dsx $(OUT)/sd/3ds/sanopendreas/
-	cp $(CTR_WORLD) $(OUT)/sd/3ds/sanopendreas/world.ctr
-	cp $(DS_DATA)/data/world.dwld $(OUT)/sd/3ds/sanopendreas/
+	python3 platform/3ds/stage.py "$(SOURCE)" $(OUT)/sd/3ds/sanopendreas/game \
+		$(APP).3dsx "$(CTR_WORLD)" "$(DS_DATA)/data/world.dwld"
 -include $(wildcard $(OBJ:.o=.d))
 
 include tools/omp.mk

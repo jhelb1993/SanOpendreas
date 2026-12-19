@@ -182,6 +182,8 @@ int main(int argc,char **argv) {
     animations();
     collisions();
     for (size_t i=0;i<world.instance_count;i++) {
+        if (i % 5000 == 0)
+            fprintf(stderr, "[convert] Low-End placements %zu/%zu\n", i, (size_t)world.instance_count);
         const ipl_instance *in=world.instances+i;
         if (in->area) continue;
         const ide_object *obj=original_world_model(&world,in->model);

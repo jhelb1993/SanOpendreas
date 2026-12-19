@@ -75,10 +75,13 @@ static void multiplayer_menu(SDL_Keycode key) {
 }
 
 int main(int argc, char **argv) {
-    const char *source = argc > 1 ? argv[1] : "game";
+    const char *source = argc > 1 ? argv[1] : SDL_getenv("SANOPENDREAS_GAME");
+    if (!source || !*source) source = "game";
     static pc_world_view view;
     if (!pc_world_open(&view, source)) {
-        fprintf(stderr, "Could not load original game data from %s\n", source);
+        fprintf(stderr, "Could not load original game data from %s\n"
+                        "Pass the GTA San Andreas PC 1.0 directory as the first argument "
+                        "or set SANOPENDREAS_GAME.\n", source);
         return 1;
     }
     pc_anim_set_root(source);

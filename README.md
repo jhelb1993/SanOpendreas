@@ -5,47 +5,75 @@ and Nintendo 3DS versions include an experimental SA:MP client.
 
 ## Getting started
 
-1. Copy your own **GTA San Andreas PC 1.0** installation into `game/` so
-   that `game/data/` and `game/models/` sit directly inside it.
-2. Install the dependencies for your platform. See the [PC](platform/pc/README.md),
-   [PS Vita](platform/vita/README.md) or [Nintendo 3DS](platform/3ds/README.md) guide.
-   For Nintendo DS and DSi, install BlocksDS locally to build without Docker.
-3. For online play, follow the [SA:MP setup](#samp-setup) before building.
-4. Run the command for your platform from the repository root.
+1. Copy your **GTA San Andreas PC 1.0** installation into `game/`. You
+   should see `game/data/` and `game/models/`.
+2. Install Python 3.8+, GNU Make and the tools for your platform.
+   Run `make doctor` to check your setup.
+3. Run one command below from the repository root. The build prepares
+   the required game data and fetches the [SA:MP tables](#samp-setup) when needed.
 
 ## Building
 
-| Platform | Build command | Output directory |
+| Platform | Command | Output |
 | --- | --- | --- |
-| Linux x86_64 | `make -j4 -f platform/pc/Makefile linux` | `build/linux/` |
-| Linux x86 Low-End | `make -j4 -f platform/pc/Makefile linux-x86-lowend` | `build/linux-x86-lowend/` |
-| Raspberry Pi AArch64 | `make -j4 -f platform/pc/Makefile linux-aarch64-rpi` | `build/linux-aarch64-rpi/` |
-| OpenBSD (untested) | `gmake -j4 -f platform/pc/Makefile openbsd` | `build/openbsd/` |
-| PS Vita | `make -j4 vita` | `build/vita/` |
-| Nintendo 3DS | `make -j4 3ds` | `build/3ds/` |
-| Nintendo DS and DSi | `make -j4` | `build/` |
+| [Linux x86_64](platform/pc/README.md) | `make -j4 linux` | `build/linux/sanopendreas` |
+| Linux x86 Low-End | `make -j4 linux-lowend` | `build/linux-x86-lowend/` |
+| Raspberry Pi AArch64 | `make -j4 rpi` | `build/linux-aarch64-rpi/` |
+| OpenBSD (untested) | `gmake -j4 openbsd` | `build/openbsd/` |
+| [PS Vita](platform/vita/README.md#build-and-install) | `make -j4 vita` | VPK, world.vw and game/ in `build/vita/` |
+| [Nintendo 3DS](platform/3ds/README.md) | `make -j4 3ds` | Copy the contents of `build/3ds/sd/` to the SD root |
+| Nintendo DS | `make -j4 nds` | `build/fat-sanopendreas.nds` |
+| Nintendo DSi | `make -j4 dsi` | `build/fat-sanopendreas.dsi` |
 
-To start the Linux x86_64 build, run `./build/linux/sanopendreas game`.
+On Linux, `make -j4 run-linux` builds and starts the game. To use an
+existing installation, append `SOURCE="/path/to/GTA San Andreas"`.
+The PC builds still need the original game directory at runtime.
+Low-End and Raspberry Pi builds share `build/pc-lowend.pak`.
 
-### Handheld game data
+Vita and 3DS share an intermediate world pack. You can build both with
+`make -j4 vita 3ds`. The 3DS build does not require VitaSDK.
+The `nds` and `dsi` shortcuts use a local BlocksDS installation.
 
-PS Vita and Nintendo 3DS both use the same intermediate world file.
-Generate it once with `make -j4 vita-assets PC_SOURCE=game`, even if you
-only build for 3DS.
+## Install on Linux or OpenBSD
 
-- **PS Vita** — Run `sh platform/vita/stage.sh game build/vita/game`.
-  Follow the [Vita installation guide](platform/vita/README.md#build-and-install)
-  to install the VPK and copy the world file and game data.
-- **Nintendo 3DS** — Run `make -j4 3ds-stage` and copy the contents of
-  `build/3ds/sd/` to the root of your SD card.
+For a user installation, run these commands from the project root.
+Use `gmake` on OpenBSD.
+
+```sh
+make -j4 install PREFIX="$HOME/.local"
+export SANOPENDREAS_GAME="$PWD/game"
+"$HOME/.local/bin/sanopendreas"
+```
+
+Save the export with an absolute game path in your shell profile to launch
+from any directory. You can also pass the game directory as the first argument.
+
+The default installation path is `/usr/local/bin/sanopendreas`. Only the
+executable is installed. To remove it, run `make uninstall` with the same
+`PREFIX`. See [Unix installation](platform/pc/README.md#unix-installation)
+for packaging and cross builds.
+
+## Useful commands
+
+- `make help` lists the shortcuts. Plain `make` retains the legacy DS/DSi build.
+- `make doctor TARGET=vita` checks one target. Replace `vita` with your choice.
+- `make -j4 vita ASSETS=0` builds just the executable package. DS and DSi
+  still need existing NitroFS data when skipping conversion.
+- `make clean` removes binaries and object files while keeping converted data.
+- `make distclean` also removes generated game data, staged copies and
+  downloaded build tables. Keep your original files outside `build/` and `nitrofs/`.
 
 ## SA:MP setup
 
-To join servers, install Python 3 and make the [open.mp RakNet source](https://github.com/openmultiplayer/RakNet)
-available before building. The build looks for
-`../open.mp/lib/RakNet/SAMPRakNet.cpp` by default. If your checkout is
-elsewhere, append `OMP_RAKNET=/path/to/RakNet/SAMPRakNet.cpp` to the build
-command. Without that file, the client can query servers but cannot join them.
+The first build downloads about 81 KiB from the open.mp RakNet and SDK
+repositories on GitHub. It verifies SHA-256 checksums and caches the three
+files in `build/mp/open.mp/` for subsequent offline builds.
+
+- A local checkout at `../open.mp/` takes priority. To use another checkout,
+  append `OMP_RAKNET=/path/to/RakNet/SAMPRakNet.cpp` to the build command.
+- Append `OMP_DOWNLOAD=0` to disable downloads and use only local or cached files.
+- If the sources are unavailable, the build warns that you can query servers
+  but cannot join them. Run the same build again when online.
 
 The Windows SA:MP client is optional. If you have `SAMP.img`, place it at
 `game/SAMP/SAMP.img` before staging to enable extra skins, handcuffs and

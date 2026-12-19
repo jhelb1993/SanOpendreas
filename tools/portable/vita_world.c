@@ -134,6 +134,8 @@ int main(int argc, char **argv) {
     if (!places || !index)
         fail("allocation");
     for (size_t i = 0; i < world.instance_count; i++) {
+        if (i % 5000 == 0)
+            fprintf(stderr, "[convert] Vita/3DS placements %zu/%zu\n", i, (size_t)world.instance_count);
         const ipl_instance *in = &world.instances[i];
         const ide_object *o = original_world_model(&world, in->model);
         if (!o)

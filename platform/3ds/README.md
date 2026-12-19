@@ -6,13 +6,14 @@ Alternatively set ZLIB_ARCHIVE to a local zlib source tarball for the target.
 
 Staging reads GTA San Andreas PC 1.0 from SOURCE (default game) and
 builds collision data under build/3ds/collision. An explicit DS_DATA can
-supply a matching data/world.dwld. Generate build/vita/world.vw (WORLD)
-with `make -j4 vita-assets` from the same installation before staging.
-No Vita runtime is needed.
+supply a matching data/world.dwld. The root Makefile automatically
+generates build/vita/world.vw unless you supply an existing WORLD.
+No Vita runtime or VitaSDK is needed.
 
 | Command | Result |
 | --- | --- |
-| `make -j4 3ds` | Build build/3ds/sanopendreas.3dsx |
+| `make -j4 3ds` | Build and prepare the SD tree in build/3ds/sd/ |
+| `make -j4 3ds ASSETS=0` | Build build/3ds/sanopendreas.3dsx only |
 | `make -j4 3ds-assets` | Convert the world to build/3ds/world-64.ctr |
 | `make -j4 3ds-test` | Test the frustum and unpack the executable with 3dsxdump |
 | `make -j4 3ds-stage` | Prepare build/3ds/sd/ for copying to the SD root |
@@ -137,9 +138,8 @@ to confirm, B to go back and Y to delete. The default is Player at
 and nickname on separate lines in /3ds/sanopendreas/multiplayer.cfg on SD.
 The Azahar SD root is build/3ds/azahar/data/azahar-emu/sdmc/.
 
-Legacy join requires the shared open.mp build tables from
-../open.mp/lib/RakNet/SAMPRakNet.cpp (override OMP_RAKNET).
-Without them only server queries are available. Choose **SA:MP** from the main menu to edit the
+The build automatically fetches the [open.mp tables](../../README.md#samp-setup)
+needed to join servers. Without them only server queries are available. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
 joining. Up to 40 remote players can appear on foot. Skins load on demand.
 Global objects, player objects and accessories share 320 slots.

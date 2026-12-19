@@ -12,7 +12,17 @@ data/script/main.scm (3,079,599 bytes) and script.img (581,632 bytes).
 This detects incompatible layouts without requiring a Windows executable.
 It does not authenticate file contents. Standalone section tools allow
 absent scripts for partial inputs. A staged 3DS folder only needs main.scm.
-Regenerate platform caches and stage fresh data after changing the source.
+The root Makefile includes tools/targets.mk for one-command platform builds.
+Unix install and uninstall use PREFIX, BINDIR and a staging-only DESTDIR.
+They manage just the executable. The SDL client resolves the game directory
+from its first argument, then SANOPENDREAS_GAME, then the relative game/ path.
+tools/build_support.py checks the game layout, probes dependencies and
+cleans known outputs. tools/pack_world.py tracks input paths, sizes and
+nanosecond timestamps plus converter hashes. A changed input rebuilds its
+whole pack. PC Low-End and Pi share the first pack. Vita and 3DS also
+share world.vw, with per-device staging through tools/stage_files.py.
+The nds and dsi shortcuts share a source stamp and prepare NitroFS once
+before packaging. ASSETS=0 bypasses preparation for code iteration.
 3DS staging generates its own collision pack unless DS_DATA is specified.
 
 ```
@@ -182,6 +192,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   resume at the current animation time after a delayed library load.
   RPCs 86/87 apply and clear named IFP clips, RPC 88 changes the local
   special action. Packet 207 carries special actions and animation indices.
+  The PC, Vita and 3DS builds share `tools/omp.mk` and `tools/omp_protocol.py`.
+  An explicit OMP_RAKNET path or a sibling open.mp checkout takes priority.
+  Otherwise the generator checks the SHA-256 hashes of SAMPRakNet.cpp,
+  Source/StringCompressor.cpp and SDK/include/anim.hpp in build/mp/open.mp/.
+  It fetches missing or corrupt files from pinned GitHub commits unless
+  OMP_DOWNLOAD=0. Failed transfers allow a query-only build with a warning.
+  A downloaded checksum mismatch stops the build. Atomic replacements
+  keep the cache and build/mp/protocol.h safe across concurrent targets.
   tools/omp_protocol.py reads the optional SDK/include/anim.hpp table.
   Walking, running and sprinting use PED IDs 1266, 1231 and 1246 in
   packet 207. A jump starts with JUMP_LAUNCH (1197), advances to

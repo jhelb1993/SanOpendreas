@@ -116,7 +116,7 @@ PC_SOURCE ?= game
 .PHONY: pc-assets
 pc-assets: export PC_INPUT := $(value PC_SOURCE)
 pc-assets: build/pc_lowend
-	$< "$$PC_INPUT"
+	python3 tools/pack_world.py pc "$$PC_INPUT"
 
 # Host-only second stage reuses the validated PC geometry and texture cache.
 build/vita/convert: tools/portable/vita_world.c $(filter-out tools/portable/pc_lowend.c,$(PC_CONVERTER)) platform/vita/world_pack.h $(HEADERS)
@@ -125,7 +125,7 @@ build/vita/convert: tools/portable/vita_world.c $(filter-out tools/portable/pc_l
 
 .PHONY: vita-assets
 vita-assets: pc-assets build/vita/convert
-	build/vita/convert "$(PC_SOURCE)"
+	python3 tools/pack_world.py vita "$(PC_SOURCE)"
 
 include tools/omp.mk
 $(SDL_DIR)/src/multiplayer/session.o: build/mp/protocol.h

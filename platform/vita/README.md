@@ -1,7 +1,7 @@
 # PS Vita free roam
 
 Use GTA San Andreas PC 1.0 data for both world conversion and staging.
-Regenerate world.vw and stage a fresh game directory after changing versions.
+The root build updates world.vw and stages game data in build/vita/game/.
 
 The Vita build uses the Linux gameplay sources listed in
 `platform/pc/sources.mk`. The shared SCM VM starts the PC port's PCDRIVE
@@ -19,9 +19,10 @@ uses a C compiler, zlib and the PC Low-End cache.
 
 ```sh
 make -j4 vita
-make -j4 vita-assets PC_SOURCE=game
-sh platform/vita/stage.sh game build/vita/game
 ```
+
+Use `make -j4 vita ASSETS=0` for code changes only. Use `make -j4 vita-assets`
+to convert the world independently.
 
 1. Install `build/vita/sanopendreas.vpk` (GTASD0001). The shader compiler must
    be available separately at `ur0:/data/libshacccg.suprx`.
@@ -123,8 +124,8 @@ Start again to resume. Settings live at `ux0:data/sanopendreas/multiplayer.cfg`.
 On a physical Vita use the server's LAN address. Loopback targets the Vita itself.
 On foot, choose **Join Game** below **Check server** and press Cross.
 Use Left/Right to pick a class and Cross to spawn. Start leaves the server.
-Joining requires the [open.mp protocol tables](../../MULTIPLAYER-TODO.md)
-at build time. Choose **SA:MP** from the main menu to edit the
+Joining requires the [open.mp protocol tables](../../README.md#samp-setup),
+which the build downloads automatically when needed. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
 joining. Up to 48 remote players can appear on foot. Skins load on demand.
 Global objects, player objects and accessories share 384 slots.

@@ -1,10 +1,52 @@
-"""Extract public legacy wire constants from a local openmultiplayer/RakNet checkout."""
+"""Generate SA:MP tables from a local checkout or pinned open.mp sources."""
+import hashlib
 import pathlib
 import re
 import sys
+import tempfile
+import urllib.error
+import urllib.request
 
-source = pathlib.Path(sys.argv[1])
-if not source.is_file():
+RAKNET = "RakNet/64d8ddb14d3341436217a9a8815b9511016bb2fa"
+SDK = "open.mp-sdk/08cc69a32d96c0eb8fe063d26c78259e54ca853f"
+FILES = (
+    (RAKNET, "SAMPRakNet.cpp", "39b15fb3d8d1a8d0de61bf29d2e6607032263928ac80a3328719badd68d7c079"),
+    (RAKNET, "Source/StringCompressor.cpp", "d00257c94148890fd2997b5f43060065b4f5a46bbdf6312813cef20df673a673"),
+    (SDK, "include/anim.hpp", "f0e905f97a433c89092a22a4a01010599d9219077e48a69e118d90d6a30281e3"),
+)
+
+
+def cached_sources(offline):
+    root = pathlib.Path("build/mp/open.mp")
+    for repo, name, digest in FILES:
+        path = root / ("lib/RakNet" if repo == RAKNET else "SDK") / name
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            continue
+        if offline:
+            return None
+        url = f"https://raw.githubusercontent.com/openmultiplayer/{repo}/{name}"
+        print(f"Fetching {url}", file=sys.stderr)
+        try:
+            with urllib.request.urlopen(url, timeout=15) as response:
+                data = response.read(128 * 1024)
+        except (OSError, urllib.error.URLError) as exc:
+            print(f"open.mp download failed: {exc}", file=sys.stderr)
+            return None
+        if hashlib.sha256(data).hexdigest() != digest:
+            sys.exit(f"SHA-256 mismatch for {name}. Refusing unverified open.mp data.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Concurrent platform builds share this cache.
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp.write(data)
+        pathlib.Path(tmp.name).replace(path)
+    return root / "lib/RakNet/SAMPRakNet.cpp"
+
+
+source = pathlib.Path(sys.argv[1]).resolve()
+if not source.is_file() and "--auto" in sys.argv[2:]:
+    source = cached_sources("--offline" in sys.argv[2:])
+if not source or not source.is_file():
+    print("Warning: SA:MP server queries only. Joining requires open.mp tables.", file=sys.stderr)
     print("// Query-only build")
     sys.exit()
 data = source.read_text()

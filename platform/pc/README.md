@@ -13,6 +13,34 @@ Run it with the original game directory as the first argument, for example
 `build/linux/sanopendreas game`. Linux requires SDL2, OpenGL and zlib. Windows uses Win32
 and OpenGL.
 
+### Quick builds
+
+Run `make -j4 run-linux` to build and launch the native Linux client.
+The shortcuts `make -j4 linux-lowend` and `make -j4 rpi` also prepare
+`build/pc-lowend.pak`. Use `gmake -j4 openbsd` on OpenBSD.
+Pass `ASSETS=0` for a code-only build or `SOURCE="/path/to/game"` to
+select a different PC installation.
+
+### Unix installation
+
+Run `make -j4 install` on Linux or `gmake -j4 install` on OpenBSD.
+The default is `PREFIX=/usr/local` with `BINDIR=$(PREFIX)/bin`.
+Set `PREFIX="$HOME/.local"` for a user installation. Add the bin directory to
+your PATH to run `sanopendreas` from any directory.
+
+The install target builds only the client and requires no game data.
+It selects the native profile, including i686 and AArch64 on Linux.
+Override it with `TARGET=linux`, `linux-lowend`, `rpi` or `openbsd`.
+The same cross compiler and sysroot options apply as for a direct build.
+To prepare a package tree without installing on the host, use
+`make -j4 install DESTDIR="$PWD/package" PREFIX=/usr`.
+The executable lands in `package/usr/bin/sanopendreas`.
+Run `make uninstall` with the same directory options to remove only that file.
+
+At launch the first argument overrides `SANOPENDREAS_GAME`. If neither is
+set the client looks for `game/` in its working directory. To use a converted
+Low-End pack from any directory, set `SANOPENDREAS_PC_PACK` to its absolute path.
+
 ### Direct GNU Make builds
 
 From the repository root, choose the target for your machine. Each executable
@@ -436,8 +464,8 @@ sanopendreas preference directory. Only **Join Game** sends the nickname.
 
 On foot, press F4, Down, Enter to join. Use Left/Right to choose a class
 and Enter to spawn. F4 leaves and restores the offline player. The legacy
-client requires the [open.mp protocol tables](../../MULTIPLAYER-TODO.md)
-at build time. Choose **SA:MP** from the main menu to edit the
+client requires the [open.mp protocol tables](../../README.md#samp-setup),
+which the build downloads automatically when needed. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
 joining. Up to 64 remote players can appear on foot. Skins load on demand.
 Global objects, player objects and accessories share 512 slots.

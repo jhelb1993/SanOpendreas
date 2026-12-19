@@ -36,13 +36,7 @@ else
 include Makefile.blocksds
 endif
 
-.PHONY: vita vita-test vita-world-test
-vita vita-test vita-world-test:
-	$(MAKE) -f platform/vita/Makefile $@
-
-.PHONY: vita-assets
-vita-assets:
-	$(MAKE) -f platform/pc/Makefile vita-assets
+include tools/targets.mk
 
 .PHONY: multiplayer-test
 multiplayer-test: build/multiplayer-test
@@ -53,7 +47,3 @@ build/multiplayer-test: src/multiplayer/download.h src/multiplayer/download.inc 
 	$(HOST_CXX_MP) -std=c++17 -Wall -Wextra -Werror -I. -Isrc -Iplatform/pc $(filter %.cpp,$^) -o $@
 HOST_CXX_MP ?= c++
 include tools/omp.mk
-
-.PHONY: 3ds 3ds-test 3ds-benchmark 3ds-assets 3ds-stage 3ds-run
-3ds 3ds-test 3ds-benchmark 3ds-assets 3ds-stage 3ds-run:
-	$(MAKE) -f platform/3ds/Makefile $@

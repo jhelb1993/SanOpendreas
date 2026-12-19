@@ -75,6 +75,11 @@ nitrofs/data/world.dgx nitrofs/data/world.dids &: nitrofs/.stamp $(GX_BAKER) $(w
 	$(GX_BAKER) nitrofs $(GX_BUDGET)
 NITRO_FILES += nitrofs/data/world.dgx nitrofs/data/world.dids
 stage-sd: nitrofs/data/world.dgx nitrofs/data/world.dids
+ifeq ($(CHECK_DS_INPUTS),1)
+build/ds.inputs: force
+	@python3 tools/pack_world.py ds "$(SOURCE)"
+nitrofs/.stamp: build/ds.inputs
+endif
 nitrofs/.stamp: $(ASSET_DEPS)
 	@$(MAKE) -f tools/portable/Makefile build/asset_build$(HOST_EXE)
 	build/asset_build$(HOST_EXE) --source "$(SOURCE)" --output nitrofs
