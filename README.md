@@ -85,6 +85,13 @@ connects over IPv4. **Text Encoding** sets the chat and dialog encoding
 for all servers. Choose CP1252 (Western, default), CP1250 (Central European)
 or CP1251 (Cyrillic) to match the server.
 
+Server radio uses a separate permission prompt. Check the address before
+accepting. A change of host, port or protocol asks again, including
+redirects from HTTPS to unencrypted HTTP. Unix playback requires `curl`.
+MP3, Ogg Vorbis and PCM WAV work by default. For AAC radio, add
+`MP_AAC=1` to each build command. This downloads and links the optional
+GPLv2+ FAAD2 decoder. See the [audio format and playlist limits](tools/multiplayer/README.md#server-radio).
+
 For an artwork-enabled 0.3.DL server, select the server first. Press
 **0.3.DL Downloads** to cycle through the following options before
 choosing **Join Game**. Changing the endpoint resets the selection.

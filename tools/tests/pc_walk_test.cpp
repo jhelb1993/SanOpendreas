@@ -5115,6 +5115,32 @@ static void driveTest() {
             assert(vm.globalInt(80)==-35);
             assert(!run(24) && !mp_modal());
             puts("Scoreboard, ping, signed score, refresh, player click and SAMPFUNCS OK");
+            if (getenv("PC_TEST_MP_POOLS")) {
+                mp_chat_open(); mp_text("/tests"); mp_chat_send();
+                poll();
+                assert(mp_pointer(34,222,640,448,1));
+                poll(200);
+                const auto& g=mp_game::radarSession();
+                auto checkPools=[&](int expected,int areas) {
+                    int items=0,zones=0,flashing=0;
+                    for (int i=0;i<g.pickups.size();i++) items+=g.pickups[i].id>=0;
+                    for (int i=0;i<g.scene.zones.size();i++) if (g.scene.zones[i].id>=0) {
+                        ++zones;
+                        flashing+=g.scene.zones[i].flashing;
+                    }
+                    fprintf(stderr,"Pool stress: %d pickups, %d zones, %d flashing\n",items,zones,flashing);
+                    assert(items==expected && zones==areas && flashing==(areas ? 4 : 0));
+                };
+                checkPools(160,260);
+                mp_placements(&count);
+                assert(count==mp::Session::VisiblePickups);
+                capture("poolstress",true);
+                mp_chat_open(); mp_text("/tests"); mp_chat_send();
+                poll();
+                assert(mp_pointer(34,122,640,448,1));
+                poll(150);
+                checkPools(0,0);
+            }
         }
         if (getenv("PC_TEST_MP_PREVIEW")) {
             mp::Session::Label label{};

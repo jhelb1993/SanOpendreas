@@ -143,7 +143,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   For on-foot and seated hits, HitHistory keeps the last 16 local rendered
   poses sampled at least 25 ms apart. BulletSync lacks a shot timestamp.
   Match the reported impact and original offset to the nearest pose
-  within 0.55 m and 400 ms, preferring the newest on ties. Mode 1 rotates
+  within 0.55 m and 400 ms, preferring the newest on ties. For gaps up to
+  75 ms, project the impact onto the path between consecutive samples.
+  Interpolate the centre, orientation and shared joints at that fraction.
+  Skip large displacements and rotations. Vehicle hits use the same
+  projection before transforming wheel offsets. Mode 1 rotates
   the offset to world space for comparison. Mode 2 transforms the offset
   to the historical local axes for limb classification. Without a match
   use the live pose and fallback zones. Clear history on session start,
@@ -244,12 +248,19 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   using RPC 32, 163, 138, 153 and 166. Packet 207 updates position,
   quaternion heading, health, armour, speed and weapon. Discard stale
   message numbers and interpolate for the negotiated foot interval
-  (15 ms on LAN, capped at 150 ms). Snap on teleports or support changes.
+  (15 ms on LAN, capped at 150 ms). After a gap longer than two intervals
+  and at most 500 ms, allow a double interval capped at 150 ms for the
+  first correction. Snap on teleports or support changes.
   FootSync preserves the animation flags. Explicit loop, freeze and blend
   settings apply to network clips. RPC 86 retains its own timing.
   FootSync decodes the compressed velocity in metres per second. After
   the interpolation period, predict at most 100 ms or 1 m of extra
-  movement. Hold that position until the next update. Reset on teleports,
+  movement. Hold that position until the next update. If the next sample
+  trails the rendered point by less than half a metre, suppress movement
+  against its velocity until it catches up. Keep the original packet position.
+  Compare movement and bullet serials before replacing the equipped weapon.
+  A delayed shot still supplies its own sound and hit event. Only the matching
+  weapon plays recoil. Reset movement prediction on teleports,
   long gaps and vehicle exits. Riders on moving objects or vehicles use
   the support transform instead of a second velocity prediction.
   Online players have separate animation cursors. Skin 0 uses the local
@@ -670,9 +681,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   consume server pickup IDs. Regular server pickups use RPC 63 for removal.
 - SA:MP audio RPCs 41 and 42 set or clear a single stream in `mp::Session`.
   The client asks before contacting a new HTTP(S) origin. Disconnect clears
-  consent and playback. `platform/pc/audio_stream.cpp` fetches direct MP3,
-  Ogg Vorbis or PCM WAV streams on a worker using curl on Unix, sceHttp on
-  Vita and httpc on 3DS. The bundled stb_vorbis push decoder has a fixed
+  consent and playback. `platform/pc/audio_stream.cpp` uses a worker with
+  curl on Unix, sceHttp on Vita and httpc on 3DS. Redirects, M3U/PLS
+  entries and HLS segments reuse the RPC URL validator in `stream_url.h`.
+  Each origin change pauses the worker for approval on the main thread.
+  Four response buffers each hold at most 16 KiB of playlist text.
+  HLS tracks media sequence numbers and accepts packed audio or MPEG-TS
+  audio PES packets. MP3, Vorbis and PCM WAV are built in. ADTS AAC uses
+  optional FAAD2 (`MP_AAC=1`). After underruns the mixer waits for
+  6,144 frames or EOF before restarting. The bundled stb_vorbis push decoder has a fixed
   256 KiB arena. All formats feed a 16,384-frame stereo ring at 48 kHz. SDL mixes it
   with effects on Unix and Vita. 3DS uses NDSP channel 14. Positional audio
   uses camera-relative panning, distance attenuation and master volume.
@@ -683,8 +700,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   tools/omp_protocol.py generates the compressed string decoder from the
   local open.mp RakNet frequency table. The session reassembles two split
   RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
-  One dialog, 2048 global and 256 player TextDraws and 128 pickups share
-  the online HUD. TextDraw storage grows in pages of 96 through TAG_HUD.
+  One dialog, 2048 global and 256 player TextDraws share the online HUD.
+  TextDraw storage grows in pages of 96 through TAG_HUD.
   Selection, previews and pointer tests traverse the allocated pages.
   TextDraws load replacement spacing from fonts.dat. Model snapshots use
   a 0.5 view window and model-specific zoom. The DFF body parser retains
@@ -720,9 +737,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   images of at most 128 by 128 pixels. Handheld map objects can also use
   validated world.vw geometry and RGBA4 textures. Disconnect releases the
   cache. Handheld staging includes the local LD_* dictionaries.
-  Checkpoints
-  use the SCM radar projection. Pickup contact is edge-triggered and the
-  server controls removal. The Linux SDL event handler keeps text input
+  Checkpoints use the SCM radar projection. SlotPages stores up to 4096
+  pickups (including legacy weapon drops) and 1024 radar zones. Allocate
+  TAG_WORLD pages of 128 pickups or 64 zones on demand, reuse deleted
+  slots and free overflow on session or game mode reset. Both equipment
+  and map rendering select the nearest 128 visible pickups within 90 m
+  of the camera using a bounded max heap. The radar clips nearby zones
+  and uses the server clock for flashing.
+  Contact checks cover all active pickups independently of rendering.
+  Test a 1.5 m radius along each plausible motion segment up to 250 ms.
+  Ignore the previous position on spawn, relocation, area or vehicle
+  changes and for newly streamed items. Keep one pending RPC 131 per
+  pickup if the reliable window is full. A replacement or deletion
+  cancels pending contact. The server grants rewards and controls
+  removal. The Linux SDL event handler keeps text input
   active through character keydowns. During dialog or TextDraw selection
   SDL releases relative mouse capture. Clicks use the same HUD scale and
   layout as rendering. The topmost selectable label receives RPC 83.
@@ -929,6 +957,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   start of the approach. Keep packet 207 active until the local door
   task finishes and the requested seat is rechecked. RPC 154 releases
   the seat when the player steps out, before closing the door.
+  Its RakNet message number also rejects older driver and passenger
+  snapshots, even when the first seat update is still in flight. A newer
+  seat assignment takes precedence over delayed exit messages.
   For manual entry into an occupied standard car, remember the driver's
   peer ID during the approach. Only this reservation tolerates that
   occupant. The driver requires RPC 26 followed by a recent on-foot
@@ -1033,7 +1064,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Remote collision velocity and wheel rates use the predicted tangent.
   Freeze motion after the prediction limit. Remote wheels use separate
   IDE axle diameters and powered helicopter rotors turn even in a hover.
-  Freeze the target during longer gaps. Apply explicit
+  Freeze the target during longer gaps. Ease large position errors over
+  a longer interval after subtracting normal travel at the predicted
+  speed. The horizontal snap distance starts at 8 m and adds up to
+  16 m of travel at the predicted speed over 300 ms. Vertical errors
+  over 8 m still snap. Apply explicit
   server corrections immediately and keep the local driver authoritative.
   A vehicle hit in packet 206 carries type 2 and the server vehicle ID.
   The driver reports updated health via 200. Empty cars use 209 from
@@ -1076,7 +1111,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   A full queue or a gap lasting over eight seconds closes the session.
   Split messages retain their original channel and index through assembly
   (two groups, up to 16 parts and 4608 bytes per group). Outgoing reliable
-  messages use one current retry slot plus 16 older unacknowledged slots.
+  messages have 17 in-flight slots. When full, an 8 KiB FIFO stores
+  unsent payloads with their exact bit lengths. Assign serials at send
+  time. Movement bypasses the FIFO. Drain it after processing incoming
+  ACKs and before admitting chat. ACKs for frames sent only once update
+  the smoothed RTT and variation. Retry after RTT plus four variations,
+  clamped to 600–2500 ms. Keep at most 16 retries per frame. Exhausted
+  retries or FIFO overflow trigger the bounded reconnect path. A mode
+  restart drops unsent events and preserves the live reliability window.
+  Leaving or changing server clears all queued data and timing estimates.
 - ClientCheck RPC 103 accepts nine-byte requests from the join phase.
   Types 2 and 72 put a 32-bit value in the address field with a zero
   result byte. Type 72 returns platform uptime in ms modulo 2^32.
@@ -1094,7 +1137,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   2 on foot, as driver and as passenger with SCM proofs toggled.
 - Chat uses RPC 101 for player text, 50 for commands and 93 for server
   messages. Player names from 137 persist across stream-out until 138.
-  Four pending lines can wait for the reliable packet slot. The exact
+  Four pending lines can wait for a reliable send slot. The exact
   /rcon token selects reliable packet 201 with a little-endian 32-bit
   length and the command alone. The shared editor masks login passwords.
   On Vita submit /rcon login alone to open a separate password IME.

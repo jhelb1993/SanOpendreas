@@ -54,6 +54,11 @@ $(CTR_WORLD): $(WORLD) $(OUT)/ctr_world
 	@set -e; tmp="$@.$$$$.tmp"; trap 'rm -f "$$tmp"' EXIT; $(OUT)/ctr_world "$<" "$$tmp" $(CTR_TEX); mv "$$tmp" "$@"
 
 3ds: $(APP).3dsx
+AAC_STREAM := $(OUT)/shared/platform/pc/audio_stream.o
+AAC_CC := arm-none-eabi-gcc $(FLAGS)
+AAC_FLAGS := FLAGS
+include platform/pc/aac.mk
+OBJ += $(AAC_OBJ)
 .PHONY: 3ds-benchmark
 3ds-benchmark: $(APP)-benchmark.3dsx
 $(OUT)/benchmark.o: platform/3ds/main.cpp platform/3ds/Makefile | $(OUT)

@@ -1,3 +1,4 @@
+#include "audio_stream.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/fight.h"
 #include "platform/pc/hud.h"
@@ -295,6 +296,7 @@ void syncCars(float dt) {
         }
         bool fresh=v.spawned || v.id!=carIDs[i];
         if (fresh || v.correction) {
+            if (v.id==g.riding) g.contact={};
             vehicleHistory[i].clear();
             if (v.id==g.riding || (carIDs[i] && carIDs[i]==localHitHistory.vehicle)) localHitHistory.clear();
         }
@@ -382,8 +384,8 @@ void syncCars(float dt) {
         if (parents[i] && v.loose && previousTick-v.updated>350) v.loose=false;
         float motion[3]{};
         const auto p=moving && (!parents[i] || v.loose) ? v.predicted(previousTick,motion) : v.pos;
-        float t=fresh || v.correction || hypotf(c.x-p.x,c.y-p.y)>8 || fabsf(c.z-p.z)>8 ?
-            1.f : 1.f-expf(-24.f*dt);
+        const float gap=hypotf(c.x-p.x,c.y-p.y);
+        const float t=v.renderBlend(gap,c.z-p.z,hypotf(motion[0],motion[1]),dt,moving,fresh);
         c.x+=(p.x-c.x)*t; c.y+=(p.y-c.y)*t; c.z+=(p.z-c.z)*t;
         c.heading+=remainderf(p.angle*.01745329252f-c.heading,6.2831853f)*t;
         c.pitch+=remainderf(p.pitch-c.pitch,6.2831853f)*t;
@@ -1134,9 +1136,12 @@ void drawMarkers() {
         }
         glEnd();
     }
-    for (const auto& p:g.pickups)
-        if (p.id>=0 && !p.inside && hypotf(p.x-activeView->x,p.y-activeView->y)<90)
-            pc_pickup::drawWeapon(p.model,p.x,p.y,p.z,previousTick);
+    const mp::Session::Pickup* nearest[mp::Session::VisiblePickups];
+    const int count=g.nearbyPickups(activeView->x,activeView->y,activeView->z,nearest);
+    for (int i=0;i<count;i++) {
+        const auto& p=*nearest[i];
+        if (pc_pickup::weapon(p.model)) pc_pickup::drawWeapon(p.model,p.x,p.y,p.z,previousTick);
+    }
     glEnable(GL_TEXTURE_2D);
 }
 void drawPeers(const unsigned char* light) {
@@ -1856,7 +1861,7 @@ void box(float x, float y, float w, float h, unsigned color) {
 } // namespace
 
 namespace {
-constexpr int PickupSlots=sizeof(mp::Session::pickups)/sizeof(mp::Session::Marker);
+constexpr int PickupSlots=mp::Session::VisiblePickups;
 constexpr int CashSlots=sizeof(mp::Session::cashDrops)/sizeof(mp::Session::CashDrop);
 mp_placement online[mp::Scene::Capacity+PickupSlots+CashSlots];
 world::Instance solids[mp::Scene::Capacity];
@@ -2179,8 +2184,12 @@ const mp_placement* mp_placements(int* count) {
     *count=objectCount;
     for (const auto& d:game().cashDrops) if (d.amount && d.interior==unsigned(game().world.interior))
         pc_pickup::place(online[(*count)++],1212,d.x,d.y,d.z,previousTick);
-    for (const auto& p:game().pickups) {
-        if (p.id<0 || p.inside || pc_pickup::weapon(p.model)) continue;
+    if (!activeView) return online;
+    const mp::Session::Pickup* nearest[PickupSlots];
+    const int n=game().nearbyPickups(activeView->x,activeView->y,activeView->z,nearest);
+    for (int i=0;i<n;i++) {
+        const auto& p=*nearest[i];
+        if (pc_pickup::weapon(p.model)) continue;
         int base=p.model<0 ? game().downloads.base(p.model) : p.model;
         if (base<0) continue;
         auto& place=online[(*count)++];
@@ -2309,7 +2318,9 @@ void drawZones(float c,float s,float radius,float range) {
     struct Point { float x,y; };
     Point buffers[2][40];
     const auto& p=player::g;
-    for (auto& z:game().scene.zones) {
+    const auto& zones=game().scene.zones;
+    for (int slot=0;slot<zones.size();slot++) {
+        const auto& z=zones[slot];
         if (z.id<0 || z.x1>p.x+range || z.x2<p.x-range || z.y1>p.y+range || z.y2<p.y-range) continue;
         unsigned rgba=z.flashing && (game().serverTime(previousTick)/500)%2 ? z.flash : z.colour;
         if (!(rgba>>24)) continue;
@@ -2895,7 +2906,7 @@ int mp_draw_local(const unsigned char* light) {
     return 1;
 }
 void mp_game::streamError() {
-    if (mp_playing()) game().notice("Cannot play stream. Check the connection or MP3, Ogg Vorbis or PCM WAV format.");
+    if (mp_playing()) game().notice("Cannot play stream. Check the connection and audio format.");
 }
 static bool streamPrompt() {
     const auto& g=game();
@@ -3136,9 +3147,16 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     }
     game().reportCount=0;
     auto& stream=game().stream;
+    if (mp_playing() && !stream.changed && !stream.ask && *stream.url) {
+        if (auto origin=pc_stream::pendingOrigin()) {
+            strcpy(stream.origin,origin);
+            stream.ask=true;
+        }
+    }
     if (mp_playing() && stream.changed) {
         stream.changed=false;
-        pc_audio::station(stream.ask ? nullptr : stream.url,stream.spatial,stream.x,stream.y,stream.z,stream.range);
+        if (stream.ask || !pc_stream::approve(stream.url,stream.origin))
+            pc_audio::station(stream.ask ? nullptr : stream.url,stream.spatial,stream.x,stream.y,stream.z,stream.range);
     }
     if (game().live()) {
         if (offlineArea<0) offlineArea=world::area();
@@ -3283,7 +3301,10 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         g.shopChanged=false;
     }
     localHitHistory.context(g.riding,g.seat);
-    if (g.dead() || g.spectating || g.moved || g.respawned) localHitHistory.clear();
+    if (g.dead() || g.spectating || g.moved || g.respawned) {
+        localHitHistory.clear();
+        g.contact={};
+    }
     if (g.dead() || g.spectating || g.riding) onlineShop.open=false;
     if (g.action.special==2 && (g.riding || g.dead() || g.spectating)) g.action={};
     if (!g.spectating) spectator={};
@@ -3523,9 +3544,9 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         if (!*r.action.name && !r.car && r.animation>=1160 && r.animation<=1163) s.gunTravel=r.gunTravel;
         s.armour=r.armour;
         s.weapons.selected=r.weapon;
-        s.fired=r.fired;
+        s.fired=r.fired && r.visibleShot(now);
         if (r.car) { s.car=mp_game::carOf(1001+r.id); s.seat=r.seat; s.driveRight=(r.seat&1)!=0; }
-        if (r.shotSeen && now-r.shotTime<450) s.shotAge=int((now-r.shotTime)*60/1000);
+        if (r.visibleShot(now)) s.shotAge=int((now-r.shotTime)*60/1000);
         const bool recentAim=(r.hasAim || r.shotSeen) && now-r.aimTime<500;
         if (recentAim) s.aimPitch=r.pitch;
         if (recentAim && r.weaponState==3 && now-r.reloadStart<3000 && r.health>0 && !r.car) {
@@ -3542,7 +3563,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             (s.aiming || (!avatar.clip && !s.special)))
             s.aimBlend=pc_weapons::advanceAim(previous,elapsed,s.aiming,s.aiming && s.shotAge>=0);
         if (s.aiming && recentAim) s.heading=r.aimHeading;
-        if (r.fired && audio::enabled()) aeweapon::fire(r.weapon,s.x,s.y,s.z+1);
+        if (r.fired && audio::enabled()) aeweapon::fire(r.shotWeapon,s.x,s.y,s.z+1);
         r.fired=false;
     }
     if (g.spectating) localAvatar.clear();

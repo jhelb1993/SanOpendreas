@@ -49,3 +49,19 @@ public OnPlayerText(playerid,text[]) {
     SendClientMessage(playerid,-1,"Echo {66FFCC}%s",text);
     return 0;
 }
+
+// Automated loopback test only. Count unique payloads independently of delivery order.
+new bool:mapPoints[MAX_PLAYERS][100], pointCount[MAX_PLAYERS];
+public OnPlayerConnect(playerid) {
+    pointCount[playerid]=0;
+    for (new i=0;i<100;i++) mapPoints[playerid][i]=false;
+    return 1;
+}
+public OnPlayerClickMap(playerid,Float:fX,Float:fY,Float:fZ) {
+    if (fY!=-1234.0 || fZ!=12.0 || fX<0.0 || fX>=100.0) return 0;
+    new index=floatround(fX);
+    if (index>=100 || mapPoints[playerid][index]) return 0;
+    mapPoints[playerid][index]=true;
+    if (++pointCount[playerid]==100) SendClientMessage(playerid,-1,"100 unique map clicks");
+    return 1;
+}

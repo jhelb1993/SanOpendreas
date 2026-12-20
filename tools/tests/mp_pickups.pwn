@@ -1,6 +1,6 @@
 #include <open.mp>
 #if !defined VISIBILITY_MENU
-const TestRows = 8;
+const TestRows = 9;
 new TestActions[][][] = {
     {"3D pickups", "/models"},
     {"Contact test", "/contact"},
@@ -9,9 +9,23 @@ new TestActions[][][] = {
     {"Widescreen", "/wide"},
     {"Reset HUD", "/resethud"},
     {"Scoreboard", "/scoretest"},
+    {"Pool stress", "/poolstress"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
+new bool:stressActive[MAX_PLAYERS], stressItems[MAX_PLAYERS][160], stressZones[MAX_PLAYERS][260];
+stock ClearStress(playerid) {
+    if (!stressActive[playerid]) return;
+    stressActive[playerid]=false;
+    for (new i=0;i<160;i++) if (stressItems[playerid][i]!=INVALID_PICKUP)
+        DestroyPlayerPickup(playerid,stressItems[playerid][i]);
+    for (new i=0;i<260;i++) if (stressZones[playerid][i]!=INVALID_GANG_ZONE)
+        PlayerGangZoneDestroy(playerid,stressZones[playerid][i]);
+}
+public OnPlayerDisconnect(playerid,reason) {
+    stressActive[playerid]=false;
+    return 1;
+}
 main() {}
 public OnGameModeInit() {
     CreateTestMenu();
@@ -22,6 +36,9 @@ public OnGameModeInit() {
 new items[MAX_PLAYERS][4];
 new bool:contactOnly[MAX_PLAYERS];
 stock ClearItems(playerid) {
+    #if !defined VISIBILITY_MENU
+        ClearStress(playerid);
+    #endif
     for (new i=0;i<4;i++) {
         if (items[playerid][i]!=INVALID_PICKUP) DestroyPlayerPickup(playerid,items[playerid][i]);
         items[playerid][i]=INVALID_PICKUP;
@@ -74,6 +91,26 @@ stock PickupCommand(playerid, const cmdtext[]) {
         SetPlayerTime(playerid,12,0);
         return 1;
     }
+    #if !defined VISIBILITY_MENU
+        if (!strcmp(cmdtext,"/poolstress")) {
+            ClearItems(playerid);
+            stressActive[playerid]=true;
+            for (new i=0;i<160;i++)
+                stressItems[playerid][i]=CreatePlayerPickup(playerid,i==159 ? 1240 : 1212,1,
+                    x+float(i%16)-8.0,y+12.0-float(i/16),z);
+            for (new i=0;i<260;i++) {
+                new Float:left=x+float(i%20)*4.0-40.0,Float:bottom=y+float(i/20)*4.0-26.0;
+                new zone=CreatePlayerGangZone(playerid,left,bottom,left+3.5,bottom+3.5);
+                stressZones[playerid][i]=zone;
+                if (zone==INVALID_GANG_ZONE) continue;
+                PlayerGangZoneShow(playerid,zone,0x30BB8088);
+                if (i>=256) PlayerGangZoneFlash(playerid,zone,0xFF4020FF);
+            }
+            if (TestActive(playerid)) TestClose(playerid);
+            SendClientMessage(playerid,-1,"160 pickups and 260 radar zones. Use /tests > Clear to remove them.");
+            return 1;
+        }
+    #endif
     if (!strcmp(cmdtext,"/models")) {
         ClearItems(playerid);
         contactOnly[playerid]=false;
@@ -90,6 +127,9 @@ stock PickupCommand(playerid, const cmdtext[]) {
         return 1;
     }
     if (!strcmp(cmdtext,"/clear")) {
+        #if !defined VISIBILITY_MENU
+            if (stressActive[playerid] && TestActive(playerid)) TestClose(playerid);
+        #endif
         ClearItems(playerid);
         return 1;
     }

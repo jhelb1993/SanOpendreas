@@ -1,3 +1,4 @@
+#include "stream_url.h"
 #include "session.h"
 #include "endpoint.h"
 #include <ctime>
@@ -113,14 +114,16 @@ void Session::fail(const char *why,bool transient) {
         io.close();
     phase = Phase::Failed;
     memset(queued,0,sizeof queued);
-    memset(retry,0,sizeof retry);
-    for (auto& item:outstanding) item={};
-    length=queuedCount=0;
+    clearOutbound();
+    queuedCount=0;
     error = why;
 }
 // A mode reload keeps the socket, reliability windows, roster and chat alive.
 void Session::resetGame() {
     downloads.reset();
+    // Unsent gameplay events must not cross a game mode restart.
+    memset(outbox,0,usedOut);
+    usedOut=0;
     ++gameRevision;
     settings={};
     passengerShop={};
@@ -168,7 +171,8 @@ void Session::resetGame() {
     labels.release();
     for (int i=0;i<labels.size();i++) labels[i]={};
     for (auto& v:checkpoints) v={};
-    for (auto& v:pickups) v={};
+    pickups.reset();
+    contact={};
     for (auto& drop:cashDrops) drop={};
     for (auto& s:shots) s={};
     projectiles=subscribe=false;
@@ -193,7 +197,8 @@ void Session::leave() {
     if (live() && phase!=Phase::Retry) {
         if (phase >= Phase::Joining) {
             uint8_t bye=32;
-            message(&bye,8);
+            // Closing the socket immediately, so no retry slot is needed.
+            transmit(&bye,8,true,nullptr);
         }
         if (live()) io.close();
     }
@@ -208,15 +213,13 @@ void Session::leave() {
     backlogSize=0;
     memset(ordered,0,sizeof ordered);
     memset(sequenced,0,sizeof sequenced);
-    for (auto& item:outstanding) item={};
+    clearOutbound();
     memset(names,0,sizeof names);
     requestedScores=false;
     for (auto& score:scores) score={};
     lines=0;
     memset(joinPassword,0,sizeof joinPassword);
-    memset(retry,0,sizeof retry);
     phase = Phase::Idle;
-    length = 0;
 }
 void Session::join(const Config &cfg, uint32_t t,const char* password) {
     leave();
@@ -269,7 +272,63 @@ void Session::openRequest() {
     if (!wire(packet, 3))
         fail("SEND FAILED",true);
 }
-void Session::message(const uint8_t *p, unsigned count, bool reliable) {
+void Session::clearOutbound() {
+    for (auto& item:outstanding) item={};
+    memset(outbox,0,usedOut);
+    usedOut=rtt=variation=0;
+}
+Session::Reliable* Session::available() {
+    for (auto& item:outstanding) if (!item.size) return &item;
+    return nullptr;
+}
+void Session::acknowledge(unsigned lo,unsigned hi) {
+    for (auto& item:outstanding) {
+        if (!item.size || item.seq<lo || item.seq>hi) continue;
+        // A retransmitted frame's ACK cannot identify the original send.
+        if (!item.attempts) {
+            unsigned sample=now-item.first;
+            if (!sample) sample=1;
+            if (!rtt) { rtt=sample; variation=sample/2; }
+            else {
+                const unsigned diff=sample>rtt ? sample-rtt : rtt-sample;
+                variation=(3*variation+diff)/4;
+                rtt=(7*rtt+sample)/8;
+            }
+        }
+        item={};
+    }
+}
+void Session::message(const uint8_t* p,unsigned count,bool reliable) {
+    if (!live() || phase==Phase::Retry) return;
+    if (!reliable) return transmit(p,count,false,nullptr);
+    if (!usedOut) {
+        if (auto* slot=available()) return transmit(p,count,true,slot);
+    }
+    if (count>250*8) return fail("MESSAGE TOO LARGE");
+    unsigned n=(count+7)/8;
+    if (n+2>sizeof outbox-usedOut) return fail("RELIABLE BACKLOG FULL",true);
+    outbox[usedOut++]=uint8_t(count);
+    outbox[usedOut++]=uint8_t(count>>8);
+    memcpy(outbox+usedOut,p,n);
+    usedOut+=n;
+}
+void Session::flushOutbox() {
+    unsigned done=0;
+    while (done<usedOut) {
+        auto* slot=available();
+        if (!slot) break;
+        const unsigned bits=outbox[done]+256u*outbox[done+1];
+        transmit(outbox+done+2,bits,true,slot);
+        if (!live()) return;
+        done+=2+(bits+7)/8;
+    }
+    if (done) {
+        usedOut-=done;
+        memmove(outbox,outbox+done,usedOut);
+        memset(outbox+usedOut,0,done);
+    }
+}
+void Session::transmit(const uint8_t* p,unsigned count,bool reliable,Reliable* slot) {
     uint8_t data[256]{};
     Bits b(data, sizeof data);
     b.bits(1);
@@ -284,25 +343,12 @@ void Session::message(const uint8_t *p, unsigned count, bool reliable) {
     n += b.bytes();
     if (!wire(data, n))
         return fail("SEND FAILED",true);
-    if (reliable) {
-        // Damage and death can be sent in one simulation step. Retain
-        // earlier unacknowledged frames when advancing the retry slot.
-        if (length) {
-            Reliable* freeSlot=nullptr;
-            for (auto& item:outstanding) if (!item.size) { freeSlot=&item; break; }
-            if (!freeSlot) return fail("RELIABLE SEND QUEUE FULL");
-            freeSlot->attempts=attempts;
-            freeSlot->size=length;
-            freeSlot->time=sent;
-            freeSlot->seq=pending;
-            memcpy(freeSlot->data,retry,length);
-            memset(retry,0,length);
-        }
-        pending = number;
-        sent = now;
-        attempts=0;
-        length = n;
-        memcpy(retry, data, n);
+    if (slot) {
+        slot->seq=number;
+        slot->first=slot->time=now;
+        slot->attempts=0;
+        slot->size=n;
+        memcpy(slot->data,data,n);
     }
     number++;
 }
@@ -433,6 +479,15 @@ void Session::accept() {
     started = now;
     rpc(129);
 }
+void Remote::syncWeapon(unsigned value,uint16_t sequence,uint32_t now) {
+    // Movement and bullets share RakNet message numbers but may arrive in
+    // either order. A pre-shot snapshot still carries valid movement.
+    if (shotSeen && now-shotTime<500 && uint16_t(sequence-lastBullet-1)>=32767) return;
+    if (weapon!=int(value)) {
+        if (!aimSeen || uint16_t(sequence-aimSerial-1)<32767) weaponState=0;
+        weapon=value;
+    }
+}
 void Remote::footSnapshot(const Spawn& next,const float* velocity,uint32_t now) {
     from=sample(now);
     const bool snap=!synced || car || now-time>500 ||
@@ -446,19 +501,29 @@ void Remote::footSnapshot(const Spawn& next,const float* velocity,uint32_t now) 
 Spawn Remote::sample(uint32_t now) const {
     const unsigned age=now-time;
     if (age>0x7fffffff) return to;
+    Spawn out=to;
     if (age<blendMs) {
         float t=float(age)/blendMs;
-        return {from.x+t*(to.x-from.x),from.y+t*(to.y-from.y),from.z+t*(to.z-from.z),
-                from.angle+t*remainderf(to.angle-from.angle,360.f),to.skin};
+        out={from.x+t*(to.x-from.x),from.y+t*(to.y-from.y),from.z+t*(to.z-from.z),
+             from.angle+t*remainderf(to.angle-from.angle,360.f),to.skin};
     }
-    Spawn out=to;
     if (!health || car || surf.vehicle || surf.object) return out;
-    // Bridge up to two missing updates (100 ms maximum). Hold the endpoint on
-    // longer outages so the avatar cannot drift or rewind.
-    float dt=fminf((age-blendMs)*.001f,fminf(.1f,blendMs*.002f));
     const float v2=travel[0]*travel[0]+travel[1]*travel[1]+travel[2]*travel[2];
-    if (v2*dt*dt>1.f) dt=1.f/sqrtf(v2);
-    out.x+=travel[0]*dt; out.y+=travel[1]*dt; out.z+=travel[2]*dt;
+    if (age>=blendMs) {
+        float dt=fminf((age-blendMs)*.001f,fminf(.1f,blendMs*.002f));
+        if (v2*dt*dt>1.f) dt=1.f/sqrtf(v2);
+        out.x+=travel[0]*dt; out.y+=travel[1]*dt; out.z+=travel[2]*dt;
+    }
+    // A late sample can trail our prediction. Hold only its backwards
+    // component until travel catches up. Preserve turns and the wire pose.
+    const float dx=out.x-from.x,dy=out.y-from.y,dz=out.z-from.z;
+    const float along=dx*travel[0]+dy*travel[1]+dz*travel[2];
+    const float ex=to.x-from.x,ey=to.y-from.y,ez=to.z-from.z;
+    if (along<0 && v2>.25f && ex*ex+ey*ey+ez*ez<.25f) {
+        out.x-=travel[0]*along/v2;
+        out.y-=travel[1]*along/v2;
+        out.z-=travel[2]*along/v2;
+    }
     return out;
 }
 Remote* Session::incomingPeer(unsigned player) {
@@ -642,8 +707,13 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
     unsigned animWord=b.bits(1) ? b.le(4) : 0;
     unsigned animation=animWord&65535;
     if (!b.ok || !inWorld(next.x,next.y,next.z) || w2<-.001f || !(speed>=0 && speed<=100)) return;
+    const unsigned interval=settings.lan ? 15 : settings.footMs>150 ? 150 : settings.footMs;
+    const unsigned gap=now-r->time;
+    const bool delayed=r->synced && !r->car && gap>2*interval && gap<=500;
     r->footSnapshot(next,velocity,now);
-    r->blendMs=settings.lan ? 15 : settings.footMs>150 ? 150 : settings.footMs;
+    // Spread the first correction after missing updates over at most one
+    // extra interval. A regular snapshot restores negotiated timing.
+    r->blendMs=delayed ? (interval>75 ? 150 : 2*interval) : interval;
     if (surf.vehicle!=r->surf.vehicle || surf.object!=r->surf.object) {
         r->from=next;
         for (auto& axis:r->travel) axis=0;
@@ -722,7 +792,7 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
         }
     }
     r->attacking=attack;
-    r->weapon=weapon;
+    r->syncWeapon(weapon,serial,now);
     r->aiming=(keys&128)!=0;
     r->serial=serial;
     r->synced=true;
@@ -826,7 +896,7 @@ void Scene::reset() {
     memset(slots,0,sizeof slots);
     for (auto& o:objects) o.id=-1;
     for (auto& m:materials) m.owner=-1;
-    for (auto& z:zones) z.id=-1;
+    zones.reset();
     count=0;
     memset(heads,0,sizeof heads);
     dirty=true;
@@ -935,11 +1005,7 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
         return true;
     }
     if (code==108 || code==120 || code==121 || code==85) {
-        Zone* slot=nullptr;
-        for (auto& v:zones) {
-            if (v.id==id) { slot=&v; break; }
-            if (code==108 && !slot && v.id<0) slot=&v;
-        }
+        auto* slot=zones.slot(id,code==108 && n>=22);
         if (!slot) return true;
         if (code==108 && n>=22) {
             float x=real(p+2),y=real(p+6),u=real(p+10),v=real(p+14);
@@ -1186,22 +1252,76 @@ void Session::respond(bool accept,const char* text) {
         clickTextDraw(id);
     }
 }
-void Session::collect(float x,float y,float z,bool driving) {
-    if (phase!=Phase::Playing || health<=0 || spectating) return;
-    // Death money is local. It never sends a server pickup ID (RPC 131).
-    for (auto& d:cashDrops) if (d.amount && d.interior==world.interior) {
-        float dx=x-d.x,dy=y-d.y,dz=z-d.z;
-        if (dx*dx+dy*dy+dz*dz<2.25f) { money+=d.amount; d={}; }
+// Keep a bounded max heap. Map and equipment renderers use the same
+// camera-relative selection, independent of server creation order.
+int Session::nearbyPickups(float x,float y,float z,const Pickup* (&out)[VisiblePickups]) const {
+    float distances[VisiblePickups];
+    int count=0;
+    for (int i=0;i<pickups.size();++i) {
+        const auto& p=pickups[i];
+        if (p.id<0 || p.inside) continue;
+        const float dx=x-p.x,dy=y-p.y,dz=z-p.z,d=dx*dx+dy*dy+dz*dz;
+        if (d>90*90) continue;
+        int k=0;
+        if (count<VisiblePickups) {
+            k=count++;
+            while (k && d>distances[(k-1)/2]) {
+                const int parent=(k-1)/2;
+                out[k]=out[parent]; distances[k]=distances[parent]; k=parent;
+            }
+        } else {
+            if (d>=distances[0]) continue;
+            while (2*k+1<count) {
+                int child=2*k+1;
+                if (child+1<count && distances[child+1]>distances[child]) ++child;
+                if (d>=distances[child]) break;
+                out[k]=out[child]; distances[k]=distances[child]; k=child;
+            }
+        }
+        out[k]=&p;
+        distances[k]=d;
     }
-    for (auto& v:pickups) if (v.id>=0 && v.type!=1 && (v.type!=14 || driving)) {
-        float dx=x-v.x,dy=y-v.y,dz=z-v.z;
-        bool near=dx*dx+dy*dy+dz*dz<2.25f;
-        if (near && !v.inside) {
-            if (length) continue;
+    return count;
+}
+void Session::collect(float x,float y,float z,bool driving) {
+    if (phase!=Phase::Playing || health<=0 || spectating) { contact={}; return; }
+    const float dx=x-contact.x,dy=y-contact.y,dz=z-contact.z;
+    const float length2=dx*dx+dy*dy+dz*dz;
+    const unsigned elapsed=now-contact.stamp;
+    const float limit=1.5f+elapsed*(driving ? .18f : .025f);
+    const bool sweep=contact.valid && contact.area==unsigned(world.interior) &&
+        contact.car==riding && contact.driving==driving && elapsed<=250 &&
+        length2>.00001f && length2<=limit*limit;
+    auto touches=[&](float px,float py,float pz,bool path) {
+        float a=x-px,b=y-py,c=z-pz;
+        if (path && sweep) {
+            const float t=fminf(1,fmaxf(0,(a*dx+b*dy+c*dz)/length2));
+            a-=t*dx; b-=t*dy; c-=t*dz;
+        }
+        return a*a+b*b+c*c<2.25f;
+    };
+    contact={x,y,z,now,unsigned(world.interior),riding,true,driving};
+    // Death money is local. It never sends a server pickup ID (RPC 131).
+    for (auto& d:cashDrops) if (d.amount && d.interior==world.interior && touches(d.x,d.y,d.z,false)) {
+        money+=d.amount;
+        d={};
+    }
+    for (int i=0;i<pickups.size();i++) {
+        auto& v=pickups[i];
+        if (v.id<0 || v.type==1) continue;
+        if (v.type!=14 || driving) {
+            if (!v.inside && touches(v.x,v.y,v.z,!v.fresh)) v.pending=true;
+            v.inside=touches(v.x,v.y,v.z,false);
+        } else v.inside=false;
+        v.fresh=false;
+        // Preserve a fast crossing even when all reliable slots are busy.
+        // Deleting or replacing this pickup cancels its unsent contact.
+        if (v.pending && !usedOut && available()) {
             uint8_t data[]={uint8_t(v.id),uint8_t(v.id>>8),0,0};
             rpc(131,data,4);
+            if (!live()) return;
+            v.pending=false;
         }
-        v.inside=near;
     }
 }
 #ifdef MP_STRINGS
@@ -1269,31 +1389,6 @@ void Session::answerAudio(bool allow) {
     stream.changed=true;
 }
 
-// Keep the approval text identical to the HTTP authority. No userinfo,
-// control characters, ambiguous backslashes or URL lists.
-static bool streamOrigin(Session::Stream& s) {
-    unsigned base=!strncmp(s.url,"https://",8) ? 8 : !strncmp(s.url,"http://",7) ? 7 : 0;
-    if (!base) return false;
-    unsigned i=base;
-    for (;s.url[i] && s.url[i]!='/' && s.url[i]!='?';i++) {
-        char c=s.url[i];
-        if (c==':') break;
-        if (!(c>='a' && c<='z') && !(c>='A' && c<='Z') &&
-            !(c>='0' && c<='9') && c!='.' && c!='-') return false;
-    }
-    if (i==base) return false;
-    if (s.url[i]==':') {
-        unsigned port=0;
-        while (s.url[++i]>='0' && s.url[i]<='9') {
-            port=port*10+unsigned(s.url[i]-'0');
-            if (port>65535) return false;
-        }
-        if (!port || (s.url[i] && s.url[i]!='/' && s.url[i]!='?')) return false;
-    }
-    if (i>=sizeof s.origin) return false;
-    memcpy(s.origin,s.url,i);
-    return true;
-}
 bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
     if (code==50) {
         // A server command is untrusted text. Never replay it as user input.
@@ -1303,7 +1398,9 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
     }
     if (code==97) {
         // A legacy drop belongs to a player. RPC 63 uses a separate ID space.
-        if (n==1) for (auto& v:pickups) if (v.droppedBy==p[0]) v={};
+        if (n==1) {
+            if (auto* v=pickups.slot(65536+p[0],false)) *v={};
+        }
         return true;
     }
     if (code==102) {
@@ -1376,7 +1473,7 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
             if (c<=32 || c>=127 || c=='\\') return true;
             next.url[i]=char(c);
         }
-        if (!streamOrigin(next)) return true;
+        if (!streamOrigin(next.url,next.origin)) return true;
         const auto* v=p+1+p[0];
         next.x=real(v); next.y=real(v+4); next.z=real(v+8); next.range=real(v+12);
         next.spatial=v[16]!=0;
@@ -1574,15 +1671,12 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
     if ((code==95 || code==63) && n>=4) {
         unsigned id=integer(p,4);
         if (id>65535) return true;
-        Marker* slot=nullptr;
-        for (auto& v:pickups) {
-            if (v.id==int(id)) { slot=&v; break; }
-            if (!slot && v.id<0) slot=&v;
+        if (code==63) {
+            if (auto* slot=pickups.slot(id,false)) *slot={};
+        } else if (n>=24 && inWorld(real(p+12),real(p+16),real(p+20))) {
+            if (auto* slot=pickups.slot(id,true))
+                *slot={int(id),int(integer(p+4,4)),int(integer(p+8,4)),real(p+12),real(p+16),real(p+20)};
         }
-        if (!slot) return true;
-        if (code==63) *slot={};
-        else if (n>=24 && inWorld(real(p+12),real(p+16),real(p+20)))
-            *slot={int(id),int(integer(p+4,4)),int(integer(p+8,4)),real(p+12),real(p+16),real(p+20)};
         return true;
     }
     return false;
@@ -1698,7 +1792,7 @@ static bool uptimeMs(uint32_t& ms) {
 #endif
     return true;
 }
-void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
+void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     if (code==48 || code==179 || code==183 || code==185) {
         if (config.dl && live() && phase>=Phase::Joining)
             if (auto why=downloads.receive(code,p,n,config,now)) fail(why);
@@ -2008,6 +2102,9 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
         const unsigned number=integer(p+2,2);
         auto* v=vehicle(number);
         if (!v || !r || r->health<=0) return;
+        // A reliable door event can overtake an older unreliable seat update.
+        // Keep newer foot positions, but never resurrect a seat after RPC 154.
+        const bool newer=serial>=0 && (!r->synced || uint16_t(serial-r->serial-1)<32767);
         if (code==26) {
             if (r->car || (p[4] && !v->passengers())) return;
             unsigned place=0;
@@ -2021,10 +2118,19 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
                 if (place>v->passengers()) return;
             }
             r->door={number,place,now,false,!place && driven(number)};
-        } else if (r->car==number) {
-            r->door={number,r->seat,now,true};
-            r->car=r->seat=0;
-        } else if (r->door.vehicle==number && !r->door.exiting) r->door={};
+        } else {
+            // The first seat snapshot itself may be delayed or missing.
+            if (newer && (!r->car || r->car==number)) {
+                r->serial=serial;
+                r->synced=true;
+            }
+            if (r->car==number && newer) {
+                r->door={number,r->seat,now,true};
+                r->car=r->seat=0;
+                r->speed=0;
+                r->cuffed=r->attacking=r->aiming=false;
+            } else if (!r->car && r->door.vehicle==number && !r->door.exiting) r->door={};
+        }
         return;
     }
     if (code==161 && n==4 && p[2]<=1 && p[3]<=1) {
@@ -2372,11 +2478,8 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
             r->door={}; r->car=r->seat=0; r->contact=false;
             int model=scm::Inventory::model(r->weapon);
             if (model>0 && (r->weapon<16 || r->weapon>18)) {
-                for (auto& slot:pickups) if (slot.id<0) {
-                    slot={65536+*p,model,1,r->to.x,r->to.y,r->to.z};
-                    slot.droppedBy=*p;
-                    break;
-                }
+                if (auto* slot=pickups.slot(65536+*p,true))
+                    *slot={65536+*p,model,1,r->to.x,r->to.y,r->to.z,*p};
             }
         }
         return;
@@ -2618,7 +2721,7 @@ void Session::unsupported(bool rpc,unsigned code,unsigned bytes) {
     flags|=mask;
     fprintf(stderr,"SA:MP unhandled %s %u (%u bytes)\n",rpc ? "RPC" : "packet",code,bytes);
 }
-void Session::handle(const uint8_t *p, unsigned n) {
+void Session::handle(const uint8_t *p, unsigned n,int serial) {
     if (!n)
         return;
     switch (p[0]) {
@@ -2738,7 +2841,7 @@ void Session::handle(const uint8_t *p, unsigned n) {
             0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
         };
         if (!(handled[p[1]>>3]&(1u<<(p[1]&7)))) unsupported(true,p[1],bytes);
-        onRpc(p[1],payload,bytes);
+        onRpc(p[1],payload,bytes,serial);
         return;
     }
     default:
@@ -2776,12 +2879,7 @@ void Session::datagram(const uint8_t *p, unsigned n) {
             unsigned lo = b.le(2), hi = single ? lo : b.le(2);
             if (!b.ok)
                 return;
-            for (auto& item:outstanding)
-                if (item.size && item.seq>=lo && item.seq<=hi) item={};
-            if (pending >= lo && pending <= hi) {
-                memset(retry,0,length);
-                length = 0;
-            }
+            acknowledge(lo,hi);
         }
         last = now;
     }
@@ -2860,7 +2958,7 @@ void Session::dispatch(uint16_t serial,const uint8_t* p,unsigned n) {
                 }
             }
         }
-    } else handle(p,n);
+    } else handle(p,n,serial);
 }
 void Session::deliver(Delivery packet,const uint8_t* p,unsigned n) {
     const unsigned channel=packet.channel;
@@ -3006,6 +3104,16 @@ void Vehicle::driverSnapshot(unsigned driver,const Spawn& next,const float* spee
     pos=next;
     updated=now;
     memcpy(velocity,speed,sizeof velocity);
+}
+float Vehicle::renderBlend(float gap,float vertical,float speed,float dt,bool moving,bool fresh) const {
+    // A fast car can travel over eight metres during a short outage.
+    // Scale the snap threshold with velocity, but always honour corrections.
+    const float range=8.f+(moving ? fminf(16.f,speed*.3f) : 0.f);
+    if (fresh || correction || gap>range || fabsf(vertical)>8.f) return 1.f;
+    const float expected=speed*(dt+1.f/24.f);
+    const float excess=moving ? fmaxf(0,gap-expected-1.f) : 0.f;
+    const float rate=24.f/(1.f+fminf(1.f,excess*.5f));
+    return 1.f-expf(-rate*dt);
 }
 Spawn Vehicle::predicted(uint32_t time,float* motion) const {
     Spawn out=pos;
@@ -3370,9 +3478,9 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
     r->door={};
     r->surf={};
     r->car=v->id; r->seat=place; r->cuffed=cuffed;
-    r->speed=speed*50; r->health=hp; r->armour=shield; r->weapon=weapon;
+    r->speed=speed*50; r->health=hp; r->armour=shield; r->syncWeapon(weapon,serial,now);
     r->time=now; r->synced=true; r->serial=serial;
-    r->aiming=driveBy && (weapon==28 || weapon==29 || weapon==32);
+    r->aiming=driveBy && (r->weapon==28 || r->weapon==29 || r->weapon==32);
     r->attacking=r->aiming && (keys&4);
     r->contact=false;
 }
@@ -3487,9 +3595,11 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     r->shotSeen=true;
     r->shotTime=now;
     r->fired=true;
-    r->weapon=weapon;
+    r->shotWeapon=weapon;
+    const bool current=!r->synced || uint16_t(serial-r->serial-1)<32767;
+    if (current) r->weapon=weapon;
     // A newer AimSync may already have arrived. Still process damage once.
-    if (!r->aimSeen || now-r->aimTime>=500 || uint16_t(serial-r->aimSerial-1)<32767) {
+    if (r->weapon==weapon && (!r->aimSeen || now-r->aimTime>=500 || uint16_t(serial-r->aimSerial-1)<32767)) {
         r->weaponState=0;
         const float horizontal=hypotf(tx-x,ty-y);
         if (horizontal>.00001f) r->aimHeading=atan2f(x-tx,ty-y);
@@ -3730,15 +3840,22 @@ void Session::update(uint32_t t) {
     }
     if (phase == Phase::Opening && now - sent >= 1000)
         openRequest();
-    else if (length && now - sent >= 600) {
-        sent = now;
-        if (++attempts>16 || !wire(retry, length))
-            return fail("SEND FAILED",true);
-    }
-    for (auto& item:outstanding) if (item.size && now-item.time>=600) {
-        if (++item.attempts>16 || !wire(item.data,item.size)) return fail("SEND FAILED",true);
+    if (!live()) return;
+    // Keep the original 600 ms floor on fast links, allow for jitter
+    // on slow ones, and retain the session's ten-second silence limit.
+    const unsigned timeout=rtt+4*variation;
+    const unsigned delay=timeout<600 ? 600 : timeout>2500 ? 2500 : timeout;
+    for (auto& item:outstanding) if (item.size) {
+        if (now-item.time<delay) continue;
+        // A mode restart can span several seconds with a live connection.
+        // Count actual retries rather than time spent outside update().
+        if (item.attempts>=16) return fail("ACK TIMEOUT",true);
+        if (!wire(item.data,item.size)) return fail("SEND FAILED",true);
+        ++item.attempts;
         item.time=now;
     }
+    flushOutbox();
+    if (!live()) return;
     if (phase==Phase::Playing && now-statsTime>=100 && (sentDrunk!=drunk || sentMoney!=money)) {
         uint8_t stats[9]={205};
         for (int i=0;i<4;i++) {
@@ -3770,12 +3887,12 @@ void Session::update(uint32_t t) {
             return fail("SPAWN TIMEOUT");
         }
     }
-    // Never replace the retransmission buffer of a pending spawn or chat.
-    if (phase==Phase::Playing && subscribe && !length && !queuedCount) {
+    // Give queued gameplay RPCs the first slots released by ACKs.
+    if (phase==Phase::Playing && subscribe && !usedOut && available() && !queuedCount) {
         projectiles=chat("/gtprojectiles");
         subscribe=false;
     }
-    if (phase==Phase::Playing && !length && queuedCount) {
+    if (phase==Phase::Playing && !usedOut && available() && queuedCount) {
         uint8_t payload[133]{};
         const Rcon rcon(queued[0]);
         const bool console=rcon.command!=nullptr,command=queued[0][0]=='/';

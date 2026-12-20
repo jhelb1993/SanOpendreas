@@ -38,6 +38,28 @@ public:
     const T& operator[](unsigned i) const { return pages[i/Block]->items[i%Block]; }
 };
 
+// Sparse wire IDs share stable slots. Deletions leave holes for reuse;
+// pages are added only when no slot is free, never on a lookup or delete.
+template<class T,unsigned N,unsigned Block>
+struct SlotPages : Pages<T,N,Block,mem::TAG_WORLD> {
+    T* slot(int id,bool create) {
+        T* empty=nullptr;
+        const int n=this->size();
+        for (int i=0;i<n;i++) {
+            auto& item=(*this)[i];
+            if (item.id==id) return &item;
+            if (!empty && item.id<0) empty=&item;
+        }
+        if (!create) return nullptr;
+        if (empty) return empty;
+        return this->grow() ? &(*this)[n] : nullptr;
+    }
+    void reset() {
+        this->release();
+        for (unsigned i=0;i<Block;i++) (*this)[i]={};
+    }
+};
+
 // Keep decoded state outside the live handle space. Only the small index
 // array moves when an entity leaves the queue before reaching the front.
 template<class T, unsigned N>

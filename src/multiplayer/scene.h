@@ -40,7 +40,8 @@ struct Scene {
     void refill(Object& slot);
     struct Material { int owner=-1,index{}; mp_material value{}; };
     Material materials[Capacity]{};
-    Zone zones[256]{};
+    static constexpr int MaxZones=1024;
+    SlotPages<Zone,MaxZones,64> zones;
     Removal removals[1024]{};
     unsigned heads[257]{},count{};
     uint32_t generation{};

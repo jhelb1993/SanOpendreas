@@ -177,6 +177,15 @@ public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {
             }
             return 1;
         }
+        if (response && listitem>=sizeof cues+8 && listitem<=sizeof cues+11) {
+            switch (listitem-sizeof cues) {
+                case 8: PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/redirect");
+                case 9: PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/list.pls");
+                case 10: PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/radio.aac");
+                case 11: PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/master.m3u8");
+            }
+            return 1;
+        }
         if (response && listitem==sizeof cues+1) {
             PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/radio.ogg");
             return 1;
@@ -309,7 +318,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     }
     if (!strcmp(cmdtext,"/sounds")) {
         if (TestActive(playerid)) TestClose(playerid);
-        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall\nPCM WAV stream\nOgg Vorbis stream\nStereo air horn\nFreezer door (3 m)\nFreezer door (30 m)\nStart conveyor\nStop conveyor\nTempest warp","Select","Back");
+        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall\nPCM WAV stream\nOgg Vorbis stream\nStereo air horn\nFreezer door (3 m)\nFreezer door (30 m)\nStart conveyor\nStop conveyor\nTempest warp\nRedirect to M3U\nPLS playlist\nAAC stream\nHLS stream","Select","Back");
         return 1;
     }
     if (!strcmp(cmdtext,"/letters")) {

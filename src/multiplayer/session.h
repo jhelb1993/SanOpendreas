@@ -72,6 +72,7 @@ struct Vehicle {
     void driverSnapshot(unsigned driver,const Spawn& next,const float* speed,uint32_t now);
     float acceleration{}; // horizontal speed change in m/s²
     Spawn predicted(uint32_t now,float* motion=nullptr) const;
+    float renderBlend(float gap,float vertical,float speed,float dt,bool moving,bool fresh) const;
 };
 struct Action {
     char name[80]{};
@@ -143,6 +144,11 @@ struct Remote {
     float aimHeading{};
     uint16_t lastBullet{};
     bool shotSeen{};
+    uint8_t shotWeapon{};
+    void syncWeapon(unsigned value,uint16_t sequence,uint32_t now);
+    bool visibleShot(uint32_t now) const {
+        return shotSeen && shotWeapon==weapon && now-shotTime<450 && health>0;
+    }
     float travel[3]{}; // metres per second from packet 207
     void footSnapshot(const Spawn& next,const float* velocity,uint32_t now);
     Spawn sample(uint32_t now) const;
@@ -155,8 +161,7 @@ class Session {
     Vehicle* incomingCar(unsigned number);
     Config config;
     uint32_t sync{}, last{}, started{}, ping{}, sent{}, now{};
-    uint16_t port{}, number{}, pending{}, cookie{};
-    unsigned length{}, attempts{};
+    uint16_t port{}, number{}, cookie{};
     void spawnPlayer();
     Spawn spawnInfo{};
     bool awaitingRespawn{}, forceClass{}, wasted{}, releasePending{};
@@ -183,7 +188,6 @@ class Session {
     } fragments[2];
     void fragment(Delivery,unsigned id,unsigned part,unsigned parts,const uint8_t*,unsigned);
     char joinPassword[33]{};
-    uint8_t retry[256]{};
     uint16_t seen[128]{};
     bool received[128]{};
     void fail(const char *,bool transient=false);
@@ -197,8 +201,8 @@ class Session {
     void message(const uint8_t *, unsigned, bool reliable = true);
     void rpc(unsigned, const uint8_t * = nullptr, unsigned = 0);
     void rpcBits(unsigned,const uint8_t*,unsigned);
-    void handle(const uint8_t *, unsigned);
-    void onRpc(unsigned, const uint8_t *, unsigned);
+    void handle(const uint8_t *, unsigned,int serial=-1);
+    void onRpc(unsigned, const uint8_t *, unsigned,int serial);
     void request();
     scm::Inventory classGear{}, sentGear{};
     uint32_t aimSent{}, gearSent{}, died{};
@@ -207,8 +211,22 @@ class Session {
     uint8_t repeatWeapon{},releaseAim[32]{};
     void sendGear();
     uint32_t releaseTime{};
-    struct Reliable { uint8_t data[256]; unsigned size, attempts; uint16_t seq; uint32_t time; };
-    Reliable outstanding[16]{};
+    struct Reliable {
+        uint8_t data[256];
+        uint16_t size,seq;
+        uint32_t first,time;
+        unsigned attempts;
+    };
+    Reliable outstanding[17]{};
+    // FIFO of unsent payloads prefixed by their bit lengths. Assign
+    // sequence numbers only when the transport actually sends a frame.
+    uint8_t outbox[8192]{};
+    unsigned usedOut{},rtt{},variation{};
+    Reliable* available();
+    void transmit(const uint8_t*,unsigned,bool,Reliable*);
+    void flushOutbox();
+    void clearOutbound();
+    void acknowledge(unsigned lo,unsigned hi);
     void damage(bool taking,unsigned who,float amount,int weapon,int part,bool actor=false);
     void bullet(const uint8_t*,unsigned,uint16_t);
     void die(unsigned killer,int weapon);
@@ -343,9 +361,21 @@ class Session {
     struct Marker {
         int id=-1,model{},type{};
         float x{},y{},z{},radius{},nextX{},nextY{},nextZ{};
-        bool inside{};
+    } checkpoints[2];
+    struct Pickup {
+        int id=-1,model{},type{};
+        float x{},y{},z{};
         int droppedBy=-1;
-    } checkpoints[2],pickups[128];
+        bool inside{},fresh=true,pending{};
+    };
+    static constexpr int MaxPickups=4096, VisiblePickups=128;
+    SlotPages<Pickup,MaxPickups,128> pickups;
+    struct Contact {
+        float x{},y{},z{};
+        unsigned stamp{},area{},car{};
+        bool valid{},driving{};
+    } contact;
+    int nearbyPickups(float x,float y,float z,const Pickup* (&out)[VisiblePickups]) const;
     bool selecting{};
     int focus=-1;
     unsigned highlight{};

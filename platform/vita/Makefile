@@ -17,6 +17,11 @@ LIBS := -lSceHttp_stub -lSceSsl_stub -lSceNet_stub -lSDL2 -lSceAudio_stub -lSceA
 .DELETE_ON_ERROR:
 .PHONY: vita vita-test
 vita: $(OUT)/sanopendreas.vpk
+AAC_STREAM := $(OUT)/shared/platform/pc/audio_stream.o
+AAC_CC := $(CC)
+AAC_FLAGS := FLAGS
+include platform/pc/aac.mk
+OBJECTS += $(AAC_OBJ)
 
 $(OUT):
 	mkdir -p $@

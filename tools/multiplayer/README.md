@@ -110,6 +110,7 @@ wrapping and a burst of 16 messages. The fixture echoes typed messages.
 make -j4 build/multiplayer-test
 build/multiplayer-test
 build/multiplayer-test --chat 17777
+build/multiplayer-test --outbox 17777
 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_CHAT=1 build/linux/pc_walk_test game /tmp/chat
 ```
 
@@ -117,6 +118,13 @@ The offline network test injects reordered and duplicate messages, an
 out-of-order split RPC and stale sequenced updates. The Linux gameplay
 test sends `Grüße` and captures the echo. The fixture should log bytes
 `71 114 252 223 101`.
+
+The `--outbox` test connects to the local `mp_chat.pwn` fixture and sends
+100 distinct RPC 119 map positions in one step. The server confirms only
+after all 100 have arrived. The transport unit tests also withhold ACKs,
+repeat ACK ranges and verify that movement, damage, death and respawn
+continue across multiple windows. The send queue has an 8 KiB budget.
+A persistent backlog beyond this limit triggers a reconnect.
 
 ### Combat and moving cover
 
@@ -242,6 +250,13 @@ restores health, fills armour, pays $100 or gives an M4 with 120 rounds.
 Use `/tests` again to recreate the row or choose another test.
 **Contact test** places money at the player. The server confirms RPC 131
 and removes the pickup without awarding money. **Clear** removes the row.
+
+In the standalone pickup fixture, **Pool stress** creates 160 display
+pickups and 260 radar zones. The last four zones flash. Use **Clear** to
+remove both sets. Add `PC_TEST_MP_POOLS=1` to the online pickup check
+below to verify the counts and the 128-item rendering budget. The
+transport test fills all 4096 pickup slots and 1024 zone slots, checks
+reuse and reset, and drives through a pickup with the send window full.
 
 With the fixture on loopback port 17777, run the network and offline
 checks separately.
@@ -407,12 +422,26 @@ ID 0 stops the voice and ambience. ID 1 mutes interior ambience and IDs
 2–999 request tracks from the local ambience pack. Script effects use
 the same handler as SCM 018C.
 
+### Server radio
+
 `PlayAudioStreamForPlayer` accepts direct HTTP(S) MP3, Ogg Vorbis and PCM WAV URLs.
 WAV supports 8/16-bit mono or stereo from 8 to 96 kHz. Unix clients
 need the `curl` executable on PATH. Vita and 3DS use their system HTTP
-services. Use the final URL without redirects, playlists, HLS or AAC.
+services. The client follows up to five redirects and selects the first
+M3U entry, PLS File1 or HLS variant. Playlists are limited to 16 KiB
+and resolved URLs to 255 bytes. Live and finite HLS playlists support
+packed MP3 or ADTS AAC and MPEG-TS audio PES packets. Encrypted segments,
+byte ranges and fragmented MP4 are unsupported. Transport errors and
+temporary HTTP failures trigger up to three retries with increasing delays.
+A partially consumed HLS segment is never replayed automatically.
+
+Enable ADTS AAC with `MP_AAC=1` on each make invocation for Unix, Vita
+or 3DS. The first build downloads and verifies FAAD2 2.11.2 into
+`build/faad2-2.11.2`. The decoder is GPLv2 or later. See its COPYING file.
+Code from FAAD2 is copyright (c) Nero AG, www.nero.com
+
 The first request prompts for permission to contact the displayed origin.
-Switching origins asks again. Declining blocks streams until disconnect.
+Changing host, scheme or port asks again, including on redirects and playlist entries. Declining blocks streams until disconnect.
 `StopAudioStreamForPlayer` stops playback without changing permission.
 
 Run `python3 tools/tests/mp_radio.py` with ffmpeg and lame installed alongside
@@ -427,7 +456,11 @@ in the test mode before compiling it.
 
 With the loopback fixture running, check stereo balance, distance and mute
 using `make -j4 -f platform/pc/Makefile build/linux/mp_radio_test` followed
-by `build/linux/mp_radio_test`.
+by `build/linux/mp_radio_test`. Alternatively, `python3 tools/tests/mp_radio.py --test`
+starts isolated HTTP and HTTPS servers, runs the Linux test binary and
+stops both servers. It needs OpenSSL to issue a temporary loopback certificate.
+Build the test with `MP_AAC=1` for the AAC and MPEG-TS cases. The audio
+test menu includes M3U redirects, PLS, AAC and HLS examples.
 
 ## Server HUD and sound
 
@@ -614,3 +647,15 @@ by 65–105 ms and drops every seventeenth datagram during the second run.
 It compares positions at matching projectile ages and the final blast
 positions within 10 cm. This measures spatial agreement for one fixed
 shot. It does not measure how long a remote client takes to see the shot.
+
+### Timing regression tests
+
+Run `make -j4 multiplayer-test` with the open.mp protocol tables available.
+The fake transport feeds encoded on-foot and driver packets at 20 Hz with
+simulated round trips of 50, 100, 150, 200, 250 and 300 ms. Each run drops
+a burst of 1, 5 or 10 out of 100 snapshots and delivers some packets out
+of order. The test checks accepted message numbers, forward foot travel,
+vehicle catch-up and final positions at 100 Hz. Separate cases cover
+reordered bullets, seat updates and exit events, and hit matching across
+clock wrap, teleports and gaps in pose history. These are deterministic
+simulations. They do not measure public server latency.

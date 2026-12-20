@@ -56,7 +56,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 38 | SetRaceCheckpoint | Yes | - | Handled |  |
 | 39 | DisableRaceCheckpoint | Yes | - | Handled |  |
 | 40 | PlayerClose | Yes | - | Handled | Keep transport and roster until the next PlayerInit. |
-| 41 | PlayAudioStreamForPlayer | Yes | - | Handled | Direct MP3, Ogg Vorbis and PCM WAV streams with origin consent, stop, volume and spatial attenuation. No redirects, playlists, AAC or HLS.
+| 41 | PlayAudioStreamForPlayer | Yes | - | Handled | HTTP(S) MP3, Vorbis, PCM WAV, optional ADTS AAC, redirects, M3U/PLS and unencrypted packed audio or MPEG-TS HLS. Origin consent, retries, volume and spatial attenuation. |
 | 42 | StopAudioStreamForPlayer | Yes | - | Handled |  |
 | 43 | RemoveBuildingForPlayer | Yes | - | Handled |  |
 | 44 | CreateObject | Yes | - | Handled | 1000 objects with proximity swaps, parent, editor and surf protection. Geometry and material slots remain bounded. |
@@ -76,7 +76,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 60 | SendGameTimeUpdate | Yes | - | Handled | Server tick offset for shared visual phases. |
 | 61 | ShowDialog | Yes | - | Handled |  |
 | 62 | OnPlayerDialogResponse | - | Yes | Handled |  |
-| 63 | PlayerDestroyPickup | Yes | - | Handled |  |
+| 63 | PlayerDestroyPickup | Yes | - | Handled | Delete the matching ID and cancel unsent pickup contact. |
 | 65 | LinkVehicleToInterior | Yes | - | Handled | Preserve network state outside the active area. |
 | 66 | SetPlayerArmour | Yes | - | Handled |  |
 | 67 | SetPlayerArmedWeapon | Yes | - | Handled |  |
@@ -106,7 +106,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 91 | SetVehicleVelocity | Yes | - | Handled |  |
 | 93 | SendClientMessage | Yes | - | Handled |  |
 | 94 | SetPlayerWorldTime | Yes | - | Handled |  |
-| 95 | PlayerCreatePickup | Yes | - | Handled |  |
+| 95 | PlayerCreatePickup | Yes | - | Handled | 4096 paged slots including legacy drops. Render up to 128 nearby items within 90 m. |
 | 96 | SCMEvent | Yes | Yes | Handled | SCM 0AFC triggers shop entry and exit. Passengers follow the driver. SCM 06ED, 0229 and 06E7 sync tuning changes. |
 | 97 | DestroyWeaponPickup | Yes | - | Handled | Legacy one-byte owner. Regular server pickups use RPC 63. |
 | 98 | SetVehicleTyreStatus | Yes | - | Handled |  |
@@ -118,7 +118,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 105 | PlayerTextDrawSetString | Yes | - | Handled |  |
 | 106 | SetVehicleDamageStatus | Yes | Yes | Handled | Live bumper and hinge removal emits debris once. Initial snapshots only set damage. Rear doors have no damage byte. |
 | 107 | SetCheckpoint | Yes | - | Handled |  |
-| 108 | ShowGangZone | Yes | - | Handled |  |
+| 108 | ShowGangZone | Yes | - | Handled | 1024 paged radar zones with slot reuse, colour updates and server-timed flashing. |
 | 111 | ToggleWidescreen | Yes | - | Handled |  |
 | 112 | PlayCrimeReport | Yes | - | Handled | Scanner voice queue uses GENRL and SCRIPT. Unknown phrases are skipped. |
 | 113 | SetPlayerAttachedObject | Yes | - | Handled |  |
@@ -137,7 +137,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 128 | PlayerRequestClass / PlayerRequestClassResponse | Yes | Yes | Handled | Class response, team, spawn and weapons. Invalid skins fall back to model 0. Preview requires local models. |
 | 129 | PlayerRequestSpawn / PlayerRequestSpawnResponse / ImmediatelySpawnPlayer | Yes | Yes | Handled |  |
 | 130 | ConnectionRejected | Yes | - | Handled |  |
-| 131 | OnPlayerPickUpPickup | - | Yes | Handled |  |
+| 131 | OnPlayerPickUpPickup | - | Yes | Handled | Sweep plausible motion segments and defer contact when the reliable window is full. |
 | 132 | OnPlayerSelectedMenuRow | - | Yes | Handled | Zero-based first-column row index. |
 | 133 | SetPlayerWantedLevel | Yes | - | Handled |  |
 | 134 | PlayerShowTextDraw | Yes | - | Handled | All text styles, replacement spacing, hit areas and model camera presets. Mesh bounds provide fallback framing when COL data is absent.
@@ -197,8 +197,8 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 203 | PlayerAimSync | Yes | Yes | Handled | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. Ignore late pre-shot aim. |
 | 204 | PlayerWeaponsUpdate | - | Yes | Handled |  |
 | 205 | PlayerStatsSync | - | Yes | Handled |  |
-| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms. Check loaded map geometry and replay moving vehicle and solid prop cover within 25 ms of a matched target pose. Ambiguous timing uses stable cover because the packet lacks a shot timestamp. Stale skeletons use fallback zones. |
-| 207 | PlayerFootSync | Yes | Yes | Handled | Negotiated movement interval, support changes, bounded prediction and animation flags. Clip availability depends on the installed assets. |
+| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms, interpolating continuous samples up to 75 ms apart. Late shots preserve newer weapon selections. Check loaded map geometry and replay moving vehicle and solid prop cover within 25 ms of a matched target pose. Ambiguous timing uses stable cover because the packet lacks a shot timestamp. Stale skeletons use fallback zones. |
+| 207 | PlayerFootSync | Yes | Yes | Handled | Negotiated movement interval, support changes, bounded prediction, small backward correction suppression and animation flags. Clip availability depends on the installed assets. |
 | 208 | PlayerMarkersSync | Yes | - | Handled |  |
 | 209 | PlayerUnoccupiedSync | Yes | Yes | Handled | World angular velocity, right/forward basis, source checks, bounded extrapolation and final stop. |
 | 210 | PlayerTrailerSync | Yes | Yes | Handled | Cab ownership, full trailer motion and SCM hitch fallback after 350 ms without a sample. |

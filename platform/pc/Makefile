@@ -63,6 +63,11 @@ HEADERS := platform/pc/assets/lowend.h engine/world_memory.h engine/original_wor
 
 .PHONY: linux windows
 linux: $(SDL_DIR)/sanopendreas
+AAC_STREAM := $(SDL_DIR)/platform/pc/audio_stream.o
+AAC_CC := $(SDL_CC) $(SDL_FLAGS)
+AAC_FLAGS := CPPFLAGS
+include platform/pc/aac.mk
+SDL_CPP_OBJ += $(AAC_OBJ)
 .PHONY: linux-x86-lowend linux-aarch64-rpi openbsd
 linux-x86-lowend linux-aarch64-rpi openbsd:
 	+$(MAKE) -f platform/pc/Makefile SDL_PROFILE=$@ build/$@/sanopendreas
@@ -96,9 +101,12 @@ build/windows/sanopendreas.exe: $(COMMON) $(HEADERS) platform/pc/main_windows.c 
 -include $(SDL_CPP_OBJ:.o=.d) $(WIN_CPP_OBJ:.o=.d)
 
 $(SDL_DIR)/platform/pc/audio_stream.o $(SDL_DIR)/platform/pc/directory.o $(SDL_DIR)/platform/pc/frontend.o $(SDL_DIR)/platform/pc/audio.o $(SDL_DIR)/tools/tests/pc_walk_test.o: CPPFLAGS += $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl)
-$(SDL_DIR)/mp_radio_test: tools/tests/mp_radio_test.cpp $(SDL_DIR)/platform/pc/audio_stream.o
+ifeq ($(MP_AAC),1)
+$(SDL_DIR)/mp_radio_test: private SDL_FLAGS += -DMP_AAC
+endif
+$(SDL_DIR)/mp_radio_test: tools/tests/mp_radio_test.cpp $(SDL_DIR)/platform/pc/audio_stream.o $(AAC_OBJ)
 	$(SDL_CXX) $(SDL_FLAGS) -I. -std=c++17 -Wall -Wextra -Werror $(shell $(SDL_PKG_CONFIG) --cflags sdl2) \
-		$^ -o $@ $(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2)
+		$^ -o $@ $(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2) -lm
 
 $(SDL_DIR)/pc_walk_test: $(SDL_C) $(HEADERS) $(SDL_CPP_OBJ) $(SDL_DIR)/tools/tests/pc_walk_test.o
 	$(SDL_CC) $(SDL_FLAGS) $(CFLAGS) $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl) \

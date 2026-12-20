@@ -151,6 +151,30 @@ struct ImpactMatch {
     }
     ImpactTime time() const { return {stamp,found && last-first<=50}; }
 };
+// Project the reported impact onto a short, continuous interval. Offsets
+// follow the target axes in mode 1 and stay in world space in mode 2.
+inline bool betweenHits(const Spawn& a,const Spawn& b,unsigned span,const float* point,
+                        const float* offset,unsigned mode,float& t,Spawn& pose,float& error) {
+    if (!span || span>75) return false;
+    const float dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
+    const float yaw=remainderf(b.angle-a.angle,360.f);
+    const float pitch=b.pitch-a.pitch,roll=remainderf(b.roll-a.roll,6.2831853f);
+    const float limit=.15f+.09f*span;
+    if (dx*dx+dy*dy+dz*dz>limit*limit || fabsf(yaw)>30 || fabsf(pitch)>.5f || fabsf(roll)>.5f) return false;
+    float u[]={offset[0],offset[1],offset[2]},v[]={offset[0],offset[1],offset[2]};
+    if (mode==1) { HitFrame(a).world(u); HitFrame(b).world(v); }
+    float x=dx+v[0]-u[0],y=dy+v[1]-u[1],z=dz+v[2]-u[2];
+    float length=x*x+y*y+z*z;
+    if (length<.01f) return false;
+    t=((point[0]-a.x-u[0])*x+(point[1]-a.y-u[1])*y+(point[2]-a.z-u[2])*z)/length;
+    if (!(t>0 && t<1)) return false;
+    pose={a.x+t*dx,a.y+t*dy,a.z+t*dz,a.angle+t*yaw,a.skin,a.pitch+t*pitch,a.roll+t*roll};
+    float delta[]={offset[0],offset[1],offset[2]};
+    if (mode==1) HitFrame(pose).world(delta);
+    x=point[0]-pose.x-delta[0]; y=point[1]-pose.y-delta[1]; z=point[2]-pose.z-delta[2];
+    error=x*x+y*y+z*z;
+    return true;
+}
 // BulletSync has no shot timestamp. Match the reported impact to the
 // closest recent local frame. Never move a player or re-run world physics.
 struct HitHistory {
@@ -189,6 +213,22 @@ struct HitHistory {
             else axes.local(local);
             float dx=point[0]-f.centre.x-world[0],dy=point[1]-f.centre.y-world[1],dz=point[2]-f.centre.z-world[2];
             float error=dx*dx+dy*dy+dz*dz;
+            if (i) {
+                const auto& b=frames[(next+Capacity-i)%Capacity];
+                const unsigned span=b.pose.stamp-f.pose.stamp;
+                Spawn centre;
+                float t,residual;
+                if (betweenHits(f.centre,b.centre,span,point,offset,mode,t,centre,residual) &&
+                    match.consider(residual,f.pose.stamp+unsigned(t*span+.5f))) {
+                    HitPose blended=f.pose;
+                    blended.mask&=b.pose.mask;
+                    for (unsigned j=0;j<17;j++) for (unsigned k=0;k<3;k++)
+                        blended.joint[j][k]+=t*(b.pose.joint[j][k]-blended.joint[j][k]);
+                    float rel[]={offset[0],offset[1],offset[2]};
+                    if (mode==2) HitFrame(centre).local(rel);
+                    result=blended.part(rel,blended.stamp);
+                }
+            }
             if (match.consider(error,f.pose.stamp))
                 result=f.pose.part(local,f.pose.stamp);
         }
@@ -235,6 +275,7 @@ struct VehicleHistory {
             now-frames[(next+HitHistory::Capacity-1)%HitHistory::Capacity].stamp<=150;
     }
     bool local(const float* point,float* offset,uint32_t now,unsigned mode=2,ImpactTime* time=nullptr) const {
+        Spawn interpolated{};
         const Spawn* centre=nullptr;
         ImpactMatch match;
         for (unsigned i=0;i<count;++i) {
@@ -243,6 +284,17 @@ struct VehicleHistory {
             float delta[]={offset[0],offset[1],offset[2]};
             if (mode==1) HitFrame(f.centre).world(delta);
             const float x=point[0]-delta[0]-f.centre.x,y=point[1]-delta[1]-f.centre.y,z=point[2]-delta[2]-f.centre.z;
+            if (i) {
+                const auto& b=frames[(next+HitHistory::Capacity-i)%HitHistory::Capacity];
+                const unsigned span=b.stamp-f.stamp;
+                Spawn pose;
+                float t,error;
+                if (betweenHits(f.centre,b.centre,span,point,offset,mode,t,pose,error) &&
+                    match.consider(error,f.stamp+unsigned(t*span+.5f))) {
+                    interpolated=pose;
+                    centre=&interpolated;
+                }
+            }
             if (match.consider(x*x+y*y+z*z,f.stamp)) centre=&f.centre;
         }
         if (time) *time=match.time();
