@@ -88,7 +88,7 @@ const char* Downloads::receive(unsigned code,const uint8_t* p,unsigned n,const C
 // The worker owns no session memory. A cancelled lookup may finish after
 // disconnect, but only a matching hostname can consume its result.
 namespace {
-struct ArtworkDNS {
+struct IPv4Resolver {
     char host[254]{};
     uint32_t address{};
     std::atomic<bool> running{false};
@@ -119,21 +119,41 @@ struct ArtworkDNS {
         address=0;
         running.store(true);
 #ifdef __3DS__
-        if (threadCreate([](void* p){ static_cast<ArtworkDNS*>(p)->resolve(); },this,32768,0x31,-2,true)) return true;
+        if (threadCreate([](void* p){ static_cast<IPv4Resolver*>(p)->resolve(); },this,32768,0x31,-2,true)) return true;
 #elif defined(__vita__)
-        auto* t=SDL_CreateThread([](void* p){ static_cast<ArtworkDNS*>(p)->resolve(); return 0; },"artwork",this);
+        auto* t=SDL_CreateThread([](void* p){ static_cast<IPv4Resolver*>(p)->resolve(); return 0; },"artwork",this);
         if (t) { SDL_DetachThread(t); return true; }
 #else
         pthread_t t;
         if (!pthread_create(&t,nullptr,[](void* p)->void* {
-            static_cast<ArtworkDNS*>(p)->resolve();
+            static_cast<IPv4Resolver*>(p)->resolve();
             return nullptr;
         },this)) { pthread_detach(t); return true; }
 #endif
         running.store(false);
         return false;
     }
-} artworkDNS;
+} artworkDNS,serverDNS;
+}
+
+int ServerLookup::poll(uint32_t now,Config& result) {
+    if (!endpoint.valid() || now-started>=8000) return -1;
+    result=endpoint.numeric(endpoint.ip);
+    if (result.valid()) return 1;
+    if (!strcasecmp(endpoint.ip,"localhost")) {
+        result=endpoint.numeric("127.0.0.1");
+        return 1;
+    }
+    if (serverDNS.running.load()) return 0;
+    if (!issued) {
+        issued=serverDNS.start(endpoint.ip);
+        return issued ? 0 : -1;
+    }
+    if (!serverDNS.address || strcmp(endpoint.ip,serverDNS.host)) return -1;
+    uint8_t octets[4];
+    memcpy(octets,&serverDNS.address,sizeof octets);
+    snprintf(result.ip,sizeof result.ip,"%u.%u.%u.%u",octets[0],octets[1],octets[2],octets[3]);
+    return result.valid() ? 1 : -1;
 }
 
 // Inspect the same network-order bytes used by connect(), including DNS results.

@@ -7,6 +7,8 @@ separate namespaces. RakNet transport messages are outside these totals.
 The baseline is [open.mp NetCode](https://github.com/openmultiplayer/open.mp/tree/3d20f3dc0e26917264cdc8585c65913e080a143c/Shared/NetCode)
 at 3d20f3d plus legacy IDs 97, 98, 102, 130 and 161. The client targets
 0.3.7 (4057) by default. The server browser also offers opt-in 0.3.DL (4062).
+Direct Connect resolves DNS names to IPv4 for queries and joins. Chat
+and dialogs share the browser's CP1250, CP1251 or CP1252 setting.
 Private server extensions and undocumented IDs may appear in runtime logs.
 
 RX means server to client. TX means client to server. **Yes** records a code
@@ -195,7 +197,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 203 | PlayerAimSync | Yes | Yes | Handled | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. Ignore late pre-shot aim. |
 | 204 | PlayerWeaponsUpdate | - | Yes | Handled |  |
 | 205 | PlayerStatsSync | - | Yes | Handled |  |
-| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms. Recheck the reported ray against loaded map geometry and stable vehicles and objects. No shot timestamp for moving cover. Stale skeletons use fallback zones. |
+| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms. Check loaded map geometry and replay moving vehicle and solid prop cover within 25 ms of a matched target pose. Ambiguous timing uses stable cover because the packet lacks a shot timestamp. Stale skeletons use fallback zones. |
 | 207 | PlayerFootSync | Yes | Yes | Handled | Negotiated movement interval, support changes, bounded prediction and animation flags. Clip availability depends on the installed assets. |
 | 208 | PlayerMarkersSync | Yes | - | Handled |  |
 | 209 | PlayerUnoccupiedSync | Yes | Yes | Handled | World angular velocity, right/forward basis, source checks, bounded extrapolation and final stop. |

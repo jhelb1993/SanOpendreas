@@ -7,6 +7,7 @@
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/radar.h"
 #include "src/multiplayer/session.h"
+#include "src/multiplayer/codepage.h"
 extern "C" {
 #include "platform/pc/hud.h"
 #include "tools/portable/txd.h"
@@ -26,7 +27,11 @@ extern "C" {
 namespace {
 constexpr int Side=12,Tile=128,Size=Side*Tile;
 constexpr float Tau=6.283185307f;
-GLuint map,font,alternateFont;
+GLuint map,font,alternateFont,chatFont;
+namespace supplement {
+#include "src/multiplayer/chat_font.inc"
+static_assert(sizeof ink/sizeof *ink==sizeof mp::text::unicode/sizeof *mp::text::unicode);
+}
 // Measure ink in the decoded atlas once. Some installations use replacement
 // fonts whose bearings differ from the original fonts.dat table.
 struct Glyph { float left=0,width=1; } glyphs[256];
@@ -92,6 +97,8 @@ void measureFont(const uint8_t* rgba,int w,int h,int face) {
     }
 }
 float advanceChar(unsigned ch,float size) {
+    if (ch>=128 && chatFont && (mp_playing() || mp_visible()))
+        return (supplement::widths[mp::text::glyph(ch)]+1)*size/13.f;
     if (ch==' ') return .38f*size;
     if (ch=='.') return .32f*size;
     if (ch=='_') return .78f*size;
@@ -171,6 +178,23 @@ void loadFont(gamefiles& files) {
         glTexImage2D(GL_TEXTURE_2D,0,GL_ALPHA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
 #endif
         free(pixels);
+    }
+    if (!chatFont) {
+        mem::Scratch scratch;
+        auto* pixels=static_cast<uint8_t*>(scratch.alloc(256*256*4));
+        if (pixels) {
+            memset(pixels,0,256*256*4);
+            for (unsigned i=0;i<sizeof supplement::widths;++i) {
+                for (unsigned j=0;j<16*14;++j) {
+                    unsigned at=(i/16*14+j/16)*256+i%16*16+j%16;
+                    auto* p=pixels+at*4;
+                    p[0]=p[1]=p[2]=255;
+                    p[3]=((supplement::ink[i][j/4]>>(2*(j%4)))&3)*85;
+                }
+            }
+            bindNew(chatFont);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,256,256,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        }
     }
     loadMetrics();
     free(data);
@@ -544,11 +568,30 @@ void pc_menu_text(const char *s,float x,float y,float size,unsigned rgb) {
     glBindTexture(GL_TEXTURE_2D,font);
     glColor4ub(rgb>>16,(rgb>>8)&255,rgb&255,255);
     glBegin(GL_QUADS);
+    bool extended=false;
     float pen=x;
     for(;*s;s++) {
         unsigned ch=uint8_t(*s);
         x=pen;
         pen+=advanceChar(ch,size);
+        bool extra=ch>=128 && chatFont && (mp_playing() || mp_visible());
+        if (extra!=extended) {
+            glEnd();
+            glBindTexture(GL_TEXTURE_2D,extra ? chatFont : font);
+            glBegin(GL_QUADS);
+            extended=extra;
+        }
+        if (extra) {
+            unsigned index=mp::text::glyph(ch);
+            float u=(index%16*16+1)/256.f,v=(index/16*14+1)/256.f;
+            float r=u+supplement::widths[index]/256.f,b=v+12/256.f;
+            float right=pen-size/13.f;
+            glTexCoord2f(u,v); glVertex2f(x,y);
+            glTexCoord2f(r,v); glVertex2f(right,y);
+            glTexCoord2f(r,b); glVertex2f(right,y+size*1.55f);
+            glTexCoord2f(u,b); glVertex2f(x,y+size*1.55f);
+            continue;
+        }
         if(ch==' ') continue;
         if (*s=='.' || *s=='_') {
             glEnd();
@@ -998,6 +1041,8 @@ extern "C" void pc_hud_close() {
     glDeleteTextures(1,&map);
     glDeleteTextures(1,&font);
     glDeleteTextures(1,&alternateFont);
+    glDeleteTextures(1,&chatFont);
+    chatFont=0;
     alternateFont=map=font=job=missing=0;
     memset(tiles,0,sizeof tiles);
     range=180;

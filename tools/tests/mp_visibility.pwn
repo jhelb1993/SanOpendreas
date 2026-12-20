@@ -67,7 +67,7 @@ stock ClearTuning(playerid) {
     if (tuned[playerid] && IsValidVehicle(tuned[playerid])) DestroyVehicle(tuned[playerid]);
     tuned[playerid]=tuneStage[playerid]=0;
 }
-new streamOwner=INVALID_PLAYER_ID,streamCars[14],streamCrates[36],streamActors[24];
+new streamOwner=INVALID_PLAYER_ID,streamCars[63],streamCrates[36],streamActors[24];
 stock RemoveStreamTest() {
     for (new i=0;i<sizeof streamActors;i++) if (IsValidActor(streamActors[i])) DestroyActor(streamActors[i]);
     for (new i=0;i<sizeof streamCars;i++) if (streamCars[i]!=INVALID_VEHICLE_ID) DestroyVehicle(streamCars[i]);
@@ -277,7 +277,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
                 streamCars[i]=CreateVehicle(i%2 ? 411 : 560,2473.0+float(i%7)*6.0,-1662.0-float(i/7)*6.0,13.55,90.0,i+1,i+2,-1);
             for (new i=0;i<sizeof streamCrates;i++)
                 streamCrates[i]=CreateObject(1271,2470.0+float(i)*1.2,-1672.0,13.0,0.0,0.0,0.0);
-            SendClientMessage(playerid,-1,"24 actors, 14 vehicles and 36 crates added. Select Streaming test again to remove them.");
+            SendClientMessage(playerid,-1,"24 actors, 63 vehicles and 36 crates added. Select Streaming test again to remove them.");
         }
         return 1;
     }

@@ -67,8 +67,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   once into the frame arena. Batches share a transform and vertex binding
   across materials. Compatible adjacent batches share one draw. A 4 MiB
   linear memory reserve and the immediate path cover allocation failures.
-  car_model.cpp selects the existing chassis_vlo beyond 48 m for intact,
-  unoccupied cars with closed doors and no entry or exit in progress.
+  car_model.cpp selects the existing chassis_vlo beyond 48 m on 3DS.
+  In SA:MP the desktop and Vita renderer uses platform/pc/entity_view.h
+  to cull vehicle and on-foot avatar bounds before submitting geometry.
+  world_view.c supplies the final camera after fixed views, sway and zoom.
+  The normal online switch distance is 42 m (32 m with low_end). Zoom
+  extends it and the return threshold is 88% of the switch distance.
+  Only intact, untuned road cars with closed doors and no occupants or
+  seat transitions use the simplified chassis. A per-frame seat map
+  skips the peer scan for empty vehicles. Off-screen headlights can still
+  illuminate the road. Render decisions never release active slots or
+  change the geometry used by collision, bullet tests and SCM queries.
   platform/3ds/metrics.h tracks CPU work and Citro3D drawing time for the
   bottom screen and the separate 3ds-benchmark executable.
 - [Multiplayer](MULTIPLAYER-TODO.md) is opt-in on Linux, Vita and 3DS.
@@ -92,8 +101,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   after each valid reply. Join Game closes the query and starts a separate
   legacy 4057 session on the same transport. The optional c query reads
   up to 100 names and signed scores separately from the online roster.
-  server_browser.h keeps 32 unique IPv4 and port pairs. After the original
-  three config fields each favorite has one line starting with F, an IP
+  The browser stores up to 32 unique address and port pairs. Endpoint
+  accepts IPv4, localhost and ASCII DNS names, including a pasted port.
+  ServerLookup uses a dedicated IPv4Resolver worker with an eight-second
+  polling deadline. The worker owns its buffer even after cancellation.
+  Queries and joins pass a numeric Config to the transport. History and
+  favorites retain the entered name and match it case-insensitively.
+  After the original three config fields, CP stores the browser-wide
+  code page. Each favorite has one line starting with F, a host
   and a port. Only opted-in entries append a space and the cleartext
   password. Session packet 11 appends a terminated password only for
   protected joins. SAMPFUNCS 0B39 returns the address and numeric port,
@@ -138,11 +153,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   matches the reported centre (point minus wire offset) to recover local
   wheel coordinates before rotating the impact onto the live vehicle.
   History never rewinds the simulation or changes the damage amount.
-  Recheck the original ray against loaded map geometry, resident unattached
-  server objects and stationary third-party car bodies. Require 400 ms
-  without significant movement for cars and an unchanged transform for
-  objects. Skip the shooter and target vehicles. Moving or newly streamed
-  cover cannot reliably invalidate a delayed hit without a shot timestamp.
+  Recheck the original ray against loaded map geometry and resident solid
+  server objects and vehicles. Skip the shooter and target cars. In both
+  lag modes, use the matched local player or vehicle sample to date the
+  impact. Near ties spanning more than 50 ms make the time ambiguous.
+  With a usable time, trace third-party vehicles at their recorded position,
+  heading, pitch and roll. Keep 64 rings of 16 resolved solid prop poses,
+  keyed by scene slot and generation, including moving parent objects.
+  Exclude accessories carried by vehicles or players. Require a cover
+  sample within 25 ms of the inferred time or a transform known to have
+  held since then. Without timing evidence, require 400 ms of stability.
+  Missing models and discarded tracks cannot reconstruct moving cover.
   Blocked shots consume their serial before returning, so retransmission
   after cover moves cannot cause damage. When a newer sync snapshot
   overtakes packet 206, still process bullets within 16 indices of the
@@ -154,8 +175,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Aim and bullet sequence checks preserve newer aim and reload state across
   reordering. On foot, outgoing offsets use the displayed peer transform.
   Incoming damage checks the original ray against loaded static map geometry
-  before applying damage to the local player or driven vehicle. Dynamic
-  cover is resolved on the shooting client. SCM 06BD and weapons share the
+  before applying damage to the local player or driven vehicle. The shooter
+  traces live cover and the receiver checks available history. SCM 06BD and weapons share the
   vehicle sphere trace including pitch and roll, and use fresh peer poses.
   Manual exits from moving road vehicles check door access and landing
   clearance. CVehicle::CanPedJumpOutCar speed limits are converted from
@@ -196,18 +217,26 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   TODO_SAMP.md tracks game packet and RPC IDs. The diagnostic mask only
   controls logging. Unknown IDs log once per connection, without payloads.
   `src/game/entity_limits.h` sets the remote
-  player, vehicle and object capacities to 64/24/512 on desktop,
+  player, vehicle and object capacities to 128/64/768 on desktop,
+  96/32/640 on x86 LowEnd and Pi builds,
   48/20/384 on Vita and 40/16/320 on 3DS. DS keeps 12 vehicle handles.
+  VehicleMask covers all vehicle slots for SCM links, hoists and
+  packet 210 trailer ownership. Desktop uses 64 bits while smaller
+  profiles retain 32-bit links and DS retains 16-bit hoist masks.
   Server IDs index one-based slot maps, with zero meaning absent.
   Deferred extends the active pools to 200 players, 700 vehicles and
   1000 objects including accessories. Each queue stores its first 32
   overflow slots inline and allocates further pages of 32 on demand
-  through TAG_WORLD. Reset releases the additional pages. Incoming
+  through TAG_WORLD. Empty queues release overflow pages immediately.
+  Reset also releases them on disconnect. Incoming
   updates can reach queued state while gameplay sees only active handles.
   Stream-out cancels queued entries or promotes the oldest waiting entry
   to the freed slot. Every 100 ms each saturated pool may also exchange
-  one distant entry for a queued one at least 20% closer to the player
-  or spectator camera. Protect riding, boarding, surf and edit targets.
+  up to four players, four vehicles and eight objects on desktop and
+  LowEnd builds. Vita and 3DS exchange up to two, two and four respectively.
+  Rank each pool once and preserve queue order on ties. Require a 20%
+  distance advantage from the player or spectator camera for ordinary
+  swaps. Protect riding, boarding, surf, attachment and edit targets.
   RPC 70 promotes its vehicle immediately. Resolve handles by server ID
   after exchanges. If both pools fill,
   a new stream-in is required for additional entities. Disconnect clears
@@ -225,8 +254,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the support transform instead of a second velocity prediction.
   Online players have separate animation cursors. Skin 0 uses the local
   player rig. Other IDs use resident pedestrians or an on-demand pool
-  (8 extra skins on 3DS, 16 on Vita, 115 on desktop for one local
-  player, 64 peers and 50 actors). Load one missing model per tick,
+  (8 extra skins on 3DS, 16 on Vita, 147 on LowEnd and 179 on desktop for one
+  local player, all active peers and 50 actors). Load one missing model per tick,
   local player first, followed by a spectated player. When demand exceeds
   capacity, shared models take priority, with distance breaking ties.
   Retry failed loads after 300 streaming ticks. Pending, missing or excess
@@ -1075,9 +1104,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   It shows 10 to 20 rows, with a fixed endpoint when scrolled back.
   A hidden chat reappears temporarily while typing. PC_TEST_CLIENT_CHAT
   in the Linux join test checks local settings, draft recall and quit.
-  Chat and dialog input use Windows-1252 bytes on the wire. SDL UTF-8,
-  Vita IME and 3DS touch keys feed one shared code point converter.
-  The HUD resolves Western European accents through font1 rows 6-8.
+  Chat and dialogs retain single-byte offsets for CP1250, CP1251 or
+  CP1252 (default). SDL UTF-8, Vita IME and 3DS touch keys share the
+  converter in src/multiplayer/codepage.h. tools/multiplayer/chat_font.py
+  generates its tables and 2-bit DejaVu masks. The multiplayer HUD uploads
+  the extra glyphs into a 256x256 texture and uses their measured widths.
+  The 3DS touch keyboard draws the same masks into the bottom console.
   Inline {RRGGBB} tags become colour changes at visible character offsets
   before wrapping. New rows inherit the last active colour.
   The shared font loader measures

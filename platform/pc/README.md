@@ -483,6 +483,10 @@ base models. Nearby objects use embedded COL2–COL4 collision when available
 and base collision otherwise. Eligible meshes switch to a reduced triangle
 list at a distance. Collision stays at full detail.
 
+**Direct Connect** accepts IPv4, localhost and DNS names. You can enter
+the port separately or paste `play.example.org:7777`. Favorites and history
+retain the name. The client queries and joins over IPv4.
+
 The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
 Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
 Press Up on the first row for search, sorting and refresh. Confirm a server
@@ -515,8 +519,9 @@ and Enter to spawn. F4 leaves and restores the offline player. The legacy
 client requires the [open.mp protocol tables](../../README.md#samp-setup),
 which the build downloads automatically when needed. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
-joining. Up to 64 remote players can appear on foot. Skins load on demand.
-Global objects, player objects and accessories share 512 slots.
+joining. Desktop builds support 128 active remote players and 768 shared
+slots for global objects, player objects and accessories. Linux x86 LowEnd
+and Raspberry Pi builds use 96 players and 640 objects. Skins load on demand.
 On foot, use WASD to run, hold Left Shift to sprint or Left Alt to walk,
 and press Space to jump. Other players receive the movement animations.
 Jump facing a ledge to climb it. Toggle crouch with C or the left stick
@@ -543,7 +548,8 @@ Hold aim while interacting to board as a passenger or change seats.
 The vehicle fixture's `/tests` menu includes Bus passengers, Coach passengers
 and Van rear seats. Bus passengers enter through the front right door
 and disappear from view while seated. Both buses support eight passengers.
-The 24 vehicle slots stream original meshes, textures and colours by model ID.
+The client streams original meshes, textures and colours by model ID for
+64 active vehicles on desktop or 32 on x86 LowEnd and Raspberry Pi.
 Server upgrades include rims, body parts and numbered paintjobs.
 Hold W and the left mouse button for nitrous. H toggles the raised suspension. I and K tilt the car. On a controller use RT with both shoulder buttons for nitrous, click the left stick for hydraulics and use the D-pad for tilt.
 A fallback car may appear while loading. Manual entry and exit animate
@@ -588,9 +594,11 @@ animation clips. Grenades use a fixed 60 Hz simulation on each client.
 Network delay and differences in local map collision can affect impacts.
 
 Press T or F6 to type. Press Enter to send or Escape to cancel.
-Messages and slash commands accept up to 128 Windows-1252 bytes.
-The HUD supports German umlauts, sharp S and other accented Latin letters.
-Characters missing from the font use a substitute. Server messages can
+Messages and slash commands accept up to 128 bytes. Set **Text Encoding**
+in the browser to match the server. CP1252 (Western) is the default.
+CP1250 supports Central European languages and CP1251 supports Cyrillic.
+The setting applies to all servers. Input outside the selected encoding
+becomes a question mark. Server messages can
 switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
 

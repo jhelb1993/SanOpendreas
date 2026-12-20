@@ -107,7 +107,7 @@ bool Client::decodeInfo(const uint8_t *data, unsigned size,Info& server) {
             return false;
         for (unsigned i = 0; i < length && i + 1 < sizeof dest; i++) {
             auto ch = data[pos + i];
-            dest[i] = (ch >= 32 && ch <= 126) ? char(ch) : ' ';
+            dest[i] = (ch >= 32 && ch != 127) ? char(ch) : ' ';
         }
         pos += length;
         return true;

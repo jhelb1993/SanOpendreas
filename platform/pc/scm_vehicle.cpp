@@ -43,10 +43,10 @@ struct UniqueJump {
     char text[96]{};
 } jump;
 struct VehicleHost final : scm::Host {
-    unsigned syncedTrailers{};
+    entity_limits::VehicleMask syncedTrailers{};
     void placeLinked(int h,const scm::ObjectPose& pose,int parent) override {
         // Keep SCM towing queries intact while packet 210 owns the transform.
-        if (links[h-1].trailer && (syncedTrailers&(1u<<(h-1)))) return;
+        if (links[h-1].trailer && (syncedTrailers&entity_limits::vehicleBit(h-1))) return;
         scm::Host::placeLinked(h,pose,parent);
     }
     void clipCamera(scm::CameraView& view) const override {
@@ -1797,7 +1797,8 @@ void onlineLinks(bool entering) {
     static decltype(h.links) saved;
     static decltype(h.mounts) mounts;
     static decltype(h.gear) gear;
-    static uint32_t mask, mounted;
+    static decltype(h.linked) mask;
+    static uint32_t mounted;
     if (entering) {
         memcpy(gear,h.gear,sizeof gear);
         for (auto& g:h.gear) g={};
@@ -1818,7 +1819,7 @@ void onlineLinks(bool entering) {
     }
 }
 // Use the same hitch, drawbar, angle limits and query state as 0893/07AB/07AC.
-void towVehicles(const int* parents,unsigned synced) {
+void towVehicles(const int* parents,entity_limits::VehicleMask synced) {
     pc_car::host.syncedTrailers=synced;
     auto& h=pc_car::host;
     for (int i=0;i<pc_car::Capacity;i++) {

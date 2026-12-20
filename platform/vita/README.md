@@ -103,6 +103,10 @@ base models. Nearby objects use embedded COL2–COL4 collision when available
 and base collision otherwise. Eligible meshes switch to a reduced triangle
 list at a distance. Collision stays at full detail.
 
+**Direct Connect** accepts IPv4, localhost and DNS names. You can enter
+the port separately or paste `play.example.org:7777`. Favorites and history
+retain the name. The client queries and joins over IPv4.
+
 The browser opens on **Internet** and downloads the [open.mp list](https://api.open.mp/servers).
 Use Left/Right for Internet, LAN, Favorites, History and Direct Connect.
 Press Up on the first row for search, sorting and refresh. Confirm a server
@@ -152,9 +156,11 @@ animation clips. Grenades use a fixed 60 Hz simulation on each client.
 Network delay and differences in local map collision can affect impacts.
 
 Press Select online to open the Vita system keyboard. Use Enter to send or cancel to discard the draft. Start disconnects outside the keyboard.
-Messages and slash commands accept up to 128 Windows-1252 bytes.
-The HUD supports German umlauts, sharp S and other accented Latin letters.
-Characters missing from the font use a substitute. Server messages can
+Messages and slash commands accept up to 128 bytes. Set **Text Encoding**
+in the browser to match the server. CP1252 (Western) is the default.
+CP1250 supports Central European languages and CP1251 supports Cyrillic.
+The setting applies to all servers. Input outside the selected encoding
+becomes a question mark. Server messages can
 switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
 

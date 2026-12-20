@@ -812,7 +812,7 @@ struct Host {
 #if defined(ARM9)
 	uint16_t liftCars{}, liftObjects{};
 #else
-	uint32_t liftCars{}, liftObjects{};
+	entity_limits::VehicleMask liftCars{}, liftObjects{};
 #endif
 	static_assert(entity_limits::Vehicles <= sizeof(liftCars) * 8);
 	uint8_t craneControls = 7;
@@ -835,7 +835,7 @@ struct Host {
 		bool trailer;
 	};
 	CarLink links[CarSlots]{};
-	uint32_t linked=0;
+	entity_limits::VehicleMask linked=0;
 	bool linkCar(int h,Parent kind,int parent,const ObjectPose& local,bool trailer);
 	void unlinkCar(int h,float pitch=0,float heading=0,float strength=0,bool spin=false);
 	bool towing(int h,int cab) const {

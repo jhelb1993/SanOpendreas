@@ -1,3 +1,4 @@
+#include "src/multiplayer/codepage.h"
 #include "runtime.h"
 #include "src/multiplayer/rcon.h"
 #include "platform/pc/multiplayer.h"
@@ -61,7 +62,7 @@ void openKeyboard(bool password=false,unsigned recall=0) {
         while (recall--) mp_chat_recall(-1);
         const auto* line=mp_draft();
         unsigned i=0;
-        while (line[i] && i<128) { initial[i]=uint8_t(line[i]); ++i; }
+        while (line[i] && i<128) { initial[i]=mp::text::decode(uint8_t(line[i])); ++i; }
         initial[i]=0;
         mp_chat_cancel();
     }

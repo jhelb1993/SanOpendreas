@@ -19,6 +19,11 @@ enum class Phase {
     Playing,
     Failed
 };
+// Inferred from the victim's pose, never a timestamp supplied by a peer.
+struct ImpactTime {
+    uint32_t stamp{};
+    bool valid{};
+};
 struct Spawn {
     float x{}, y{}, z{}, angle{};
     unsigned skin{};
@@ -489,9 +494,9 @@ class Session {
     // RPC 103 type 2 needs a live local entity.
     bool (*physicalFlags)(uint32_t& flags)=nullptr;
     // Convert a delayed mode-2 offset to vehicle space on a history match.
-    bool (*pastVehicle)(unsigned car,const float* point,float* offset,uint32_t now)=nullptr;
+    bool (*pastVehicle)(unsigned car,const float* point,float* offset,unsigned mode,uint32_t now,ImpactTime& time)=nullptr;
     // Both cover checks use the original transmitted segment.
-    bool (*dynamicCover)(const float* from,const float* to,unsigned source,unsigned target,uint32_t now)=nullptr;
+    bool (*dynamicCover)(const float* from,const float* to,unsigned source,unsigned target,uint32_t now,ImpactTime time)=nullptr;
     bool (*shotBlocked)(const float* from,const float* to)=nullptr;
     // Resolve a target against the rendered player, vehicle or occupant.
     bool (*targetFrame)(unsigned number,bool car,Spawn& out)=nullptr;
@@ -499,7 +504,7 @@ class Session {
     void (*vehicleImpact)(Vehicle&,const float* origin,const float* hit)=nullptr;
     bool (*tyreHit)(Vehicle&,const float* local,bool localShooter)=nullptr;
     // Resolve delayed on-foot and seated hits from the original wire coordinates.
-    unsigned (*pastPart)(const float* point,const float* offset,unsigned mode,uint32_t now)=nullptr;
+    unsigned (*pastPart)(const float* point,const float* offset,unsigned mode,uint32_t now,ImpactTime& time)=nullptr;
     unsigned (*posePart)(int player,const float* local)=nullptr;
     float damageRemainder{};
     unsigned bodyPart(int player,const float* local,bool crouched) const;

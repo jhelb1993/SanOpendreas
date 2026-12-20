@@ -1,3 +1,4 @@
+#include "src/multiplayer/codepage.h"
 #include "gpu.h"
 #include "platform/pc/atmosphere.h"
 #include "metrics.h"
@@ -51,7 +52,26 @@ bool online() {
 }
 // Bottom console is 40 x 30 characters. Keys use 32-pixel touch cells.
 constexpr char keys[][11]={"1234567890","qwertyuiop","asdfghjkl/","zxcvbnm.,?","!@#_-+:;()"};
-bool upper, accents;
+bool upper;
+unsigned keyPage;
+PrintConsole* bottom;
+namespace keyboard {
+#include "src/multiplayer/chat_font.inc"
+}
+// Extended keys use the same masks as the HUD. libctru's console font is ASCII.
+unsigned extendedKey(unsigned row,unsigned column) {
+    unsigned byte=128+(keyPage-2)*50+row*10+column;
+    return byte<=255 && mp::text::decode(byte)!=0xfffd ? byte : 0;
+}
+void drawKey(unsigned byte,int x,int y) {
+    if (byte<128 || !bottom || !bottom->frameBuffer) return;
+    unsigned glyph=mp::text::glyph(byte);
+    x-=keyboard::widths[glyph]/2;
+    for (int i=0;i<16*14;++i) {
+        unsigned shade=(keyboard::ink[glyph][i/4]>>(2*(i%4)))&3;
+        if (shade) bottom->frameBuffer[(x+i%16)*240+239-y-i/16]=shade==3 ? 0xffff : shade==2 ? 0xad55 : 0x52aa;
+    }
+}
 constexpr unsigned specials[]={228,246,252,223,196,214,220,233,123,125};
 constexpr const char* labels[]={"ae","oe","ue","ss","Ae","Oe","Ue","e'","{","}"};
 char keyAt(int row,int column) {
@@ -61,7 +81,7 @@ char keyAt(int row,int column) {
 void chatTouch(u32 down) {
     if (mp_dialog_input() && (down&KEY_B)) return mp_keypress(MP_BACK,0);
     if (down&KEY_SELECT) {
-        upper=accents=false;
+        upper=false; keyPage=0;
         if (mp_typing()) mp_chat_cancel();
         else mp_chat_open();
         return;
@@ -75,13 +95,22 @@ void chatTouch(u32 down) {
     if (down&KEY_B) return mp_chat_cancel();
     if (down&KEY_A) return mp_chat_send();
     if (down&KEY_Y) return mp_chat_delete();
-    if (down&KEY_X) { accents=!accents; return; }
+    if (down&KEY_X) {
+        keyPage=(keyPage+1)%5;
+        if (keyPage==1 && mp::text::page!=1252) ++keyPage;
+        return;
+    }
     if (!(down&KEY_TOUCH)) return;
     touchPosition pos{};
     hidTouchRead(&pos);
     if (pos.px>=320 || pos.py<40) return;
     if (pos.py<200) {
-        if (accents && pos.py<72) return mp_text_codepoint(specials[pos.px/32]);
+        if (keyPage>=2) {
+            unsigned byte=extendedKey((pos.py-40)/32,pos.px/32);
+            if (byte) mp_text_codepoint(mp::text::decode(byte));
+            return;
+        }
+        if (keyPage==1 && pos.py<72) return mp_text_codepoint(specials[pos.px/32]);
         char s[]={keyAt((pos.py-40)/32,pos.px/32),0};
         mp_text(s);
         return;
@@ -107,16 +136,36 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
         auto s=mp_draft();
         size_t n=strlen(s);
         printf("\x1b[2J\x1b[1;1H\x1b[36;1m  SA:MP INPUT               %3u / 128\x1b[0m",unsigned(n));
-        printf("\x1b[3;2H%s_",s+(n>36 ? n-36 : 0));
-        printf("\x1b[5;2HX: %s",accents ? "Numbers" : "Umlauts / symbols");
+        s+=n>36 ? n-36 : 0;
+        printf("\x1b[3;2H");
+        for (auto t=s;*t;++t) putchar(uint8_t(*t)<128 ? *t : ' ');
+        putchar('_');
+        printf("\x1b[5;2HX: Next page %u/%u   CP%u",keyPage+1-(keyPage && mp::text::page!=1252),mp::text::page==1252 ? 5u : 4u,mp::text::page);
         for (int i=0;i<5;i++) {
             printf("\x1b[%d;1H",7+4*i);
             for (int j=0;j<10;j++) {
-                if (i==0 && accents) printf("[%-2s]",labels[j]);
+                if (keyPage>=2) printf(extendedKey(i,j) ? "[  ]" : "    ");
+                else if (i==0 && keyPage==1) printf("[%-2s]",labels[j]);
                 else printf("[%c] ",keyAt(i,j));
             }
         }
         printf("\x1b[28;1H\x1b[36;1m %-7s SPACE   DEL     BACK    SEND\x1b[0m",upper?"abc":"ABC");
+        fflush(stdout);
+        for (int k=0;s[k];++k) {
+            unsigned byte=uint8_t(s[k]);
+            if (byte<128) continue;
+            unsigned glyph=mp::text::glyph(byte);
+            for (int j=0;j<14;++j) for (int i=0;i<8;++i) {
+                unsigned bit=j*16+1+i*keyboard::widths[glyph]/8;
+                if ((keyboard::ink[glyph][bit/4]>>(2*(bit%4)))&3)
+                    bottom->frameBuffer[((k+1)*8+i)*240+239-13-j]=0xffff;
+            }
+        }
+        if (keyPage>=2) {
+            for (unsigned i=0;i<5;++i) for (unsigned j=0;j<10;++j)
+                drawKey(extendedKey(i,j),16+j*32,45+i*32);
+        }
+        GSPGPU_FlushDataCache(bottom->frameBuffer,320*240*2);
         return;
     }
     printf("\x1b[2J\x1b[1;1H\x1b[36;1m  SanOpendreas   /   NINTENDO 3DS\x1b[0m\n\n");
@@ -174,7 +223,7 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
 } // namespace
 int main() {
     gfxInitDefault();
-    consoleInit(GFX_BOTTOM, nullptr);
+    bottom=consoleInit(GFX_BOTTOM, nullptr);
     osSetSpeedupEnable(true);
     printf("\n  SanOpendreas  /  Loading world...\n");
     if (!ctr::init()) {

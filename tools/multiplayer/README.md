@@ -118,6 +118,24 @@ out-of-order split RPC and stale sequenced updates. The Linux gameplay
 test sends `Grüße` and captures the echo. The fixture should log bytes
 `71 114 252 223 101`.
 
+### Combat and moving cover
+
+Build the Linux test client and run two local clients against temporary
+open.mp servers using the server installation directory as the argument.
+
+```sh
+make -j4 multiplayer-test
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+python3 tools/tests/mp_combat.py ~/OmpServer
+```
+
+The test checks a moving crate at a simulated impact age of 225 ms,
+vehicle obstruction, standing, running, crouching and jumping targets,
+and damage reports with 65–105 ms of variable inbound delay and loss of
+every seventeenth datagram during play. Lost bullets may reduce the
+receiver's damage reports. Packet 206 has no shot timestamp. A target
+that stays in place may leave only stable cover usable for validation.
+
 ### Session recovery and protocol coverage
 
 See [TODO_SAMP.md](../../TODO_SAMP.md) for the shared protocol inventory.
@@ -497,23 +515,30 @@ protection. The test includes a damaging explosion and two car jumps.
 
 | Client | Remote players | Vehicles | Objects | Extra skin models |
 | --- | ---: | ---: | ---: | ---: |
-| Linux | 64 | 24 | 512 | 115 |
+| Desktop | 128 | 64 | 768 | 179 |
+| Linux x86 LowEnd and Raspberry Pi | 96 | 32 | 640 | 147 |
 | PS Vita | 48 | 20 | 384 | 16 |
 | 3DS | 40 | 16 | 320 | 8 |
 
 Objects include attached accessories. Players can share models. When a skin
-is unavailable the renderer uses a substitute. Full pools keep existing
-entries and ignore new IDs until the server streams them in again with
-space available.
+is unavailable the renderer uses a substitute. Overflow queues preserve incoming updates for up to 200 players, 700
+vehicles and 1,000 objects including the active slots. Additional IDs need
+another server stream-in. Every 100 ms the client promotes nearby entries
+in batches while keeping the current vehicle and surf support active.
+Overflow memory is released when each queue drains.
 
 On the visibility test server, open `/tests` and click **Streaming test**
-to add 24 actors, 14 vehicles and 36 crates. Click again to remove them. These entities
+to add 24 actors, 63 vehicles and 36 crates. Click again to remove them. These entities
 are visible to other clients and disappear when the owner disconnects.
 Set `PC_TEST_MP_STREAM=1` with `PC_TEST_MP_STUNTS=1` in the Linux join
 test to exercise two cycles. Each sample warms up for 12 frames and averages
 40 frames at 640×360, including world rendering, HUD and GPU completion.
 The log includes the process RSS high-water mark, session size and exact
-actor skin count. The test also limits the Linux skin cache to eight slots
+actor skin count. Vehicle counters separate full meshes, low-detail
+meshes and culled cars. After the first sample the camera looks across
+the vehicle rows and then away. Check the `vehicle-lod` capture for the
+transition and the log for both detail levels. The second cycle checks
+slot reuse. The test also limits the Linux skin cache to eight slots
 to verify shared model priority and recovery. The multiplayer unit test
 separately fills the player, vehicle and object pools and checks deferred
 updates, removal and slot reuse.

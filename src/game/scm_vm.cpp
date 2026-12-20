@@ -3837,8 +3837,8 @@ void Host::setLiftable(Parent kind, int h, bool enabled) {
 	if (h < 1 || (kind == Parent::Car ? h > CarSlots : h > ObjectPool::Capacity)) return;
 	if (enabled && (kind == Parent::Car ? !doesCarExist(h) : !objects.get(h))) return;
 	auto& mask = kind == Parent::Car ? liftCars : liftObjects;
-	if (enabled) mask |= 1u << (h-1);
-	else mask &= ~(1u << (h-1));
+	if (enabled) mask |= entity_limits::vehicleBit(h-1);
+	else mask &= ~(entity_limits::vehicleBit(h-1));
 }
 
 bool Host::hasLoad(const Hoist& r) {
@@ -3859,7 +3859,7 @@ void Host::drop(Hoist& r) {
 	if (hasLoad(r)) {
 		if (r.load==Parent::Char) detachChar(r.handle);
 		else if (r.load==Parent::Car) {
-			linked&=~(1u<<(r.handle-1));
+			linked&=~(entity_limits::vehicleBit(r.handle-1));
 			links[r.handle-1]={};
 			releaseLinked(r.handle,r.velocity,false);
 		}
@@ -3920,8 +3920,8 @@ void Host::tickHoists(uint32_t ms) {
 		ObjectPose local{};
 		for (int pass=0; pass<2; ++pass) {
 			const Parent kind = pass ? Parent::Object : Parent::Car;
-			for (uint32_t bits=pass ? liftObjects : liftCars; bits; bits &= bits-1) {
-				const int h = __builtin_ctz(bits)+1;
+			for (auto bits=pass ? liftObjects : liftCars; bits; bits &= bits-1) {
+				const int h = entity_limits::firstVehicle(bits)+1;
 				if (kind == r.kind && h == r.source) continue;
 				if (pass) {
 					const auto* o = objects.get(h);
@@ -4015,8 +4015,8 @@ void Host::releaseMounts(Parent kind, int handle) {
 			r = {};
 		} else if (kind == r.load && handle == r.handle) drop(r);
 	}
-	for (uint32_t bits=linked; bits; bits&=bits-1) {
-		const int i=__builtin_ctz(bits);
+	for (auto bits=linked; bits; bits&=bits-1) {
+		const int i=entity_limits::firstVehicle(bits);
 		const auto& l=links[i];
 		if (kind==Parent::None || (kind==Parent::Car && handle==i+1) ||
 		    (kind==l.kind && handle==l.parent)) unlinkCar(i+1);
@@ -4223,14 +4223,14 @@ bool Host::linkCar(int h,Parent kind,int parent,const ObjectPose& local,bool tra
 		l.local.pos[2]=fabsf(child.pos[2]-base.pos[2])<2.f ? child.pos[2]-base.pos[2] : 0;
 	}
 	links[h-1]=l;
-	linked|=1u<<(h-1);
+	linked|=entity_limits::vehicleBit(h-1);
 	updateAttachments();
 	return true;
 }
 
 void Host::unlinkCar(int h,float pitch,float heading,float strength,bool spin) {
-	if (h<1 || h>CarSlots || !(linked & (1u<<(h-1)))) return;
-	linked&=~(1u<<(h-1));
+	if (h<1 || h>CarSlots || !(linked & (entity_limits::vehicleBit(h-1)))) return;
+	linked&=~(entity_limits::vehicleBit(h-1));
 	links[h-1]={};
 	pitch=remainderf(pitch,360.f)*DEG_TO_RAD;
 	heading=remainderf(heading,360.f)*DEG_TO_RAD;
@@ -4241,16 +4241,17 @@ void Host::unlinkCar(int h,float pitch,float heading,float strength,bool spin) {
 }
 
 void Host::updateAttachments() {
-	// Resolve parents before children even if their slot numbers run backwards.
-	// No recursive calls on the ARM9 stack.
+	// Resolve parents before children without recursion on the ARM9 stack.
 	uint32_t pending = 0;
 	for (int i = 0; i < ObjectPool::Capacity; ++i) {
 		const auto& o = objects.slots[i];
 		if (o.used && o.parent != Parent::None) pending |= 1u << i;
 	}
-	uint32_t actors = mounted, cars=linked;
+	uint32_t actors = mounted;
+	auto cars=linked;
 	while (pending || actors || cars) {
-		const auto before = pending, prevActors = actors, prevCars=cars;
+		const auto before = pending, prevActors = actors;
+		const auto prevCars=cars;
 		const auto waiting=[&](Parent kind,int h) {
 			if (kind == Parent::Hook && h > 1) {
 				const auto& r = hoists[h-1];
@@ -4258,18 +4259,17 @@ void Host::updateAttachments() {
 				kind = r.kind;
 				h = r.source;
 			}
-			return kind==Parent::Car && h>0 && h<=CarSlots && (cars & (1u<<(h-1)));
+			return kind==Parent::Car && h>0 && h<=CarSlots && (cars & (entity_limits::vehicleBit(h-1)));
 		};
-		for (uint32_t bits=cars; bits; bits&=bits-1) {
-			const int i=__builtin_ctz(bits);
+		for (auto bits=cars; bits; bits&=bits-1) {
+			const int i=entity_limits::firstVehicle(bits);
 			const auto& l=links[i];
 			if (waiting(l.kind,l.parent) || (l.kind==Parent::Object && (pending & (1u<<(l.parent-1))))) continue;
-			cars&=~(1u<<i);
+			cars&=~entity_limits::vehicleBit(i);
 			ObjectPose base,pose;
 			if (!parentPose(l.kind,l.parent,base) || !carPose(i+1,pose)) { unlinkCar(i+1); continue; }
 			if (l.trailer) {
-				// CTrailer. Keep the drawbar on the hitch while backing up.
-				// Clamp jackknifing instead of snapping back to the cab heading.
+				// CTrailer. Keep the drawbar on the hitch and limit jackknifing in reverse.
 				const float x=base.pos[0]+l.hitch*base.basis[1][0],y=base.pos[1]+l.hitch*base.basis[1][1];
 				const float dx=x-pose.pos[0],dy=y-pose.pos[1];
 				const float along=dx*base.basis[1][0]+dy*base.basis[1][1];
@@ -10221,7 +10221,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		const int h=m_params[0].i;
 		updateCompareFlag(t,m_host && (op==0x01F3 ? m_host->carAirborne(h) :
-		                  h>0 && h<=MAX_SCRIPT_CARS && (m_host->linked & (1u<<(h-1)))));
+		                  h>0 && h<=MAX_SCRIPT_CARS && (m_host->linked & (entity_limits::vehicleBit(h-1)))));
 		return 0;
 	}
 	case 0x0858: // SET_HEADING_FOR_ATTACHED_PLAYER

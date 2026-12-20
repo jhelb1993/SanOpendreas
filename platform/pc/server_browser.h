@@ -1,5 +1,5 @@
 #pragma once
-#include "src/multiplayer/client.h"
+#include "src/multiplayer/endpoint.h"
 #include <cstdio>
 #include <cstring>
 #if !defined(__vita__) && !defined(__3DS__) && !defined(_WIN32)
@@ -9,19 +9,53 @@
 #endif
 
 namespace mp {
+struct BrowserClient : Client {
+    using Client::Client;
+    ServerLookup lookup{};
+    Config resolved{};
+    bool resolving{},joining{},playersPending{},failed{};
+    void disconnect() {
+        resolving=joining=playersPending=failed=false;
+        Client::disconnect();
+    }
+    bool active() const { return resolving || Client::active(); }
+    State status() const { return failed ? State::Error : resolving ? State::Waiting : Client::status(); }
+    void requestPlayers(uint32_t now) {
+        if (resolving) playersPending=true;
+        else Client::requestPlayers(now);
+    }
+    void connect(const Endpoint& address,uint32_t now,bool join=false) {
+        disconnect();
+        lookup={address,now,false};
+        joining=join;
+        resolving=true;
+        update(now);
+    }
+    void update(uint32_t now) {
+        if (!resolving) return Client::update(now);
+        int result=lookup.poll(now,resolved);
+        if (!result) return;
+        resolving=false;
+        failed=result<0;
+        if (failed || joining) return;
+        Client::connect(resolved,now);
+        if (playersPending) Client::requestPlayers(now);
+    }
+};
+
 struct Browser {
     enum Page { Editor, Favorites, Players } page=Editor;
     enum { Capacity=32, Rows=9 };
     struct Favorite {
-        char ip[16]{},port[6]{},password[33]{};
+        char ip[254]{},port[6]{},password[33]{};
     } favorites[Capacity]{};
-    unsigned count{},selected{};
-    struct Recent { char ip[16]{},port[6]{}; } history[16]{};
+    unsigned count{},selected{},codepage=1252;
+    struct Recent { char ip[254]{},port[6]{}; } history[16]{};
     unsigned recent{};
     bool recorded{};
-    void record(const Config& c) {
+    void record(const Endpoint& c) {
         unsigned at=0;
-        while (at<recent && (strcmp(c.ip,history[at].ip) || strcmp(c.port,history[at].port))) ++at;
+        while (at<recent && (strcasecmp(c.ip,history[at].ip) || strcmp(c.port,history[at].port))) ++at;
         if (at==recent && recent<16) ++recent;
         if (at>=16) at=15;
         for (;at;--at) history[at]=history[at-1];
@@ -32,7 +66,7 @@ struct Browser {
     bool reveal{},autoCheck=true;
     bool checkingLocal{},localOnline{};
     uint32_t localStart{};
-    Config local{};
+    Endpoint local{};
     // The loopback shortcut is always first and does not consume a favorite.
     int favoriteAt(unsigned row) const {
         int pinned=find(local);
@@ -42,12 +76,12 @@ struct Browser {
     }
     unsigned rows() const { return count+(find(local)<0); }
 
-    int find(const Config& c) const {
+    int find(const Endpoint& c) const {
         for (unsigned i=0;i<count;i++)
-            if (!strcmp(c.ip,favorites[i].ip) && !strcmp(c.port,favorites[i].port)) return int(i);
+            if (!strcasecmp(c.ip,favorites[i].ip) && !strcmp(c.port,favorites[i].port)) return int(i);
         return -1;
     }
-    void loadPassword(const Config& c) {
+    void loadPassword(const Endpoint& c) {
         int i=find(c);
         strcpy(password,i<0 ? "" : favorites[i].password);
     }
@@ -57,7 +91,7 @@ struct Browser {
         favorites[--count]={};
         if (selected>=count) selected=count ? count-1 : 0;
     }
-    int add(const Config& c) {
+    int add(const Endpoint& c) {
         int i=find(c);
         if (i>=0 || !c.valid() || count==Capacity) return i;
         auto& f=favorites[count];
@@ -65,18 +99,20 @@ struct Browser {
         strcpy(f.port,c.port);
         return int(count++);
     }
-    void load(FILE* file,Config& c) {
-        Config loaded;
-        if (fscanf(file,"%15s %5s %20s",loaded.ip,loaded.port,loaded.nick)!=3 || !loaded.valid()) return;
+    void load(FILE* file,Endpoint& c) {
+        Endpoint loaded;
+        if (fscanf(file,"%253s %5s %20s",loaded.ip,loaded.port,loaded.nick)!=3 || !loaded.valid()) return;
         c=loaded;
-        char line[96];
+        char line[320];
         while (fgets(line,sizeof line,file)) {
-            if (sscanf(line,"H %15s %5s",loaded.ip,loaded.port)==2 && loaded.valid()) {
+            unsigned cp;
+            if (sscanf(line,"CP %u",&cp)==1 && cp>=1250 && cp<=1252) { codepage=cp; continue; }
+            if (sscanf(line,"H %253s %5s",loaded.ip,loaded.port)==2 && loaded.valid()) {
                 record(loaded);
                 continue;
             }
             int pos=0;
-            if (sscanf(line,"F %15s %5s%n",loaded.ip,loaded.port,&pos)!=2 || find(loaded)>=0) continue;
+            if (sscanf(line,"F %253s %5s%n",loaded.ip,loaded.port,&pos)!=2 || find(loaded)>=0) continue;
             int i=add(loaded);
             if (i<0 || line[pos]!=' ') continue;
             const char* value=line+pos+1;
@@ -85,7 +121,7 @@ struct Browser {
         }
         loadPassword(c);
     }
-    bool save(const char* path,const Config& c) const {
+    bool save(const char* path,const Endpoint& c) const {
         if (!*path || !c.valid()) return false;
 #if !defined(__vita__) && !defined(__3DS__) && !defined(_WIN32)
         int fd=open(path,O_WRONLY|O_CREAT|O_NOFOLLOW,0600);
@@ -98,6 +134,7 @@ struct Browser {
         if (!file) return false;
 #endif
         bool ok=fprintf(file,"%s\n%s\n%s\n",c.ip,c.port,c.nick)>0;
+        if (ok) ok=fprintf(file,"CP %u\n",codepage)>0;
         for (unsigned i=0;i<count && ok;i++) {
             const auto& f=favorites[i];
             ok=fprintf(file,"F %s %s%s%s\n",f.ip,f.port,*f.password ? " " : "",f.password)>0;

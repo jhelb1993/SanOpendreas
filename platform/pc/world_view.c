@@ -7,6 +7,7 @@
 #include "platform/pc/hud.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/mp_projection.h"
+#include "platform/pc/entity_view.h"
 #include "platform/pc/atmosphere.h"
 #include "platform/pc/gameplay.h"
 void pc_draw_signal(int id,const float* matrix);
@@ -530,6 +531,10 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     if (view->draw_map) view->draw_map(env.light);
     else draw_map(view,env.light);
     if (!connecting) {
+#ifndef _WIN32
+        pc_entity_view(view->x,view->y,view->z,yaw,pitch,halfHeight,view->aspect,
+                       view->view_range+50.f,view->low_end);
+#endif
         if (view->draw_vehicle) view->draw_vehicle(env.light);
         if (view->draw_peds) view->draw_peds(env.light);
         if (view->draw_actor) view->draw_actor(env.light);

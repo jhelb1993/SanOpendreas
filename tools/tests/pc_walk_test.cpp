@@ -1,3 +1,6 @@
+#include "platform/pc/entity_view.h"
+#include <algorithm>
+#include "src/multiplayer/codepage.h"
 #include "platform/pc/textdraw.h"
 #include "platform/pc/online_world.h"
 #include "platform/pc/fight.h"
@@ -173,7 +176,12 @@ static void frontendTest(const char* root) {
             assert(frame(FRONT_OK)==FRONT_WAIT);
             for (int i=0;i<6;i++) assert(frame(FRONT_UP)==FRONT_WAIT);
         }
-        assert(frame(FRONT_OK)==FRONT_MP);
+        auto choice=frame(FRONT_OK);
+        for (int i=0;i<80 && choice==FRONT_WAIT;++i) {
+            SDL_Delay(100);
+            choice=frame();
+        }
+        assert(choice==FRONT_MP);
         pc_front_close();
     }
     puts("Intro, navigation, SA:MP, back, quit, regular and YOLO choices OK");
@@ -2520,6 +2528,17 @@ static void driveTest() {
         if (!getenv("PC_TEST_MP_PICKUPS")) assert(player::g.health==100);
         fprintf(stderr,"Network spawn %.2f %.2f %.2f\n",player::g.x,player::g.y,player::g.z);
         assert(player::g.x!=before.x || player::g.y!=before.y);
+        const unsigned savedPage=mp::text::page;
+        for (unsigned cp : {1250u,1251u,1252u}) {
+            mp::text::page=cp;
+            mp_chat_open();
+            mp_text(cp==1250 ? "Łódź" : cp==1251 ? "Привет" : "Grüße");
+            const char* expected=cp==1250 ? "\xa3\xf3\x64\x9f" : cp==1251 ?
+                "\xcf\xf0\xe8\xe2\xe5\xf2" : "Gr\xfc\xdf" "e";
+            assert(!strcmp(mp_draft(),expected));
+            mp_chat_cancel();
+        }
+        mp::text::page=savedPage;
         if (getenv("PC_TEST_CLIENT_CHAT")) {
             auto send=[](const char* line) {
                 mp_chat_open();
@@ -2609,6 +2628,27 @@ static void driveTest() {
                 assert(p.weaponType==22);
                 step(20);
                 assert(trace(false,.65f)<0);
+                const auto& session=mp_game::radarSession();
+                mp_chat_open(); mp_text("/slide"); mp_chat_send();
+                const mp::Scene::Object* crate=nullptr;
+                for (int i=0;i<200 && !crate;i++) {
+                    step(1);
+                    for (const auto& o:session.scene.objects)
+                        if (o.id>=0 && o.model==1271 && o.duration && o.pos[1]>-1660.5f) crate=&o;
+                }
+                assert(crate && session.dynamicCover);
+                const auto then=t;
+                const float oldY=crate->pos[1];
+                step(15);
+                assert(crate->pos[1]-oldY>.9f);
+                auto blocked=[&](float y,mp::ImpactTime time) {
+                    const float a[]={2488,y,13.5f},b[]={2490,y,13.5f};
+                    return session.dynamicCover(a,b,0,0,t,time);
+                };
+                assert(blocked(oldY,{then,true}));
+                assert(!blocked(crate->pos[1],{then,true}));
+                assert(!blocked(oldY,{}));
+                fprintf(stderr,"Combat moving crate verified at %u ms delay\n",unsigned(t-then));
                 mp_chat_open(); mp_text("/clear"); mp_chat_send();
             }
             for (int i=0;i<350 && cover();i++) step(1);
@@ -2807,6 +2847,16 @@ static void driveTest() {
                 return;
             }
             if (getenv("PC_TEST_MP_STREAM")) {
+                pc_visibility::View frustum;
+                frustum.begin(1,2,3,0,0,.75f,2,100,false);
+                assert(frustum.distanceSquared(1,12,3,1)==100);
+                assert(frustum.distanceSquared(1,-2,3,1)<0);
+                assert(frustum.distanceSquared(17,12,3,1)>=0);
+                assert(frustum.distanceSquared(19,12,3,1)<0);
+                assert(frustum.distanceSquared(1,105,3,1)<0);
+                frustum.begin(0,0,0,1.5707963f,-.7853982f,.2f,1,100,true);
+                assert(frustum.distanceSquared(10,0,10,1)>=0);
+                assert(frustum.distanceSquared(10,0,0,1)<0);
                 auto counts=[&](int& cars,int& objects) {
                     cars=objects=0;
                     for (const auto& c:g.cars) if (c.id) ++cars;
@@ -2832,7 +2882,12 @@ static void driveTest() {
                     assert(!getrusage(RUSAGE_SELF,&stats));
                     fprintf(stderr,"Stream %s: %.2f ms/frame, peak RSS %ld KiB, session %zu bytes, exact actor skins %d/%d\n",
                             phase,ms,stats.ru_maxrss,sizeof(g),exact,actors);
-                    if (!strcmp(phase,"crowd")) assert(actors>=24 && exact==actors);
+                    const auto drawn=pc_visibility::vehicles;
+                    fprintf(stderr,"Vehicles full=%u low=%u culled=%u\n",drawn.full,drawn.low,drawn.culled);
+                    if (!strcmp(phase,"crowd")) {
+                        assert(actors>=24 && exact==actors);
+                        assert(drawn.full+drawn.low+drawn.culled==mp::Session::MaxCars);
+                    }
                 };
                 measure("baseline");
                 int baseCars,baseObjects,cars,objects;
@@ -2842,8 +2897,24 @@ static void driveTest() {
                     poll(35);
                     counts(cars,objects);
                     fprintf(stderr,"Streamed %d cars, %d objects\n",cars,objects);
-                    assert(cars==baseCars+14 && objects==baseObjects+36);
+                    assert(cars==std::min(baseCars+63,mp::Session::MaxCars) && objects==baseObjects+36);
                     measure("crowd");
+                    if (!round) {
+                        // Look south over the rows of parked cars, then
+                        // away. A visibility change must not unload them.
+                        const mp_camera saved{view.x,view.y,view.z,view.yaw,view.pitch};
+                        view.x=2491; view.y=-1640; view.z=31;
+                        view.yaw=3.14159265f; view.pitch=.45f;
+                        pc_world_draw(&view,640,360);
+                        readFrame("vehicle-lod");
+                        const auto seen=pc_visibility::vehicles;
+                        fprintf(stderr,"Overlook full=%u low=%u culled=%u\n",seen.full,seen.low,seen.culled);
+                        assert(seen.full && seen.low);
+                        view.yaw=0;
+                        pc_world_draw(&view,640,360);
+                        assert(pc_visibility::vehicles.culled>=seen.full+seen.low);
+                        mp_restore_view(&view,&saved);
+                    }
                     for (int i=0;i<mp::Session::MaxCars;i++) if (g.cars[i].id)
                         assert(pc_car::cars[i].exists && g.carSlot[g.cars[i].id]==i+1);
                     for (int i=0;i<mp::Scene::Capacity;i++) if (g.scene.objects[i].id>=0)

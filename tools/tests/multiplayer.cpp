@@ -1,3 +1,4 @@
+#include "src/multiplayer/codepage.h"
 #include "src/multiplayer/session.h"
 #include "src/multiplayer/hit.h"
 #include "src/multiplayer/rcon.h"
@@ -56,6 +57,49 @@ struct Fake final : Transport {
     }
 };
 void checks() {
+    for (unsigned page : {1250u,1251u,1252u}) {
+        text::page=page;
+        for (unsigned i=0;i<256;++i) {
+            unsigned cp=text::decode(i);
+            assert(text::encode(cp)==(cp==0xfffd ? '?' : i));
+        }
+        assert(text::encode(0x1f600)=='?');
+        assert(text::decode(0xa3)==(page==1250 ? 0x141u : page==1251 ? 0x408u : 0xa3u));
+    }
+    Endpoint host;
+    for (auto name : {"127.1","x..org","-bad.org","abc-.org","x:123","test.org:65536","foo/bar.org"}) {
+        strcpy(host.ip,name);
+        assert(!host.splitPort());
+    }
+    strcpy(host.ip,"Play.Example.org:8123");
+    assert(host.splitPort() && !strcmp(host.port,"8123"));
+    Browser saved;
+    saved.codepage=1251;
+    assert(saved.add(host)==0);
+    saved.record(host);
+    strcpy(saved.favorites[0].password,"test only");
+    char path[]="/tmp/san-browser-XXXXXX";
+    int fd=mkstemp(path);
+    assert(fd>=0);
+    close(fd);
+    assert(saved.save(path,host));
+    Browser restored;
+    FILE* file=fopen(path,"r");
+    assert(file);
+    Endpoint loaded;
+    restored.load(file,loaded);
+    fclose(file);
+    unlink(path);
+    strcpy(host.ip,"play.example.org");
+    assert(restored.find(host)==0 && restored.codepage==1251 && restored.recent==1);
+    assert(!strcmp(loaded.ip,"Play.Example.org") && !strcmp(restored.password,"test only"));
+    ServerLookup lookup;
+    strcpy(lookup.endpoint.ip,"localhost");
+    Config result;
+    assert(lookup.poll(0,result)==1 && !strcmp(result.ip,"127.0.0.1"));
+    assert(lookup.poll(8000,result)==-1);
+    restored.loadPassword(result);
+    assert(!*restored.password);
     Browser browser;
     Config address;
     assert(browser.add(address)==0 && browser.add(address)==0 && browser.count==1);
@@ -498,10 +542,13 @@ static void physicsChecks() {
     // every overflow page, including indices beyond the old byte limit.
     for (int i=1;i<=200;i++) { setId(ent,i); send(32,ent,28); }
     setId(skin,200); setId(skin+4,311); send(153,skin,8);
-    g.peers[0].to.x=100;
+    constexpr int swaps=entity_limits::Vehicles>=32 ? 4 : 2;
+    for (int i=0;i<swaps+1;++i) g.peers[i].to.x=100;
     g.watch.rpc=126; g.watch.target=200;
     g.prioritize({});
     assert(g.findRemote(200)==&g.peers[0] && !g.findRemote(1));
+    for (int i=1;i<swaps;++i) assert(g.findRemote(Session::MaxRemote+i)==&g.peers[i]);
+    assert(g.findRemote(swaps+1)==&g.peers[swaps]);
     g.watch={};
     for (int i=1;i<200;i++) { setId(ent,i); send(163,ent,2); }
     assert(g.findRemote(200) && g.findRemote(200)->to.skin==311);
@@ -510,9 +557,15 @@ static void physicsChecks() {
     for (int i=1;i<=700;i++) { setId(ent,i); send(164,ent,28); }
     uint8_t lock[]={188,2,1,1};
     send(161,lock,sizeof lock);
-    g.cars[0].pos.x=200; g.cars[1].pos.x=100;
+    g.cars[0].pos.x=200;
+    for (int i=1;i<=swaps+1;++i) g.cars[i].pos.x=100;
+    g.boarding=Session::MaxCars;
+    g.cars[Session::MaxCars-1].pos.x=300;
     g.prioritize({},Surf{1});
-    assert(g.vehicle(1)==&g.cars[0] && g.vehicle(Session::MaxCars+1)==&g.cars[1]);
+    assert(g.vehicle(1)==&g.cars[0] && g.vehicle(g.boarding)==&g.cars[Session::MaxCars-1]);
+    for (int i=1;i<=swaps;++i) assert(g.vehicle(Session::MaxCars+i)==&g.cars[i]);
+    assert(g.vehicle(swaps+2)==&g.cars[swaps+1]);
+    g.boarding=0;
     uint8_t forced[]={188,2,0};
     send(70,forced,sizeof forced);
     assert(g.riding==700 && g.vehicle(700));
@@ -677,16 +730,39 @@ static void physicsChecks() {
         g.scene.rpc(47,crate,2,0);
     }
     assert(!g.scene.waiting.count && g.scene.findSlot(1000)>=0);
+    assert(g.scene.waiting.entries.size()==32);
     g.scene.reset();
     assert(g.scene.waiting.entries.size()==32);
-    for (int i=1;i<=Scene::Capacity+1;i++) {
+    for (int i=1;i<=Scene::Capacity+12;i++) {
         setId(crate,i);
         g.scene.rpc(44,crate,sizeof crate,0);
     }
-    g.scene.objects[0].pos[0]=100; g.scene.objects[1].pos[0]=80;
+    // Protect the surf object and exchange several distant slots at once.
+    // Equal scores preserve stream order and a second tick stays stable.
+    g.scene.objects[0].pos[0]=100;
+    for (int i=1;i<=12;i++) g.scene.objects[i].pos[0]=80;
+    g.scene.objects[13].pos[0]=70;
+    for (unsigned i=0;i<g.scene.waiting.count;i++)
+        g.scene.waiting.entries[g.scene.waiting.order[i]].pos[0]=60;
+    g.scene.waiting.find(Scene::Capacity+12)->pos[0]=10;
     g.update(303);
     g.prioritize({},Surf{0,{},1});
-    assert(g.scene.findSlot(1)==0 && g.scene.findSlot(Scene::Capacity+1)==1);
+    assert(g.scene.findSlot(1)==0 && g.scene.findSlot(Scene::Capacity+12)==1);
+    constexpr int limit=entity_limits::Vehicles>=32 ? 8 : 4;
+    for (int i=1;i<limit;i++) assert(g.scene.findSlot(Scene::Capacity+i)==i+1);
+    assert(g.scene.findSlot(Scene::Capacity+limit)<0);
+    g.update(402);
+    g.prioritize({},Surf{0,{},1});
+    assert(g.scene.findSlot(Scene::Capacity+limit)<0);
+    for (unsigned t=403;t<=703;t+=100) {
+        g.update(t);
+        g.prioritize({},Surf{0,{},1});
+    }
+    for (int i=1;i<=12;++i) {
+        assert(g.scene.findSlot(Scene::Capacity+i)>=0);
+        assert(g.scene.waiting.find(i+1));
+    }
+    assert(g.scene.findSlot(1)==0 && g.scene.findSlot(14)==13);
     g.scene.reset();
     printf("Stream capacity %u peers, %d vehicles, %d objects, deferred updates, cancellation and reuse OK\n",
            Session::MaxRemote,Session::MaxCars,Scene::Capacity);
@@ -922,7 +998,18 @@ void combatChecks() {
     HitFrame(oldCar).world(wheel);
     const float contact[]={4+wheel[0],3+wheel[1],2+wheel[2]};
     assert(!cars.local(contact,wheel,385));
-    assert(cars.local(contact,wheel,200));
+    ImpactTime when{};
+    assert(cars.local(contact,wheel,200,2,&when));
+    assert(when.valid && when.stamp==0xfffffff0u);
+    VehicleHistory cover;
+    cover.record({0,5,0,0},0xfffffff5u);
+    cover.record({5,5,0,0},70);
+    const auto* past=coverSample(cover.frames,cover.next,cover.count,200,when);
+    assert(past && past->centre.x==0);
+    assert(!coverSample(cover.frames,cover.next,cover.count,200,{30,true}));
+    assert(!coverSample(cover.frames,cover.next,cover.count,200,{70,false}));
+    assert(!coverSample(cover.frames,cover.next,cover.count,400,when));
+    assert(cars.local(contact,wheel,200,1,&when) && when.valid && when.stamp==0xfffffff0u);
     assert(fabsf(wheel[0]-.9f)<.001f && fabsf(wheel[1]-1.1f)<.001f && fabsf(wheel[2]+.4f)<.001f);
     assert(!cars.stationary(454));
     cars.record({8,3,2,0},455);
@@ -938,8 +1025,14 @@ void combatChecks() {
     history.record({2,0,0,0},low);
     history.record({2.4f,0,0,0},pose);
     const float lowHead[]={0,0,.14f},oldPoint[]={2,0,.14f},newPoint[]={2.4f,0,.14f};
-    assert(history.part(oldPoint,lowHead,1,100)==9);
-    assert(history.part(newPoint,lowHead,1,100)!=9);
+    assert(history.part(oldPoint,lowHead,1,100,&when)==9 && when.valid && when.stamp==10);
+    const float upright[]={0,0,.6f},running[]={2.4f,0,.6f};
+    assert(history.part(running,upright,2,300,&when)==9 && when.valid && when.stamp==55);
+    pose.stamp=180;
+    history.record({2.4f,0,0,0},pose);
+    assert(history.part(running,upright,2,300,&when)==9 && !when.valid);
+    assert(!history.part(running,upright,2,600,&when) && !when.valid);
+    assert(history.part(newPoint,lowHead,1,200)!=9);
     // An origin inside a limb hits immediately, even pointing away.
     float inside[]={.25f,.125f,.425f};
     distance=5;
@@ -1086,7 +1179,8 @@ void combatChecks() {
     assert(target.hp==984 && target.hitBy==0);
     g.riding=target.id;
     g.settings.lagComp=2;
-    g.pastVehicle=[](unsigned id,const float* reported,float* local,uint32_t) {
+    g.pastVehicle=[](unsigned id,const float* reported,float* local,unsigned mode,uint32_t,mp::ImpactTime&) {
+        assert(mode==2);
         assert(id==17 && reported[0]==0 && local[0]==0);
         local[0]=.9f;
         return true;
@@ -1265,6 +1359,8 @@ void chatChecks() {
     assert(!strcmp(line.text,"ABC{oops}") && line.color==0x12ab34 && line.count==2);
     assert(line.changes[0].offset==1 && line.changes[0].rgb==0xff0000);
     assert(line.changes[1].offset==2 && line.changes[1].rgb==0);
+    session.notice("\xcf\xf0{00ff00}\xe8");
+    assert(!strcmp(session.history[3].text,"\xcf\xf0\xe8") && session.history[3].changes[0].offset==2);
     assert(!session.chat("   ") && !session.chat("/"));
     auto expect=[&](const char* msg,std::initializer_list<uint8_t> frame) {
         assert(session.chat(msg));
@@ -1283,6 +1379,7 @@ void chatChecks() {
         session.phase=Phase::Playing;
     };
     expect("hi",{0,0,66,52,20,101,225,128,38,134,144});
+    expect("\xcf\xf0",{0,0,66,52,20,101,225,128,44,255,0});
     expect("/help",{0,0,66,100,20,50,228,128,80,0,0,2,246,134,86,199,0});
     expect("/rcon players",{0,0,66,96,201,7,0,0,0,'p','l','a','y','e','r','s'});
     expect("  /RCON   LOGIN Case",{0,0,66,120,201,10,0,0,0,'l','o','g','i','n',' ','C','a','s','e'});
@@ -2354,7 +2451,8 @@ static void syncFrameChecks() {
         return true;
     };
     static unsigned pastCalls=0;
-    g.pastPart=[](const float* hit,const float* rel,unsigned mode,uint32_t)->unsigned {
+    g.pastPart=[](const float* hit,const float* rel,unsigned mode,uint32_t now,mp::ImpactTime& time)->unsigned {
+        time={now-200,true};
         assert(mode==2 && hit[0]==4 && rel[0]==0 && rel[1]==.25f);
         ++pastCalls;
         return 7;
@@ -2380,14 +2478,15 @@ static void syncFrameChecks() {
     assert(g.lastPart==7 && pastCalls==1);
     g.settings.lagComp=2;
     g.riding=17; g.seat=1;
-    g.dynamicCover=[](const float* start,const float* end,unsigned source,unsigned target,uint32_t) {
+    g.dynamicCover=[](const float* start,const float* end,unsigned source,unsigned target,uint32_t now,mp::ImpactTime time) {
+        assert(time.valid && now-time.stamp==200);
         assert(start[0]==1 && end[0]==4 && !source && target==17);
         return true;
     };
     shoot(14,0);
     g.dynamicCover=nullptr;
     shoot(14,0);
-    assert(g.health==after && pastCalls==1);
+    assert(g.health==after && pastCalls==2);
     // A later aim snapshot overtakes a bullet on the same sync channel.
     begin(16,203,34,30); le(1,53);
     put(0); put(1); put(0); put(1); put(2); put(3); put(0);
@@ -2398,7 +2497,7 @@ static void syncFrameChecks() {
     shoot(15,0,29);
     shoot(15,0,29);
     assert(peer.aimSerial==16);
-    assert(g.health<after && pastCalls==2 && g.lastPart==7);
+    assert(g.health<after && pastCalls==3 && g.lastPart==7);
     g.settings.lagComp=0;
     g.riding=g.seat=0;
     g.pastPart=nullptr;

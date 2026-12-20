@@ -1,4 +1,5 @@
 #include "session.h"
+#include "endpoint.h"
 #include <ctime>
 #include <atomic>
 #include <strings.h>
@@ -498,25 +499,47 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
         x-=eye.x; y-=eye.y; z-=eye.z;
         return x*x+y*y+z*z;
     };
-    // A 20% distance margin prevents two equally distant models oscillating.
-    auto choose=[](auto& active,auto& queue,auto score,auto exchange) {
+    // Rank a bounded batch in one scan per pool. Negative scores pin
+    // active entries and move queued targets ahead of ordinary entries.
+    // Preserve FIFO order on ties and require a 20% distance advantage.
+    constexpr int batch=entity_limits::Vehicles>=32 ? 8 : 4;
+    auto choose=[](auto& active,auto& queue,int limit,auto score,auto exchange) {
         if (!queue.count) return;
-        int nearest=-1,furthest=-1;
-        float low=1e30f,high=-1;
+        struct Candidate { float rank; int slot; };
+        Candidate incoming[batch],outgoing[batch];
+        int in=0,out=0;
+        auto insert=[limit](Candidate* list,int& count,float rank,int slot) {
+            if (count==limit && rank>=list[count-1].rank) return;
+            if (count<limit) ++count;
+            int pos=count-1;
+            while (pos && rank<list[pos-1].rank) {
+                list[pos]=list[pos-1];
+                --pos;
+            }
+            list[pos]={rank,slot};
+        };
         for (unsigned i=0;i<queue.count;i++) {
-            float d=score(queue.entries[queue.order[i]]);
-            if (d<low) { low=d; nearest=int(i); }
+            int slot=queue.order[i];
+            float d=score(queue.entries[slot],-1);
+            if (d<1e30f) insert(incoming,in,d,slot);
         }
+        if (!in) return;
         int index=0;
         for (auto& v:active) {
-            float d=score(v);
-            if (d>high) { high=d; furthest=index; }
+            float d=score(v,index);
+            if (d>=0) insert(outgoing,out,-d,index);
             ++index;
         }
-        if (nearest>=0 && furthest>=0 && low<high*.64f)
-            exchange(active[furthest],queue.entries[queue.order[nearest]]);
+        for (int i=0,j=0;i<in && j<out;) {
+            auto& next=queue.entries[incoming[i++].slot];
+            float d=score(next,-1);
+            if (d>=1e30f) continue;
+            while (j<out && score(active[outgoing[j].slot],outgoing[j].slot)<0) ++j;
+            if (j==out || d>=-outgoing[j].rank*.64f) break;
+            exchange(active[outgoing[j++].slot],next);
+        }
     };
-    choose(peers,waitingPeers,[&](const Remote& r) {
+    choose(peers,waitingPeers,batch/2,[&](const Remote& r,int) {
         if (r.id<0 || (watch.rpc==126 && watch.target==unsigned(r.id)) ||
             (riding && r.car==riding)) return -1.f;
         return distance(r.to.x,r.to.y,r.to.z);
@@ -528,7 +551,7 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
         active.from=active.to;
         peerSlot[active.id]=uint8_t(&active-peers+1);
     });
-    choose(cars,waitingCars,[&](const Vehicle& v) {
+    choose(cars,waitingCars,batch/2,[&](const Vehicle& v,int) {
         if (!v.id || v.id==riding || v.id==boarding || v.id==support.vehicle ||
             (watch.rpc==127 && watch.target==v.id)) return -1.f;
         if (auto* cab=vehicle(riding); cab && cab->trailer==v.id) return -1.f;
@@ -540,9 +563,8 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
         int slot=scene.findSlot(o.parent);
         if (slot>=0) parent[slot]=true;
     }
-    choose(scene.objects,scene.waiting,[&](Scene::Object& o) {
+    choose(scene.objects,scene.waiting,batch,[&](Scene::Object& o,int slot) {
         if (o.id<0 || o.id==preview.object || unsigned(o.id)==support.object) return -1.f;
-        int slot=scene.findSlot(o.id);
         if (slot>=0 && (parent[slot] || (editor.mode && editor.slot==slot))) return -1.f;
         if (o.target==Scene::Object::Player) {
             if (unsigned(o.parent)==id) return -1.f;
@@ -562,6 +584,10 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
         o.sample(now);
         return distance(o.pos[0],o.pos[1],o.pos[2]);
     },[&](Scene::Object& active,Scene::Object& pending) {
+        if (pending.target==Scene::Object::Parent) {
+            int base=scene.findSlot(pending.parent);
+            if (base>=0) parent[base]=true;
+        }
         if (unsigned(active.id)<2000) scene.slots[active.id]=0;
         Scene::Object old=active;
         active=pending; pending=old;
@@ -2453,7 +2479,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
             if (b.size-b.pos>=len*8) {
                 for (unsigned i=0;i<len;i++) {
                     unsigned ch=b.le(1);
-                    if (i<sizeof serverName-1) serverName[i]=ch>=32 && ch<127 ? char(ch) : ' ';
+                    if (i<sizeof serverName-1) serverName[i]=ch>=32 && ch!=127 ? char(ch) : ' ';
                 }
                 serverName[len<sizeof serverName ? len : sizeof serverName-1]=0;
                 // The 212 model flags follow the hostname without byte alignment.
@@ -3438,6 +3464,7 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     for (float v:offset) if (!std::isfinite(v)) return;
     const float wireOffset[]={offset[0],offset[1],offset[2]};
     const unsigned number=integer(p+4,2);
+    ImpactTime time{};
     const auto* car=p[3]==2 ? vehicle(number) : nullptr;
     auto* peer=p[3]==1 && number!=id ? findRemote(number) : nullptr;
     const auto* centre=car ? &car->pos : peer ? &peer->to :
@@ -3448,8 +3475,9 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         const float radius=car ? (car->passengers()>3 ? 13.f : 8.f) : 2.f;
         if (!(hypotf(offset[0],offset[1])<=radius && fabsf(offset[2])<=(car ? 5.f : 2.f))) return;
         float delta[]={offset[0],offset[1],offset[2]};
+        const bool matched=car && pastVehicle && pastVehicle(number,reported,offset,settings.lagComp,now,time);
         if (settings.lagComp==1) HitFrame(*centre).world(delta);
-        else if (car && settings.lagComp==2 && pastVehicle && pastVehicle(number,reported,offset,now)) {
+        else if (matched) {
             for (int i=0;i<3;++i) delta[i]=offset[i];
             HitFrame(*centre).world(delta);
         } else HitFrame(*centre).local(offset);
@@ -3470,9 +3498,11 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     }
     const unsigned targetCar=p[3]==2 ? number : number==id ? riding : peer ? peer->car : 0;
     // Recheck the original ray, never a ray extended to the new position.
-    const bool blocked=(p[3]==1 || p[3]==2) &&
-        ((shotBlocked && shotBlocked(start,reported)) ||
-         (dynamicCover && dynamicCover(start,reported,r->car,targetCar,now)));
+    const bool targeted=p[3]==1 || p[3]==2;
+    const bool wall=targeted && shotBlocked && shotBlocked(start,reported);
+    const unsigned part=!wall && p[3]==1 && number==id && health>0 && pastPart && !moved && !wasted && !spectating
+        ? pastPart(reported,wireOffset,settings.lagComp,now,time) : 0;
+    const bool blocked=wall || (targeted && dynamicCover && dynamicCover(start,reported,r->car,targetCar,now,time));
     if (shotEffect && p[3]<=4) {
         const float end[]={tx,ty,tz};
         shotEffect(weapon,start,blocked ? reported : end,blocked ? 0 : p[3]);
@@ -3506,8 +3536,6 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     if (p[3]!=1 || integer(p+4,2)!=id || health<=0) return;
     float ox=offset[0],oy=offset[1],oz=offset[2];
     if (!(hypotf(ox,oy)<2 && fabsf(oz)<2)) return;
-    const unsigned part=pastPart && !moved && !wasted && !spectating
-        ? pastPart(reported,wireOffset,settings.lagComp,now) : 0;
     impact(r->id,id,weapon,amount,part>=3 && part<=9 ? part : bodyPart(id,offset,footDuck && !riding));
 }
 void Session::impact(int attacker,int target,int weapon,float amount,int part,bool stealth) {

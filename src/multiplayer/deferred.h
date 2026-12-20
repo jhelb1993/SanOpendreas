@@ -67,6 +67,9 @@ struct Deferred {
             --count;
             for (;i<count;i++) order[i]=order[i+1];
             order[count]=free;
+            // Leaving a busy area should not retain its high-water memory
+            // until disconnect. Only release pages once no queued ID uses them.
+            if (!count && used>32) reset();
             return true;
         }
         return false;

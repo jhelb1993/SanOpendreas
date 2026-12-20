@@ -132,6 +132,25 @@ struct HitPose {
         return result;
     }
 };
+// Compare plausible times against the closest match. A stationary target
+// or a return to the same point cannot date a moving obstruction.
+struct ImpactMatch {
+    float best=.55f*.55f;
+    uint32_t stamp{},first{},last{};
+    bool found{};
+    bool consider(float error,uint32_t t) {
+        if (!(error<.55f*.55f)) return false;
+        // Samples arrive newest first. Keep the span of near ties.
+        if (!found || error+.0025f<best) first=last=t;
+        else if (error<=best+.0025f) first=t;
+        if (error>=best) return false;
+        best=error;
+        stamp=t;
+        found=true;
+        return true;
+    }
+    ImpactTime time() const { return {stamp,found && last-first<=50}; }
+};
 // BulletSync has no shot timestamp. Match the reported impact to the
 // closest recent local frame. Never move a player or re-run world physics.
 struct HitHistory {
@@ -155,10 +174,11 @@ struct HitHistory {
         next=(next+1)%Capacity;
         if (count<Capacity) ++count;
     }
-    unsigned part(const float* point,const float* offset,unsigned mode,unsigned now) const {
+    unsigned part(const float* point,const float* offset,unsigned mode,unsigned now,ImpactTime* time=nullptr) const {
+        if (time) *time={};
         if (mode!=1 && mode!=2) return 0;
         unsigned result=0;
-        float best=.55f*.55f;
+        ImpactMatch match;
         for (unsigned i=0;i<count;++i) {
             const auto& f=frames[(next+Capacity-1-i)%Capacity];
             if (now-f.pose.stamp>Window) break;
@@ -169,18 +189,31 @@ struct HitHistory {
             else axes.local(local);
             float dx=point[0]-f.centre.x-world[0],dy=point[1]-f.centre.y-world[1],dz=point[2]-f.centre.z-world[2];
             float error=dx*dx+dy*dy+dz*dz;
-            if (!(error<best)) continue;
-            // The history window supersedes the live pose freshness limit.
-            if (unsigned part=f.pose.part(local,f.pose.stamp)) {
-                best=error;
-                result=part;
-            }
+            if (match.consider(error,f.pose.stamp))
+                result=f.pose.part(local,f.pose.stamp);
         }
+        if (time) *time=match.time();
         return result;
     }
 };
 // BulletSync mode 2 gives a world offset. Recover the axes at the
 // impact centre before testing a wheel on the currently rendered car.
+// Use observed transforms only. Never bridge packet stalls or interpolate
+// across teleports. Unsigned subtraction also handles a wrapping clock.
+template<class Sample>
+const Sample* coverSample(const Sample* frames,unsigned next,unsigned count,uint32_t now,ImpactTime time) {
+    if (!time.valid || now-time.stamp>HitHistory::Window) return nullptr;
+    const Sample* result=nullptr;
+    unsigned nearest=26;
+    for (unsigned i=0;i<count;++i) {
+        const auto& f=frames[(next+HitHistory::Capacity-1-i)%HitHistory::Capacity];
+        if (now-f.stamp>HitHistory::Window) break;
+        const auto a=now-time.stamp,b=now-f.stamp;
+        const auto diff=a>b ? a-b : b-a;
+        if (diff<nearest) { nearest=diff; result=&f; }
+    }
+    return result;
+}
 struct VehicleHistory {
     struct Sample { Spawn centre; uint32_t stamp; };
     Sample frames[HitHistory::Capacity]{};
@@ -201,18 +234,20 @@ struct VehicleHistory {
         return count && now-anchor.stamp>=HitHistory::Window &&
             now-frames[(next+HitHistory::Capacity-1)%HitHistory::Capacity].stamp<=150;
     }
-    bool local(const float* point,float* offset,uint32_t now) const {
-        const Spawn* match=nullptr;
-        float best=.55f*.55f;
+    bool local(const float* point,float* offset,uint32_t now,unsigned mode=2,ImpactTime* time=nullptr) const {
+        const Spawn* centre=nullptr;
+        ImpactMatch match;
         for (unsigned i=0;i<count;++i) {
             const auto& f=frames[(next+HitHistory::Capacity-1-i)%HitHistory::Capacity];
             if (now-f.stamp>HitHistory::Window) break;
-            const float x=point[0]-offset[0]-f.centre.x,y=point[1]-offset[1]-f.centre.y,z=point[2]-offset[2]-f.centre.z;
-            const float error=x*x+y*y+z*z;
-            if (error<best) { best=error; match=&f.centre; }
+            float delta[]={offset[0],offset[1],offset[2]};
+            if (mode==1) HitFrame(f.centre).world(delta);
+            const float x=point[0]-delta[0]-f.centre.x,y=point[1]-delta[1]-f.centre.y,z=point[2]-delta[2]-f.centre.z;
+            if (match.consider(x*x+y*y+z*z,f.stamp)) centre=&f.centre;
         }
-        if (!match) return false;
-        HitFrame(*match).local(offset);
+        if (time) *time=match.time();
+        if (!centre) return false;
+        if (mode==2) HitFrame(*centre).local(offset);
         return true;
     }
 };

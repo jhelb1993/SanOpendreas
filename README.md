@@ -79,6 +79,12 @@ The Windows SA:MP client is optional. If you have `SAMP.img`, place it at
 `game/SAMP/SAMP.img` before staging to enable extra skins, handcuffs and
 the fishing animation.
 
+In **Direct Connect**, enter an IPv4 address or a DNS name such as
+`play.example.org:7777`. Favorites and history keep the name. The client
+connects over IPv4. **Text Encoding** sets the chat and dialog encoding
+for all servers. Choose CP1252 (Western, default), CP1250 (Central European)
+or CP1251 (Cyrillic) to match the server.
+
 For an artwork-enabled 0.3.DL server, select the server first. Press
 **0.3.DL Downloads** to cycle through the following options before
 choosing **Join Game**. Changing the endpoint resets the selection.

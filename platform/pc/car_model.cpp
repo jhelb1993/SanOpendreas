@@ -1,3 +1,4 @@
+#include "platform/pc/entity_view.h"
 #include "platform/pc/preview_assets.h"
 #include "platform/pc/audio.h"
 #include "multiplayer/hit.h"
@@ -31,6 +32,11 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+
+void pc_entity_view(float x,float y,float z,float yaw,float pitch,float halfHeight,
+                    float aspect,float farDistance,int lowEnd) {
+    pc_visibility::camera.begin(x,y,z,yaw,pitch,halfHeight,aspect,farDistance,lowEnd!=0);
+}
 
 namespace pc_car {
 namespace {
@@ -247,9 +253,9 @@ float exhaust[3]{};
 bool road=false;
 int primaryIndex=-1,secondaryIndex=-1;
 Model model{};
-#ifdef __3DS__
 float drawRadius=4.f;
 int lodAtomic=-1;
+#ifdef __3DS__
 ctr::IndexedMesh* indexed=nullptr;
 unsigned compiled=0;
 #endif
@@ -359,10 +365,8 @@ bool readModel(original_world& world) {
         const auto& sphere=model.body.spheres[i];
         const float reach=sqrtf(sphere.x*sphere.x+sphere.y*sphere.y+sphere.z*sphere.z)+sphere.r;
         model.body.bound_radius=fmaxf(model.body.bound_radius,reach);
-#ifdef __3DS__
         // Allow extra space for open doors and the projected footprint.
         drawRadius=fmaxf(drawRadius,reach+1.f);
-#endif
         model.roofZ=fmaxf(model.roofZ,sphere.z+sphere.r);
     }
     const char* names[]={"wheel_lf_dummy","wheel_rf_dummy","wheel_lb_dummy","wheel_rb_dummy"};
@@ -437,10 +441,9 @@ bool readModel(original_world& world) {
                 model.rotorRadius=fmaxf(model.rotorRadius,hypotf(v[0],v[1]));
             }
         }
-#ifdef __3DS__
-        if (parts[a.frame].lod && mesh.geometries[a.geometry].triangle_count)
+        if (parts[a.frame].lod && mesh.geometries[a.geometry].triangle_count &&
+            mesh.geometries[a.geometry].vertices && mesh.geometries[a.geometry].triangles)
             lodAtomic=int(i);
-#endif
         const auto& g=mesh.geometries[a.geometry];
         for (unsigned j=0;j<g.material_count;j++) {
             const char* name=g.materials[j].texture;
@@ -918,28 +921,58 @@ unsigned drawUpgrades(const Car& car,const unsigned char* light,bool glass) {
     return replaced;
 }
 void draw(const Car& car,const unsigned char light[3]) {
+    const bool online=mp_playing();
+    const auto slot=&car-cars;
+    const bool seated=online && pc_visibility::occupants[slot];
+    bool low=false;
+    bool shadow=car.contacts || (car.traffic && !car.coast && !car.vertical) || online;
+    // Keep the local vehicle, door sequences and long-range light effects.
+    const float radius=fmaxf(drawRadius,model.rotorRadius+2.f);
+#ifdef __3DS__
+    const float d2=ctr::frustum.distanceSquared(car.x,car.y,car.z,radius);
+    float threshold=48.f*pc_weapon_zoom();
+#else
+    const float d2=online ? pc_visibility::camera.distanceSquared(car.x,car.y,car.z,radius) : 0.f;
+    float threshold=pc_visibility::camera.lod;
+#endif
+    const bool lit=car.headlights();
+    if (d2<0 && !car.occupied && car.stage==Stage::Free && !burning(car)) {
+        // The projected headlight beam can cross the screen even with
+        // the chassis outside it. Its maximum length is 17 metres.
+        if (lit) {
+#ifdef __3DS__
+            const auto& camera=ctr::frustum;
+#else
+            const auto& camera=pc_visibility::camera;
+#endif
+            if (camera.distanceSquared(car.x,car.y,car.z,radius+21.f)>=0) projectLights(car);
+        }
+        ++pc_visibility::vehicles.culled;
+        return;
+    }
+    shadow=shadow && d2<1.5f*threshold*threshold;
+    // The original chassis_vlo includes wheel silhouettes. Use a small
+    // return band so parked cars do not flicker at the switch distance.
+    static bool distant[Capacity]{};
+    if (distant[slot]) threshold*=.88f;
+    low=road && lodAtomic>=0 && d2>threshold*threshold && !car.occupied && !seated &&
+        car.stage==Stage::Free && !car.openWindows && !car.damaged && !car.missing &&
+        !car.burst && !car.wreckTicks && !burning(car) && !car.scars.count && !car.scars.windows;
+    if (low) for (float door:car.doors) if (door!=0) low=false;
+    if (low) for (auto part:car.mods.fitted) if (part) low=false;
+    distant[slot]=low;
+    if (low) ++pc_visibility::vehicles.low;
+    else ++pc_visibility::vehicles.full;
     auto* job=remapFor(model.ide.id,car.paintjob);
     remap=job ? job->texture : 0;
-    plateText=plates.get(car);
+    plateText=low ? 0 : plates.get(car);
     int design=car.plate.design;
     if (plateText && design<0) {
         int city=zones::cityAt(car.x,car.y,car.z);
         design=city==1 ? 2 : city==3 ? 1 : 0;
     }
     plateBack=unsigned(design)<3 ? plates.backs[design] : 0;
-    bool low=false;
-    bool shadow=car.contacts || (car.traffic && !car.coast && !car.vertical) || mp_playing();
-#ifdef __3DS__
-    const float d2=ctr::frustum.distanceSquared(car.x,car.y,car.z,drawRadius);
-    if (d2<0 && !car.occupied) return;
-    shadow=shadow && d2<42*42;
-    // The original chassis_vlo already contains wheel silhouettes.
-    low=lodAtomic>=0 && d2>48*48 && !car.occupied && car.stage==Stage::Free &&
-        !car.openWindows && !car.damaged && !car.missing && !car.burst && !car.wreckTicks && !burning(car);
-    if (low) for (float door:car.doors) if (door>0) low=false;
-#endif
     if (shadow) drawShadow(car);
-    const bool lit=car.headlights();
     const bool powered=road && car.engineOn() && !pc_scm::rules().vehicleBlackout;
     const bool reverse=powered && car.speed<-.4f;
     const bool brake=powered && car.brakeLights && !reverse;
@@ -1001,7 +1034,9 @@ void draw(const Car& car,const unsigned char light[3]) {
                 pc_actor_draw(light);
                 glPopMatrix();
             }
-            if (!low && mp_playing()) mp_game::seats(int(&car-cars),model.seat,light);
+            if (!low && online) {
+                if (seated || car.occupied) mp_game::seats(int(slot),model.seat,light);
+            }
             else if (!low && !local && car.stage!=Stage::JumpOut && car.occupied && model.visibleSeat(car.doorSeat)) {
                 float at[3];
                 seatPoint(model,car.doorSeat,at);
@@ -1026,12 +1061,11 @@ void draw(const Car& car,const unsigned char light[3]) {
             glDepthMask(GL_FALSE);
         }
         const unsigned replaced=low ? 0 : drawUpgrades(car,light,pass!=0);
-        for (unsigned i=0;i<mesh.atomic_count;i++) {
+        const unsigned first=low ? unsigned(lodAtomic) : 0;
+        const unsigned end=low ? first+1 : mesh.atomic_count;
+        for (unsigned i=first;i<end;i++) {
             const auto& a=mesh.atomics[i];
             if (parts[a.frame].bit&replaced) continue;
-#ifdef __3DS__
-            if (low && int(i)!=lodAtomic) continue;
-#endif
             if (int(a.geometry)==wheel) continue;
             glPushMatrix();
             if (applyFrame(a.frame,car,0,low,pass!=0)) geometry(mesh.geometries[a.geometry],light,pass!=0);
@@ -1293,8 +1327,9 @@ void drawMarks(const Car& car) {
 void unload() {
 #ifdef __3DS__
     for (unsigned i=0;i<compiled;++i) indexed[i].release();
-    mem::free(indexed); indexed=nullptr; compiled=0; lodAtomic=-1; drawRadius=4.f;
+    mem::free(indexed); indexed=nullptr; compiled=0;
 #endif
+    lodAtomic=-1; drawRadius=4.f;
     mem::free(parts); parts=nullptr;
     free(generic); generic=nullptr; genericSize=0;
     for (auto& t:textures) { if (t.id) glDeleteTextures(1,&t.id); t={}; }
@@ -1495,6 +1530,7 @@ void stepDebris() {
 }
 
 void draw(const unsigned char light[3]) {
+    pc_visibility::vehicles={};
     finish.begin();
     for (const auto& car:cars) if (car.exists) assets[car.type].draw(car,light);
     for (const auto& piece:pieces) if (piece.bit) assets[piece.source.type].fragment(piece,light);

@@ -2334,7 +2334,7 @@ static void testHoists() {
 	using scm::Parent;
 	struct Rig : scm::Host {
 		float height = 1;
-		bool played = false;
+		bool played = false, placedLast = false;
 		scm::VehicleInfo carInfo(int h) override {
 			return {h==1 ? scm::VehicleInfo::Heli : scm::VehicleInfo::Other};
 		}
@@ -2344,6 +2344,7 @@ static void testHoists() {
 			return doesCarExist(h);
 		}
 		void placeLinked(int h,const scm::ObjectPose& p,int) override {
+			if (h==CarSlots) { placedLast=true; return; }
 			assert(h==2); height=p.pos[2];
 		}
 		void playAnimation(int actor,const scm::Animation& a) override {
@@ -2351,8 +2352,17 @@ static void testHoists() {
 		}
 		bool isButtonPressed(int,int button) override { return button==16; }
 	} h;
+	// The top bit must survive attachment traversal and a low-slot unlink.
+	assert(h.linkCar(h.CarSlots,Parent::Car,1,{},true));
+	assert(h.placedLast && h.towing(h.CarSlots,1));
+	assert(h.linkCar(2,Parent::Car,1,{},false));
+	h.unlinkCar(2);
+	assert(h.linked==(UINT64_C(1) << (h.CarSlots-1)));
+	h.unlinkCar(h.CarSlots);
+	assert(!h.linked);
+	h.height=1;
 	h.setLiftable(Parent::Car, h.CarSlots, true);
-	assert(h.liftCars == (1u << (h.CarSlots-1)));
+	assert(h.liftCars == (UINT64_C(1) << (h.CarSlots-1)));
 	h.setLiftable(Parent::Car, h.CarSlots, false);
 	assert(!h.liftCars);
 	Builder b;
