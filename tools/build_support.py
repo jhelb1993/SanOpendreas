@@ -58,6 +58,7 @@ def doctor(root, target):
         'vita': [*(vita/'bin'/name for name in ('arm-vita-eabi-g++', 'vita-pack-vpk', 'vita-make-fself', 'vita-elf-create')),
                  *(vita/'arm-vita-eabi/lib'/f'lib{name}.a' for name in ('vitaGL','vitashark','SDL2','z','mathneon','SceShaccCgExt'))],
     }
+    checks['portmaster'] = checks['rpi']
     for mode in ('nds', 'dsi'):
         spec = 'ds' if mode == 'nds' else mode
         checks[mode] = [wonderful/'toolchain/gcc-arm-none-eabi/bin/arm-none-eabi-g++',
@@ -85,11 +86,11 @@ def doctor(root, target):
                     missing.append(str(dep))
             elif not shutil.which(shlex.split(dep)[0]):
                 missing.append(dep)
-        if name in ('linux', 'linux-lowend', 'openbsd', 'rpi') and not missing:
+        if name in ('linux', 'linux-lowend', 'openbsd', 'rpi', 'portmaster') and not missing:
             env = os.environ.copy()
             flags = ['-m32'] if name == 'linux-lowend' else []
             compiler = os.getenv('CXX', 'c++')
-            if name == 'rpi':
+            if name in ('rpi', 'portmaster'):
                 compiler = os.getenv('RPI_CXX', pi+'g++')
                 flags = ['-march=armv8-a'] + shlex.split(os.getenv('RPI_LDFLAGS', ''))
                 if env.get('RPI_SYSROOT'):
@@ -118,10 +119,14 @@ def clean(full):
     if build.is_symlink():
         sys.exit('Refusing to clean a symlinked build directory')
     paths = [build/name for name in ('tmp', 'multiplayer-test', 'mp/protocol.h')]
-    for name in ('linux','linux-x86-lowend','linux-aarch64-rpi','openbsd','windows','3ds','vita','switch'):
+    for name in ('linux','linux-x86-lowend','linux-aarch64-rpi','openbsd','windows','3ds','vita','switch','portmaster'):
         folder = build/name
         if folder.is_symlink():
             sys.exit(f'Refusing to clean symlink {folder}')
+        if name == 'portmaster':
+            paths.extend(folder/sub for sub in ('tls','aac','sanopendreas.zip','sd/ports/sanopendreas/sanopendreas.aarch64'))
+            if full:
+                paths.extend(folder/sub for sub in ('libGL.so.1','sd/ports/sanopendreas/game','sd/ports/sanopendreas/pc-lowend.pak'))
         if name == 'switch':
             paths.extend(folder/sub for sub in ('engine','tls','aac','sanopendreas.nro','sanopendreas.nacp'))
         for pattern in ('*.o','*.d','sanopendreas','sanopendreas.exe','sanopendreas.vpk',

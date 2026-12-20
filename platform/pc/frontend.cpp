@@ -310,7 +310,7 @@ void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
             pc_menu_text(row,left+2,y+10,20,0);
             pc_menu_text(row,left,y+8,20,selected ? 0xffc670 : 0xd1e2f2);
         }
-#ifdef __3DS__
+#if defined(__3DS__) || defined(PC_PORTMASTER)
         const char* help="A SELECT    B BACK";
 #elif defined(__vita__)
         const char* help="CROSS SELECT    CIRCLE BACK";
@@ -412,7 +412,7 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
     if (width>0 && height>0) draw(540.f*width/height);
     return FRONT_WAIT;
 }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(PC_PORTMASTER)
 extern "C" void pc_front_loading(int w,int h,const char* label,int stage,int stages) {
     if (w>0 && h>0) draw(540.f*w/h,label,stage,stages);
 }

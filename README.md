@@ -18,6 +18,7 @@ Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
 | --- | --- | --- |
 | [Linux x86_64](platform/pc/README.md) | `make -j4 linux` | `build/linux/sanopendreas` |
 | Linux x86 Low-End | `make -j4 linux-lowend` | `build/linux-x86-lowend/` |
+| [PortMaster ARM64](platform/portmaster/README.md) | `make -j4 portmaster` | Copy `build/portmaster/sd/ports/` contents to the device's `ports/` folder |
 | Raspberry Pi AArch64 | `make -j4 rpi` | `build/linux-aarch64-rpi/` |
 | OpenBSD (untested) | `gmake -j4 openbsd` | `build/openbsd/` |
 | [PS Vita](platform/vita/README.md#build-and-install) | `make -j4 vita` | VPK, world.vw and game/ in `build/vita/` |
@@ -29,7 +30,9 @@ Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
 On Linux, `make -j4 run-linux` builds and starts the game. To use an
 existing installation, append `SOURCE="/path/to/GTA San Andreas"`.
 The PC builds still need the original game directory at runtime.
-Low-End and Raspberry Pi builds share `build/pc-lowend.pak`.
+Low-End, Raspberry Pi and PortMaster builds share `build/pc-lowend.pak`.
+PortMaster also produces a local install ZIP without game data. See the
+[handheld instructions](platform/portmaster/README.md) for requirements.
 
 Vita and 3DS share an intermediate world pack. You can build both with
 `make -j4 vita 3ds`. The 3DS build does not require VitaSDK.

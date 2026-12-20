@@ -134,11 +134,22 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,0);
 #endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+#ifdef PC_PORTMASTER
+    // GL4ES translates the desktop calls into the SDL-owned ES context.
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+#endif
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+#ifdef PC_PORTMASTER
+    SDL_Window *window = SDL_CreateWindow("SanOpendreas",0,0,640,480,
+        SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP);
+#else
     SDL_Window *window = SDL_CreateWindow("SanOpendreas PC - original world",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, view.low_end ? 960 : 1280, view.low_end ? 540 : 720,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+#endif
     SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
 #ifdef __SWITCH__
     SDL_StopTextInput();
@@ -198,7 +209,7 @@ int main(int argc, char **argv) {
 #endif
                     else mp_scores(!mp_scores_open());
                 }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(PC_PORTMASTER)
                 else if (stage==READY && mp_playing() && !mp_modal() && button==SDL_CONTROLLER_BUTTON_START)
                     mp_close();
 #endif
@@ -409,7 +420,7 @@ int main(int argc, char **argv) {
             capture = 1;
         }
         if (stage < READY) {
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(PC_PORTMASTER)
             static const char* const labels[]={"Loading collisions","Loading player","Finding ground",
                                                "Loading vehicles","Loading pedestrians","Loading radar"};
             static int shown=-1;
@@ -424,7 +435,7 @@ int main(int argc, char **argv) {
 #endif
             // Bound archive work between event polls. Models can stream into
             // the explorer while the collision index is being populated.
-            uint64_t start = SDL_GetTicks64();
+            Uint32 start = SDL_GetTicks();
             do {
                 int result = stage == COLLISION ? pc_collision_step(&view.world) :
                              stage == ACTOR ? pc_actor_step() :
@@ -444,12 +455,12 @@ int main(int argc, char **argv) {
                     walking = 1;
                     break;
                 }
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(PC_PORTMASTER)
                 if (stage!=shown) break;
 #endif
-            } while (SDL_GetTicks64() - start < 8);
+            } while (SDL_GetTicks() - start < 8);
             previous = SDL_GetPerformanceCounter();
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(PC_PORTMASTER)
             if (stage<READY) continue;
 #endif
         }

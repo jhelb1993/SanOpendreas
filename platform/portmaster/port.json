@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "name": "sanopendreas.zip",
+  "items": ["SanOpendreas.sh", "sanopendreas"],
+  "items_opt": [],
+  "attr": {
+    "title": "SanOpendreas",
+    "porter": ["SanOpendreas"],
+    "desc": "Experimental handheld client with single-player and SA:MP modes.",
+    "inst": "Copy your GTA San Andreas PC 1.0 files into sanopendreas/game/. Place the optional pc-lowend.pak beside game/.",
+    "genres": ["action"],
+    "image": {},
+    "rtr": false,
+    "exp": true,
+    "runtime": null,
+    "reqs": ["power", "analog_2"],
+    "arch": ["aarch64"]
+  }
+}

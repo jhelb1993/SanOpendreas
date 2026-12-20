@@ -27,7 +27,7 @@ SDL_FLAGS := -I/usr/local/include -I/usr/X11R6/include
 SDL_LDFLAGS := -L/usr/local/lib -L/usr/X11R6/lib
 else ifeq ($(SDL_PROFILE),linux-x86-lowend)
 SDL_FLAGS := -m32 -march=i686 -mtune=generic -D_FILE_OFFSET_BITS=64 -DPC_DEFAULT_LOWEND
-else ifeq ($(SDL_PROFILE),linux-aarch64-rpi)
+else ifneq ($(filter linux-aarch64-rpi portmaster,$(SDL_PROFILE)),)
 ifeq ($(shell uname -m),aarch64)
 RPI_CC ?= $(CC)
 RPI_CXX ?= $(CXX)
@@ -38,6 +38,9 @@ endif
 SDL_CC := $(RPI_CC)
 SDL_CXX := $(RPI_CXX)
 SDL_FLAGS := -march=armv8-a -mtune=cortex-a53 -DPC_DEFAULT_LOWEND
+ifeq ($(SDL_PROFILE),portmaster)
+SDL_FLAGS += -DPC_PORTMASTER
+endif
 SDL_LDFLAGS := $(RPI_LDFLAGS)
 ifneq ($(RPI_SYSROOT),)
 SDL_FLAGS += --sysroot=$(RPI_SYSROOT)
@@ -141,7 +144,7 @@ $(SDL_DIR)/src/multiplayer/session.o: build/mp/protocol.h
 TLS_OUT := $(SDL_DIR)/tls
 TLS_CC := $(SDL_CC)
 TLS_CXX := $(SDL_CXX)
-TLS_AR := $(if $(filter linux-aarch64-rpi,$(SDL_PROFILE)),$(if $(findstring clang,$(SDL_CC)),llvm-ar,$(patsubst %gcc,%ar,$(SDL_CC))),$(AR))
+TLS_AR := $(if $(filter linux-aarch64-rpi portmaster,$(SDL_PROFILE)),$(if $(findstring clang,$(SDL_CC)),llvm-ar,$(patsubst %gcc,%ar,$(SDL_CC))),$(AR))
 TLS_FLAGS := $(SDL_FLAGS)
 include tools/tls.mk
 $(SDL_DIR)/sanopendreas $(SDL_DIR)/pc_environment_test $(SDL_DIR)/pc_walk_test: $(TLS_LIB)

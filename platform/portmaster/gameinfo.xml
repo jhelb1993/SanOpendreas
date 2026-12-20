@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./SanOpendreas.sh</path>
+    <name>SanOpendreas</name>
+    <desc>Experimental ARM64 client with single-player and SA:MP modes. Requires GTA San Andreas PC 1.0 data.</desc>
+    <genre>Action</genre>
+    <players>1</players>
+  </game>
+</gameList>

@@ -25,6 +25,16 @@ The nds and dsi shortcuts share a source stamp and prepare NitroFS once
 before packaging. ASSETS=0 bypasses preparation for code iteration.
 3DS staging generates its own collision pack unless DS_DATA is specified.
 
+The experimental PortMaster target shares the Pi ARM64 toolchain settings
+and compiles the SDL client into build/portmaster/ with PC_PORTMASTER.
+SDL creates a fullscreen ES 2 context. The launch script selects the
+firmware GL4ES configuration for desktop GL calls. Switch and PortMaster
+present a loading screen between startup jobs. platform/portmaster/package.py
+checks the GL4ES download, stages the executable and creates a ZIP from an
+explicit file list. The SD tree additionally receives the Vita staging
+script's subset of original data and the matching PC Low-End pack.
+User settings live under sanopendreas/conf on the card.
+
 The experimental Switch target builds the SDL client from platform/pc/sources.mk
 with devkitA64 and libnx. Its default data root is sdmc:/switch/sanopendreas/game.
 Settings and the dl cache live alongside game/. platform/switch/runtime.c

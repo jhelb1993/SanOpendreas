@@ -1,7 +1,7 @@
 # User-facing targets. The platform Makefiles also support binary-only builds.
 SOURCE ?= game
 PC_SOURCE ?= $(SOURCE)
-.PHONY: help doctor check-game switch linux linux-lowend rpi openbsd run-linux nds dsi \
+.PHONY: help doctor check-game switch portmaster linux linux-lowend rpi openbsd run-linux nds dsi \
         linux-x86-lowend linux-aarch64-rpi pc-assets vita-assets vita vita-test \
         vita-world-test 3ds 3ds-stage 3ds-assets 3ds-test 3ds-benchmark 3ds-run clean distclean
 help:
@@ -9,6 +9,7 @@ help:
 	  '  linux / run-linux     Build native Linux / build and launch' \
 	  '  linux-lowend / rpi    Build i686 or AArch64 with the Low-End pack' \
 	  '  openbsd               Build on OpenBSD with gmake' \
+	  '  portmaster            Build ARM64 ZIP and stage the local ports/ tree' \
 	  '  switch                Build the Switch NRO for original game data' \
 	  '  vita                  Prepare the VPK, world and game folder' \
 	  '  3ds                   Prepare the SD card tree in build/3ds/sd/' \
@@ -27,12 +28,28 @@ check-game:
 
 ifneq ($(ASSETS),0)
 linux openbsd switch ds-prepare: check-game
-linux-lowend rpi: pc-assets
+linux-lowend rpi portmaster: pc-assets
 vita: vita-assets
 3ds: 3ds-stage
 else
 3ds:
 	$(MAKE) -f platform/3ds/Makefile 3ds
+endif
+
+# Optional local Debian-style ARM64 sysroot for Clang cross builds.
+ifneq ($(wildcard build/portmaster/sysroot/usr/lib/aarch64-linux-gnu/pkgconfig/sdl2.pc),)
+PM_TARGETS := portmaster $(if $(filter portmaster,$(TARGET)),doctor)
+$(PM_TARGETS): export RPI_SYSROOT ?= $(abspath build/portmaster/sysroot)
+$(PM_TARGETS): export RPI_CC ?= clang --target=aarch64-linux-gnu --gcc-toolchain=$(RPI_SYSROOT)/usr
+$(PM_TARGETS): export RPI_CXX ?= clang++ --target=aarch64-linux-gnu --gcc-toolchain=$(RPI_SYSROOT)/usr
+$(PM_TARGETS): export RPI_LDFLAGS ?= -fuse-ld=lld
+endif
+portmaster:
+	$(MAKE) -f platform/pc/Makefile SDL_PROFILE=portmaster linux
+	python3 platform/portmaster/package.py
+ifneq ($(ASSETS),0)
+	sh platform/vita/stage.sh "$(PC_SOURCE)" build/portmaster/sd/ports/sanopendreas/game --update
+	python3 tools/stage_files.py build build/portmaster/sd/ports/sanopendreas pc-lowend.pak
 endif
 
 switch:
