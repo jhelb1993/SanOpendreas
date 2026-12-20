@@ -23,6 +23,7 @@ Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
 | OpenBSD (untested) | `gmake -j4 openbsd` | `build/openbsd/` |
 | [PS Vita](platform/vita/README.md#build-and-install) | `make -j4 vita` | VPK, world.vw and game/ in `build/vita/` |
 | [Nintendo 3DS](platform/3ds/README.md) | `make -j4 3ds` | Copy the contents of `build/3ds/sd/` to the SD root |
+| [Android ARM64](#android-arm64-experimental) | `make -j4 android` | `build/android/SanOpendreas.apk` |
 | [Nintendo Switch](#nintendo-switch-experimental) | `make -j4 switch` | `build/switch/sanopendreas.nro` |
 | Nintendo DS | `make -j4 nds` | `build/fat-sanopendreas.nds` |
 | Nintendo DSi | `make -j4 dsi` | `build/fat-sanopendreas.dsi` |
@@ -37,6 +38,23 @@ PortMaster also produces a local install ZIP without game data. See the
 Vita and 3DS share an intermediate world pack. You can build both with
 `make -j4 vita 3ds`. The 3DS build does not require VitaSDK.
 The `nds` and `dsi` shortcuts use a local BlocksDS installation.
+
+## Android ARM64 (experimental)
+
+On Linux, install Android SDK platform 36, Build Tools 36.0.0, platform-tools,
+NDK 28.2.13676358 and CMake 3.22.1. The build defaults to `~/Android/Sdk`
+and `/opt/android-studio/jbr`. Override `ANDROID_HOME` and `JAVA_HOME` as needed.
+
+Run `make -j4 android-install` with one authorized ADB device. Open the app
+and choose your PC 1.0 folder, or run `make -j4 android-data SOURCE=game`
+after the first launch and reopen the app. The debug APK contains no game
+data. Uninstalling the app deletes its local copy.
+
+Tap a menu row to select it. Move with the left pad and drag elsewhere to
+look around. Drag on AIM or FIRE to adjust aim while holding the button.
+In a car, steer with the pad, pull down to brake or reverse, and use H-BRAKE
+for the handbrake. Hold AIM+FIRE and drag to shoot from the car with one
+thumb. AIM alone lets you look down the sights without firing. In multiplayer, tap CHAT for the Android keyboard.
 
 ## Nintendo Switch (experimental)
 

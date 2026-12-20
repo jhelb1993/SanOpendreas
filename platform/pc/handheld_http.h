@@ -8,7 +8,9 @@
 #else
 #include <sys/socket.h>
 #include <netdb.h>
+#ifdef __SWITCH__
 #include <switch.h>
+#endif
 #include <poll.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -71,11 +73,15 @@ bool get(const char* url,Headers& response,Feed feed,Cancel cancel) {
     addrinfo hints{},*addr=nullptr;
     hints.ai_family=AF_INET;
     hints.ai_socktype=SOCK_STREAM;
+#ifdef __SWITCH__
     // Public Internet hostnames do not use Nintendo service discovery.
     bool discovery=resolverGetEnableServiceDiscovery();
     resolverSetEnableServiceDiscovery(false);
+#endif
     int rc=getaddrinfo(host,port ? port : secure ? "443" : "80",&hints,&addr);
+#ifdef __SWITCH__
     resolverSetEnableServiceDiscovery(discovery);
+#endif
     if (rc) return false;
     c.fd=socket(AF_INET,SOCK_STREAM,0);
     bool ok=c.fd>=0 && fcntl(c.fd,F_SETFL,O_NONBLOCK)>=0 &&

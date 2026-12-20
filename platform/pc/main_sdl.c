@@ -27,7 +27,7 @@ static char* preferences_dir(void) {
 #endif
 }
 
-#ifdef PC_DEFAULT_LOWEND
+#if defined(PC_DEFAULT_LOWEND) || defined(__ANDROID__)
 #define DEFAULT_LOW_END 1
 #else
 #define DEFAULT_LOW_END 0
@@ -107,6 +107,11 @@ int main(int argc, char **argv) {
     pc_files_set_root(source);
     pc_game_load_text();
     pc_environment_init(view.x,view.y);
+#ifdef __ANDROID__
+    // Use SDL's synthesized clicks only for multiplayer UI (including double taps).
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS,"1");
+    SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS,"0");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER)) {
         fprintf(stderr, "SDL: %s\n", SDL_GetError());
         pc_world_close(&view);
@@ -134,7 +139,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,0);
 #endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-#ifdef PC_PORTMASTER
+#if defined(PC_PORTMASTER) || defined(__ANDROID__)
     // GL4ES translates the desktop calls into the SDL-owned ES context.
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,0);
@@ -142,7 +147,7 @@ int main(int argc, char **argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
 #endif
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-#ifdef PC_PORTMASTER
+#if defined(PC_PORTMASTER) || defined(__ANDROID__)
     SDL_Window *window = SDL_CreateWindow("SanOpendreas",0,0,640,480,
         SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP);
 #else
@@ -188,6 +193,33 @@ int main(int argc, char **argv) {
         unsigned front_keys=0, taps=0;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+#ifdef __ANDROID__
+            if (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_AC_BACK)
+                event.key.keysym.sym=SDLK_ESCAPE;
+            if (mp_connecting() && !mp_modal() && event.type==SDL_MOUSEBUTTONDOWN &&
+                event.button.which==SDL_TOUCH_MOUSEID) {
+                int w,h;
+                SDL_GetWindowSize(window,&w,&h);
+                mp_pointer(event.button.x,event.button.y,w,h,1);
+                continue;
+            }
+            if (!mp_visible() && !mp_modal()) {
+                if ((event.type==SDL_MOUSEMOTION && event.motion.which==SDL_TOUCH_MOUSEID) ||
+                    ((event.type==SDL_MOUSEBUTTONDOWN || event.type==SDL_MOUSEBUTTONUP) &&
+                     event.button.which==SDL_TOUCH_MOUSEID)) continue;
+                if (event.type==SDL_FINGERDOWN || event.type==SDL_FINGERMOTION || event.type==SDL_FINGERUP) {
+                    int w,h;
+                    SDL_GetWindowSize(window,&w,&h);
+                    if (!focused || !h || mp_typing()) continue;
+                    if (choice==FRONT_WAIT && event.type==SDL_FINGERDOWN)
+                        front_keys|=touch_front((event.tfinger.x-.5f)*540*w/h,event.tfinger.y*540);
+                    else if (stage==READY && walking) touch_event(&event.tfinger,w,h,&mx,&my);
+                    continue;
+                }
+            }
+            if (event.type==SDL_WINDOWEVENT && event.window.event==SDL_WINDOWEVENT_FOCUS_LOST)
+                touch_reset();
+#endif
             if (event.type == SDL_QUIT) running = 0;
             if (event.type==SDL_CONTROLLERDEVICEADDED || event.type==SDL_CONTROLLERDEVICEREMOVED) {
                 pad=pc_pad_find(pad);
@@ -209,7 +241,7 @@ int main(int argc, char **argv) {
 #endif
                     else mp_scores(!mp_scores_open());
                 }
-#if defined(__SWITCH__) || defined(PC_PORTMASTER)
+#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
                 else if (stage==READY && mp_playing() && !mp_modal() && button==SDL_CONTROLLER_BUTTON_START)
                     mp_close();
 #endif
@@ -404,7 +436,11 @@ int main(int argc, char **argv) {
             uint64_t now=SDL_GetPerformanceCounter();
             int serverPanel=mp_visible();
             choice=pc_front_frame(front_keys,(float)(now-previous)/SDL_GetPerformanceFrequency(),w,h);
+#ifdef __ANDROID__
+            pc_mp_text_focus();
+#else
             if (!serverPanel && mp_visible()) pc_mp_text_focus();
+#endif
             if (serverPanel && !mp_visible()) SDL_StopTextInput();
             previous=now;
             if (choice==FRONT_WAIT) SDL_GL_SwapWindow(window);
@@ -415,12 +451,14 @@ int main(int argc, char **argv) {
             continue;
         }
         if (focused && stage >= READY && !capture && !mp_visible() && !mp_modal()) {
+#ifndef __ANDROID__
             if (SDL_SetRelativeMouseMode(SDL_TRUE) < 0)
                 fprintf(stderr, "Relative mouse unavailable: %s\n", SDL_GetError());
+#endif
             capture = 1;
         }
         if (stage < READY) {
-#if defined(__SWITCH__) || defined(PC_PORTMASTER)
+#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
             static const char* const labels[]={"Loading collisions","Loading player","Finding ground",
                                                "Loading vehicles","Loading pedestrians","Loading radar"};
             static int shown=-1;
@@ -455,12 +493,12 @@ int main(int argc, char **argv) {
                     walking = 1;
                     break;
                 }
-#if defined(__SWITCH__) || defined(PC_PORTMASTER)
+#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
                 if (stage!=shown) break;
 #endif
             } while (SDL_GetTicks() - start < 8);
             previous = SDL_GetPerformanceCounter();
-#if defined(__SWITCH__) || defined(PC_PORTMASTER)
+#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
             if (stage<READY) continue;
 #endif
         }
@@ -480,6 +518,9 @@ int main(int argc, char **argv) {
         float dt = (float)(now - previous) / (float)SDL_GetPerformanceFrequency();
         previous = now;
         if(mp_visible() || mp_modal() || mp_typing()) {
+#ifdef __ANDROID__
+            touch_reset();
+#endif
             int w,h;
             SDL_GL_GetDrawableSize(window,&w,&h);
             pc_world_draw(&view,w,h);
@@ -507,6 +548,9 @@ int main(int argc, char **argv) {
         if (dt > .1f) dt = .1f;
         SDL_GameController *active=focused && walking ? pad : NULL;
         uint32_t padButtons=active ? pc_pad_buttons(active,pc_vehicle_state().occupied_handle!=0) : 0;
+#ifdef __ANDROID__
+        if (focused && walking) buttons|=touch_buttons(pc_vehicle_state().occupied_handle!=0);
+#endif
         const float x=!!(buttons&SA_INPUT_RIGHT)-!!(buttons&SA_INPUT_LEFT);
         const float y=!!(buttons&SA_INPUT_DOWN)-!!(buttons&SA_INPUT_UP);
         buttons|=padButtons;
@@ -560,6 +604,10 @@ int main(int argc, char **argv) {
         pc_world_draw(&view, width, height);
         if (walking) pc_hud_draw(&view, width, height, dt);
         mp_capture_frame(width,height);
+#ifdef __ANDROID__
+        if (walking && !mp_modal() && !mp_visible() && !mp_typing())
+            touch_draw(width,height,pc_vehicle_state().occupied_handle!=0);
+#endif
         SDL_GL_SwapWindow(window);
         static unsigned frames;
         if (++frames % 30 == 0 || frames == 1) {

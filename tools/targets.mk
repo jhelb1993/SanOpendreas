@@ -10,6 +10,7 @@ help:
 	  '  linux-lowend / rpi    Build i686 or AArch64 with the Low-End pack' \
 	  '  openbsd               Build on OpenBSD with gmake' \
 	  '  portmaster            Build ARM64 ZIP and stage the local ports/ tree' \
+	  '  android               Build ARM64 APK (android-install / android-data via adb)' \
 	  '  switch                Build the Switch NRO for original game data' \
 	  '  vita                  Prepare the VPK, world and game folder' \
 	  '  3ds                   Prepare the SD card tree in build/3ds/sd/' \
@@ -51,6 +52,17 @@ ifneq ($(ASSETS),0)
 	sh platform/vita/stage.sh "$(PC_SOURCE)" build/portmaster/sd/ports/sanopendreas/game --update
 	python3 tools/stage_files.py build build/portmaster/sd/ports/sanopendreas pc-lowend.pak
 endif
+
+ANDROID_HOME ?= $(HOME)/Android/Sdk
+ADB ?= $(ANDROID_HOME)/platform-tools/adb
+.PHONY: android android-install android-data
+android:
+	$(MAKE) -f platform/android/Makefile android
+android-install: android
+	"$(ADB)" install -r --no-incremental build/android/SanOpendreas.apk
+android-data: check-game
+	sh platform/vita/stage.sh "$(PC_SOURCE)" build/android/game --update
+	"$(ADB)" push --sync build/android/game /sdcard/Android/data/org.sanopendreas.game/files/
 
 switch:
 	$(MAKE) -f platform/switch/Makefile switch

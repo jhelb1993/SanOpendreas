@@ -25,6 +25,16 @@ The nds and dsi shortcuts share a source stamp and prepare NitroFS once
 before packaging. ASSETS=0 bypasses preparation for code iteration.
 3DS staging generates its own collision pack unless DS_DATA is specified.
 
+Android builds the shared SDL client as libmain.so for ARM64. The launcher
+imports PC files into the app's external files/game directory or reuses the
+ADB-staged copy. SDLActivity passes that path to SDL_main. GL4ES translates
+rendering calls to GLES 2. platform/android/touch.cpp owns finger IDs until
+release, maps the virtual pad to engine/input_bits.h and sends camera deltas
+through the mouse path. In vehicles the touch fire button also holds aim,
+leaving targeting manual. The overlay uses a 540-unit virtual height. Frontend
+taps select rows through the SCM menu. Multiplayer UI uses SDL pointer clicks
+and requests the software keyboard only for text input.
+
 The experimental PortMaster target shares the Pi ARM64 toolchain settings
 and compiles the SDL client into build/portmaster/ with PC_PORTMASTER.
 SDL creates a fullscreen ES 2 context. The launch script selects the

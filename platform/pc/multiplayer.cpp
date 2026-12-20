@@ -4199,6 +4199,11 @@ void mp_keypress(mp_key key, uint32_t now) {
         cursor = 0;
     }
 }
+#ifdef __ANDROID__
+extern "C" int touch_editing() {
+    return mp_visible() && !game().live() && (directoryPanel.open ? directoryPanel.searching : editing);
+}
+#endif
 #ifdef __SWITCH__
 extern "C" int nx_editor_limit() {
     if (!visible || game().live()) return 0;
@@ -4956,6 +4961,16 @@ static void drawEditor(float width,float height,float focal) {
     }
 }
 int mp_pointer(float x,float y,float width,float height,int clicks) {
+#ifdef __ANDROID__
+    if (clicks && mp_connecting() && !mp_modal() && width>0 && height>0 &&
+        (game().phase==Phase::Selecting || game().phase==Phase::ClassDenied)) {
+        const float scale=boot ? height/540.f : fminf(height/720.f,width/960.f);
+        const float offset=(x-width*.5f)/scale;
+        if (fabsf(offset)<=330 && y>=height-113*scale && y<=height-23*scale)
+            mp_keypress(offset<-155 ? MP_LEFT : offset>155 ? MP_RIGHT : MP_ACCEPT,directoryPanel.lastTick);
+        return 1;
+    }
+#endif
     if (mp_visible() && !mp_connecting() && width>0 && height>0 && clicks) {
         float scale=boot ? height/540.f : fminf(height/720.f,width/960.f);
         x=(x-width*.5f)/scale;
@@ -5199,7 +5214,9 @@ static void connectionScreen(float width,float height) {
     if (g.phase==Phase::Spawning) line("Spawning...");
     if (g.phase!=Phase::Selecting) return;
     snprintf(text,sizeof text,"<   Class %u / %u     Skin %u   >",g.index+1,g.classes,g.spawn.skin);
-#ifdef __3DS__
+#ifdef __ANDROID__
+    const char* hint="Tap sides to change class     Tap center to spawn";
+#elif defined(__3DS__)
     const char* hint="D-Pad  Change class     A  Spawn     B  Back";
 #elif defined(__vita__)
     const char* hint="D-Pad  Change class     X  Spawn     O  Back";

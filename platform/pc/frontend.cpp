@@ -310,7 +310,9 @@ void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
             pc_menu_text(row,left+2,y+10,20,0);
             pc_menu_text(row,left,y+8,20,selected ? 0xffc670 : 0xd1e2f2);
         }
-#if defined(__3DS__) || defined(PC_PORTMASTER)
+#ifdef __ANDROID__
+        const char* help="TAP TO SELECT";
+#elif defined(__3DS__) || defined(PC_PORTMASTER)
         const char* help="A SELECT    B BACK";
 #elif defined(__vita__)
         const char* help="CROSS SELECT    CIRCLE BACK";
@@ -326,6 +328,22 @@ void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
     glPopAttrib();
 }
 }
+
+#ifdef __ANDROID__
+extern "C" unsigned touch_front(float x,float y) {
+    if (screen==Movie || screen==Title) return FRONT_OK;
+    if (!menuActive || screen==Servers || fabsf(x)>170 || y<312 || y>=474) return 0;
+    const unsigned target=unsigned((y-312)/54);
+    if (target!=cursor) {
+        auto& vm=pc_scm::runtime();
+        vm.update(0);
+        if (!command(offsetof(MenuProgram,query),(cursor+1)%3==target ? FRONT_DOWN : FRONT_UP)
+            || !command(offsetof(MenuProgram,query))) return 0;
+        cursor=vm.globalInt(4);
+    }
+    return cursor==target ? FRONT_OK : 0;
+}
+#endif
 
 extern "C" void pc_front_open(const char* root) {
     if (!gamefiles_init(&files,root)) { screen=Main; return; }
@@ -412,7 +430,7 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
     if (width>0 && height>0) draw(540.f*width/height);
     return FRONT_WAIT;
 }
-#if defined(__SWITCH__) || defined(PC_PORTMASTER)
+#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
 extern "C" void pc_front_loading(int w,int h,const char* label,int stage,int stages) {
     if (w>0 && h>0) draw(540.f*w/h,label,stage,stages);
 }

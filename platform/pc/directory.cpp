@@ -1,5 +1,5 @@
 #include "directory.h"
-#if defined(__vita__) || defined(__SWITCH__)
+#if defined(__vita__) || defined(__SWITCH__) || defined(__ANDROID__)
 #include "handheld_http.h"
 #endif
 #include <initializer_list>
@@ -84,7 +84,7 @@ unsigned fetch() {
     }
     httpcExit();
     return size;
-#elif defined(__vita__) || defined(__SWITCH__)
+#elif defined(__vita__) || defined(__SWITCH__) || defined(__ANDROID__)
     struct {
         unsigned status=0;
         void header(const char*,unsigned) {}

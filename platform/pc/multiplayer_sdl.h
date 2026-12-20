@@ -1,5 +1,8 @@
 #pragma once
 #include <SDL.h>
+#ifdef __ANDROID__
+#include "platform/android/touch.h"
+#endif
 #include "platform/pc/multiplayer.h"
 
 #ifdef __cplusplus
@@ -11,7 +14,11 @@ int mp_directory_page(int jump);
 // active across KEYDOWN, including dead keys and modifier combinations.
 static inline void pc_mp_text_focus(void) {
 #ifndef __SWITCH__
+#ifdef __ANDROID__
+    int active=touch_editing() || mp_typing();
+#else
     int active=mp_visible() || mp_typing();
+#endif
     if (active && !SDL_IsTextInputActive()) SDL_StartTextInput();
     if (!active && SDL_IsTextInputActive()) SDL_StopTextInput();
 #endif

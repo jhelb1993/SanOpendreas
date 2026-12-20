@@ -43,8 +43,10 @@ extern "C" mbedtls_ms_time_t mbedtls_ms_time() { return osGetTime(); }
 #endif
 #endif
 
-#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__)
+#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__) || defined(__ANDROID__)
 #include "build/tls/roots.h"
+#endif
+#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__)
 extern "C" int mbedtls_hardware_poll(void*,unsigned char* out,size_t length,size_t* written) {
     *written=0;
     const size_t n=length>64 ? 64 : length;
@@ -75,7 +77,7 @@ struct Trust {
     Trust() {
         mbedtls_x509_crt_init(&chain);
         if (psa_crypto_init()!=PSA_SUCCESS) return;
-#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__)
+#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__) || defined(__ANDROID__)
         int rc=mbedtls_x509_crt_parse(&chain,roots,sizeof roots);
 #else
         const char* path=getenv("SSL_CERT_FILE");
