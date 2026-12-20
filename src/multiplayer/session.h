@@ -488,15 +488,17 @@ class Session {
     void shoot(int target,int weapon,const float* origin,const float* hit,unsigned car=0);
     // RPC 103 type 2 needs a live local entity.
     bool (*physicalFlags)(uint32_t& flags)=nullptr;
-    // Test the transmitted shot segment against stationary cover before
-    // correcting the impact to the current (possibly moving) target frame.
+    // Convert a delayed mode-2 offset to vehicle space on a history match.
+    bool (*pastVehicle)(unsigned car,const float* point,float* offset,uint32_t now)=nullptr;
+    // Both cover checks use the original transmitted segment.
+    bool (*dynamicCover)(const float* from,const float* to,unsigned source,unsigned target,uint32_t now)=nullptr;
     bool (*shotBlocked)(const float* from,const float* to)=nullptr;
     // Resolve a target against the rendered player, vehicle or occupant.
     bool (*targetFrame)(unsigned number,bool car,Spawn& out)=nullptr;
     void (*shotEffect)(int weapon,const float* from,const float* to,unsigned kind)=nullptr;
     void (*vehicleImpact)(Vehicle&,const float* origin,const float* hit)=nullptr;
     bool (*tyreHit)(Vehicle&,const float* local,bool localShooter)=nullptr;
-    // Resolve delayed on-foot hits from the original wire coordinates.
+    // Resolve delayed on-foot and seated hits from the original wire coordinates.
     unsigned (*pastPart)(const float* point,const float* offset,unsigned mode,uint32_t now)=nullptr;
     unsigned (*posePart)(int player,const float* local)=nullptr;
     float damageRemainder{};

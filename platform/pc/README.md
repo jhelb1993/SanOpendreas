@@ -474,8 +474,10 @@ shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
 
 For a 0.3.DL server, select the server first and enable **0.3.DL DOWNLOADS**
 in its details before joining. Switching servers resets this option.
-The client accepts HTTP from the server IP on its game port or 7777 and
-caches files in `~/.sanopendreas-dl`. Rendering supports standard PC DFF/TXD
+The client accepts HTTP and HTTPS from the server IP on its game port
+or 7777. **PUBLIC HTTP(S)** enables external public hosts. HTTPS uses
+the system CA bundle or `SSL_CERT_FILE` and rejects redirects to HTTP.
+The client caches files in `~/.sanopendreas-dl`. Rendering supports standard PC DFF/TXD
 files up to 16 MiB each. Unsupported meshes and textures fall back to
 base models. Nearby objects use embedded COL2–COL4 collision when available
 and base collision otherwise. Eligible meshes switch to a reduced triangle

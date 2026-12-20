@@ -169,6 +169,7 @@ void sendMotion(int slot,bool trailer,bool final=false) {
 }
 uint32_t previousTick,lastUse,lastDrift,swayClock;
 mp::HitHistory localHitHistory;
+mp::VehicleHistory vehicleHistory[pc_car::Capacity];
 bool usedProp;
 // SA:MP 164/106 pack seven panels in nibbles and four doors in bytes.
 // Preserve server severity when a different component changes locally.
@@ -291,6 +292,10 @@ void syncCars(float dt) {
             continue;
         }
         bool fresh=v.spawned || v.id!=carIDs[i];
+        if (fresh || v.correction) {
+            vehicleHistory[i].clear();
+            if (v.id==g.riding || (carIDs[i] && carIDs[i]==localHitHistory.vehicle)) localHitHistory.clear();
+        }
         v.spawned=false;
         if (fresh) { clearSurf(i+1); c={}; carIDs[i]=v.id; }
         c.exists=true;
@@ -1878,6 +1883,60 @@ int sceneCollision(const mp::Scene::Object& o) {
     if (index==mp_game::HiddenModel) return -1;
     return index>=0 ? index : mp_game::collisionModel(o.model);
 }
+// A moving prop may have crossed the ray after the shot. Require a full
+// history window at the same transform, including after object ID reuse.
+struct CoverPose {
+    uint32_t generation{},since{};
+    float pos[3]{},rot[3]{};
+    bool matches(const mp::Scene::Object& o) const {
+        return o.id>=0 && o.target==mp::Scene::Object::None && !o.duration &&
+            generation==o.generation && !memcmp(pos,o.pos,sizeof pos) && !memcmp(rot,o.rot,sizeof rot);
+    }
+    void observe(const mp::Scene::Object& o,uint32_t now) {
+        if (matches(o)) return;
+        generation=o.generation;
+        since=now;
+        memcpy(pos,o.pos,sizeof pos);
+        memcpy(rot,o.rot,sizeof rot);
+    }
+} coverPoses[mp::Scene::Capacity];
+
+float objectDepth(const col::Model* model,const scm::ObjectPose& pose,const float* eye,const float* dir,float range) {
+    float from[3]{},to[3]{};
+    for (int k=0;k<3;k++) for (int j=0;j<3;j++) {
+        float offset=eye[j]-pose.pos[j];
+        from[k]+=pose.basis[k][j]*offset;
+        to[k]+=pose.basis[k][j]*(offset+range*dir[j]);
+    }
+    return range*col::modelDepth(model,from,to);
+}
+
+bool dynamicCover(const float* from,const float* to,unsigned source,unsigned target,uint32_t now) {
+    float ray[]={to[0]-from[0],to[1]-from[1],to[2]-from[2]};
+    const float distance=sqrtf(ray[0]*ray[0]+ray[1]*ray[1]+ray[2]*ray[2]);
+    if (distance<=.1f) return false;
+    for (float& component:ray) component/=distance;
+    // Test eligible instances independently. A moving object in front of
+    // a solid wall must not mask the wall, even outside the near list.
+    for (int slot=0;slot<solidCount;++slot) {
+        const unsigned i=solidSlots[slot]-1;
+        if (!coverPoses[i].matches(game().scene.objects[i]) || now-coverPoses[i].since<mp::HitHistory::Window)
+            continue;
+        const auto* model=col::residentModel(solids[slot].model);
+        if (!model) continue;
+        const float depth=objectDepth(model,poses[i],from,ray,distance);
+        if (depth>.05f && depth<distance-.05f) return true;
+    }
+    for (int i=0;i<pc_car::Capacity;++i) {
+        const auto& v=game().cars[i];
+        const auto& c=pc_car::cars[i];
+        if (!v.id || v.id==source || v.id==target || v.id!=carIDs[i] || v.spawned || v.correction ||
+            !c.exists || !vehicleHistory[i].stationary(now)) continue;
+        float range=distance-.05f;
+        if (pc_car::traceBody(c,from,ray,range) && range>.05f) return true;
+    }
+    return false;
+}
 void rebuildScene() {
     auto& scene=game().scene;
     objectCount=solidCount=0;
@@ -1911,6 +1970,7 @@ void rebuildScene() {
         if (carried[indexObject]) continue;
         int index=sceneCollision(o);
         if (index<0) continue;
+        coverPoses[indexObject].observe(o,previousTick);
         solidSlots[solidCount]=indexObject+1;
         noCamera[solidCount]=o.noCamera;
         auto& v=solids[solidCount++];
@@ -1995,9 +2055,11 @@ void mp_game::captureBones(const pc_ped::State* actor,const anim::Skeleton& rig,
         const auto* p=matrices+12*i+9;
         hits.set(rig.nodes[i].boneId,c*p[0]-s*p[1],s*p[0]+c*p[1],p[2]/4096.f+(seated ? 0 : lift-.9f));
     }
-    if (owner==&localAvatar && mp_playing() && !seated && !game().dead() && !game().spectating) {
+    if (owner==&localAvatar && mp_playing() && seated==(game().riding!=0) && !game().dead() && !game().spectating) {
         const auto& p=player::g;
-        localHitHistory.record({p.x,p.y,p.z+.9f,p.heading*57.29578f},hits);
+        localHitHistory.context(game().riding,game().seat);
+        mp::Spawn centre{p.x,p.y,p.z+.9f,p.heading*57.29578f};
+        if (!seated || targetFrame(game().id,false,centre)) localHitHistory.record(centre,hits);
     }
     if (player>=mp::Session::ActorBase) return;
     for (auto& o:game().scene.objects) if (o.id>=0 && o.bone && o.parent==player) {
@@ -2868,14 +2930,7 @@ static void reportCameraTarget(pc_world_view* view) {
         if (index<0) continue;
         auto* model=col::residentModel(index);
         if (!model) continue;
-        const auto& pose=poses[i];
-        float from[3]{},to[3]{};
-        for (int k=0;k<3;k++) for (int j=0;j<3;j++) {
-            float offset=eye[j]-pose.pos[j];
-            from[k]+=pose.basis[k][j]*offset;
-            to[k]+=pose.basis[k][j]*(offset+range*dir[j]);
-        }
-        float d=range*col::modelDepth(model,from,to);
+        float d=objectDepth(model,poses[i],eye,dir,range);
         if (d<range && d<=depth+(kind==4 ? .02f : 0.f)) {
             depth=d; kind=0; number=o.id;
         }
@@ -3031,8 +3086,6 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         pc_weapons::network(true);
         g.physicalFlags=physicalFlags;
         g.shotBlocked=[](const float* from,const float* to) {
-            // Moving objects and cars may have crossed the ray since the
-            // shooter fired. Only static map geometry is safe to recheck.
             col::Hit hit;
             return col::castSegment(from,to,hit,true,false) && hit.t<1.f;
         };
@@ -3080,7 +3133,20 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             return true;
         };
         localHitHistory.clear();
+        for (auto& history:vehicleHistory) history.clear();
+        for (auto& pose:coverPoses) pose={};
+        g.dynamicCover=dynamicCover;
+        g.pastVehicle=[](unsigned id,const float* point,float* offset,uint32_t now) {
+            const auto* v=game().vehicle(id);
+            if (!v || v->spawned || v->correction || carIDs[v-game().cars]!=id) return false;
+            return vehicleHistory[v-game().cars].local(point,offset,now);
+        };
         g.pastPart=[](const float* point,const float* offset,unsigned mode,uint32_t now) {
+            localHitHistory.context(game().riding,game().seat);
+            if (game().riding) {
+                const auto* v=game().vehicle(game().riding);
+                if (!v || v->spawned || v->correction) return 0u;
+            }
             return localHitHistory.part(point,offset,mode,now);
         };
         g.posePart=[](int id,const float* local)->unsigned {
@@ -3115,7 +3181,8 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         onlineShop.load(g.shopName);
         g.shopChanged=false;
     }
-    if (g.dead() || g.spectating || g.riding || g.moved || g.respawned) localHitHistory.clear();
+    localHitHistory.context(g.riding,g.seat);
+    if (g.dead() || g.spectating || g.moved || g.respawned) localHitHistory.clear();
     if (g.dead() || g.spectating || g.riding) onlineShop.open=false;
     if (g.action.special==2 && (g.riding || g.dead() || g.spectating)) g.action={};
     if (!g.spectating) spectator={};
@@ -3172,6 +3239,10 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     g.prioritize(g.spectating ? mp::Spawn{view->x,view->y,view->z} :
                  mp::Spawn{player::g.x,player::g.y,player::g.z},pinned);
     syncCars(dt);
+    for (int i=0;i<pc_car::Capacity;++i) {
+        const auto& c=pc_car::cars[i];
+        if (carIDs[i] && c.exists) vehicleHistory[i].record(carSpawn(c),now);
+    }
     // RPC 26 alone is only an approach. Require fresh on-foot pullout
     // sync at the driver's door before the owner relinquishes the seat.
     if (g.riding && !g.seat && !g.dead() && !g.spectating) {
@@ -4634,7 +4705,7 @@ void mp_draw(float width, float height) {
     snprintf(total,sizeof total,"%u / %d",b.count,b.Capacity);
     memset(masked,'x',strlen(b.password));
     if (editing && b.reveal && row==Password) masked[cursor]=b.password[cursor];
-    const char* values[]={config.ip,config.port,config.nick,"","",masked,remembered ? "ON" : "OFF","",total,"",config.publicDL ? "PUBLIC HTTP" : config.dl ? "ON / SAME HOST" : "OFF"};
+    const char* values[]={config.ip,config.port,config.nick,"","",masked,remembered ? "ON" : "OFF","",total,"",config.publicDL ? "PUBLIC HTTP(S)" : config.dl ? "ON / SAME HOST" : "OFF"};
     for (unsigned i=0;i<MenuCount;i++) {
         int y=54+30*i;
         if (row==i) {

@@ -180,7 +180,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 179 | ModelRequest | Yes | - | Handled | Up to 512 entries. Stream verified skins and objects with base model fallback. Stream embedded COL2–COL4 with base fallback and generate distance LODs. |
 | 181 | RequestDFF | - | Yes | Handled | DFF CRC32. |
 | 182 | RequestTXD | - | Yes | Handled | TXD CRC32. |
-| 183 | ModelUrl | Yes | - | Handled | HTTP on the selected IP and game port or 7777. No CDN or redirects. |
+| 183 | ModelUrl | Yes | - | Handled | HTTP and verified HTTPS on the selected host or opt-in public CDN hosts. Up to five redirects with address checks and no HTTPS downgrade. |
 | 184 | FinishDownload | - | Yes | Handled | After size and CRC32 validation. |
 | 185 | DownloadCompleted | Yes | - | Handled | Release spawn after acknowledgement. |
 
@@ -195,7 +195,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 203 | PlayerAimSync | Yes | Yes | Handled | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. Ignore late pre-shot aim. |
 | 204 | PlayerWeaponsUpdate | - | Yes | Handled |  |
 | 205 | PlayerStatsSync | - | Yes | Handled |  |
-| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Recheck loaded static cover on receipt. Missing or stale skeletons still use fallback zones. |
+| 206 | PlayerBulletSync | Yes | Yes | Handled | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms. Recheck the reported ray against loaded map geometry and stable vehicles and objects. No shot timestamp for moving cover. Stale skeletons use fallback zones. |
 | 207 | PlayerFootSync | Yes | Yes | Handled | Negotiated movement interval, support changes, bounded prediction and animation flags. Clip availability depends on the installed assets. |
 | 208 | PlayerMarkersSync | Yes | - | Handled |  |
 | 209 | PlayerUnoccupiedSync | Yes | Yes | Handled | World angular velocity, right/forward basis, source checks, bounded extrapolation and final stop. |

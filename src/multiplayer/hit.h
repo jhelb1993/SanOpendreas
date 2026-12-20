@@ -141,7 +141,12 @@ struct HitHistory {
     };
     static constexpr unsigned Capacity=16, Window=400;
     Sample frames[Capacity]{};
-    unsigned next{},count{};
+    unsigned next{},count{},vehicle{},seat{};
+    void context(unsigned car,unsigned place) {
+        if (car!=vehicle || place!=seat) clear();
+        vehicle=car;
+        seat=place;
+    }
     void clear() { next=count=0; }
     void record(const Spawn& centre,const HitPose& pose) {
         if ((pose.mask&31)!=31) return;
@@ -172,6 +177,43 @@ struct HitHistory {
             }
         }
         return result;
+    }
+};
+// BulletSync mode 2 gives a world offset. Recover the axes at the
+// impact centre before testing a wheel on the currently rendered car.
+struct VehicleHistory {
+    struct Sample { Spawn centre; uint32_t stamp; };
+    Sample frames[HitHistory::Capacity]{};
+    unsigned next{},count{};
+    Sample anchor{};
+    void clear() { next=count=0; }
+    void record(const Spawn& p,uint32_t now) {
+        const auto& a=anchor.centre;
+        if (!count || fabsf(p.x-a.x)>.02f || fabsf(p.y-a.y)>.02f || fabsf(p.z-a.z)>.02f ||
+            fabsf(p.angle-a.angle)>.5f || fabsf(p.pitch-a.pitch)>.01f || fabsf(p.roll-a.roll)>.01f)
+            anchor={p,now};
+        if (count && now-frames[(next+HitHistory::Capacity-1)%HitHistory::Capacity].stamp<25) return;
+        frames[next]={p,now};
+        next=(next+1)%HitHistory::Capacity;
+        if (count<HitHistory::Capacity) ++count;
+    }
+    bool stationary(uint32_t now) const {
+        return count && now-anchor.stamp>=HitHistory::Window &&
+            now-frames[(next+HitHistory::Capacity-1)%HitHistory::Capacity].stamp<=150;
+    }
+    bool local(const float* point,float* offset,uint32_t now) const {
+        const Spawn* match=nullptr;
+        float best=.55f*.55f;
+        for (unsigned i=0;i<count;++i) {
+            const auto& f=frames[(next+HitHistory::Capacity-1-i)%HitHistory::Capacity];
+            if (now-f.stamp>HitHistory::Window) break;
+            const float x=point[0]-offset[0]-f.centre.x,y=point[1]-offset[1]-f.centre.y,z=point[2]-offset[2]-f.centre.z;
+            const float error=x*x+y*y+z*z;
+            if (error<best) { best=error; match=&f.centre; }
+        }
+        if (!match) return false;
+        HitFrame(*match).local(offset);
+        return true;
     }
 };
 inline unsigned hitPart(float side,float height,bool crouched) {

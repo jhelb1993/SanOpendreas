@@ -63,3 +63,12 @@ vita-world-test: $(OUT)/host_test
 
 include tools/omp.mk
 $(OUT)/shared/src/multiplayer/session.o: build/mp/protocol.h
+
+TLS_OUT := $(OUT)/tls
+TLS_CC := $(CC)
+TLS_CXX := $(CXX)
+TLS_AR := $(VITASDK)/bin/arm-vita-eabi-ar
+TLS_HANDHELD := 1
+include tools/tls.mk
+$(OUT)/sanopendreas.elf: $(TLS_LIB)
+LIBS := $(TLS_LIB) $(LIBS)

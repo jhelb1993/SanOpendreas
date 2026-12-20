@@ -2840,7 +2840,15 @@ void Session::deliver(Delivery packet,const uint8_t* p,unsigned n) {
     const unsigned channel=packet.channel;
     if (packet.reliability==7 || packet.reliability==10) {
         auto& next=sequenced[channel];
-        if (uint16_t(packet.index-next)>=0x8000) return;
+        if (uint16_t(packet.index-next)>=0x8000) {
+            // Sync packets share a channel. A newer movement snapshot
+            // supersedes movement, but cannot replace a discrete shot.
+            // Keep the channel watermark and let bullet() reject repeats
+            // and shots older than the shooter's last accepted bullet.
+            if (n && *p==206 && uint16_t(next-packet.index)<=16)
+                bullet(p,n,packet.serial);
+            return;
+        }
         next=uint16_t(packet.index+1);
     }
     if (packet.reliability!=9) return dispatch(packet.serial,p,n);
@@ -3441,7 +3449,10 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         if (!(hypotf(offset[0],offset[1])<=radius && fabsf(offset[2])<=(car ? 5.f : 2.f))) return;
         float delta[]={offset[0],offset[1],offset[2]};
         if (settings.lagComp==1) HitFrame(*centre).world(delta);
-        else HitFrame(*centre).local(offset);
+        else if (car && settings.lagComp==2 && pastVehicle && pastVehicle(number,reported,offset,now)) {
+            for (int i=0;i<3;++i) delta[i]=offset[i];
+            HitFrame(*centre).world(delta);
+        } else HitFrame(*centre).local(offset);
         tx=centre->x+delta[0]; ty=centre->y+delta[1]; tz=centre->z+delta[2];
     }
     r->lastBullet=serial;
@@ -3457,19 +3468,25 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         r->pitch=atan2f(z-tz,horizontal);
         r->aimTime=now;
     }
-    if (peer && peer->health>0 && (!shotBlocked || !shotBlocked(start,reported))) {
+    const unsigned targetCar=p[3]==2 ? number : number==id ? riding : peer ? peer->car : 0;
+    // Recheck the original ray, never a ray extended to the new position.
+    const bool blocked=(p[3]==1 || p[3]==2) &&
+        ((shotBlocked && shotBlocked(start,reported)) ||
+         (dynamicCover && dynamicCover(start,reported,r->car,targetCar,now)));
+    if (shotEffect && p[3]<=4) {
+        const float end[]={tx,ty,tz};
+        shotEffect(weapon,start,blocked ? reported : end,blocked ? 0 : p[3]);
+    }
+    if (blocked) return;
+    if (peer && peer->health>0) {
         peer->hitTime=now;
         peer->hitPart=bodyPart(number,offset,peer->action.special==1);
     }
-    if (shotEffect && p[3]<=4) {
-        const float end[]={tx,ty,tz};
-        shotEffect(weapon,start,end,p[3]);
-    }
     if (vehicleImpact && (p[3]==2 || p[3]==1)) {
-        auto* v=vehicle(p[3]==2 ? number : number==id ? riding : peer ? peer->car : 0);
+        auto* v=vehicle(targetCar);
         const float impact[]={tx,ty,tz};
-        if (v && v->hp && v->id!=r->car && !protectedVehicle(v->id,r->id) &&
-            (!shotBlocked || !shotBlocked(start,impact))) vehicleImpact(*v,start,impact);
+        if (v && v->hp && v->id!=r->car && !protectedVehicle(v->id,r->id))
+            vehicleImpact(*v,start,impact);
     }
     // Only the driver publishes car health in packet 200. Passengers
     // and observers wait for that update instead of applying damage twice.
@@ -3480,7 +3497,6 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         const float radius=v->passengers()>3 ? 13.f : 8.f;
         if (!(hypotf(tx-v->pos.x,ty-v->pos.y)<=radius && fabsf(tz-v->pos.z)<=5 &&
               hypotf(real(p+30),real(p+34))<=radius && fabsf(real(p+38))<=5)) return;
-        if (shotBlocked && shotBlocked(start,reported)) return;
         if (tyreHit && tyreHit(*v,offset,false)) return;
         v->hp=int(fmaxf(1,v->hp-roundf(amount)));
         v->hitBy=r->id;
@@ -3490,8 +3506,7 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     if (p[3]!=1 || integer(p+4,2)!=id || health<=0) return;
     float ox=offset[0],oy=offset[1],oz=offset[2];
     if (!(hypotf(ox,oy)<2 && fabsf(oz)<2)) return;
-    if (shotBlocked && shotBlocked(start,reported)) return;
-    const unsigned part=pastPart && !riding && !moved && !wasted && !spectating
+    const unsigned part=pastPart && !moved && !wasted && !spectating
         ? pastPart(reported,wireOffset,settings.lagComp,now) : 0;
     impact(r->id,id,weapon,amount,part>=3 && part<=9 ? part : bodyPart(id,offset,footDuck && !riding));
 }

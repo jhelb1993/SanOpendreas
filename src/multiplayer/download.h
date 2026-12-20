@@ -1,5 +1,6 @@
 #pragma once
 #include "client.h"
+#include "tls.h"
 #include <cstdio>
 
 namespace mp {
@@ -21,7 +22,8 @@ struct Downloads {
     char path[512]{},temp[528]{},request[1408]{},header[4096]{};
     char host[254]{},resource[1024]{};
     unsigned port{},redirects{};
-    bool resolving{};
+    bool resolving{},secure{};
+    DownloadTLS* tls{};
     static bool publicAddress(uint32_t address);
     const char* openURL(const Config&,const char*,uint32_t);
     const char* connectHTTP(uint32_t,bool);

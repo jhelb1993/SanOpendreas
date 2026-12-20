@@ -123,3 +123,12 @@ $(OUT)/shared/%.o: %.c platform/3ds/Makefile
 $(OUT)/shared/%.o: %.cpp platform/3ds/Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(FLAGS) -std=gnu++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -I. -isystem $(CTR)/include -c $< -o $@
+
+TLS_OUT := $(OUT)/tls
+TLS_CC := arm-none-eabi-gcc
+TLS_CXX := $(CXX)
+TLS_AR := arm-none-eabi-ar
+TLS_FLAGS := $(ARCH) -mword-relocations -D__3DS__ -isystem $(CTR)/include
+TLS_HANDHELD := 1
+include tools/tls.mk
+$(APP).elf $(APP)-benchmark.elf: $(TLS_LIB)

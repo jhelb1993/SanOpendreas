@@ -84,13 +84,22 @@ For an artwork-enabled 0.3.DL server, select the server first. Press
 choosing **Join Game**. Changing the endpoint resets the selection.
 
 - **OFF** uses the standard protocol.
-- **ON / SAME HOST** allows HTTP downloads from the game server IP on the
+- **ON / SAME HOST** allows HTTP and HTTPS downloads from the game server IP on the
   game port or port 7777.
-- **PUBLIC HTTP** also allows public IPv4 addresses and DNS names on
-  ports 80, 8080 and 7777. External hosts receive your IP address.
+- **PUBLIC HTTP(S)** also allows external public IPv4 addresses and DNS
+  names over HTTPS (443, 8443, 7777) and HTTP (80, 8080, 7777). External hosts receive your IP address.
 
-The client follows up to five HTTP redirects per file under the selected
-policy. HTTPS and IPv6 are unsupported. HTTP is unencrypted. Only enable
+The first build fetches [Mbed TLS](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.8).
+Handheld builds also embed the [Mozilla CA bundle](https://curl.se/docs/caextract.html)
+dated 2026-12-03. The build verifies both downloads by SHA-256. For
+offline builds, put `mbedtls-3.6.8.tar.bz2` and, for handhelds,
+`cacert-2026-12-03.pem` in `build/tls/` and set `TLS_DOWNLOAD=0`.
+Unix clients use the system CA bundle or `SSL_CERT_FILE`.
+
+The client follows up to five redirects per file under the selected
+policy. HTTPS requires a trusted certificate matching the URL host and
+cannot redirect to HTTP. Set the device clock correctly. IPv6 is
+unsupported. HTTP is unencrypted. Only enable
 downloads for servers you trust. The limits
 are 32 MiB per file and 128 MiB of downloads per session. Linux stores
 the cache in `~/.sanopendreas-dl`. Vita and 3DS use the `dl` folder in

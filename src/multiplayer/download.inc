@@ -1,5 +1,6 @@
 // Included in namespace mp. One bounded transfer per session, pumped by update().
 void Downloads::closeTransfer() {
+    closeTLS(tls);
     if (fd>=0) {
 #ifdef __vita__
         sceNetSocketClose(fd);
@@ -20,7 +21,7 @@ void Downloads::reset() {
     for (auto& m:models) m.type=0;
     ++revision;
     cursor=total=received=budget=world=redirects=0;
-    resolving=false;
+    resolving=secure=false;
     host[0]=resource[0]=0;
     pending=false;
     stage=Idle;
@@ -153,8 +154,11 @@ const char* Downloads::openURL(const Config& cfg,const char* url,uint32_t now) {
     for (const char* p=url;*p;p++) if (*p<33 || *p>126 || *p=='\\') return "BAD DL URL";
     char route[1024];
     const bool http=!strncasecmp(url,"http://",7);
-    if (http || (redirects && !strncmp(url,"//",2))) {
-        const char* authority=url+(http ? 7 : 2);
+    const bool https=!strncasecmp(url,"https://",8);
+    if (http && redirects && secure) return "DL TLS DOWNGRADE BLOCKED";
+    if (http || https || (redirects && !strncmp(url,"//",2))) {
+        if (http || https) secure=https;
+        const char* authority=url+(https ? 8 : http ? 7 : 2);
         size_t n=strcspn(authority,"/:?#");
         if (!n || n>=sizeof host) return "BAD DL HOST";
         memcpy(host,authority,n);
@@ -172,7 +176,7 @@ const char* Downloads::openURL(const Config& cfg,const char* url,uint32_t now) {
         }
         if (!label || host[n-1]=='-') return "BAD DL HOST";
         const char* p=authority+n;
-        port=80;
+        port=secure ? 443 : 80;
         if (*p==':') {
             port=0;
             for (++p;*p>='0' && *p<='9';++p) {
@@ -185,7 +189,7 @@ const char* Downloads::openURL(const Config& cfg,const char* url,uint32_t now) {
         if (*p=='/') ++p;
         snprintf(route,sizeof route,"/%s",p);
     } else {
-        if (!redirects || url[strcspn(url,":/?#")]==':') return "DL REQUIRES HTTP";
+        if (!redirects || url[strcspn(url,":/?#")]==':') return "DL REQUIRES HTTP(S)";
         size_t keep=0;
         if (*url!='/') {
             keep=strcspn(resource,"?");
@@ -213,11 +217,13 @@ const char* Downloads::openURL(const Config& cfg,const char* url,uint32_t now) {
     }
     *out=0;
     const bool same=!strcmp(host,cfg.ip) && (port==unsigned(atoi(cfg.port)) || port==7777);
-    if (!same && (!cfg.publicDL || (port!=80 && port!=8080 && port!=7777))) return "DL HOST OR PORT BLOCKED";
+    const bool allowedPort=secure ? (port==443 || port==8443 || port==7777) :
+                                    (port==80 || port==8080 || port==7777);
+    if (!same && (!cfg.publicDL || !allowedPort)) return "DL HOST OR PORT BLOCKED";
     char suffix[8];
     snprintf(suffix,sizeof suffix,":%u",port);
     int len=snprintf(request,sizeof request,"GET %s HTTP/1.0\r\nHost: %s%s\r\nUser-Agent: SAMP/0.3\r\nConnection: close\r\n\r\n",
-                     resource,host,port==80 ? "" : suffix);
+                     resource,host,port==(secure ? 443u : 80u) ? "" : suffix);
     if (len<0 || unsigned(len)>=sizeof request) return "DL URL LIMIT";
     since=now;
     uint32_t ip=0;
@@ -384,18 +390,24 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
         }
     } else {
         bool writing=stage==Connect;
+        int n;
+        if (secure) {
+            if (auto why=transferTLS(tls,fd,host,writing ? request+sent : nullptr,buf,sizeof buf,n)) return why;
+            if (n<0) return nullptr;
+        } else {
 #ifdef __vita__
-        int n=writing ? sceNetSend(fd,request+sent,strlen(request)-sent,0) : sceNetRecv(fd,buf,sizeof buf,0);
-        if (unsigned(n)==SCE_NET_ERROR_EWOULDBLOCK || unsigned(n)==SCE_NET_ERROR_EINTR ||
-            (writing && unsigned(n)==SCE_NET_ERROR_ENOTCONN)) return nullptr;
+            n=writing ? sceNetSend(fd,request+sent,strlen(request)-sent,0) : sceNetRecv(fd,buf,sizeof buf,0);
+            if (unsigned(n)==SCE_NET_ERROR_EWOULDBLOCK || unsigned(n)==SCE_NET_ERROR_EINTR ||
+                (writing && unsigned(n)==SCE_NET_ERROR_ENOTCONN)) return nullptr;
 #else
-        int flags=0;
+            int flags=0;
 #ifdef MSG_NOSIGNAL
-        flags=MSG_NOSIGNAL;
+            flags=MSG_NOSIGNAL;
 #endif
-        int n=writing ? send(fd,request+sent,strlen(request)-sent,flags) : recv(fd,buf,sizeof buf,0);
-        if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR || (writing && errno==ENOTCONN))) return nullptr;
+            n=writing ? send(fd,request+sent,strlen(request)-sent,flags) : recv(fd,buf,sizeof buf,0);
+            if (n<0 && (errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR || (writing && errno==ENOTCONN))) return nullptr;
 #endif
+        }
         if (n<0) return "DL NETWORK ERROR";
         since=now;
         if (writing) {

@@ -903,8 +903,34 @@ void combatChecks() {
     assert(history.part(reported,worldOffset,2,200)==6);
     assert(!history.part(reported,worldOffset,0,200));
     assert(!history.part(reported,raised,1,385));
-    history.clear();
+    history.context(17,1);
     assert(!history.part(reported,raised,1,200));
+    history.record({10,20,3,90},pose);
+    history.context(17,1);
+    assert(history.part(reported,worldOffset,2,200)==6);
+    history.context(17,2);
+    assert(!history.part(reported,worldOffset,2,200));
+    history.record({10,20,3,90},pose);
+    history.context(18,2);
+    assert(!history.part(reported,worldOffset,2,200));
+    history.context(0,0);
+    VehicleHistory cars;
+    const Spawn oldCar{4,3,2,90,0,.2f,-.4f};
+    cars.record(oldCar,0xfffffff0u);
+    cars.record({8,3,2,0},55);
+    float wheel[]={.9f,1.1f,-.4f};
+    HitFrame(oldCar).world(wheel);
+    const float contact[]={4+wheel[0],3+wheel[1],2+wheel[2]};
+    assert(!cars.local(contact,wheel,385));
+    assert(cars.local(contact,wheel,200));
+    assert(fabsf(wheel[0]-.9f)<.001f && fabsf(wheel[1]-1.1f)<.001f && fabsf(wheel[2]+.4f)<.001f);
+    assert(!cars.stationary(454));
+    cars.record({8,3,2,0},455);
+    assert(cars.stationary(455));
+    cars.record({8,3,2,3},456);
+    assert(!cars.stationary(456));
+    cars.clear();
+    assert(!cars.local(contact,wheel,200));
     // The crouched head and upright chest occupy the same height.
     HitPose low{};
     for (int k=1;k<=5;k++) low.set(k,0,0,.15f*k-.61f);
@@ -1059,8 +1085,14 @@ void combatChecks() {
     assert(g.findActor(999) && !g.findActor(1));
     assert(target.hp==984 && target.hitBy==0);
     g.riding=target.id;
-    g.tyreHit=[](Vehicle& v,const float*,bool local) {
-        assert(!local);
+    g.settings.lagComp=2;
+    g.pastVehicle=[](unsigned id,const float* reported,float* local,uint32_t) {
+        assert(id==17 && reported[0]==0 && local[0]==0);
+        local[0]=.9f;
+        return true;
+    };
+    g.tyreHit=[](Vehicle& v,const float* offset,bool local) {
+        assert(!local && offset[0]==.9f);
         v.damage.tyres|=8;
         return true;
     };
@@ -1068,6 +1100,8 @@ void combatChecks() {
     g.datagram(shot,sizeof shot);
     assert(target.hp==984 && (target.damage.tyres&8));
     g.tyreHit=nullptr;
+    g.pastVehicle=nullptr;
+    g.settings.lagComp=1;
     target.hp=4;
     shot[1]=6;
     g.datagram(shot,sizeof shot);
@@ -2233,9 +2267,11 @@ static void syncFrameChecks() {
         while (n--) { bits(8,v); v>>=8; }
     };
     auto put=[&](float f) { unsigned w; memcpy(&w,&f,4); le(4,w); };
-    auto begin=[&](unsigned serial,unsigned id,unsigned length) {
+    auto begin=[&](unsigned serial,unsigned id,unsigned length,int sequence=-1) {
         memset(packet,0,sizeof packet); bit=0;
-        bits(1,0); le(2,serial); bits(4,6); bits(1,0);
+        bits(1,0); le(2,serial); bits(4,sequence<0 ? 6 : 7);
+        if (sequence>=0) { bits(5,1); le(2,sequence); }
+        bits(1,0);
         if (length<32) { bits(2,2); bits(8,length*8); }
         else { bits(1,0); le(2,length*8); }
         bit=(bit+7)&~7u;
@@ -2308,8 +2344,8 @@ static void syncFrameChecks() {
     le(1,240); le(2,0); put(0); bits(2,1); le(2,1189); le(2,260); send();
     assert(!peer.car && peer.blendMs==15 && peer.animation==1189 && peer.animationFlags==260);
     // The reported hit was at x=4. The target has since moved to x=1.
-    auto shoot=[&](unsigned serial,float offset) {
-        begin(serial,206,43); le(1,1); le(2,0);
+    auto shoot=[&](unsigned serial,float offset,int sequence=-1) {
+        begin(serial,206,43,sequence); le(1,1); le(2,0);
         put(1); put(2); put(3); put(4); put(2.25f); put(3);
         put(offset); put(.25f); put(0); le(1,22); send();
     };
@@ -2342,6 +2378,29 @@ static void syncFrameChecks() {
     shoot(15,0);
     assert(g.health==after && peer.lastBullet==12);
     assert(g.lastPart==7 && pastCalls==1);
+    g.settings.lagComp=2;
+    g.riding=17; g.seat=1;
+    g.dynamicCover=[](const float* start,const float* end,unsigned source,unsigned target,uint32_t) {
+        assert(start[0]==1 && end[0]==4 && !source && target==17);
+        return true;
+    };
+    shoot(14,0);
+    g.dynamicCover=nullptr;
+    shoot(14,0);
+    assert(g.health==after && pastCalls==1);
+    // A later aim snapshot overtakes a bullet on the same sync channel.
+    begin(16,203,34,30); le(1,53);
+    put(0); put(1); put(0); put(1); put(2); put(3); put(0);
+    le(1,193); le(1,42); send();
+    assert(peer.aimSerial==16);
+    shoot(15,0,2);
+    assert(g.health==after);
+    shoot(15,0,29);
+    shoot(15,0,29);
+    assert(peer.aimSerial==16);
+    assert(g.health<after && pastCalls==2 && g.lastPart==7);
+    g.settings.lagComp=0;
+    g.riding=g.seat=0;
     g.pastPart=nullptr;
     auto swing=[&](unsigned serial,int animation,int weapon) {
         begin(serial,207,35); bits(2,0); le(2,4);
@@ -2489,7 +2548,7 @@ static void redirectChecks() {
         assert(!Downloads::publicAddress(inet_addr(addr)));
     assert(Downloads::publicAddress(inet_addr("8.8.8.8")));
     for (auto url:{"http://127.0.0.1:80/", "http://192.168.0.1/", "http://user@cdn.example.org/",
-                   "http://cdn.example.org:25/", "https://cdn.example.org/", "http://cdn.example.org/\rx"})
+                   "http://cdn.example.org:25/", "https://cdn.example.org:80/", "http://cdn.example.org/\rx"})
         assert(d.openURL(cfg,url,0) && d.fd<0);
     assert(!d.openURL(cfg,"http://cdn.example.org/a/b.dff",0) && d.stage==Downloads::Resolve);
     auto response=[&](const char* line) {
@@ -2503,6 +2562,18 @@ static void redirectChecks() {
     assert(response("Location: http://169.254.169.254/"));
     assert(response("Location: /sixth") && d.redirects==6);
     d.reset();
+
+    assert(!d.openURL(cfg,"http://cdn.example.org/model",0));
+    assert(!response("Location: https://download.example.org/models/file"));
+    assert(d.secure && d.port==443 && strstr(d.request,"Host: download.example.org\r\n"));
+    assert(!response("Location: ./skin") && d.secure && !strcmp(d.resource,"/models/skin"));
+    assert(!response("Location: //edge.example.org:8443/a") && d.secure && d.port==8443);
+    assert(response("Location: http://edge.example.org/a"));
+    assert(response("Location: https://127.0.0.1/"));
+    d.reset();
+    cfg.publicDL=false;
+    assert(d.openURL(cfg,"https://external.example.org/",0));
+    cfg.publicDL=true;
 
     // A shortened IPv4 literal takes the resolver path on Linux. The
     // resulting loopback address must still be blocked before connect.
@@ -2640,7 +2711,32 @@ static int downloadTest(const char* port) {
     g.leave();
     return 1;
 }
+// Local TLS fixture in mp_https.py. Exercise the real RPC 183 path.
+static int tlsDownload(const char* port,const char* path) {
+    Config cfg;
+    cfg.dl=true;
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    Downloads d;
+    d.total=d.received=1;
+    d.models[0].size[0]=9;
+    d.models[0].crc[0]=0xcbf43926;
+    d.stage=Downloads::Url;
+    snprintf(d.path,sizeof d.path,"%s",path);
+    uint8_t rpc[256]={6,1,0x26,0x39,0xf4,0xcb};
+    rpc[6]=snprintf(reinterpret_cast<char*>(rpc+7),sizeof rpc-7,"https://127.0.0.1:%s/start",port);
+    const char* why=d.receive(183,rpc,rpc[6]+7,cfg,0);
+    for (unsigned t=1;!why && t<5000 && !d.models[0].ready;t++) {
+        unsigned action;
+        uint32_t checksum;
+        why=d.tick(cfg,t,action,checksum);
+        usleep(1000);
+    }
+    if (why) fprintf(stderr,"%s\n",why);
+    return !why && d.models[0].ready==1 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc==4 && !strcmp(argv[1],"--https")) return tlsDownload(argv[2],argv[3]);
     if (argc==3 && !strcmp(argv[1],"--dl")) return downloadTest(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--restart")) return restartTest(argv[2],false);
     if (argc==3 && !strcmp(argv[1],"--reconnect")) return restartTest(argv[2],true);

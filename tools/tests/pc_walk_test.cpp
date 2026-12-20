@@ -2615,7 +2615,9 @@ static void driveTest() {
             assert(!cover());
             if (shooter) {
                 int phases=0,last=-30;
-                for (int i=0;i<480 && phases!=15;i++) {
+                // The target renders every fifth step to sample hit poses. Allow
+                // software rendering to reach the jump before timing out.
+                for (int i=0;i<1500 && phases!=15;i++) {
                     step(1);
                     auto* peer=mp_game::actor(index);
                     assert(peer);
@@ -3961,22 +3963,29 @@ static void driveTest() {
                 if (driver) {
                     mp_chat_open(); mp_text("/sedan"); mp_chat_send();
                 } else cycle(22);
+                // mp_vehicle parks an Infernus in the diagonal line from
+                // spawn. Send one obstructed wheel hit, then step clear.
+                int blockedFrame=-1;
                 bool fired=false,flat=false;
                 for (int frame=0;frame<1200 && !flat;frame++) {
+                    if (!driver && blockedFrame>=0 && frame==blockedFrame+30)
+                        pc_walk_resume(2500,-1663.5f,p.z);
                     step({});
                     for (int i=0;i<pc_car::Capacity;++i) {
                         auto& c=pc_car::cars[i];
                         if (!c.exists || !(driver ? c.occupied : c.remoteDriver)) continue;
                         auto& m=pc_car::modelFor(c.type);
                         if (m.ide.id!=560) continue;
-                        if (!driver && !fired && frame>60) {
+                        if (!driver && !fired && frame>60 && (blockedFrame<0 || frame>=blockedFrame+50)) {
                             float at[]={m.wheel[0][0],m.wheel[0][1],m.wheel[0][2]};
                             mp::HitFrame({c.x,c.y,c.z,c.heading*57.29578f,0,c.pitch,c.roll}).world(at);
                             at[0]+=c.x; at[1]+=c.y; at[2]+=c.z;
                             float origin[]={p.x,p.y,p.z+1.15f};
                             mp_game::fire(-1,22,origin,at,i+1);
-                            fired=true;
+                            if (blockedFrame<0) blockedFrame=frame;
+                            else fired=true;
                         }
+                        if (!driver && !fired) assert(!c.burst && c.health==1000);
                         if (c.burst) {
                             fprintf(stderr,"%s tyre mask %d health %d\n",role,int(c.burst),int(c.health));
                             assert(c.burst==1 && c.health==1000);
