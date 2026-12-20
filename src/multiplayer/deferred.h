@@ -68,22 +68,70 @@ struct Deferred {
     Pages<T,N,32,mem::TAG_WORLD> entries;
     uint16_t order[N]{};
     unsigned count{},used{};
-    void reset() { entries.release(); count=used=0; }
+private:
+    // One-based links into stable slots. Keep FIFO order independent of ID
+    // lookup, including synthetic accessory IDs outside the wire ID range.
+    struct Index { uint16_t head[N]{},next[N]{}; };
+    Index* index=nullptr;
+    void link(unsigned slot,unsigned id) {
+        auto& head=index->head[id%N];
+        index->next[slot]=head;
+        head=uint16_t(slot+1);
+    }
+    unsigned unlink(T& item) {
+        auto* p=&index->head[unsigned(item.id)%N];
+        while (*p && &entries[*p-1]!=&item) p=&index->next[*p-1];
+        if (!*p) return N;
+        unsigned slot=*p-1;
+        *p=index->next[slot];
+        return slot;
+    }
+    void freeIndex() {
+        if (index) { mem::free(index); index=nullptr; }
+    }
+public:
+    ~Deferred() { freeIndex(); }
+    void reset() { freeIndex(); entries.release(); count=used=0; }
+    void exchange(T& active,T& pending) {
+        if (index) {
+            unsigned slot=unlink(pending);
+            if (slot<N) link(slot,active.id);
+        }
+        T old=active;
+        active=pending;
+        pending=old;
+    }
     T* find(unsigned id) {
+        if (index) {
+            for (unsigned i=index->head[id%N];i;i=index->next[i-1])
+                if (unsigned(entries[i-1].id)==id) return &entries[i-1];
+            return nullptr;
+        }
         for (unsigned i=0;i<count;i++)
             if (unsigned(entries[order[i]].id)==id) return &entries[order[i]];
         return nullptr;
     }
     bool full() const { return count==N; }
-    T* append() {
+    T* append(unsigned id) {
         if (count==N) return nullptr;
         if (count==unsigned(entries.size()) && !entries.grow()) return nullptr;
         if (count==used) { order[count]=count; ++used; }
+        // The first overflow page justifies an index. Under memory
+        // pressure the original linear scan remains valid.
+        if (count==32 && !index) {
+            if (auto* storage=mem::alloc(sizeof(Index),mem::TAG_WORLD,alignof(Index))) {
+                index=new(storage) Index{};
+                for (unsigned i=0;i<count;i++) link(order[i],entries[order[i]].id);
+            }
+        }
+        if (index) link(order[count],id);
         T& entry=entries[order[count++]];
         entry={};
+        entry.id=id;
         return &entry;
     }
     bool erase(T* entry) {
+        if (index && unlink(*entry)==N) return false;
         for (unsigned i=0;i<count;i++) if (&entries[order[i]]==entry) {
             auto free=order[i];
             --count;

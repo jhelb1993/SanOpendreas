@@ -9,6 +9,20 @@
 
 static pc_world_view view;
 
+static void check_texture_index(void) {
+    unsigned char seen[PC_TEXTURE_CACHE] = {0};
+    unsigned count = 0;
+    for (unsigned b = 0; b < sizeof view.texture_head / sizeof *view.texture_head; ++b) {
+        for (unsigned i = view.texture_head[b]; i; i = view.textures[i - 1].next) {
+            assert(i <= view.texture_count && !seen[i - 1]);
+            seen[i - 1] = 1;
+            assert(view.textures[i - 1].loaded);
+            ++count;
+        }
+    }
+    assert(count == view.texture_count && count <= view.texture_limit);
+}
+
 static pc_environment sample(unsigned hour) {
     pc_environment env;
     view.clock.hour = hour;
@@ -46,6 +60,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < PC_TEXTURE_CACHE; ++i) textures += view.textures[i].loaded > 0;
     printf("frames=%u meshes=%u textures=%u reads=%u\n",view.frame,meshes,textures,view.mesh_reads);
     assert(meshes && textures && !view.mesh_reads);
+    check_texture_index();
     static unsigned char rgb[270][480][3];
     glReadPixels(0, 0, 480, 270, GL_RGB, GL_UNSIGNED_BYTE, rgb);
     assert(glGetError() == GL_NO_ERROR);
@@ -69,17 +84,39 @@ int main(int argc, char **argv) {
     printf("LOD links=%u, day/night rendering and midnight rollover OK\n", links);
     for (int low = 1; low >= 0; --low) {
         pc_world_set_low_end(&view, low);
+        check_texture_index();
+        assert(!view.texture_count);
+        // Force eviction and current-frame protection with the real scene.
+        if (low) view.texture_limit = 16;
         assert(view.view_range == (low ? 200.f : PC_VIEW_RANGE));
         for (unsigned i = view.model_limit; i < PC_MODEL_CACHE; ++i) assert(!view.cache[i].loaded);
         for (unsigned i = view.texture_limit; i < PC_TEXTURE_CACHE; ++i) assert(!view.textures[i].loaded);
         for (int i = 0; i < 60; ++i) {
             pc_world_draw(&view, 480, 270);
+            check_texture_index();
             assert(view.mesh_reads <= (low ? 8u : 16u));
             if (!view.mesh_reads) break;
         }
         assert(!view.mesh_reads && glGetError() == GL_NO_ERROR);
+        if (low) assert(view.texture_count == view.texture_limit);
+        // Cross several cell windows in one frame, then revisit the original
+        // window. Neither jump may reuse the previous camera's candidates.
+        const float x=view.x, y=view.y;
+        view.x=-2010;
+        view.y=260;
+        pc_world_draw(&view,480,270);
+        assert(view.mesh_reads && view.mesh_reads<=view.read_limit);
+        view.x=x;
+        view.y=y;
+        pc_world_draw(&view,480,270);
+        unsigned touched=0;
+        for (unsigned i=0;i<view.model_limit;++i)
+            touched+=view.cache[i].loaded>0 && view.cache[i].last_used==view.frame;
+        assert(touched && glGetError()==GL_NO_ERROR);
+        check_texture_index();
     }
     pc_world_close(&view);
+    check_texture_index();
     SDL_GL_DeleteContext(context);
     SDL_DestroyWindow(window);
     SDL_Quit();

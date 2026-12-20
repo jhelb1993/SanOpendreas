@@ -1,3 +1,4 @@
+#include "platform/pc/entity_view.h"
 #include "platform/pc/fight.h"
 #include "src/multiplayer/hit.h"
 #include "platform/pc/custom_models.h"
@@ -38,14 +39,89 @@ extern "C" {
 
 namespace {
 constexpr int N=anim::MAX_NODES;
+// Collapse short interior edges only. A moved vertex must have no open
+// edges (including UV seams), and a retained endpoint may never move again.
+// Reuse original vertex indices so distant meshes follow the same skeleton.
+struct SkinLod {
+#ifdef __3DS__
+    ctr::IndexedMesh indexed;
+#else
+    uint16_t* faces;
+#endif
+    unsigned count;
+    void release() {
+#ifdef __3DS__
+        indexed.release();
+#else
+        mem::free(faces);
+#endif
+    }
+    void build(const dff_geometry& g) {
+        if (g.vertex_count>4096 || g.triangle_count<128 || g.triangle_count>8192) return;
+        struct Node { uint16_t to,edges; bool fixed; };
+        mem::Scratch scratch;
+        auto* nodes=static_cast<Node*>(scratch.alloc(sizeof(Node)*g.vertex_count));
+        auto* out=static_cast<uint16_t*>(scratch.alloc(8*g.triangle_count));
+        if (!nodes || !out) return;
+        for (unsigned i=0;i<g.vertex_count;i++) nodes[i]={uint16_t(i),0,false};
+        unsigned present=0,kept=0;
+        for (unsigned i=0;i<g.triangle_count;i++) {
+            const auto* t=g.triangles+4*i;
+            if (t[3]>=g.material_count || t[3]>=16) return;
+            present|=1u<<t[3];
+            for (int k=0;k<3;k++) {
+                if (t[k]>=g.vertex_count) return;
+                nodes[t[k]].edges^=t[(k+1)%3]^t[(k+2)%3];
+            }
+        }
+        for (unsigned i=0;i<g.triangle_count;i++) {
+            const auto* t=g.triangles+4*i;
+            for (int k=0;k<3;k++) {
+                unsigned a=t[k],b=t[(k+1)%3];
+                if (nodes[a].fixed || nodes[a].edges || nodes[b].fixed) continue;
+                if (g.skin->indices[4*a]!=g.skin->indices[4*b]) continue;
+                auto* p=g.vertices+3*a;
+                auto* q=g.vertices+3*b;
+                double x=p[0]-q[0],y=p[1]-q[1],z=p[2]-q[2];
+                if (x*x+y*y+z*z>.055*.055) continue;
+                nodes[a].to=uint16_t(b);
+                nodes[a].fixed=nodes[b].fixed=true;
+            }
+        }
+        unsigned n=0;
+        for (unsigned i=0;i<g.triangle_count;i++) {
+            const auto* t=g.triangles+4*i;
+            auto a=nodes[t[0]].to,b=nodes[t[1]].to,c=nodes[t[2]].to;
+            if (a==b || a==c || b==c) continue;
+            kept|=1u<<t[3];
+            auto* face=out+4*n++;
+            face[0]=a; face[1]=b; face[2]=c; face[3]=t[3];
+        }
+        if (kept!=present || n*10>g.triangle_count*9) return;
+#ifdef __3DS__
+        auto reduced=g;
+        reduced.triangles=out;
+        reduced.triangle_count=n;
+        indexed.build(reduced,true);
+        if (!indexed.count) return;
+#else
+        faces=static_cast<uint16_t*>(mem::alloc(n*8,mem::TAG_MODEL));
+        if (!faces) return;
+        memcpy(faces,out,n*8);
+#endif
+        count=n;
+    }
+};
 struct Part {
 #ifdef __3DS__
     ctr::IndexedMesh indexed;
 #endif
 	dff_model model;
 	const dff_geometry* mesh;
-	s32 inverse[N*12];
+	s32* inverse;
 	float* vertices;
+    float* weights;
+    uint64_t poseStamp;
 };
 struct Outfit { const char *mesh,*dictionary,*texture; };
 constexpr Outfit outfit[]={
@@ -176,13 +252,23 @@ bool preparePart(Part& p) {
 	const auto& g=*p.mesh;
 	if (!g.skin || !g.vertices || !g.uvs || !g.triangles || !g.skin->num_bones ||
 	    g.skin->num_bones>N || !g.skin->inv_matrices || !g.skin->indices || !g.skin->weights) return false;
-	for (unsigned j=0;j<g.skin->num_bones*12;++j)
+	p.inverse=static_cast<s32*>(mem::alloc(g.skin->num_bones*12*sizeof(s32),mem::TAG_MODEL));
+    if (!p.inverse) return false;
+    for (unsigned j=0;j<g.skin->num_bones*12;++j)
 		p.inverse[j]=lround(g.skin->inv_matrices[j/3*4+j%3]*4096);
-	p.vertices=(float*)mem::alloc(sizeof(float)*3*g.vertex_count,mem::TAG_MODEL);
+	// DFF weights originate as floats. Store the exact multiplier used by
+    // skinPart next to the output vertices and discard the parser's doubles.
+    if (g.vertex_count>UINT32_MAX/(7*sizeof(float))) return false;
+    p.vertices=static_cast<float*>(mem::alloc(sizeof(float)*7*g.vertex_count,mem::TAG_MODEL));
+    if (!p.vertices) return false;
+    p.weights=p.vertices+3*g.vertex_count;
+    for (unsigned i=0;i<4*g.vertex_count;i++) p.weights[i]=g.skin->weights[i]/4096.f;
+    free(g.skin->weights);
+    g.skin->weights=nullptr;
 #ifdef __3DS__
-    if (p.vertices) p.indexed.build(g,true);
+    p.indexed.build(g,true);
 #endif
-    return p.vertices!=nullptr;
+    return true;
 }
 
 bool loadPart(int i) {
@@ -242,7 +328,26 @@ template<class Actor> void drawShadow(const Actor& p) {
 	glDisable(GL_BLEND);
 }
 
-void skinPart(const Part& part,const anim::Skeleton& skeleton,const s32* world) {
+// Adjacent avatars often share a skin and an idle pose. Compare the final
+// local-space matrices, after IK, aiming, hit reactions and attachment capture.
+// Each part owns its vertex buffer, including the five separate CJ pieces.
+void skinPart(Part& part,const anim::Skeleton& skeleton,const s32* world) {
+    static s32 previous[N*12];
+    static unsigned bones;
+    static uint64_t stamp;
+    const size_t bytes=skeleton.numBones*12*sizeof(s32);
+    if (mp_playing()) {
+        if (bones!=skeleton.numBones || !stamp || memcmp(previous,world,bytes)) {
+            memcpy(previous,world,bytes);
+            bones=skeleton.numBones;
+            ++stamp;
+        } else if (part.poseStamp==stamp) {
+            ++pc_visibility::crowd.reused;
+            return;
+        }
+        part.poseStamp=stamp;
+        ++pc_visibility::crowd.skinned;
+    } else part.poseStamp=0;
 	const auto& g=*part.mesh;
 	const auto& skin=*g.skin;
 	auto skel=skeleton;
@@ -255,7 +360,7 @@ void skinPart(const Part& part,const anim::Skeleton& skeleton,const s32* world) 
 		dst[0]=dst[1]=dst[2]=0;
 		for (int k=0;k<4;++k) {
 			const int bone=skin.indices[4*i+k];
-			const float w=skin.weights[4*i+k]/4096.f;
+			const float w=part.weights[4*i+k];
 			if (!w || bone>=skel.numBones) continue;
 			const s32* m=matrices+bone*12;
 			for (int j=0;j<3;++j) dst[j]+=w*(v[0]*m[j]+v[1]*m[j+3]+v[2]*m[j+6]+m[j+9]);
@@ -263,12 +368,58 @@ void skinPart(const Part& part,const anim::Skeleton& skeleton,const s32* world) 
 	}
 }
 
-void drawPart(const Part& part,GLuint texture,const anim::Skeleton& skeleton,const s32* world,
-              const GLuint* materials=nullptr) {
+void drawPart(Part& part,GLuint texture,const anim::Skeleton& skeleton,const s32* world,
+              const GLuint* materials=nullptr,const SkinLod* lod=nullptr) {
 	if (world) skinPart(part,skeleton,world);
 	const auto& g=*part.mesh;
 #ifdef __3DS__
-    if (ctr::drawSkinned(part.indexed,g,part.vertices,texture,materials)) return;
+    if (ctr::drawSkinned(lod ? lod->indexed : part.indexed,g,part.vertices,texture,materials)) return;
+#else
+    // Index the deformed vertices instead of emitting every triangle corner.
+    // Keep original material order and bound the scratch space for custom skins.
+#ifdef __vita__
+    static float uv[4096][2];
+    if (mp_playing() && g.vertex_count<=4096) {
+        for (unsigned i=0;i<g.vertex_count;i++) {
+            uv[i][0]=g.uvs[i*2];
+            uv[i][1]=g.uvs[i*2+1];
+        }
+#else
+    if (mp_playing()) {
+#endif
+        static uint16_t indices[3072];
+        unsigned count=0;
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glVertexPointer(3,GL_FLOAT,0,part.vertices);
+#ifdef __vita__
+        glTexCoordPointer(2,GL_FLOAT,0,uv);
+#else
+        glTexCoordPointer(2,GL_DOUBLE,0,g.uvs);
+#endif
+        auto flush=[&]() {
+            if (!count) return;
+            glBindTexture(GL_TEXTURE_2D,texture);
+            glDrawElements(GL_TRIANGLES,count,GL_UNSIGNED_SHORT,indices);
+            count=0;
+        };
+        const unsigned triangles=lod ? lod->count : g.triangle_count;
+        const auto* faces=lod ? lod->faces : g.triangles;
+        for (unsigned i=0;i<triangles;i++) {
+            const auto* tri=faces+4*i;
+            if (tri[0]>=g.vertex_count || tri[1]>=g.vertex_count || tri[2]>=g.vertex_count) continue;
+            if (materials && tri[3]<g.material_count && materials[tri[3]] && texture!=materials[tri[3]]) {
+                flush();
+                texture=materials[tri[3]];
+            }
+            for (int j=0;j<3;j++) indices[count++]=tri[j];
+            if (count==sizeof indices/sizeof indices[0]) flush();
+        }
+        flush();
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        return;
+    }
 #endif
 	glBindTexture(GL_TEXTURE_2D,texture);
 	pc_mesh::Triangles batch(true);
@@ -1168,7 +1319,7 @@ extern "C" void pc_actor_close() {
 #ifdef __3DS__
         p.indexed.release();
 #endif
-        mem::free(p.vertices); dff_free_model(&p.model); p={};
+        mem::free(p.inverse); mem::free(p.vertices); dff_free_model(&p.model); p={};
     }
 	glDeleteTextures(5,textures);
 	memset(textures,0,sizeof textures);
@@ -1181,10 +1332,10 @@ extern "C" void pc_actor_close() {
 namespace pc_ped {
 namespace {
 struct Civilian {
+    SkinLod lod;
 	Part part;
 	anim::Skeleton rig;
-	anim::Node bones[N];
-	s32 local[N*12],positions[N*3];
+	anim::Node* bones;
 	GLuint materials[16];
 	float height;
 	animstore::Clip* motions[BladeIdle];
@@ -1196,7 +1347,7 @@ struct Civilian {
     Motion lastMotion;
     unsigned lastFrame;
 #endif
-	anim::Local standing[N];
+	anim::Local* standing;
 } civilians[PlayerSkin];
 }
 
@@ -1211,7 +1362,26 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
     if (custom ? !asset.load(def.id,p.model) :
         !original_world_load_mesh(&source,&object,&p.model) || !p.model.geometry_count) return false;
 	p.mesh=p.model.geometries;
-	if (!preparePart(p) || !makeSkeleton(p,m.rig,m.bones,m.local,m.positions)) return false;
+	if (!preparePart(p)) return false;
+    // A streamed skin owns one tightly sized block for its hierarchy,
+    // local binds, translations and idle pose. Unused slots own none.
+    const unsigned n=p.mesh->skin->num_bones;
+    static_assert(sizeof(anim::Node)%alignof(s32)==0 && alignof(anim::Local)==alignof(s32));
+    m.bones=static_cast<anim::Node*>(mem::alloc(n*(sizeof(anim::Node)+15*sizeof(s32)+sizeof(anim::Local)),mem::TAG_MODEL));
+    if (!m.bones) return false;
+    auto* local=reinterpret_cast<s32*>(m.bones+n);
+    auto* positions=local+12*n;
+    memset(positions,0,3*n*sizeof(s32));
+    m.standing=reinterpret_cast<anim::Local*>(positions+3*n);
+    if (!makeSkeleton(p,m.rig,m.bones,local,positions)) return false;
+    // The sampler and attachment paths now use the runtime skeleton.
+    free(p.model.frames); p.model.frames=nullptr; p.model.frame_count=0;
+    free(p.model.hanim); p.model.hanim=nullptr; p.model.hanim_count=0;
+    free(p.model.atomics); p.model.atomics=nullptr; p.model.atomic_count=0;
+    auto& mesh=p.model.geometries[0];
+    free(mesh.skin->inv_matrices); mesh.skin->inv_matrices=nullptr;
+    free(mesh.normals); mesh.normals=nullptr;
+    free(mesh.colors); mesh.colors=nullptr;
 	const auto& g=*p.mesh;
 
 	if (g.material_count>16) return false;
@@ -1221,10 +1391,19 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 		Image image;
 		auto& txd=def.id>=300 && def.id<=302 ? world : source;
         if (!*name) continue;
+        // Restrict reuse to this skin's dictionary, including 0.3.DL skins.
+        for (unsigned j=0;j<i;j++) {
+            if (m.materials[j] && !strcmp(name,g.materials[j].texture)) {
+                m.materials[i]=m.materials[j];
+                break;
+            }
+        }
+        if (m.materials[i]) continue;
         if (custom) {
             if (!asset.image(name,image)) return false;
         } else if (!original_world_load_texture(&txd,def.txd,name,&image.data,&image.w,&image.h)) continue;
 		glGenTextures(1,&m.materials[i]);
+        if (!m.materials[i]) return false;
 		glBindTexture(GL_TEXTURE_2D,m.materials[i]);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
@@ -1253,6 +1432,7 @@ bool loadModel(original_world& world,int slot,const pedparse_ide_entry& def) {
 	anim::blendWorld(&m.rig,poses,weights,1,pose);
 	skinPart(p,m.rig,pose);
 	for (unsigned i=0;i<g.vertex_count;i++) m.height=fmaxf(m.height,-p.vertices[3*i+2]);
+    if (slot>=Models) m.lod.build(g);
 	return true;
 }
 
@@ -1260,10 +1440,18 @@ void releaseModel(int slot) {
     auto& m=civilians[slot];
     {
 		for (auto* clip:m.motions) if (clip) animstore::release(clip);
-		glDeleteTextures(16,m.materials);
+		for (unsigned i=0;i<16;i++) {
+            if (!m.materials[i]) continue;
+            for (unsigned j=i+1;j<16;j++)
+                if (m.materials[j]==m.materials[i]) m.materials[j]=0;
+        }
+        glDeleteTextures(16,m.materials);
+        mem::free(m.bones);
+        mem::free(m.part.inverse);
 #ifdef __3DS__
         m.part.indexed.release();
 #endif
+        m.lod.release();
         mem::free(m.part.vertices);
 		dff_free_model(&m.part.model);
 		mem::free(m.rig.bindQ);
@@ -1405,6 +1593,20 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
     const bool localPlayer=&playback==&alternatePose || (mp_playing() && mp_game::localClimber(state));
     const bool climbing=localPlayer && player::isClimbing();
     const bool busy=climbing || (localPlayer && player::isDown());
+    bool distant=false;
+    if (!localPlayer && mp_playing() && state.motion!=Seated) {
+#ifdef __3DS__
+        const float d2=ctr::frustum.distanceSquared(state.x,state.y,state.z+.85f,2.5f);
+        const float range=28;
+#else
+        const auto& camera=pc_visibility::camera;
+        const float d2=camera.distanceSquared(state.x,state.y,state.z+.85f,2.5f);
+        const float range=camera.lod;
+#endif
+        distant=d2>range*range;
+        if (distant) ++pc_visibility::crowd.distant;
+        else ++pc_visibility::crowd.detailed;
+    }
     if (slot==PlayerSkin) {
         anim::Local local[N];
         snapshot(slot,playback,local);
@@ -1423,7 +1625,7 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
         mp_game::captureBones(&state,skeleton,world,lift);
         glPushMatrix();
         if (state.motion!=Seated) {
-            drawShadow(state);
+            if (!distant) drawShadow(state);
             glTranslatef(state.x,state.z+lift,-state.y);
             glRotatef(state.heading*57.29578f,0,1,0);
             glRotatef(-90,1,0,0);
@@ -1479,7 +1681,7 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
         bulletReaction(&state,m.rig,world);
         if (mp_playing()) mp_game::captureBones(&state,m.rig,world,m.height);
     }
-    if (shadow) drawShadow(state);
+    if (shadow && !distant) drawShadow(state);
 	glPushMatrix();
 	if (state.motion!=Seated) {
 		glTranslatef(state.x,state.z+m.height,-state.y);
@@ -1488,7 +1690,9 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
 	}
 	glColor3ubv(light);
 	glEnable(GL_TEXTURE_2D);
-	drawPart(m.part,m.materials[0],m.rig,update ? world : nullptr,m.materials);
+	const auto* lod=distant && m.lod.count ? &m.lod : nullptr;
+    if (lod) pc_visibility::crowd.saved+=m.part.mesh->triangle_count-lod->count;
+    drawPart(m.part,m.materials[0],m.rig,update ? world : nullptr,m.materials,lod);
     if (state.special) pc_weapons::drawProp(state.special,m.rig,world);
     if ((!state.special || (state.special==2 && pc_jetpack::canShoot(state.weapons.selected))) && (aim || gun) && (state.motion!=Throw || playback.time<12)) pc_weapons::npcHand(state,m.rig,world);
 	glPopMatrix();

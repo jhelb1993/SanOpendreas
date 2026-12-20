@@ -2,7 +2,7 @@
 
 #ifdef __cplusplus
 #include <cmath>
-#include "game/entity_limits.h"
+#include "src/game/entity_limits.h"
 namespace pc_visibility {
 // World coordinates are east, north, up. Match world_view.c's rotated
 // modelview, including camera shake, fixed cameras and weapon zoom.
@@ -29,6 +29,14 @@ struct View {
     }
 };
 inline View camera;
+struct CrowdCounts { unsigned detailed{},distant{},skinned{},reused{},tags{},suppressed{},saved{}; };
+inline CrowdCounts crowd;
+struct TagRect {
+    float left,top,right,bottom;
+    bool overlaps(const TagRect& b) const {
+        return left<b.right && right>b.left && top<b.bottom && bottom>b.top;
+    }
+};
 struct VehicleCounts { unsigned full{},low{},culled{}; };
 inline VehicleCounts vehicles;
 inline bool occupants[entity_limits::Vehicles]{};
@@ -37,3 +45,8 @@ extern "C"
 #endif
 void pc_entity_view(float x,float y,float z,float yaw,float pitch,float halfHeight,
                     float aspect,float farDistance,int lowEnd);
+
+#ifdef __cplusplus
+extern "C"
+#endif
+int pc_map_visible(float east,float north,float up,float radius);

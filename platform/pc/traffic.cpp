@@ -201,13 +201,14 @@ void advance(int i,float r) {
     const auto& target=current();
     const auto& p=player::g;
     const bool driving=target.occupied;
-    const float speed=driving ? magnitude(target) : p.speed;
+    const float speed=chase && driving ? magnitude(target) : p.speed;
     const float tx=driving ? target.x : p.x,ty=driving ? target.y : p.y;
     const float dx=tx-c.x,dy=ty-c.y;
     const float distance=chase ? hypotf(dx,dy) : 0;
     const bool moving=driving && speed>=2;
     const bool pullUp=chase && !moving;
-    const float forward=dy*cosf(c.heading)-dx*sinf(c.heading);
+    const float s=sinf(c.heading),co=cosf(c.heading);
+    const float forward=dy*co-dx*s;
     if (d.barrierTicks) {
         // Release the cross-lane stop if the player passes, turns away,
         // hits the barrier or loses the required wanted level.
@@ -293,7 +294,6 @@ void advance(int i,float r) {
         float across=(route.targetX-c.x)*rx+(route.targetY-c.y)*ry+offset;
         x=rx*across-ry*5; y=ry*across+rx*5;
     }
-    float s=sinf(c.heading),co=cosf(c.heading);
     auto yieldTo=[&](float px,float py,float pz,float gap,float width) {
         float dx=px-c.x,dy=py-c.y;
         float ahead=dy*co-dx*s;
@@ -469,10 +469,19 @@ extern "C" void pc_draw_signal(int id,const float* matrix) {
     float z=h->z+(light==veh::Light::Green ? -.26f : light==veh::Light::Red ? .26f : 0);
     glBegin(GL_TRIANGLE_FAN);
     glVertex3f(h->x,z,-h->y);
-    for (int i=0;i<=12;i++) {
-        float a=i*6.2831853f/12;
-        glVertex3f(h->x+.135f*cosf(a),z+.135f*sinf(a),-h->y);
-    }
+    // All lights use the same 12-sided fan in pole-local coordinates.
+    struct Ring {
+        float x[13],z[13];
+        Ring() {
+            for (int i=0;i<=12;i++) {
+                float a=i*6.2831853f/12;
+                x[i]=.135f*cosf(a);
+                z[i]=.135f*sinf(a);
+            }
+        }
+    };
+    static const Ring ring;
+    for (int i=0;i<=12;i++) glVertex3f(h->x+ring.x[i],z+ring.z[i],-h->y);
     glEnd();
 }
 

@@ -25,6 +25,11 @@ int mp_bind_stock_material(void* view,const mp_material*);
 unsigned mp_text_texture(const mp_material* material);
 unsigned mp_map_texture(const mp_material* material,unsigned fallback);
 const mp_placement* mp_placements(int* count);
+typedef struct {
+    const mp_placement* place;
+    int next,cache;
+} mp_render_item;
+mp_render_item* mp_render_plan(float x,float y,float z,float range,int* count,int* first);
 int mp_removed(int id,float x,float y,float z);
 #ifdef __cplusplus
 }

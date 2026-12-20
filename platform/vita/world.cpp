@@ -8,6 +8,9 @@ static int pc_current_area() { return 0; }
 #endif
 #include "platform/pc/online_world.h"
 #include "world_pack.h"
+#ifndef __3DS__
+#include "platform/pc/entity_view.h"
+#endif
 #ifdef __vita__
 #include <vitaGL.h>
 extern "C" {
@@ -50,7 +53,7 @@ alignas(16) unsigned char arena[MeshBytes];
 // submitted frames intact while the GPU finishes reading their textures.
 constexpr unsigned TextureBudget = 40 * 1024 * 1024, TextureScale = 2;
 #endif
-unsigned textureBytes, retirements;
+unsigned textureBytes, retirements, firstFree;
 FILE *file;
 vw_header header;
 vw_record records[VW_LIMIT];
@@ -59,27 +62,35 @@ vw_catalog catalog;
 unsigned cells[Grid * Grid], next[VW_PLACES + 1];
 unsigned frame, used, reads, uploads;
 struct Mesh {
-    unsigned offset, stamp;
+    // The arena fits in 24 bits. Round bounds outwards and leave
+    // oversized models visible rather than truncating their radius.
+    unsigned offset : 24;
+    unsigned radius : 8;
+    unsigned stamp;
 };
+static_assert(MeshBytes <= (1u << 24) && sizeof(Mesh)==8);
 Mesh meshes[VW_LIMIT];
-unsigned order[VW_LIMIT], resident;
+static_assert(VW_LIMIT <= 65536 && VW_PLACES <= 65536 && TextureSlots <= 65535);
+uint16_t order[VW_LIMIT];
+unsigned resident;
 #ifdef __3DS__
 CtrBounds spheres[VW_LIMIT];
 #else
-alignas(16) unsigned char compressed[VW_MAX + 65536], pixels[VW_SIDE * VW_SIDE * 4];
+alignas(16) unsigned char compressed[65536], pixels[VW_SIDE * VW_SIDE * 4];
 #endif
 struct Texture {
     Handle gl;
     unsigned id, stamp;
 };
 Texture textures[TextureSlots];
-unsigned slot[VW_LIMIT];
+uint16_t slot[VW_LIMIT];
 struct Item {
-    unsigned stamp;
-    bool pending, covered;
+    bool drawn, pending, covered;
 };
 Item items[VW_PLACES + 1];
-unsigned visible[VW_PLACES + 1], visibleCount;
+// Zero-based offsets let the final placement (ID 65536) fit too.
+uint16_t visible[VW_PLACES];
+unsigned visibleCount;
 
 int cell(float x) { return int(fminf(Grid - 1, fmaxf(0, floorf(x / 128) + Grid / 2))); }
 bool unpack(unsigned id, void *dst) {
@@ -87,13 +98,48 @@ bool unpack(unsigned id, void *dst) {
 #ifdef __3DS__
     return !fseek(file, r.offset, SEEK_SET) && fread(dst, 1, r.size, file) == r.size;
 #else
-    uLongf n = r.size;
-    return !fseek(file, r.offset, SEEK_SET) && fread(compressed, 1, r.compressed, file) == r.compressed &&
-           uncompress(static_cast<Bytef *>(dst), &n, compressed, r.compressed) == Z_OK && n == r.size;
+    if (fseek(file, r.offset, SEEK_SET)) return false;
+    if (r.compressed <= sizeof compressed) {
+        uLongf n = r.size;
+        return fread(compressed, 1, r.compressed, file) == r.compressed &&
+               uncompress(static_cast<Bytef *>(dst), &n, compressed, r.compressed) == Z_OK && n == r.size;
+    }
+    // Large meshes inflate directly into their final arena range. A trailer
+    // can cross a read boundary after the last output byte.
+    z_stream stream{};
+    stream.next_out = static_cast<Bytef *>(dst);
+    stream.avail_out = r.size;
+    if (inflateInit(&stream) != Z_OK) return false;
+    unsigned remaining = r.compressed;
+    Bytef overflow;
+    int status = Z_OK;
+    while (status == Z_OK && stream.total_out <= r.size) {
+        if (!stream.avail_in) {
+            if (!remaining) break;
+            unsigned chunk = remaining > sizeof compressed ? sizeof compressed : remaining;
+            if (fread(compressed, 1, chunk, file) != chunk) break;
+            remaining -= chunk;
+            stream.next_in = compressed;
+            stream.avail_in = chunk;
+        }
+        if (!stream.avail_out) {
+            stream.next_out = &overflow;
+            stream.avail_out = 1;
+        }
+        status = inflate(&stream, Z_NO_FLUSH);
+    }
+    bool ok = status == Z_STREAM_END && stream.total_out == r.size;
+    inflateEnd(&stream);
+    return ok;
 #endif
 }
 // Validate every range once before passing pointers to the GPU.
-bool valid(const unsigned char *data, unsigned size) {
+bool valid(const unsigned char *data, unsigned size, Mesh *mesh=nullptr) {
+#ifndef __3DS__
+    float max2=0;
+#else
+    (void)mesh;
+#endif
     unsigned pos = 0;
     while (pos < size) {
         if (size - pos < sizeof(pc_geometry))
@@ -102,6 +148,16 @@ bool valid(const unsigned char *data, unsigned size) {
         pos += sizeof *g;
         if (!g->vertices || g->vertices > (size - pos) / sizeof(pc_vertex))
             return false;
+#ifndef __3DS__
+        if (mesh) {
+            auto vertices=reinterpret_cast<const pc_vertex *>(data+pos);
+            for (unsigned i=0;i<g->vertices;++i) {
+                const float *v=vertices[i].xyz;
+                float d=v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+                if (d>max2) max2=d;
+            }
+        }
+#endif
         pos += sizeof(pc_vertex) * g->vertices;
         for (unsigned i = 0; i < g->batches; i++) {
             if (size - pos < sizeof(pc_batch))
@@ -119,6 +175,9 @@ bool valid(const unsigned char *data, unsigned size) {
             pos += (b->count * 2 + 3) & ~3u;
         }
     }
+#ifndef __3DS__
+    if (mesh) mesh->radius=unsigned(fminf(255,ceilf(sqrtf(max2))+1));
+#endif
     return pos == size;
 }
 // Compact only between frames. Placements hold IDs, never arena pointers.
@@ -146,7 +205,7 @@ bool acquire(unsigned id) {
         if (!reads || !r.size || r.size > MeshBytes - used)
             return false;
         --reads;
-        if (!unpack(id, arena + used) || !valid(arena + used, r.size)) {
+        if (!unpack(id, arena + used) || !valid(arena + used, r.size, &m)) {
             r.size = 0;
             return false;
         }
@@ -167,14 +226,16 @@ void release(Handle handle) {
 // A texture remains mapped and reusable during the grace period. If the
 // working set is too recent, defer the miss instead of stalling the GPU.
 Texture *reserveTexture(unsigned bytes) {
+    // Advance lazily so failed uploads leave the slot available for retry.
+    if (bytes <= TextureBudget - textureBytes) {
+        while (firstFree < TextureSlots && textures[firstFree].gl) ++firstFree;
+        if (firstFree < TextureSlots) return &textures[firstFree];
+    }
     for (;;) {
         Texture *oldest = nullptr;
         for (auto &t : textures) {
-            if (!t.gl) {
-                if (bytes <= TextureBudget - textureBytes)
-                    return &t;
-            } else if (frame - t.stamp > GraceFrames &&
-                       (!oldest || frame - t.stamp > frame - oldest->stamp)) {
+            if (t.gl && frame - t.stamp > GraceFrames &&
+                (!oldest || frame - t.stamp > frame - oldest->stamp)) {
                 oldest = &t;
             }
         }
@@ -190,6 +251,8 @@ Texture *reserveTexture(unsigned bytes) {
         textureBytes -= TextureScale * records[oldest->id].size;
         release(oldest->gl);
         *oldest = {};
+        unsigned index = unsigned(oldest - textures);
+        if (index < firstFree) firstFree = index;
         if (bytes <= TextureBudget - textureBytes)
             return oldest;
     }
@@ -201,6 +264,10 @@ Handle texture(unsigned id) {
     if (!slot[id]) {
         if (!uploads || !r.size)
             return 0;
+        const unsigned bytes = TextureScale * r.size;
+        auto *entry = reserveTexture(bytes);
+        if (!entry)
+            return 0;
         --uploads;
 #ifndef __3DS__
         if (!unpack(id, pixels)) {
@@ -208,10 +275,6 @@ Handle texture(unsigned id) {
             return 0;
         }
 #endif
-        const unsigned bytes = TextureScale * r.size;
-        auto *entry = reserveTexture(bytes);
-        if (!entry)
-            return 0;
         auto &t = *entry;
 #ifdef __3DS__
         auto &tex = gpuTextures[entry - textures];
@@ -251,7 +314,12 @@ Handle texture(unsigned id) {
     t.stamp = frame;
     return t.gl;
 }
-void draw(const vw_place &place, const unsigned char *light,const mp_placement* obj=nullptr) {
+#ifndef __3DS__
+GLuint lastMapTexture;
+bool knownMapTexture;
+pc_visibility::View mapCamera;
+#endif
+bool draw(const vw_place &place, const unsigned char *light,const mp_placement* obj=nullptr) {
     const auto *p = arena + meshes[place.mesh].offset;
 #ifdef __3DS__
     const float* m=place.matrix;
@@ -262,11 +330,17 @@ void draw(const vw_place &place, const unsigned char *light,const mp_placement* 
         ctr::signal(place.model,m);
 #else
     const auto *end = p + records[place.mesh].size;
-    glPushMatrix();
+    bool fallen=false;
 #ifdef __vita__
     float pose[7];
     const auto *in = instanceFor(place.instance, place.model);
-    bool fallen = in && pc_prop_pose(in, pose);
+    fallen = in && pc_prop_pose(in, pose);
+#endif
+    const auto radius=meshes[place.mesh].radius;
+    if (!obj && !fallen && radius<255 && (place.model<1283 || place.model>1352) &&
+        mapCamera.distanceSquared(place.matrix[12],-place.matrix[14],place.matrix[13],radius)<0) return false;
+    glPushMatrix();
+#ifdef __vita__
     if (fallen) {
         float rotation[16];
         memcpy(rotation, place.matrix, sizeof rotation);
@@ -296,11 +370,16 @@ void draw(const vw_place &place, const unsigned char *light,const mp_placement* 
 #else
             GLuint tex = texture(vw_texture(b));
 #endif
-            if (tex) {
-                glEnable(GL_TEXTURE_2D);
-                glBindTexture(GL_TEXTURE_2D, tex);
-            } else
-                glDisable(GL_TEXTURE_2D);
+            // Uploaded textures bind themselves. Dynamic material draws
+            // can also change GL state, so only reuse ordinary map binds.
+            if (obj || !knownMapTexture || tex!=lastMapTexture) {
+                if (tex) {
+                    glEnable(GL_TEXTURE_2D);
+                    glBindTexture(GL_TEXTURE_2D, tex);
+                } else glDisable(GL_TEXTURE_2D);
+                lastMapTexture=tex;
+                knownMapTexture=!obj;
+            }
             if (light)
                 glColor4ub(color[0] * light[0] / 255, color[1] * light[1] / 255,
                            color[2] * light[2] / 255, mat && mat->color ? color[3] : 255);
@@ -311,11 +390,14 @@ void draw(const vw_place &place, const unsigned char *light,const mp_placement* 
         }
     }
 #ifdef __vita__
-    if (in && !fallen && place.model >= 1283 && place.model <= 1352)
+    if (in && !fallen && place.model >= 1283 && place.model <= 1352) {
         pc_draw_signal(place.model, place.matrix);
+        knownMapTexture=false;
+    }
 #endif
     glPopMatrix();
 #endif
+    return true;
 }
 bool load() {
 #ifdef __3DS__
@@ -349,7 +431,7 @@ bool load() {
 #ifdef __3DS__
             r.compressed != r.size ||
 #else
-            r.compressed > sizeof compressed ||
+            r.compressed > VW_MAX + 65536u ||
 #endif
             !r.size || r.size > VW_MAX)
             return false;
@@ -416,7 +498,7 @@ void closeWorld() {
     memset(slot, 0, sizeof slot);
     memset(meshes, 0, sizeof meshes);
     memset(items, 0, sizeof items);
-    used = resident = frame = textureBytes = 0;
+    used = resident = visibleCount = frame = firstFree = textureBytes = 0;
 }
 #ifdef __3DS__
 const vw_place *worldPlaces(unsigned &count) {
@@ -441,29 +523,45 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     reads = 12;
     uploads = 16;
 #else
+    knownMapTexture=false;
+    if (light) mapCamera=pc_visibility::camera;
+    else mapCamera.begin(c.x,-c.z,c.y,c.yaw,-c.pitch,.085f/.15f,
+                         float(Width)/Height,350.f,false);
     reads = 6;
     uploads = 8;
 #endif
     retirements = 12; // Bound work when several small images must make room for one large image.
+    for (unsigned k = 0; k < visibleCount; ++k)
+        items[visible[k] + 1].drawn = false;
     visibleCount = 0;
     if (MeshBytes - used < VW_MAX)
         compact();
 #if defined(__vita__) || defined(__3DS__)
-    int count;
-    auto* online=mp_placements(&count);
-    auto visibleObject=[&](const mp_placement& p) {
-        if (!p.custom && (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model])) return false;
-        float x=p.matrix[12]-c.x,y=p.matrix[13]-c.y,z=p.matrix[14]-c.z;
-        float limit=fminf(radius,p.distance);
-        return x*x+y*y+z*z<=limit*limit;
-    };
-    for (int i=0;i<count;i++) if (visibleObject(online[i]) && unsigned(online[i].model)<VW_MODELS && catalog.mesh[online[i].model])
-        acquire(catalog.mesh[online[i].model]);
+    int count,first;
+    auto* plan=mp_render_plan(c.x,c.y,c.z,radius,&count,&first);
+    unsigned reserve=reads/4;
+    reads-=reserve;
+    for (int i=first;i>=0;i=plan[i].next) {
+        unsigned model=plan[i].place->model;
+        if (model<VW_MODELS && catalog.mesh[model]) acquire(catalog.mesh[model]);
+    }
+    reads+=reserve;
 #endif
     // Resolve near detail first, then distant detail and finally LOD parents.
-    for (int pass = 0; pass < 3; pass++)
-        for (int z = cell(c.z - radius); z <= cell(c.z + radius); z++)
-            for (int x = cell(c.x - radius); x <= cell(c.x + radius); x++)
+    for (int pass = 0; pass < 3; pass++) {
+        // Placements are binned by the LOD anchor. The first pass can
+        // only accept anchors inside 110 m. Keep the exact test below.
+        const float reach = (pass == 0 ? fminf(radius,110.f) : radius) + .01f;
+        const int left=cell(c.x-reach), right=cell(c.x+reach);
+        const int bottom=cell(c.z-reach), top=cell(c.z+reach);
+        for (int z = bottom; z <= top; z++)
+            for (int x = left; x <= right; x++) {
+                // Edge cells also hold placements beyond the grid limits.
+                if (x>0 && z>0 && x<int(Grid)-1 && z<int(Grid)-1) {
+                    const float dx=fmaxf(0,fabsf(c.x-((x-int(Grid)/2)*128+64))-64);
+                    const float dz=fmaxf(0,fabsf(c.z-((z-int(Grid)/2)*128+64))-64);
+                    if (dx*dx+dz*dz>reach*reach) continue;
+                }
                 for (unsigned i = cells[x + Grid * z]; i; i = next[i]) {
                     auto &p = places[i];
                     if (!world::visibleInArea(p.area,area)) continue;
@@ -505,10 +603,12 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
                             items[p.parent].pending = true;
                     }
                     if (ok) {
-                        visible[visibleCount++] = i;
-                        state.stamp = frame;
+                        visible[visibleCount++] = i - 1;
+                        state.drawn = true;
                     }
                 }
+            }
+    }
 #ifndef __3DS__
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -517,11 +617,12 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
 #endif
     unsigned drawn = 0;
 #if defined(__vita__) || defined(__3DS__)
-    for (int i=0;i<count;i++) if (visibleObject(online[i])) {
+    for (int i=0;i<count;i++) {
+        const auto& item=*plan[i].place;
         vw_place p{};
         p.instance=~0u;
-        if (online[i].custom) {
-            bool handled=mp_draw_custom(&online[i],light,nullptr);
+        if (item.custom) {
+            bool handled=mp_draw_custom(&item,light,nullptr);
 #ifdef __vita__
             // Dynamic material batches leave their client arrays disabled.
             glEnableClientState(GL_VERTEX_ARRAY);
@@ -529,21 +630,19 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
 #endif
             if (handled) { ++drawn; continue; }
         }
-        p.model=online[i].model;
+        p.model=item.model;
         if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) continue;
         p.mesh=catalog.mesh[p.model];
         if (meshes[p.mesh].stamp!=frame) continue;
-        memcpy(p.matrix,online[i].matrix,sizeof p.matrix);
-        draw(p,light,&online[i]);
-        ++drawn;
+        memcpy(p.matrix,item.matrix,sizeof p.matrix);
+        if (draw(p,light,&item)) ++drawn;
     }
 #endif
     for (unsigned k = 0; k < visibleCount; k++) {
-        auto &p = places[visible[k]];
-        if (p.parent && items[p.parent].stamp == frame)
+        auto &p = places[visible[k] + 1];
+        if (p.parent && items[p.parent].drawn)
             continue;
-        draw(p, light);
-        ++drawn;
+        if (draw(p,light)) ++drawn;
     }
 #ifndef __3DS__
     glDisable(GL_ALPHA_TEST);
@@ -553,6 +652,7 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
 #endif
 #if !defined(__vita__) && !defined(__3DS__)
     // Host regression check for stale handles and drift in byte accounting.
+    for (unsigned i = 0; i < firstFree; ++i) assert(textures[i].gl);
     unsigned liveBytes = 0;
     for (const auto &t : textures) {
         if (!t.gl)

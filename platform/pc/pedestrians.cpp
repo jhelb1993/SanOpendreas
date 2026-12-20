@@ -320,12 +320,14 @@ Node* nextNode(Node& node,Node* previous) {
     return previous;
 }
 
+float squared(float dx,float dy) { return dx*dx+dy*dy; }
+float playerDistance2(float x,float y) { return squared(x-player::g.x,y-player::g.y); }
 float distance(float x,float y) { return hypotf(x-player::g.x,y-player::g.y); }
 
 void ground(State& p,float z) {
     col::Hit hit;
     if (p.skipCollision) return;
-    if (distance(p.x,p.y)<12 && col::groundAt(p.x,p.y,z+.65f,z-.9f,hit) && hit.nz>.65f)
+    if (playerDistance2(p.x,p.y)<12*12 && col::groundAt(p.x,p.y,z+.65f,z-.9f,hit) && hit.nz>.65f)
         z=hit.z;
     p.z=z;
 }
@@ -401,13 +403,23 @@ void spawn(int slot,int mate,int gang) {
             player.y+65<a.bottom || player.y-65>a.top) continue;
         for (unsigned i=0;i<a.count;i++) {
             Node& n=a.nodes[i];
+            // Only score viable nodes. Keep the random draw in its original
+            // position so pruning distant nodes does not alter the spawn order.
+            if (fabsf(n.z-player.z)>7 || fabsf(n.x-player.x)>64 || fabsf(n.y-player.y)>64) continue;
             float d=distance(n.x,n.y);
-            if (d<(ticks<120 ? 10 : 24) || d>64 || fabsf(n.z-player.z)>7) continue;
+            if (d<(ticks<120 ? 10 : 24) || d>64) continue;
             float score=d+pick(ticks ? 55 : 3);
             if (score>=best) continue;
             bool clear=true;
-            for (auto& q:people) if (q.state.model && hypotf(q.state.x-n.x,q.state.y-n.y)<5) clear=false;
-            for (auto& c:pc_car::cars) if (c.exists && hypotf(c.x-n.x,c.y-n.y)<4) clear=false;
+            for (auto& q:people) if (q.state.model && squared(q.state.x-n.x,q.state.y-n.y)<25) {
+                clear=false;
+                break;
+            }
+            if (!clear) continue;
+            for (auto& c:pc_car::cars) if (c.exists && squared(c.x-n.x,c.y-n.y)<16) {
+                clear=false;
+                break;
+            }
             if (!clear) continue;
             Node* b=nextNode(n,nullptr);
             if (!b || (mate>=0 && hypotf(b->x-n.x,b->y-n.y)<2)) continue;
@@ -1016,7 +1028,11 @@ void advance(Ped& p) {
     // Step away from the projected lane of an approaching vehicle.
     for (auto& c:pc_car::cars) {
         if (!c.exists || c.noCollision || fabsf(c.speed)<2 || fabsf(c.z-s.z)>2) continue;
-        float dx=s.x-c.x,dy=s.y-c.y,si=sinf(c.heading),co=cosf(c.heading);
+        const float dx=s.x-c.x,dy=s.y-c.y;
+        // Enclose the 1.5 second lane segment and its 2 m side margin.
+        const float reach=1.5f*fabsf(c.speed)+2.f;
+        if (fabsf(dx)>reach || fabsf(dy)>reach) continue;
+        const float si=sinf(c.heading),co=cosf(c.heading);
         float t=(dy*co-dx*si)/c.speed,side=dx*co+dy*si;
         if (t<0 || t>1.5f || fabsf(side)>2) continue;
         stopPair(p);
@@ -1040,7 +1056,7 @@ void advance(Ped& p) {
         return;
     }
     float dx=p.to ? p.to->x-s.x : 0,dy=p.to ? p.to->y-s.y : 0;
-    if (s.motion==Walk && hypotf(dx,dy)<.32f) {
+    if (s.motion==Walk && squared(dx,dy)<.32f*.32f) {
         auto* next=nextNode(*p.to,p.from);
         p.from=p.to; p.to=next;
         dx=p.to->x-s.x; dy=p.to->y-s.y;
@@ -1063,7 +1079,7 @@ void advance(Ped& p) {
         s.heading=atan2f(-dx,dy);
         float x=s.x-sinf(s.heading)*s.speed/60,y=s.y+cosf(s.heading)*s.speed/60;
         pc_car::separate(x,y,s.z);
-        if (distance(x,y)<10) col::pushSphere(x,y,s.z+.75f,col::PED_RADIUS);
+        if (playerDistance2(x,y)<10*10) col::pushSphere(x,y,s.z+.75f,col::PED_RADIUS);
         s.x=x; s.y=y;
     }
     if (!p.to || s.motion==Run) { ground(s,s.z); animate(p.type,s.motion,p.player,s.motion!=before); return; }
@@ -1911,7 +1927,9 @@ void separate(float& x,float& y,float z) {
     for (auto& p:people) {
         auto& s=p.state;
         if (!world::visibleInArea(s.area,world::area()) || !s.model || !s.health || s.car || s.motion==Pulled || fabsf(s.z-z)>1.5f) continue;
-        float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
+        float dx=x-s.x,dy=y-s.y;
+        if (fabsf(dx)>=.65f || fabsf(dy)>=.65f) continue;
+        float d=hypotf(dx,dy);
         if (d>0 && d<.65f) { x=s.x+dx*.65f/d; y=s.y+dy*.65f/d; }
     }
 }
@@ -2001,7 +2019,6 @@ void tick(bool lowEnd) {
         auto& p=people[i];
         if (p.state.model) {
             if (!world::visibleInArea(p.state.area,world::area())) continue;
-            float d=distance(p.state.x,p.state.y);
             if (p.state.frozen && p.state.health) {
                 p.state.speed=0;
                 animate(p.type,Idle,p.player,p.state.motion!=Idle);
@@ -2009,7 +2026,8 @@ void tick(bool lowEnd) {
                 ++count;
                 continue;
             }
-            if (p.scriptType<0 && ((!p.state.health && p.timer>=600) || d>90 || (count>=limit && d>16))) {
+            const float d2=playerDistance2(p.state.x,p.state.y);
+            if (p.scriptType<0 && ((!p.state.health && p.timer>=600) || d2>90*90 || (count>=limit && d2>16*16))) {
                 forget(i+2);
                 stopPair(p);
                 p={};

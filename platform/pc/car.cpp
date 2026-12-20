@@ -66,9 +66,10 @@ void point(const Car& c,float right,float front,float& x,float& y) {
 bool settle(Car& c) {
     const auto& model=modelFor(c.type);
     float heights[4];
+    const float s=sinf(c.heading),co=cosf(c.heading);
     for (int i=0;i<4;i++) {
-        float x,y,level;
-        point(c,model.wheel[i][0],model.wheel[i][1],x,y);
+        const auto& w=model.wheel[i];
+        float x=c.x+w[0]*co-w[1]*s,y=c.y+w[0]*s+w[1]*co,level;
         col::Hit h;
         if (!col::groundAt(x,y,c.z+.25f,c.z-2,h) || h.nz<.68f ||
             (water::levelAt(x,y,level) && h.z<level-.45f)) return false;
@@ -105,11 +106,22 @@ struct Vec {
     float length() const { return sqrtf(dot(*this)); }
 };
 
+// Impulses change the velocities, but the chassis axes stay fixed until
+// the integrator advances the pose. Reuse only the axes across wheel hits.
+struct Heading {
+    float s,co;
+    explicit Heading(const Car& c) : s(sinf(c.heading)),co(cosf(c.heading)) {}
+    Vec linear(const Car& c) const {
+        return {c.lateral*co-c.speed*s,c.lateral*s+c.speed*co,c.vertical};
+    }
+};
+
 // Match the renderer's heading, pitch, roll order in SA world coordinates.
 struct Frame {
     Vec right,forward,up,centre;
-    explicit Frame(const Car& c) {
-        float s=sinf(c.heading),co=cosf(c.heading),p=sinf(c.pitch),q=cosf(c.pitch);
+    Heading heading;
+    explicit Frame(const Car& c) : heading(c) {
+        float s=heading.s,co=heading.co,p=sinf(c.pitch),q=cosf(c.pitch);
         Vec x{co,s,0},z{s*p,-co*p,q};
         forward={-s*q,co*q,p};
         right=x*cosf(c.roll)-z*sinf(c.roll);
@@ -120,20 +132,21 @@ struct Frame {
     Vec rotate(float x,float y,float z) const { return right*x+forward*y+up*z; }
 };
 Vec origin(const Car& c) { return {c.x,c.y,c.z}; }
-Vec velocityAt(const Car& c,Vec arm) {
-    float s=sinf(c.heading),co=cosf(c.heading);
+Vec velocityAt(const Car& c,Vec arm,const Heading& heading) {
+    const float s=heading.s,co=heading.co;
     Vec angular{co*c.pitchRate-s*c.rollRate,s*c.pitchRate+co*c.rollRate,c.yawRate};
-    return Vec{vx(c),vy(c),c.vertical}+angular.cross(arm);
+    return heading.linear(c)+angular.cross(arm);
 }
+Vec velocityAt(const Car& c,Vec arm) { return velocityAt(c,arm,Heading(c)); }
 float inverseMass(const Car& c,Vec arm,Vec normal) {
     const auto& h=modelFor(c.type).handling;
     Vec lever=arm.cross(normal);
     return 1/h.mass+lever.dot(lever)/h.turn_mass;
 }
-void applyImpulse(Car& c,Vec arm,Vec impulse) {
+void applyImpulse(Car& c,Vec arm,Vec impulse,const Heading& heading) {
     const auto& h=modelFor(c.type).handling;
     Vec dv=impulse*(1/h.mass),turn=arm.cross(impulse)*(1/h.turn_mass);
-    const float s=sinf(c.heading),co=cosf(c.heading);
+    const float s=heading.s,co=heading.co;
     c.speed+=dv.y*co-dv.x*s;
     c.lateral+=dv.x*co+dv.y*s;
     c.vertical+=dv.z;
@@ -141,6 +154,8 @@ void applyImpulse(Car& c,Vec arm,Vec impulse) {
     c.pitchRate+=turn.x*co+turn.y*s;
     c.rollRate+=turn.y*co-turn.x*s;
 }
+
+void applyImpulse(Car& c,Vec arm,Vec impulse) { applyImpulse(c,arm,impulse,Heading(c)); }
 
 struct BodyHit {
     Vec normal,aArm,bArm;
@@ -176,6 +191,7 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit) {
                 if (d.dot(d)>=radius*radius) continue;
                 float length=d.length(),depth=radius-length;
                 if (length<.0001f) continue;
+                if (!hit && depth>0) return &b;
                 Vec n=d*(1/length);
                 float w=depth*depth;
                 normal=normal+n*w;
@@ -195,7 +211,7 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit) {
         const Vec n=normal*(1/length);
         point=point*(1/weight);
         const Vec aArm=point-origin(c)-fa.centre,bArm=point-origin(b)-fb.centre;
-        const float closing=(velocityAt(c,aArm)-velocityAt(b,bArm)).dot(n);
+        const float closing=(velocityAt(c,aArm,fa.heading)-velocityAt(b,bArm,fb.heading)).dot(n);
         // A separating vehicle must not hide a second approaching one.
         if (closing>hit->closing) {
             *hit={n,aArm,bArm,closing};
@@ -746,7 +762,7 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
     // actual contact patch, including the torque from banked surfaces.
     c.vertical-=20*Step*mp_game::gravityScale();
     for (int i=0;i<4;i++) if (support[i]>0)
-        applyImpulse(c,wheels[i].arm,wheels[i].normal*support[i]);
+        applyImpulse(c,wheels[i].arm,wheels[i].normal*support[i],frame.heading);
     // CPhysical::ApplySpringDampening. Sample all dampers before applying
     // their impulses so left and right wheels see the same chassis motion.
     const float level=hydraulic ? fminf(.1f,spring[1]) : spring[1];
@@ -754,27 +770,29 @@ bool suspension(Car& c,const Model& model,WheelContact (&wheels)[4]) {
     float damper[4]{};
     for (int i=0;i<4;i++) if (support[i]>0) {
         auto& w=wheels[i];
-        const float speed=velocityAt(c,w.arm).dot(w.normal);
+        const float speed=velocityAt(c,w.arm,frame.heading).dot(w.normal);
         damper[i]=fmaxf(-.999f*support[i],-speed*damping/inverseMass(c,w.arm,w.normal));
     }
     for (int i=0;i<4;i++) if (damper[i])
-        applyImpulse(c,wheels[i].arm,wheels[i].normal*damper[i]);
+        applyImpulse(c,wheels[i].arm,wheels[i].normal*damper[i],frame.heading);
     if (stops) {
         // Resolve full compression at the patch, not at the centre of mass.
         // A nose-first landing must let the rear continue descending. For
         // simultaneous contacts, iterate projected impulses in both orders.
-        float impulse[4]{};
+        float impulse[4]{},inverse[4]{};
+        for (int i=0;i<4;++i) if (stops&(1u<<i))
+            inverse[i]=inverseMass(c,wheels[i].arm,wheels[i].normal);
         for (int pass=0;pass<12;pass++) {
             float largest=0;
             for (int j=0;j<4;j++) {
                 const int i=(pass&1) ? 3-j : j;
                 if (!(stops&(1u<<i))) continue;
                 const auto& w=wheels[i];
-                const float closing=-velocityAt(c,w.arm).dot(w.normal);
-                const float change=fmaxf(-impulse[i],closing/inverseMass(c,w.arm,w.normal));
+                const float closing=-velocityAt(c,w.arm,frame.heading).dot(w.normal);
+                const float change=fmaxf(-impulse[i],closing/inverse[i]);
                 impulse[i]+=change;
                 largest=fmaxf(largest,fabsf(change));
-                applyImpulse(c,w.arm,w.normal*change);
+                applyImpulse(c,w.arm,w.normal*change,frame.heading);
             }
             if (largest<h.mass*.0001f) break;
         }
@@ -932,7 +950,7 @@ void drive(uint32_t held) {
         const int axle=i/2;
         const Vec alongAxis=f*cosAngle[axle]-r*sinAngle[axle];
         const Vec acrossAxis=r*cosAngle[axle]+f*sinAngle[axle];
-        const Vec velocity=velocityAt(c,wheel.arm);
+        const Vec velocity=velocityAt(c,wheel.arm,frame.heading);
         const float along=velocity.dot(alongAxis),across=velocity.dot(acrossAxis);
         const float bias=front ? h.traction_bias : 1-h.traction_bias;
         float grip=tyreGrip(c.surface[i],weather::g.wetRoads,h.handling_flags)*h.traction_mult*2.5f*Step*
@@ -1498,13 +1516,17 @@ int deckAt(float x,float y,float top,float& floor) {
 
 static void separateFrom(const Car& car,float& x,float& y,float z) {
     if (!car.exists || car.noCollision || car.occupied || z>car.z+1.1f || z<car.z-2.3f) return;
+    // The rotated 1.36 x 3.1 half-extents fit a 3.39 m radius.
+    const float u=x-car.x,v=y-car.y;
+    if (u*u+v*v>3.39f*3.39f) return;
     float s=sinf(car.heading),c=cosf(car.heading);
-    float side=(x-car.x)*c+(y-car.y)*s,front=(y-car.y)*c-(x-car.x)*s;
+    float side=u*c+v*s,front=v*c-u*s;
     float dx=1.36f-fabsf(side),dy=3.1f-fabsf(front);
     if (dx<=0 || dy<=0) return;
     if (dx<dy) side=copysignf(1.36f,side);
     else front=copysignf(3.1f,front);
-    point(car,side,front,x,y);
+    x=car.x+side*c-front*s;
+    y=car.y+side*s+front*c;
 }
 
 void separate(float& x,float& y,float z) {

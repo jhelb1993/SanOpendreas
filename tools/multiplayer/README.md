@@ -576,6 +576,51 @@ to verify shared model priority and recovery. The multiplayer unit test
 separately fills the player, vehicle and object pools and checks deferred
 updates, removal and slot reuse.
 
+### Synthetic crowd checks on Linux
+
+Run these from the repository root with the legacy protocol tables available.
+
+```sh
+make -j4 HOST_CXX_MP="c++ -O2" build/multiplayer-test
+build/multiplayer-test --crowd
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_MP_CROWD=1 build/linux/pc_walk_test game
+```
+
+The first test times 200 update sweeps at 50, 100 and 200 remote players,
+with 175, 350 and 700 vehicles and 250, 500 and 1,000 objects respectively.
+It sends player skin and vehicle health RPCs through the datagram decoder
+and calls the scene handler for object positions. It then drains the queues
+and checks the final state of every entity and the release of world memory.
+
+The second test injects a static crowd with one car per five players and
+five objects per player. Outgoing traffic stays on a temporary loopback
+socket. Each stage renders 20 warm-up and 40 timed frames at 640×360,
+including the HUD and GPU completion. The log reports active counts,
+mean FPS, 95th percentile frame time and process peak RSS across stages.
+The test counts reused poses and suppressed
+name tags and checks a distant view for reduced triangle counts. Pass a
+file prefix after `game` for PPM captures at each stage. The shared skin
+and vehicle model keep asset variation low. These figures
+depend on the host GL driver and exclude live server latency.
+
+### Vehicle and object streaming priority
+
+Run the same Linux walk test with `PC_TEST_MP_PRIORITY=1` in place of
+`PC_TEST_MP_CROWD=1`. It requests eight car and bike models twice each,
+measures the first and last ready ticks, and cycles the Infernus out of
+range four times. Re-entry after eight ticks must need no loader work.
+After 61 unused ticks the model must be gone. The test checks that cars
+share generic textures, re-entry keeps reference counts stable and
+clearing the online fleet restores the original counts. Run with
+`PC_TEST_MODELS=1` separately to load all 212 vehicles and check that
+shutdown releases every generic texture and dictionary reader.
+
+The second phase creates
+eight stock objects from farthest to nearest with two mesh reads per
+frame. It checks that the closest model loads on frame one, the read
+limit holds, and the scene slots and draw order stay stable.
+
 ## Sultan tuning
 
 On the visibility test server open `/tests` and choose **Sultan tuning**.

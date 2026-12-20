@@ -51,7 +51,6 @@ void shutdown() {
     C3D_Fini();
 }
 void begin(const vita::Camera &camera, const pc_environment *env, bool fixed) {
-    frustum.begin(camera);
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     u32 clear = 0x80b6dcff;
     if (env)
@@ -61,6 +60,7 @@ void begin(const vita::Camera &camera, const pc_environment *env, bool fixed) {
     C3D_FrameDrawOn(target);
     C3D_Mtx projection, view;
     halfHeight = fixed ? MP_FIXED_HALF_HEIGHT : mp_ctr_half_height(pc_weapon_zoom());
+    frustum.begin(camera,halfHeight);
     Mtx_PerspTilt(&projection, 2.f*atanf(halfHeight), C3D_AspectRatioTop, .15f, 300.f, false);
     Mtx_Identity(&view);
     Mtx_RotateX(&view, -camera.pitch, true);
@@ -155,6 +155,9 @@ void draw(const float *m, const unsigned char *p, unsigned size, C3D_Tex *(*text
     }
     Mtx_Multiply(&transform, &cameraMatrix, &model);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, mvp, &transform);
+    C3D_Tex* lastTex=nullptr;
+    u32 lastTint=0;
+    bool configured=false;
     const auto end = p + size;
     while (p < end) {
         auto g = reinterpret_cast<const pc_geometry *>(p);
@@ -174,16 +177,23 @@ void draw(const float *m, const unsigned char *p, unsigned size, C3D_Tex *(*text
             auto color=mp_tint(mat,b->color,rgba);
             auto tex=mat ? entityTexture(mp_material_texture(mat)) : nullptr;
             if (!tex) tex=texture(mp_map_texture(mat,vw_texture(b)));
-            auto env = C3D_GetTexEnv(0);
-            C3D_TexEnvInit(env);
             auto channel = [&](int i) { return light ? color[i] * light[i] / 255 : color[i]; };
-            C3D_TexEnvColor(env, IVec_Pack(channel(0), channel(1), channel(2), color[3]));
-            if (tex) {
-                C3D_TexBind(0, tex);
-                C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT);
-                C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-            } else
-                C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT);
+            u32 tint=IVec_Pack(channel(0), channel(1), channel(2), color[3]);
+            if (!configured || tex!=lastTex || tint!=lastTint) {
+                auto env = C3D_GetTexEnv(0);
+                if (!configured || bool(tex)!=bool(lastTex)) {
+                    C3D_TexEnvInit(env);
+                    if (tex) {
+                        C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT);
+                        C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
+                    } else C3D_TexEnvSrc(env, C3D_Both, GPU_CONSTANT);
+                }
+                C3D_TexEnvColor(env,tint);
+                if (tex && tex!=lastTex) C3D_TexBind(0,tex);
+                lastTex=tex;
+                lastTint=tint;
+                configured=true;
+            }
             C3D_DrawElements(GPU_TRIANGLES, b->count, C3D_UNSIGNED_SHORT, p);
             p += (b->count * 2 + 3) & ~3u;
         }

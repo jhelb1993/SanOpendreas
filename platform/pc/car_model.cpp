@@ -39,6 +39,10 @@ void pc_entity_view(float x,float y,float z,float yaw,float pitch,float halfHeig
     pc_visibility::camera.begin(x,y,z,yaw,pitch,halfHeight,aspect,farDistance,lowEnd!=0);
 }
 
+int pc_map_visible(float east,float north,float up,float radius) {
+    return pc_visibility::camera.distanceSquared(east,north,up,radius)>=0;
+}
+
 namespace pc_car {
 namespace {
 struct Part {
@@ -247,6 +251,113 @@ constexpr int doorDegrees(unsigned flags,int hinge) {
 static_assert(doorDegrees(0x10,0)==-54 && doorDegrees(0x20,1)==-72 && doorDegrees(0x40,1)==90);
 static_assert(doorDegrees(2,2)==-90 && doorDegrees(1,5)==90 && doorDegrees(0,3)==72);
 
+// Model-specific dictionaries, loose files and parents take precedence.
+// Only the final vehicle.txd fallback has a common identity across cars.
+struct GenericTextures {
+    struct Entry {
+        GLuint id{};
+        unsigned references{};
+        char name[33]{};
+    } entries[32]{};
+    uint8_t* data{};
+    size_t size{};
+    unsigned readers{};
+
+    // Loading can switch between models before all textures are uploaded.
+    // Keep at most one source dictionary and drop it after the last reader.
+    void open(original_world& world,bool& reader) {
+        if (reader) return;
+        if (!readers && !gamefiles_read_file(&world.files,"models/generic/vehicle.txd",&data,&size)) return;
+        ++readers;
+        reader=true;
+    }
+    void close(bool& reader) {
+        if (!reader) return;
+        reader=false;
+        if (!--readers) {
+            free(data);
+            data=nullptr;
+            size=0;
+        }
+    }
+    GLuint acquire(original_world& world,bool& reader,const char* name,unsigned& shared) {
+        unsigned freeSlot=0;
+        for (unsigned i=0;i<sizeof entries/sizeof entries[0];i++) {
+            auto& e=entries[i];
+            if (!e.id) { freeSlot=i+1; continue; }
+            if (strcasecmp(name,e.name)) continue;
+            ++e.references;
+            shared=i+1;
+            return e.id;
+        }
+        open(world,reader);
+        txd_texture t{};
+        for (size_t i=0;reader && txd_get(data,size,i,&t);i++) {
+            if (strcasecmp(name,t.name)) continue;
+            uint8_t* pixels=nullptr;
+            uint16_t w=0,h=0;
+            if (!txd_decode(&t,0,&pixels,&w,&h)) break;
+            GLuint id=0;
+            glGenTextures(1,&id);
+            if (id) PlateTextures::upload(id,w,h,pixels);
+            free(pixels);
+            // An oversized modded dictionary can still use private handles.
+            if (id && freeSlot) {
+                auto& e=entries[freeSlot-1];
+                e.id=id;
+                e.references=1;
+                memcpy(e.name,t.name,sizeof e.name);
+                shared=freeSlot;
+            }
+            return id;
+        }
+        return 0;
+    }
+    void release(GLuint id,unsigned shared) {
+        if (!id) return;
+        if (shared) {
+            auto& e=entries[shared-1];
+            if (--e.references) return;
+            e={};
+        }
+        glDeleteTextures(1,&id);
+    }
+} genericTextures;
+
+// Only one online vehicle loader advances per tick. Retain its primary
+// TXD across uploads, falling back to the normal parent/loose file lookup.
+struct VehicleDictionary {
+    int owner{};
+    uint8_t* data{};
+    size_t size{};
+    void clear() {
+        mem::free(data);
+        *this={};
+    }
+    void select(original_world& world,int id,const char* name) {
+        if (owner==id) return;
+        clear();
+        owner=id;
+        char file[128];
+        if (snprintf(file,sizeof file,"%s.txd",name)>=int(sizeof file)) return;
+        for (unsigned pack=0;pack<2;pack++) for (size_t i=0;i<world.archive_count[pack];i++) {
+            const auto& e=world.archives[pack][i];
+            if (strcasecmp(e.name,file)) continue;
+            if (!e.size || e.size>512*1024) return;
+            data=static_cast<uint8_t*>(mem::alloc(e.size,mem::TAG_TEXTURE));
+            if (data && gamefiles_read_range(&world.files,pack,uint32_t(e.offset),
+                                           uint32_t(e.offset>>32),e.size,data)) size=e.size;
+            return;
+        }
+    }
+    bool decode(const char* name,uint8_t** pixels,uint16_t* w,uint16_t* h) const {
+        txd_texture t{};
+        for (unsigned i=0;size && txd_get(data,size,i,&t);i++)
+            if (!strcasecmp(name,t.name)) return txd_decode(&t,0,pixels,w,h);
+        return false;
+    }
+} onlineDictionary;
+
 struct RenderModel {
 GLuint plateText{},plateBack{};
 GLuint remap=0;
@@ -267,11 +378,11 @@ int stage,wheel=-1;
 float wheelScale[2];
 int dummies[4];
 Part* parts=nullptr;
-struct Texture { char name[128]; GLuint id; };
+// DFF material storage lives until unload(), including streamed models.
+struct Texture { const char* name; GLuint id; unsigned shared; };
 Texture textures[48];
 unsigned textureCount,loaded;
-uint8_t* generic;
-size_t genericSize;
+bool genericReader=false;
 
 bool readDefinitions(original_world& world,int id) {
     uint8_t* data=nullptr;
@@ -452,11 +563,13 @@ bool readModel(original_world& world) {
             if (!*name) continue;
             unsigned k=0;
             while (k<textureCount && strcmp(textures[k].name,name)) ++k;
-            if (k==textureCount && k<48) memcpy(textures[textureCount++].name,name,128);
+            if (k==textureCount && k<48) textures[textureCount++].name=name;
         }
     }
-    gamefiles_read_file(&world.files,"models/generic/vehicle.txd",&generic,&genericSize);
-    plates.load(generic,genericSize);
+    if (!plates.letters) {
+        genericTextures.open(world,genericReader);
+        if (genericReader) plates.load(genericTextures.data,genericTextures.size);
+    }
     if (model.bike()) {
         model.wheelbase=1.4f;
         model.rideHeight=.55f;
@@ -501,24 +614,20 @@ bool readModel(original_world& world) {
     return true;
 }
 
-void loadTexture(original_world& world,Texture& t) {
+bool loadTexture(original_world& world,Texture& t,bool online,bool cachedOnly=false) {
     uint8_t* pixels=nullptr;
     uint16_t w=0,h=0;
-    if (!original_world_load_texture(&world,model.ide.txd,t.name,&pixels,&w,&h)) {
-        txd_texture entry{};
-        for (size_t i=0;generic && txd_get(generic,genericSize,i,&entry);i++)
-            if (!strcasecmp(entry.name,t.name)) {
-                txd_decode(&entry,0,&pixels,&w,&h);
-                break;
-            }
+    bool cached=online && onlineDictionary.decode(t.name,&pixels,&w,&h);
+    if (cachedOnly && !cached) return false;
+    if (!cached && !original_world_load_texture(&world,model.ide.txd,t.name,&pixels,&w,&h)) {
+        t.id=genericTextures.acquire(world,genericReader,t.name,t.shared);
+        return true;
     }
-    if (!pixels) return;
+    if (!pixels) return true;
     glGenTextures(1,&t.id);
-    glBindTexture(GL_TEXTURE_2D,t.id);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    if (t.id) PlateTextures::upload(t.id,w,h,pixels);
     free(pixels);
+    return true;
 }
 
 void geometry(const dff_geometry& g,const unsigned char* light,bool glass,[[maybe_unused]] bool extra=false) {
@@ -678,10 +787,22 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
     return true;
 }
 
-int load(original_world& world,int id) {
+int load(original_world& world,int id,bool online=false) {
     if (stage==0) { if (!readDefinitions(world,id)) return -1; ++stage; return 0; }
     if (stage==1) { if (!readModel(world)) return -1; ++stage; return 0; }
-    if (loaded<textureCount) { loadTexture(world,textures[loaded++]); return 0; }
+    if (loaded<textureCount) {
+        if (online) onlineDictionary.select(world,id,model.ide.txd);
+        loadTexture(world,textures[loaded++],online);
+        if (!online) return 0;
+        // Never perform a second archive read or fallback lookup in this tick.
+        if (loaded<textureCount && onlineDictionary.size && onlineDictionary.size<=128*1024 &&
+            loadTexture(world,textures[loaded],true,true)) ++loaded;
+        if (loaded<textureCount) return 0;
+        onlineDictionary.clear();
+#ifdef __3DS__
+        return 0;
+#endif
+    }
 #ifdef __3DS__
     if (!compiled && mesh.geometry_count) {
         indexed=static_cast<ctr::IndexedMesh*>(mem::alloc(sizeof(*indexed)*mesh.geometry_count,mem::TAG_WORLD));
@@ -693,7 +814,7 @@ int load(original_world& world,int id) {
         return 0;
     }
 #endif
-    free(generic); generic=nullptr;
+    genericTextures.close(genericReader);
     return 1;
 }
 
@@ -1333,8 +1454,8 @@ void unload() {
 #endif
     lodAtomic=-1; drawRadius=4.f;
     mem::free(parts); parts=nullptr;
-    free(generic); generic=nullptr; genericSize=0;
-    for (auto& t:textures) { if (t.id) glDeleteTextures(1,&t.id); t={}; }
+    genericTextures.close(genericReader);
+    for (auto& t:textures) { genericTextures.release(t.id,t.shared); t={}; }
     dff_free_model(&mesh);
     remap=0; memset(exhaust,0,sizeof exhaust);
     mesh={}; model={}; road=false; stage=loaded=textureCount=0; wheel=-1;
@@ -1342,6 +1463,7 @@ void unload() {
 } assets[pc_police::End];
 int unitState[pc_police::End-pc_police::Bike];
 int requests[Capacity],states[Capacity];
+uint8_t modelSlots[212],idle[Capacity];
 int loading;
 bool surfacesLoaded;
 struct Surface { float dry,wet; int skid,group; };
@@ -1438,44 +1560,67 @@ const Model& modelFor(int type) {
     return (assets[type].road || assets[type].model.specialized()) ? assets[type].model : assets[0].model;
 }
 
-// Stream one loader stage at a time and share each model between all
-// vehicles using it. The resident traffic models keep their stable IDs.
+// Keep at most two completed models warm across brief stream-outs.
+// A live request can reclaim either slot immediately, even before expiry.
+static void evictOnline(int j) {
+    for (auto& p:pieces) if (p.source.type==ModelCount+j) p={};
+    if (onlineDictionary.owner==requests[j]) onlineDictionary.clear();
+    modelSlots[requests[j]-400]=0;
+    assets[ModelCount+j].unload();
+    requests[j]=states[j]=idle[j]=0;
+}
 void clearOnlineModels() {
-    for (int i=0;i<Capacity;i++) {
-        if (requests[i]) assets[ModelCount+i].unload();
-        requests[i]=states[i]=0;
-    }
+    for (int j=0;j<Capacity;j++) if (requests[j]) evictOnline(j);
+    onlineDictionary.clear();
     for (auto& p:pieces) if (p.source.type>=ModelCount) p={};
+}
+VehicleTextureStats vehicleTextureStats() {
+    VehicleTextureStats result{};
+    result.readers=genericTextures.readers;
+    for (const auto& e:genericTextures.entries) if (e.id) {
+        ++result.unique;
+        result.references+=e.references;
+    }
+    return result;
 }
 int onlineType(int id) {
     for (int j=0;j<ModelCount;j++) if (assets[j].model.ide.id==id) return j;
-    for (int j=0;j<Capacity;j++) if (requests[j]==id && states[j]>0) return ModelCount+j;
-    return 0;
+    int j=id>=400 && id<=611 ? int(modelSlots[id-400])-1 : -1;
+    return j>=0 && states[j]>0 ? ModelCount+j : 0;
 }
 void streamOnline(original_world& world,const int (&models)[Capacity],int priority) {
-    for (int j=0;j<Capacity;j++) if (requests[j]) {
-        bool referenced=false;
-        for (int id:models) if (id==requests[j]) referenced=true;
-        if (!referenced) {
-            for (auto& p:pieces) if (p.source.type==ModelCount+j) p={};
-            assets[ModelCount+j].unload();
-            requests[j]=states[j]=0;
+    bool wanted[212]{};
+    for (int id:models) if (id>=400 && id<=611) wanted[id-400]=true;
+    int spare=-1,oldest=-1,warm=0;
+    for (int j=0;j<Capacity;j++) {
+        if (requests[j]) {
+            if (wanted[requests[j]-400]) idle[j]=0;
+            else if (states[j]<=0 || ++idle[j]>60 || warm>=2) evictOnline(j);
+            else {
+                ++warm;
+                if (oldest<0 || idle[j]>idle[oldest]) oldest=j;
+            }
         }
+        if (!requests[j]) spare=j;
     }
     for (int k=-1;k<Capacity;k++) {
         int i=k<0 ? priority : k;
-        if (i<0 || !models[i]) continue;
+        if (i<0 || i>=Capacity) continue;
         int id=models[i];
-        if (assets[onlineType(id)].model.ide.id==id) continue;
-        int slot=-1;
-        for (int j=0;j<Capacity;j++) {
-            if (requests[j]==id) { slot=j; break; }
-            if (!requests[j]) slot=j;
+        if (id<400 || id>611 || !wanted[id-400]) continue;
+        wanted[id-400]=false;
+        int slot=int(modelSlots[id-400])-1;
+        if (slot>=0 && states[slot]!=0) continue;
+        if (slot<0) {
+            if (assets[onlineType(id)].model.ide.id==id) continue;
+            slot=spare>=0 ? spare : oldest;
+            if (slot<0) continue;
+            if (requests[slot]) evictOnline(slot);
+            requests[slot]=id;
+            modelSlots[id-400]=uint8_t(slot+1);
         }
-        if (slot<0 || states[slot]<0) continue;
-        requests[slot]=id;
         auto& asset=assets[ModelCount+slot];
-        states[slot]=asset.load(world,id);
+        states[slot]=asset.load(world,id,true);
         if (states[slot]<0) {
             fprintf(stderr,"Unable to load online vehicle model %d\n",id);
             asset.unload();
@@ -1483,7 +1628,6 @@ void streamOnline(original_world& world,const int (&models)[Capacity],int priori
         break;
     }
 }
-
 
 int load(original_world& world) {
     constexpr int ids[ModelCount]={Greenwood,426,401,pc_police::Vehicle};

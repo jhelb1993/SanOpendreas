@@ -56,7 +56,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   culls model spheres before SD reads and loads the tiled data directly
   into Citro3D textures. Mesh and texture caches each have a 6 MiB budget.
   platform/3ds/visibility.h computes the frustum once per frame for the
-  map, cars and pedestrians. Vehicle culling includes seated occupants.
+  map, cars and pedestrians. The side planes track the projection used by
+  normal, zoomed and server-controlled cameras. Within a model, successive
+  batches reuse the PICA texture binding and stage 0 configuration when
+  the resolved texture and tint permit it. Vehicle culling includes seated occupants.
   The player's car always renders. Off-screen pedestrians skip sampling,
   skinning and drawing. Distant actors reuse the last deformed mesh for
   up to two intervening frames, invalidated by a change of actor, motion
@@ -78,6 +81,25 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   skips the peer scan for empty vehicles. Off-screen headlights can still
   illuminate the road. Render decisions never release active slots or
   change the geometry used by collision, bullet tests and SCM queries.
+  Actor parts allocate inverse matrices for the actual DFF bone count.
+  The CPU skinning buffer holds output vertices and pre-scaled float weights.
+  DFF weights originate as floats, so converting the parser's doubles back
+  after scaling by 1/4096 preserves the original runtime multiplier.
+  NPC and network skins size bind data and the idle pose to their rig.
+  They release the source hierarchy, inverse matrices, normals and colors
+  after conversion. Equal texture names within one skin share a GL handle.
+  Different dictionaries and downloaded skins remain isolated.
+  Online skin slots also build an optional reduced index list at load time.
+  Short edges with matching first bone indices can collapse in the bind
+  pose. The list must retain all materials and save at least 10% of triangles.
+  Remote on-foot skins use it beyond the camera LOD range (28 m on 3DS),
+  skipping contact shadows there. CJ parts keep their original topology.
+  All meshes keep the original rig. A stamp on each part permits vertex
+  reuse only when the final bone matrices match byte for byte. Hit and
+  attachment transforms remain per avatar. Desktop and Vita use indexed
+  triangles for online skins, with a bounded fallback for large Vita meshes.
+  Name tags reserve screen rectangles in distance order, with server IDs
+  breaking ties. Chat bubbles keep their own visibility and range checks.
   platform/3ds/metrics.h tracks CPU work and Citro3D drawing time for the
   bottom screen and the separate 3ds-benchmark executable.
 - [Multiplayer](MULTIPLAYER-TODO.md) is opt-in on Linux, Vita and 3DS.
@@ -228,10 +250,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   packet 210 trailer ownership. Desktop uses 64 bits while smaller
   profiles retain 32-bit links and DS retains 16-bit hoist masks.
   Server IDs index one-based slot maps, with zero meaning absent.
+  The shared mp_render_plan filters server placements and pickups by
+  camera range once per draw. It links visible entries in eight-metre
+  bands (248 m and farther share the last band) for near-first stock mesh
+  reads. Rendering retains the original order. The world keeps a quarter
+  of the mesh read budget rounded down, plus unused object reads.
+  Spectator mode also uses the camera for custom model streaming.
   Deferred extends the active pools to 200 players, 700 vehicles and
   1000 objects including accessories. Each queue stores its first 32
   overflow slots inline and allocates further pages of 32 on demand
-  through TAG_WORLD. Empty queues release overflow pages immediately.
+  through TAG_WORLD. On insertion of the 33rd waiting entity, each queue
+  allocates a chained ID index (four bytes per possible deferred slot).
+  Links refer to stable slots independently of FIFO order. Priority swaps
+  rekey the deferred entry, including forced vehicle assignments. Allocation
+  failure preserves linear lookup. Empty queues release pages and indexes.
   Reset also releases them on disconnect. Incoming
   updates can reach queued state while gameplay sees only active handles.
   Stream-out cancels queued entries or promotes the oldest waiting entry
@@ -276,6 +308,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   src/multiplayer/skins.inc maps IDs absent from peds.ide, including
   smokev (149), and optional multiplayer skins. PC_TEST_SKINS checks
   the 311 assigned IDs and fills the desktop pool with distinct models.
+  It then checks that clearing the pool restores the baseline TAG_MODEL
+  allocation, invalidates skin lookups and permits a fresh load.
   The weapon loading job indexes the optional local SAMP/SAMP.img in a
   separate archive so multiplayer names cannot shadow base models.
   IDs 300–302 share the stock police dictionaries. IDs 303–311 use
@@ -877,10 +911,21 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   without a separate authoritative charge counter or wheel-height packet.
 - Vehicle RPCs 164/165 populate the shared vehicle slots. The bridge saves the
   offline car pool and restores it on disconnect. Four traffic models
-  stay resident. The online cache shares one additional DFF per distinct streamed model
-  by model ID and reclaims them after the last reference leaves.
-  Each tick advances one load stage, prioritizing boarding or occupied
-  vehicles, then the spectated vehicle, then distance. Use the original TXD and carcols.dat palette. The Greenwood
+  stay resident. The online cache uses a direct model ID to slot map for
+  IDs 400–611. At most two unreferenced completed models stay warm for
+  60 streaming ticks. New requests reclaim those slots immediately if needed.
+  Prioritize occupied or boarding vehicles, the spectated vehicle, then
+  surf support and towed vehicles. Rank the rest by 3D distance from the
+  player or spectator camera. Only one model advances per tick. A shared
+  buffer holds the current primary TXD up to 512 KiB during texture loading.
+  Dictionaries up to 128 KiB allow a second upload on a cache hit. Missing textures
+  use the normal archive, loose file, parent and generic lookup paths.
+  Each vehicle borrows texture names from its DFF materials until unload.
+  Only the final vehicle.txd fallback shares GPU textures across models.
+  Its 32 slots count references and free each texture on the last release.
+  Extra names use private handles. Concurrent loads share one source
+  dictionary until the last reader finishes or cancels.
+  Use the original TXD and carcols.dat palette. The Greenwood
   is a temporary fallback during loading or missing data. Online bikes,
   boats, planes and helicopters use pc_car::specialStep with class rows
   (!, %, $) from handling.cfg. Bikes probe two contact patches, boats
@@ -1181,6 +1226,25 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   `platform/vita/world_pack.h`). `world.cpp` validates the directory and bins
   placements into 128 m cells. It streams up to six meshes and eight textures
   per frame into a 16 MiB mesh arena and a 1024-slot texture cache.
+  Both handhelds restrict the near-detail pass to cells within 110 m of
+  the camera. A circle-to-cell test skips corners of the search square.
+  Border cells remain unbounded because they also contain outlying anchors.
+  Vita uses 64 KiB of compressed input staging. Larger records inflate
+  directly into their reserved arena range in chunks with an exact output
+  length check. Both handhelds omit the desktop mesh and texture caches.
+  Vita also skips the desktop IPL render list while retaining the original
+  instances for collision, signals and destructible props.
+  Packed mesh IDs and texture slot indices fit in 16 bits. The visible
+  placement list uses zero-based offsets so all 65,536 placements fit.
+  Reset draw flags only for the previous frame's list. Check slot and
+  byte budgets before texture I/O. A cursor tracks the first possible
+  free slot and rewinds on eviction, including when an upload fails.
+  Vita measures each mesh from its local origin during validation. A
+  rounded-up radius occupies the high byte beside the 24-bit arena offset.
+  The value 255 bypasses culling for large models. The free camera uses
+  its own projection. Gameplay uses the shared view after shake and zoom.
+  Consecutive static batches reuse the last texture binding. Server objects
+  and signal draws invalidate that state.
   World textures allocate on demand up to 40 MiB of live RGBA8 texels,
   excluding driver overhead, deferred GPU frees and other render passes.
   Under pressure, at most 12 least recently used textures can be deleted
@@ -1188,7 +1252,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   If no entry qualifies, remaining misses wait until the next frame. RGBA8
   uploads avoid black textures on Vita3K with unsupported Vulkan RGBA4444.
   The PC renderer calls the Vita map callback between environment and
-  dynamic passes. On Vita, characters, vehicles, weapons and custom multiplayer
+  dynamic passes. On Vita, offline characters, vehicles, weapons and custom multiplayer
   meshes use client arrays in batches of at most 512 triangles per material
   (`platform/pc/mesh_draw.h`). This keeps dense meshes out of vitaGL's fixed
   immediate-mode pool. The host test checks 98,307 vertices in one batch sequence.
@@ -1245,7 +1309,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   path pages precomputed collision models through the shared collision cache
   and reads DANM keys for pedestrian animations. The original game directory
   supplies the map index, player model and missing render assets. Switching
-  graphics clears render caches. The collision and animation readers keep
+  graphics clears render caches. Desktop world texture lookup uses 4096
+  hash buckets with one-based slot chains. It compares both dictionary
+  and texture names, including for cached misses. Slots fill sequentially.
+  A full cache evicts the oldest entry outside the current frame and
+  unlinks it before reuse. The Linux environment test checks the chains
+  across quality changes and under a forced 16-slot limit.
+  The original DFF render cache converts vertex axes once at load time.
+  Each material submits indexed triangles in groups of up to 512. Desktop
+  and Vita reject off-screen static instances after LOD resolution and
+  before texture lookup. Fallen props, signals and SA:MP objects bypass
+  this test. The collision and animation readers keep
   their startup data until shutdown. No DS wire format changes are involved.
 - Both PC renderers use the low byte of IPL area fields, following
   `worldplan`. Upper placement flags on beaches and other exterior objects
@@ -1639,6 +1713,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Each model caches the enclosing radius of its collision spheres about
   the model origin. The pair test rejects disjoint bounds before testing
   individual spheres, including long vehicles such as buses.
+  Overlap-only queries return on the first usable contact. Impulse queries
+  still accumulate all contacts. The wheel solver shares chassis axes across
+  a physics step and reuses each fully compressed wheel's effective inverse
+  mass across iterations. It reads updated velocities after every impulse.
   Pair contacts weight the normals and contact points by squared penetration.
   CPhysical::ApplyCollision and ApplyCollisionAlt use mass and turn mass
   to transfer linear and angular momentum at the contact point. The SDL player car uses a 60 Hz adaptation of
@@ -1781,6 +1859,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The ambient driver loop runs at 60 Hz and shares veh::TrafficRoute lane
   offsets, projected heights and bend lookahead with ARM9. Drivers brake for
   cars and the player. Near the player they also probe the collision grid.
+  Pedestrians reject cars outside a conservative 1.5-second travel bound
+  before projecting onto the lane, including when a car reverses. A separate
+  3.39 m radius encloses the rotated pedestrian exclusion box. Traffic light
+  fans reuse one ring of offsets in pole-local coordinates.
   Standard targets eight cars and Low-End five. Traffic spawns 32–125 m
   away and retires beyond 160 m. Missing roads leave the parked car usable.
   Near drivers use a seated civilian rig. Beyond 22 m or without a
@@ -2389,6 +2471,12 @@ IPLs. It caches IDE pointers at startup, selects nearby meshes before distant
 ones, and retains a loaded parent while linked children are pending. Each
 frame allows 16 new mesh reads. The 350 m search radius and 512 mesh and
 2,048 texture slots are PC limits. Actual bytes depend on the original files.
+The desktop renderer bins placements in a 64 by 64 grid of 128 m cells
+using the same parent anchor as the exact distance test. When the camera's
+cell window changes, a temporary bit per placement restores IPL order for
+the nearby list. All three streaming passes and drawing reuse that list.
+Exact distance, area, time, server removals and LOD coverage are evaluated
+each frame, even when the cell window stays fixed.
 The PC renderer applies the time cycle to sky, fog and material lighting
 and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
 

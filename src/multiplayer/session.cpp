@@ -535,13 +535,11 @@ Vehicle* Session::incomingCar(unsigned number) {
     return waitingCars.find(number);
 }
 // Swap the state, not the ID. Runtime caches rebind on server ID changes.
-static void swapCar(Session& g,Vehicle& active,Vehicle& pending) {
-    g.carSlot[active.id]=0;
-    Vehicle old=active;
-    active=pending;
-    pending=old;
+void Session::swapCar(Vehicle& active,Vehicle& pending) {
+    carSlot[active.id]=0;
+    waitingCars.exchange(active,pending);
     active.spawned=active.damageDirty=active.paramsDirty=active.tuningDirty=true;
-    g.carSlot[active.id]=uint8_t(&active-g.cars+1);
+    carSlot[active.id]=uint8_t(&active-cars+1);
 }
 Vehicle* Session::activateVehicle(unsigned number) {
     if (auto* v=vehicle(number)) return v;
@@ -554,7 +552,7 @@ Vehicle* Session::activateVehicle(unsigned number) {
         float d=hypotf(v.pos.x-footPose.x,v.pos.y-footPose.y);
         if (d>best) { best=d; slot=&v; }
     }
-    if (slot) swapCar(*this,*slot,*next);
+    if (slot) swapCar(*slot,*next);
     return slot;
 }
 void Session::prioritize(const Spawn& eye,const Surf& support) {
@@ -610,8 +608,7 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
         return distance(r.to.x,r.to.y,r.to.z);
     },[&](Remote& active,Remote& pending) {
         peerSlot[active.id]=0;
-        Remote old=active;
-        active=pending; pending=old;
+        waitingPeers.exchange(active,pending);
         active.contact=false;
         active.from=active.to;
         peerSlot[active.id]=uint8_t(&active-peers+1);
@@ -621,7 +618,7 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
             (watch.rpc==127 && watch.target==v.id)) return -1.f;
         if (auto* cab=vehicle(riding); cab && cab->trailer==v.id) return -1.f;
         return visibleCar(v) ? distance(v.pos.x,v.pos.y,v.pos.z) : 1e30f;
-    },[&](Vehicle& active,Vehicle& pending) { swapCar(*this,active,pending); });
+    },[&](Vehicle& active,Vehicle& pending) { swapCar(active,pending); });
     if (!scene.waiting.count) return;
     bool parent[Scene::Capacity]{};
     for (auto& o:scene.objects) if (o.id>=0 && o.target==Scene::Object::Parent) {
@@ -654,8 +651,7 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
             if (base>=0) parent[base]=true;
         }
         if (unsigned(active.id)<2000) scene.slots[active.id]=0;
-        Scene::Object old=active;
-        active=pending; pending=old;
+        scene.waiting.exchange(active,pending);
         if (unsigned(active.id)<2000) scene.slots[active.id]=uint16_t(&active-scene.objects+1);
         scene.dirty=true;
     });
@@ -1143,7 +1139,7 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
     if (deferred) {
         if (o.id<0) waiting.erase(slot);
         else if (slot==&candidate) {
-            if (auto* entry=waiting.append()) *entry=o;
+            if (auto* entry=waiting.append(o.id)) *entry=o;
         }
         else *slot=o;
         return true;
@@ -2180,7 +2176,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 carSlot[number]=uint8_t(v-cars+1);
                 break;
             }
-            if (!v) v=waitingCars.append();
+            if (!v) v=waitingCars.append(number);
             if (v) {
                 *v={number,model,pos,int(fminf(65535,fmaxf(0,hp))),now,true,p[22],p[23]};
                 // Stream-in puts doors before panels, the opposite of RPC 106.
@@ -2446,7 +2442,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             peerSlot[who]=uint8_t(r-peers+1);
             break;
         }
-        if (!r) r=waitingPeers.append();
+        if (!r) r=waitingPeers.append(who);
         if (!r) return;
         *r={};
         r->id=int(who);

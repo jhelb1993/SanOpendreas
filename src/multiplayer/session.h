@@ -159,6 +159,7 @@ class Session {
     Deferred<Vehicle,700-entity_limits::Vehicles> waitingCars;
     Remote* incomingPeer(unsigned player);
     Vehicle* incomingCar(unsigned number);
+    void swapCar(Vehicle& active,Vehicle& pending);
     Config config;
     uint32_t sync{}, last{}, started{}, ping{}, sent{}, now{};
     uint16_t port{}, number{}, cookie{};

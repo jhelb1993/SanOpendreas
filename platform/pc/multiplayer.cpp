@@ -231,7 +231,7 @@ static mp::VehicleDamage damageState(const pc_car::Car& c,const mp::Vehicle& v) 
     return d;
 }
 unsigned driverAudioInput;
-void syncCars(float dt) {
+void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
     using namespace pc_car;
     auto& g=game();
     // Online play bypasses trafficStep. Advance cosmetics without running
@@ -262,13 +262,15 @@ void syncCars(float dt) {
     // Only reorder model requests. Gameplay handles and trailer links stay stable.
     int models[Capacity]{},parents[Capacity]{},count=0;
     float distance[Capacity]{};
+    auto* towing=g.vehicle(g.riding);
     for (int i=0;i<Capacity;i++) if (g.visibleCar(g.cars[i])) {
         const auto& v=g.cars[i];
         if (auto* trailer=g.vehicle(v.trailer); trailer && g.visibleCar(*trailer)) parents[trailer-g.cars]=i+1;
         if (!vehicles) continue;
         bool focus=g.watch.rpc==127 && g.watch.target==v.id;
-        float dx=v.pos.x-player::g.x,dy=v.pos.y-player::g.y;
-        float d=v.id==g.riding || v.id==g.boarding ? -2.f : focus ? -1.f : dx*dx+dy*dy;
+        float dx=v.pos.x-eye.x,dy=v.pos.y-eye.y,dz=v.pos.z-eye.z;
+        bool pinned=v.id==support || (towing && v.id==towing->trailer);
+        float d=v.id==g.riding || v.id==g.boarding ? -3.f : focus ? -2.f : pinned ? -1.f : dx*dx+dy*dy+dz*dz;
         int j=count++;
         while (j && distance[j-1]>d) {
             distance[j]=distance[j-1]; models[j]=models[j-1]; --j;
@@ -1145,6 +1147,7 @@ void drawMarkers() {
     glEnable(GL_TEXTURE_2D);
 }
 void drawPeers(const unsigned char* light) {
+    pc_visibility::crowd={};
     drawMarkers();
     if (vehicles) {
         // Resolve seats once per frame instead of scanning all peers for
@@ -2197,6 +2200,34 @@ const mp_placement* mp_placements(int* count) {
         if (p.model<0) place.custom=p.model;
     }
     return online;
+}
+// Keep render order and gameplay slots stable. The linked order is only
+// for mesh reads, with FIFO order inside each eight-metre distance band.
+mp_render_item* mp_render_plan(float x,float y,float z,float range,int* count,int* first) {
+    static mp_render_item plan[sizeof online/sizeof online[0]];
+    int n;
+    auto* source=mp_placements(&n);
+    int heads[32],tails[32];
+    for (int& h:heads) h=-1;
+    *count=0;
+    for (int i=0;i<n;i++) {
+        const auto& p=source[i];
+        float dx=p.matrix[12]-x,dy=p.matrix[13]-y,dz=p.matrix[14]-z;
+        float d2=dx*dx+dy*dy+dz*dz,limit=fminf(range,p.distance);
+        if (!(d2<=limit*limit)) continue;
+        unsigned band=unsigned(fminf(31,sqrtf(d2)*.125f));
+        int slot=(*count)++;
+        plan[slot]={&p,-1,-1};
+        if (heads[band]<0) heads[band]=slot;
+        else plan[tails[band]].next=slot;
+        tails[band]=slot;
+    }
+    *first=-1;
+    for (int i=31;i>=0;i--) if (heads[i]>=0) {
+        plan[tails[i]].next=*first;
+        *first=heads[i];
+    }
+    return plan;
 }
 int mp_removed(int id,float x,float y,float z) {
     return mp_playing() && game().scene.removed(id,x,y,z);
@@ -3358,9 +3389,10 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     if (!base) base=pc_car::surfCar();
     if (base>0 && base<=pc_car::Capacity) pinned.vehicle=carIDs[base-1];
     pinned.object=mp_game::surfObject();
-    g.prioritize(g.spectating ? mp::Spawn{view->x,view->y,view->z} :
-                 mp::Spawn{player::g.x,player::g.y,player::g.z},pinned);
-    syncCars(dt);
+    const auto streamFocus=g.spectating ? mp::Spawn{view->x,view->y,view->z} :
+        mp::Spawn{player::g.x,player::g.y,player::g.z};
+    g.prioritize(streamFocus,pinned);
+    syncCars(dt,streamFocus,pinned.vehicle);
     for (int i=0;i<pc_car::Capacity;++i) {
         const auto& c=pc_car::cars[i];
         if (carIDs[i] && c.exists) vehicleHistory[i].record(carSpawn(c),now);
@@ -3397,7 +3429,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     if (g.downloads.total) {
         int count;
         auto* places=mp_placements(&count);
-        if (mp_game::streamObjects(places,count,player::g.x,player::g.y,player::g.z,view->clock.hour)) {
+        if (mp_game::streamObjects(places,count,streamFocus.x,streamFocus.y,streamFocus.z,view->clock.hour)) {
             g.scene.dirty=true;
             rebuildScene();
         }
@@ -4096,35 +4128,72 @@ static void drawTags(float width,float height,float focal) {
     const auto& v=*activeView;
     float sy=sinf(v.yaw),cy=cosf(v.yaw),sp=sinf(v.pitch),cp=cosf(v.pitch);
     const float eye[]={v.x,v.y,v.z};
-    glDisable(GL_TEXTURE_2D);
-    for (const auto& avatar:avatars) {
+    const auto& vis=game().visibility;
+    struct Candidate { unsigned slot; float u,b,d2; bool tag,bubble; };
+    static Candidate list[mp::Session::MaxRemote];
+    static pc_visibility::TagRect accepted[mp::Session::MaxRemote];
+    unsigned count=0,used=0;
+    auto& stats=pc_visibility::crowd;
+    stats.tags=stats.suppressed=0;
+    for (unsigned i=0;i<mp::Session::MaxRemote;i++) {
+        const auto& avatar=avatars[i];
         const auto& a=avatar.state;
-        if (avatar.slot<0 || a.health<=0) continue;
+        const auto& peer=game().peers[i];
+        if (avatar.slot<0 || a.health<=0 || unsigned(avatar.id)>=1000 || peer.id!=avatar.id) continue;
         float x=a.x-v.x,y=a.y-v.y,z=a.z+2.05f-v.z;
+        float d2=x*x+y*y+z*z;
+        const auto& bubble=peer.bubble;
+        bool tag=vis.tags && !game().scores[avatar.id].hiddenTag && d2<=vis.distance*vis.distance;
+        bool chat=*bubble.text && (bubble.rgba&255) && d2<=bubble.range*bubble.range;
+        if (!tag && !chat) continue;
         float forward=x*sy+y*cy,depth=forward*cp-z*sp;
         if (depth<1) continue;
         float scale=focal/depth;
         float u=width*.5f+scale*(x*cy-y*sy),b=height*.5f-scale*(forward*sp+z*cp);
         if (u<0 || u>width || b<30 || b>height) continue;
+        list[count++]={i,u,b,d2,tag,chat};
+    }
+    // Keep each name attached to its player. Nearer visible players win
+    // overlapping space and a stable server ID breaks equal-distance ties.
+    std::sort(list,list+count,[](const Candidate& a,const Candidate& b) {
+        return a.d2==b.d2 ? avatars[a.slot].id<avatars[b.slot].id : a.d2<b.d2;
+    });
+    glDisable(GL_TEXTURE_2D);
+    for (unsigned i=0;i<count;i++) {
+        const auto& c=list[i];
+        const auto& avatar=avatars[c.slot];
+        const auto& a=avatar.state;
+        const auto& score=game().scores[avatar.id];
+        float u=c.u,b=c.b;
+        char label[40];
+        float half=0;
+        bool tag=c.tag;
+        pc_visibility::TagRect rect{};
+        if (tag) {
+            const char* name=game().nickname(avatar.id);
+            snprintf(label,sizeof label,"%s (%d)",*name ? name : "Player",avatar.id);
+            half=.5f*pc_text_width(label,14);
+            float extent=fmaxf(37,half)+2;
+            rect={u-extent,b-26,u+extent,b+(a.armour ? 16.f : 10.f)};
+            for (unsigned j=0;j<used;j++) if (rect.overlaps(accepted[j])) {
+                tag=false;
+                ++stats.suppressed;
+                break;
+            }
+        }
+        if (!tag && !c.bubble) continue;
         float target[]={a.x,a.y,a.z+1.45f};
         col::Hit hit;
-        const auto& vis=game().visibility;
-        const bool blocked=col::castSegment(eye,target,hit);
-        if (blocked && !vis.throughWalls) continue;
-        if (auto* peer=game().findRemote(avatar.id)) {
-            const auto& bubble=peer->bubble;
-            if (!blocked && *bubble.text && (bubble.rgba&255) && x*x+y*y+z*z<=bubble.range*bubble.range)
-                displayLines(bubble.text,width,u,b-47,14,bubble.rgba>>8);
+        bool blocked=(c.bubble || !vis.throughWalls) && col::castSegment(eye,target,hit);
+        if (c.bubble && !blocked) {
+            const auto& bubble=game().peers[c.slot].bubble;
+            displayLines(bubble.text,width,u,b-47,14,bubble.rgba>>8);
         }
-        if (unsigned(avatar.id)>=1000) continue;
-        const auto& score=game().scores[avatar.id];
-        if (!vis.tags || score.hiddenTag || x*x+y*y+z*z>vis.distance*vis.distance) continue;
-        char label[40];
-        const char* name=game().nickname(avatar.id);
-        snprintf(label,sizeof label,"%s (%d)",*name ? name : "Player",avatar.id);
-        float left=u-.5f*pc_text_width(label,14);
-        pc_menu_text(label,left+1,b-23,14,0);
-        pc_menu_text(label,left,b-24,14,score.rgb);
+        if (!tag || (blocked && !vis.throughWalls)) continue;
+        accepted[used++]=rect;
+        ++stats.tags;
+        pc_menu_text(label,u-half+1,b-23,14,0);
+        pc_menu_text(label,u-half,b-24,14,score.rgb);
         box(u-37,b,74,a.armour ? 14 : 8,0x160e10);
         box(u-35,b+2,70,4,0x551818);
         box(u-35,b+2,.7f*a.health,4,0xd63838);

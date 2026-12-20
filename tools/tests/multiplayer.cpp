@@ -1,9 +1,13 @@
+#include <chrono>
 #include "src/multiplayer/codepage.h"
 #include "src/multiplayer/session.h"
 #include "src/multiplayer/hit.h"
 #include "src/multiplayer/rcon.h"
 #include "platform/pc/server_browser.h"
 #include "build/mp/protocol.h"
+#ifdef MP_LEGACY
+#include "mp_short_rpc.h"
+#endif
 #include <initializer_list>
 #include <cassert>
 #include <cmath>
@@ -208,24 +212,6 @@ void spawnChecks() {
     g.leave();
 #endif
 }
-#ifdef MP_LEGACY
-static auto shortRpc(Session& g) {
-    // Short legacy RPC with a 12-bit compressed size prefix.
-    return [&g](uint8_t rpc,const void* data,unsigned n,uint16_t serial=0) {
-        assert(n<=28);
-        uint8_t frame[36]={0,0,50,uint8_t(28+n*8),20,rpc,uint8_t(0xe0|(n>>1)),uint8_t(n<<7)};
-        frame[0]=uint8_t(serial)>>1;
-        frame[1]=uint8_t(serial<<7)|uint8_t(serial>>9);
-        frame[2]|=uint8_t((serial>>1)&128);
-        auto* src=static_cast<const uint8_t*>(data);
-        for (unsigned i=0;i<n;i++) {
-            frame[7+i]|=src[i]>>4;
-            frame[8+i]=src[i]<<4;
-        }
-        g.datagram(frame,n+8);
-    };
-}
-#endif
 static void outboundChecks() {
 #ifdef MP_LEGACY
     struct Link final : Transport {
@@ -594,6 +580,79 @@ static void reportChecks() {
     assert(!g.serverStats.valid && !g.reportCount);
     puts("Weapon drop ownership, plate changes, crime reports and legacy statistics OK");
 #endif
+}
+#ifdef MP_LEGACY
+static void crowdChecks() {
+    for (int players : {50,100,200}) {
+        Fake io;
+        io.game=true;
+        Session g(io);
+        g.join({},0);
+        g.phase=Phase::Playing;
+        g.id=0;
+        auto send=shortRpc(g);
+        const auto initial=mem::tagBytes(mem::TAG_WORLD);
+        auto setId=[](uint8_t* p,int id) { p[0]=uint8_t(id); p[1]=uint8_t(id>>8); };
+        uint8_t peer[28]{},car[28]={0,0,155,1},crate[40]={0,0,200,4};
+        memset(crate+35,255,4);
+        const int cars=players*7/2,objects=players*5;
+        for (int i=1;i<=players;i++) { setId(peer,i); send(32,peer,sizeof peer); }
+        for (int i=1;i<=cars;i++) { setId(car,i); send(164,car,sizeof car); }
+        for (int i=1;i<=objects;i++) { setId(crate,i); assert(g.scene.rpc(44,crate,sizeof crate,0)); }
+        uint8_t skin[8]{},life[6]{},pos[14]{};
+        constexpr int rounds=200;
+        auto start=std::chrono::steady_clock::now();
+        for (int tick=1;tick<=rounds;tick++) {
+            float value=float(tick);
+            setId(skin+4,tick%2 ? 285 : 311);
+            memcpy(life+2,&value,4);
+            memcpy(pos+2,&value,4);
+            for (int i=1;i<=players;i++) { setId(skin,i); send(153,skin,sizeof skin); }
+            for (int i=1;i<=cars;i++) { setId(life,i); send(147,life,sizeof life); }
+            for (int i=1;i<=objects;i++) { setId(pos,i); assert(g.scene.rpc(45,pos,sizeof pos,tick)); }
+        }
+        double us=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count()/rounds;
+        printf("Crowd %d/%d/%d: %.1f us/update sweep, %zu session bytes, %u extra world bytes\n",
+               players,cars,objects,us,sizeof(g),mem::tagBytes(mem::TAG_WORLD)-initial);
+        for (int i=1;i<=players;i++) {
+            assert(g.findRemote(i) && g.findRemote(i)->to.skin==311);
+            setId(peer,i); send(163,peer,2);
+        }
+        for (int i=1;i<=cars;i++) {
+            assert(g.vehicle(i) && g.vehicle(i)->hp==rounds);
+            setId(car,i); send(165,car,2);
+        }
+        for (int i=1;i<=objects;i++) {
+            int slot=g.scene.findSlot(i);
+            assert(slot>=0 && g.scene.objects[slot].pos[0]==rounds);
+            setId(crate,i); assert(g.scene.rpc(47,crate,2,0));
+        }
+        assert(mem::tagBytes(mem::TAG_WORLD)==initial);
+        g.leave();
+    }
+}
+#endif
+static void deferredChecks() {
+    struct Item { int id=-1; };
+    const auto initial=mem::tagBytes(mem::TAG_WORLD);
+    Deferred<Item,64> queue;
+    // All IDs collide, including synthetic player accessory IDs.
+    for (int i=0;i<64;i++) assert(queue.append(65536+64*i));
+    assert(queue.full() && !queue.find(1) && !queue.append(1));
+    auto* middle=queue.find(65536+64*19);
+    assert(middle && queue.erase(middle) && !queue.find(65536+64*19));
+    assert(queue.append(200)==middle);
+    Item live{201};
+    queue.exchange(live,*middle);
+    assert(live.id==200 && !queue.find(200) && queue.find(201)==middle);
+    assert(!queue.erase(&live));
+    for (int i=0;i<64;i++) if (i!=19)
+        assert(queue.take(live) && live.id==65536+64*i);
+    assert(queue.take(live) && live.id==201 && !queue.take(live));
+    assert(mem::tagBytes(mem::TAG_WORLD)==initial);
+    for (int i=0;i<40;i++) assert(queue.append(i));
+    queue.reset();
+    assert(!queue.find(39) && mem::tagBytes(mem::TAG_WORLD)==initial);
 }
 static void physicsChecks() {
 #ifdef MP_LEGACY
@@ -3173,8 +3232,12 @@ int main(int argc, char **argv) {
     if (argc==3 && !strcmp(argv[1],"--visibility-peer")) return visibilityPeer(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--hud-send")) return hudPeer(argv[2],true);
     if (argc==3 && !strcmp(argv[1],"--hud-watch")) return hudPeer(argv[2],false);
+#ifdef MP_LEGACY
+    if (argc==2 && !strcmp(argv[1],"--crowd")) { crowdChecks(); return 0; }
+#endif
     downloadChecks();
     reportChecks();
+    deferredChecks();
     physicsChecks();
     audioStreamChecks();
     serverHudChecks();

@@ -13,6 +13,7 @@ typedef struct {
     dff_model mesh;
     void *packed;
     unsigned packed_size;
+    float radius;
     unsigned last_used;
     int loaded;
 } pc_model_slot;
@@ -20,20 +21,27 @@ typedef struct {
 typedef struct {
     char txd[128], name[128];
     unsigned id, last_used;
-    int loaded;
+    int8_t loaded;
+    uint16_t next;
 } pc_texture_slot;
 
 typedef struct {
     original_world world;
-    struct pc_placement *placements;
+#if !defined(__vita__) && !defined(__3DS__)
+    struct pc_grid *grid;
+#endif
     void (*draw_map)(const unsigned char light[3]);
     void (*draw_vehicle)(const unsigned char light[3]);
     void (*draw_peds)(const unsigned char light[3]);
     void (*draw_actor)(const unsigned char light[3]);
+#if !defined(__vita__) && !defined(__3DS__)
+    // The handheld renderers own their packed world caches in world.cpp.
     pc_model_slot cache[PC_MODEL_CACHE];
     pc_texture_slot textures[PC_TEXTURE_CACHE];
-    // Hints only. Validate keys on every hit, including after eviction.
-    uint16_t model_hint[2048], texture_hint[4096];
+    // Model hints are zero-based. Texture chains use index + 1, zero ends a chain.
+    uint16_t model_hint[2048], texture_head[4096];
+    unsigned texture_count;
+#endif
     unsigned frame, mesh_reads;
     unsigned model_limit, texture_limit, read_limit;
     float view_range;

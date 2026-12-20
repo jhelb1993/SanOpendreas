@@ -1,3 +1,4 @@
+#include "mem/mem.h"
 #include "platform/pc/entity_view.h"
 #include <algorithm>
 #include "src/multiplayer/codepage.h"
@@ -29,6 +30,9 @@ extern "C" {
 #include "platform/pc/multiplayer.h"
 #include <unistd.h>
 #include <sys/resource.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include "mp_short_rpc.h"
 #include "platform/pc/car.h"
 #include "platform/pc/tyre_effects.h"
 #include "game/skidmarks.h"
@@ -2260,6 +2264,129 @@ static void rulesTest() {
     puts("PC weather, clock, traffic, control, armour and HUD opcodes OK");
 }
 
+static void crowdRender() {
+    // Keep outbound traffic local and independent of the user's server.
+    int sink=socket(AF_INET,SOCK_DGRAM,0);
+    sockaddr_in address{};
+    address.sin_family=AF_INET;
+    address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    socklen_t size=sizeof address;
+    assert(sink>=0 && bind(sink,reinterpret_cast<sockaddr*>(&address),size)==0);
+    assert(getsockname(sink,reinterpret_cast<sockaddr*>(&address),&size)==0);
+    assert(mp::udp().open("127.0.0.1",ntohs(address.sin_port)));
+    mp_open(nullptr);
+    auto& g=const_cast<mp::Session&>(mp_game::radarSession());
+    g.phase=mp::Phase::Playing;
+    g.id=0;
+    const float ground=player::g.z;
+    g.spawn={player::g.x,player::g.y,ground+.9f,0};
+    auto send=shortRpc(g);
+    pc_actions input{};
+    unsigned now=0;
+    if (getenv("PC_TEST_MP_PRIORITY")) {
+        mp_tick(now+=16,&view);
+        const int ids[]={1224,1230,1271,1225,1227,1231,1232,1238};
+        for (int i=0;i<8;i++) {
+            uint8_t item[40]={uint8_t(i+1),0,uint8_t(ids[i]),uint8_t(ids[i]>>8)};
+            float pos[]={g.spawn.x,g.spawn.y+5.f+12.f*(7-i),ground+.5f};
+            memcpy(item+6,pos,sizeof pos);
+            memset(item+35,255,4);
+            assert(g.scene.rpc(44,item,sizeof item,now));
+        }
+        view.read_limit=2;
+        int tick=0;
+        for (;tick<12;tick++) {
+            mp_tick(now+=16,&view);
+            pc_play_move(&view,&input,0,0,0,.016f);
+            pc_world_draw(&view,640,360);
+            glFinish();
+            assert(view.mesh_reads<=view.read_limit);
+            auto& slot=view.cache[view.model_hint[1238]];
+            if (slot.id==1238 && slot.loaded>0) break;
+        }
+        fprintf(stderr,"Nearest object available on frame %d\n",tick+1);
+        assert(tick==0 && glGetError()==GL_NO_ERROR);
+        int count,first;
+        const auto* plan=mp_render_plan(g.spawn.x,g.spawn.z,-g.spawn.y,100,&count,&first);
+        assert(count==8 && first==7 && plan[first].place->model==1238);
+        for (int i=0;i<count;i++) {
+            assert(plan[i].place->model==ids[i] && plan[i].next==i-1);
+            assert(g.scene.findSlot(i+1)==i);
+        }
+        mp_close();
+        close(sink);
+        return;
+    }
+    int previous=0;
+    for (int count : {50,100,200}) {
+        for (int i=previous+1;i<=count;i++) {
+            uint8_t peer[28]={uint8_t(i),0,255,7};
+            float pos[]={g.spawn.x+float((i-1)%12)-5.5f,g.spawn.y+5.f+1.5f*((i-1)/12),g.spawn.z,180};
+            memcpy(peer+7,pos,sizeof pos);
+            send(32,peer,sizeof peer);
+        }
+        for (int i=previous/5+1;i<=count/5;i++) {
+            uint8_t car[28]={uint8_t(i),0,155,1};
+            float pos[]={g.spawn.x+(i%2 ? -9.f : 9.f),g.spawn.y+6.f*(i/2+1),ground+.65f};
+            memcpy(car+6,pos,sizeof pos);
+            float hp=1000;
+            memcpy(car+24,&hp,4);
+            send(164,car,sizeof car);
+        }
+        for (int i=previous*5+1;i<=count*5;i++) {
+            uint8_t crate[40]={uint8_t(i),uint8_t(i>>8),200,4};
+            float pos[]={g.spawn.x+float(i%40)*3-60,g.spawn.y+35.f+3*(i/40),ground+.5f};
+            memcpy(crate+6,pos,sizeof pos);
+            memset(crate+35,255,4);
+            assert(g.scene.rpc(44,crate,sizeof crate,now));
+        }
+        previous=count;
+        uint64_t frames[40]{};
+        for (int n=-20;n<40;n++) {
+            auto start=SDL_GetPerformanceCounter();
+            mp_tick(now+=16,&view);
+            assert(mp_playing());
+            pc_play_move(&view,&input,0,0,0,.016f);
+            pc_world_draw(&view,640,360);
+            pc_hud_draw(&view,640,360,.016f);
+            glFinish();
+            if (n>=0) frames[n]=SDL_GetPerformanceCounter()-start;
+        }
+        int active=0,cars=0,objects=0;
+        for (auto& r:g.peers) active+=r.id>=0;
+        for (auto& v:g.cars) cars+=v.id!=0;
+        for (auto& o:g.scene.objects) objects+=o.id>=0;
+        assert(active==std::min(count,int(mp::Session::MaxRemote)));
+        assert(cars==std::min(count/5,int(mp::Session::MaxCars)));
+        assert(objects==std::min(count*5,int(mp::Scene::Capacity)));
+        assert(pc_visibility::vehicles.full+pc_visibility::vehicles.low>0);
+        auto stats3d=pc_visibility::crowd;
+        fprintf(stderr,"Avatars detailed=%u distant=%u skinned=%u reused=%u tags=%u suppressed=%u\n",
+                stats3d.detailed,stats3d.distant,stats3d.skinned,stats3d.reused,stats3d.tags,stats3d.suppressed);
+        assert(stats3d.tags && stats3d.suppressed && stats3d.detailed && stats3d.reused);
+        readFrame(count==50 ? "crowd50" : count==100 ? "crowd100" : "crowd200");
+        double total=0;
+        for (auto f:frames) total+=f;
+        std::sort(frames,frames+40);
+        rusage stats{};
+        assert(!getrusage(RUSAGE_SELF,&stats));
+        double freq=SDL_GetPerformanceFrequency();
+        fprintf(stderr,"Crowd %d, active %d players, %d cars, %d objects: %.1f FPS, p95 %.2f ms, peak RSS %ld KiB\n",
+                count,active,cars,objects,40*freq/total,frames[37]*1000./freq,stats.ru_maxrss);
+    }
+    // Move the camera back without changing the server's active handles.
+    view.y=player::g.y-33;
+    view.z=player::g.z+38;
+    view.pitch=.70f;
+    pc_world_draw(&view,640,360);
+    auto far=pc_visibility::crowd;
+    fprintf(stderr,"Far avatars=%u triangles saved=%u\n",far.distant,far.saved);
+    assert(far.distant && far.saved && g.findRemote(1));
+    readFrame("crowd-far");
+    mp_close();
+    close(sink);
+}
+
 static void driveTest() {
     int result;
     do result=pc_vehicle_step(&view); while (!result);
@@ -2384,6 +2511,7 @@ static void driveTest() {
         assert(!missing);
         assert(pc_ped::cachedSkin(74)<0);
         pc_ped::clearSkins();
+        const auto resident=mem::tagBytes(mem::TAG_MODEL);
         constexpr unsigned count=1+mp::Session::MaxRemote+mp::Session::MaxActors;
         unsigned ids[count]{},n=0;
         for (unsigned id=1;id<312 && n<count;id++)
@@ -2391,7 +2519,15 @@ static void driveTest() {
         assert(n==count);
         for (unsigned i=0;i<count;i++) pc_ped::requestSkins(view.world,ids,count);
         for (unsigned id:ids) assert(pc_ped::cachedSkin(id)>=pc_ped::Models);
-        fprintf(stderr,"Simultaneous distinct extra skins: %u\n",count);
+        fprintf(stderr,"Simultaneous distinct extra skins: %u, model bytes: %u\n",
+                count,unsigned(mem::tagBytes(mem::TAG_MODEL)-resident));
+        pc_ped::clearSkins();
+        assert(mem::tagBytes(mem::TAG_MODEL)==resident);
+        for (unsigned id:ids) assert(pc_ped::cachedSkin(id)<0);
+        pc_ped::requestSkins(view.world,ids,1);
+        assert(pc_ped::cachedSkin(ids[0])>=pc_ped::Models);
+        pc_peds_close(&view);
+        assert(glGetError()==GL_NO_ERROR);
         return;
     }
     auto car=pc_vehicle_state();
@@ -2465,6 +2601,66 @@ static void driveTest() {
         fprintf(stderr,"Streamed %u/212 vehicle models\n",loaded);
         assert(loaded==212 && pc_car::onlineType(411)==0);
         pc_vehicle_close(&view);
+        const auto closed=pc_car::vehicleTextureStats();
+        assert(!closed.references && !closed.unique && !closed.readers);
+        return;
+    }
+    if (getenv("PC_TEST_MP_PRIORITY")) {
+        using namespace pc_car;
+        int models[Capacity]{};
+        const int fleet[]={411,560,522,451,541,415,429,439};
+        auto loadFleet=[&]() {
+            int ticks=0,first=0;
+            uint64_t elapsed=0,slowest=0;
+            for (int k=0;k<8;k++) models[2*k]=models[2*k+1]=fleet[k];
+            while (true) {
+                bool ready=true;
+                for (int id:fleet) if (!onlineType(id)) ready=false;
+                if (ready) break;
+                auto start=SDL_GetPerformanceCounter();
+                streamOnline(view.world,models,0);
+                auto dt=SDL_GetPerformanceCounter()-start;
+                elapsed+=dt;
+                if (dt>slowest) slowest=dt;
+                ++ticks;
+                if (!first && onlineType(fleet[0])) first=ticks;
+                assert(ticks<500);
+            }
+            double ms=1000./SDL_GetPerformanceFrequency();
+            fprintf(stderr,"Fleet first=%d ready=%d work=%.2f ms max=%.2f ms\n",
+                    first,ticks,elapsed*ms,slowest*ms);
+            return ticks;
+        };
+        clearOnlineModels();
+        const auto baseline=vehicleTextureStats();
+        loadFleet();
+        const auto full=vehicleTextureStats();
+        fprintf(stderr,"Generic vehicle textures: %u references to %u uploads, %u readers\n",
+                full.references,full.unique,full.readers);
+        assert(full.references>full.unique && full.references>baseline.references && !full.readers);
+        for (int n=0;n<4;n++) {
+            models[0]=models[1]=0;
+            for (int j=0;j<8;j++) streamOnline(view.world,models,-1);
+            assert(loadFleet()==0);
+            assert(vehicleTextureStats().references==full.references);
+        }
+        models[0]=models[1]=0;
+        for (int i=0;i<61;i++) streamOnline(view.world,models,-1);
+        assert(!onlineType(411) && onlineType(560));
+        assert(vehicleTextureStats().references<full.references);
+        clearOnlineModels();
+        const auto drained=vehicleTextureStats();
+        assert(drained.unique==baseline.unique && drained.references==baseline.references && !drained.readers);
+        assert(!onlineType(411));
+        while (!pc_peds_step(&view)) {}
+        while (!pc_hud_step(&view)) {}
+        crowdRender();
+        return;
+    }
+    if (getenv("PC_TEST_MP_CROWD")) {
+        while (!pc_peds_step(&view)) {}
+        while (!pc_hud_step(&view)) {}
+        crowdRender();
         return;
     }
     if (getenv("PC_TEST_JOIN")) {
@@ -7349,6 +7545,31 @@ static void driveTest() {
     }
     if (getenv("PC_TEST_TRAFFIC")) {
         using namespace pc_car;
+        // The distance rejection must retain the corners of a rotated car.
+        {
+            const Car saved=cars[0];
+            Car& probe=cars[0];
+            probe.exists=true;
+            probe.occupied=probe.noCollision=false;
+            probe.x=probe.y=0;
+            probe.z=5000; // Isolate the probe from traffic.
+            for (int i=0;i<16;++i) {
+                probe.heading=i*.39269908f;
+                const float si=sinf(probe.heading),co=cosf(probe.heading);
+                for (int sign=-1;sign<=1;sign+=2) {
+                    float x=sign*1.359f*co-3.098f*si,y=sign*1.359f*si+3.098f*co;
+                    separate(x,y,probe.z);
+                    assert(fabsf(x*co+y*si-sign*1.36f)<.00001f);
+                    assert(fabsf(y*co-x*si-3.098f)<.00001f);
+                    const float outsideX=x+sign*.02f*co,outsideY=y+sign*.02f*si;
+                    x=outsideX;
+                    y=outsideY;
+                    separate(x,y,probe.z);
+                    assert(x==outsideX && y==outsideY);
+                }
+            }
+            probe=saved;
+        }
         assert(!pc_vehicle_by_handle(-1).handle && !pc_vehicle_by_handle(Capacity+1).handle);
         step(0,0,180);
         pc_vehicle_status before[Capacity]{};

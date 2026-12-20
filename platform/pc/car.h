@@ -162,6 +162,8 @@ bool paintReady(int model,int job);
 void streamOnline(original_world&,const int (&models)[Capacity],int priority);
 int onlineType(int id);
 void clearOnlineModels();
+struct VehicleTextureStats { unsigned unique,references,readers; };
+VehicleTextureStats vehicleTextureStats();
 bool loadRoads(original_world& world);
 void clearRoads();
 void trafficStep(bool lowEnd);

@@ -29,22 +29,94 @@ struct pc_placement {
     const ide_object *object;
     pc_model_slot *slot;
     float switch_distance;
-    int covered, pending;
+    uint32_t cell_next, nearby_next;
+    uint8_t covered, pending;
 };
+
+#ifndef __vita__
+enum { GridSide = 64 };
+struct pc_grid {
+    struct pc_placement *items;
+    uint32_t cells[GridSide * GridSide], first;
+    int left, right, bottom, top;
+    uint32_t bits[];
+};
+
+static int map_cell(float x) {
+    return (int)fminf(GridSide-1, fmaxf(0, floorf(x/128.f)+GridSide/2));
+}
+
+// Cell links and nearby links are one-based. Restore IPL order so that
+// cache misses, linked LODs and alpha-tested draws keep their priority.
+static uint32_t nearby_list(pc_world_view *view) {
+    struct pc_grid *grid=view->grid;
+    const float range=view->view_range+.01f;
+    const int left=map_cell(view->x-range), right=map_cell(view->x+range);
+    const int bottom=map_cell(view->y-range), top=map_cell(view->y+range);
+    if (grid->left==left && grid->right==right && grid->bottom==bottom && grid->top==top)
+        return grid->first;
+    grid->left=left;
+    grid->right=right;
+    grid->bottom=bottom;
+    grid->top=top;
+    for (int y=bottom;y<=top;++y)
+        for (int x=left;x<=right;++x)
+            for (uint32_t n=grid->cells[y*GridSide+x];n;n=grid->items[n-1].cell_next)
+                grid->bits[(n-1)/32]|=1u<<((n-1)%32);
+    uint32_t *tail=&grid->first;
+    for (size_t w=0;w<(view->world.instance_count+31)/32;++w) {
+        uint32_t bits=grid->bits[w];
+        grid->bits[w]=0;
+        while (bits) {
+            uint32_t i=(uint32_t)(w*32)+__builtin_ctz(bits);
+            *tail=i+1;
+            tail=&grid->items[i].nearby_next;
+            bits&=bits-1;
+        }
+    }
+    *tail=0;
+    return grid->first;
+}
+#endif
 
 int pc_world_open(pc_world_view *view, const char *source) {
     memset(view, 0, sizeof *view);
     if (!original_world_open(&view->world, source)) return 0;
-    view->placements = world_records(view->world.instance_count, sizeof *view->placements);
-    if (!view->placements) { original_world_close(&view->world); return 0; }
+#ifndef __vita__
+    const size_t n=view->world.instance_count;
+    if (n>SIZE_MAX/sizeof(struct pc_placement) || n>UINT32_MAX) {
+        original_world_close(&view->world);
+        return 0;
+    }
+    view->grid=world_records(1,sizeof *view->grid+((n+31)/32)*sizeof(uint32_t));
+    if (!view->grid) { original_world_close(&view->world); return 0; }
+    view->grid->left=-1;
+    view->grid->items = world_records(view->world.instance_count, sizeof *view->grid->items);
+    if (!view->grid->items) {
+        world_release(view->grid);
+        view->grid=NULL;
+        original_world_close(&view->world);
+        return 0;
+    }
     for (size_t i = 0; i < view->world.instance_count; ++i) {
         const ipl_instance *item = view->world.instances + i;
         const ide_object *object = original_world_model(&view->world, item->model);
-        view->placements[i].object = object;
+        view->grid->items[i].object = object;
         if (item->lod < 0 || !object) continue;
-        struct pc_placement *parent = &view->placements[item->lod];
+        struct pc_placement *parent = &view->grid->items[item->lod];
         parent->switch_distance = fmaxf(parent->switch_distance, fmaxf(110.f, object->draw_distance));
     }
+    // A child can be far from its parent. Index by the same anchor used
+    // by the exact range test, after resolving every parent model.
+    for (size_t i=0;i<n;++i) {
+        const ipl_instance *anchor=&view->world.instances[i];
+        if (anchor->lod>=0 && view->grid->items[anchor->lod].object)
+            anchor=&view->world.instances[anchor->lod];
+        uint32_t *head=&view->grid->cells[map_cell(anchor->transform[0])+GridSide*map_cell(anchor->transform[1])];
+        view->grid->items[i].cell_next=*head;
+        *head=(uint32_t)i+1;
+    }
+#endif
     pc_water_open(&view->world.files);
 #ifndef _WIN32
     pc_sky_open(&view->world.files);
@@ -60,25 +132,30 @@ int pc_world_open(pc_world_view *view, const char *source) {
     return 1;
 }
 
-static void trim_cache(pc_world_view *view, unsigned models, unsigned textures) {
-    for (unsigned i = models; i < view->model_limit; ++i) {
+#ifndef __vita__
+static void clear_cache(pc_world_view *view) {
+    for (unsigned i = 0; i < view->model_limit; ++i) {
         if (view->cache[i].loaded > 0) dff_free_model(&view->cache[i].mesh);
         world_release(view->cache[i].packed);
         view->cache[i] = (pc_model_slot){0};
     }
-    for (unsigned i = textures; i < view->texture_limit; ++i) {
+    for (unsigned i = 0; i < view->texture_limit; ++i) {
         if (view->textures[i].loaded > 0) glDeleteTextures(1, &view->textures[i].id);
         view->textures[i] = (pc_texture_slot){0};
     }
     memset(view->model_hint, 0, sizeof view->model_hint);
-    memset(view->texture_hint, 0, sizeof view->texture_hint);
+    memset(view->texture_head, 0, sizeof view->texture_head);
+    view->texture_count = 0;
 }
 
+#endif
+
 void pc_world_set_low_end(pc_world_view *view, int enabled) {
+#ifndef __vita__
     unsigned models = enabled ? 256 : PC_MODEL_CACHE;
     unsigned textures = enabled ? 1024 : PC_TEXTURE_CACHE;
     if (enabled != view->low_end) {
-        trim_cache(view, 0, 0);
+        clear_cache(view);
 #ifndef _WIN32
         // Keep the stream open for already initialized collision records.
         if (enabled && !view->packed) {
@@ -90,33 +167,44 @@ void pc_world_set_low_end(pc_world_view *view, int enabled) {
     }
     view->model_limit = models;
     view->texture_limit = textures;
+#endif
     view->view_range = enabled ? 200.f : PC_VIEW_RANGE;
     view->read_limit = enabled ? 8 : 16;
     view->low_end = enabled;
 }
 
 void pc_world_close(pc_world_view *view) {
-    trim_cache(view, 0, 0);
+#ifndef __vita__
+    clear_cache(view);
+    if (view->grid) world_release(view->grid->items);
+    world_release(view->grid);
+    view->grid=NULL;
+#endif
 #ifndef _WIN32
     pc_sky_close();
     pc_pack_close();
 #endif
     pc_water_close();
-    world_release(view->placements);
-    view->placements = NULL;
     original_world_close(&view->world);
 }
 
-
-
+#ifndef __vita__
+// Vita always draws the converted map via view->draw_map.
 #ifndef _WIN32
-static int valid_mesh(const uint8_t *p, size_t bytes) {
+static int valid_mesh(const uint8_t *p, size_t bytes, float *radius) {
+    float max2=0;
     const uint8_t *end=p+bytes;
     while (p<end) {
         if ((size_t)(end-p)<sizeof(pc_geometry)) return 0;
         const pc_geometry *g=(const pc_geometry *)p;
         p+=sizeof *g;
         if (!g->vertices || g->vertices>(size_t)(end-p)/sizeof(pc_vertex)) return 0;
+        const pc_vertex *vertices=(const pc_vertex *)p;
+        for (unsigned i=0;i<g->vertices;++i) {
+            const float *v=vertices[i].xyz;
+            float d=v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+            if (d>max2) max2=d;
+        }
         p+=g->vertices*sizeof(pc_vertex);
         for (unsigned m=0;m<g->batches;m++) {
             if ((size_t)(end-p)<sizeof(pc_batch)) return 0;
@@ -130,6 +218,7 @@ static int valid_mesh(const uint8_t *p, size_t bytes) {
             p+=span;
         }
     }
+    *radius=sqrtf(max2)+1.f;
     return p==end;
 }
 #endif
@@ -165,7 +254,7 @@ static pc_model_slot *mesh_for(pc_world_view *view, const ide_object *object) {
     if (view->low_end && view->packed) {
         const pc_pack_entry *e=pc_find(pc_key(PC_MESH,object->txd,object->name));
         uint8_t *data=pc_unpack_alloc(e);
-        if (data && valid_mesh(data,e->size)) {
+        if (data && valid_mesh(data,e->size,&oldest->radius)) {
             oldest->packed=data;
             oldest->packed_size=e->size;
             oldest->loaded=1;
@@ -176,32 +265,60 @@ static pc_model_slot *mesh_for(pc_world_view *view, const ide_object *object) {
 #endif
     oldest->loaded = original_world_load_mesh(&view->world, object, &oldest->mesh) ?
                      1 : -1;
+    // The render cache owns this mesh. Convert to GL coordinates once
+    // so each material can index the original vertex and UV arrays.
+    double max2=0;
+    for (unsigned g=0;g<oldest->mesh.geometry_count;++g) {
+        dff_geometry *geo=&oldest->mesh.geometries[g];
+        for (unsigned i=0;geo->vertices && i<geo->vertex_count;++i) {
+            double *v=geo->vertices+3*i;
+            double y=v[1];
+            v[1]=v[2];
+            v[2]=-y;
+            double d=v[0]*v[0]+v[1]*v[1]+v[2]*v[2];
+            if (d>max2) max2=d;
+        }
+    }
+    oldest->radius=(float)sqrt(max2)+1.f;
     return oldest->loaded > 0 ? oldest : NULL;
 }
 
-static unsigned texture_for(pc_world_view *view, const char *txd, const char *name) {
+static unsigned texture_bucket(const char *txd, const char *name) {
     uint32_t key = 2166136261u;
     for (const char *p = txd; *p; ++p) key = (key ^ (uint8_t)*p) * 16777619u;
+    key *= 16777619u; // Separate dictionary and material names.
     for (const char *p = name; *p; ++p) key = (key ^ (uint8_t)*p) * 16777619u;
-    uint16_t *hint = &view->texture_hint[key % 4096];
-    pc_texture_slot *oldest = &view->textures[*hint];
-    if (oldest->loaded && !strcmp(oldest->txd, txd) && !strcmp(oldest->name, name)) {
-        oldest->last_used = view->frame;
-        return oldest->id;
-    }
-    for (unsigned i = 0; i < view->texture_limit; i++) {
-        pc_texture_slot *slot = &view->textures[i];
-        if (!slot->loaded) { oldest = slot; break; }
+    return key % 4096;
+}
+
+static unsigned texture_for(pc_world_view *view, const char *txd, const char *name) {
+    if (strlen(txd) >= sizeof view->textures[0].txd || strlen(name) >= sizeof view->textures[0].name) return 0;
+    uint16_t *head = &view->texture_head[texture_bucket(txd, name)];
+    for (unsigned i = *head; i;) {
+        pc_texture_slot *slot = &view->textures[i - 1];
         if (!strcmp(slot->txd, txd) && !strcmp(slot->name, name)) {
-            *hint = (uint16_t)i;
             slot->last_used = view->frame;
-            return slot->loaded > 0 ? slot->id : 0;
+            return slot->id;
         }
-        if (slot->last_used < oldest->last_used) oldest = slot;
+        i = slot->next;
     }
-    if (oldest->loaded && oldest->last_used == view->frame) return 0;
-    *hint = (uint16_t)(oldest - view->textures);
-    if (oldest->loaded > 0) glDeleteTextures(1, &oldest->id);
+    pc_texture_slot *oldest;
+    if (view->texture_count < view->texture_limit) {
+        oldest = &view->textures[view->texture_count++];
+    } else {
+        if (!view->texture_limit) return 0;
+        oldest = view->textures;
+        for (unsigned i = 1; i < view->texture_limit; ++i)
+            if (view->textures[i].last_used < oldest->last_used) oldest = &view->textures[i];
+        if (oldest->last_used == view->frame) return 0;
+        uint16_t *link = &view->texture_head[texture_bucket(oldest->txd, oldest->name)];
+        while (*link && &view->textures[*link - 1] != oldest)
+            link = &view->textures[*link - 1].next;
+        *link = oldest->next;
+        if (oldest->loaded > 0) glDeleteTextures(1, &oldest->id);
+    }
+    oldest->next = *head;
+    *head = (uint16_t)(oldest - view->textures + 1);
     uint8_t *rgba = NULL;
     uint16_t width = 0, height = 0;
 #ifndef _WIN32
@@ -315,9 +432,16 @@ static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
 
 static void draw_model(pc_world_view *view, const dff_model *model,
                        const ide_object *object, const uint8_t light[3],const mp_placement* online) {
+    uint16_t indices[1536];
+    glEnableClientState(GL_VERTEX_ARRAY);
     for (uint32_t g = 0; g < model->geometry_count; g++) {
         const dff_geometry *geometry = &model->geometries[g];
         if (!geometry->vertices || !geometry->triangles) continue;
+        glVertexPointer(3,GL_DOUBLE,0,geometry->vertices);
+        if (geometry->uvs) {
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(2,GL_DOUBLE,0,geometry->uvs);
+        } else glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         uint32_t groups = geometry->material_count ? geometry->material_count : 1;
         for (uint32_t m = 0; m < groups; m++) {
             unsigned texture = 0;
@@ -341,26 +465,25 @@ static void draw_model(pc_world_view *view, const dff_model *model,
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(GL_TEXTURE_2D, texture);
             } else glDisable(GL_TEXTURE_2D);
-            glBegin(GL_TRIANGLES);
+            unsigned count=0;
             for (uint32_t t = 0; t < geometry->triangle_count; t++) {
                 const uint16_t *triangle = geometry->triangles + t * 4;
                 if (triangle[3] != m ||
                     triangle[0] >= geometry->vertex_count ||
                     triangle[1] >= geometry->vertex_count ||
                     triangle[2] >= geometry->vertex_count) continue;
-                for (unsigned v = 0; v < 3; v++) {
-                    uint16_t index = triangle[v];
-                    const double *pos = geometry->vertices + (size_t)index * 3;
-                    if (texture) {
-                        const double *uv = geometry->uvs + (size_t)index * 2;
-                        glTexCoord2d(uv[0], uv[1]);
-                    }
-                    glVertex3d(pos[0], pos[2], -pos[1]);
+                memcpy(indices+count,triangle,3*sizeof(*indices));
+                count+=3;
+                if (count==sizeof indices/sizeof *indices) {
+                    glDrawElements(GL_TRIANGLES,count,GL_UNSIGNED_SHORT,indices);
+                    count=0;
                 }
             }
-            glEnd();
+            if (count) glDrawElements(GL_TRIANGLES,count,GL_UNSIGNED_SHORT,indices);
         }
     }
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
 }
 
 static void draw_map(pc_world_view *view, const unsigned char light[3]) {
@@ -369,17 +492,25 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
     const int area=pc_current_area();
     glEnable(GL_ALPHA_TEST);
     glAlphaFunc(GL_GREATER, .45f);
-    int count=0;
-    const mp_placement* objects=mp_placements(&count);
-    for (int i=0;i<count;i++) {
-        const mp_placement* p=objects+i;
-        const float* m=p->matrix;
-        float x=m[12]-view->x,y=-m[14]-view->y,z=m[13]-view->z;
-        float range=fminf(view->view_range,p->distance);
-        if (x*x+y*y+z*z>range*range) continue;
-        if (p->custom && mp_draw_custom(p,light,view)) continue;
-        const ide_object *obj=original_world_model(&view->world,p->model);
+    int count,first;
+    mp_render_item* plan=mp_render_plan(view->x,view->z,-view->y,view->view_range,&count,&first);
+    // Leave a quarter of the read budget for streets and buildings.
+    unsigned limit=view->read_limit;
+    view->read_limit-=limit/4;
+    for (int i=first;i>=0;i=plan[i].next) {
+        const mp_placement* p=plan[i].place;
+        if (p->custom) continue;
+        const ide_object* obj=original_world_model(&view->world,p->model);
         pc_model_slot* slot=obj ? mesh_for(view,obj) : NULL;
+        if (slot) plan[i].cache=(int)(slot-view->cache);
+    }
+    for (int i=0;i<count;i++) {
+        const mp_placement* p=plan[i].place;
+        if (!p->custom && plan[i].cache<0) continue;
+        if (p->custom && mp_draw_custom(p,light,view)) continue;
+        const float* m=p->matrix;
+        const ide_object* obj=original_world_model(&view->world,p->model);
+        pc_model_slot* slot=plan[i].cache>=0 ? &view->cache[plan[i].cache] : (obj ? mesh_for(view,obj) : NULL);
         if (!slot) continue;
         glPushMatrix();
         glMultMatrixf(m);
@@ -387,20 +518,28 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
         else draw_model(view,&slot->mesh,obj,light,p);
         glPopMatrix();
     }
+    view->read_limit=limit;
 #endif
 #ifdef _WIN32
     const int area=0;
 #endif
+    struct pc_placement *items=view->grid->items;
+    const uint32_t start=nearby_list(view);
     // Resolve detailed meshes before their parent. Cache entries touched
     // this frame cannot be evicted until the following frame.
-    for (size_t i = 0; i < view->world.instance_count; ++i) {
-        view->placements[i].slot = NULL;
-        view->placements[i].covered = view->placements[i].pending = 0;
+    for (uint32_t n=start;n;n=items[n-1].nearby_next) {
+        const size_t i=n-1;
+        // A missing or nested parent can be outside the current cell window.
+        const int parent=view->world.instances[i].lod;
+        if (parent>=0) items[parent].slot=NULL;
+        items[i].slot = NULL;
+        items[i].covered = items[i].pending = 0;
     }
     for (int pass = 0; pass < 3; ++pass) {
-        for (size_t i = 0; i < view->world.instance_count; ++i) {
+        for (uint32_t n=start;n;n=items[n-1].nearby_next) {
+            const size_t i=n-1;
             const ipl_instance *instance = &view->world.instances[i];
-            struct pc_placement *item = view->placements + i;
+            struct pc_placement *item = items + i;
             const ide_object *object = item->object;
             if (!object || (instance->area!=area && instance->area!=13) || (item->covered && !item->pending)) continue;
             if ((item->switch_distance > 0) != (pass == 2)) continue;
@@ -409,7 +548,7 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
                 (object->on < object->off ? hour < object->on || hour >= object->off :
                                             hour < object->on && hour >= object->off)) continue;
             // Every member of a linked group switches at the same distance.
-            struct pc_placement *parent = instance->lod < 0 ? NULL : &view->placements[instance->lod];
+            struct pc_placement *parent = instance->lod < 0 ? NULL : &items[instance->lod];
             const ipl_instance *anchor = parent && parent->object ? &view->world.instances[instance->lod] : instance;
             const float dx = (float)anchor->transform[0] - view->x;
             const float dy = (float)anchor->transform[1] - view->y;
@@ -432,11 +571,20 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
     }
     glEnable(GL_ALPHA_TEST);
     glAlphaFunc(GL_GREATER, .45f);
-    for (size_t i = 0; i < view->world.instance_count; ++i) {
-        const struct pc_placement *item = view->placements + i;
+    for (uint32_t n=start;n;n=items[n-1].nearby_next) {
+        const size_t i=n-1;
+        const struct pc_placement *item = items + i;
         if (!item->slot) continue;
         const ipl_instance *instance = &view->world.instances[i];
-        if (instance->lod >= 0 && view->placements[instance->lod].slot) continue;
+        if (instance->lod >= 0 && items[instance->lod].slot) continue;
+#ifndef _WIN32
+        float pose[7];
+        int fallen=pc_prop_pose(instance,pose);
+        // Moved props and signal glows can extend past the original mesh.
+        if (!fallen && (instance->model<1283 || instance->model>1352) &&
+            !pc_map_visible(instance->transform[0],instance->transform[1],
+                            instance->transform[2],item->slot->radius)) continue;
+#endif
         GLfloat m[16];
         instance_matrix(instance, m);
         glPushMatrix();
@@ -444,8 +592,6 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
                      (GLfloat)instance->transform[2],
                      (GLfloat)-instance->transform[1]);
 #ifndef _WIN32
-        float pose[7];
-        int fallen=pc_prop_pose(instance,pose);
         if (fallen) {
             glTranslatef(pose[0],pose[2]-pose[6],-pose[1]);
             glRotatef(pose[3],pose[4],0,pose[5]);
@@ -466,6 +612,8 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
     }
     glDisable(GL_ALPHA_TEST);
 }
+
+#endif // !__vita__
 
 void pc_world_draw(pc_world_view *view, int width, int height) {
     if (width < 1 || height < 1) return;
@@ -528,13 +676,15 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     glTranslatef(-view->x, -view->z, view->y);
     view->frame++;
     view->mesh_reads = 0;
-    if (view->draw_map) view->draw_map(env.light);
-    else draw_map(view,env.light);
-    if (!connecting) {
 #ifndef _WIN32
-        pc_entity_view(view->x,view->y,view->z,yaw,pitch,halfHeight,view->aspect,
+    pc_entity_view(view->x,view->y,view->z,yaw,pitch,halfHeight,view->aspect,
                        view->view_range+50.f,view->low_end);
 #endif
+    if (view->draw_map) view->draw_map(env.light);
+#ifndef __vita__
+    else draw_map(view,env.light);
+#endif
+    if (!connecting) {
         if (view->draw_vehicle) view->draw_vehicle(env.light);
         if (view->draw_peds) view->draw_peds(env.light);
         if (view->draw_actor) view->draw_actor(env.light);
