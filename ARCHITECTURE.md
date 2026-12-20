@@ -1188,7 +1188,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   If no entry qualifies, remaining misses wait until the next frame. RGBA8
   uploads avoid black textures on Vita3K with unsupported Vulkan RGBA4444.
   The PC renderer calls the Vita map callback between environment and
-  dynamic passes. IPL indices connect fallen objects and traffic signals to
+  dynamic passes. On Vita, characters, vehicles, weapons and custom multiplayer
+  meshes use client arrays in batches of at most 512 triangles per material
+  (`platform/pc/mesh_draw.h`). This keeps dense meshes out of vitaGL's fixed
+  immediate-mode pool. The host test checks 98,307 vertices in one batch sequence.
+  IPL indices connect fallen objects and traffic signals to
   the simulation. `renderer.cpp` supplies the free camera, pause overlay and
   procedural fallback. Version 3 of world.vw includes the multiplayer model catalog.
 - Top screen = main engine, 3D (`render/`). Bottom screen = sub engine, 2D: either the

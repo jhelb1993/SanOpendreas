@@ -520,7 +520,15 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     for (int i=0;i<count;i++) if (visibleObject(online[i])) {
         vw_place p{};
         p.instance=~0u;
-        if (online[i].custom && mp_draw_custom(&online[i],light,nullptr)) { ++drawn; continue; }
+        if (online[i].custom) {
+            bool handled=mp_draw_custom(&online[i],light,nullptr);
+#ifdef __vita__
+            // Dynamic material batches leave their client arrays disabled.
+            glEnableClientState(GL_VERTEX_ARRAY);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+#endif
+            if (handled) { ++drawn; continue; }
+        }
         p.model=online[i].model;
         if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) continue;
         p.mesh=catalog.mesh[p.model];

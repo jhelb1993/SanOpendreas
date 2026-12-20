@@ -370,20 +370,20 @@ int mp_draw_custom(const mp_placement* p,const unsigned char* light,void* view) 
                 uint8_t rgba[4];
                 auto c=mp_tint(mat,g.materials[j].rgba,rgba);
                 glColor4ub(c[0]*light[0]/255,c[1]*light[1]/255,c[2]*light[2]/255,c[3]);
-                glBegin(GL_TRIANGLES);
+                pc_mesh::Triangles batch((tex || stock) && g.uvs);
                 for (unsigned t=0;t<(far ? lod.count : g.triangle_count);t++) {
                     const auto* tri=g.triangles+4*(far ? lod.kept[t] : t);
                     if (tri[3]!=j) continue;
                     for (int v=0;v<3;v++) {
                         auto pos=g.vertices+3*tri[v];
-                        if ((tex || stock) && g.uvs) glTexCoord2f(g.uvs[2*tri[v]],g.uvs[2*tri[v]+1]);
+                        if ((tex || stock) && g.uvs) batch.uv(g.uvs+2*tri[v]);
                         if (far) {
                             auto& r=lod.representatives[tri[v]];
-                            glVertex3f(r.x,r.z,-r.y);
-                        } else glVertex3f(pos[0],pos[2],-pos[1]);
+                            batch.vertex(r.x,r.z,-r.y);
+                        } else batch.vertex(pos[0],pos[2],-pos[1]);
                     }
                 }
-                glEnd();
+                batch.end();
             }
         }
         glPopMatrix();

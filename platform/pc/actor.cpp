@@ -26,6 +26,7 @@ extern "C" {
 #include "mem/mem.h"
 #include "src/platform/files.h"
 #include <GL/gl.h>
+#include "mesh_draw.h"
 #ifdef __3DS__
 #include "platform/3ds/visibility.h"
 #include "platform/3ds/indexed.h"
@@ -270,23 +271,23 @@ void drawPart(const Part& part,GLuint texture,const anim::Skeleton& skeleton,con
     if (ctr::drawSkinned(part.indexed,g,part.vertices,texture,materials)) return;
 #endif
 	glBindTexture(GL_TEXTURE_2D,texture);
-	glBegin(GL_TRIANGLES);
+	pc_mesh::Triangles batch(true);
 	for (unsigned i=0;i<g.triangle_count;++i) {
 		const auto* tri=g.triangles+4*i;
 		if (tri[0]>=g.vertex_count || tri[1]>=g.vertex_count || tri[2]>=g.vertex_count) continue;
 		if (materials && tri[3]<g.material_count && materials[tri[3]] && texture!=materials[tri[3]]) {
-			glEnd();
+			batch.end();
 			texture=materials[tri[3]];
 			glBindTexture(GL_TEXTURE_2D,texture);
-			glBegin(GL_TRIANGLES);
+			batch=pc_mesh::Triangles(true);
 		}
 		for (int j=0;j<3;++j) {
 			const auto* uv=g.uvs+2*tri[j];
-			glTexCoord2d(uv[0],uv[1]);
-			glVertex3fv(part.vertices+3*tri[j]);
+			batch.uv(uv);
+			batch.vertex(part.vertices+3*tri[j]);
 		}
 	}
-	glEnd();
+	batch.end();
 }
 }
 

@@ -22,6 +22,7 @@ extern "C" {
 #include "tools/portable/txd.h"
 }
 #include <GL/gl.h>
+#include "mesh_draw.h"
 #ifdef __3DS__
 #include "platform/3ds/visibility.h"
 #include "platform/3ds/indexed.h"
@@ -102,12 +103,13 @@ struct SurfaceLight {
         return {.70f+.16f*vertical+.18f*finish.day*fmaxf(0,dot(sun)),
                 .034f+.28f*band*band+.07f*fmaxf(0,reflected)};
     }
-    static void color(Shading shade,const unsigned char* rgb,const unsigned char* light,float alpha,bool pane) {
+    static void color(Shading shade,const unsigned char* rgb,const unsigned char* light,float alpha,bool pane,pc_mesh::Triangles* target=nullptr) {
         auto channel=[&](int i) {
             if (pane) return (.09f+shade.shine*.85f)*finish.sky[i];
             return rgb[i]*light[i]*(shade.diffuse/65025.f)+shade.shine*finish.sky[i];
         };
-        glColor4f(channel(0),channel(1),channel(2),alpha);
+        if (target) target->color(channel(0),channel(1),channel(2),alpha);
+        else glColor4f(channel(0),channel(1),channel(2),alpha);
     }
 };
 // A component is shared by all cars. Only fitted or recently requested parts
@@ -587,25 +589,25 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass,[[mayb
             continue;
         }
 #endif
-        glBegin(GL_TRIANGLES);
+        pc_mesh::Triangles triangles(id!=0,g.normals!=nullptr);
         for (unsigned t=0;t<g.triangle_count;t++) {
             const auto* idx=g.triangles+4*t;
             if (idx[3]!=m || idx[0]>=g.vertex_count || idx[1]>=g.vertex_count || idx[2]>=g.vertex_count) continue;
             for (int j=0;j<3;j++) {
-                if (id) glTexCoord2dv(g.uvs+2*idx[j]);
+                if (id) triangles.uv(g.uvs+2*idx[j]);
                 const auto* v=g.vertices+3*idx[j];
                 if (reflective) {
-                    surface.color(surface.sample(g.normals+3*idx[j]),rgb,light,c[3]/255.f,pane);
+                    surface.color(surface.sample(g.normals+3*idx[j]),rgb,light,c[3]/255.f,pane,&triangles);
                 } else if (g.normals) {
                     const double* n=g.normals+3*idx[j];
                     float shade=.78f+.18f*n[2]-.1f*n[0]+.08f*n[1];
-                    glColor4f(rgb[0]*light[0]*shade/65025.f,rgb[1]*light[1]*shade/65025.f,
+                    triangles.color(rgb[0]*light[0]*shade/65025.f,rgb[1]*light[1]*shade/65025.f,
                               rgb[2]*light[2]*shade/65025.f,c[3]/255.f);
                 }
-                glVertex3dv(v);
+                triangles.vertex(v);
             }
         }
-        glEnd();
+        triangles.end();
     }
 }
 

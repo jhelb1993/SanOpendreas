@@ -2,9 +2,36 @@
 #include "platform/vita/runtime.h"
 #include <SDL2/SDL.h>
 #include <GL/gl.h>
+#define PC_TEST_VITA_BATCH
+#include "platform/pc/mesh_draw.h"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+
+static void checkMeshBatches() {
+    using namespace vita;
+    glViewport(0, 0, Width, Height);
+    glClear(GL_COLOR_BUFFER_BIT);
+    pc_mesh::Triangles batch(true, true);
+    // Cross the old 8 MiB immediate pool limit, ending with one partial batch.
+    for (unsigned i = 0; i <= 32768; ++i) {
+        float x = i == 0 ? -.5f : i == 32768 ? .5f : 2.f;
+        for (int j = -1; j <= 1; ++j) {
+            const double uv[] = {.5 + j * .5, j == 0 ? 1. : 0.};
+            batch.uv(uv);
+            batch.color(i == 0, i != 0, 0, 1);
+            batch.vertex(x + j * .2f, j == 0 ? .2f : -.2f, 0);
+        }
+    }
+    batch.end();
+    unsigned char left[4]{}, right[4]{};
+    glReadPixels(Width / 4, Height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+    glReadPixels(3 * Width / 4, Height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
+    assert(left[0] == 255 && !left[1] && !right[0] && right[1] == 255);
+    assert(!glIsEnabled(GL_VERTEX_ARRAY) && !glIsEnabled(GL_TEXTURE_COORD_ARRAY) &&
+           !glIsEnabled(GL_COLOR_ARRAY) && glGetError() == GL_NO_ERROR);
+    glColor4f(1, 1, 1, 1);
+}
 
 int main(int argc, char **argv) {
     using namespace vita;
@@ -33,6 +60,7 @@ int main(int argc, char **argv) {
         puts(SDL_GetError());
         return 1;
     }
+    checkMeshBatches();
     render(camera, 60);
     static unsigned char pixels[Height][Width][3];
     glReadPixels(0, 0, Width, Height, GL_RGB, GL_UNSIGNED_BYTE, pixels);

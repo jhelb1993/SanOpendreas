@@ -23,6 +23,7 @@
 #include "game/particles.h"
 #include "game/scm_vm.h"
 #include <GL/gl.h>
+#include "mesh_draw.h"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1212,16 +1213,16 @@ static void draw(int i,const dff_geometry* geometry=nullptr,float spin=0) {
         glDisable(GL_TEXTURE_2D);
         glColor4ub(75,75,80,255);
     }
-    glBegin(GL_TRIANGLES);
+    pc_mesh::Triangles batch(textured);
     for (unsigned t=0;t<g.triangle_count;t++) {
         const auto* id=g.triangles+4*t;
         if (id[0]>=g.vertex_count || id[1]>=g.vertex_count || id[2]>=g.vertex_count) continue;
         for (int j=0;j<3;++j) {
-            if (textured) glTexCoord2dv(g.uvs+2*id[j]);
-            glVertex3dv(g.vertices+3*id[j]);
+            if (textured) batch.uv(g.uvs+2*id[j]);
+            batch.vertex(g.vertices+3*id[j]);
         }
     }
-    glEnd();
+    batch.end();
     glEnable(GL_TEXTURE_2D);
 }
 static const Prop* lookupProp(unsigned special) {
