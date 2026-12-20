@@ -1,3 +1,4 @@
+#include "platform/pc/pad_state.h"
 #include "platform/pc/hud.h"
 #include "platform/pc/frontend.h"
 #include <SDL_opengl.h>
@@ -145,7 +146,7 @@ int main(int argc, char **argv) {
             if (elapsed<freq/fpsCap) SDL_Delay((uint32_t)((freq/fpsCap-elapsed)*1000/freq));
         }
         int mx = 0, my = 0, clicked = 0;
-        unsigned front_keys=0;
+        unsigned front_keys=0, taps=0;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) running = 0;
@@ -283,6 +284,10 @@ int main(int argc, char **argv) {
                 if (event.type==SDL_MOUSEWHEEL) pc_weapon_cycle(event.wheel.y);
                 if (event.type==SDL_KEYDOWN && !event.key.repeat) {
                     switch (event.key.keysym.sym) {
+                    case SDLK_y: taps|=PAD_YES; break;
+                    case SDLK_n: taps|=PAD_NO; break;
+                    case SDLK_BACKSPACE: taps|=PAD_BACK; break;
+                    case SDLK_LCTRL: taps|=PAD_ACTION; break;
                     case SDLK_F6: pc_weapon_toggle(); break;
                     case SDLK_q: pc_weapon_cycle(1); break;
                     case SDLK_r: pc_weapon_reload(); break;
@@ -428,7 +433,37 @@ int main(int argc, char **argv) {
         if (dt > .1f) dt = .1f;
         SDL_GameController *active=focused && walking ? pad : NULL;
         uint32_t padButtons=active ? pc_pad_buttons(active,pc_vehicle_state().occupied_handle!=0) : 0;
+        const float x=!!(buttons&SA_INPUT_RIGHT)-!!(buttons&SA_INPUT_LEFT);
+        const float y=!!(buttons&SA_INPUT_DOWN)-!!(buttons&SA_INPUT_UP);
         buttons|=padButtons;
+        unsigned extra=taps;
+        if (keys[SDL_SCANCODE_Y]) extra|=PAD_YES;
+        if (keys[SDL_SCANCODE_N]) extra|=PAD_NO;
+        if (keys[SDL_SCANCODE_BACKSPACE]) extra|=PAD_BACK;
+        if (keys[SDL_SCANCODE_LCTRL]) extra|=PAD_ACTION;
+        if (keys[SDL_SCANCODE_Z]) extra|=PAD_LOOK_LEFT;
+        if (keys[SDL_SCANCODE_X]) extra|=PAD_LOOK_RIGHT;
+        if (keys[SDL_SCANCODE_B] || (SDL_GetMouseState(NULL,NULL)&SDL_BUTTON_MMASK)) extra|=PAD_BEHIND;
+        if (keys[SDL_SCANCODE_KP_4]) extra|=PAD_LEFT;
+        if (keys[SDL_SCANCODE_KP_6]) extra|=PAD_RIGHT;
+        if (active) {
+            if (SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_LEFT)) extra|=PAD_NO;
+            if (SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) extra|=PAD_YES;
+            const int modifier=SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+            const int verticalKey=SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_UP) ||
+                                  SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+            if (modifier && !verticalKey) extra|=PAD_BEHIND;
+            if (!pc_vehicle_state().occupied_handle || modifier) {
+                if (modifier && verticalKey && mp_playing()) buttons&=~(SA_INPUT_NOSE_UP|SA_INPUT_NOSE_DOWN);
+                if (SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_UP)) extra|=PAD_ACTION;
+                if (SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_DOWN)) extra|=PAD_BACK;
+            }
+        }
+        pc_sample_pad(focused ? buttons : 0,focused ? extra : 0,
+            !focused ? 0 : x || !active ? x : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTX),
+            !focused ? 0 : y || !active ? y : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTY),
+            active ? pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTX) : 0,
+            active ? pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTY) : 0);
         float stickTurn=active ? pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTX)*2.3f : 0;
         float stickLook=active ? -pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTY)*1.7f : 0;
         const float mouse_turn = mx * .003f;

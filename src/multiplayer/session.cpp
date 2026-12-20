@@ -134,9 +134,10 @@ void Session::resetGame() {
     manualEngineLights=usePlayerPedAnims=moved=turned=false;
     damageRemainder=0;
     health=100;
+    resetKeys();
     sync=releaseTime=0;
     memset(queued,0,sizeof queued);
-    queuedCount=streamTick=serverName[0]=0;
+    queuedCount=streamTick=streamSupport=serverName[0]=0;
     for (auto& score:scores) score.marked=score.hiddenTag=false;
     for (auto& death:deaths) death={};
     editor={};
@@ -422,6 +423,7 @@ void Session::clickMap(float x,float y,float z) {
     rpc(119,reinterpret_cast<const uint8_t*>(point),sizeof point);
 }
 void Session::spawnPlayer() {
+    resetKeys();
     footPoseValid=footDuck=false;
     findZ=false;
     closeEditor(true);
@@ -495,7 +497,17 @@ void Remote::syncWeapon(unsigned value,uint16_t sequence,uint32_t now) {
 }
 void Remote::footSnapshot(const Spawn& next,const float* velocity,uint32_t now) {
     from=sample(now);
-    const bool snap=!synced || car || now-time>500 ||
+    // A burst of lost packets can exceed 500 ms while a runner is
+    // still on the same path. Verify displacement before bridging it.
+    const unsigned gap=now-time;
+    bool stale=gap>500;
+    if (stale && gap<=750 && synced && !car && health && !surf.vehicle && !surf.object) {
+        const float dt=gap*.001f;
+        const float dx=next.x-to.x-travel[0]*dt,dy=next.y-to.y-travel[1]*dt;
+        stale=travel[0]*velocity[0]+travel[1]*velocity[1]<1 ||
+              dx*dx+dy*dy>1 || fabsf(next.z-to.z-travel[2]*dt)>1;
+    }
+    const bool snap=!synced || car || stale ||
         hypotf(next.x-from.x,next.y-from.y)>8 || fabsf(next.z-from.z)>4;
     if (snap) from=next;
     to=next;
@@ -560,7 +572,55 @@ Vehicle* Session::activateVehicle(unsigned number) {
     if (slot) swapCar(*slot,*next);
     return slot;
 }
+// Camera and editor RPCs can target objects outside the active draw budget.
+// Bring in the requested parent chain before looking up a renderer slot.
+int Session::activateObject(int number) {
+    int chain[32],depth=0;
+    int target=number;
+    while (true) {
+        if (depth==32) return -1;
+        for (int k=0;k<depth;++k) if (chain[k]==target) return -1;
+        chain[depth++]=target;
+        int i=scene.findSlot(target);
+        auto* obj=i>=0 ? &scene.objects[i] : scene.waiting.find(target);
+        if (!obj) return -1;
+        if (obj->target!=Scene::Object::Parent) break;
+        target=obj->parent;
+    }
+    if (!scene.waiting.count) return scene.findSlot(number);
+    bool pinned[Scene::Capacity]{};
+    for (const auto& o:scene.objects) if (o.id>=0 && o.target==Scene::Object::Parent) {
+        int i=scene.findSlot(o.parent);
+        if (i>=0) pinned[i]=true;
+    }
+    for (int k=0;k<depth;++k) {
+        int i=scene.findSlot(chain[k]);
+        if (i>=0) pinned[i]=true;
+    }
+    const auto& eye=footPoseValid ? footPose : spawn;
+    while (depth) {
+        int next=chain[--depth];
+        if (scene.findSlot(next)>=0) continue;
+        int victim=-1;
+        float farthest=-1;
+        for (int i=0;i<Scene::Capacity;++i) {
+            const auto& obj=scene.objects[i];
+            if (pinned[i] || obj.id==preview.object || unsigned(obj.id)==streamSupport ||
+                (editor.mode && editor.slot==i) ||
+                (obj.target==Scene::Object::Player && unsigned(obj.parent)==id)) continue;
+            float x=obj.pos[0]-eye.x,y=obj.pos[1]-eye.y,z=obj.pos[2]-eye.z;
+            float d=x*x+y*y+z*z;
+            if (d>farthest) { farthest=d; victim=i; }
+        }
+        if (victim<0) return -1;
+        scene.exchange(scene.objects[victim],*scene.waiting.find(next));
+        pinned[victim]=true;
+    }
+    return scene.findSlot(number);
+}
+
 void Session::prioritize(const Spawn& eye,const Surf& support) {
+    streamSupport=support.object;
     if (phase!=Phase::Playing || (streamTick && now-streamTick<100)) return;
     streamTick=now;
     auto distance=[&](float x,float y,float z) {
@@ -655,10 +715,7 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
             int base=scene.findSlot(pending.parent);
             if (base>=0) parent[base]=true;
         }
-        if (unsigned(active.id)<2000) scene.slots[active.id]=0;
-        scene.waiting.exchange(active,pending);
-        if (unsigned(active.id)<2000) scene.slots[active.id]=uint16_t(&active-scene.objects+1);
-        scene.dirty=true;
+        scene.exchange(active,pending);
     });
 }
 Remote* Session::findRemote(unsigned player) {
@@ -711,10 +768,26 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
     const unsigned interval=settings.lan ? 15 : settings.footMs>150 ? 150 : settings.footMs;
     const unsigned gap=now-r->time;
     const bool delayed=r->synced && !r->car && gap>2*interval && gap<=500;
+    const bool running=r->synced && !r->car && r->health && (ha>>4) &&
+                       !surf.vehicle && !surf.object &&
+                       r->travel[0]*velocity[0]+r->travel[1]*velocity[1]>1;
     r->footSnapshot(next,velocity,now);
     // Spread the first correction after missing updates over at most one
     // extra interval. A regular snapshot restores negotiated timing.
     r->blendMs=delayed ? (interval>75 ? 150 : 2*interval) : interval;
+    // Packet arrival spacing is noisy. For steady motion, interpolate
+    // over the actual distance at the reported speed, correcting the
+    // residual phase error over several updates instead of a single tick.
+    if (running) {
+        const float dx=next.x-r->from.x,dy=next.y-r->from.y;
+        const float dot=dx*velocity[0]+dy*velocity[1];
+        const float v2=velocity[0]*velocity[0]+velocity[1]*velocity[1];
+        if (dot>0 && dot*dot>.9f*v2*(dx*dx+dy*dy)) {
+            const float ms=1000*dot/v2;
+            const float rate=fminf(2.5f,1+(ms-interval)/fmaxf(125,interval*2));
+            r->blendMs=uint16_t(fminf(150,fmaxf(1,roundf(ms/rate))));
+        }
+    }
     if (surf.vehicle!=r->surf.vehicle || surf.object!=r->surf.object) {
         r->from=next;
         for (auto& axis:r->travel) axis=0;
@@ -896,8 +969,11 @@ bool Session::chat(const char* text) {
 void Scene::reset() {
     waiting.reset();
     memset(slots,0,sizeof slots);
-    for (auto& o:objects) o.id=-1;
-    for (auto& m:materials) m.owner=-1;
+    for (auto& o:objects) o={};
+    ordinary=accessories=0;
+    materials.release();
+    freeMaterial=highWater=materialCount=materialFailures=0;
+    for (int i=0;i<materials.size();++i) materials[i]={};
     zones.reset();
     count=0;
     memset(heads,0,sizeof heads);
@@ -976,17 +1052,62 @@ static bool materialEntry(Bits& b,Scene::Material& m) {
 #endif
     return false;
 }
+void Scene::clearMaterials(Object& o) {
+    for (auto& handle:o.material) if (handle) {
+        auto& entry=materials[handle-1];
+        entry.owner=-1;
+        entry.next=freeMaterial;
+        freeMaterial=handle;
+        handle=0;
+        --materialCount;
+    }
+}
+
+// Reserve before committing a replacement. A truncated RPC or allocation
+// failure must leave the old object's appearance and handles intact.
+bool Scene::reserveMaterials(const Object& old,unsigned needed) {
+    unsigned live=materialCount;
+    for (auto h:old.material) if (h) --live;
+    while (live+needed>unsigned(materials.size())) if (!materials.grow()) {
+        if (!materialFailures++) fprintf(stderr,"Object material allocation failed at %u overrides\n",materialCount);
+        return false;
+    }
+    return true;
+}
+
+void Scene::store(Object& o,Material& m) {
+    auto& handle=o.material[m.index];
+    if (!handle) {
+        if (freeMaterial) {
+            handle=freeMaterial;
+            freeMaterial=materials[handle-1].next;
+        } else handle=++highWater;
+        ++materialCount;
+    }
+    m.owner=o.id;
+    materials[handle-1]=m;
+}
+
+void Scene::exchange(Object& active,Object& pending) {
+    if (unsigned(active.id)<2000) slots[active.id]=0;
+    waiting.exchange(active,pending);
+    if (unsigned(active.id)<2000) slots[active.id]=uint16_t(&active-objects+1);
+    dirty=true;
+}
+
 void Scene::refill(Object& slot) {
     if (waiting.take(slot) && slot.id>0 && slot.id<2000)
         slots[slot.id]=uint16_t(&slot-objects+1);
 }
 void Scene::removeAccessories(int player) {
     for (int i=0;i<10;i++) if (auto* o=waiting.find(65536+10*player+i)) {
-        for (auto& m:materials) if (m.owner==o->id) m.owner=-1;
+        clearMaterials(*o);
+        --accessories;
         waiting.erase(o);
     }
     for (auto& o:objects) if (o.id>=0 && o.bone && o.parent==player) {
-        for (auto& m:materials) if (m.owner==o.id) m.owner=-1;
+        clearMaterials(o);
+        --accessories;
         o.id=-1;
         refill(o);
         dirty=true;
@@ -1032,6 +1153,7 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
         deferred=slot!=nullptr;
     }
     if (!slot && (code==44 || code==113)) {
+        if (code==113 ? accessories>=MaxAccessories : ordinary>=MaxObjects) return true;
         for (auto& o:objects) if (o.id<0) { slot=&o; break; }
         if (!slot && !waiting.full()) { deferred=true; slot=&candidate; }
     }
@@ -1044,18 +1166,9 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
     };
     Object o=*slot;
     o.sample(now);
-    auto clear=[&]() {
-        for (auto& m:materials) if (m.owner==id) m.owner=-1;
-    };
-    auto store=[&](Material& m) {
-        Material* free=nullptr;
-        for (auto& old:materials) {
-            if (old.owner==id && old.index==m.index) { free=&old; break; }
-            if (!free && old.owner<0) free=&old;
-        }
-        m.owner=id;
-        if (free) *free=m;
-    };
+    // Movement and rotation updates do not need to initialise 16 material records.
+    Material pending[16];
+    unsigned entries=0;
     if (code==113) {
         Bits b(p+6,n-6);
         o={};
@@ -1074,20 +1187,20 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
             }
             unsigned colors[]={b.le(4),b.le(4)};
             if (!b.ok) return true;
-            clear();
             for (int i=0;i<2;i++) if (colors[i]) {
-                Material m{};
+                auto& m=pending[entries++];
+                m={};
                 m.index=i;
                 m.value.kind=1;
                 m.value.color=colors[i];
-                store(m);
             }
-        } else clear();
+        }
     } else if (code==84) {
         Bits b(p+2,n-2);
         Material m{};
         if (!materialEntry(b,m)) return true;
-        store(m);
+        if (!o.material[m.index] && !reserveMaterials(Object{},1)) return true;
+        store(o,m);
     } else if (code==75) {
         if (!vector(4,o.offset) || !vector(16,o.rotation,true)) return true;
         o.parent=integer(p+2,2);
@@ -1111,14 +1224,14 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
             o.sync=o.target==Object::Vehicle || p[63];
             at=64;
         }
-        unsigned entries=p[at++];
+        entries=p[at++];
         if (entries>16) return true;
         Bits b(p+at,n-at);
-        Material pending[16]{};
-        for (unsigned i=0;i<entries;i++) if (!materialEntry(b,pending[i])) return true;
-        clear();
-        for (unsigned i=0;i<entries;i++) store(pending[i]);
-    } else if (code==47) { clear(); o.id=-1; }
+        for (unsigned i=0;i<entries;i++) {
+            pending[i]={};
+            if (!materialEntry(b,pending[i])) return true;
+        }
+    } else if (code==47) { o.id=-1; }
     else if (code==45) {
         if (!vector(2,o.pos)) return true;
         o.duration=0;
@@ -1141,12 +1254,24 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
         o.duration=fmaxf(1,1000*sqrtf(length)/speed);
         o.sample(now);
     }
-    if (code==44) o.generation=++generation;
+    if (code==44 || code==113 || code==47) {
+        const bool existed=slot->id>=0;
+        if (entries && !reserveMaterials(*slot,entries)) return true;
+        if (slot==&candidate) {
+            if (o.id<0) return true;
+            slot=waiting.append(o.id);
+            if (!slot) return true;
+        }
+        auto& total=code==113 ? accessories : ordinary;
+        if (existed) { clearMaterials(*slot); --total; }
+        if (o.id>=0) {
+            ++total;
+            o.generation=++generation;
+            for (unsigned i=0;i<entries;++i) store(o,pending[i]);
+        } else o={};
+    }
     if (deferred) {
         if (o.id<0) waiting.erase(slot);
-        else if (slot==&candidate) {
-            if (auto* entry=waiting.append(o.id)) *entry=o;
-        }
         else *slot=o;
         return true;
     }
@@ -1732,8 +1857,11 @@ void Session::sendAccessory(unsigned response,unsigned index,int model,int bone,
     b.le(4,response); b.le(4,index); b.le(4,model); b.le(4,bone);
     writeVector(b,pos); writeVector(b,rot); writeVector(b,scale);
     unsigned colors[2]{};
-    for (const auto& m:scene.materials)
-        if (m.owner==int(65536+10*id+index) && unsigned(m.index)<2) colors[m.index]=m.value.color;
+    const int slot=scene.findSlot(65536+10*id+index);
+    if (slot>=0) for (int i=0;i<2;++i) {
+        auto h=scene.objects[slot].material[i];
+        if (h) colors[i]=scene.materials[h-1].value.color;
+    }
     for (unsigned c:colors) b.le(4,(c&0xff00ff00)|((c&255)<<16)|((c>>16)&255));
     rpc(116,data,sizeof data);
 }
@@ -1742,6 +1870,8 @@ void Session::closeEditor(bool restore) {
     if (restore && editor.mode!=27 && editor.slot>=0) {
         auto& o=scene.objects[editor.slot];
         if (o.id==editor.original.id) {
+            // Material RPCs received during editing survive a transform rollback.
+            memcpy(editor.original.material,o.material,sizeof o.material);
             o=editor.original;
             o.sample(now);
             scene.dirty=true;
@@ -1883,16 +2013,15 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         if (!b.ok || (code==116 && number>=10)) return;
         int object=code==116 ? int(65536+10*id+number) : int(number);
         closeEditor(true);
-        for (int i=0;i<Scene::Capacity;i++) {
+        int i=activateObject(object);
+        if (i>=0) {
             auto& o=scene.objects[i];
-            if (o.id!=object) continue;
             o.sample(now);
             editor.mode=code;
             editor.local=local;
             editor.slot=i;
             editor.original=o;
             o.duration=0;
-            break;
         }
         return;
     }
@@ -1938,6 +2067,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if (code==156 && n>=1 && world.interior!=p[0]) {
         world.interior=p[0];
+        streamTick=0;
         rpc(118,&world.interior,1);
         return;
     }
@@ -1990,12 +2120,11 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if ((staged || phase==Phase::Playing) && code==81 && n>=2) {
         int object=integer(p,2);
-        for (const auto& o:scene.objects) if (o.id==object) {
+        if (activateObject(object)>=0) {
             scene.dirty=true;
             preview.object=object;
             preview.positionTrack={};
             watch={};
-            break;
         }
         return;
     }
@@ -2105,7 +2234,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     const auto priorGeneration=scene.generation;
     if (scene.rpc(code,p,n,now,config.dl ? &downloads : nullptr)) {
-        if (n>=2 && (code==47 || priorGeneration!=scene.generation)) {
+        if (n>=2 && (code==47 || (code==44 && priorGeneration!=scene.generation))) {
             unsigned object=integer(p,2);
             if (object) for (auto& peer:peers)
                 if (peer.surf.object==object) peer.surf={};
@@ -2680,6 +2809,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         spawn.x = x;
         spawn.y = y;
         spawn.z = z;
+        streamTick=0;
         findZ=code==13;
         findStarted=now;
         riding=seat=boarding=boardSeat=0;
@@ -2816,7 +2946,7 @@ void Session::handle(const uint8_t *p, unsigned n,int serial) {
                 message(response, 336);
                 return;
             }
-        return fail("UNKNOWN PROTOCOL");
+        return fail("UNSUPPORTED SERVER AUTH");
     case 34: {
         if (phase != Phase::Authenticating || n != 13)
             return;
@@ -3117,15 +3247,26 @@ void Vehicle::driverSnapshot(unsigned driver,const Spawn& next,const float* spee
         dx*dx+dy*dy<=64 && fabsf(next.z-pos.z)<=4) {
         const float current=hypotf(speed[0],speed[1]);
         const float previous=hypotf(velocity[0],velocity[1]);
-        const float change=(current-previous)*1000.f/gap;
+        // The receive gap includes jitter. For a car rolling along the
+        // measured chord, estimate elapsed time from mean velocity.
+        float elapsed=gap;
+        const float vx=speed[0]+velocity[0],vy=speed[1]+velocity[1];
+        const float dot=dx*vx+dy*vy,v2=vx*vx+vy*vy;
+        if (current>5 && previous>5 && dot>0 && dot*dot>.98f*v2*(dx*dx+dy*dy) &&
+            speed[0]*velocity[0]+speed[1]*velocity[1]>.95f*current*previous) {
+            const float ms=2000*dot/v2;
+            if (ms>=30 && ms<=200 && fabsf(ms-gap)<=80 && fabsf(yaw)<=ms*.25f)
+                elapsed=ms;
+        }
+        const float change=(current-previous)*1000.f/elapsed;
         // Reject impacts and reversals. Short gaps amplify arrival jitter.
-        if (gap>=30 && current>.1f && change>=-16 && change<=10 &&
+        if (elapsed>=30 && current>.1f && change>=-16 && change<=10 &&
             speed[0]*velocity[0]+speed[1]*velocity[1]>.85f*current*previous)
             acceleration=change;
         if (current>1) {
-            turnRate=yaw*1000.f/gap;
-            angular[0]=(next.pitch-pos.pitch)*1000.f/gap;
-            angular[1]=remainderf(next.roll-pos.roll,6.2831853f)*1000.f/gap;
+            turnRate=yaw*1000.f/elapsed;
+            angular[0]=(next.pitch-pos.pitch)*1000.f/elapsed;
+            angular[1]=remainderf(next.roll-pos.roll,6.2831853f)*1000.f/elapsed;
             if (fabsf(angular[0])>5 || fabsf(angular[1])>5) angular[0]=angular[1]=0;
             angular[2]=turnRate*.01745329252f;
             HitFrame::worldRates(next,angular);
@@ -3336,6 +3477,30 @@ void Session::reportDamage(const VehicleDamage& damage) {
     v->damage=damage;
     rpc(106,bytes,sizeof bytes);
 }
+void Session::sampleKeys(KeySample keys) {
+    if (riding!=keyVehicle || seat!=keySeat) resetKeys();
+    keyVehicle=riding;
+    keySeat=seat;
+    sampled=true;
+    auto direction=[](int v) { return (v>0)-(v<0); };
+    if (heldKeys.buttons!=keys.buttons || heldKeys.extra!=keys.extra ||
+        direction(heldKeys.x)!=direction(keys.x) || direction(heldKeys.y)!=direction(keys.y)) {
+        // On overload favour current controls over replaying stale actions.
+        if (edgeCount==8) edgeCount=0;
+        edges[edgeCount++]=keys;
+    } else if (edgeCount) edges[edgeCount-1]=keys;
+    heldKeys=keys;
+}
+
+KeySample Session::takeKeys() {
+    if (riding!=keyVehicle || seat!=keySeat) resetKeys();
+    if (!edgeCount) return heldKeys;
+    KeySample first=edges[0];
+    --edgeCount;
+    memmove(edges,edges+1,edgeCount*sizeof(*edges));
+    return first;
+}
+
 void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,int keys) {
     auto* v=vehicle(riding);
     if (!v || phase!=Phase::Playing || !inWorld(pos.x,pos.y,pos.z)) return;
@@ -3357,15 +3522,22 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
     // Keep the on-foot selection intact while slot 4 is in use.
     const bool cuffed=seat && action.special==24;
     const int weapon=!cuffed && (sight || trigger) ? gear.at(4) : 0;
-    // Nitro shares the fire key. Only a real shot sets it during aim.
-    if (cuffed || weapon) keys&=~4;
+    const auto pad=takeKeys();
+    if (sampled) {
+        steering=pad.x;
+        keys=pad.buttons | (keys&(64|256)) | (weapon ? 0 : keys&4);
+    }
+    const unsigned packed=weapon | (pad.extra<<6);
+    // With raw controls, distinguish held fire from simulated nitro.
+    // Scripted clients without a pad still signal shots via trigger.
+    if (cuffed || (weapon && !sampled)) keys&=~4;
     if (weapon && trigger) keys|=4;
     trigger=false;
     if (seat) {
-        b.le(1,seat | (weapon ? 64 : 0) | (cuffed ? 128 : 0)); b.le(1,weapon);
+        b.le(1,seat | (weapon ? 64 : 0) | (cuffed ? 128 : 0)); b.le(1,packed);
         b.le(1,health); b.le(1,armour);
     }
-    b.le(2,steering); b.le(2,0); b.le(2,keys);
+    b.le(2,steering); b.le(2,pad.y); b.le(2,keys);
     if (!seat) writeRotation(b,pos);
     auto put=[&](float x) { uint32_t word; memcpy(&word,&x,4); b.le(4,word); };
     Spawn at=pos;
@@ -3374,7 +3546,7 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
     if (!seat) {
         for (int i=0;i<3;i++) put(velocity[i]/50);
         put(float(hp));
-        b.le(1,health); b.le(1,armour); b.le(1,weapon);
+        b.le(1,health); b.le(1,armour); b.le(1,packed);
         if (v->model==537 || v->model==538 || v->model==449) {
             float h=pos.angle*.01745329252f;
             float speed=(velocity[1]*cosf(h)-velocity[0]*sinf(h))/50;
@@ -3659,8 +3831,18 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     if (!r || !amount || (r->shotSeen && uint16_t(serial-r->lastBullet-1)>=32767)) return;
     float x=real(p+6),y=real(p+10),z=real(p+14);
     float tx=real(p+18),ty=real(p+22),tz=real(p+26);
-    if (!inWorld(x,y,z) || !inWorld(tx,ty,tz) || hypotf(x-r->to.x,y-r->to.y)>12 ||
-        fabsf(z-r->to.z)>12 || hypotf(x-tx,y-ty)>350 || fabsf(tz-z)>350) return;
+    if (!inWorld(x,y,z) || !inWorld(tx,ty,tz) || hypotf(x-tx,y-ty)>350 || fabsf(tz-z)>350) return;
+    if (hypotf(x-r->to.x,y-r->to.y)>12 || fabsf(z-r->to.z)>12) {
+        // Passenger packets can go missing while driver sync continues.
+        // Require a recent occupied seat and a newer, live driver position
+        // close to the muzzle. Never move the ray or the victim.
+        const auto* cab=r->seat && r->car ? vehicle(r->car) : nullptr;
+        if (!cab || !r->health || !r->aiming || r->cuffed || !cab->hp || cab->correction ||
+            (weapon!=28 && weapon!=29 && weapon!=32) ||
+            cab->loose || cab->driverId==65535 || now-r->time>500 ||
+            now-cab->updated>150 || now-cab->updated>=now-r->time ||
+            hypotf(x-cab->pos.x,y-cab->pos.y)>4 || fabsf(z-cab->pos.z)>3) return;
+    }
     const float start[]={x,y,z},reported[]={tx,ty,tz};
     float offset[]={real(p+30),real(p+34),real(p+38)};
     for (float v:offset) if (!std::isfinite(v)) return;
@@ -3816,6 +3998,14 @@ void Session::onFoot(float x, float y, float z, float angle, float speed,unsigne
     if (gait==GaitKey::Sprint) packet[5]|=8;
     if (animation==1197 || animation==1198) packet[5]|=32;
     if (gait==GaitKey::Walk || animation==1216) packet[6]|=4;
+    const auto pad=takeKeys();
+    if (sampled) {
+        memcpy(packet+1,&pad.x,2);
+        memcpy(packet+3,&pad.y,2);
+        memcpy(packet+5,&pad.buttons,2);
+        if (trigger || repeatWeapon) packet[5]|=4;
+        packet[37]|=pad.extra<<6;
+    }
     trigger=false;
     packet[35] = health;
     packet[36] = armour;

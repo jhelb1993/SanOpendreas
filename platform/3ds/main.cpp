@@ -189,6 +189,15 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
             printf("\n  Audio device unavailable\n");
         return;
     }
+    if (mp_playing() && !mp_modal()) {
+        printf("  SELECT  Chat        START  Disconnect"
+               "\x1b[5;1H\x1b[36;1m   YES       NO       BACK     ACTION"
+               "\x1b[10;1H----------------------------------------"
+               "\x1b[15;1H   LEFT     BEHIND    RIGHT    CROUCH"
+               "\x1b[20;1H----------------------------------------"
+               "\x1b[25;1H   <         ^         v         >\x1b[0m");
+        return;
+    }
     if (mp_visible()) {
         printf("  MULTIPLAYER\n\n  D-Pad          Navigate / edit\n  A              Confirm\n  B           "
                "   Back\n  Y              Delete\n");
@@ -211,7 +220,6 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
         }
         printf("  D-Pad          Look\n");
     }
-    if (mp_playing()) printf("  SELECT         Chat\n  START          Disconnect\n");
     if (ready && !mp_playing() && !mp_visible())
         printf("  Touch          Switch camera\n");
     if (ready && !mp_playing())

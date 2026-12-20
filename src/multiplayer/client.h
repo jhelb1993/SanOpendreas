@@ -35,6 +35,10 @@ class Client {
     unsigned tries = 0;
     uint8_t packet[11]{};
     Info server;
+    char version[32]{};
+    bool rulesRequested{},rulesPending{};
+    uint32_t rulesSent{};
+    bool decodeRules(const uint8_t*,unsigned);
     State listState=State::Offline;
     uint32_t listSent=0;
     unsigned listTries=0;
@@ -47,6 +51,8 @@ class Client {
     struct Player { char name[25]{}; int32_t score{}; };
     Player players[100]{};
     unsigned count=0;
+    void requestVersion(uint32_t now);
+    const char* serverVersion() const { return version; }
     void requestPlayers(uint32_t now);
     State playerStatus() const { return listState; }
     static bool decodeInfo(const uint8_t* data,unsigned size,Info& result);

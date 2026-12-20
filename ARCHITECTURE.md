@@ -104,7 +104,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   bottom screen and the separate 3ds-benchmark executable.
 - [Multiplayer](MULTIPLAYER-TODO.md) is opt-in on Linux, Vita and 3DS.
   `src/multiplayer/client.cpp` validates settings and parses public UDP info
-  replies. A connected datagram socket in `platform/{pc,vita}/udp.cpp`
+  replies. The editor requests the optional version rule once per selected
+  endpoint after the info reply. A missing rules reply times out independently
+  after 1500 ms. Server-reported version strings are display-only. The editor
+  and Config validation use the default PlayerPool alphabet in nickname.h.
+  A connected datagram socket in `platform/{pc,vita}/udp.cpp`
   selects the peer. `platform/pc/multiplayer.cpp` handles shared editing,
   persistence and drawing through the HUD. F4 on Linux and Start then
   Triangle on Vita pause gameplay. The Internet tab in DirectoryPanel
@@ -137,7 +141,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   0B3A the InitGame hostname at bit 395, using 16-byte SCM text labels.
   `src/multiplayer/session.cpp`
   handles framing, session negotiation, class selection, spawn RPCs and
-  outgoing on-foot snapshots. The shared frontend calls Session::service
+  outgoing on-foot snapshots. SDL, 3DS and Vita feed pc_sample_pad before
+  movement. VehicleHost reads the same sample for SCM 00E1, 00E2 and 0494.
+  Session queues up to eight key or direction changes between snapshots,
+  retaining the newest stick magnitude per change. Overflow starts a fresh
+  queue with current input. Packets 207, 200 and 211 carry two signed axes,
+  the button mask and one additional key in the top two weapon bits.
+  Seat changes discard old samples. Chat and modal UI send neutral controls.
+  The shared frontend calls Session::service
   for up to three retries (2, 4 and 8 s) after transient failures in a
   joined session. Retry uses the selected endpoint and the browser's
   current password. Leaving cancels retries. Session::update alone never
@@ -290,7 +301,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   of the mesh read budget rounded down, plus unused object reads.
   Spectator mode also uses the camera for custom model streaming.
   Deferred extends the active pools to 200 players, 700 vehicles and
-  1000 objects including accessories. Each queue stores its first 32
+  2000 ordinary objects and 2000 attached player accessories. Objects
+  and accessories share active draw slots and have separate admission
+  counts. Each queue stores its first 32
   overflow slots inline and allocates further pages of 32 on demand
   through TAG_WORLD. On insertion of the 33rd waiting entity, each queue
   allocates a chained ID index (four bytes per possible deferred slot).
@@ -306,7 +319,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Rank each pool once and preserve queue order on ties. Require a 20%
   distance advantage from the player or spectator camera for ordinary
   swaps. Protect riding, boarding, surf, attachment and edit targets.
-  RPC 70 promotes its vehicle immediately. Resolve handles by server ID
+  RPC 70 promotes its vehicle immediately. Camera and editor requests
+  (81, 116, 117) promote deferred objects and their parent chains up
+  to 32 levels, rejecting cycles. Interior and position RPCs reset
+  the 100 ms timer. For SetPlayerPosFindZ the destination gets priority
+  before the first ground query. The server controls virtual world
+  membership by sending object creation and removal events.
+  Resolve handles by server ID
   after exchanges. If both pools fill,
   a new stream-in is required for additional entities. Disconnect clears
   the queues. The client tracks remote players
@@ -315,7 +334,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   message numbers and interpolate for the negotiated foot interval
   (15 ms on LAN, capped at 150 ms). After a gap longer than two intervals
   and at most 500 ms, allow a double interval capped at 150 ms for the
-  first correction. Snap on teleports or support changes.
+  first correction. For sustained, aligned travel, use the projected
+  distance and packet speed to adjust the blend instead. Spread timing
+  error over at least 125 ms and cap the blend at 150 ms. Bridge gaps of
+  501–750 ms only when the next position agrees with prior velocity
+  within one metre horizontally and vertically and travel continues.
+  Snap on teleports or support changes.
   FootSync preserves the animation flags. Explicit loop, freeze and blend
   settings apply to network clips. RPC 86 retains its own timing.
   FootSync decodes the compressed velocity in metres per second. After
@@ -788,6 +812,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
   One dialog, 2048 global and 256 player TextDraws share the online HUD.
   Server dialogs and selectable TextDraws work during class selection.
+  A single nonempty button label centres in the footer and receives
+  pointer clicks across its full width. Two labels split the footer.
+  The server controls account state, character order and spawn data.
+  tools/tests/mp_account.py checks the dialog opcodes and a second
+  login after restarting open.mp with the same temporary SQLite database.
   RPCs 83 and 134 update TextDraw focus separately from dialog selection.
   The HUD measures up to four tab columns across all rows. For non-list
   styles it wraps text to the viewport and stores eight visible spans.
@@ -870,8 +899,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   composition uses scm::ObjectPose with a 32-level limit and cycle checks.
   Missing parents hide children. Actor rendering supplies the last sampled
   bone pose. Carried subtrees stay out of the solid grid.
-  RPC 84 and inline RPC 44 materials share 256 overrides with up to 16
-  indices per object. Texture names resolve against local dictionaries.
+  RPC 84 and inline RPC 44 materials share a paged pool. Each object
+  carries 16 one-based handles through queue exchanges. Accessories
+  can supply two colours each. Pages hold 32 records in TAG_WORLD
+  after the first inline page. Reserve capacity before replacing an
+  object. Released slots join a free list and empty scene rebuilds
+  return excess pages after dropping old renderer pointers. A session
+  reset also releases these pages. Texture names resolve against local dictionaries.
   Strip a trailing .txd extension on all targets. Linux also checks the
   source model dictionary if the supplied dictionary misses.
   Text uses the game font, up to 256 bytes and a 16-entry texture cache.
@@ -1151,7 +1185,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the same single flat tyre, 1000 HP and a subsequent body mark.
   Each role also needs PC_TEST_MP_CAR with the vehicle fixture.
   Send aim (203), bullets (206), ammunition (204), the driver look keys
-  in 200 and passenger drive-by flag 0x40 in 211. The vehicle fixture
+  in 200 and passenger drive-by flag 0x40 in 211. When a bullet starts
+  outside the normal origin radius, an aiming passenger can also match
+  a newer driver position (150 ms maximum age, at most 4 m horizontally
+  and 3 m vertically). Reject stale seats over 500 ms old, cuffed players,
+  corrections, unoccupied cars and unsupported drive-by weapons.
+  The vehicle fixture
   offers Drive-by Uzi in /tests. PC_TEST_MP_DRIVEBY with PC_TEST_MP_CAR
   checks both seats, 0470, 041A and 02E0. Run multiplayer-test --driveby
   PORT alongside it to check the relayed state on a second client.
@@ -1196,6 +1235,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   For aligned horizontal velocities from the same driver 30–200 ms
   apart, estimate acceleration within -16 to +10 m/s². Integrate the
   turning velocity with Simpson’s rule and stop braking at zero speed.
+  On aligned vehicle paths above 5 m/s estimate time from displacement
+  and mean velocity when it agrees with the arrival gap within 80 ms.
+  VehicleFollow smooths the along-track correction over about 100 ms
+  and limits forward catch-up on this path. Lateral and explicit server
+  corrections retain their original timing.
   Remote collision velocity and wheel rates use the predicted tangent.
   Freeze motion after the prediction limit. Remote wheels use separate
   IDE axle diameters and powered helicopter rotors turn even in a hover.
@@ -1976,6 +2020,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   before projecting onto the lane, including when a car reverses. A separate
   3.39 m radius encloses the rotated pedestrian exclusion box. Traffic light
   fans reuse one ring of offsets in pole-local coordinates.
+  Story and YOLO share three resident civilian models and a shuffled pool
+  of 70 additional road vehicles. The offline loader in car_model.cpp
+  advances one stage per frame across six slots (three on Low-End).
+  Spawn selection favours the least represented available model and
+  honours SCM suppression. Live cars and detached parts pin their models
+  until the last reference disappears. SCM can resolve ready models by ID.
+  These slots are independent of police and multiplayer streaming.
   Standard targets eight cars and Low-End five. Traffic spawns 32–125 m
   away and retires beyond 160 m. Missing roads leave the parked car usable.
   Near drivers use a seated civilian rig. Beyond 22 m or without a

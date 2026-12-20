@@ -1,4 +1,5 @@
 #include "client.h"
+#include "nickname.h"
 #include <cstring>
 
 namespace mp {
@@ -33,7 +34,7 @@ bool Config::valid() const {
     if (!number(p, 65535, v) || !v || *p || std::strlen(nick) < 3)
         return false;
     for (p = nick; *p; p++)
-        if (!std::strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", *p))
+        if (!std::strchr(NicknameChars, *p))
             return false;
     return true;
 }
@@ -43,6 +44,8 @@ void Client::stop(State reason) {
         io.close();
     state = reason;
     server = {};
+    version[0]=0;
+    rulesRequested=rulesPending=false;
     listState=State::Offline;
     count=listTries=0;
 }
@@ -118,6 +121,45 @@ bool Client::decodeInfo(const uint8_t *data, unsigned size,Info& server) {
     return true;
 }
 
+// Optional public rules query for the selected server only. Servers can
+// disable this independently of the info query. Never gate a join on it.
+void Client::requestVersion(uint32_t now) {
+    if (state!=State::Online || rulesRequested) return;
+    rulesRequested=true;
+    uint8_t query[11];
+    std::memcpy(query,packet,sizeof query);
+    query[10]='r';
+    rulesSent=now;
+    rulesPending=io.send(query,sizeof query);
+}
+
+bool Client::decodeRules(const uint8_t* p,unsigned size) {
+    if (size<13 || std::memcmp(p,packet,10) || p[10]!='r') return false;
+    unsigned pairs=p[11]+256u*p[12],pos=13;
+    char result[sizeof version]{};
+    while (pairs--) {
+        if (pos>=size) return false;
+        unsigned key=p[pos++];
+        if (key>=size-pos) return false;
+        bool match=key==7 && !std::memcmp(p+pos,"version",7);
+        pos+=key;
+        unsigned len=p[pos++];
+        if (len>size-pos) return false;
+        if (match) {
+            unsigned i=0;
+            for (;i<len && i+1<sizeof result;i++) {
+                unsigned c=p[pos+i];
+                result[i]=c>=32 && c<127 ? char(c) : ' ';
+            }
+            result[i]=0;
+        }
+        pos+=len;
+    }
+    if (pos!=size) return false;
+    std::memcpy(version,result,sizeof version);
+    return true;
+}
+
 void Client::requestPlayers(uint32_t now) {
     if (!active()) return;
     count=listTries=0;
@@ -155,8 +197,9 @@ bool Client::decodePlayers(const uint8_t* p,unsigned size) {
 void Client::update(uint32_t now) {
     if (!active())
         return;
+    if (rulesPending && now-rulesSent>=1500) rulesPending=false;
     // Bound per-frame work, even when unrelated datagrams keep arriving.
-    for (int i=0;i<4 && (tries || listState==State::Waiting);i++) {
+    for (int i=0;i<4 && (tries || rulesPending || listState==State::Waiting);i++) {
         uint8_t reply[2914]; // 13 header bytes + 100 names and scores + truncation guard
         int n = io.receive(reply, sizeof reply);
         if (n < 0) {
@@ -165,6 +208,10 @@ void Client::update(uint32_t now) {
         }
         if (!n)
             break;
+        if (rulesPending && decodeRules(reply,unsigned(n))) {
+            rulesPending=false;
+            continue;
+        }
         if (listState==State::Waiting && decodePlayers(reply,unsigned(n))) {
             listState=State::Online;
             continue;

@@ -28,6 +28,7 @@ extern "C" {
 #include "platform/3ds/indexed.h"
 #endif
 #include <math.h>
+#include <time.h>
 #include <initializer_list>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1460,7 +1461,32 @@ void unload() {
     remap=0; memset(exhaust,0,sizeof exhaust);
     mesh={}; model={}; road=false; stage=loaded=textureCount=0; wheel=-1;
 }
-} assets[pc_police::End];
+};
+// Offline cars can survive a multiplayer session. Keep their slots separate.
+constexpr int StreetBase=pc_police::End, StreetCount=6;
+RenderModel assets[StreetBase+StreetCount];
+constexpr int civilianIDs[]={
+    400,404,405,410,412,418,419,421,422,429,434,436,438,439,445,458,
+    466,467,474,475,477,478,479,480,489,491,496,500,505,506,507,516,
+    517,518,526,527,529,533,534,535,536,540,542,543,545,546,547,549,
+    550,551,554,555,558,559,560,561,562,565,566,567,575,576,579,580,
+    585,587,589,600,602,603
+};
+constexpr int FleetSize=sizeof civilianIDs/sizeof *civilianIDs;
+struct StreetPool {
+    struct Slot { int id; bool ready,used; } slots[StreetCount];
+    int order[FleetSize],cursor;
+    bool failed[FleetSize];
+    void shuffle() {
+        unsigned seed=unsigned(time(nullptr));
+        for (int i=0;i<FleetSize;++i) {
+            seed=1664525u*seed+1013904223u;
+            int j=int((seed>>8)%unsigned(i+1));
+            order[i]=order[j];
+            order[j]=i;
+        }
+    }
+} street;
 int unitState[pc_police::End-pc_police::Bike];
 int requests[Capacity],states[Capacity];
 uint8_t modelSlots[212],idle[Capacity];
@@ -1560,6 +1586,71 @@ const Model& modelFor(int type) {
     return (assets[type].road || assets[type].model.specialized()) ? assets[type].model : assets[0].model;
 }
 
+int trafficModelType(int id) {
+    for (int i=0;i<StreetCount;++i)
+        if (street.slots[i].ready && street.slots[i].id==id) return StreetBase+i;
+    return -1;
+}
+
+void streamTraffic(original_world& world,bool lowEnd) {
+    const auto& policy=pc_scm::rules();
+    const int limit=policy.carRate && policy.carDensity>0 ? (lowEnd ? 3 : StreetCount) : 0;
+    bool busy[StreetCount]{};
+    for (const auto& c:cars) if (c.exists && c.type>=StreetBase) busy[c.type-StreetBase]=true;
+    for (const auto& p:pieces) if (p.bit && p.source.type>=StreetBase) busy[p.source.type-StreetBase]=true;
+    for (int i=0;i<StreetCount;++i) {
+        auto& s=street.slots[i];
+        auto& asset=assets[StreetBase+i];
+        if (busy[i]) { s.used=true; continue; }
+        if (s.id && (s.used || i>=limit || policy.traffic.blocked(s.id))) {
+            asset.unload();
+            s={};
+        }
+    }
+    // Advance at most one loader stage per frame, even after a teleport.
+    for (int i=0;i<limit;++i) {
+        auto& s=street.slots[i];
+        if (s.ready) continue;
+        if (!s.id) {
+            for (int n=0;n<FleetSize;++n) {
+                int index=street.order[street.cursor];
+                street.cursor=(street.cursor+1)%FleetSize;
+                int id=civilianIDs[index];
+                if (street.failed[index] || policy.traffic.blocked(id)) continue;
+                bool reserved=false;
+                for (const auto& slot:street.slots) if (slot.id==id) reserved=true;
+                if (reserved) continue;
+                s.id=id;
+                break;
+            }
+            if (!s.id) return;
+        }
+        auto& asset=assets[StreetBase+i];
+        int result=asset.load(world,s.id);
+        if (result<0 || (result>0 && !asset.road)) {
+            for (int k=0;k<FleetSize;++k) if (civilianIDs[k]==s.id) street.failed[k]=true;
+            asset.unload();
+            s={};
+        } else s.ready=result>0;
+        return;
+    }
+}
+
+int chooseTrafficType(unsigned roll) {
+    int choices[pc_police::Cruiser+StreetCount],count=0,best=Capacity+1;
+    auto consider=[&](int type) {
+        const auto& asset=assets[type];
+        if (!asset.road || pc_scm::rules().traffic.blocked(asset.model.ide.id)) return;
+        int copies=0;
+        for (const auto& c:cars) if (c.exists && c.type==type) ++copies;
+        if (copies<best) { count=0; best=copies; }
+        if (copies==best) choices[count++]=type;
+    };
+    for (int i=0;i<pc_police::Cruiser;++i) consider(i);
+    for (int i=0;i<StreetCount;++i) if (street.slots[i].ready) consider(StreetBase+i);
+    return count ? choices[roll%count] : -1;
+}
+
 // Keep at most two completed models warm across brief stream-outs.
 // A live request can reclaim either slot immediately, even before expiry.
 static void evictOnline(int j) {
@@ -1632,6 +1723,7 @@ void streamOnline(original_world& world,const int (&models)[Capacity],int priori
 int load(original_world& world) {
     constexpr int ids[ModelCount]={Greenwood,426,401,pc_police::Vehicle};
     if (!surfacesLoaded) {
+        street.shuffle();
         loadSurfaces(world);
         colorCount=0;
         uint8_t* data=nullptr;
@@ -1692,6 +1784,7 @@ void unload() {
     for (auto& asset:assets) asset.unload();
     memset(unitState,0,sizeof unitState);
     loading=0;
+    street={};
     surfacesLoaded=false;
     clearRoads();
 }

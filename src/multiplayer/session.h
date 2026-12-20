@@ -158,7 +158,17 @@ struct Remote {
     void footSnapshot(const Spawn& next,const float* velocity,uint32_t now);
     Spawn sample(uint32_t now) const;
 };
+struct KeySample {
+    int16_t x{},y{};
+    uint16_t buttons{};
+    uint8_t extra{};
+};
 class Session {
+    // Keep changes between sync ticks, coalescing continuous stick motion.
+    KeySample heldKeys{}, edges[8]{};
+    unsigned edgeCount{}, keyVehicle{}, keySeat{};
+    bool sampled{};
+    KeySample takeKeys();
     Transport &io;
     Deferred<Remote,200-entity_limits::Players> waitingPeers;
     Deferred<Vehicle,700-entity_limits::Vehicles> waitingCars;
@@ -262,6 +272,8 @@ class Session {
     char queued[4][129]{};
     unsigned queuedCount{},streamTick{};
     Vehicle* activateVehicle(unsigned number);
+    int activateObject(int number);
+    unsigned streamSupport{};
 
     void motionSync(const uint8_t*,unsigned,uint16_t);
     void carSync(const uint8_t*,unsigned,uint16_t);
@@ -501,6 +513,8 @@ class Session {
     bool startBoard(unsigned number,unsigned place,int driver=-1);
     bool finishBoard();
     void exitCar();
+    void sampleKeys(KeySample keys);
+    void resetKeys() { edgeCount=0; sampled=false; heldKeys={}; }
     void drive(const Spawn&,const float* velocity,int hp,int steering,int keys);
     bool knifeDeath{};
     void impact(int attacker,int target,int type,float amount,int part=3,bool stealth=false);

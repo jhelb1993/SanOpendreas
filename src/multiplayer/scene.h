@@ -9,6 +9,7 @@ struct Downloads;
 struct Scene {
     struct Object {
         int id=-1,model{},custom{};
+        uint16_t material[16]{}; // one-based handles, stable across promotion
         uint32_t generation{};
         float pos[3]{},rot[3]{},distance{};
         enum Target { None,Vehicle,Parent,Player } target{};
@@ -36,10 +37,20 @@ struct Scene {
     };
     static constexpr int Capacity=entity_limits::Objects;
     Object objects[Capacity]{};
-    Deferred<Object,1000-Capacity> waiting;
+    // Ten accessories per streamed player share the renderer, but must
+    // not consume the server's budget of 1000 classic or 2000 DL object IDs.
+    static constexpr int MaxObjects=2000, MaxAccessories=200*10;
+    Deferred<Object,MaxObjects+MaxAccessories-Capacity> waiting;
+    unsigned ordinary{},accessories{};
     void refill(Object& slot);
-    struct Material { int owner=-1,index{}; mp_material value{}; };
-    Material materials[Capacity]{};
+    struct Material { int owner,index; mp_material value; uint16_t next; };
+    Pages<Material,MaxObjects*16+MaxAccessories*2,32,mem::TAG_WORLD> materials;
+    uint16_t freeMaterial{},highWater{};
+    unsigned materialCount{},materialFailures{};
+    void clearMaterials(Object& o);
+    bool reserveMaterials(const Object& old,unsigned needed);
+    void store(Object& o,Material& m);
+    void exchange(Object& active,Object& pending);
     static constexpr int MaxZones=1024;
     SlotPages<Zone,MaxZones,64> zones;
     Removal removals[1024]{};

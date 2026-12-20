@@ -59,7 +59,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 41 | PlayAudioStreamForPlayer | Yes | - | Handled | HTTP(S) MP3, Vorbis, PCM WAV, optional ADTS AAC, redirects, M3U/PLS and unencrypted packed audio or MPEG-TS HLS. Origin consent, retries, volume and spatial attenuation. |
 | 42 | StopAudioStreamForPlayer | Yes | - | Handled |  |
 | 43 | RemoveBuildingForPlayer | Yes | - | Handled |  |
-| 44 | CreateObject | Yes | - | Handled | 1000 objects with proximity swaps, parent, editor and surf protection. Geometry and material slots remain bounded. |
+| 44 | CreateObject | Yes | - | Handled | Up to 2000 retained objects with proximity swaps and separate accessory capacity. Active rendering remains platform limited. |
 | 45 | SetObjectPosition | Yes | - | Handled |  |
 | 46 | SetObjectRotation | Yes | - | Handled |  |
 | 47 | DestroyObject | Yes | - | Handled |  |
@@ -93,10 +93,10 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 78 | PlayerHideMenu | Yes | - | Handled | Closes the matching menu without a player exit event. |
 | 79 | CreateExplosion | Yes | - | Handled |  |
 | 80 | ShowPlayerNameTagForPlayer | Yes | - | Handled |  |
-| 81 | AttachCameraToObject | Yes | - | Handled |  |
+| 81 | AttachCameraToObject | Yes | - | Handled | Promotes queued camera targets and their parent chain. |
 | 82 | InterpolateCamera | Yes | - | Handled |  |
 | 83 | PlayerBeginTextDrawSelect / OnPlayerSelectTextDraw | Yes | Yes | Handled |  |
-| 84 | SetPlayerObjectMaterial | Yes | - | Handled | RPC 84 and inline materials use local font aliases and extensionless TXD names. Linux can also resolve the source model dictionary. Missing assets retain fallbacks. |
+| 84 | SetPlayerObjectMaterial | Yes | - | Handled | 16 paged overrides per object survive queue swaps. RPC 84 and inline materials use local font aliases and extensionless TXD names. Linux can also resolve the source model dictionary. Missing assets retain fallbacks. |
 | 85 | StopFlashGangZone | Yes | - | Handled |  |
 | 86 | ApplyPlayerAnimation | Yes | - | Handled | All 1812 indexed clips passed the Linux loader test. FishingIdle requires SAMP/SAMP.img. |
 | 87 | ClearPlayerTasks | Yes | - | Handled |  |
@@ -124,7 +124,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 113 | SetPlayerAttachedObject | Yes | - | Handled |  |
 | 115 | OnPlayerGiveTakeDamage | - | Yes | Handled | Reports hit parts from posed limbs with fallback zones. Preserves fractional damage across integer SCM updates. See packet 206 for lag compensation limitations. |
 | 116 | PlayerBeginAttachedObjectEdit / OnPlayerEditAttachedObject | Yes | Yes | Handled |  |
-| 117 | PlayerBeginObjectEdit / OnPlayerEditObject | Yes | Yes | Handled |  |
+| 117 | PlayerBeginObjectEdit / OnPlayerEditObject | Yes | Yes | Handled | Promotes deferred targets. Cancelling a transform preserves incoming materials. |
 | 118 | OnPlayerInteriorChange | - | Yes | Handled |  |
 | 119 | OnPlayerClickMap | - | Yes | Handled | Use zero Z outside the loaded exterior collision window. |
 | 120 | HideGangZone | Yes | - | Handled |  |

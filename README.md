@@ -79,11 +79,40 @@ The Windows SA:MP client is optional. If you have `SAMP.img`, place it at
 `game/SAMP/SAMP.img` before staging to enable extra skins, handcuffs and
 the fishing animation.
 
+**Compatibility** — Use open.mp for the tested multiplayer path. The two
+classic Linux SA:MP 0.3.7 packages R2-1 and R2-2-1 answered browser queries
+but joining stopped at server authentication. An online listing only confirms
+that the query service responded. Direct Connect displays the server version
+when available. Nicknames can include clan tags such as `[Team]Player`.
+
 In **Direct Connect**, enter an IPv4 address or a DNS name such as
 `play.example.org:7777`. Favorites and history keep the name. The client
 connects over IPv4. **Text Encoding** sets the chat and dialog encoding
 for all servers. Choose CP1252 (Western, default), CP1250 (Central European)
 or CP1251 (Cyrillic) to match the server.
+
+### Server keys
+
+On Unix, press **Y** for yes, **N** for no, **Backspace** for back and
+**Left Ctrl** for action. **Z / X** send look left / right and **B** or
+the middle mouse button sends look behind or submission. Keypad **4 / 8 / 2 / 6**
+sends left / up / down / right analog keys. Server scripts decide what they do.
+
+On an SDL controller, D-pad right / left sends yes / no. Use up / down for
+action / back. In vehicles, hold the right stick button while pressing
+up / down to keep those shortcuts separate from pitch controls. Press the
+right stick button alone to send look behind.
+
+The 3DS lower touchscreen and Vita front touchscreen use twelve equal zones
+during online play. The 3DS shows labels. On Vita the zones are invisible.
+
+| Row | Left | Centre left | Centre right | Right |
+|---|---|---|---|---|
+| Top | Yes | No | Back | Action |
+| Middle | Look left | Look behind | Look right | Crouch key |
+| Bottom | Analog left | Analog up | Analog down | Analog right |
+
+### Server radio and downloads
 
 Server radio uses a separate permission prompt. Check the address before
 accepting. A change of host, port or protocol asks again, including

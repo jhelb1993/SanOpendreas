@@ -164,14 +164,8 @@ void spawn(int slot) {
             c.y=(a.p.y+b->p.y)*.0625f+d.route.laneY;
             float r=distance2(c.x,c.y);
             if (r<32*32 || r>125*125) continue;
-            c.type=randomIndex(pc_police::Cruiser);
-            int tries=0;
-            while (tries<pc_police::Cruiser && (!modelFor(c.type).ide.id ||
-                   pc_scm::rules().traffic.blocked(modelFor(c.type).ide.id))) {
-                c.type=(c.type+1)%pc_police::Cruiser;
-                ++tries;
-            }
-            if (tries==pc_police::Cruiser) return;
+            c.type=chooseTrafficType(randomIndex(65536));
+            if (c.type<0) return;
             c.z=elevation(d,c);
             if (fabsf(c.z-p.z)>16) continue;
             bool clear=true;

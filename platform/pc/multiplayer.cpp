@@ -1,3 +1,5 @@
+#include "platform/pc/pad_state.h"
+#include "src/multiplayer/nickname.h"
 #include "audio_stream.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/fight.h"
@@ -1571,7 +1573,7 @@ const char *alphabet() {
         " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
     return row == 0   ? "0123456789.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-:"
            : row == 1 ? "0123456789"
-                      : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+                      : mp::NicknameChars;
 }
 
 void save() {
@@ -1825,6 +1827,7 @@ void updateBrowser(uint32_t now) {
         client().connect(b.local,now);
     }
     client().update(now);
+    if (!b.checkingLocal && b.page==mp::Browser::Editor) client().requestVersion(now);
     if (b.checkingLocal || (!strcmp(config.ip,b.local.ip) && !strcmp(config.port,b.local.port))) {
         if (client().status()==mp::State::Online) b.localOnline=true;
         if (client().status()==mp::State::Timeout || client().status()==mp::State::Error) b.localOnline=false;
@@ -2120,7 +2123,6 @@ void rebuildScene() {
     auto& scene=game().scene;
     objectCount=solidCount=0;
     followsEntity=false;
-    uint16_t placements[mp::Scene::Capacity]{};
     memset(visited,0,sizeof visited);
     for (int indexObject=0;indexObject<mp::Scene::Capacity;indexObject++) {
         const auto& o=scene.objects[indexObject];
@@ -2132,8 +2134,10 @@ void rebuildScene() {
             camera.camera=true;
         }
         auto& p=online[objectCount++];
-        memset(p.materials,0,sizeof p.materials);
-        placements[indexObject]=uint16_t(objectCount);
+        for (int k=0;k<16;++k) {
+            auto h=o.material[k];
+            p.materials[k]=h ? &scene.materials[h-1].value : nullptr;
+        }
         p.model=o.model;
         p.custom=o.custom;
         p.distance=o.distance>0 ? o.distance : 300.f;
@@ -2163,9 +2167,11 @@ void rebuildScene() {
                 v.m[3*k+j]=lroundf(m[(k==0 ? 0 : k==1 ? 8 : 4)+j]*(k==1 ? -4096 : 4096));
         }
     }
-    for (const auto& mat:scene.materials) if (mat.owner>=0) {
-        int slot=scene.findSlot(mat.owner);
-        if (slot>=0 && placements[slot]) online[placements[slot]-1].materials[mat.index]=&mat.value;
+    // Old placement pointers have now been discarded. Drop the high-water
+    // allocation after leaving a heavily customised area.
+    if (!scene.materialCount && scene.highWater) {
+        scene.materials.release();
+        scene.highWater=scene.freeMaterial=0;
     }
     if (scene.dirty) col::invalidateObjects();
     scene.dirty=false;
@@ -3260,6 +3266,45 @@ static void reportTuning() {
         if (part && part!=v.upgrades[slot]) g.tuning(v.id,2,999+part);
     }
 }
+static int padValues[20];
+int pc_pad_value(int pad,int button) {
+    return pad==0 && unsigned(button)<20 ? padValues[button] : 0;
+}
+
+void pc_sample_pad(unsigned held,unsigned extra,float x,float y,float rx,float ry) {
+    auto axis=[](float v) { return int16_t(lroundf(128*fminf(1,fmaxf(-1,v)))); };
+    padValues[0]=axis(x); padValues[1]=axis(y);
+    padValues[2]=axis(rx); padValues[3]=axis(ry);
+    const unsigned map[]={SA_INPUT_WALK,0,SA_INPUT_AIM,0,SA_INPUT_UP,SA_INPUT_DOWN,
+        SA_INPUT_LEFT,SA_INPUT_RIGHT,SA_INPUT_PAUSE,SA_INPUT_SCREEN,SA_INPUT_JUMP,
+        SA_INPUT_INTERACT,SA_INPUT_PRIMARY,SA_INPUT_SECONDARY,SA_INPUT_DUCK,SA_INPUT_HORN};
+    for (unsigned i=0;i<16;i++) padValues[i+4]=(held&map[i]) ? 255 : 0;
+    if (extra&PAD_LOOK_LEFT) padValues[5]=255;
+    if (extra&PAD_LOOK_RIGHT) padValues[7]=255;
+    if (!mp_playing() || mp_modal() || mp_typing() || !mp_game::controllable()) return;
+    auto& g=game();
+    unsigned keys=extra&0x7fff;
+    if (held&SA_INPUT_INTERACT) keys|=PAD_ENTER;
+    if (held&SA_INPUT_NOSE_DOWN) keys|=PAD_UP;
+    if (held&SA_INPUT_NOSE_UP) keys|=PAD_DOWN;
+    if (g.riding) {
+        if (held&SA_INPUT_HORN) keys|=PAD_CROUCH;
+        if (held&SA_INPUT_UP) keys|=PAD_SPRINT;
+        if (held&SA_INPUT_DOWN) keys|=PAD_JUMP;
+        if (held&SA_INPUT_JUMP) keys|=PAD_AIM;
+        if ((held&SA_INPUT_PRIMARY) && (g.seat || (held&SA_INPUT_AIM))) keys|=PAD_FIRE;
+    } else {
+        if (held&SA_INPUT_PRIMARY) keys|=PAD_FIRE;
+        if (held&SA_INPUT_SECONDARY) keys|=PAD_SPRINT;
+        if (held&SA_INPUT_DUCK) keys|=PAD_CROUCH;
+        if (held&SA_INPUT_JUMP) keys|=PAD_JUMP;
+        if (held&SA_INPUT_AIM) keys|=PAD_AIM;
+        if (held&SA_INPUT_WALK) keys|=PAD_WALK;
+    }
+    const unsigned selector=extra&PAD_YES ? 1 : extra&PAD_NO ? 2 : extra&PAD_BACK ? 3 : 0;
+    g.sampleKeys({axis(x),axis(y),uint16_t(keys),uint8_t(selector)});
+}
+
 void mp_tick(uint32_t now, pc_world_view *view) {
     swayClock=now;
     if (!visible)
@@ -3506,6 +3551,8 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             }
             if (!g.riding) car.occupied=false;
             g.boarding=g.boardSeat=0;
+            // Bring the destination floor into the solid grid before probing Z.
+            if (g.findZ) g.prioritize(g.spawn);
             if (g.findZ && g.scene.dirty) rebuildScene();
             if (g.findZ && !resolveGround(g.spawn,now-g.findStarted)) {
                 pc_scm::placePlayer(p.x,p.y,p.z,p.angle,g.health);
@@ -3758,6 +3805,18 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     } else if (localAvatar.slot>=0) localAvatar.clear();
     // Network play skips the offline simulation. Service the listener, banks
     // and voices once per network frame, even while a dialog owns input.
+    if (mp_modal() || mp_typing() || !mp_game::controllable()) {
+        memset(padValues,0,sizeof padValues);
+        g.resetKeys();
+        g.sampleKeys({});
+        // A modal skips pc_play_move. Release vehicle controls there too.
+        if (g.riding && !g.spectating && !g.dead() && (mp_modal() || mp_typing())) {
+            if (auto* v=g.vehicle(g.riding)) {
+                float speed[]={v->velocity[0],v->velocity[1],v->velocity[2]};
+                g.drive(v->pos,speed,v->hp,0,0);
+            }
+        }
+    }
     if (g.spectating) spectator.update(g,*view,now,dt);
     reportCameraTarget(view);
     if (g.spectating) {
@@ -4779,7 +4838,7 @@ int mp_pointer(float x,float y,float width,float height,int clicks) {
         DialogLayout a(d,width,height);
         if (x<a.x || x>=a.x+a.w || y<a.y || y>=a.y+a.h) return 0;
         if (y>=a.y+a.h-a.step) {
-            bool accept=x<a.x+a.w*.5f;
+            bool accept=d.yes[0] && (!d.no[0] || x<a.x+a.w*.5f);
             if (!(accept ? d.yes[0] : d.no[0])) return 0;
             if (clicks) mp_keypress(accept ? MP_ACCEPT : MP_BACK,0);
             return 1;
@@ -4879,8 +4938,14 @@ static void drawInterface(float width,float height) {
         while (*text && pc_text_width(text,size)>w-40) ++text;
         pc_menu_text(text,x+18,b+2,size,0xffffff);
     }
-    uiLine(d.yes,x+18,y+h-step,size,w*.45f,0x77efc4);
-    uiLine(d.no,x+w*.55f,y+h-step,size,w*.42f,0xd8dfe8);
+    if (!d.no[0] || !d.yes[0]) {
+        const char* label=d.yes[0] ? d.yes : d.no;
+        float span=fminf(w-36,dialogWidth(label,label+strlen(label),size));
+        uiLine(label,x+(w-span)*.5f,y+h-step,size,w-36,d.yes[0] ? 0x77efc4 : 0xd8dfe8);
+    } else {
+        uiLine(d.yes,x+18,y+h-step,size,w*.45f,0x77efc4);
+        uiLine(d.no,x+w*.55f,y+h-step,size,w*.42f,0xd8dfe8);
+    }
 }
 static void connectionScreen(float width,float height) {
     auto& g=game();
@@ -5185,8 +5250,9 @@ void mp_draw(float width, float height) {
     pc_menu_text(b.checkingLocal ? "CHECKING LOCALHOST" : status(),24,388,15,0xffca72);
     if (client().status()==mp::State::Online) {
         const auto& info=client().info();
-        snprintf(line,sizeof line,"%u/%u   %u ms   %s   %s   %s",info.players,info.capacity,info.replyMs,
-                 info.mode,info.language,info.password ? "LOCKED" : "");
+        snprintf(line,sizeof line,"%u/%u   %u ms   %s   %s   %s   %s",info.players,info.capacity,info.replyMs,
+                 info.password ? "LOCKED" : "",client().serverVersion(),info.mode,info.language);
+        for (size_t n=strlen(line);n && pc_text_width(line,13)>590;) line[--n]=0;
         pc_menu_text(info.name,320,388,14,0xffffff);
         pc_menu_text(line,24,416,13,0x9fbed8);
     }

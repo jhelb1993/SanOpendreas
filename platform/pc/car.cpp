@@ -2335,6 +2335,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         return;
     }
     pc_police::stream(view->world);
+    if (view->draw_vehicle) streamTraffic(view->world,view->low_end);
     pc_ped::streamScripts(view->world);
     mp_game::stepScripts(dt);
     pc_actions allowed=*input;

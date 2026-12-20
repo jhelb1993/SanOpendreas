@@ -9,6 +9,7 @@ public OnGameModeInit() {
     confirm=TextDrawCreate(225.0,180.0,"Enter the city");
     TextDrawTextSize(confirm,395.0,24.0);
     TextDrawSetSelectable(confirm,true);
+    print("DIALOGS READY");
     return 1;
 }
 

@@ -158,6 +158,9 @@ extern Car cars[Capacity];
 extern int selected;
 inline Car& current() { return cars[selected]; }
 const Model& modelFor(int type);
+void streamTraffic(original_world& world,bool lowEnd);
+int chooseTrafficType(unsigned roll);
+int trafficModelType(int id);
 void streamTuning(original_world&);
 bool upgradeReady(int part);
 bool paintReady(int model,int job);

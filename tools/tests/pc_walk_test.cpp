@@ -1,3 +1,4 @@
+#include "platform/pc/pad_state.h"
 #include "mem/mem.h"
 #include "platform/pc/entity_view.h"
 #include <algorithm>
@@ -2791,11 +2792,13 @@ static void driveTest() {
         assert(fd>=0);
         close(fd);
         const char* spawnFlow=getenv("PC_TEST_MP_SPAWN");
-        if (spawnFlow || getenv("PC_TEST_MP_RP") || getenv("PC_TEST_MP_AVATARS") || getenv("PC_TEST_MP_CAR") || getenv("PC_TEST_MP_UI") || getenv("PC_TEST_MP_WORLD") ||
+        const char* account=getenv("PC_TEST_MP_ACCOUNT");
+        const bool returning=account && !strcmp(account,"return");
+        if (account || getenv("PC_TEST_MP_KEYS") || spawnFlow || getenv("PC_TEST_MP_RP") || getenv("PC_TEST_MP_AVATARS") || getenv("PC_TEST_MP_CAR") || getenv("PC_TEST_MP_UI") || getenv("PC_TEST_MP_WORLD") ||
             getenv("PC_TEST_MP_PICKUPS") || getenv("PC_TEST_MP_PREVIEW") || getenv("PC_TEST_MP_CHAT") || getenv("PC_TEST_MP_DEATH") || getenv("PC_TEST_MP_WATCH") || getenv("PC_TEST_MP_SURF")) {
             FILE* cfg=fopen(path,"w");
             assert(cfg);
-            fprintf(cfg,"127.0.0.1 %d LocalDrive\n",spawnFlow ? 18330 : getenv("PC_TEST_MP_RP") ? 18329 : getenv("PC_TEST_MP_WORLD") ? 17778 : getenv("PC_TEST_MP_AVATARS") ? 17779 : 17777);
+            fprintf(cfg,"127.0.0.1 %d LocalDrive\n",account ? 18332 : getenv("PC_TEST_MP_KEYS") ? 18331 : spawnFlow ? 18330 : getenv("PC_TEST_MP_RP") ? 18329 : getenv("PC_TEST_MP_WORLD") ? 17778 : getenv("PC_TEST_MP_AVATARS") ? 17779 : 17777);
             fclose(cfg);
         }
         if (!getenv("PC_TEST_FRONTEND")) {
@@ -2825,6 +2828,10 @@ static void driveTest() {
         while (!mp_playing() && t<(spawnFlow ? 20000u : 8000u)) {
             SDL_Delay(10);t+=10;
             mp_tick(t,&view);
+            if (mp_game::radarSession().phase==mp::Phase::Failed) {
+                fprintf(stderr,"Join failed: %s\n",mp_game::radarSession().error);
+                break;
+            }
             if (spawnFlow) {
                 const auto& g=mp_game::radarSession();
                 if (loginStep==0 && g.phase==mp::Phase::ClassDenied && g.dialog.id==90) {
@@ -2854,6 +2861,33 @@ static void driveTest() {
                     mp_keypress(!strcmp(spawnFlow,"force") ? MP_BACK : MP_ACCEPT,t);
                     ++loginStep;
                 }
+                continue;
+            }
+            if (account) {
+                const auto& d=mp_game::radarSession().dialog;
+                if (d.id<0) continue;
+                assert(!*mp_draft());
+                if (loginStep<2) {
+                    assert(mp_password());
+                    if (!loginStep) assert(strstr(d.title,returning ? "Login" : "Register"));
+                    else assert(strstr(d.title,returning ? "Retry" : "Confirm"));
+                    mp_text(returning && !loginStep ? "nope" : "demo");
+                    assert(!strcmp(mp_draft(),"****"));
+                } else if (loginStep==2) {
+                    assert(d.style==5 && d.rows==2 && d.row==0);
+                    assert(strstr(d.body,returning ? "$275" : "$120"));
+                    if (!returning) mp_keypress(MP_DOWN,t);
+                    assert(strstr(d.line(d.row+1),"Chris Hill"));
+                } else {
+                    assert(loginStep==3 && d.style==0 && !*d.no && strstr(d.body,"Chris Hill"));
+                    capture("account-confirm",true);
+                    // A single server button spans both halves of the footer.
+                    assert(mp_pointer(530,418,960,720,1) && d.id<0);
+                    ++loginStep;
+                    continue;
+                }
+                mp_keypress(MP_ACCEPT,t);
+                ++loginStep;
                 continue;
             }
             if (getenv("PC_TEST_MP_RP") && loginStep<6) {
@@ -2929,7 +2963,7 @@ static void driveTest() {
                     continue;
                 }
             }
-            if (t%250==0 && !mp_playing()) mp_keypress(MP_ACCEPT,t);
+            if (t%250==0 && mp_connecting()) mp_keypress(MP_ACCEPT,t);
         }
         assert(!mp_connecting() && mp_playing() && !view.draw_vehicle && view.draw_peds && view.draw_peds!=peds);
         pc_actions controls{};
@@ -2942,11 +2976,92 @@ static void driveTest() {
         if (!getenv("PC_TEST_MP_PICKUPS")) assert(player::g.health==100);
         fprintf(stderr,"Network spawn %.2f %.2f %.2f\n",player::g.x,player::g.y,player::g.z);
         assert(player::g.x!=before.x || player::g.y!=before.y);
+        if (getenv("PC_TEST_MP_KEYS")) {
+            const auto& session=mp_game::radarSession();
+            auto poll=[&](int frames) {
+                for (int i=0;i<frames;i++) {
+                    SDL_Delay(12);
+                    mp_tick(t+=12,&view);
+                    if (!mp_modal() && !mp_typing()) pc_play_move(&view,&controls,0,0,0,.012f);
+                }
+            };
+            pc_sample_pad(SA_INPUT_JUMP,0,-1,.5f,.25f,-.5f);
+            auto& vm=pc_scm::runtime();
+            constexpr uint8_t I=scm::PARAM_INT8,G=scm::PARAM_GLOBAL_VAR;
+            static uint8_t query[]={
+                0x94,4,I,0,G,64,0,G,68,0,G,72,0,G,76,0,
+                0xe2,0,I,0,I,14,G,80,0,0xe1,0,I,0,I,14,0x4e,0
+            };
+            assert(vm.openBuffer(query,sizeof query,128));
+            int tid=vm.startThread(0,0,"PAD");
+            assert(tid>=0);
+            vm.update(0);
+            assert(!vm.thread(tid)->faulted && vm.thread(tid)->condResult);
+            assert(vm.globalInt(64)==-128 && vm.globalInt(68)==64 &&
+                   vm.globalInt(72)==32 && vm.globalInt(76)==-64 && vm.globalInt(80)==255);
+            pc_sample_pad(0,0,0,0,0,0);
+            poll(20);
+            for (int mode=0;mode<3;mode++) {
+                if (mode) {
+                    mp_chat_open(); mp_text("/tests"); mp_chat_send();
+                    poll(15);
+                    assert(session.dialog.id==31);
+                    for (int j=0;j<mode;j++) mp_keypress(MP_DOWN,t);
+                    mp_keypress(MP_ACCEPT,t);
+                    poll(50);
+                    assert(session.riding && session.seat==unsigned(mode-1));
+                }
+                unsigned start=session.lines;
+                unsigned key=pc_touch_key(40+80*mode,40,320,240);
+                pc_sample_pad(0,key|PAD_ACTION|PAD_BEHIND|PAD_RIGHT,-1,.5f,0,0);
+                pc_sample_pad(0,0,0,0,0,0);
+                poll(30);
+                char expect[96];
+                snprintf(expect,sizeof expect,"KEYS state=%d mask=%u ud=64 lr=-128",mode+1,key+16897);
+                bool pressed=false,released=false;
+                for (unsigned i=start;i<session.lines;i++) {
+                    auto text=session.history[i%mp::Session::History].text;
+                    if (strstr(text,expect)) pressed=true;
+                    if (pressed && strstr(text,"mask=0 ud=0 lr=0")) released=true;
+                }
+                assert(pressed && released);
+
+                // While held, opening chat must release controls even in a car.
+                start=session.lines;
+                const unsigned held=mode ? SA_INPUT_HORN|SA_INPUT_JUMP : SA_INPUT_DUCK|SA_INPUT_WALK;
+                pc_sample_pad(held,0,0,0,0,0);
+                poll(15);
+                mp_chat_open();
+                poll(15);
+                mp_chat_cancel();
+                assert(session.lines==start+2);
+                assert(strstr(session.history[start%mp::Session::History].text,
+                              mode ? "mask=130 " : "mask=1026 "));
+                assert(strstr(session.history[(start+1)%mp::Session::History].text,"mask=0 "));
+            }
+            fprintf(stderr,"Server key sync and SCM controls OK\n");
+            mp_close();
+            return;
+        }
         if (spawnFlow) {
             const auto& g=mp_game::radarSession();
             assert(loginStep==4 && !g.spectating && !mp_modal() && spawnOpcode(false));
             assert(g.spawn.skin==23 && fabsf(player::g.x-2497)<.1f);
             fprintf(stderr,"Server spawn %s OK\n",spawnFlow);
+            mp_close();
+            return;
+        }
+        if (account) {
+            const auto& g=mp_game::radarSession();
+            assert(loginStep==4 && !mp_modal() && !*mp_draft());
+            assert(g.spawn.skin==23 && fabsf(player::g.x-2497)<.1f);
+            assert(g.money==(returning ? 275u : 120u));
+            if (!returning) {
+                mp_chat_open(); mp_text("/tests"); mp_chat_send();
+                for (int i=0;i<200 && g.money!=275;i++) { SDL_Delay(10); mp_tick(t+=10,&view); }
+                assert(g.money==275);
+            }
+            fprintf(stderr,"Roleplay %s skin %u cash %u OK\n",account,g.spawn.skin,g.money);
             mp_close();
             return;
         }
@@ -8088,6 +8203,17 @@ static void driveTest() {
             auto b=pc_vehicle_by_handle(i+1);
             if (b.handle && before[i].handle && hypotf(b.x-before[i].x,b.y-before[i].y)>1) ++moving;
         }
+        int unique=0;
+        for (int i=1;i<Capacity;++i) if (before[i].handle) {
+            int id=before[i].model;
+            assert(id>0 && id!=pc_police::Vehicle && !pc_scm::rules().traffic.blocked(id));
+            bool first=true;
+            for (int k=1;k<i;++k) if (before[k].handle && before[k].model==id) first=false;
+            if (first) ++unique;
+            fprintf(stderr," %d",id);
+        }
+        fprintf(stderr," (%d distinct)\n",unique);
+        assert(unique>3);
         fprintf(stderr,"Traffic %d moving %d other %d\n",count,moving,other);
         assert(count==(view.low_end ? 5 : 8) && moving>=2 && other>0);
         const auto& target=cars[other];
@@ -8156,6 +8282,28 @@ static void driveTest() {
         }
         step(SA_INPUT_UP,0,150);
         assert(npc.x<car.x-2 && npc.x>cars[0].x+4 && !overlaps(npc,npc));
+        // Isolate two loaded slots from any duplicates or collision debris.
+        for (int n=0;n<150;++n) stepDebris();
+        int retired=0,kept=0;
+        for (int id=400;id<=611;++id) if (trafficModelType(id)>=0 && id!=taken.model) {
+            if (!retired) retired=id;
+            else { kept=id; break; }
+        }
+        assert(retired && kept);
+        for (auto& c:cars) if (!c.occupied) c={};
+        cars[0].exists=true;
+        cars[0].type=trafficModelType(kept);
+        cars[1].exists=true;
+        cars[1].type=trafficModelType(retired);
+        streamTraffic(view.world,view.low_end);
+        detachPart(cars[1],1);
+        cars[1]={};
+        streamTraffic(view.world,view.low_end);
+        assert(trafficModelType(retired)>=0);
+        for (int n=0;n<150;++n) stepDebris();
+        for (int n=0;n<100;++n) streamTraffic(view.world,view.low_end);
+        assert(trafficModelType(retired)<0 && trafficModelType(kept)==cars[0].type);
+        assert(pc_vehicle_state().model==taken.model);
         pc_peds_close(&view);
         pc_vehicle_close(&view);
         assert(!pc_vehicle_by_handle(other+1).handle);

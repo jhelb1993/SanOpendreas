@@ -334,6 +334,26 @@ approvals, manual retries and timeouts when the server stops responding.
 
 ### Roleplay login and character selection
 
+Run both local roleplay fixtures from the repository root on Linux.
+
+```sh
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+python3 tools/tests/mp_account.py ~/OmpServer
+```
+
+The runner expects the game files in `game/` and a Linux open.mp installation
+with qawno and the databases component. It binds temporary servers to
+127.0.0.1 on ports 18329 and 18332. The first checks the dialog opcodes
+described below. The second registers a test account, selects Chris Hill
+and grants $155 via `/tests`. After a server restart it rejects a wrong
+password, accepts the public test string and presents the characters
+in reverse order with different dialog IDs. The client checks skin 23,
+the spawn position and $275. The runner checks that Max West still has $90.
+
+The temporary database holds the nickname and two balances. It is deleted
+on exit. The fixture uses a shared public test string and is only suitable
+for local testing. Real servers control their own registration and storage.
+
 Run `tools/tests/mp_roleplay.pwn` as the main script on a private open.mp
 server. The login is a UI test with a public dummy password. Never enter
 a real password. Enter `demo`, select **Max West** to read the rules,
@@ -642,10 +662,37 @@ protection. The test includes a damaging explosion and two car jumps.
 
 Objects include attached accessories. Players can share models. When a skin
 is unavailable the renderer uses a substitute. Overflow queues preserve incoming updates for up to 200 players, 700
-vehicles and 1,000 objects including the active slots. Additional IDs need
+vehicles, 2,000 objects and 2,000 player accessories including active
+slots. Each object retains up to 16 material overrides. Additional IDs need
 another server stream-in. Every 100 ms the client promotes nearby entries
 in batches while keeping the current vehicle and surf support active.
 Overflow memory is released when each queue drains.
+
+### Object and material stress test
+
+Run on Linux with the path to an open.mp installation containing qawno.
+
+```sh
+make -j4 multiplayer-test
+python3 tools/tests/mp_streaming.py ~/OmpServer
+```
+
+The runner starts a temporary server at 127.0.0.1 on port 18333 and
+uses the shared protocol client. The server enables DL and disables
+classic clients to allow object ID 1000. No custom assets are required.
+The client uses the same `/tests` menu available in `mp_streaming.pwn`.
+Run it with one client on an isolated server. The menu loads 500 global
+and 500 personal objects in batches. Each has a texture and a text
+material. The client checks both active and deferred entries, then
+prioritizes the nearest object. The second action changes virtual world
+and interior, replaces the nearest personal object and assigns text to
+slot 15. The last action clears both pools and returns outside.
+The server explicitly controls replacement and removal across worlds.
+
+The separate synthetic test fills 2,000 objects with all 32,000
+overrides and checks camera attachment, editor cancellation and reset.
+These counts measure retained client state. Active draw limits still
+apply, and object placement still uses the existing world bounds.
 
 On the visibility test server, open `/tests` and click **Streaming test**
 to add 24 actors, 63 vehicles and 36 crates. Click again to remove them. These entities
@@ -796,3 +843,56 @@ Separate cases cover
 reordered bullets, seat updates and exit events, and hit matching across
 clock wrap, teleports and gaps in pose history. These are deterministic
 simulations. They do not measure public server latency.
+
+### Input monitor
+
+Compile `tools/tests/mp_keys.pwn` as a standalone open.mp game mode.
+Join and type `/tests` to switch between on foot, driver and passenger or
+toggle the chat display. The server prints key changes and signed axes.
+For the automated test, bind that mode to 127.0.0.1 on port 18331 and run
+
+```sh
+PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_KEYS=1 build/linux/pc_walk_test game /tmp/keys
+```
+
+The Linux test checks the three SCM input queries and requires a press
+and release echoed by the server in each role.
+
+### Server compatibility check
+
+Run the input monitor above as the main mode on a local server with the
+query service enabled. Run `build/multiplayer-test --compat 18331` once
+per server, replacing the port as needed. This test targets loopback only.
+It reports the optional version rule and player list, then makes a single
+join attempt. Success requires a class, spawn and the input monitor's
+response to `/tests`. No game assets or graphical client are required.
+
+| Linux server package | Public version rule | Info and player list | Join result |
+|---|---|---|---|
+| open.mp 1.6.7.3218 | omp 1.6.7.3218 | Passed | Spawn and dialog confirmed |
+| SA:MP 0.3.7 R2-1 | 0.3.7-R2 | Passed | Unsupported server authentication |
+| SA:MP 0.3.7 R2-2-1 | 0.3.7-R2 | Passed | Unsupported server authentication |
+
+The classic builds came from the [sampctl runtime catalog](https://github.com/sampctl/runtimes/blob/master/runtimes.json).
+Their version strings are identical. Keep the package identifier with the
+test results. The server executables are external test inputs.
+
+### Motion regression
+
+Run `make -j4 multiplayer-test` on Linux. The synthetic test sends 100
+snapshots at 20 Hz for a runner at 5 m/s and a car at 40 m/s. It varies
+simulated RTT from 50 to 300 ms in 50 ms steps, adds jitter and reordering,
+and drops one contiguous burst of 1, 5 or 10 snapshots. It samples motion
+at 100 Hz. Each loss row pools six runs. The position reference subtracts
+nominal one-way delay plus the 50 ms interpolation interval for the runner.
+The speed column measures root mean square error against the scripted speed.
+
+| Burst loss | Runner speed error (m/s) | Car speed error (m/s) | Runner mean position error (m) | Car mean position error (m) |
+|---|---|---|---|---|
+| 1% | 2.095 → 1.378 | 13.078 → 6.598 | 0.080 → 0.063 | 0.549 → 0.435 |
+| 5% | 2.424 → 2.031 | 16.592 → 11.770 | 0.100 → 0.109 | 0.689 → 0.617 |
+| 10% | 10.540 → 3.032 | 26.123 → 20.049 | 0.173 → 0.250 | 1.523 → 1.604 |
+
+These are Linux results before and after adaptive interpolation. Smoother
+recovery after the longest burst costs some tracking accuracy. The packet
+simulation excludes rendering, physical Wi-Fi and server processing.

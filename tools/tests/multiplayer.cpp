@@ -49,7 +49,7 @@ struct Fake final : Transport {
             return true;
         }
         const uint8_t want[] = {'S', 'A', 'M', 'P', 127, 0, 0, 1, 97, 30, 'i'};
-        assert(opened && len==sizeof want && !memcmp(data,want,10) && (data[10]=='i' || data[10]=='c'));
+        assert(opened && len==sizeof want && !memcmp(data,want,10) && (data[10]=='i' || data[10]=='c' || data[10]=='r'));
         memcpy(reply, data, len);
         ++sends;
         return true;
@@ -132,6 +132,10 @@ void checks() {
     client.connect(c, 0);
     assert(client.status() == State::Invalid && !socket.opened);
     c = {};
+    strcpy(c.nick,"[Clan]A.$=()@_9");
+    assert(c.valid());
+    strcpy(c.nick,"bad/name");
+    assert(!c.valid());
     strcpy(c.nick, "bad name");
     assert(!c.valid());
     c = {};
@@ -174,6 +178,21 @@ void checks() {
     assert(client.playerStatus()==State::Timeout && client.status()==State::Online);
     client.update(5003);
     assert(socket.sends==9);
+    client.requestVersion(5004);
+    client.requestVersion(5005);
+    assert(socket.sends==10 && socket.reply[10]=='r');
+    const uint8_t rules[]={2,0,7,'v','e','r','s','i','o','n',5,'0','.','3','.','7',1,'a',1,'b'};
+    memcpy(socket.reply+11,rules,sizeof rules);
+    for (int i=0;i<int(sizeof rules);++i) {
+        socket.n=11+i;
+        client.update(5006);
+        assert(!*client.serverVersion());
+    }
+    socket.n=11+sizeof rules;
+    client.update(5007);
+    assert(!strcmp(client.serverVersion(),"0.3.7"));
+    client.disconnect();
+    assert(!*client.serverVersion());
     client.disconnect();
     assert(!socket.opened && !client.active() && !client.info().name[0]);
 }
@@ -967,7 +986,7 @@ static void physicsChecks() {
         setId(crate,i);
         g.scene.rpc(44,crate,sizeof crate,0);
     }
-    assert(g.scene.waiting.full() && g.scene.waiting.find(1000));
+    assert(g.scene.ordinary==1000 && g.scene.waiting.find(1000));
     for (int i=1;i<=1000-Scene::Capacity;i++) {
         setId(crate,i);
         g.scene.rpc(47,crate,2,0);
@@ -1007,6 +1026,58 @@ static void physicsChecks() {
     }
     assert(g.scene.findSlot(1)==0 && g.scene.findSlot(14)==13);
     g.scene.reset();
+    // Exercise all 16 overrides on every DL slot, including deferred objects.
+    const auto baseBytes=mem::tagBytes(mem::TAG_WORLD);
+    uint8_t tint[]={0,0,1,0,255,255,0,0,0,0,0,255};
+    for (int i=1;i<=Scene::MaxObjects;++i) {
+        setId(crate,i);
+        assert(g.scene.rpc(44,crate,sizeof crate,0));
+        setId(tint,i);
+        for (unsigned j=0;j<16;++j) {
+            tint[3]=tint[8]=uint8_t(j);
+            assert(g.scene.rpc(84,tint,sizeof tint,0));
+        }
+    }
+    assert(g.scene.ordinary==2000 && g.scene.materialCount==32000 && !g.scene.materialFailures);
+    auto verifyMaterials=[&](const Scene::Object& o) {
+        for (int j=0;j<16;++j) {
+            assert(o.material[j]);
+            const auto& m=g.scene.materials[o.material[j]-1];
+            assert(m.owner==o.id && m.index==j && m.value.color==(0xff000000u|unsigned(j)));
+        }
+    };
+    for (const auto& o:g.scene.objects) verifyMaterials(o);
+    for (unsigned i=0;i<g.scene.waiting.count;++i)
+        verifyMaterials(g.scene.waiting.entries[g.scene.waiting.order[i]]);
+    // Promote a queued child and parent for the camera, then a different
+    // player object for editing. Neither action may steal the surf slot.
+    auto* queued=g.scene.waiting.find(1999);
+    assert(queued);
+    queued->target=Scene::Object::Parent;
+    queued->parent=1998;
+    setId(crate,1999);
+    send(81,crate,2);
+    assert(g.preview.object==1999 && g.scene.findSlot(1998)>=0 && g.scene.findSlot(1999)>=0);
+    verifyMaterials(g.scene.objects[g.scene.findSlot(1999)]);
+    uint8_t edit[]={0x80|0x68,0x03,0x80}; // local bit followed by 2000 (D0 07)
+    send(117,edit,sizeof edit);
+    assert(g.editor.mode==117 && g.editor.local && g.editor.slot==g.scene.findSlot(2000));
+    assert(g.scene.findSlot(1)==0 && g.scene.findSlot(1999)>=0);
+    auto& edited=g.scene.objects[g.editor.slot];
+    assert(edited.id==2000);
+    tint[8]=88;
+    send(84,tint,sizeof tint);
+    send(28,nullptr,0);
+    assert(!g.editor.mode && g.scene.materials[edited.material[15]-1].value.color==0xff000058);
+    setId(crate,2000);
+    assert(g.scene.rpc(44,crate,sizeof crate,0));
+    assert(!edited.material[15] && g.scene.materialCount==31984);
+    setId(crate,1999);
+    send(47,crate,2);
+    g.scene.reset();
+    assert(g.scene.materials.size()==32 && !g.scene.materialCount && !g.scene.ordinary);
+    assert(mem::tagBytes(mem::TAG_WORLD)==baseBytes);
+    puts("2000 objects, 32000 overrides, deferred camera and editing, material reset OK");
     printf("Stream capacity %u peers, %d vehicles, %d objects, deferred updates, cancellation and reuse OK\n",
            Session::MaxRemote,Session::MaxCars,Scene::Capacity);
     uint8_t style[]={0,0,5};
@@ -2793,7 +2864,7 @@ static void sceneChecks() {
     memcpy(attached+65,paint+2,sizeof paint-2);
     for (int size=40;size<75;size++) {
         assert(scene.rpc(44,attached,size,0));
-        assert(!scene.objects[0].target && scene.materials[0].owner<0);
+        assert(!scene.objects[0].target && scene.materialCount==0);
     }
     assert(scene.rpc(44,attached,75,0));
     assert(scene.objects[0].parent==2 && scene.objects[0].target==mp::Scene::Object::Parent);
@@ -2801,7 +2872,80 @@ static void sceneChecks() {
     paint[8]=99;
     assert(scene.rpc(84,paint,sizeof paint,0) && scene.materials[0].value.color==0xff211663u);
     assert(scene.rpc(47,object,2,0) && scene.objects[0].id<0);
-    assert(scene.materials[0].owner<0);
+    assert(scene.materialCount==0);
+}
+static int streamServerTest(const char* port) {
+    Session g(udp());
+    Config cfg;
+    cfg.dl=true;
+    snprintf(cfg.port,sizeof cfg.port,"%s",port);
+    strcpy(cfg.nick,"StreamTest");
+    g.join(cfg,0);
+    int action=0,destination=-1;
+    bool menu=false;
+    auto request=[&]() { assert(g.chat("/tests")); menu=true; };
+    for (unsigned t=0;t<35000 && g.live();t+=10) {
+        usleep(10000);
+        g.update(t);
+        if (g.phase==Phase::Selecting) g.accept();
+        if (g.phase!=Phase::Playing) continue;
+        auto& scene=g.scene;
+        if (menu && g.dialog.id==41) {
+            assert(g.dialog.rows==3);
+            g.navigate(action++);
+            g.respond(true,"");
+            menu=false;
+        }
+        if (menu) continue;
+        if (!action) request();
+        else if (action==1 && scene.ordinary==1000 && scene.materialCount==2000) {
+            for (auto& o:scene.objects) if (o.material[1] &&
+                !strcmp(scene.materials[o.material[1]-1].value.text,"Destination")) destination=o.id;
+            if (destination<0) for (unsigned i=0;i<scene.waiting.count;i++) {
+                auto& o=scene.waiting.entries[scene.waiting.order[i]];
+                if (o.material[1] && !strcmp(scene.materials[o.material[1]-1].value.text,"Destination"))
+                    destination=o.id;
+            }
+            if (destination<0) continue;
+            assert(scene.waiting.find(destination));
+            g.prioritize(g.spawn);
+            int slot=scene.findSlot(destination);
+            assert(slot>=0 && scene.objects[slot].material[0]);
+            int global=0,personal=0;
+            auto verify=[&](const Scene::Object& o) {
+                assert(o.material[0] && o.material[1]);
+                auto& m=scene.materials[o.material[0]-1];
+                assert(m.owner==o.id && m.value.kind==1);
+                auto& text=scene.materials[o.material[1]-1];
+                assert(text.owner==o.id && text.value.kind==2);
+                if (!strcmp(text.value.text,"Street")) ++global;
+                else if (!strcmp(text.value.text,"Private")) ++personal;
+            };
+            for (const auto& o:scene.objects) verify(o);
+            for (unsigned i=0;i<scene.waiting.count;i++) verify(scene.waiting.entries[scene.waiting.order[i]]);
+            assert(global==500 && personal==499 && !scene.materialFailures);
+            printf("1000 objects, 2000 materials, %u queued, destination %d promoted\n",scene.waiting.count,destination);
+            request();
+        } else if (action==2 && g.world.interior==3 && g.spawn.z==1014 && scene.materialCount==1999) {
+            g.prioritize(g.spawn);
+            int slot=scene.findSlot(destination);
+            if (slot<0) continue;
+            auto& o=scene.objects[slot];
+            if (!o.material[15]) continue;
+            assert(!o.material[0] && !o.material[1] && o.pos[2]==1013);
+            assert(!strcmp(scene.materials[o.material[15]-1].value.text,"Inside"));
+            request();
+        } else if (action==3 && !g.world.interior && !scene.ordinary && g.spawn.z==13.25f) {
+            assert(!scene.waiting.count && !scene.materialCount && !scene.materialFailures);
+            g.leave();
+            puts("World change, interior, reused ID, slot 15 and cleanup OK");
+            return 0;
+        }
+    }
+    fprintf(stderr,"Streaming failed at action %d, phase %d, %u objects, %u materials, %s\n",
+            action,int(g.phase),g.scene.ordinary,g.scene.materialCount,g.error);
+    g.leave();
+    return 1;
 }
 static int visibilityPeer(const char* port) {
     mp::Session g(mp::udp());
@@ -2869,12 +3013,18 @@ static void releaseChecks() {
         io.n=0;
     };
     checkPassenger(1,0,0,0);
-    g.update(3100);
+    g.update(3050);
     g.aim(true,false,eye,0,0,30,false);
     checkPassenger(65,28,0,4);
+    g.update(3100);
+    g.aim(true,false,eye,0,0,30,false);
+    g.sampleKeys({0,0,1,2});
+    g.sampleKeys({});
+    checkPassenger(65,28|(2<<6),1,4);
     g.update(3200);
     g.aim(true,true,eye,0,0,29,false);
     checkPassenger(65,28,4,0);
+    g.resetKeys();
     g.update(3300);
     g.action.special=24;
     g.attack();
@@ -3139,10 +3289,54 @@ static void syncFrameChecks() {
     shortRpc(g)(70,forced,3,45);
     passenger(46,3);
     assert(g.seat==3 && peer.seat!=3);
+    // Lost passenger updates during a drive-by. Only a newer driver
+    // packet can confirm a muzzle now far from the previous seat.
+    g.riding=g.seat=0;
+    g.settings.lagComp=1;
+    passenger(47,1);
+    g.update(1200);
+    auto driveBy=[&](unsigned seq,float x) {
+        begin(seq,206,43); le(1,0); le(2,65535);
+        put(x); put(2); put(3); put(30); put(2); put(3);
+        put(0); put(0); put(0); le(1,28); send();
+    };
+    driveBy(48,18);
+    assert(peer.lastBullet==28);
+    g.peers[1].id=3; g.peerSlot[3]=2;
+    begin(49,200,44,-1,3); le(2,9); le(4,0); le(2,0);
+    bits(4,0); le(4,0); le(2,0); put(18); put(2); put(3); put(.8f);
+    le(2,65535); le(2,32768); le(2,32768);
+    le(2,850); le(1,240); le(1,0); bits(4,0); send();
+    assert(cab.driverId==3);
+    driveBy(50,24);
+    assert(peer.lastBullet==28);
+    driveBy(51,18);
+    assert(peer.lastBullet==51);
+    g.update(1360);
+    driveBy(52,18);
+    assert(peer.lastBullet==51);
     g.leave();
 
     // Decode actual 20 Hz movement packets with one-way delay, jitter,
     // burst loss and order inversions. Sample the display at 100 Hz.
+    struct MotionStats {
+        double speedError{},positionError{};
+        float peak{};
+        unsigned count{};
+        void record(float before,float current,float speed,float expected) {
+            float measured=(current-before)*100;
+            float error=measured-speed;
+            speedError+=error*error;
+            positionError+=fabsf(current-expected);
+            peak=fmaxf(peak,fabsf(measured));
+            count++;
+        }
+        void report(const char* name,int loss) const {
+            printf("%s %2d%% loss: speed RMSE %.3f m/s, peak %.3f m/s, mean position error %.3f m (%u frames)\n",
+                   name,loss,sqrt(speedError/count),peak,positionError/count,count);
+        }
+    };
+    MotionStats foot[11]{},carStats[11]{};
     unsigned scenarios=0,backsteps=0,oldBacksteps=0;
     for (int ping:{50,100,150,200,250,300}) for (int loss:{1,5,10}) {
         g.join({},0);
@@ -3182,6 +3376,11 @@ static void syncFrameChecks() {
             if (last<0) continue;
             const float x=peer.sample(now).x;
             assert(x>=previous-.0001f && x<=peer.to.x+.501f);
+            // Compare with the sender timeline after nominal one-way latency
+            // and the negotiated 50 ms foot blend. Exclude startup and idle tail.
+            const int elapsed=now-ping/2;
+            const bool measure=elapsed>=300 && elapsed<=4900;
+            if (measure) foot[loss].record(previous,x,5,(elapsed-50)*.005f);
             previous=x;
             float motion[3];
             const auto target=car.predicted(now,motion);
@@ -3191,6 +3390,7 @@ static void syncFrameChecks() {
             old+=oldStep;
             oldBacksteps+=oldStep<-.001f;
             float blend=VehicleFollow::advance(car,now,target,motion,.01f,true,fresh,rendered,y,z);
+            if (measure) carStats[loss].record(before,rendered,40,elapsed*.04f);
             backsteps+=rendered<before-.001f;
             assert(blend>0 && blend<=1);
             if (!fresh && gap<=20) assert(blend<1);
@@ -3207,6 +3407,20 @@ static void syncFrameChecks() {
     assert(car.renderBlend(30,0,40,.016f,true,false)==1);
     car.correction=true;
     assert(car.renderBlend(12,0,40,.016f,true,false)==1);
+    for (int loss:{1,5,10}) {
+        foot[loss].report("Foot",loss);
+        carStats[loss].report("Car ",loss);
+        // Guard both smoothness and tracking. Freezing a character can
+        // reduce speed variation while leaving it behind the sender.
+        auto check=[](const MotionStats& m,double rms,double mean,float peak) {
+            assert(m.count && m.speedError<=rms*rms*m.count);
+            assert(m.positionError<=mean*m.count && m.peak<=peak);
+        };
+        check(foot[loss],loss==1 ? 1.6 : loss==5 ? 2.3 : 3.5,
+              loss==1 ? .08 : loss==5 ? .13 : .28,20);
+        check(carStats[loss],loss==1 ? 8 : loss==5 ? 13 : 22,
+              loss==1 ? .5 : loss==5 ? .7 : 1.75,121);
+    }
     printf("Driver backwards steps over 1 mm: %u -> %u\n",oldBacksteps,backsteps);
     assert(!backsteps);
     printf("%u simulated RTT/loss scenarios (50-300 ms, 1/5/10%% drops) OK\n",scenarios);
@@ -3310,6 +3524,22 @@ static void predictionChecks() {
     r.surf={};
     r.time=0xfffffff0u;
     assert(r.sample(84).x==32);
+    // The same 50 ms turn arriving early or late must keep its yaw rate.
+    const float fastEast[]={20,0,0};
+    for (unsigned gap:{25u,50u,95u,125u}) {
+        mp::Vehicle turn{};
+        turn.driverSnapshot(5,{},fastEast,100);
+        turn.driverSnapshot(5,{1,0,0,3},fastEast,100+gap);
+        assert(fabsf(turn.turnRate-60)<.01f);
+        assert(fabsf(turn.predicted(150+gap).angle-6)<.01f);
+    }
+    Remote runner{};
+    runner.synced=true;
+    runner.travel[0]=5;
+    runner.footSnapshot({3,0,0},east,600);
+    assert(runner.from.x<1 && runner.to.x==3);
+    runner.footSnapshot({9,0,0},east,1200);
+    assert(runner.from.x==9 && !runner.travel[0]);
     mp::Vehicle v{};
     v.driverSnapshot(7,{0,0,0,179},north,100);
     v.driverSnapshot(7,{0,.25f,0,-179},north,150);
@@ -3593,11 +3823,64 @@ static int tlsDownload(const char* port,const char* path) {
     return !why && d.models[0].ready==1 ? 0 : 1;
 }
 
+// One loopback attempt. A browser reply alone cannot establish compatibility.
+// The input monitor confirms that the server processed Spawn and a command.
+static int compatibilityTest(const char* port) {
+    mp::Config cfg;
+    if (!*port || strlen(port)>=sizeof cfg.port) return 2;
+    strcpy(cfg.port,port);
+    strcpy(cfg.nick,"[Test]Local.32");
+    if (!cfg.valid()) return 2;
+    mp::Client query(mp::udp());
+    query.connect(cfg,0);
+    for (unsigned t=10;t<=5000 && query.active();t+=10) {
+        usleep(10000);
+        query.update(t);
+        if (query.status()!=mp::State::Online) continue;
+        query.requestVersion(t);
+        if (query.playerStatus()==mp::State::Offline) query.requestPlayers(t);
+        if (*query.serverVersion() && query.playerStatus()==mp::State::Online) break;
+    }
+    printf("Info=%s version=%s players=%u list=%s\n",query.info().name,query.serverVersion(),
+           query.info().players,query.playerStatus()==mp::State::Online ? "OK" : "unavailable");
+    query.disconnect();
+    mp::Session session(mp::udp());
+    session.join(cfg,0);
+    bool selected=false,spawned=false;
+    for (unsigned t=10;t<=12000 && session.live();t+=10) {
+        usleep(10000);
+        session.update(t);
+        if (!selected && session.phase==mp::Phase::Selecting) {
+            printf("Classes=%u skin=%u\n",session.classes,session.spawn.skin);
+            selected=true;
+            session.accept();
+        }
+        if (session.phase!=mp::Phase::Playing) continue;
+        session.onFoot(session.spawn.x,session.spawn.y,session.spawn.z-.9f,0,0);
+        if (!spawned) {
+            if (!session.chat("/tests")) break;
+            spawned=true;
+        }
+        if (selected && session.dialog.id==31) {
+            puts("Spawn and server dialog confirmed");
+            session.leave();
+            return 0;
+        }
+    }
+    fprintf(stderr,"Compatibility test stopped at %s (%s)\n",
+            spawned ? "server dialog" : selected ? "spawn" : "join/class selection",
+            *session.error ? session.error : "no confirmation");
+    session.leave();
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc==3 && !strcmp(argv[1],"--compat")) return compatibilityTest(argv[2]);
     if (argc==4 && !strcmp(argv[1],"--https")) return tlsDownload(argv[2],argv[3]);
     if (argc==3 && !strcmp(argv[1],"--dl")) return downloadTest(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--restart")) return restartTest(argv[2],false);
     if (argc==3 && !strcmp(argv[1],"--reconnect")) return restartTest(argv[2],true);
+    if (argc==3 && !strcmp(argv[1],"--streaming")) return streamServerTest(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--visibility-peer")) return visibilityPeer(argv[2]);
     if (argc==3 && !strcmp(argv[1],"--hud-send")) return hudPeer(argv[2],true);
     if (argc==3 && !strcmp(argv[1],"--hud-watch")) return hudPeer(argv[2],false);

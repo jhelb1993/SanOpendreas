@@ -1,3 +1,4 @@
+#include "platform/pc/pad_state.h"
 #include "game.h"
 #include "platform/pc/atmosphere.h"
 #include "platform/pc/hud.h"
@@ -130,6 +131,7 @@ void move(unsigned held, unsigned down, float dt) {
     if (down & KEY_X)
         edges |= SA_INPUT_INTERACT;
     if ((held & KEY_L) && !pc_vehicle_state().occupied_handle && (held & KEY_DDOWN)) {
+        bits|=SA_INPUT_DUCK;
         if (down & KEY_DDOWN) edges |= SA_INPUT_DUCK;
         held &= ~KEY_DDOWN;
     }
@@ -137,6 +139,14 @@ void move(unsigned held, unsigned down, float dt) {
     pc_actions_update(bits, edges, -game.yaw, dt, &actions);
     float turn = int(!!(held & KEY_DRIGHT)) - int(!!(held & KEY_DLEFT));
     float look = pitch ? 0 : int(!!(held & KEY_DUP)) - int(!!(held & KEY_DDOWN));
+    unsigned extra=0;
+    if (held&KEY_TOUCH) {
+        touchPosition pos{};
+        hidTouchRead(&pos);
+        extra=pc_touch_key(pos.px,pos.py,320,240);
+    }
+    pc_sample_pad(bits,extra,
+                  abs(pad.dx)>36 ? pad.dx/150.f : 0,abs(pad.dy)>36 ? -pad.dy/150.f : 0,turn,-look);
     pc_play_move(&game, &actions, bits, turn * 2.3f, look * 1.7f, dt);
 }
 } // namespace ctr

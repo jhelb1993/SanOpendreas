@@ -82,8 +82,19 @@ struct VehicleFollow {
         // still points forward. Remove only small backwards steps along
         // that axis. Keep lateral corrections and actual reversals.
         if (moving && speed>.1f) {
-            const float dot=sx*motion[0]+sy*motion[1];
             const float along=dx*motion[0]+dy*motion[1];
+            // Dampen timing jitter along the travel axis without delaying
+            // steering, vertical corrections or a server teleport.
+            const float v2=speed*speed;
+            if (speed>1 && along>-.12f*v2 && along<.6f*v2) {
+                const float residual=along-v2*dt;
+                const float gain=dt/(.1f+dt);
+                const float catchup=fminf(2*dt*v2,gain*residual);
+                const float correction=(catchup-t*residual)/v2;
+                sx+=motion[0]*correction;
+                sy+=motion[1]*correction;
+            }
+            const float dot=sx*motion[0]+sy*motion[1];
             float adjust=0;
             if (dot<0 && along>=-speed*(.25f+.12f*speed)) adjust=-dot;
             // Do not advance beyond the frozen endpoint during a packet gap.

@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 257 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Done | 260 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
 | Partial | 78 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1285 | 712 | Platform support has not been reviewed. |
+| Unverified | 1282 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -945,7 +945,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`00E2`](src/game/scm_vm.cpp#L8778) | `GET_PAD_STATE` | Unverified | Partial |
+| [`00E2`](src/game/scm_vm.cpp#L8778) | `GET_PAD_STATE` | Done | Partial |
 | [`015B`](src/game/scm_vm.cpp#L5123) | `SHAKE_PAD` | Unverified | Partial |
 | [`0293`](src/game/scm_vm.cpp#L6627) | `GET_CONTROLLER_MODE` | Unverified | Partial |
 | [`0297`](src/game/scm_vm.cpp#L8287) | `RESET_NUM_OF_MODELS_KILLED_BY_PLAYER` | Unverified | Partial |
@@ -953,7 +953,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`03EE`](src/game/scm_vm.cpp#L6229) | `CAN_PLAYER_START_MISSION` | Unverified | Partial |
 | [`03EF`](src/game/scm_vm.cpp#L11999) | `MAKE_PLAYER_SAFE_FOR_CUTSCENE` | Unverified | Partial |
 | [`03FD`](src/game/scm_vm.cpp#L7109) | `SET_DRUNK_INPUT_DELAY` | Unverified | Partial |
-| [`0494`](src/game/scm_vm.cpp#L8759) | `GET_POSITION_OF_ANALOGUE_STICKS` | Unverified | Partial |
+| [`0494`](src/game/scm_vm.cpp#L8759) | `GET_POSITION_OF_ANALOGUE_STICKS` | Done | Partial |
 | [`04E3`](src/game/scm_vm.cpp#L8313) | `SET_PLAYER_MOOD` | Unverified | Partial |
 | [`0501`](src/game/scm_vm.cpp#L5816) | `SET_PLAYER_CAN_DO_DRIVE_BY` | Done | Partial |
 | [`052C`](src/game/scm_vm.cpp#L7109) | `SET_PLAYER_DRUNKENNESS` | Partial | Partial |
@@ -1587,7 +1587,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`00DB`](src/game/scm_vm.cpp#L8615) | `IS_CHAR_IN_CAR` | Done | Unverified |
 | [`00DD`](src/game/scm_vm.cpp#L8619) | `IS_CHAR_IN_MODEL` | Unverified | Unverified |
 | [`00DF`](src/game/scm_vm.cpp#L8611) | `IS_CHAR_IN_ANY_CAR` | Unverified | Unverified |
-| [`00E1`](src/game/scm_vm.cpp#L8808) | `IS_BUTTON_PRESSED` | Unverified | Unverified |
+| [`00E1`](src/game/scm_vm.cpp#L8808) | `IS_BUTTON_PRESSED` | Done | Unverified |
 | [`00EC`](src/game/scm_vm.cpp#L8828) | `LOCATE_CHAR_ANY_MEANS_2D` | Unverified | Unverified |
 | [`00ED`](src/game/scm_vm.cpp#L8828) | `LOCATE_CHAR_ON_FOOT_2D` | Unverified | Unverified |
 | [`00EE`](src/game/scm_vm.cpp#L8828) | `LOCATE_CHAR_IN_CAR_2D` | Unverified | Unverified |

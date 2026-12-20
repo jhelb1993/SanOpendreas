@@ -1,3 +1,4 @@
+#include "platform/pc/pad_state.h"
 #include "src/multiplayer/codepage.h"
 #include "runtime.h"
 #include "src/multiplayer/rcon.h"
@@ -221,11 +222,15 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
     }
     mp_tick(now,&view);
     static bool touching=false,sampling=false;
-    if ((mp_object_editor() || mp_server_menu() || mp_map_open()) && !dialog) {
+    unsigned extra=0;
+    const bool pointer=mp_object_editor() || mp_server_menu() || mp_map_open();
+    if ((pointer || mp_playing()) && !dialog) {
         if (!sampling) sampling=sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT,SCE_TOUCH_SAMPLING_STATE_START)>=0;
         SceTouchData touch{};
         if (sceTouchPeek(SCE_TOUCH_PORT_FRONT,&touch,1)>0) {
-            if (!touching && touch.reportNum)
+            if (!pointer && !mp_modal() && !mp_typing() && touch.reportNum)
+                extra=pc_touch_key(touch.report[0].x,touch.report[0].y,1920,1088);
+            if (pointer && !touching && touch.reportNum)
                 mp_pointer(touch.report[0].x*.5f,touch.report[0].y*.5f,Width,Height,1);
             touching=touch.reportNum!=0;
         }
@@ -335,6 +340,11 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         pc_actions_update(buttons, pressed, -view.yaw, dt, &actions);
         actions.duck=!pc_vehicle_state().occupied_handle && (pressed & SA_INPUT_NOSE_UP);
         auto axis = [](float v) { return copysignf(fmaxf(0, (fabsf(v) - .16f) / .84f), v); };
+        unsigned padButtons=buttons;
+        if (!pc_vehicle_state().occupied_handle && (held&SA_INPUT_NOSE_UP))
+            padButtons=(buttons&~SA_INPUT_NOSE_UP)|SA_INPUT_DUCK;
+        pc_sample_pad(padButtons,
+                      extra,axis(controls.strafe),-axis(controls.forward),axis(controls.turn),-axis(controls.look));
         pc_play_move(&view, &actions, buttons, axis(controls.turn) * 2.3f, axis(controls.look) * 1.7f, dt);
     }
     pc_world_draw(&view, Width, Height);

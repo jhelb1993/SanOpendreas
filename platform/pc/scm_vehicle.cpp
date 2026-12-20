@@ -1,3 +1,4 @@
+#include "platform/pc/pad_state.h"
 #include "platform/pc/fight.h"
 #include "platform/pc/audio.h"
 #include "platform/pc/vehicle_velocity.h"
@@ -227,7 +228,7 @@ struct VehicleHost final : scm::Host {
         for (int i=pc_police::Bike;i<pc_police::End;i++)
             if (id==pc_police::vehicles[i-pc_police::Bike] && pc_police::available(i)) return i;
         for (int i=0;i<ModelCount;i++) if (id>0 && modelFor(i).ide.id==id) return i;
-        return -1;
+        return trafficModelType(id);
     }
     bool modelResident(int id) override { return typeFor(id)>=0; }
     int createCar(int id,float x,float y,float z) override {
@@ -890,6 +891,12 @@ struct VehicleHost final : scm::Host {
     }
     const char* serverInfo(bool name,int& port) override { return mp_game::serverInfo(name,port); }
     void clickTextDraw(unsigned id) override { mp_game::clickTextDraw(id); }
+    int padState(int pad,int button) override { return pc_pad_value(pad,button); }
+    bool isButtonPressed(int pad,int button) override { return padState(pad,button)!=0; }
+    void readSticks(int pad,int32_t& x,int32_t& y,int32_t& rx,int32_t& ry) override {
+        x=padState(pad,0); y=padState(pad,1);
+        rx=padState(pad,2); ry=padState(pad,3);
+    }
     int networkUI(unsigned op,int arg) override { return mp_game::networkUI(op,arg); }
     void networkChat(const char* line) override { mp_game::networkChat(line); }
     void setNetworkAction(unsigned action) override { mp_game::setNetworkAction(action); }
