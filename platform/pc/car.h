@@ -81,7 +81,7 @@ struct Car {
     Ignition ignition=Ignition::Auto;
     bool engineOn() const {
         return health>0 && flooding<.65f && !mods.engineBroken &&
-               (ignition==Ignition::On || (ignition==Ignition::Auto && (occupied || traffic || remoteDriver)));
+               (ignition==Ignition::On || (ignition==Ignition::Auto && (occupied || traffic || remoteDriver || order.driver)));
     }
     float engineRatio,rawSteer,rearSteer;
     // CAutomobile::ProcessControlInputs, before speed limiting the front axle.
@@ -114,6 +114,11 @@ struct Car {
     unsigned coast;
     float riderDelay{}; // Send the impact to a network passenger before leaving.
     float knockOffSpeed{}; // Deferred until the vehicle contact solver finishes.
+    struct ScriptDrive {
+        int driver,target,opcode;
+        float gap,x,y;
+    } order{};
+    void stopOrder();
     int mission,style;
     float cruise;
     float aiTraction=1;
@@ -159,6 +164,7 @@ extern int selected;
 inline Car& current() { return cars[selected]; }
 const Model& modelFor(int type);
 void streamTraffic(original_world& world,bool lowEnd);
+void loadedTraffic(scm::LoadedCarChoices& choices);
 int chooseTrafficType(unsigned roll);
 int trafficModelType(int id);
 void streamTuning(original_world&);
@@ -219,6 +225,7 @@ void deckOffset(int handle,float (&local)[3],float x,float y,float z);
 // Local-space finite wheel cylinders. A null direction tests a synced hit point.
 unsigned traceTyre(const Car&,const float* local,const float* direction,float& depth);
 bool traceBody(const Car& car,const float* from,const float* direction,float& range);
+void deckPoint(const Car& car,const float (&local)[3],float& x,float& y,float& z);
 bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z);
 bool exitCar();
 bool dragDriver(float x,float y,float z);

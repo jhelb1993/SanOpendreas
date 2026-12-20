@@ -1488,11 +1488,13 @@ bool traceBody(const Car& car,const float* from,const float* direction,float& ra
     }
     return hit;
 }
-bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z) {
-    if (handle<1 || handle>Capacity || !supports(cars[handle-1])) return false;
-    const auto& car=cars[handle-1];
+void deckPoint(const Car& car,const float (&local)[3],float& x,float& y,float& z) {
     Vec pos=origin(car)+Frame(car).rotate(local[0],local[1],local[2]);
     x=pos.x; y=pos.y; z=pos.z;
+}
+bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z) {
+    if (handle<1 || handle>Capacity || !supports(cars[handle-1])) return false;
+    deckPoint(cars[handle-1],local,x,y,z);
     return true;
 }
 static float deckHeight(const Car& car,float x,float y) {

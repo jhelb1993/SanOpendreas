@@ -252,6 +252,8 @@ int main(int argc, char **argv) {
                 if (event.type==SDL_TEXTINPUT) mp_text(event.text.text);
                 if (event.type==SDL_KEYDOWN) {
                     switch (event.key.keysym.sym) {
+                    case SDLK_HOME: case SDLK_END: case SDLK_LEFT: case SDLK_RIGHT:
+                    case SDLK_DELETE: pc_mp_menu_key(event.key.keysym.sym); break;
                     case SDLK_UP: mp_chat_recall(-1); break;
                     case SDLK_DOWN: mp_chat_recall(1); break;
                     case SDLK_ESCAPE: mp_chat_cancel(); break;

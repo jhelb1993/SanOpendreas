@@ -181,6 +181,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The 0.3.7 client reads the multiplier without applying it to these rates.
   Two spare vehicle requests can preload models flagged by InitGame.
   Live vehicles take precedence. Disabled lag compensation suppresses BulletSync.
+  Mode 0 sends the firing ray through AimSync (203). A remote fire bit
+  in 207, 200 or 211 uses at most one shot per aim sample, limited by
+  the shared 60 Hz weapon interval. Require movement within 150 ms and
+  aim within 200 ms. Reject reloads, handcuffs and distant aim origins.
+  Trace the current local pose in the foot or seat frame, falling back
+  to head and torso capsules if the skeleton is stale. Check map and
+  dynamic cover before reporting TAKE via RPC 115. No historical pose
+  matching occurs in this mode, so moving targets can leave the ray.
+  For modes 1 and 2, reject self hits, unknown bullet target types and
+  entity offsets outside ±300 m per axis before playing the shot.
   Mode 1 encodes impacts in the target's local axes using HitFrame in
   `src/multiplayer/hit.h`. Mode 2 subtracts position only. RPC 115
   uses the last rendered HAnim pose for players and actors. The manual
@@ -319,6 +329,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Rank each pool once and preserve queue order on ties. Require a 20%
   distance advantage from the player or spectator camera for ordinary
   swaps. Protect riding, boarding, surf, attachment and edit targets.
+  Rank nested attachments by their active root, including its player
+  or vehicle. Camera, edit and surf chains give their root entity priority
+  in the player and vehicle pools too. Missing or cyclic chains do not
+  reserve parent slots. A successful RPC 44 replacement or RPC 47 removal
+  clears camera bindings and rider links for active and deferred peers.
   RPC 70 promotes its vehicle immediately. Camera and editor requests
   (81, 116, 117) promote deferred objects and their parent chains up
   to 32 levels, rejecting cycles. Interior and position RPCs reset
@@ -344,13 +359,28 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   (15 ms on LAN, capped at 150 ms). After a gap longer than two intervals
   and at most 500 ms, allow a double interval capped at 150 ms for the
   first correction. For sustained, aligned travel, use the projected
-  distance and packet speed to adjust the blend instead. Spread timing
-  error over at least 125 ms and cap the blend at 150 ms. Bridge gaps of
+  distance and packet speed to adjust the blend instead. For small timing
+  errors use a 190 ms correction window. Reduce it to 115 ms as the
+  backlog grows, keeping at least two negotiated intervals. Cap the
+  resulting aligned blend at 240 ms and the rate factor at 2.6. Bridge gaps of
   501–750 ms only when the next position agrees with prior velocity
   within one metre horizontally and vertically and travel continues.
-  Snap on teleports or support changes.
-  FootSync preserves the animation flags. Explicit loop, freeze and blend
-  settings apply to network clips. RPC 86 retains its own timing.
+  Following CRemotePlayer::UpdateOnfootSpeedAndPosition, snap when the
+  error exceeds 2 m on either horizontal axis or 1 m vertically. During
+  verified continuous motion only, allow the horizontal error to reach
+  8 m per axis while recovering from lost packets. Snap on support changes.
+  For characters on foot, decay the shortest heading error by 25 percent
+  per 1/30 s, independent of display rate. This adapts the reference
+  quaternion blend to the upright character's yaw.
+  FootSync preserves the animation flags except for queued markers with
+  bit 31 set, which CRemotePlayer::UpdateOnfoot discards. Without an
+  explicit animation, use the walk and sprint controls and horizontal
+  speed to select the skin or player gait. A jump with positive vertical
+  velocity can start a launch, glide and landing sequence. Keep inferred
+  clips separate from the received animation ID. Vertical velocity still
+  affects position prediction but does not set stride speed.
+  Explicit loop, freeze and blend settings apply to network clips.
+  RPC 86 retains its own timing.
   FootSync decodes the compressed velocity in metres per second. After
   the interpolation period, predict at most 100 ms or 1 m of extra
   movement. Hold that position until the next update. If the next sample
@@ -388,6 +418,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   resume at the current animation time after a delayed library load.
   RPCs 86/87 apply and clear named IFP clips, RPC 88 changes the local
   special action. Packet 207 carries special actions and animation indices.
+  ClearPlayerTasks (87) clears the remote clip, flags and inferred gait.
+  Compare the RPC message number with the last received movement so a
+  delayed packet cannot restart a cancelled pose. Hang-up (13) only
+  cancels a phone call (11). Report zero during PHONE_OUT. Ignore phone,
+  prop and urination starts in vehicles. Enter/exit input also cancels
+  dances, hands-up and urination. Duplicate prop grants keep the current
+  use clip. Remote cuffs and carry survive transition codes 3 and 4.
   The PC, Vita and 3DS builds share `tools/omp.mk` and `tools/omp_protocol.py`.
   An explicit OMP_RAKNET path or a sibling open.mp checkout takes priority.
   Otherwise the generator checks the SHA-256 hashes of SAMPRakNet.cpp,
@@ -572,7 +609,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   reported in packet 207. Walking while crouched without aiming selects
   the sneak cycle online. SAMPFUNCS 0AFD feeds the RPC 88 handler and
   0B62 reads local or streamed player actions with a validity condition.
-  Moving upper-body actions sample pelvis and legs from locomotion. Prop placement and transition timing
+  Moving upper-body actions sample pelvis and legs from locomotion.
+  Snapshot those same bones on blend-out. Transfer the stride phase
+  between locomotion and the leg track when a moving actor starts or
+  ends a phone, item or carry clip. Prop placement and transition timing
   still need original-client comparisons. On PC, Vita and 3DS, offline task 07A7
   (also started by pickup 370) and online action 2 select the same
   local flight controller. 0A0C checks the active player task.
@@ -602,7 +642,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   ped clearance and excludes swimming and vehicle seats. 0819 queries the
   loaded collision column below the actor and returns zero clearance when
   no ground is available.
-  RPCs 36/58 manage 128 shared and player-specific 3D labels. Resolve
+  RPCs 36/58 use 3D label IDs 0–1023 for global labels and 1024–2047
+  for player-specific labels. Session::TextLabels maps each wire ID to a
+  dense index in 64-entry HUD pages. Only received strings allocate text
+  storage. Decode before replacing a label. Removal frees its string
+  and moves the final entry into the hole. GMX and leave free all strings
+  and overflow pages. Draw only live entries and look up attached owners
+  by peerSlot or carSlot, checking the current render ID after swaps. Resolve
   player and vehicle offsets each frame, test distance and optional line
   of sight and draw multiline text with inline colours through the HUD.
   The local vehicle (17777), world (17778) and avatar (17779) fixtures
@@ -641,7 +687,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - Interior changes on Unix, Vita and 3DS use one active area in the PC
   SCM host. RPC 156 updates it even during class selection. RPC 118
   reports each change once. Disconnect restores the offline area.
-  The server controls virtual-world streaming independently. SCM 04BB,
+  In 0.3.7 the server controls virtual worlds through stream-in and
+  stream-out events. The client has no numeric world ID in that mode.
+  In 0.3.DL RPC 48 also selects the world for model downloads and local
+  cash drops. Interior changes and explicit world changes invalidate
+  movement history, pending contacts, projectile effects and hit tests.
+  Repeated assignments preserve the current spatial state. SCM 04BB,
   077E, 0860 and 09E8 use the same area state. 0972 and 088C place
   actors and vehicles by centre. Player placement resets the collision
   gather and walking waits for nearby collision. A blocked arrival
@@ -649,8 +700,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPC 12 preserves the supplied centre. RPC 13 waits up to two seconds
   for destination collision in the active area before the SCM 02CE trace.
   It tries the requested height first, then a high trace, retaining the
-  supplied height on a miss. RPC 65 keeps a streamed vehicle in the session
-  while excluding it from other areas' physics, rendering and boarding.
+  supplied height on a miss. RPC 164 supplies the initial vehicle interior
+  at byte offset 28. RPC 65 updates it while the vehicle stays streamed.
+  Vehicles outside the active area are excluded from rendering, physics,
+  boarding, bullet hits and cover tests.
   The local occupied car stays active during an area transition.
   RPC 33 selects restaurant or Ammu-Nation stock through the VM's 075E,
   075F, 0760, 07B0 and 087C data path. Purchases use the local inventory,
@@ -796,7 +849,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   196/200-byte layouts with 32-bit counters are interpreted. A one-byte
   death creates a legacy display drop with an owner, removed by RPC 97.
   RPC 166 also uses the InitGame death amount for local money drops
-  (32 entries, 30 seconds, same interior). They never send RPC 131 or
+  (32 entries, 30 seconds, same interior and known virtual world). They never send RPC 131 or
   consume server pickup IDs. Regular server pickups use RPC 63 for removal.
 - SA:MP audio RPCs 41 and 42 set or clear a single stream in `mp::Session`.
   The client asks before contacting a new HTTP(S) origin. Disconnect clears
@@ -887,17 +940,40 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   removal. The Linux SDL event handler keeps text input
   active through character keydowns. During dialog or TextDraw selection
   SDL releases relative mouse capture. Clicks use the same HUD scale and
-  layout as rendering. The topmost selectable label receives RPC 83.
+  layout as rendering. Draw TextDraws in ascending wire ID order regardless
+  of slot reuse. The highest selectable ID under the pointer receives
+  RPC 83 on SDL left-button release. Touch and controller confirmation
+  use the same hit test or focused ID.
   A single click selects a list row, a double click confirms the row,
   the mouse wheel navigates and a right click cancels.
-  Vita uses SELECT to open the system
-  IME, including its password mode. The 3DS uses its touch keyboard.
+  Chat and dialog editors use one cursor position per code-page byte.
+  SDL uses Left, Right, Home, End, Delete and Backspace. The 3DS uses
+  its touch keyboard and D-pad Left/Right. Vita uses SELECT to open
+  the system IME, including its password mode. Measure the masked text
+  for the password caret. RPC 101 samples the sender's RGB at receipt
+  and resets the message body to white before inline colour changes.
+  Run python3 tools/tests/mp_streaming.py ~/OmpServer --interface for
+  the isolated Linux protocol and SDL tests.
   Run tools/tests/mp_interface.pwn locally on port 17777 with
   build/multiplayer-test --interface and the Linux walk test using
   PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_UI=1.
 - Multiplayer world edits live in mp::Scene. RPCs 44/45/46/47/99/122
-  share the object pool with player accessories (RPC 113). Position and Euler
-  angles advance from a timestamped start pose at the server speed.
+  share the object pool with player accessories (RPC 113). RPC 99 advances position
+  at the specified speed. CObject::Move enables rotation only when all
+  three angles exceed -999 degrees. Build the target in Z-X-Y order and
+  interpolate unit quaternions along the shortest arc by the fraction
+  of distance travelled. Convert the result to the shared Z-Y-X pose
+  used by rendering, attachments and collision. RPCs 45 and 46 restart
+  the remaining path from the corrected pose at the same linear speed.
+  RPCs 45, 46, 99 and 122 use the original receive tick for packets held
+  behind an ordered-channel gap. Clamp reordered edits to the preceding
+  move start. A completed trajectory remains available for a delayed stop,
+  pose correction or replacement move until the next motion edit.
+  RPC 122 carries only the 16-bit object ID. Servers using the optional
+  tools/multiplayer/stop_object.inc send the final position and rotation
+  immediately afterwards via standard RPCs 45 and 46.
+  Newly promoted objects are sampled after the network queue drains so
+  queued platforms enter the collision grid at their current pose.
   platform/pc/multiplayer.cpp builds render matrices and a Q12 collision
   sector from the same scm::ObjectPose rotation as SCM 0453. Network IDs
   stay outside the mission object pool. The sector is invalidated on
@@ -915,8 +991,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   object. Released slots join a free list and empty scene rebuilds
   return excess pages after dropping old renderer pointers. A session
   reset also releases these pages. Texture names resolve against local dictionaries.
-  Strip a trailing .txd extension on all targets. Linux also checks the
-  source model dictionary if the supplied dictionary misses.
+  Strip a trailing .txd extension on all targets. If the supplied dictionary
+  misses, try the source model dictionary. After mesh deduplication, the
+  converter stores a case-insensitive dictionary hash prefix in each mesh
+  key and marks catalog key zero with VW_TXD_PREFIXES. CTR3 copies the
+  catalog unchanged. Legacy packs with key zero unset retain direct lookup.
+  Texture records still store full keys. No geometry or directory size changes.
   Text uses the game font, up to 256 bytes and a 16-entry texture cache.
   Linux uses original IDE meshes or PC cache v3. Batches retain the source
   material index. VW4 and CTR3 append a CRC-covered model ID and texture
@@ -1203,8 +1283,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   offers Drive-by Uzi in /tests. PC_TEST_MP_DRIVEBY with PC_TEST_MP_CAR
   checks both seats, 0470, 041A and 02E0. Run multiplayer-test --driveby
   PORT alongside it to check the relayed state on a second client.
-  On-foot sync (207) carries a vehicle ID and world-space relative
-  position when standing on a streamed vehicle. The walker projects
+  On-foot sync (207) carries a vehicle ID and a vehicle-local
+  ped centre when standing on a streamed vehicle. The walker projects
   support patches from collision spheres and keeps the contact point in
   vehicle space across movement and rotation. Jumping, walking off, a
   destroyed vehicle or a stream-out releases the contact. This does not
@@ -1217,21 +1297,36 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   ground hit on Linux, Vita and 3DS. The walker records its foot position
   in the object's basis and transforms it after scene movement each tick.
   A generation counter prevents a reused slot or ID from carrying a rider.
-  The wire offset uses world axes and the ped centre. Vehicle support takes
-  precedence. Attachments carried by players or vehicles have no independent
+  Packet 207 uses the ped centre in support-local axes. Remote players
+  transform that offset each frame with the object's current collision pose
+  or the vehicle's physics frame. Each component must be finite and within
+  ±100 units. Vehicle support takes precedence. Attachments carried by players or vehicles have no independent
   collision support. No SCM attachment is created by standing on a platform.
   Unix, Vita and 3DS compile the gameplay files listed in platform/pc/sources.mk.
   The Unix and Vita world renderer and the 3DS draw loop call mp_fixed_view
   before drawing and restore the gameplay view afterwards. RPCs 157, 158
   and 162 set or restore the server camera. RPC 82 interpolates the eye
-  and look point independently. RPCs 124, 126 and 127 enable spectating
+  and look point independently using the cosine easing of GTA's vector
+  camera commands. Ignore RPC 82 durations outside 1..INT32_MAX ms.
+  RPCs 124, 126 and 127 enable spectating
   and select a player or vehicle. Normal and side views follow the target,
   fixed mode holds the eye still, and missing targets retain the last view.
-  While watching, the client sends spectator sync (212) every 50 ms,
+  Prioritize remote models and network entities around the watched target
+  or scripted eye. Pin the vehicle of a watched passenger or driver too.
+  After a stream gap, moving cameras cut to the reacquired transform.
+  Fixed cameras preserve their eye. Check the vehicle ID before sampling
+  the local render slot. While watching, the client sends spectator sync
+  (212) every 50 ms with signed pad axes, button edges and camera position,
+  clears queued controls on entry and respawn,
   hides the local actor and gameplay HUD, and keeps chat and menus usable.
   Leaving spectator mode goes through the spawn path (RPC 52). A release
   (124 off) waits until the end of the receive batch so an accompanying
   SpawnPlayer (129 with value 2) produces only one spawn acknowledgement.
+  Driver and loose-body motion share the server connection's 16-bit
+  sequence space. Ignore duplicate or older transforms across ownership
+  changes for two seconds after a sample. A new driver clears a previous
+  driver still occupying the seat after a lost exit and invalidates the
+  old trailer sample. Passenger packets never take over the car transform.
   Driver sync carries WXYZ orientation and
   3D velocity. Remote vehicles interpolate heading, pitch and roll.
   Extrapolate remote driving and loose vehicle positions for up to
@@ -1246,8 +1341,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   turning velocity with Simpson’s rule and stop braking at zero speed.
   On aligned vehicle paths above 5 m/s estimate time from displacement
   and mean velocity when it agrees with the arrival gap within 80 ms.
-  VehicleFollow smooths the along-track correction over about 100 ms
-  and limits forward catch-up on this path. Lateral and explicit server
+  Compare horizontal errors per axis. Snap driven vehicles above 8 m
+  except for aligned motion from the same driver. The vertical limit is
+  0.5 m on roads and 2 m for boats, planes and helicopters. Packets
+  209 and 210 use 6 m horizontally per axis and 3 m vertically.
+  VehicleFollow smooths along-track corrections over 85–160 ms
+  according to the backlog, limiting extra catch-up to 1.65 times
+  the reported speed. For gaps above 150 ms through 750 ms the same
+  driver may bridge a large correction if the wire displacement agrees
+  with velocity within 3 m horizontally and 1 m vertically. Require
+  aligned forward motion, reset on stream-in, loose motion or explicit
+  correction. The 150 ms prediction horizon remains unchanged.
+  The Linux multiplayer-test decodes 20 Hz packets at six simulated
+  round-trip delays with burst and scattered drops. A separate 700 ms
+  recovery test exercises clock wrap and driver changes at 20–120 Hz. Lateral and explicit server
   corrections retain their original timing.
   Remote collision velocity and wheel rates use the predicted tangent.
   Freeze motion after the prediction limit. Remote wheels use separate
@@ -1290,7 +1397,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPC 148/149 and the trailer ID in packet 200 feed the SCM host links
   behind 0893, 07AB and 07AC. Preserve offline car links across sessions.
   The cab driver sends packet 210 with trailer position, orientation and
-  velocities. Repeated cab packets preserve the last trailer sample.
+  velocities. Repeated cab packets from the same driver preserve the
+  last trailer sample. Deferred tractors keep their hitch links, so a
+  visible trailer still rejects packet 209 until it is detached.
   VehicleHost::placeLinked keeps the SCM link but defers to packet 210
   for 350 ms, then resumes the hitch solver. The hitch skips collisions
   between the two linked bodies.
@@ -1634,13 +1743,44 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   take turns chatting in pairs and run sideways from approaching vehicles.
   The 60 Hz step uses path heights outside the local collision window.
   SCM character queries read handles 2–16. Handle 1 remains the player.
+- Offline SCM vehicle orders on desktop, Vita and 3DS live on the
+  controlled Car. VehicleHost validates the driver and binds 05F1–05F4,
+  07F8 and road missions from 06E1 and 00AF. Positive targets identify
+  cars, negative targets track actors and zero uses the player for pursuit.
+  trafficStep updates these cars before ambient traffic at 60 Hz, including
+  slot zero. CCarCtrl escort and pursuit goals use shared scm_traffic.h
+  calculations. Distant goals use short road links refreshed every 30
+  ticks. Vehicle and actor release invalidate references before slot reuse.
+  09B2 samples the three permanent and up to six ready street models
+  using vehicles.ide classes and frequencies, without starting a load.
+  PC_TEST_DRIVE=1 PC_TEST_CONVOY=1 exercises these paths in pc_walk_test.
+- Offline gang wars on desktop, Vita and 3DS reuse Vm::gangCasualty
+  and Vm::advanceGangWar. The PC host connects lethal player hits,
+  gangOpposition and timed HUD notices. A dedicated gangDefense hook
+  allows local counterattacks without enabling unrelated DS map brains.
+  The YOLO loadout enables wars and restores the previous Story switch
+  when toggled off. Story scripts control the switch with 0879.
+  The VM checks mission gating (08A3), training (08AC, 08B3) and
+  zone restrictions (090C, 090D). 087A includes the approach and breaks.
+  0A03 requires an active wave. See the DS rules below for timing.
+  Recruitment prefers existing ambient rivals within 35 m. Fill one
+  vacant slot per poll from the street paths. A wave member can pursue
+  up to 50 m and is exempt from ordinary population trimming. Only the
+  living-to-dead transition advances the wave counter. The offline
+  radar clips live zone rectangles to the same disc as multiplayer
+  zones and marks the encounter and its opponents. Training hides
+  this overlay. Control persists only in the current game.
+  PC_TEST_TURF exercises PCDRIVE damage in YOLO. PC_TEST_GANG covers
+  all eight commands, training, capture and a failed defence.
 - Ambient gangs use the same actor slots and paths. The SDL loading job
   reserves three skins per gang (two at Low-End startup) from pedgrp.dat
   groups 42–49, separate from drivers and ordinary walkers. The two unused
   aliases of the Aztecas do not get separate slots. The zone strengths,
   popcycle gang percentage and SCM flags 08EA and 0983 affect new arrivals.
   Regular spawns prefer distinct models and stop at the available skins.
-  Gang-only mode permits repeats. 076C and 076D modify and read the same
+  Gang-only mode permits repeats. With gang wars enabled Ballas and
+  Vagos can also reuse a skin to reach three opponents on Low-End.
+  076C and 076D modify and read the same
   strengths used by 08E2. 089F reports the live actor type.
   CGangs::GetRandomWeapon uses the DS gang table or the three 0237
   choices on a one-in-three roll per spawn. An empty choice leaves the
@@ -2128,7 +2268,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   selects 4062 for the join and challenge response. Switching endpoints
   clears the option. DL skin RPCs 32/68/128/153/171 preserve registered custom IDs.
   In `src/multiplayer/download.inc`, RPC 179 announces up to 512 models.
-  RPC 48 selects global and current-world entries after a 100 ms debounce.
+  RPC 48 selects global and current-world objects after a 100 ms debounce.
+  Skins apply in all worlds. Keep inactive registered objects in the scene
+  and resolve their base again for drawing and collision on world changes.
+  Identical RPC 179 records preserve in-flight transfers. Replacements
+  retain verified files by type, CRC32 and size. Entries sharing a file
+  reuse its verification in the same session. Reads still check the bytes.
   The shared session requests DFF and TXD by CRC32 (181/182) and pumps
   one nonblocking HTTP or HTTPS transfer at a time. By default RPC 183 links must
   match the selected IPv4 address and game port or 7777. The optional
@@ -2162,7 +2307,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   objects. Each tick handles one DFF with its embedded COL, one TXD upload
   or one geometry reduction. For eligible meshes the renderer selects the
   reduced index list beyond 42 m or six bounding radii, whichever is larger.
-  Base meshes cover failed loads. SetObjectMaterial uses a signed
+  Use the base mesh during streaming. Rejected objects select the SA:MP
+  NoModelFile placeholder (18631) when present in the catalog, with the
+  base as fallback in packs without it. SetObjectMaterial uses a signed
   16-bit source model for negative DL IDs. Look up its registered TXD
   by model and texture name without requiring a resident source mesh.
   A draw miss queues one private texture for a later streaming tick.
@@ -2179,7 +2326,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   volumes. Ground queries use the same full-detail records at either LOD.
   `python3 tools/tests/mp_custom_models.py ~/OmpServer` exercises valid
   and malformed files on Linux using a temporary loopback server on
-  port 18317 and local GTA data. Build the Linux pc_walk_test first.
+  port 18317 and local GTA data. The valid fixture switches worlds from
+  0 to 7 and back, checking visibility, collision and download budget.
+  Build the Linux pc_walk_test first.
   Join Game shows Grove Street from above while loading and connecting.
   RPC 128 selects the class skin for the 3D preview. Selection tracks
   RPCs 12/13 and 19 separately from spawn coordinates. RPCs 157/158 set

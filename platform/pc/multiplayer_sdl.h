@@ -15,6 +15,15 @@ static inline void pc_mp_text_focus(void) {
     if (!active && SDL_IsTextInputActive()) SDL_StopTextInput();
 }
 static inline void pc_mp_menu_key(SDL_Keycode key) {
+    if (mp_typing()) {
+        switch (key) {
+        case SDLK_HOME: return mp_chat_move(-128);
+        case SDLK_END: return mp_chat_move(128);
+        case SDLK_LEFT: return mp_chat_move(-1);
+        case SDLK_RIGHT: return mp_chat_move(1);
+        case SDLK_DELETE: return mp_chat_forward_delete();
+        }
+    }
     switch (key) {
     case SDLK_F4: mp_close(); break;
     case SDLK_ESCAPE: mp_keypress(MP_BACK,0); break;
@@ -29,7 +38,12 @@ static inline void pc_mp_menu_key(SDL_Keycode key) {
     pc_mp_text_focus();
 }
 static inline int pc_mp_dialog_event(SDL_Window* window,const SDL_Event* event) {
-    if (event->type==SDL_MOUSEMOTION || event->type==SDL_MOUSEBUTTONDOWN) {
+    if (event->type==SDL_MOUSEBUTTONUP || event->type==SDL_MOUSEBUTTONDOWN) {
+        if (event->button.button==SDL_BUTTON_LEFT) {
+            if ((event->type==SDL_MOUSEBUTTONUP)!=mp_selecting_labels()) return 1;
+        } else if (event->type==SDL_MOUSEBUTTONUP) return 1;
+    }
+    if (event->type==SDL_MOUSEMOTION || event->type==SDL_MOUSEBUTTONDOWN || event->type==SDL_MOUSEBUTTONUP) {
         int motion=event->type==SDL_MOUSEMOTION;
         if (!motion && event->button.button==SDL_BUTTON_RIGHT) pc_mp_menu_key(SDLK_ESCAPE);
         else if (motion || event->button.button==SDL_BUTTON_LEFT) {

@@ -19,6 +19,7 @@ static inline const uint8_t* mp_tint(const mp_material* mat,const uint8_t* base,
     for (int i=0;i<4;i++) rgba[i]=mat->kind==2 ? 255 : (uint8_t)(mat->color>>(8*i));
     return rgba;
 }
+int mp_custom_fallback(const mp_placement*);
 int mp_draw_custom(const mp_placement*,const unsigned char* light,void* view);
 unsigned mp_material_texture(const mp_material*);
 int mp_bind_stock_material(void* view,const mp_material*);

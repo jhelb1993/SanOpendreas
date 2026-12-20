@@ -89,6 +89,16 @@ int vehparse_ide(const char *text, size_t length, vehparse_ide_entry **entries,
             }
             if (n >= 11) {
                 vehparse_ide_entry v = {0};
+                static const char *const classes[] = {
+                    "normal", "poorfamily", "richfamily", "executive", "worker", "big",
+                    "taxi", "moped", "motorbike", "leisureboat", "workerboat", "bicycle"
+                };
+                v.car_class = -1;
+                for (unsigned i = 0; i < sizeof classes / sizeof *classes; ++i)
+                    if (case_equal(tokens[7], classes[i])) v.car_class = (int8_t)i;
+                int32_t frequency;
+                if (integer(tokens[8], 10, &frequency) && frequency > 0 && frequency <= 255)
+                    v.frequency = (uint8_t)frequency;
                 int32_t id;
                 uint32_t flags;
                 int valid = integer(tokens[0], 10, &id) &&

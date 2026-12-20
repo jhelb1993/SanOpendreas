@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 260 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
-| Partial | 78 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
-| Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1282 | 712 | Platform support has not been reviewed. |
+| Done | 274 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Partial | 76 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
+| Open | 0 | 0 | The required platform behaviour is missing. |
+| Unverified | 1279 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -45,7 +45,7 @@ Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs
 |---|---|---|---|
 | [`081F`](src/game/scm_vm.cpp#L9489) | `IS_THIS_MODEL_A_PLANE` | Unverified | Done |
 | [`0820`](src/game/scm_vm.cpp#L9490) | `IS_THIS_MODEL_A_HELI` | Unverified | Done |
-| [`09B2`](src/game/scm_vm.cpp#L9475) | `GET_RANDOM_CAR_MODEL_IN_MEMORY` | Open | Done |
+| [`09B2`](src/game/scm_vm.cpp#L9475) | `GET_RANDOM_CAR_MODEL_IN_MEMORY` | Done | Done |
 | [`0A01`](src/game/scm_vm.cpp#L9491) | `IS_THIS_MODEL_A_CAR` | Unverified | Done |
 
 ## Model streaming commands
@@ -141,8 +141,12 @@ Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs
 ## Vehicle pursuit and formation handlers
 
 Offline PC, Vita and 3DS patrols use 00AD for cruise speed, 00AE for
-emergency driving and 00AF for ram and block missions (2–6). Other
-vehicle missions and driving styles still need separate verification.
+emergency driving and 00AF for ram and block missions (2–6).
+Scripted road drivers support the four escort positions, adjustable
+follow distance and moving targets. 06E1 and 00AF support road orders
+including pursuit, interception, drive-by positioning and wandering.
+Parking lacks final heading alignment. Flight, boat and recorded routes
+are still missing from these two commands on the SDL backend.
 
 00AF and 06E1 dispatch the named mission IDs 0–68. The DS uses local
 roads and existing flight and boat controllers. Verify each mission
@@ -154,12 +158,12 @@ unless a target vehicle supplies the destination.
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
 | [`00AF`](src/game/scm_vm.cpp#L6636) | `SET_CAR_MISSION` | Partial | Done |
-| [`05F1`](src/game/scm_vm.cpp#L8034) | `SET_CAR_ESCORT_CAR_LEFT` | Open | Done |
-| [`05F2`](src/game/scm_vm.cpp#L8035) | `SET_CAR_ESCORT_CAR_RIGHT` | Open | Done |
-| [`05F3`](src/game/scm_vm.cpp#L8036) | `SET_CAR_ESCORT_CAR_REAR` | Open | Done |
-| [`05F4`](src/game/scm_vm.cpp#L8037) | `SET_CAR_ESCORT_CAR_FRONT` | Open | Done |
-| [`06E1`](src/game/scm_vm.cpp#L8464) | `TASK_CAR_MISSION` | Open | Done |
-| [`07F8`](src/game/scm_vm.cpp#L7954) | `SET_CAR_FOLLOW_CAR` | Open | Done |
+| [`05F1`](src/game/scm_vm.cpp#L8034) | `SET_CAR_ESCORT_CAR_LEFT` | Done | Done |
+| [`05F2`](src/game/scm_vm.cpp#L8035) | `SET_CAR_ESCORT_CAR_RIGHT` | Done | Done |
+| [`05F3`](src/game/scm_vm.cpp#L8036) | `SET_CAR_ESCORT_CAR_REAR` | Done | Done |
+| [`05F4`](src/game/scm_vm.cpp#L8037) | `SET_CAR_ESCORT_CAR_FRONT` | Done | Done |
+| [`06E1`](src/game/scm_vm.cpp#L8464) | `TASK_CAR_MISSION` | Partial | Done |
+| [`07F8`](src/game/scm_vm.cpp#L7954) | `SET_CAR_FOLLOW_CAR` | Done | Done |
 | [`0987`](src/game/scm_vm.cpp#L7955) | `GET_CAR_BLOCKING_CAR` | Unverified | Done |
 
 ## Driving policy and recovery handlers
@@ -460,12 +464,12 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`0879`](src/game/scm_vm.cpp#L11984) | `SET_GANG_WARS_ACTIVE` | Partial | Done |
-| [`087A`](src/game/scm_vm.cpp#L11959) | `IS_GANG_WAR_GOING_ON` | Open | Done |
-| [`0A03`](src/game/scm_vm.cpp#L11960) | `IS_GANG_WAR_FIGHTING_GOING_ON` | Open | Done |
+| [`0879`](src/game/scm_vm.cpp#L11984) | `SET_GANG_WARS_ACTIVE` | Done | Done |
+| [`087A`](src/game/scm_vm.cpp#L11959) | `IS_GANG_WAR_GOING_ON` | Done | Done |
+| [`0A03`](src/game/scm_vm.cpp#L11960) | `IS_GANG_WAR_FIGHTING_GOING_ON` | Done | Done |
 | [`08E2`](src/game/scm_vm.cpp#L9313) | `GET_TERRITORY_UNDER_CONTROL_PERCENTAGE` | Done | Done |
-| [`08A3`](src/game/scm_vm.cpp#L11985) | `CAN_TRIGGER_GANG_WAR_WHEN_ON_A_MISSION` | Partial | Done |
-| [`090C`](src/game/scm_vm.cpp#L11965) | `SET_SPECIFIC_ZONE_TO_TRIGGER_GANG_WAR` | Partial | Done |
+| [`08A3`](src/game/scm_vm.cpp#L11985) | `CAN_TRIGGER_GANG_WAR_WHEN_ON_A_MISSION` | Done | Done |
+| [`090C`](src/game/scm_vm.cpp#L11965) | `SET_SPECIFIC_ZONE_TO_TRIGGER_GANG_WAR` | Done | Done |
 | [`076C`](src/game/scm_vm.cpp#L9328) | `SET_ZONE_GANG_STRENGTH` | Done | Done |
 | [`076D`](src/game/scm_vm.cpp#L9328) | `GET_ZONE_GANG_STRENGTH` | Done | Done |
 
@@ -1083,7 +1087,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0876`](src/game/scm_vm.cpp#L5990) | `CREATE_BIRDS` | Unverified | Partial |
 | [`088D`](src/game/scm_vm.cpp#L7709) | `SET_USES_COLLISION_OF_CLOSEST_OBJECT_OF_TYPE` | Unverified | Partial |
 | [`089E`](src/game/scm_vm.cpp#L7807) | `GET_RANDOM_CHAR_IN_SPHERE_ONLY_DRUGS_BUYERS` | Unverified | Partial |
-| [`08B3`](src/game/scm_vm.cpp#L11964) | `SET_ZONE_FOR_GANG_WARS_TRAINING` | Unverified | Partial |
+| [`08B3`](src/game/scm_vm.cpp#L11964) | `SET_ZONE_FOR_GANG_WARS_TRAINING` | Done | Partial |
 | [`08CA`](src/game/scm_vm.cpp#L7614) | `INIT_ZONE_POPULATION_SETTINGS` | Partial | Partial |
 | [`08E5`](src/game/scm_vm.cpp#L7845) | `GET_RANDOM_CHAR_IN_SPHERE_NO_BRAIN` | Unverified | Partial |
 | [`08FD`](src/game/scm_vm.cpp#L7071) | `SET_HEATHAZE_EFFECT` | Unverified | Partial |
@@ -1364,7 +1368,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`084D`](src/game/scm_vm.cpp#L6547) | `ACTIVATE_INTERIOR_PEDS` | Unverified | Partial |
 | [`0867`](src/game/scm_vm.cpp#L7549) | `IS_PROCEDURAL_INTERIOR_ACTIVE` | Unverified | Partial |
 | [`08A8`](src/game/scm_vm.cpp#L9421) | `SET_ALWAYS_DRAW_3D_MARKERS` | Unverified | Partial |
-| [`08AC`](src/game/scm_vm.cpp#L11981) | `SET_GANG_WARS_TRAINING_MISSION` | Unverified | Partial |
+| [`08AC`](src/game/scm_vm.cpp#L11981) | `SET_GANG_WARS_TRAINING_MISSION` | Done | Partial |
 | [`08B1`](src/game/scm_vm.cpp#L7070) | `SET_NIGHT_VISION` | Unverified | Partial |
 | [`08B2`](src/game/scm_vm.cpp#L7070) | `SET_INFRARED_VISION` | Unverified | Partial |
 | [`08DD`](src/game/scm_vm.cpp#L5282) | `SWITCH_DEATH_PENALTIES` | Unverified | Partial |
@@ -1372,7 +1376,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`08E1`](src/game/scm_vm.cpp#L6805) | `FIND_NUMBER_TAGS_TAGGED` | Unverified | Partial |
 | [`08EA`](src/game/scm_vm.cpp#L11982) | `SET_CREATE_RANDOM_GANG_MEMBERS` | Partial | Partial |
 | [`08F8`](src/game/scm_vm.cpp#L11128) | `SHOW_UPDATE_STATS` | Unverified | Partial |
-| [`090D`](src/game/scm_vm.cpp#L11976) | `CLEAR_SPECIFIC_ZONES_TO_TRIGGER_GANG_WAR` | Unverified | Partial |
+| [`090D`](src/game/scm_vm.cpp#L11976) | `CLEAR_SPECIFIC_ZONES_TO_TRIGGER_GANG_WAR` | Done | Partial |
 | [`0923`](src/game/scm_vm.cpp#L6631) | `SWITCH_AMBIENT_PLANES` | Unverified | Partial |
 | [`0950`](src/game/scm_vm.cpp#L12121) | `SET_UP_SKIP` | Unverified | Partial |
 | [`0970`](src/game/scm_vm.cpp#L5289) | `FORCE_DEATH_RESTART` | Unverified | Partial |

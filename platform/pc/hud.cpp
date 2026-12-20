@@ -15,6 +15,9 @@ extern "C" {
 #include "game/player.h"
 #include "game/hud_names.h"
 #include "game/zones.h"
+#include "game/world.h"
+#include "game/scm_rules.h"
+#include "platform/pc/pedestrians.h"
 #include "mem/mem.h"
 #include <GL/gl.h>
 #include <initializer_list>
@@ -285,7 +288,7 @@ void markers(const original_world& world,float c,float s,float radius) {
     };
     if (mp_playing()) {
         float x,y;
-        mp_game::drawZones(c,s,radius,range);
+
         // 018A / 018B semantics, indexed by the server's slot, independent of SCM handles.
         const auto& session=mp_game::radarSession();
         const auto& vis=session.visibility;
@@ -315,6 +318,15 @@ void markers(const original_world& world,float c,float s,float radius) {
         if (mp_game::checkpoint(false,x,y)) draw(x,y,IconCount,6,false,{255,44,36,255});
         if (mp_game::checkpoint(true,x,y)) draw(x,y,IconCount,6,false,{255,186,36,255});
         return;
+    }
+    const auto& war=pc_scm::rules().war;
+    if (war.visible() && !world::area()) {
+        const auto& e=war.local;
+        draw(e.x,e.y,IconCount,6,false,e.phase==scm::GangWar::Fighting ?
+            scm::TextColour{255,62,36,255} : scm::TextColour{255,187,37,255});
+        for (int h=2;h<pc_ped::Capacity+2;h++) if (pc_ped::waveMember(h)) {
+            if (auto* foe=pc_ped::lookup(h)) draw(foe->x,foe->y,IconCount,3,false,{255,35,35,255});
+        }
     }
     for (size_t i=0;i<world.landmark_count;i++) {
         const auto& l=world.landmarks[i];
@@ -357,6 +369,7 @@ void radar(const pc_world_view& view,float dt) {
     for (int i=0;i<=96;i++) point(cosf(i*Tau/96),sinf(i*Tau/96));
     glEnd();
     glDisable(GL_TEXTURE_2D);
+    mp_game::drawZones(c,s,R,range);
     if (mp_playing() || pc_radar::visibility().hidden()!=scm::HudVisibility::Blip) markers(view.world,c,s,R);
     glPushMatrix();
     glTranslatef(-s*(R-5),-c*(R-5),0);
@@ -643,7 +656,7 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
         if (visible.hud) names(width/scale-40,dt);
         glLoadIdentity();
         if (visible.hud) stats(*view,width/scale-40);
-        if (visible.hud) if (auto* text=pc_scm::jumpNotice()) {
+        if (visible.hud) if (auto* text=pc_scm::hudNotice()) {
             float x=(width/scale-pc_text_width(text,23,96))*.5f;
             pc_menu_text(text,x+2,202,23,0);
             pc_menu_text(text,x,200,23,0xffca72);

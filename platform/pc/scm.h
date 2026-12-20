@@ -6,7 +6,7 @@ namespace scm { class Vm; struct WorldRules; }
 namespace scm { struct Inventory; struct CameraView; }
 namespace pc_scm {
 bool jumpActive();
-const char* jumpNotice();
+const char* hudNotice();
 void sampleStunt(bool driver);
 float bikeSkill();
 bool groundZ(float x,float y,float z,float& floor);

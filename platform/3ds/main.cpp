@@ -94,6 +94,8 @@ void chatTouch(u32 down) {
     }
     if (down&KEY_B) return mp_chat_cancel();
     if (down&KEY_A) return mp_chat_send();
+    if (down&KEY_DLEFT) return mp_chat_move(-1);
+    if (down&KEY_DRIGHT) return mp_chat_move(1);
     if (down&KEY_Y) return mp_chat_delete();
     if (down&KEY_X) {
         keyPage=(keyPage+1)%5;
@@ -136,10 +138,12 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
         auto s=mp_draft();
         size_t n=strlen(s);
         printf("\x1b[2J\x1b[1;1H\x1b[36;1m  SA:MP INPUT               %3u / 128\x1b[0m",unsigned(n));
-        s+=n>36 ? n-36 : 0;
+        const unsigned cursor=mp_chat_cursor(),first=cursor>36 ? cursor-36 : 0;
         printf("\x1b[3;2H");
-        for (auto t=s;*t;++t) putchar(uint8_t(*t)<128 ? *t : ' ');
-        putchar('_');
+        for (unsigned i=first;i<=n && i<=first+36;i++) {
+            if (i==cursor) putchar('|');
+            if (s[i]) putchar(uint8_t(s[i])<128 ? s[i] : ' ');
+        }
         printf("\x1b[5;2HX: Next page %u/%u   CP%u",keyPage+1-(keyPage && mp::text::page!=1252),mp::text::page==1252 ? 5u : 4u,mp::text::page);
         for (int i=0;i<5;i++) {
             printf("\x1b[%d;1H",7+4*i);

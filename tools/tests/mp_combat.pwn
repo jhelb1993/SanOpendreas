@@ -40,3 +40,8 @@ public OnPlayerTakeDamage(playerid, issuerid, Float:amount, WEAPON:weaponid, bod
     printf("TAKE %d -> %d weapon %d part %d amount %f",issuerid,playerid,_:weaponid,bodypart,amount);
     return 1;
 }
+
+public OnPlayerWeaponShot(playerid, WEAPON:weaponid, BULLET_HIT_TYPE:hittype, hitid, Float:fX, Float:fY, Float:fZ) {
+    printf("SHOT %d -> %d weapon %d kind %d",playerid,hitid,_:weaponid,_:hittype);
+    return 1;
+}

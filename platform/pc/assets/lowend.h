@@ -18,6 +18,18 @@ typedef struct { uint32_t vertices, batches; } pc_geometry;
 #define PC_PACK_MAX (32u*1024*1024)
 #define PC_PACK_PATH "build/pc-lowend.pak"
 
+static inline uint64_t pc_key_part(uint64_t hash,const char *part) {
+    const unsigned char *p=(const unsigned char *)part;
+    do {
+        unsigned c=*p;
+        if (c>='A' && c<='Z') c+=32;
+        hash=(hash^c)*1099511628211ULL;
+    } while (*p++);
+    return hash;
+}
+static inline uint64_t pc_group_key(unsigned kind,const char *group) {
+    return pc_key_part(14695981039346656037ULL ^ kind,group);
+}
 uint64_t pc_key(unsigned kind, const char *group, const char *name);
 uint32_t pc_source_id(gamefiles *files);
 int pc_pack_open(gamefiles *files, const char *path);

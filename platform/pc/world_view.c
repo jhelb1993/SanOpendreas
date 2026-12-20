@@ -509,7 +509,9 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
         if (!p->custom && plan[i].cache<0) continue;
         if (p->custom && mp_draw_custom(p,light,view)) continue;
         const float* m=p->matrix;
-        const ide_object* obj=original_world_model(&view->world,p->model);
+        const int fallback=mp_custom_fallback(p);
+        const ide_object* obj=original_world_model(&view->world,fallback);
+        if (!obj && fallback!=p->model) obj=original_world_model(&view->world,p->model);
         pc_model_slot* slot=plan[i].cache>=0 ? &view->cache[plan[i].cache] : (obj ? mesh_for(view,obj) : NULL);
         if (!slot) continue;
         glPushMatrix();

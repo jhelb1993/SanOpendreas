@@ -297,6 +297,23 @@ new spawns. Individual relationship changes affect existing pedestrians.
 Run `PC_TEST_DRIVE=1 PC_TEST_GANG=1 build/linux/pc_walk_test game`
 to test these encounters.
 
+YOLO enables gang wars. Story requires a script to enable them with
+0879. On the radar, green marks Grove, purple marks Ballas and yellow
+marks Vagos. Defeat three members of the same rival gang in one eligible
+district within 30 seconds to trigger a war. The orange marker turns red
+when fighting starts. Small red markers show the wave opponents.
+Defeat one, two and three attackers in successive waves to take the
+district. Stay within 100 metres and finish within three minutes.
+The former owners can attack again after three minutes while you are
+in the captured district. Ownership lasts for this game session.
+Run `PC_TEST_DRIVE=1 PC_TEST_TURF=1 build/linux/pc_walk_test game`
+to check the YOLO trigger and wave transition.
+
+The convoy test runs SCM bytecode with a scripted driver. It checks the
+four escort positions, braking and restarting behind a lead car, mission
+changes, driver removal, target slot reuse and a loaded traffic model
+query. Add `PC_TEST_LOWEND=packed` to use converted assets.
+
 Armed pedestrians can crouch behind parked cars and take turns stepping
 out to fire. A gang passenger can engage rivals from passing traffic.
 The offline driver can fire an SMG while aiming. Hold the right mouse
@@ -384,6 +401,7 @@ SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_ROUTE=1 build/linux/pc_walk_te
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_TRAFFIC=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_PEDS=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_WASTED=1 build/linux/pc_walk_test game
+SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_CONVOY=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_RULES=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_RADAR=1 build/linux/pc_walk_test game
 SDL_VIDEODRIVER=offscreen PC_TEST_DRIVE=1 PC_TEST_POLICE=1 build/linux/pc_walk_test game
@@ -628,8 +646,31 @@ Servers requiring Windows memory or runtime model checksums may refuse
 the connection.
 
 
-Run `make -j4 multiplayer-test` for offline checks. With a local server
-listening at 127.0.0.1 on UDP port 7777, run
+Run `make -j4 multiplayer-test` for offline checks. The test replays
+20 Hz foot and driver packets with simulated round-trip delays of
+50–300 ms, arrival jitter, reordering and up to 10% lost packets.
+It reports speed and position errors separately for burst and scattered
+loss. The 700 ms outage test checks recovery at 20, 30, 60 and 120 Hz.
+
+The offline label test fills both 1024-entry 3D label pools. For the live
+test, run `tools/tests/mp_avatars.pwn` on 127.0.0.1 port 17779. Choose
+**160 labels** in `/tests` at spawn. Only the last of the 160 additional
+labels should be in range. Select it again to remove the group.
+
+Run `tools/tests/mp_world.pwn` on 127.0.0.1 port 17778 for custom maps.
+In `/tests`, choose **Reset position**, **Turn 270 degrees** and then
+**Shift mid-move** within two seconds. The crate should keep moving to its
+destination with its attached box. Add `PC_TEST_MP_WORLD=1` to the Linux
+join test below for automated movement, collision and material checks.
+
+Run `tools/tests/mp_interiors.pwn` on 127.0.0.1 port 17777 to check
+interiors and virtual worlds. Open `/tests` and switch between **World 1**
+and **World 0**. A Turismo and an actor appear in world 1. Returning to
+world 0 replaces the Turismo with an Infernus at the same position and
+removes the actor. For automated checks, add `PC_TEST_MP_INTERIORS=1`
+to the Linux join test below.
+
+With a local server listening at 127.0.0.1 on UDP port 7777, run
 `build/multiplayer-test --localhost` for a live information query.
 
 For a live join and return test on the local server, build

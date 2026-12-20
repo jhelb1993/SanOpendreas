@@ -542,7 +542,8 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     unsigned reserve=reads/4;
     reads-=reserve;
     for (int i=first;i>=0;i=plan[i].next) {
-        unsigned model=plan[i].place->model;
+        unsigned model=mp_custom_fallback(plan[i].place);
+        if (model>=VW_MODELS || !catalog.mesh[model]) model=plan[i].place->model;
         if (model<VW_MODELS && catalog.mesh[model]) acquire(catalog.mesh[model]);
     }
     reads+=reserve;
@@ -630,7 +631,8 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
 #endif
             if (handled) { ++drawn; continue; }
         }
-        p.model=item.model;
+        p.model=mp_custom_fallback(&item);
+        if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) p.model=item.model;
         if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) continue;
         p.mesh=catalog.mesh[p.model];
         if (meshes[p.mesh].stamp!=frame) continue;
@@ -678,10 +680,8 @@ int mp_bind_stock_material(void*,const mp_material* mat) {
 #endif
     return 1;
 }
-unsigned mp_map_texture(const mp_material* mat,unsigned fallback) {
-    if (!mat || mat->kind!=1 || !*mat->texture || mat->model>=32768) return fallback;
+static unsigned packedMaterial(uint64_t key) {
     using namespace vita;
-    uint64_t key=pc_key(PC_TEXTURE,mat->txd,mat->texture);
     struct Entry { uint64_t key; unsigned id; };
     static Entry cache[256];
     auto& entry=cache[key%256];
@@ -692,7 +692,17 @@ unsigned mp_map_texture(const mp_material* mat,unsigned fallback) {
             break;
         }
     }
-    return entry.id ? entry.id : fallback;
+    return entry.id;
+}
+unsigned mp_map_texture(const mp_material* mat,unsigned fallback) {
+    if (!mat || mat->kind!=1 || !*mat->texture || mat->model>=32768) return fallback;
+    using namespace vita;
+    unsigned id=*mat->txd ? packedMaterial(pc_key(PC_TEXTURE,mat->txd,mat->texture)) : 0;
+    if (!id && mat->model<VW_MODELS && catalog.key[0]==VW_TXD_PREFIXES) {
+        const unsigned mesh=catalog.mesh[mat->model];
+        if (mesh) id=packedMaterial(pc_key_part(catalog.key[mesh],mat->texture));
+    }
+    return id ? id : fallback;
 }
 #endif
 

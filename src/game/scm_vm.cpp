@@ -2857,7 +2857,7 @@ void Vm::advanceGangWar() {
 	if (!e.casualties) {
 		if (war.training || (int32_t)(m_timeMs-war.defenseCheck)<0) return;
 		war.defenseCheck=m_timeMs+5000;
-		if (!m_host->ambientEvents() || m_host->getArea() || m_host->isPlayerDead() || m_host->arrested(1)) return;
+		if (!m_host->gangDefense() || m_host->getArea() || m_host->isPlayerDead() || m_host->arrested(1)) return;
 		float x,y,z;
 		m_host->getPlayerPos(x,y,z);
 		char label[9]{};

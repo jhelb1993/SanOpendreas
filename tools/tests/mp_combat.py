@@ -11,7 +11,7 @@ import time
 from mp_trajectory import run_pair
 
 
-def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=None):
+def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=None, lag_mode=1):
     port = 18321
     qawno = server / 'qawno'
     (root/'components').symlink_to(server/'components', target_is_directory=True)
@@ -19,6 +19,7 @@ def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=N
         (root/name).mkdir()
     (root/'config.json').write_text(json.dumps({
         'announce': False, 'network': {'bind': '127.0.0.1', 'port': port},
+        'game': {'lag_compensation_mode': lag_mode},
         'pawn': {'main_scripts': ['combat 1'], 'side_scripts': []},
         'rcon': {'enable': False},
     }))
@@ -92,6 +93,14 @@ def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=N
                     for event in ('GIVE', 'TAKE'))
     head, crouch = phases.index('1'), phases.index('2')
     assert given[head] == '9', (phases, given)
+    assert all(f'Combat lag mode {lag_mode}' in log for log in logs), 'InitGame lag mode mismatch'
+    shots = server_log.count('SHOT 1 -> 0 weapon 22 kind 1')
+    assert shots == (4 if lag_mode else 0), server_log[-1200:]
+    if not lag_mode:
+        # Without rewind a moving target can leave the ray before fire arrives.
+        assert 1 <= len(taken) <= 4, server_log[-1200:]
+        print(f'Local fire replay OK, no BulletSync, reports {reports}')
+        return
     assert (1 if loss else 4) <= len(taken) <= 4, server_log[-900:]
     # A lost BulletSync leaves no sequence index on the receiving side.
     if len(taken) == 4:
@@ -103,6 +112,12 @@ def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=N
 
 
 if __name__ == '__main__':
+    if '--lag-modes' in sys.argv:
+        for mode in (0, 1, 2):
+            print(f'Server lag compensation mode {mode}')
+            with tempfile.TemporaryDirectory() as tmp:
+                trial(Path(sys.argv[1]).resolve(), Path(tmp), False, False, lag_mode=mode)
+        sys.exit(0)
     if '--bike' in sys.argv:
         for jitter, loss in ((False, False), (True, False), (True, True)):
             with tempfile.TemporaryDirectory() as tmp:

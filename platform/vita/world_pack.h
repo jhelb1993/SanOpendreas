@@ -8,6 +8,9 @@ enum { VW_LIMIT = 65536, VW_PLACES = 65536, VW_MAX = 2 * 1024 * 1024, VW_SIDE = 
 // Directory trailer. Model IDs are independent of map placements.
 // Texture lookup uses the same case-insensitive key as the PC cache.
 enum { VW_MODELS=20000 };
+// Optional catalog extension in previously unused slots. Mesh keys become
+// TXD prefixes after conversion. Older packs have a zero key at index 0.
+#define VW_TXD_PREFIXES 0x54584401u
 typedef struct {
     uint16_t mesh[VW_MODELS];
     uint64_t key[VW_LIMIT];

@@ -1,5 +1,5 @@
 #include <open.mp>
-const TestRows = 19;
+const TestRows = 21;
 new testCar, tuneCar, targetActor=INVALID_ACTOR_ID;
 new TestActions[][][] = {
     {"Johnson house", "/house"},
@@ -20,6 +20,8 @@ new TestActions[][][] = {
     {"Fishing idle", "/fish"},
     {"Animation test", "/poses"},
     {"Tuning driver", "/driver"},
+    {"World 1", "/world1"},
+    {"World 0", "/world0"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -28,6 +30,10 @@ public OnGameModeInit() {
     CreateTestMenu();
     testCar=AddStaticVehicle(411,2499.0,-1663.5,13.25,90.0,3,1);
     tuneCar=AddStaticVehicle(560,2499.0,-1658.0,13.25,90.0,3,1);
+    new worldCar=AddStaticVehicle(451,2499.0,-1663.5,13.25,90.0,1,1);
+    SetVehicleVirtualWorld(worldCar,1);
+    new worldActor=CreateActor(285,2496.0,-1657.0,13.25,180.0);
+    SetActorVirtualWorld(worldActor,1);
     AddPlayerClass(0,2495.0,-1663.5,13.25,0.0,WEAPON_KNIFE,1,WEAPON_GRENADE,3,WEAPON_COLT45,17);
     return 1;
 }
@@ -47,6 +53,13 @@ public OnPlayerClickMap(playerid,Float:fX,Float:fY,Float:fZ) {
 }
 public OnPlayerCommandText(playerid,cmdtext[]) {
     if (TestMenu(playerid,cmdtext)) return 1;
+    if (!strcmp(cmdtext,"/world1",true) || !strcmp(cmdtext,"/world0",true)) {
+        TestClose(playerid);
+        SetPlayerVirtualWorld(playerid,cmdtext[6]-'0');
+        SetPlayerInterior(playerid,0);
+        SetPlayerPos(playerid,2495.0,-1663.5,13.4);
+        return 1;
+    }
     if (!strcmp(cmdtext,"/fish",true)) {
         TestClose(playerid);
         ApplyAnimation(playerid,"SAMP","FishingIdle",4.1,true,false,false,false,5000,SYNC_ALL);

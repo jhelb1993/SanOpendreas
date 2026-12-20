@@ -596,6 +596,12 @@ void remove(int h,int t) {
 }
 // Only fire after a wind-up and a clear line through the world, traffic
 // and other pedestrians. The SCM firing flag survives all substeps.
+int remoteRange(int type,unsigned& intervalMs) {
+    const int i=indexOf(type);
+    if (i<0) return 0;
+    intervalMs=unsigned(guns[i].interval*1000/60);
+    return guns[i].range;
+}
 int magazine(int type) {
     int i=indexOf(type);
     return i<0 ? 0 : guns[i].capacity;
@@ -974,7 +980,12 @@ extern "C" void pc_weapon_toggle() {
     if (mp_playing() || vehicleAim || pc_scm::mountedCar() || !available()) return;
     if (!yolo) { backup=active; active={}; grantAll(); }
     else active=backup;
+    // Preserve a Story unlock when F6 temporarily switches the loadout.
+    static bool storyWars;
+    auto& vm=pc_scm::runtime();
+    if (!yolo) storyWars=vm.rules().gangWars;
     yolo=!yolo;
+    vm.enableGangWars(yolo || storyWars);
     equip();
 }
 static bool weaponControls() {

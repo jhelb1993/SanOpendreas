@@ -336,6 +336,14 @@ bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,f
     return timeChanged;
 }
 
+// CObjectPool::Create uses NoModelFile when loading a registered DFF
+// fails. Keep the normal base while streaming or if the pack lacks it.
+int mp_custom_fallback(const mp_placement* p) {
+    if (!p->custom) return p->model;
+    int index=mp_game::modelSession().downloads.index(p->custom);
+    return index>=0 && rejected[index] ? 18631 : p->model;
+}
+
 int mp_draw_custom(const mp_placement* p,const unsigned char* light,void* view) {
     static const unsigned char white[]={255,255,255};
     if (!light) light=white;

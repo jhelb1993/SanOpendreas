@@ -1,7 +1,8 @@
 #include <open.mp>
+#include "../multiplayer/stop_object.inc"
 new zone, car, crate[MAX_PLAYERS], box[MAX_PLAYERS];
 new deck[MAX_PLAYERS];
-const TestRows = 14;
+const TestRows = 16;
 new TestActions[][][] = {
     {"Paint crate", "/paint"},
     {"Replace texture", "/texture"},
@@ -10,6 +11,8 @@ new TestActions[][][] = {
     {"Remove cone", "/off"},
     {"Carry box", "/carry"},
     {"Move crate", "/move"},
+    {"Turn 270 degrees", "/turn"},
+    {"Shift mid-move", "/shift"},
     {"Stop crate", "/stop"},
     {"Reset position", "/reset"},
     {"Remove crates", "/remove"},
@@ -86,7 +89,19 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         AttachPlayerObjectToPlayer(playerid,box[playerid],playerid,0.75,0.0,0.0,0.0,0.0,0.0);
     else if (!strcmp(cmdtext,"/move"))
         MovePlayerObject(playerid,id,2497.0,-1660.0,13.0,2.0,0.0,0.0,90.0);
-    else if (!strcmp(cmdtext,"/stop")) StopPlayerObject(playerid,id);
+    else if (!strcmp(cmdtext,"/turn"))
+        MovePlayerObject(playerid,id,2497.0,-1660.0,13.0,2.0,0.0,0.0,270.0);
+    else if (!strcmp(cmdtext,"/shift")) {
+        SetPlayerObjectPos(playerid,id,2495.0,-1660.0,13.0);
+        SetPlayerObjectRot(playerid,id,0.0,0.0,135.0);
+    }
+    else if (!strcmp(cmdtext,"/stop")) {
+        if (!StopPlayerObjectSynced(playerid,id)) return 0;
+        new Float:x, Float:y, Float:z, Float:rx, Float:ry, Float:rz;
+        GetPlayerObjectPos(playerid,id,x,y,z);
+        GetPlayerObjectRot(playerid,id,rx,ry,rz);
+        SendClientMessage(playerid,-1,"Stopped X=%.5f Z-angle=%.5f",x,rz);
+    }
     else if (!strcmp(cmdtext,"/reset")) {
         StopPlayerObject(playerid,id);
         SetPlayerObjectPos(playerid,id,2493.0,-1660.0,13.0);

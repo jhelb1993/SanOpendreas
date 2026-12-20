@@ -35,12 +35,21 @@ void Downloads::refresh(uint32_t now) {
     stage=Scan;
 }
 
+// CCustomModels::MarkResourceRequests applies virtual worlds to simple
+// models only. Character skins remain available after a world change.
+static bool activeModel(const Downloads::Model& m,int32_t world) {
+    return m.type==1 || (m.type==2 && (m.world==-1 || m.world==world));
+}
+
 int Downloads::index(int id) const {
+    int global=-1;
     for (unsigned i=0;i<total;i++) {
         const auto& m=models[i];
-        if (m.type && m.id==id && (m.world==-1 || m.world==world)) return int(i);
+        if (m.id!=id || !activeModel(m,world)) continue;
+        if (m.type==1 || m.world==world) return int(i);
+        if (global<0) global=int(i);
     }
-    return -1;
+    return global;
 }
 
 int Downloads::base(int id) const {
@@ -63,7 +72,19 @@ const char* Downloads::receive(unsigned code,const uint8_t* p,unsigned n,const C
             m.type!=2 || m.base<=0 || m.base>65535 || m.id< -30000 || m.id> -1000)
             return "BAD DL MODEL";
         for (auto size:m.size) if (!size || size>32*1024*1024) return "DL FILE LIMIT";
-        if (!models[index].type) ++received;
+        const auto& old=models[index];
+        if (!old.type) ++received;
+        else {
+            // Retransmission must not invalidate resident meshes or restart
+            // a transfer. Retain only unchanged, verified file bindings.
+            for (unsigned k=0;k<2;k++)
+                if (old.crc[k]==m.crc[k] && old.size[k]==m.size[k])
+                    m.ready|=old.ready&(1u<<k);
+            if (count==total && old.type==m.type && old.world==m.world &&
+                old.id==m.id && old.base==m.base && old.on==m.on && old.off==m.off &&
+                old.crc[0]==m.crc[0] && old.crc[1]==m.crc[1] &&
+                old.size[0]==m.size[0] && old.size[1]==m.size[1]) return nullptr;
+        }
         ++revision;
         models[index]=m;
         if (count>total) total=count;
@@ -374,7 +395,7 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
         if (now-since<100) return nullptr;
         for (;cursor<total*2;cursor++) {
             const auto& m=models[cursor/2];
-            if ((m.world==-1 || m.world==world) && !(m.ready&(1u<<(cursor%2)))) break;
+            if (activeModel(m,world) && !(m.ready&(1u<<(cursor%2)))) break;
         }
         if (cursor==total*2) {
             action=184;
@@ -464,7 +485,13 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
         *temp=0;
     }
     closeTransfer();
-    model.ready|=1u<<kind;
+    // A dictionary can be shared by many entries. The cache key includes
+    // file type, length and CRC. The loader revalidates bytes on use.
+    for (unsigned i=0;i<total;i++) {
+        auto& other=models[i];
+        if (other.type && other.crc[kind]==checksum && other.size[kind]==size)
+            other.ready|=1u<<kind;
+    }
     ++cursor;
     stage=Scan;
     since=now-100;

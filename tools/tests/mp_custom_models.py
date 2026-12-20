@@ -62,7 +62,7 @@ def run(root, fixture):
         (models / "dyncones.txd").write_bytes(b"bad texture")
     (models / "artconfig.txt").write_text(
         'AddCharModel(7, 20001, "swat.dff", "swat.txd");\n'
-        'AddSimpleModel(-1, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n'
+        f'AddSimpleModel({0 if fixture == "valid" else -1}, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n'
         'AddSimpleModel(-1, 1337, -1001, "swat.dff", "swat.txd");\n')
     script = '''#include <open.mp>
 new cone;
@@ -79,6 +79,8 @@ public OnPlayerCommandText(playerid, cmdtext[]) {
         SetObjectMaterial(cone, 0, -1001, "server_only", "missing");
     else if (!strcmp(cmdtext, "/stock"))
         SetObjectMaterial(cone, 0, 1337, "swat.txd", "swat");
+    else if (!strcmp(cmdtext, "/away")) SetPlayerVirtualWorld(playerid, 7);
+    else if (!strcmp(cmdtext, "/home")) SetPlayerVirtualWorld(playerid, 0);
     else return 0;
     return 1;
 }
@@ -114,6 +116,9 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
             except subprocess.TimeoutExpired:
                 proc.kill()
     assert "Models confirmed 0 world 0" in (root / "log.txt").read_text()
+    if fixture == "valid":
+        log = (root / "log.txt").read_text()
+        assert "Models confirmed 0 world 7" in log and log.count("Models confirmed 0 world 0") >= 2
     # Count red pixels in the cone region of the fixed 640x360 spawn view.
     def red_pixels(name):
         image = (root / f"view-{name}.ppm").read_bytes().split(b"\n", 3)[3]

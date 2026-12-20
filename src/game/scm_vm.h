@@ -392,6 +392,7 @@ struct Host {
 		return createChar(4,-1,x,y,z);
 	}
 	virtual int nearestIdlePed(float,float,float,float) { return 0; }
+	virtual bool gangDefense() { return ambientEvents(); }
 	virtual bool gangMission() { return false; }
 	virtual void gangNotice(const char*) {}
 	virtual bool gangOpposition(int,float,float) { return false; }

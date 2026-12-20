@@ -1539,7 +1539,18 @@ void animate(int slot,Motion motion,anim::Player& playback,bool restart) {
 	anim::advance(playback,1);
 }
 
-void snapshot(int slot,anim::Player& pose,anim::Local* out) {
+static void overlayLegs(const anim::Skeleton& rig,anim::Player& legs,anim::Local* current) {
+    // HAnim pelvis, left leg and right leg. The upper-body action
+    // keeps its own clock while the feet follow the movement cycle.
+    anim::Local gait[N];
+    sampleBody(&rig,legs,gait);
+    for (int i=0;i<rig.numBones;i++) {
+        int bone=rig.nodes[i].boneId;
+        if (bone==0 || bone==1 || (bone>=41 && bone<=44) || (bone>=51 && bone<=54))
+            current[i]=gait[i];
+    }
+}
+void snapshot(int slot,anim::Player& pose,anim::Local* out,anim::Player* legs) {
     auto& rig=slot==PlayerSkin ? skeleton : civilians[slot].rig;
     sampleBody(&rig,pose,out);
     if (pose.rootNode<0 || !pose.nodeSeq[pose.rootNode]) {
@@ -1555,6 +1566,7 @@ void snapshot(int slot,anim::Player& pose,anim::Local* out) {
         } else idle=civilians[slot].standing;
         for (int i=0;i<rig.numBones;i++) if (!pose.nodeSeq[i]) out[i]=idle[i];
     }
+    if (legs) overlayLegs(rig,*legs,out);
 }
 // Rotate each joint and its descendants together, preserving limb lengths.
 // Alternating elbow and shoulder corrections pull the wrists behind the back.
@@ -1576,17 +1588,7 @@ static void cuffPose(const anim::Skeleton& rig,s32* world,float weight) {
     }
 }
 static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* current,s32* world,bool localPlayer=false) {
-    if (s.lowerBody) {
-        // HAnim pelvis, left leg and right leg. The upper-body action
-        // keeps its own clock while the feet follow the movement cycle.
-        anim::Local gait[N];
-        sampleBody(&rig,*s.lowerBody,gait);
-        for (int i=0;i<rig.numBones;i++) {
-            int bone=rig.nodes[i].boneId;
-            if (bone==0 || bone==1 || (bone>=41 && bone<=44) || (bone>=51 && bone<=54))
-                current[i]=gait[i];
-        }
-    }
+    if (s.lowerBody) overlayLegs(rig,*s.lowerBody,current);
     const anim::Local* layers[]={current,s.prior};
     const s32 weights[]={4096-s.priorWeight,s.priorWeight};
     anim::blendWorld(&rig,layers,weights,s.priorWeight ? 2 : 1,world);

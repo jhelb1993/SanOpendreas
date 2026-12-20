@@ -12,17 +12,7 @@ static pc_pack_entry *entries;
 static uint32_t count;
 
 uint64_t pc_key(unsigned kind, const char *group, const char *name) {
-    uint64_t hash=14695981039346656037ULL ^ kind;
-    const char *parts[]={group,name};
-    for (int i=0;i<2;++i) {
-        const unsigned char *p=(const unsigned char *)parts[i];
-        do {
-            unsigned c=*p;
-            if (c>='A' && c<='Z') c+=32;
-            hash=(hash^c)*1099511628211ULL;
-        } while (*p++);
-    }
-    return hash;
+    return pc_key_part(pc_group_key(kind,group),name);
 }
 
 // Sample the IMG directories and file contents without hashing gigabytes at boot.

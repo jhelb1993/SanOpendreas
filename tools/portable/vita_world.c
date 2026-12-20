@@ -169,6 +169,14 @@ int main(int argc, char **argv) {
         if (id) catalog.mesh[obj->id]=id;
         else ++missing;
     }
+    // The deduplication table no longer needs the original mesh keys.
+    catalog.key[0]=VW_TXD_PREFIXES;
+    for (size_t i=0;i<world.model_count;i++) {
+        const ide_object* obj=&world.models[i];
+        if ((unsigned)obj->id>=VW_MODELS) continue;
+        unsigned id=catalog.mesh[obj->id];
+        if (id) catalog.key[id]=pc_group_key(PC_TEXTURE,obj->txd);
+    }
     printf("Online catalog: %u extra meshes, %u unavailable IDE entries\n",count-textures-exterior,missing);
     if (!textures || !h.places || h.places > VW_PLACES)
         fail("placement count");

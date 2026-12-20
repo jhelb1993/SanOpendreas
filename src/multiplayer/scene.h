@@ -18,10 +18,11 @@ struct Scene {
         bool sync=true, noCamera=false;
         int bone{};
         float scale[3]{1,1,1},matrix[12]{};
-        bool sampled{};
-        float from[3]{},to[3]{},angles[3]{},delta[3]{};
+        bool sampled{}, rotating{};
+        float from[3]{},to[3]{},startQuat[4]{},targetQuat[4]{};
         uint32_t start{};
-        float duration{};
+        float duration{},speed{};
+        void restart(uint32_t now);
         void sample(uint32_t now);
     };
     struct Zone {

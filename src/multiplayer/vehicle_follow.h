@@ -67,11 +67,55 @@ struct VehicleFollow {
         motion[1]+=y*scale;
     }
 
-    static float advance(const Vehicle& v,uint32_t now,const Spawn& p,const float* motion,
-                         float dt,bool moving,bool fresh,float& x,float& y,float& z) {
+    // Only bridge a large gap when two wire positions agree with the
+    // same driver's velocity. Never infer continuity from the render pose.
+    uint32_t stamp{};
+    unsigned owner=65535;
+    float lastX{},lastY{},lastZ{};
+    bool bridging{};
+    void observe(const Vehicle& v,bool fresh) {
+        if (v.correction || v.loose || v.driverId==65535) {
+            owner=65535;
+            bridging=false;
+            return;
+        }
+        if (!fresh && owner==v.driverId && stamp==v.updated) return;
+        const unsigned gap=v.updated-stamp;
+        const float seconds=gap*.001f;
+        const float dx=v.pos.x-lastX-v.velocity[0]*seconds;
+        const float dy=v.pos.y-lastY-v.velocity[1]*seconds;
+        const float dz=v.pos.z-lastZ-v.velocity[2]*seconds;
+        bridging=!fresh && owner==v.driverId && gap<=750 && (bridging || gap>150) &&
+                 dx*dx+dy*dy<=9 && fabsf(dz)<=1;
+        stamp=v.updated;
+        owner=v.driverId;
+        lastX=v.pos.x; lastY=v.pos.y; lastZ=v.pos.z;
+    }
+
+    float advance(const Vehicle& v,uint32_t now,const Spawn& p,const float* motion,
+                         float dt,bool moving,bool fresh,float& x,float& y,float& z,
+                         bool airOrBoat=false) {
         const float dx=p.x-x,dy=p.y-y,dz=p.z-z;
         const float speed=hypotf(motion[0],motion[1]);
-        const float t=v.renderBlend(hypotf(dx,dy),dz,speed,dt,moving,fresh);
+        const bool sameDriver=!fresh && owner==v.driverId && owner!=65535;
+        observe(v,fresh);
+        float gap=hypotf(dx,dy);
+        if (bridging) {
+            const float dot=dx*motion[0]+dy*motion[1];
+            if (!moving || speed<5 || gap<6 || gap>speed*.75f || fabsf(dz)>3 ||
+                dot<.98f*gap*speed) bridging=false;
+            else gap=fminf(gap,8.f);
+        }
+        // CRemotePlayer::UpdateIncarSpeedAndPosition, UpdateUnoccupied
+        // and UpdateTrailer compare each axis separately. Preserve the
+        // loss recovery window only along the same driver's trajectory.
+        const float axis=fmaxf(fabsf(dx),fabsf(dy));
+        const float height=v.loose ? 3.f : airOrBoat ? 2.f : .5f;
+        const bool aligned=sameDriver && moving && speed>0 &&
+            dx*motion[0]+dy*motion[1]>.98f*gap*speed;
+        const bool snap=v.loose ? axis>6.f : axis>8.f && !aligned;
+        const float t=v.renderBlend(aligned ? gap : axis,dz,speed,dt,moving,
+                                    fresh || snap || fabsf(dz)>height);
         if (t>=1) {
             x=p.x; y=p.y; z=p.z;
             return 1;
@@ -86,10 +130,11 @@ struct VehicleFollow {
             // Dampen timing jitter along the travel axis without delaying
             // steering, vertical corrections or a server teleport.
             const float v2=speed*speed;
-            if (speed>1 && along>-.12f*v2 && along<.6f*v2) {
+            if (speed>1 && along>-.12f*v2 && (bridging || along<.6f*v2)) {
                 const float residual=along-v2*dt;
-                const float gain=dt/(.1f+dt);
-                const float catchup=fminf(2*dt*v2,gain*residual);
+                const float window=.16f-fminf(.075f,fmaxf(0,residual/v2-.065f));
+                const float gain=dt/(window+dt);
+                const float catchup=fminf(1.65f*dt*v2,gain*residual);
                 const float correction=(catchup-t*residual)/v2;
                 sx+=motion[0]*correction;
                 sy+=motion[1]*correction;

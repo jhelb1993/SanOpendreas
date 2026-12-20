@@ -7,6 +7,7 @@
 #include "../game/scm_menu.h"
 
 namespace mp {
+struct HitPose;
 enum class Phase {
     Idle,
     Retry,
@@ -113,6 +114,9 @@ struct Remote {
     Action action{};
     unsigned car{},seat{};
     uint16_t animation{},animationFlags{};
+    // Rendering fallback only. Keep the received animation ID for scripts.
+    enum class Gait : uint8_t { None,Walk,Run,Sprint,Launch,Glide,Land };
+    Gait gait{};
     struct DoorTask {
         unsigned vehicle{},seat{};
         uint32_t start{};
@@ -345,8 +349,27 @@ class Session {
         unsigned player{},vehicle{},rgba{};
         float x{},y{},z{},range{};
         bool los{};
-        char text[1025]{};
-    } text3d[128];
+        char* text{};
+    };
+    // RPC 36/58 share one wire namespace. Dense slots keep frame cost
+    // proportional to live labels, even for sparse player-specific IDs.
+    class TextLabels {
+    public:
+        static constexpr unsigned Limit=2*1024;
+        ~TextLabels() { reset(); }
+        unsigned size() const { return count; }
+        const Text3D& operator[](unsigned slot) const { return items[slot]; }
+        const Text3D* find(unsigned id) const {
+            return id<Limit && slots[id] ? &items[slots[id]-1] : nullptr;
+        }
+        void reset();
+        void remove(unsigned id);
+        void set(Text3D label,const char* text,unsigned length);
+    private:
+        Pages<Text3D,Limit,64,mem::TAG_HUD> items;
+        uint16_t slots[Limit]{}; // One-based dense index, zero means absent.
+        unsigned count{};
+    } text3d;
     Downloads downloads;
     bool readModel(const Downloads::Model& m,unsigned kind,uint8_t* out) const {
         return downloads.read(config,m,kind,out);
@@ -412,6 +435,7 @@ class Session {
     struct CashDrop {
         float x{},y{},z{};
         unsigned amount{},start{},interior{};
+        int32_t virtualWorld{};
     } cashDrops[32]{};
     unsigned sendInterval(bool vehicle) const;
     void collect(float x,float y,float z,bool driving);
@@ -470,6 +494,8 @@ class Session {
         uint8_t previousArea{},previousCarArea{},area{};
     } passengerShop;
     void leavePassengerShop();
+    void changeInterior(uint8_t area);
+    void resetSpatialState();
     bool tuning(unsigned car,unsigned event,unsigned a,unsigned b=0);
     void reportVehicleDeath(unsigned number);
     struct Velocity {
@@ -554,6 +580,7 @@ class Session {
     bool shopChanged{},findZ{};
     uint32_t findStarted{};
     void aim(bool aiming,bool firing,const float* eye,float yaw,float pitch,int clip,bool reload);
+    void replayShot(Remote& r,const Spawn& centre,const HitPose& body,float range,unsigned interval);
     void shoot(int target,int weapon,const float* origin,const float* hit,unsigned car=0);
     // RPC 103 type 2 needs a live local entity.
     bool (*physicalFlags)(uint32_t& flags)=nullptr;
@@ -568,6 +595,7 @@ class Session {
     void (*vehicleImpact)(Vehicle&,const float* origin,const float* hit)=nullptr;
     bool (*tyreHit)(Vehicle&,const float* local,bool localShooter)=nullptr;
     // Resolve delayed on-foot and seated hits from the original wire coordinates.
+    void (*spaceChanged)()=nullptr;
     unsigned (*pastPart)(const float* point,const float* offset,unsigned mode,uint32_t now,ImpactTime& time)=nullptr;
     unsigned (*posePart)(int player,const float* local)=nullptr;
     float damageRemainder{};

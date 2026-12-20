@@ -90,6 +90,13 @@ after one pistol hit. The test leaves the shooter's bullet packet intact.
 
 ### Spectator cameras
 
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --watch` for a
+temporary server, moving target and Linux spectator on loopback port
+17777. Build `build/multiplayer-test` and `build/linux/pc_walk_test`
+first. The server checks the jump button and both axes in packet 212.
+The spectator checks camera modes and injects a local vehicle stream-out
+and stream-in before returning to normal play.
+
 Run the vehicle fixture on localhost port 17777. Start a moving peer with
 `build/multiplayer-test --spectated 17777` before joining. Open `/tests`
 and choose **Watch player**, **Watch Infernus**, **Fixed camera**,
@@ -156,7 +163,14 @@ make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
 python3 tools/tests/mp_combat.py ~/OmpServer
 ```
 
-The first pair waits for mutual streaming, then checks three unarmed
+Run `python3 tools/tests/mp_combat.py ~/OmpServer --lag-modes` for a
+separate three-server comparison. Both clients report the mode received
+in InitGame. Mode 0 checks local fire replay and zero OnPlayerWeaponShot
+callbacks. In modes 1 and 2 the server must see four callbacks, four
+GIVE reports and four TAKE reports. The clients also compare head and
+crouch hit locations.
+
+In the default suite the first pair waits for mutual streaming, then checks three unarmed
 contacts, 84 remaining health and both clients seeing the fall and
 get-up clips. The second pair runs the knife menu test, first interrupting
 the attacker with damage and then breaking contact by moving away.
@@ -374,13 +388,22 @@ returns from a long message. It checks SAMPFUNCS 0B47–0B49, 0B4C–0B4E
 and 0B54 in the live session. The server accepts the spawn only after
 the pre-spawn TextDraw click. Look for `ROLEPLAY CONFIRMED` in its log.
 
-### Jetpack flight
+### Avatar actions
+
+After building the Linux walk test and multiplayer test, run
+`python3 tools/tests/mp_streaming.py ~/OmpServer --avatars`. The fixture
+starts an isolated server on 127.0.0.1 port 17779 with UsePlayerPedAnims.
+A second client checks movement, drinks, smoking, the phone release and
+the switch to carrying. The rendered client checks the outgoing leg pose
+on the player and SWAT rigs.
 
 In `mp_avatars.pwn`, select **Sit down** or **Urinate** from `/tests`,
 wait for the loop and select **Clear action** to see the exit. **Phone**
 also plays the exit when cleared. SAMPFUNCS 0AFD selects a local action
 through the same handler as RPC 88. 0B62 queries a player ID. An unknown
 player returns zero and a false condition.
+
+### Jetpack flight
 
 With the `mp_avatars.pwn` fixture, open `/tests` and click **Jetpack**.
 The menu closes so you can steer immediately. Release the controls to
@@ -599,6 +622,15 @@ For the Linux walk test use `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1` with
 dialog and all six styles. Use `PC_TEST_RULES=1 PC_TEST_FIGHT_RULES=1`
 instead for offline opcode 07FE and move masks.
 
+## Dialog and TextDraw test
+
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --interface` with
+`build/multiplayer-test` and `build/linux/pc_walk_test` built. The temporary
+server on loopback port 17777 checks the selected row and the name
+`Tester`. Two overlapping TextDraws appear in reverse ID order. Release
+the left mouse button on **Select me** to finish. The automated run also
+checks editing inside a line in all three supported code pages.
+
 ## Object surfing
 
 In the visibility fixture, open `/tests` and select **Object surfing**.
@@ -606,11 +638,17 @@ The crate waits 1.2 seconds before rising, moving north and rotating 90
 degrees. Jump off or walk over the edge to detach. Select the button again
 to delete the crate.
 
-For the two-client check, start `build/multiplayer-test --object-surf PORT`
+For an automated two-client test on Linux, build `build/multiplayer-test`
+and `build/linux/pc_walk_test`, then run
+`python3 tools/tests/mp_streaming.py ~/OmpServer --platform`.
+It starts a temporary open.mp server on loopback port 17777, joins with
+a rider and an observer, and closes both clients and the server afterwards.
+
+For a manual two-client check, start `build/multiplayer-test --object-surf PORT`
 on the fixture port. Set the Linux client nickname to `LocalDrive` and
 use the same server with `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1
 PC_TEST_MP_STUNTS=1 PC_TEST_MP_PLATFORM=1` in the walk test. The observer
-checks the object ID, rotating offset and release. The rider also checks
+checks the object ID, constant local offset, world rotation and release. The rider also checks
 the vertical displacement and object recreation.
 
 ## Stunts and camera collision
@@ -700,7 +738,35 @@ With the Linux pc_walk_test built and game data installed, run
 port 17778. In mp_world.pwn the same destinations are available under
 `/tests` as **High platform**, **Underground** and **Return to Grove**.
 The client checks the destination floor, player height after landing,
-material changes and reset of server bounds.
+material changes and reset of server bounds. **Turn 270 degrees** and
+**Shift mid-move** check that a position and rotation correction during
+travel keeps the destination and the collision follows the crate.
+**Stop crate** compares the final position and rotation with the server
+and verifies that the crate stays solid at its stopped position.
+
+### Stopping moving objects
+
+RPC 122 transmits only the object ID. The client uses the original receipt
+time even if a missing ordered packet delays processing. Different network
+delays for the move and stop packets can still affect the final pose.
+
+Server owners can copy `tools/multiplayer/stop_object.inc` into the Pawn
+include directory and use the matching helper in place of the native stop.
+
+```pawn
+#include <open.mp>
+#include <stop_object.inc>
+
+// Global object
+StopObjectSynced(objectid);
+
+// Player object
+StopPlayerObjectSynced(playerid, objectid);
+```
+
+Each helper stops the object, reads its current server pose, and sends
+the final position and rotation with standard RPCs 45 and 46. This also
+works with clients that only understand the standard protocol.
 
 On the visibility test server, open `/tests` and click **Streaming test**
 to add 24 actors, 63 vehicles and 36 crates. Click again to remove them. These entities
@@ -886,6 +952,24 @@ Their version strings are identical. Keep the package identifier with the
 test results. The server executables are external test inputs.
 
 ### Motion regression
+
+Build the Linux walk test and run the paired gait checks with original
+game files in `game/`. Each run starts an isolated server on 127.0.0.1
+port 17779 and two clients. The first uses skin 285's movement group.
+The second enables `UsePlayerPedAnims` for both clients.
+
+```sh
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+python3 tools/tests/mp_streaming.py ~/OmpServer --gait swat
+python3 tools/tests/mp_streaming.py ~/OmpServer --gait player
+```
+
+The tests read local and remote animation times through the SCM host.
+They check phase continuity across walk, run and sprint changes, left
+and right jump launches and the return to idle. Local free movement
+uses 2.6, 4.5 and 7.4 m/s before input scaling. The reconstructed client
+uses the game's ped simulation, so these local rates have not been
+verified against an original Windows session.
 
 Run `make -j4 multiplayer-test` on Linux. The synthetic test sends 100
 snapshots at 20 Hz for a runner at 5 m/s and a car at 40 m/s. It varies

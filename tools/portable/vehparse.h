@@ -10,6 +10,8 @@ typedef struct {
     int32_t id;
     char model[128], txd[128], handling[128], gxt[128], anims[128];
     uint8_t type;
+    int8_t car_class;
+    uint8_t frequency;
     uint32_t flags;
     double wheel_front, wheel_rear, steer;
 } vehparse_ide_entry;

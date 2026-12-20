@@ -20,12 +20,14 @@ for section in ("RPCs", "Game packets"):
     for line in part.splitlines():
         if not re.match(r"^\| \d", line):
             continue
-        number, name, rx, tx, status, notes = (v.strip() for v in line.strip("|").split("|"))
+        number, name, rx, tx, status, parity, notes = (v.strip() for v in line.strip("|").split("|"))
         key = (section, int(number))
         if key in rows or not 0 < key[1] < 256:
             raise SystemExit(f"Invalid or duplicate ID {key}")
         if rx not in ("-", "Yes", "Missing") or tx not in ("-", "Yes", "Missing"):
             raise SystemExit(f"Invalid direction for {key}")
+        if parity not in ("Pending", "Partial", "Verified"):
+            raise SystemExit(f"Invalid client parity for {key}")
         if status not in ("Handled", "Partial", "Open", "Separate"):
             raise SystemExit(f"Invalid status for {key}")
         if (status == "Open" and "Yes" in (rx, tx)) or (status == "Handled" and "Missing" in (rx, tx)):

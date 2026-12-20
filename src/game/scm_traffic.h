@@ -389,7 +389,11 @@ struct TrafficRules {
 // Snapshot the appropriate loaded group once per 09B2, without pinning slots.
 // The rejected entries retain their weight for all ten draws.
 struct LoadedCarChoices {
+	#ifdef ARM9
 	static constexpr int Capacity = 4;
+#else
+	static constexpr int Capacity = 9; // Three permanent cars plus six streamed models.
+#endif
 	struct Choice { uint16_t model; int8_t cls; uint8_t weight; };
 	Choice cars[Capacity];
 	unsigned count = 0, total = 0, retiring = 0;

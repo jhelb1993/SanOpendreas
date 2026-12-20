@@ -1509,6 +1509,11 @@ static void rulesTest() {
     if (getenv("PC_TEST_SURF")) {
         auto& car=cars[0];
         assert(car.exists);
+        car.pitch=.24f; car.roll=-.18f; car.heading=1.57f;
+        float offset[3],rx,ry,rz;
+        deckOffset(1,offset,car.x+.5f,car.y+1,car.z+2);
+        deckPoint(car,offset,rx,ry,rz);
+        assert(fabsf(rx-car.x-.5f)<.001f && fabsf(ry-car.y-1)<.001f && fabsf(rz-car.z-2)<.001f);
         car.pitch=car.roll=car.heading=0;
         const auto& model=modelFor(car.type);
         pc_walk_resume(car.x,car.y,car.z+model.roofZ+.4f);
@@ -2557,6 +2562,81 @@ static void driveTest() {
         assert(fabsf(side+3.203f)<.08f && fabsf(forward-8.680f)<.08f);
         fprintf(stderr,"Combat rollout OK, health %.2f, car travel %.2f m\n",p.health,hypotf(car.x-x,car.y-y));
     };
+    if (getenv("PC_TEST_CONVOY")) {
+        using namespace pc_car;
+        do result=pc_peds_step(&view); while (!result);
+        assert(result==1);
+        auto& vm=pc_scm::runtime();
+        uint8_t code[128]{};
+        assert(vm.openBuffer(code,sizeof code,128));
+        auto run=[&](std::initializer_list<uint8_t> bytes) {
+            assert(bytes.size()+2<=sizeof code);
+            memcpy(code,bytes.begin(),bytes.size());
+            code[bytes.size()]=0x4e; code[bytes.size()+1]=0;
+            int t=vm.startThread(0,0,"CONVOY");
+            assert(t>=0);
+            vm.update(0);
+            assert(!vm.thread(t)->faulted);
+        };
+        constexpr uint8_t I=scm::PARAM_INT8,G=scm::PARAM_GLOBAL_VAR;
+        run({0xb2,9,I,1,G,100,0,G,104,0});
+        int model=vm.globalInt(100),cls=vm.globalInt(104);
+        assert(model>=400 && model<=611 && (cls==0 || cls==1 || cls==2 || cls==8));
+        auto& c=cars[0];
+        auto& lead=cars[1];
+        c.heading=0;
+        lead=c;
+        lead.y+=17;
+        int actor=pc_ped::createScript(4,-1,c.x,c.y,c.z);
+        assert(actor>1);
+        auto h=uint8_t(actor);
+        vm.setGlobalFloat(80,9);
+        run({0xe1,6,I,h,I,1,I,2,I,15,G,80,0,I,2});
+        assert(c.order.driver==actor && c.order.target==2 && c.cruise==9 && c.style==2);
+        assert(pc_ped::occupant(1,-1)==actor);
+        const Car initial=c;
+        for (uint8_t side=0;side<4;++side) {
+            c=initial;
+            run({uint8_t(0xf1+side),5,I,1,I,2});
+            assert(c.mission==29+side && c.order.opcode==0x05f1+side);
+            for (int i=0;i<60;++i) trafficStep(false);
+            assert(c.y>initial.y+1);
+            if (side<2) assert(side ? c.x>initial.x : c.x<initial.x);
+        }
+        c=initial;
+        vm.setGlobalFloat(80,12);
+        run({0xf8,7,I,1,I,2,G,80,0});
+        assert(c.order.gap==12);
+        run({0xf1,5,I,1,I,1,0xf2,5,I,1,I,99});
+        assert(c.order.opcode==0x07f8);
+        for (int i=0;i<240;++i) trafficStep(false);
+        assert(c.y>initial.y+2 && fabsf(lead.y-c.y-12)<2.2f && !c.speed);
+        lead.speed=3;
+        const float stopped=c.y;
+        for (int i=0;i<120;++i) {
+            lead.y+=lead.speed/60;
+            trafficStep(false);
+        }
+        assert(c.y>stopped+4 && fabsf(lead.y-c.y-12)<1);
+        run({0xaf,0,I,1,I,17});
+        assert(c.mission==17 && c.order.target==2);
+        lead.health=0;
+        trafficStep(false);
+        assert(!c.order.driver && !c.speed);
+        lead.health=1000;
+        run({0xf3,5,I,1,I,2});
+        assert(c.order.target==2);
+        resetDamage(1);
+        assert(!c.order.driver);
+        run({0xf3,5,I,1,I,2,0xa9,0,I,1});
+        assert(!c.order.driver);
+        run({0xf3,5,I,1,I,2});
+        pc_ped::clearPassengers(1);
+        trafficStep(false);
+        assert(!c.order.driver);
+        fprintf(stderr,"SCM convoy, pursuit, follow gap and model %d class %d OK\n",model,cls);
+        return;
+    }
     if (getenv("PC_TEST_ROLLOUT")) { rollout(nullptr); return; }
     if (getenv("PC_TEST_STUNT_JUMP")) {
         auto& c=pc_car::current();
@@ -2586,7 +2666,7 @@ static void driveTest() {
             pc_car::updateScript(1);
             assert(!pc_scm::cameraView(shot) && player::g.money==cash+200);
         }
-        assert(pc_scm::jumpNotice());
+        assert(pc_scm::hudNotice());
         assert(events.done[0]==2);
         const auto& first=events.jumps[0];
         auto moveTo=[&](int offset) {
@@ -2794,7 +2874,13 @@ static void driveTest() {
         const char* spawnFlow=getenv("PC_TEST_MP_SPAWN");
         const char* account=getenv("PC_TEST_MP_ACCOUNT");
         const bool returning=account && !strcmp(account,"return");
-        if (account || getenv("PC_TEST_MP_KEYS") || spawnFlow || getenv("PC_TEST_MP_RP") || getenv("PC_TEST_MP_AVATARS") || getenv("PC_TEST_MP_CAR") || getenv("PC_TEST_MP_UI") || getenv("PC_TEST_MP_WORLD") ||
+        const char* pair=getenv("PC_TEST_MP_GAIT_PAIR");
+        if (getenv("PC_TEST_MP_GAIT")) {
+            FILE* cfg=fopen(path,"w");
+            assert(cfg);
+            fprintf(cfg,"127.0.0.1 17779 Gait%s\n",pair && !strcmp(pair,"2") ? "Two" : "One");
+            fclose(cfg);
+        } else if (account || getenv("PC_TEST_MP_PLATFORM") || getenv("PC_TEST_MP_INTERIORS") || getenv("PC_TEST_MP_KEYS") || spawnFlow || getenv("PC_TEST_MP_RP") || getenv("PC_TEST_MP_AVATARS") || getenv("PC_TEST_MP_CAR") || getenv("PC_TEST_MP_UI") || getenv("PC_TEST_MP_WORLD") ||
             getenv("PC_TEST_MP_PICKUPS") || getenv("PC_TEST_MP_PREVIEW") || getenv("PC_TEST_MP_CHAT") || getenv("PC_TEST_MP_DEATH") || getenv("PC_TEST_MP_WATCH") || getenv("PC_TEST_MP_SURF")) {
             FILE* cfg=fopen(path,"w");
             assert(cfg);
@@ -3096,6 +3182,14 @@ static void driveTest() {
             }
             pc_mp_menu_key(SDLK_BACKSPACE);
             assert(!strcmp(mp_draft(),"Tester"));
+            pc_mp_menu_key(SDLK_HOME);
+            pc_mp_menu_key(SDLK_LEFT);
+            pc_mp_menu_key(SDLK_RIGHT);
+            pc_mp_menu_key(SDLK_DELETE);
+            assert(!strcmp(mp_draft(),"Tster") && mp_chat_cursor()==1);
+            mp_text("e");
+            pc_mp_menu_key(SDLK_END);
+            assert(!strcmp(mp_draft(),"Tester") && mp_chat_cursor()==6);
             capture("input",true);
             pc_mp_menu_key(SDLK_RETURN);
             assert(!SDL_IsTextInputActive());
@@ -3119,6 +3213,10 @@ static void driveTest() {
             mouse.button.x=110; mouse.button.y=104;
             assert(pc_mp_dialog_event(win,&mouse));
             poll();
+            assert(mp_selecting_labels());
+            mouse.type=SDL_MOUSEBUTTONUP;
+            assert(pc_mp_dialog_event(win,&mouse));
+            poll();
             assert(mp_playing() && !mp_modal());
         }
         const unsigned savedPage=mp::text::page;
@@ -3128,6 +3226,11 @@ static void driveTest() {
             mp_text(cp==1250 ? "Łódź" : cp==1251 ? "Привет" : "Grüße");
             const char* expected=cp==1250 ? "\xa3\xf3\x64\x9f" : cp==1251 ?
                 "\xcf\xf0\xe8\xe2\xe5\xf2" : "Gr\xfc\xdf" "e";
+            assert(!strcmp(mp_draft(),expected));
+            pc_mp_menu_key(SDLK_LEFT);
+            mp_text("!");
+            assert(mp_draft()[strlen(expected)-1]=='!');
+            mp_chat_delete();
             assert(!strcmp(mp_draft(),expected));
             mp_chat_cancel();
         }
@@ -3223,6 +3326,7 @@ static void driveTest() {
             return;
         }
         if (const char* role=getenv("PC_TEST_MP_COMBAT")) {
+            fprintf(stderr,"Combat lag mode %u\n",mp_game::radarSession().settings.lagComp);
             const bool shooter=!strcmp(role,"shooter");
             auto step=[&](int n) {
                 while (n--) {
@@ -4074,6 +4178,20 @@ static void driveTest() {
                 if (cmd) { mp_chat_open(); mp_text(cmd); mp_chat_send(); }
                 for (int i=0;i<35;i++) { SDL_Delay(16); t+=16; mp_tick(t,&view); }
             };
+            auto worldCheck=[&](bool alternate) {
+                bool original=false,replacement=false,actor=false;
+                for (const auto& v:session.cars) if (v.id) {
+                    original|=v.model==411;
+                    replacement|=v.model==451;
+                }
+                for (const auto& a:session.actors) if (a.id>=0 && a.pos.skin==285) actor=true;
+                assert(!world::area() && original!=alternate && replacement==alternate && actor==alternate);
+            };
+            worldCheck(false);
+            visit("/world1",0,2495,-1663.5f,12.5f);
+            worldCheck(true);
+            visit("/world0",0,2495,-1663.5f,12.5f);
+            worldCheck(false);
             int car=-1;
             for (int i=0;i<pc_car::Capacity;i++) if (session.cars[i].model==411) car=i;
             assert(car>=0 && pc_car::cars[car].exists);
@@ -4149,8 +4267,15 @@ static void driveTest() {
                 assert(total && !missing);
             }
             pump("/manual");
-            for (int i=0;i<3 && !mp_game::remote(mp::Session::ActorBase);++i) pump(nullptr);
-            auto* target=mp_game::remote(mp::Session::ActorBase);
+            int targetHandle=-1;
+            for (int i=0;i<=3;i++) {
+                if (i) pump(nullptr);
+                for (const auto& a:session.actors) if (a.id>=0 && a.pos.skin==285)
+                    targetHandle=mp::Session::ActorBase+a.id;
+                if (targetHandle>=0 && mp_game::remote(targetHandle)) break;
+            }
+            assert(targetHandle>=0);
+            auto* target=mp_game::remote(targetHandle);
             assert(target);
             capture("manual-target",true);
             int targetIndex=0;
@@ -4169,15 +4294,15 @@ static void driveTest() {
             if (getenv("PC_TEST_MP_FISH")) {
                 pump("/fish");
                 assert(mp_game::animationCommand(1,0x0611,"FishingIdle",0));
-                assert(mp_game::animationCommand(mp::Session::ActorBase,0x0611,"FishingIdle",0));
+                assert(mp_game::animationCommand(targetHandle,0x0611,"FishingIdle",0));
                 capture("fishing",true);
             }
             pump("/poses");
             assert(mp_game::animationCommand(1,0x0611,"dnce_m_a",0));
-            assert(mp_game::animationCommand(mp::Session::ActorBase,0x0611,"walk_civi",0));
+            assert(mp_game::animationCommand(targetHandle,0x0611,"walk_civi",0));
             for (int i=0;i<3;i++) pump(nullptr);
             assert(!mp_game::animationCommand(1,0x0611,"dnce_m_a",0));
-            assert(!mp_game::animationCommand(mp::Session::ActorBase,0x0611,"walk_civi",0));
+            assert(!mp_game::animationCommand(targetHandle,0x0611,"walk_civi",0));
             // Send the driver command through the SCM host and RPC 50.
             auto& vm=pc_scm::runtime();
             static uint8_t command[]={0xf9,0x0a,scm::PARAM_PASCAL_STR,7,
@@ -4354,6 +4479,26 @@ static void driveTest() {
                 }
                 capture(s+1,true);
             };
+            if (getenv("PC_TEST_MP_LABELS")) {
+                const auto& pool=mp_game::radarSession().text3d;
+                const unsigned base=pool.size();
+                assert(base>=3);
+                cmd("/labels");
+                assert(pool.size()==base+160);
+                bool found=false;
+                for (unsigned i=0;i<pool.size();++i)
+                    if (pool[i].id>=1024 && !strcmp(pool[i].text,"Label 160")) found=true;
+                assert(found && glGetError()==GL_NO_ERROR);
+                cmd("/unlabels");
+                assert(pool.size()==base && glGetError()==GL_NO_ERROR);
+                mp_close();
+                assert(!pool.size());
+                unlink(path);
+                pc_vehicle_close(&view);
+                pc_peds_close(&view);
+                fprintf(stderr,"Live 160 player labels, global labels and removal OK\n");
+                return;
+            }
             if (getenv("PC_TEST_MP_EXTRAS")) {
                 for (unsigned id=300;id<=311;id++) {
                     pc_ped::requestSkins(view.world,&id,1);
@@ -4474,6 +4619,25 @@ static void driveTest() {
                 assert(!mp_game::specialAction());
                 assert(mp_game::animationCommand(1,0x0611,action==12 ? "parksit_m_out" : "piss_out",0));
             }
+            // A blend out of a moving upper-body action must retain both
+            // the standing torso and the current step, on both rigs.
+            for (int slot:{int(pc_ped::PlayerSkin),pc_ped::networkSkin(285,0)}) {
+                anim::Player idle{},legs{};
+                pc_ped::animate(slot,pc_ped::Idle,idle,true);
+                pc_ped::animate(slot,pc_ped::Run,legs,true);
+                anim::advance(legs,7);
+                anim::Local still[anim::MAX_NODES]{},run[anim::MAX_NODES]{},mixed[anim::MAX_NODES]{};
+                pc_ped::snapshot(slot,idle,still);
+                pc_ped::snapshot(slot,legs,run);
+                pc_ped::snapshot(slot,idle,mixed,&legs);
+                unsigned torso=0,feet=0;
+                for (int i=0;i<anim::MAX_NODES;i++) {
+                    if (!memcmp(still+i,run+i,sizeof *still)) continue;
+                    if (!memcmp(mixed+i,run+i,sizeof *mixed)) feet++;
+                    else { assert(!memcmp(mixed+i,still+i,sizeof *mixed)); torso++; }
+                }
+                assert(torso && feet);
+            }
             cmd("/skin");
             assert(pc_ped::networkSkin(287,0)>=pc_ped::Models);
             cmd("/dance");
@@ -4550,17 +4714,24 @@ static void driveTest() {
                 cmd("/skin 311");
                 assert(mp_game::localSkin()==311);
             }
-            cmd("/reset"); cmd("/wave"); cmd("/hands"); cmd("/phone"); cmd("/hide");
+            cmd("/reset"); cmd("/wave"); cmd("/hands"); cmd("/phone");
+            assert(mp_game::specialAction()==11);
+            cmd("/hangup");
+            assert(!mp_game::specialAction());
+            assert(mp_game::animationCommand(1,0x0611,"phone_out",0));
+            cmd("/carry"); cmd("/hangup");
+            assert(mp_game::specialAction()==25);
+            cmd("/clear"); cmd("/hide");
             cmd("/tests");
             auto click=[&](int column,int row) {
                 assert(mp_modal());
-                assert(mp_pointer(column ? 510 : 34,82+20*row,640,448,1));
+                assert(mp_pointer(column ? 510 : 34,82+18*row,640,448,1));
                 for (int i=0;i<24;i++) {
                     SDL_Delay(16); t+=16; mp_tick(t,&view);
                     pc_play_move(&view,&controls,0,0,0,.016f);
                 }
             };
-            click(1,8);
+            click(1,7);
             assert(mp_game::localSkin()==306);
             click(0,0);
             assert(mp_game::animationCommand(1,0x0611,"dnce_M_a",0)==1);
@@ -4569,9 +4740,9 @@ static void driveTest() {
             assert(mp_game::specialAction()==24);
             click(0,12);
             assert(mp_game::specialAction()==0);
-            click(1,15);
+            click(1,14);
             assert(mp_game::specialAction()==12);
-            click(1,16);
+            click(1,15);
             assert(mp_game::specialAction()==68);
             click(0,12);
             assert(!mp_game::specialAction());
@@ -4652,11 +4823,32 @@ static void driveTest() {
             auto& p=player::g;
             float oldX=p.x;
             controls.attack=controls.jump=controls.interact=controls.world_x=1;
-            frame(20);
+            pc_sample_pad(SA_INPUT_JUMP,0,-1,.5f,0,0);
+            frame(12);
+            pc_sample_pad(0,0,0,0,0,0);
+            frame(8);
             assert(!mp_game::controllable() && !p.fired && p.x==oldX && fabsf(shot().y-target.y)>.05f);
             controls={};
             command("/watchcar");
-            assert(fabsf(shot().x-2496.45f)<.2f);
+            auto carView=shot();
+            assert(fabsf(carView.x-2496.45f)<.2f);
+            // Inject a stream-out locally so the server cannot change the
+            // spectate target or release the spectator during this check.
+            auto& session=const_cast<mp::Session&>(mp_game::radarSession());
+            auto send=shortRpc(session);
+            uint8_t vehicle[28]={1,0,155,1};
+            send(165,vehicle,2);
+            frame(4);
+            assert(!session.vehicle(1));
+            auto held=shot();
+            assert(held.x==carView.x && held.y==carView.y && held.z==carView.z);
+            float pose[]={2496.45f,-1663.5f,13.1f,0};
+            memcpy(vehicle+6,pose,sizeof pose);
+            const float hp=1000;
+            memcpy(vehicle+24,&hp,4);
+            send(164,vehicle,sizeof vehicle);
+            frame(4);
+            assert(session.vehicle(1) && fabsf(shot().x-carView.x)<.2f);
             command("/watchside");
             assert(fabsf(shot().x-2503.45f)<.2f);
             capture("watch",true);
@@ -4671,7 +4863,7 @@ static void driveTest() {
             command("/tests");
             assert(mp_modal());
             // Stop watching is row 22 in the right column of the vehicle fixture.
-            assert(mp_pointer(510,422,640,448,1));
+            assert(mp_pointer(510,378,640,448,1));
             frame(18);
             assert(!mp_modal());
             mp_camera saved;
@@ -5541,8 +5733,10 @@ static void driveTest() {
             int count=0;
             auto* objects=mp_placements(&count);
             bool found=false;
-            for (int i=0;i<count;i++)
-                found|=objects[i].custom==-1000 && objects[i].model==1337;
+            for (int i=0;i<count;i++) if (objects[i].custom==-1000) {
+                found=objects[i].model==1337;
+                assert(mp_custom_fallback(&objects[i])==(!strcmp(fixture,"broken") ? 18631 : 1337));
+            }
             assert(found);
             if (!strcmp(fixture,"valid")) {
                 col::update(player::g.x,player::g.y,player::g.z);
@@ -5591,6 +5785,29 @@ static void driveTest() {
                     if (i%6==0) pc_world_draw(&view,captureWidth,captureHeight);
                 }
                 capture(command+1);
+            }
+            const auto& dl=mp_game::radarSession().downloads;
+            if (dl.models[dl.index(-1000)].world==0) {
+                const auto initial=dl.budget;
+                for (int world:{7,0}) {
+                    mp_chat_open(); mp_text(world ? "/away" : "/home"); mp_chat_send();
+                    for (int i=0;i<150;i++) {
+                        SDL_Delay(10);
+                        mp_tick(t+=10,&view);
+                        if (i>30 && dl.world==world && dl.stage==mp::Downloads::Idle) break;
+                    }
+                    assert(dl.world==world && dl.stage==mp::Downloads::Idle && dl.budget==initial);
+                    assert(dl.base(20001)==7 && dl.base(-1001)==1337);
+                    assert(dl.base(-1000)==(world ? -1 : 1337));
+                    int count=0;
+                    auto* objects=mp_placements(&count);
+                    bool found=false;
+                    for (int i=0;i<count;i++) found|=objects[i].custom==-1000;
+                    assert(found==(world==0));
+                    assert(world ? mp_game::customCollision(-1000)==mp_game::HiddenModel :
+                                   mp_game::customCollision(-1000)>=0);
+                }
+                fprintf(stderr,"DL world round trip, skin, collision and cache reuse OK\n");
             }
         }
         if (!getenv("PC_TEST_MP_AVATARS")) while (!pc_hud_step(&view)) {}
@@ -5659,11 +5876,28 @@ static void driveTest() {
             command("/move");
             assert(crate()[12]>2493 && crate()[12]<2497);
             command("/stop");
-            float stopped=crate()[12];
+            float stopped=crate()[12],axis=crate()[0];
+            const auto& stoppedSession=mp_game::radarSession();
+            assert(stoppedSession.lines);
+            const auto& line=stoppedSession.history[(stoppedSession.lines-1)%mp::Session::History];
+            float serverX=0,serverAngle=0;
+            assert(sscanf(line.text,"Stopped X=%f Z-angle=%f",&serverX,&serverAngle)==2);
+            fprintf(stderr,"StopObject X %.5f (server %.5f), server rotation %.5f\n",stopped,serverX,serverAngle);
+            assert(fabsf(serverX-stopped)<.0005f && fabsf(axis-cosf(serverAngle*.01745329252f))<.0001f);
             waitFrames(10);
-            assert(crate()[12]==stopped);
+            assert(crate()[12]==stopped && crate()[0]==axis && solid(stopped));
             command("/reset");
             assert(crate()[12]==2493 && crate()[0]==1);
+            command("/turn");
+            // Shortest arc to 270 degrees, including the attached box.
+            assert(crate()[12]>2493 && crate()[12]<2497 && placement(1271)->matrix[14]>1660);
+            command("/shift");
+            assert(crate()[12]>2495 && crate()[12]<2497);
+            waitFrames(110);
+            assert(crate()[12]==2497 && fabsf(crate()[0])<.001f);
+            assert(solid(2497) && !solid(2493));
+            assert(fabsf(placement(1271)->matrix[14]-1660.25f)<.01f);
+            command("/reset");
             command("/move");
             waitFrames(210);
             assert(crate()[12]==2497 && fabsf(crate()[0])<.001f);
@@ -7990,6 +8224,47 @@ static void driveTest() {
         fprintf(stderr,"Melee timing, damage, counter, flee and knockout OK\n");
         return;
     }
+    if (getenv("PC_TEST_TURF")) {
+        using namespace pc_ped;
+        do result=pc_peds_step(&view); while (!result);
+        assert(result==1);
+        auto& vm=pc_scm::runtime();
+        auto* turf=pc_pop::scriptZone("GAN1");
+        auto& cj=player::g;
+        assert(turf && !vm.canStartGangWar());
+        turf->gang[1]=0;
+        turf->gang[0]=40;
+        pc_weapon_toggle();
+        assert(pc_weapon_yolo() && vm.canStartGangWar());
+        step(0,0,150);
+        const auto& war=vm.rules().war;
+        int kills=0;
+        for (int i=2;i<Capacity+2 && kills<3;++i) if (actorType(i)==7) {
+            auto* rival=scriptActor(i);
+            rival->x=cj.x; rival->y=cj.y+2; rival->z=cj.z;
+            scriptHit(i,500,false,22);
+            step(0,0,2);
+            ++kills;
+            assert(!rival->health && war.local.casualties==kills);
+        }
+        assert(kills==3 && war.active());
+        step(0,0,200);
+        assert(war.local.phase==scm::GangWar::Fighting);
+        int foe=0;
+        for (int h=2;h<Capacity+2;++h) if (waveMember(h)) foe=h;
+        assert(foe && actorType(foe)==7);
+        while (!pc_hud_step(&view)) {}
+        capture("wave",true);
+        scriptHit(foe,500,false,22);
+        step(0,0,40);
+        assert(war.local.wave==2 && war.local.phase==scm::GangWar::Provoked);
+        pc_weapon_toggle();
+        assert(!pc_weapon_yolo() && !war.active() && !vm.canStartGangWar());
+        pc_peds_close(&view);
+        pc_vehicle_close(&view);
+        puts("YOLO live population, player damage, wave transition and Story reset OK");
+        return;
+    }
     if (getenv("PC_TEST_GANG")) {
         using namespace pc_ped;
         do result=pc_peds_step(&view); while (!result);
@@ -8122,6 +8397,81 @@ static void driveTest() {
         assert(!run({0x67,4,I,victim,0x1d,3,I,victim,I,22}));
         refill({0xea,8,I,0,0x4e,0});
         for (int h=2;h<(view.low_end ? 9 : 10);h++) assert(actorType(h)==4 || actorType(h)==5);
+        // CGangWars through the live PC host and SCM command stream.
+        refill({0xea,8,I,1,0x79,8,I,1,0xa3,8,I,1,
+                0x6c,7,9,'G','A','N','1',0,0,0,0,I,1,I,0,
+                0x6c,7,9,'G','A','N','1',0,0,0,0,I,0,I,40,0x4e,0});
+        auto* turf=pc_pop::scriptZone("GAN1");
+        assert(turf && !turf->grove() && vm.canStartGangWar() && vm.rules().missionGangWars);
+        const auto& war=vm.rules().war;
+        run({0x0c,9,9,'G','A','N','1',0,0,0,0,0xb3,8,9,'B','A','D',0,0,0,0,0});
+        assert(war.count==1 && !vm.gangCasualty(0,cj.x,cj.y,cj.z));
+        run({0x0d,9,0xb3,8,9,'G','A','N','1',0,0,0,0,0xac,8,I,1});
+        assert(!war.count && war.training);
+        auto provoke=[&]() {
+            int kills=0;
+            for (int i=2;i<Capacity+2 && kills<3;++i) if (actorType(i)==7 && lookup(i)->health) {
+                auto* rival=scriptActor(i);
+                rival->x=cj.x; rival->y=cj.y+2; rival->z=cj.z;
+                scriptHit(i,500,false,22);
+                ++kills;
+                assert(!rival->health && war.local.casualties==kills);
+            }
+            assert(kills==3 && run({0x7a,8}) && !run({3,10}));
+        };
+        auto win=[&]() {
+            for (int wave=1;wave<=3;++wave) {
+                vm.update(3000);
+                for (int j=1;j<wave;++j) vm.update(500);
+                assert(run({3,10}) && war.local.wave==wave);
+                int killed=0;
+                for (int i=2;i<Capacity+2;++i) if (waveMember(i)) {
+                    assert(actorType(i)==7);
+                    scriptHit(i,500,false,22);
+                    ++killed;
+                }
+                assert(killed==wave && war.local.defeated==wave);
+                vm.update(500);
+                assert(!run({3,10}));
+            }
+            assert(!run({0x7a,8}));
+        };
+        provoke();
+        assert(!war.visible());
+        win();
+        assert(!turf->grove() && !turf->capturedFrom);
+        refill({0xac,8,I,0,0x0d,9,0x4e,0});
+        provoke();
+        assert(war.visible());
+        win();
+        assert(turf->grove() && turf->capturedFrom==1);
+        assert(!strcmp(pc_scm::hudNotice(),"Territory gained"));
+        vm.update(179999);
+        assert(!war.active());
+        vm.update(1);
+        assert(war.local.defending && run({0x7a,8}));
+        vm.update(5000);
+        win();
+        assert(turf->grove() && turf->capturedFrom==1);
+        assert(!strcmp(pc_scm::hudNotice(),"Territory defended"));
+        vm.update(180000);
+        assert(war.local.defending && run({0x7a,8}));
+        float savedX=cj.x;
+        cj.x+=110;
+        vm.update(5000);
+        cj.x=savedX;
+        assert(!war.active() && !turf->grove() && !turf->capturedFrom && turf->gang[0]==25);
+        // Vagos provoke independently. A change of training zone aborts
+        // an active fight without awarding the district.
+        run({0x6c,7,9,'G','A','N','1',0,0,0,0,I,0,I,0,
+             0x6c,7,9,'G','A','N','1',0,0,0,0,I,2,I,25});
+        for (int j=0;j<3;++j) assert(vm.gangCasualty(2,cj.x,cj.y,cj.z));
+        assert(war.local.gang==2 && war.active());
+        run({0xb3,8,9,'B','A','D',0,0,0,0,0});
+        assert(!war.active() && !turf->grove());
+        run({0x79,8,I,0,0xa3,8,I,0});
+        assert(!vm.canStartGangWar() && !vm.rules().missionGangWars);
+        puts("SCM turf restrictions, training, three waves, capture, defence and loss OK");
         view.draw_vehicle=draw;
         pc_peds_close(&view);
         pc_vehicle_close(&view);

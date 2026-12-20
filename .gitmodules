@@ -1,3 +1,6 @@
 [submodule "third_party/gta-reversed"]
 	path = third_party/gta-reversed
 	url = https://github.com/gta-reversed/gta-reversed.git
+[submodule "third_party/SampSourceClone"]
+	path = third_party/SampSourceClone
+	url = https://github.com/K1X78/SampSourceClone

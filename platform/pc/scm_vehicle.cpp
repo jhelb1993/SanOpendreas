@@ -165,6 +165,16 @@ struct VehicleHost final : scm::Host {
         return kind==scm::Parent::None ? hit!=0 : kind==scm::Parent::Char && hit>0 && hit==h;
     }
     int actorType(int h) override { return pc_ped::actorType(h); }
+    const char* turfText=nullptr;
+    unsigned turfMs=0;
+    bool gangDefense() override { return !mp_playing() && !mp_connecting(); }
+    bool gangOpposition(int gang,float,float) override {
+        return gangDefense() && pc_ped::gangOpposition(gang);
+    }
+    void gangNotice(const char* text) override {
+        turfText=text; // VM notices are string literals.
+        turfMs=3000;
+    }
     int gangZoneIndex(const char* key) override {
         int16_t bounds[4];
         return zones::findInfo(key,bounds);
@@ -387,6 +397,7 @@ struct VehicleHost final : scm::Host {
             releaseMounts(scm::Parent::Car,h);
             clearSurf(h);
             detach(Radar::Car,h);
+            for (auto& c:cars) if (c.order.target==h) c.stopOrder();
             pc_ped::clearPassengers(h);
             cars[h-1]={};
         }
@@ -699,6 +710,7 @@ struct VehicleHost final : scm::Host {
     }
     void taskEnterPassenger(int h,int car,int timeout,int seat) override { passengerTask(h,car,seat,timeout,false); }
     void taskClear(int h) override {
+        if (h>1) for (auto& c:cars) if (c.order.driver==h) c.stopOrder();
         if (!mp_playing()) mp_game::stopScriptPose(h);
         if (h==1) { cancelBoard(); pc_fight::cancelFall(); }
         else { pc_ped::endRecovery(h); pc_ped::cancel(h); }
@@ -725,7 +737,11 @@ struct VehicleHost final : scm::Host {
         q.ms=ms; q.fire=true;
         pc_ped::order(h,0x0668,q);
     }
-    bool walkActive(int h,int op) override { return pc_ped::ordered(h,op); }
+    bool walkActive(int h,int op) override {
+        if (h>1) for (const auto& c:cars)
+            if (c.order.driver==h && c.order.opcode==op) return true;
+        return pc_ped::ordered(h,op);
+    }
     scm::Combat* actorCombat(int h) override { return pc_ped::combatRules(h); }
     bool playerClimbing() override { return player::isClimbing(); }
     void climbPlayer() override { player::scriptClimb(); }
@@ -882,8 +898,89 @@ struct VehicleHost final : scm::Host {
     void setDrivingStyle(int h,int style) override {
         if (doesCarExist(h)) cars[h-1].style=style;
     }
-    void carMission(int,int h,int,int mission,float,int) override {
-        if (doesCarExist(h)) cars[h-1].mission=mission;
+    void loadedCars(scm::LoadedCarChoices& choices) override { loadedTraffic(choices); }
+    void carIdle(int h) override {
+        if (!mp_playing() && doesCarExist(h)) cars[h-1].stopOrder();
+    }
+    void carWander(int h) override { carMission(0,h,0,1,0,-1); }
+    void carEscort(int h,int target,scm::Escort side) override {
+        if (mp_playing() || isCarDead(h) || isCarDead(target) || h==target) return;
+        const int actor=driverOf(h);
+        if (actor<=1 || pc_ped::occupant(h,-1)!=actor) return;
+        carMission(actor,h,target,29+int(side),10,2);
+        auto& c=cars[h-1];
+        if (c.order.driver==actor && c.order.target==target && c.mission==29+int(side))
+            c.order.opcode=0x05F1+int(side);
+    }
+    void followCar(int h,int target,float gap) override {
+        if (mp_playing()) return;
+        carEscort(h,target,scm::Escort::Rear);
+        if (!doesCarExist(h)) return;
+        auto& o=cars[h-1].order;
+        if (o.opcode==0x05F3 && o.target==target) {
+            o.opcode=0x07F8;
+            o.gap=fmaxf(3,fminf(120,gap));
+        }
+    }
+    void carMission(int actor,int h,int target,int mission,float speed,int style) override {
+        if (mp_playing() || mission<0 || mission>68 || !isfinite(speed)) return;
+        const bool direct=!actor && style==-1;
+        if (!direct && h<=0) h=passengerCar(actor);
+        if (isCarDead(h)) return;
+        auto& c=cars[h-1];
+        if (direct) {
+            actor=driverOf(h);
+            // PCDRIVE assigns the patrol mission before the officer boards.
+            if (!actor || pc_police::officer(actor)) { c.mission=mission; return; }
+            speed=c.cruise>0 ? c.cruise : 8;
+            if (c.order.target>0) target=c.order.target;
+        }
+        const auto* ped=pc_ped::lookup(actor);
+        if (actor<=1 || !ped || !ped->health || ped->area!=world::area() ||
+            c.traffic || (c.occupied && !c.doorSeat)) return;
+        if (!mission || mission==6 || mission==7 || mission==10 || mission==11 ||
+            mission==19 || speed<=0) {
+            if (driverOf(h)==actor) carIdle(h);
+            return;
+        }
+        if (scm::planeMission(mission) || scm::heliMission(mission) || mission==21 ||
+            mission==64 || mission==34 || target==h || (target>0 && isCarDead(target))) return;
+        const bool tracking=scm::formationMission(mission) || (mission>=15 && mission<=18);
+        const bool shoot=mission==60 || mission==61;
+        if (tracking && target<=0) return;
+        Car::ScriptDrive order{actor,0,0x06E1,10,0,0};
+        if (scm::coordinateMission(mission)) {
+            if (target>0) { order.x=cars[target-1].x; order.y=cars[target-1].y; }
+            else if (c.order.driver && scm::coordinateMission(c.mission)) {
+                order.x=c.order.x; order.y=c.order.y;
+            } else return;
+            if (scm::parkingMission(mission)) speed=fminf(3,speed);
+        } else if (mission==54 || mission==55) {
+            const int person=target>0 ? driverOf(target) : 1;
+            if (!person || person==actor || isCharDead(person)) return;
+            order.target=-person;
+        } else if (tracking || (shoot && target>0)) order.target=target;
+        if (driverOf(h)!=actor) {
+            taskEnterDriver(actor,h,-1,true);
+            if (driverOf(h)!=actor) return;
+        }
+        if (c.order.driver) {
+            const float rolling=c.speed;
+            c.stopOrder();
+            c.speed=rolling;
+        }
+        c.order=order;
+        c.coast=0;
+        c.mission=mission;
+        setCruiseSpeed(h,speed);
+        if (!direct) setDrivingStyle(h,style);
+        if (shoot) {
+            scm::AimOrder aim{};
+            if (target>0) aim.car=target;
+            else aim.actor=1;
+            aim.ms=-1; aim.fire=true;
+            taskAimOrder(actor,0x0713,aim);
+        }
     }
     int wantedLevel() override { return player::g.wantedLevel; }
     void setWanted(int level,bool noDrop) override;
@@ -974,7 +1071,11 @@ struct VehicleHost final : scm::Host {
         if (!rules.allows(0,localEvents)) return;
         int before=getCharHealth(h);
         Host::damageChar(h,amount,armour);
-        if (h!=1 && getCharHealth(h)<before) pc_ped::alertGang(h);
+        if (h!=1 && getCharHealth(h)<before) {
+            pc_ped::alertGang(h);
+            if (localEvents && !actor->health && gangDefense())
+                pc_scm::runtime().gangCasualty(pc_ped::actorType(h)-7,actor->x,actor->y,actor->z);
+        }
     }
     void taskFlee(int h,int source,float,int ms) override {
         if (source==1) pc_ped::respond(h,false,ms);
@@ -1259,6 +1360,7 @@ scm::Param* event(unsigned ip,const char* name) {
 }
 }
 void resetDamage(int slot) {
+    for (auto& c:cars) if (c.order.target==slot+1) c.stopOrder();
     pc_ped::clearPassengers(slot+1);
     host.detach(scm::ScriptRadar::Car,slot+1);
     vm.damage.remove(scm::Parent::Car,slot+1);
@@ -1350,6 +1452,7 @@ static void updateJump(unsigned ms) {
 
 bool startScript(pc_world_view& view,float x,float y,float z) {
     world::setArea(0);
+    host.turfMs=0;
     host.scene=&view;
     host.bulletHundredths=0;
     host.controlEnabled=true;
@@ -1480,6 +1583,7 @@ static void updateItem(scm::Pickups::Point& p,scm::Pickups::Extra& e) {
 
 void updateScript(unsigned ms) {
     host.cornerCount=0;
+    host.turfMs=host.turfMs>ms ? host.turfMs-ms : 0;
     host.clockMs+=ms;
     host.remainder+=ms*60;
     host.ticks+=host.remainder/1000;
@@ -1803,7 +1907,11 @@ extern "C" int pc_current_area() { return world::area(); }
 
 namespace pc_scm {
 bool jumpActive() { return !mp_playing() && pc_car::jump.index>=0; }
-const char* jumpNotice() { return !mp_playing() && pc_car::jump.notice ? pc_car::jump.text : nullptr; }
+const char* hudNotice() {
+    if (mp_playing()) return nullptr;
+    if (pc_car::host.turfMs && rules().gangWars) return pc_car::host.turfText;
+    return pc_car::jump.notice ? pc_car::jump.text : nullptr;
+}
 float bikeSkill() { return pc_car::host.bikeSkill*.001f; }
 void sampleStunt(bool driver) {
     auto& stats=runtime().stunts;
@@ -1905,6 +2013,8 @@ void towVehicles(const int* parents,entity_limits::VehicleMask synced) {
     if (h.linked) h.updateAttachments();
 }
 void releaseActor(int actor) {
+    if (actor>1) for (auto& c:pc_car::cars)
+        if (c.order.driver==actor || c.order.target==-actor) c.stopOrder();
     // A recycled pedestrian slot must not inherit the previous victim's key.
     for (auto& e:pc_car::host.reports) if (e.victim==actor) e.victim=0;
     pc_car::host.releaseMounts(scm::Parent::Char,actor);

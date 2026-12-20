@@ -1636,6 +1636,17 @@ void streamTraffic(original_world& world,bool lowEnd) {
     }
 }
 
+void loadedTraffic(scm::LoadedCarChoices& choices) {
+    static_assert(pc_police::Cruiser+StreetCount<=scm::LoadedCarChoices::Capacity);
+    auto add=[&](int type) {
+        const auto& asset=assets[type];
+        const auto& ide=asset.model.ide;
+        if (asset.road) choices.add(ide.id,ide.car_class,ide.frequency,false);
+    };
+    for (int i=0;i<pc_police::Cruiser;++i) add(i);
+    for (int i=0;i<StreetCount;++i) if (street.slots[i].ready) add(StreetBase+i);
+}
+
 int chooseTrafficType(unsigned roll) {
     int choices[pc_police::Cruiser+StreetCount],count=0,best=Capacity+1;
     auto consider=[&](int type) {

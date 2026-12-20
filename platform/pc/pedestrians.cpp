@@ -50,7 +50,7 @@ struct Ped {
     int scriptType=-1;
     Node *from,*to;
     int type,partner,timer,cooldown,response,combatTicks,swingDelay;
-    bool fightsBack;
+    bool fightsBack,wave=false;
     int stolenCar=0, pursuit=0, atDoor=0;
     bool resumeTraffic=false, forcedExit=false;
     int gang=-1,scanDelay=0,enemy=0;
@@ -351,6 +351,12 @@ int gangForSpawn(int limit,int count,int& mate) {
     if (!rules.war.random || (!only && !count && limit>2)) return -1;
     auto* zone=pc_pop::currentZone();
     auto* row=pc_pop::current();
+    // Low-End can have only two skins per gang. Reuse one to allow
+    // three rivals to be present together even at that detail level.
+    auto skinLimit=[&](int g) {
+        if (rules.gangWars && (g==0 || g==2) && gangLoaded[g]<3) return 3;
+        return gangLoaded[g];
+    };
     int total=0,active=0,live[GangCount]{};
     for (auto& p:people) if (p.state.model && p.gang>=0) {
         ++live[p.gang];
@@ -364,13 +370,13 @@ int gangForSpawn(int limit,int count,int& mate) {
     if (active>=quota) return -1;
     int best=-1,score=-100000;
     for (int g=0;g<GangCount;g++) {
-        if (!gangLoaded[g] || (!only && live[g]>=gangLoaded[g])) continue;
+        if (!gangLoaded[g] || (!only && live[g]>=skinLimit(g))) continue;
         int strength=total ? zone->gang[g] : 1;
         if (!strength) continue;
         int deficit=strength*quota-live[g]*(total ? total : GangCount);
         if (deficit>score) { best=g; score=deficit; }
     }
-    if (best>=0 && (quota-active<2 || (!only && gangLoaded[best]-live[best]<2))) mate=-1;
+    if (best>=0 && (quota-active<2 || (!only && skinLimit(best)-live[best]<2))) mate=-1;
     return best;
 }
 
@@ -397,7 +403,7 @@ void armGang(State& s,int gang) {
     if (t) s.weapons.give(t,int(fmaxf(6,pc_weapons::magazine(t))));
 }
 
-void spawn(int slot,int mate,int gang) {
+void spawn(int slot,int mate,int gang,bool wave=false) {
     auto& player=player::g;
     Node *from=nullptr,*to=nullptr;
     float best=1000;
@@ -410,7 +416,9 @@ void spawn(int slot,int mate,int gang) {
             // position so pruning distant nodes does not alter the spawn order.
             if (fabsf(n.z-player.z)>7 || fabsf(n.x-player.x)>64 || fabsf(n.y-player.y)>64) continue;
             float d=distance(n.x,n.y);
-            if (d<(ticks<120 ? 10 : 24) || d>64) continue;
+            if (wave) {
+                if (d<12 || d>35 || fabsf(n.z-player.z)>4) continue;
+            } else if (d<(ticks<120 ? 10 : 24) || d>64) continue;
             float score=d+pick(ticks ? 55 : 3);
             if (score>=best) continue;
             bool clear=true;
@@ -451,7 +459,7 @@ void spawn(int slot,int mate,int gang) {
     // Allocate at most one ambient gunner out of the existing population.
     // Never move an already visible pedestrian or commandeer a cop car.
     auto& rider=people[slot];
-    if (gang<0 || ticks<180 || !rider.state.weapons.ammo(rider.state.weapons.selected) ||
+    if (wave || gang<0 || ticks<180 || !rider.state.weapons.ammo(rider.state.weapons.selected) ||
         pc_scm::rules().war.gangsOnly() || pick(3)) return;
     for (auto& p:people) if (p.riding) return;
     for (auto& c:pc_car::cars) {
@@ -657,7 +665,7 @@ bool fight(Ped& p) {
     float x,y,z;
     if (!p.combatTicks || !opponent(p.enemy,x,y,z) ||
         (p.passive && attitude(p,actorType(p.enemy))!=scm::Attitudes::Hate) ||
-        hypotf(x-s.x,y-s.y)>25 || fabsf(z-s.z)>3) {
+        hypotf(x-s.x,y-s.y)>(p.wave ? 50 : 25) || fabsf(z-s.z)>(p.wave ? 6 : 3)) {
         p.response=0;
         p.cover={};
         p.timer=0;
@@ -1023,7 +1031,7 @@ void advance(Ped& p) {
         return;
     }
     if (s.car) { animate(p.type,Seated,p.player,false); return; }
-    if (!p.response) scan(p);
+    if (!p.response && !p.wave) scan(p);
     if (p.response<0 && fight(p)) return;
     Motion before=s.motion;
     if (s.duck) {
@@ -1876,6 +1884,10 @@ void setMaxHealth(int h,int hp) {
 void setHealth(int h,int hp) {
     auto* state=findState(h);
     if (!state) return;
+    if (hp<=0 && state->health && waveMember(h)) {
+        pc_scm::runtime().waveDefeat();
+        people[h-2].wave=false;
+    }
     if (hp<state->health && state->prone()) {
         auto* cop=pc_police::officer(h);
         auto* p=resident(h);
@@ -2020,6 +2032,61 @@ static void patrolStreet() {
     if (from) beat={create(from->x,from->y,from->z),from,to,ticks+180};
 }
 
+bool waveMember(int h) {
+    return h>=2 && h<Capacity+2 && people[h-2].wave;
+}
+
+// CGangWars::CreateAttackWave. Reuse local rivals before allocating one
+// reinforcement per VM poll. A streamed-out member never counts as a kill.
+bool gangOpposition(int gang) {
+    const auto& rules=pc_scm::rules();
+    const auto& e=rules.war.local;
+    if (unsigned(gang)>=GangCount || rules.ignoresPlayer(false)) return false;
+    int members=0,slot=-1,retire=-1;
+    float farthest=35*35;
+    for (int pass=0;pass<2;++pass) for (int i=0;i<Capacity;++i) {
+        auto& p=people[i];
+        auto& s=p.state;
+        if (!s.model) { slot=i; continue; }
+        if (p.wave!=(pass==0)) continue;
+        const float d=playerDistance2(s.x,s.y);
+        if (p.scriptType>=0 || s.car || s.area || s.frozen || p.entry.car || p.stolenCar || p.riding) continue;
+        if (!p.wave && !p.command && !p.response && d>farthest && pc_police::offCamera(s.x,s.y,s.z+1,2)) {
+            farthest=d;
+            retire=i;
+        }
+        if (p.gang!=gang || !s.health || d>50*50 || fabsf(s.z-player::g.z)>6) {
+            p.wave=false;
+            continue;
+        }
+        if (!p.wave && (p.command || d>35*35 || s.recovering())) continue;
+        if (!p.command && !s.recovering() && (p.enemy!=1 || !p.combatTicks || p.response>=0 || p.passive)) {
+            if (pc_car::current().occupied && !rules.gangGear[gang].custom && !s.weapons.ammo(s.weapons.selected))
+                s.weapons.give(22,pc_weapons::magazine(22));
+            attack(i+2,1);
+        }
+        if (!p.wave && p.enemy!=1 && !p.command) continue;
+        p.wave=true;
+        if (++members>=e.wave-e.defeated) return true;
+    }
+    if (!rules.streaming || !rules.pedDensity || !gangLoaded[gang]) return members>0;
+    if (slot<0 && retire>=0) {
+        slot=retire;
+        forget(slot+2);
+        stopPair(people[slot]);
+        people[slot]={};
+    }
+    if (slot<0) return members>0;
+    spawn(slot,-1,gang,true);
+    auto& p=people[slot];
+    if (!p.state.model) return members>0;
+    p.wave=true;
+    if (!rules.gangGear[gang].custom && !p.state.weapons.ammo(p.state.weapons.selected))
+        p.state.weapons.give(22,pc_weapons::magazine(22));
+    attack(slot+2,1);
+    return true;
+}
+
 void tick(bool lowEnd) {
     if (!world::area()) patrolStreet();
     pc_street::vehicleContacts();
@@ -2030,6 +2097,10 @@ void tick(bool lowEnd) {
     for (int i=0;i<Capacity;i++) {
         auto& p=people[i];
         if (p.state.model) {
+            if (p.wave && pc_scm::rules().war.local.phase!=scm::GangWar::Fighting) {
+                p.wave=false;
+                if (p.state.health && (p.enemy==1 || p.command)) cancel(i+2);
+            }
             if (!world::visibleInArea(p.state.area,world::area())) continue;
             if (p.state.frozen && p.state.health) {
                 p.state.speed=0;
@@ -2039,7 +2110,7 @@ void tick(bool lowEnd) {
                 continue;
             }
             const float d2=playerDistance2(p.state.x,p.state.y);
-            if (p.scriptType<0 && ((!p.state.health && p.timer>=600) || d2>90*90 || (count>=limit && d2>16*16))) {
+            if (!p.wave && p.scriptType<0 && ((!p.state.health && p.timer>=600) || d2>90*90 || (count>=limit && d2>16*16))) {
                 forget(i+2);
                 stopPair(p);
                 p={};

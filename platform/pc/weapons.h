@@ -26,6 +26,7 @@ int target();
 int cameraTrace(const float eye[3],float yaw,float pitch,float& depth,int ownCar);
 bool engage(pc_ped::State& actor,int handle,float distance,int victim=1);
 int magazine(int type);
+int remoteRange(int type,unsigned& intervalMs);
 bool twin(int type,const pc_ped::State* actor=nullptr);
 bool shootAt(pc_ped::State& actor,int h,int target,float x,float y,float z,bool fire,int rate=0);
 bool shielded(float x,float y,float z,float tx,float ty,float tz,int car,int actor);

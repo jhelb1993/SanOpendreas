@@ -267,6 +267,15 @@ public OnPlayerSpawn(playerid) {
  GivePlayerWeapon(playerid,WEAPON_COLT45,17);
  return 1;
 }
+public OnPlayerUpdate(playerid) {
+ if (GetPlayerState(playerid)==PLAYER_STATE_SPECTATING) {
+  new KEY:keys,KEY:ud,KEY:lr;
+  GetPlayerKeys(playerid,keys,ud,lr);
+  if ((keys & KEY_JUMP) && _:ud==64 && (_:lr & 65535)==65408)
+   print("SPECTATOR INPUT OK");
+ }
+ return 1;
+}
 public OnPlayerStateChange(playerid,PLAYER_STATE:newstate,PLAYER_STATE:oldstate) {
  printf("STATE %d %d -> %d",playerid,oldstate,newstate);
  return 1;

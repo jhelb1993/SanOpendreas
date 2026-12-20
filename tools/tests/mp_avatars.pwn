@@ -1,7 +1,10 @@
 #include <open.mp>
 new PlayerText3D:tag[MAX_PLAYERS];
 new sultan;
-const TestRows = 19;
+const TestRows = 20;
+const LabelCount = 160;
+new PlayerText3D:labelPool[MAX_PLAYERS][LabelCount];
+new bool:labelsActive[MAX_PLAYERS];
 new TestActions[][][] = {
     {"Dance", "/dance"},
     {"Wave", "/wave"},
@@ -39,6 +42,7 @@ new TestActions[][][] = {
     {"Sober up", "/sober"},
     {"Sit down", "/sit"},
     {"Urinate", "/urinate"},
+    {"160 labels", "/labels"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -47,6 +51,9 @@ public OnPlayerClickTextDraw(playerid,Text:clickedid) {
 }
 main() {}
 public OnGameModeInit() {
+#if defined TEST_PLAYER_GAIT
+    UsePlayerPedAnims();
+#endif
     CreateTestMenu();
     AddPlayerClass(285,2495.0,-1663.5,13.25,0.0);
 #if defined TEST_CLASS_CAMERA
@@ -68,6 +75,7 @@ public OnPlayerRequestClass(playerid, classid) {
 }
 #endif
 public OnPlayerDisconnect(playerid, reason) {
+    labelsActive[playerid]=false;
     // Keep the same vehicle ID and label when resetting the empty demo.
     for (new i=0; i<MAX_PLAYERS; i++)
         if (i!=playerid && IsPlayerConnected(i)) return 1;
@@ -81,6 +89,22 @@ public OnPlayerSpawn(playerid) {
 }
 public OnPlayerCommandText(playerid,cmdtext[]) {
     if (TestMenu(playerid,cmdtext)) return 1;
+    if (!strcmp(cmdtext,"/labels") || !strcmp(cmdtext,"/unlabels")) {
+        if (labelsActive[playerid]) {
+            for (new i=0; i<LabelCount; i++)
+                DeletePlayer3DTextLabel(playerid,labelPool[playerid][i]);
+            labelsActive[playerid]=false;
+        } else if (!strcmp(cmdtext,"/labels")) {
+            // Only the last label is in range at spawn.
+            for (new i=0; i<LabelCount-1; i++)
+                labelPool[playerid][i]=CreatePlayer3DTextLabel(playerid,"Far marker",0xFFFFFFFF,
+                    2495.0+float(i),-1610.0,14.5,5.0);
+            labelPool[playerid][LabelCount-1]=CreatePlayer3DTextLabel(playerid,"Label 160",
+                0x66FF99FF,2497.0,-1659.0,16.5,30.0);
+            labelsActive[playerid]=true;
+        }
+        return 1;
+    }
     if (!strcmp(cmdtext,"/sober")) {
         SetPlayerDrunkLevel(playerid,0);
         return 1;
