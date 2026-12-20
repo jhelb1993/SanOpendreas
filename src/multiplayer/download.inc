@@ -125,6 +125,9 @@ struct IPv4Resolver {
         addrinfo hints{},*list=nullptr;
         hints.ai_family=AF_INET;
         hints.ai_socktype=SOCK_STREAM;
+#ifdef __SWITCH__
+        resolverSetEnableServiceDiscovery(false);
+#endif
         if (!getaddrinfo(host,nullptr,&hints,&list)) {
             for (auto* p=list;p;p=p->ai_next) if (p->ai_family==AF_INET && p->ai_addrlen>=sizeof(sockaddr_in)) {
                 address=reinterpret_cast<sockaddr_in*>(p->ai_addr)->sin_addr.s_addr;
@@ -354,6 +357,8 @@ static bool cachePath(const Config& cfg,const Downloads::Model& m,unsigned kind,
     strcpy(dir,"ux0:data/sanopendreas/dl");
 #elif defined(__3DS__)
     strcpy(dir,"sdmc:/3ds/sanopendreas/dl");
+#elif defined(__SWITCH__)
+    strcpy(dir,"sdmc:/switch/sanopendreas/dl");
 #else
     const char* home=getenv("HOME");
     if (!home || !*home || snprintf(dir,sizeof dir,"%s/.sanopendreas-dl",home)>=int(sizeof dir))
@@ -442,7 +447,7 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
                 (writing && unsigned(n)==SCE_NET_ERROR_ENOTCONN)) return nullptr;
 #else
             int flags=0;
-#ifdef MSG_NOSIGNAL
+#if defined(MSG_NOSIGNAL) && !defined(__SWITCH__)
             flags=MSG_NOSIGNAL;
 #endif
             n=writing ? send(fd,request+sent,strlen(request)-sent,flags) : recv(fd,buf,sizeof buf,0);

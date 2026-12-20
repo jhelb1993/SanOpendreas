@@ -25,6 +25,20 @@ The nds and dsi shortcuts share a source stamp and prepare NitroFS once
 before packaging. ASSETS=0 bypasses preparation for code iteration.
 3DS staging generates its own collision pack unless DS_DATA is specified.
 
+The experimental Switch target builds the SDL client from platform/pc/sources.mk
+with devkitA64 and libnx. Its default data root is sdmc:/switch/sanopendreas/game.
+Settings and the dl cache live alongside game/. platform/switch/runtime.c
+initializes sockets, loads Mesa desktop GL entry points through SDL after
+context creation, and drives the libnx keyboard. The inline keyboard keeps
+multiplayer ticks running. Passwords use the modal password preset.
+platform/pc/handheld_http.h runs HTTP/1.0 GETs for the server list and radio on
+their existing workers. HTTPS shares the model downloader's verified TLS
+transport. Redirect approval stays in radio_http.inc. Transfer-encoded
+responses are unsupported. Gameplay, SCM and multiplayer use the PC code.
+Switch presents a loading label per startup stage and skips world rendering
+between loading jobs. Dynamic meshes use the bounded client arrays in
+platform/pc/mesh_draw.h to avoid distorted immediate-mode geometry in Ruzu.
+
 ```
 PC install --C asset_build sync--> game/ --C asset_build convert--> nitrofs/ --ndstool--> build/fat-sanopendreas.{nds,dsi}
                                                                          |                 build/sanopendreas.{nds,dsi} + build/sanopendreas/ (SD)
@@ -113,7 +127,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   persistence and drawing through the HUD. F4 on Linux and Start then
   Triangle on Vita pause gameplay. The Internet tab in DirectoryPanel
   reads api.open.mp/servers through platform/pc/directory.cpp on a background
-  thread (curl on Unix, HTTP:C on 3DS and SceHttp on Vita). It accepts up
+  thread (curl on Unix, HTTP:C on 3DS, and native sockets with the shared
+  mbedTLS client on Switch and Vita). Switch looks up public hostnames
+  without Nintendo service discovery and uses zero send flags for Ruzu.
+  Both handheld clients verify the hostname against the bundled CA roots.
+  The directory parser accepts up
   to 2048 rows in a 512 KiB reply. A completed snapshot can be reused from
   servers.json in the settings directory. Filtering and sorting use row
   indices. Only a highlighted address receives an info query after 250 ms.

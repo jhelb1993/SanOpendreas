@@ -8,6 +8,9 @@
 #include <SDL_thread.h>
 #else
 #include <netdb.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 #ifndef __3DS__
 #include <pthread.h>
 #endif

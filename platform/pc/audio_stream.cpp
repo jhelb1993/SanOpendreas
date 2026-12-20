@@ -18,6 +18,8 @@
 #include <psp2/net/http.h>
 #include <psp2/sysmodule.h>
 #include <psp2/libssl.h>
+#elif defined(__SWITCH__)
+#include "handheld_http.h"
 #else
 #include <unistd.h>
 #include <spawn.h>
@@ -370,6 +372,14 @@ bool fetch(const char* url,Response& response) {
     sceHttpTerm();
     sceSslTerm();
     return complete;
+}
+#elif defined(__SWITCH__)
+bool fetch(const char* url,Response& response) {
+    return mp::handheld::get(url,response,[&](const unsigned char* bytes,unsigned n) {
+        if (response.invalid || n>sizeof chunk) return false;
+        memcpy(chunk,bytes,n);
+        return response.feed(n);
+    },[]{ return cancel.load(); });
 }
 #else
 bool fetch(const char* url,Response& response) {

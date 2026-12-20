@@ -1,7 +1,7 @@
 # User-facing targets. The platform Makefiles also support binary-only builds.
 SOURCE ?= game
 PC_SOURCE ?= $(SOURCE)
-.PHONY: help doctor check-game linux linux-lowend rpi openbsd run-linux nds dsi \
+.PHONY: help doctor check-game switch linux linux-lowend rpi openbsd run-linux nds dsi \
         linux-x86-lowend linux-aarch64-rpi pc-assets vita-assets vita vita-test \
         vita-world-test 3ds 3ds-stage 3ds-assets 3ds-test 3ds-benchmark 3ds-run clean distclean
 help:
@@ -9,6 +9,7 @@ help:
 	  '  linux / run-linux     Build native Linux / build and launch' \
 	  '  linux-lowend / rpi    Build i686 or AArch64 with the Low-End pack' \
 	  '  openbsd               Build on OpenBSD with gmake' \
+	  '  switch                Build the Switch NRO for original game data' \
 	  '  vita                  Prepare the VPK, world and game folder' \
 	  '  3ds                   Prepare the SD card tree in build/3ds/sd/' \
 	  '  nds / dsi             Build one ROM with embedded assets (BlocksDS)' \
@@ -25,7 +26,7 @@ check-game:
 	@python3 tools/build_support.py check "$(PC_SOURCE)"
 
 ifneq ($(ASSETS),0)
-linux openbsd ds-prepare: check-game
+linux openbsd switch ds-prepare: check-game
 linux-lowend rpi: pc-assets
 vita: vita-assets
 3ds: 3ds-stage
@@ -33,6 +34,9 @@ else
 3ds:
 	$(MAKE) -f platform/3ds/Makefile 3ds
 endif
+
+switch:
+	$(MAKE) -f platform/switch/Makefile switch
 
 linux-x86-lowend: linux-lowend
 linux-aarch64-rpi: rpi

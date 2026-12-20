@@ -10,9 +10,11 @@ int mp_directory_page(int jump);
 // SDL_StopTextInput can flush queued SDL_TEXTINPUT events. Keep input
 // active across KEYDOWN, including dead keys and modifier combinations.
 static inline void pc_mp_text_focus(void) {
+#ifndef __SWITCH__
     int active=mp_visible() || mp_typing();
     if (active && !SDL_IsTextInputActive()) SDL_StartTextInput();
     if (!active && SDL_IsTextInputActive()) SDL_StopTextInput();
+#endif
 }
 static inline void pc_mp_menu_key(SDL_Keycode key) {
     if (mp_typing()) {

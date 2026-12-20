@@ -1,7 +1,12 @@
 #include "platform/pc/pad_state.h"
 #include "platform/pc/hud.h"
 #include "platform/pc/frontend.h"
+#ifdef __SWITCH__
+#include "platform/switch/runtime.h"
+#include <GL/gl.h>
+#else
 #include <SDL_opengl.h>
+#endif
 #include "platform/pc/multiplayer_sdl.h"
 #include "platform/pc/world_view.h"
 #include "platform/pc/gameplay.h"
@@ -14,6 +19,14 @@
 #include "platform/pc/controller_sdl.h"
 #include <stdio.h>
 
+static char* preferences_dir(void) {
+#ifdef __SWITCH__
+    return SDL_strdup(NX_ROOT);
+#else
+    return SDL_GetPrefPath(NULL, "sanopendreas");
+#endif
+}
+
 #ifdef PC_DEFAULT_LOWEND
 #define DEFAULT_LOW_END 1
 #else
@@ -21,7 +34,7 @@
 #endif
 
 static int graphics_preference(int save, int value) {
-    char *dir = SDL_GetPrefPath(NULL, "sanopendreas");
+    char *dir = preferences_dir();
     if (!dir) return value;
     char path[4096];
     int length = SDL_snprintf(path, sizeof path, "%sgraphics-" PC_PROFILE ".cfg", dir);
@@ -64,12 +77,12 @@ static void graphics_settings(SDL_Window *window, pc_world_view *view) {
 static void multiplayer_menu(SDL_Keycode key) {
     if (mp_playing() && !mp_modal()) { mp_close(); return; }
     if (!mp_visible() && !mp_modal()) {
-        char *dir=SDL_GetPrefPath(NULL, "sanopendreas");
+        char *dir=preferences_dir();
         char path[4096];
         int n=SDL_snprintf(path,sizeof path,"%smultiplayer.cfg",dir?dir:"");
         mp_open(dir && n>0 && n<(int)sizeof path ? path : NULL);
         SDL_free(dir);
-        SDL_StartTextInput();
+        pc_mp_text_focus();
         return;
     }
     pc_mp_menu_key(key);
@@ -77,7 +90,12 @@ static void multiplayer_menu(SDL_Keycode key) {
 
 int main(int argc, char **argv) {
     const char *source = argc > 1 ? argv[1] : SDL_getenv("SANOPENDREAS_GAME");
+#ifdef __SWITCH__
+    nx_init();
+    if (!source || !*source) source = NX_ROOT "game";
+#else
     if (!source || !*source) source = "game";
+#endif
     static pc_world_view view;
     if (!pc_world_open(&view, source)) {
         fprintf(stderr, "Could not load original game data from %s\n"
@@ -112,6 +130,9 @@ int main(int argc, char **argv) {
         }
     }
     pc_world_set_low_end(&view, graphics_preference(0, DEFAULT_LOW_END));
+#ifdef __SWITCH__
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,0);
+#endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
@@ -119,6 +140,13 @@ int main(int argc, char **argv) {
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, view.low_end ? 960 : 1280, view.low_end ? 540 : 720,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
+#ifdef __SWITCH__
+    SDL_StopTextInput();
+    if (context && !nx_load_gl()) {
+        SDL_GL_DeleteContext(context);
+        context=NULL;
+    }
+#endif
     if (!context) {
         fprintf(stderr, "OpenGL: %s\n", SDL_GetError());
         if (window) SDL_DestroyWindow(window);
@@ -154,6 +182,9 @@ int main(int argc, char **argv) {
                 pad=pc_pad_find(pad);
                 continue;
             }
+#ifdef __SWITCH__
+            if (mp_typing() || nx_editor_limit()) continue;
+#endif
             if (event.type==SDL_CONTROLLERBUTTONDOWN && pad && focused &&
                 event.cbutton.which==SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
                 int button=event.cbutton.button;
@@ -161,8 +192,16 @@ int main(int argc, char **argv) {
                 else if (stage==READY && mp_playing() && button==SDL_CONTROLLER_BUTTON_BACK)
                 {
                     if (mp_map_open() || SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_DOWN)) mp_map_toggle();
+#ifdef __SWITCH__
+                    else if (!mp_scores_open() && !SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_UP))
+                        mp_chat_open();
+#endif
                     else mp_scores(!mp_scores_open());
                 }
+#ifdef __SWITCH__
+                else if (stage==READY && mp_playing() && !mp_modal() && button==SDL_CONTROLLER_BUTTON_START)
+                    mp_close();
+#endif
                 else if (stage==READY && (mp_visible() || mp_modal())) {
                     switch (pc_pad_menu(button)) {
                     case FRONT_OK: mp_keypress(MP_ACCEPT,SDL_GetTicks()); break;
@@ -268,7 +307,7 @@ int main(int argc, char **argv) {
                        (event.key.keysym.sym==SDLK_t || event.key.keysym.sym==SDLK_F6)) {
                 attack=aim=clicked=0;
                 mp_chat_open();
-                SDL_StartTextInput();
+                pc_mp_text_focus();
                 continue;
             }
             if (stage==READY && event.type==SDL_KEYDOWN && (mp_visible() || (walking && event.key.keysym.sym==SDLK_F4))) {
@@ -344,6 +383,9 @@ int main(int argc, char **argv) {
             }
         }
         if (!running) break;
+#ifdef __SWITCH__
+        nx_keyboard_tick();
+#endif
         if (choice==FRONT_WAIT) {
             int w,h;
             SDL_GL_GetDrawableSize(window,&w,&h);
@@ -351,7 +393,7 @@ int main(int argc, char **argv) {
             uint64_t now=SDL_GetPerformanceCounter();
             int serverPanel=mp_visible();
             choice=pc_front_frame(front_keys,(float)(now-previous)/SDL_GetPerformanceFrequency(),w,h);
-            if (!serverPanel && mp_visible()) SDL_StartTextInput();
+            if (!serverPanel && mp_visible()) pc_mp_text_focus();
             if (serverPanel && !mp_visible()) SDL_StopTextInput();
             previous=now;
             if (choice==FRONT_WAIT) SDL_GL_SwapWindow(window);
@@ -367,6 +409,19 @@ int main(int argc, char **argv) {
             capture = 1;
         }
         if (stage < READY) {
+#ifdef __SWITCH__
+            static const char* const labels[]={"Loading collisions","Loading player","Finding ground",
+                                               "Loading vehicles","Loading pedestrians","Loading radar"};
+            static int shown=-1;
+            if (shown!=stage) {
+                shown=stage;
+                int w,h;
+                SDL_GL_GetDrawableSize(window,&w,&h);
+                glViewport(0,0,w,h);
+                pc_front_loading(w,h,labels[stage],stage,READY);
+                SDL_GL_SwapWindow(window);
+            }
+#endif
             // Bound archive work between event polls. Models can stream into
             // the explorer while the collision index is being populated.
             uint64_t start = SDL_GetTicks64();
@@ -389,8 +444,14 @@ int main(int argc, char **argv) {
                     walking = 1;
                     break;
                 }
+#ifdef __SWITCH__
+                if (stage!=shown) break;
+#endif
             } while (SDL_GetTicks64() - start < 8);
             previous = SDL_GetPerformanceCounter();
+#ifdef __SWITCH__
+            if (stage<READY) continue;
+#endif
         }
         if (stage == READY) {
             mp_tick(SDL_GetTicks(),&view);
@@ -508,6 +569,9 @@ int main(int argc, char **argv) {
             SDL_SetWindowTitle(window, title);
         }
     }
+#ifdef __SWITCH__
+    nx_keyboard_close();
+#endif
     if (choice==FRONT_WAIT) pc_front_close();
     mp_close();
     SDL_SetRelativeMouseMode(SDL_FALSE);

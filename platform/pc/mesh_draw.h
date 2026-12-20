@@ -2,11 +2,13 @@
 #include <GL/gl.h>
 
 namespace pc_mesh {
+// Ruzu distorts large immediate-mode actor and vehicle meshes. Switch
+// uses the same bounded client arrays as Vita.
 // Non-nested material batches on the render thread. vitaGL's immediate
 // mode advances a fixed legacy pool by 96 bytes per vertex. Client arrays
 // use the transient draw allocator and copy only the enabled attributes.
 class Triangles {
-#if defined(__vita__) || defined(PC_TEST_VITA_BATCH)
+#if defined(__vita__) || defined(__SWITCH__) || defined(PC_TEST_VITA_BATCH)
     static constexpr unsigned Capacity=3*512;
     alignas(16) inline static float positions[Capacity][3],coords[Capacity][2],colors[Capacity][4];
     unsigned count=0;

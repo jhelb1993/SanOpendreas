@@ -1,4 +1,7 @@
 #include "directory.h"
+#if defined(__vita__) || defined(__SWITCH__)
+#include "handheld_http.h"
+#endif
 #include <initializer_list>
 #include <atomic>
 #include <cstdlib>
@@ -11,9 +14,6 @@
 #endif
 #ifdef __vita__
 #include <psp2/net/net.h>
-#include <psp2/net/http.h>
-#include <psp2/sysmodule.h>
-#include <psp2/libssl.h>
 namespace mp { bool initNetwork(); }
 #else
 #include <arpa/inet.h>
@@ -84,34 +84,19 @@ unsigned fetch() {
     }
     httpcExit();
     return size;
-#elif defined(__vita__)
-    for (auto mod:{SCE_SYSMODULE_SSL,SCE_SYSMODULE_HTTP})
-        if (sceSysmoduleIsLoaded(mod)!=0 && sceSysmoduleLoadModule(mod)<0) return 0;
-    if (sceSslInit(256*1024)<0) return 0;
-    if (sceHttpInit(256*1024)<0) { sceSslTerm(); return 0; }
-    int tmpl=sceHttpCreateTemplate("SanOpendreas",SCE_HTTP_VERSION_1_1,1);
-    int conn=tmpl<0 ? -1 : sceHttpCreateConnectionWithURL(tmpl,URL,0);
-    int req=conn<0 ? -1 : sceHttpCreateRequestWithURL(conn,SCE_HTTP_METHOD_GET,URL,0);
-    unsigned size=0;
-    if (req>=0) {
-        int status=0;
-        sceHttpSetConnectTimeOut(req,8000000);
-        sceHttpSetRecvTimeOut(req,8000000);
-        if (sceHttpSendRequest(req,nullptr,0)>=0 && sceHttpGetStatusCode(req,&status)>=0 && status==200) {
-            while (size<Limit) {
-                int n=sceHttpReadData(req,data+size,Limit-size);
-                if (n<0) size=0;
-                if (n<=0) break;
-                size+=unsigned(n);
-            }
-        }
-        sceHttpDeleteRequest(req);
-    }
-    if (conn>=0) sceHttpDeleteConnection(conn);
-    if (tmpl>=0) sceHttpDeleteTemplate(tmpl);
-    sceHttpTerm();
-    sceSslTerm();
-    return size;
+#elif defined(__vita__) || defined(__SWITCH__)
+    struct {
+        unsigned status=0;
+        void header(const char*,unsigned) {}
+    } response;
+    unsigned size=0,start=SDL_GetTicks();
+    bool complete=handheld::get(URL,response,[&](const unsigned char* bytes,unsigned n) {
+        if (n>Limit-size) return false;
+        memcpy(data+size,bytes,n);
+        size+=n;
+        return true;
+    },[&]{ return SDL_GetTicks()-start>12000; });
+    return complete ? size : 0;
 #else
     // Fixed URL and flags only. No server-provided or user-provided shell arguments.
     FILE* f=popen("curl -q -fsS --max-time 12 --max-filesize 524288 https://api.open.mp/servers","r");
@@ -200,7 +185,7 @@ void refresh(const char* settings) {
 #ifdef __vita__
     if (!initNetwork()) { result.store(Failed); return; }
 #endif
-    SDL_Thread* t=SDL_CreateThread([](void*) { load(); return 0; },"server-list",nullptr);
+    SDL_Thread* t=SDL_CreateThreadWithStackSize([](void*) { load(); return 0; },"server-list",256*1024,nullptr);
     if (t) SDL_DetachThread(t);
     else result.store(Failed);
 #endif

@@ -265,7 +265,7 @@ void picture(float x,float y,float w,float h) {
     glTexCoord2f(0,1); glVertex2f(x,y+h);
     glEnd();
 }
-void draw(float width) {
+void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
     glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT|GL_TEXTURE_BIT|GL_TRANSFORM_BIT);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_FOG);
@@ -279,7 +279,12 @@ void draw(float width) {
     glPushMatrix();
     glLoadIdentity();
     rectangle(0,0,width,540,0);
-    if (screen==Movie || screen==Title) {
+    if (loading) {
+        float x=width*.5f-170;
+        rectangle(x,275,340,5,0x182531);
+        rectangle(x,275,340.f*stage/stages,5,0xffc670);
+        pc_menu_text(loading,x,233,20,0xd1e2f2);
+    } else if (screen==Movie || screen==Title) {
         if (dirty) {
             upload(videoW,videoH,pixels);
             dirty=false;
@@ -382,6 +387,8 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
                     mp_boot_open("sdmc:/3ds/sanopendreas/multiplayer.cfg");
 #elif defined(__vita__)
                     mp_boot_open("ux0:data/sanopendreas/multiplayer.cfg");
+#elif defined(__SWITCH__)
+                    mp_boot_open("sdmc:/switch/sanopendreas/multiplayer.cfg");
 #else
                     char* dir=SDL_GetPrefPath(NULL, "sanopendreas");
                     char path[4096];
@@ -405,6 +412,11 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
     if (width>0 && height>0) draw(540.f*width/height);
     return FRONT_WAIT;
 }
+#ifdef __SWITCH__
+extern "C" void pc_front_loading(int w,int h,const char* label,int stage,int stages) {
+    if (w>0 && h>0) draw(540.f*w/h,label,stage,stages);
+}
+#endif
 extern "C" void pc_front_close() {
     closeMenu();
     stopMovie();

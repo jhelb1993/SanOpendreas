@@ -1,7 +1,7 @@
 # SanOpendreas
 
-SanOpendreas is a cross-platform port of GTA San Andreas. The PC, PS Vita
-and Nintendo 3DS versions include an experimental SA:MP client.
+SanOpendreas is a cross-platform port of GTA San Andreas. The PC, PS Vita,
+Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
 
 ## Getting started
 
@@ -22,6 +22,7 @@ and Nintendo 3DS versions include an experimental SA:MP client.
 | OpenBSD (untested) | `gmake -j4 openbsd` | `build/openbsd/` |
 | [PS Vita](platform/vita/README.md#build-and-install) | `make -j4 vita` | VPK, world.vw and game/ in `build/vita/` |
 | [Nintendo 3DS](platform/3ds/README.md) | `make -j4 3ds` | Copy the contents of `build/3ds/sd/` to the SD root |
+| [Nintendo Switch](#nintendo-switch-experimental) | `make -j4 switch` | `build/switch/sanopendreas.nro` |
 | Nintendo DS | `make -j4 nds` | `build/fat-sanopendreas.nds` |
 | Nintendo DSi | `make -j4 dsi` | `build/fat-sanopendreas.dsi` |
 
@@ -33,6 +34,21 @@ Low-End and Raspberry Pi builds share `build/pc-lowend.pak`.
 Vita and 3DS share an intermediate world pack. You can build both with
 `make -j4 vita 3ds`. The 3DS build does not require VitaSDK.
 The `nds` and `dsi` shortcuts use a local BlocksDS installation.
+
+## Nintendo Switch (experimental)
+
+Install devkitPro's `switch-dev` group plus `switch-sdl2`, `switch-mesa`
+and `switch-zlib`. Run `make -j4 doctor TARGET=switch` and `make -j4 switch`.
+Use `ASSETS=0` to skip the local game data check when cross-compiling.
+
+Copy `sanopendreas.nro` to `/switch/sanopendreas/` on the SD card.
+Place your original PC 1.0 game directory beside it as `game/`, with
+`game/data/` and `game/models/` directly inside. Launch from the Homebrew
+Menu in full application mode. The NRO contains no game data.
+
+In multiplayer, press Minus for chat, Up + Minus for the player list,
+Down + Minus for the map and Plus to leave. The port uses the system
+keyboard for text entry. Hardware testing is still pending.
 
 ## Install on Linux or OpenBSD
 
@@ -144,7 +160,7 @@ cannot redirect to HTTP. Set the device clock correctly. IPv6 is
 unsupported. HTTP is unencrypted. Only enable
 downloads for servers you trust. The limits
 are 32 MiB per file and 128 MiB of downloads per session. Linux stores
-the cache in `~/.sanopendreas-dl`. Vita and 3DS use the `dl` folder in
+the cache in `~/.sanopendreas-dl`. Vita, Switch and 3DS use the `dl` folder in
 the application data directory. Oversized or unreadable models use the
 base game model where available.
 

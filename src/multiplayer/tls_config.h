@@ -9,13 +9,13 @@
 #undef MBEDTLS_SSL_DTLS_BADMAC_LIMIT
 #undef MBEDTLS_SSL_DTLS_CONNECTION_ID
 #undef MBEDTLS_SSL_COOKIE_C
-#if defined(__3DS__) || defined(__vita__)
+#if defined(__3DS__) || defined(__SWITCH__) || defined(__vita__)
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 #undef MBEDTLS_FS_IO
 #undef MBEDTLS_PSA_ITS_FILE_C
 #undef MBEDTLS_PSA_CRYPTO_STORAGE_C
 #endif
-#if defined(__3DS__) || defined(__vita__)
+#if defined(__3DS__) || defined(__SWITCH__) || defined(__vita__)
 #define MBEDTLS_PLATFORM_MS_TIME_ALT
 #endif

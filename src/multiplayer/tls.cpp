@@ -10,24 +10,50 @@
 #include <new>
 #ifdef __vita__
 #include <psp2/kernel/rng.h>
+#include <psp2/kernel/threadmgr.h>
+#include <atomic>
+namespace {
+std::atomic_flag tlsBusy=ATOMIC_FLAG_INIT;
+struct TLSGuard {
+    TLSGuard() { while (tlsBusy.test_and_set(std::memory_order_acquire)) sceKernelDelayThread(500); }
+    ~TLSGuard() { tlsBusy.clear(std::memory_order_release); }
+};
+}
 #include <psp2/kernel/processmgr.h>
 extern "C" mbedtls_ms_time_t mbedtls_ms_time() { return sceKernelGetProcessTimeWide()/1000; }
 #include <psp2/net/net.h>
 #else
 #include <cerrno>
 #include <sys/socket.h>
-#ifdef __3DS__
+#ifdef __SWITCH__
+#include <switch.h>
+// The browser, radio and model downloader share the PSA state and CA chain.
+// Lock one nonblocking step at a time, never a complete transfer.
+namespace {
+Mutex tlsMutex{};
+struct TLSGuard {
+    TLSGuard() { mutexLock(&tlsMutex); }
+    ~TLSGuard() { mutexUnlock(&tlsMutex); }
+};
+}
+extern "C" mbedtls_ms_time_t mbedtls_ms_time() { return armTicksToNs(armGetSystemTick())/1000000; }
+#elif defined(__3DS__)
 #include <3ds.h>
 extern "C" mbedtls_ms_time_t mbedtls_ms_time() { return osGetTime(); }
 #endif
 #endif
 
-#if defined(__vita__) || defined(__3DS__)
+#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__)
 #include "build/tls/roots.h"
 extern "C" int mbedtls_hardware_poll(void*,unsigned char* out,size_t length,size_t* written) {
     *written=0;
     const size_t n=length>64 ? 64 : length;
-#ifdef __vita__
+#ifdef __SWITCH__
+    if (R_FAILED(csrngInitialize())) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+    Result result=csrngGetRandomBytes(out,n);
+    csrngExit();
+    if (R_FAILED(result)) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+#elif defined(__vita__)
     if (sceKernelGetRandomNumber(out,n)<0) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
 #else
     if (R_FAILED(psInit())) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
@@ -49,7 +75,7 @@ struct Trust {
     Trust() {
         mbedtls_x509_crt_init(&chain);
         if (psa_crypto_init()!=PSA_SUCCESS) return;
-#if defined(__vita__) || defined(__3DS__)
+#if defined(__vita__) || defined(__3DS__) || defined(__SWITCH__)
         int rc=mbedtls_x509_crt_parse(&chain,roots,sizeof roots);
 #else
         const char* path=getenv("SSL_CERT_FILE");
@@ -74,7 +100,7 @@ int socketIO(int fd,const unsigned char* src,unsigned char* dst,size_t n) {
         (src && unsigned(r)==SCE_NET_ERROR_ENOTCONN)) return retry;
 #else
     int flags=0;
-#ifdef MSG_NOSIGNAL
+#if defined(MSG_NOSIGNAL) && !defined(__SWITCH__)
     flags=MSG_NOSIGNAL;
 #endif
     int r=src ? send(fd,src,n,flags) : recv(fd,dst,n,0);
@@ -122,12 +148,18 @@ struct DownloadTLS {
 };
 
 void closeTLS(DownloadTLS*& tls) {
+#if defined(__SWITCH__) || defined(__vita__)
+    TLSGuard guard;
+#endif
     delete tls;
     tls=nullptr;
 }
 
 const char* transferTLS(DownloadTLS*& tls,int fd,const char* host,const char* request,
                         unsigned char* buffer,unsigned capacity,int& count) {
+#if defined(__SWITCH__) || defined(__vita__)
+    TLSGuard guard;
+#endif
     count=-1;
     if (!tls) {
         tls=new(std::nothrow) DownloadTLS(fd);

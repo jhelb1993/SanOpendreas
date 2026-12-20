@@ -4163,6 +4163,25 @@ void mp_keypress(mp_key key, uint32_t now) {
         cursor = 0;
     }
 }
+#ifdef __SWITCH__
+extern "C" int nx_editor_limit() {
+    if (!visible || game().live()) return 0;
+    if (directoryPanel.open) return directoryPanel.searching ? sizeof directoryPanel.filter-1 : 0;
+    if (!editing) return 0;
+    return (row==Password ? -1 : 1)*int(limit());
+}
+extern "C" void nx_editor_submit(const char* text) {
+    if (directoryPanel.open) {
+        directoryPanel.filter[0]=0;
+        directoryPanel.cursor=0;
+    } else {
+        field()[0]=0;
+        cursor=0;
+    }
+    mp_text(text);
+    mp_keypress(MP_ACCEPT,0);
+}
+#endif
 int mp_typing() { return mp_dialog_input() || (typing && mp_playing()); }
 const char* mp_draft() {
     const char* secret=mp_password() ? draft : typing ? mp::Rcon(draft).password : nullptr;
@@ -5314,6 +5333,8 @@ void mp_draw(float width, float height) {
         pc_menu_text("SELECT CHAT   UP+SELECT PLAYERS   START LEAVE",30,32,15,0x6defbe);
 #elif defined(__vita__)
         pc_menu_text("SELECT CHAT   UP+SELECT PLAYERS   START LEAVE", 132, 32, 15, 0x6defbe);
+#elif defined(__SWITCH__)
+        pc_menu_text("MINUS CHAT   UP+MINUS PLAYERS   PLUS LEAVE", 30, 32, 12, 0x6defbe);
 #else
         pc_menu_text("ONLINE   T CHAT   TAB PLAYERS   M MAP   F4 LEAVE", 30, 32, 12, 0x6defbe);
 #endif
@@ -5411,6 +5432,8 @@ void mp_draw(float width, float height) {
     const char* help=editing?"LEFT RIGHT MOVE   UP DOWN CHANGE   Y DELETE":"UP DOWN SELECT   A OK   B BACK";
 #elif defined(__vita__)
     const char* help=editing?"LEFT RIGHT MOVE   UP DOWN CHANGE   SQUARE DELETE":"UP DOWN SELECT   CROSS OK   CIRCLE BACK";
+#elif defined(__SWITCH__)
+    const char* help="D-PAD SELECT   PLUS OK";
 #else
     const char* help=editing?"TYPE   ARROWS MOVE   BACKSPACE DELETE   ENTER DONE":"UP DOWN SELECT   ENTER OK   ESC BACK";
 #endif

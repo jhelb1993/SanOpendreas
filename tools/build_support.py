@@ -49,6 +49,10 @@ def doctor(root, target):
         'linux-lowend': ['pkg-config'],
         'openbsd': ['pkg-config'],
         'rpi': [os.getenv('RPI_CC', pi+'gcc'), os.getenv('RPI_CXX', pi+'g++'), 'pkg-config'],
+        'switch': [Path(os.getenv('DEVKITA64', pro/'devkitA64'))/'bin/aarch64-none-elf-g++',
+                   pro/'libnx/lib/libnx.a', pro/'libnx/default_icon.jpg',
+                   *(pro/'tools/bin'/name for name in ('elf2nro', 'nacptool')),
+                   *(pro/'portlibs/switch/lib'/f'lib{name}.a' for name in ('SDL2','EGL','glapi','drm_nouveau','z'))],
         '3ds': [arm/'bin/arm-none-eabi-g++', pro/'libctru/lib/libctru.a', pro/'libctru/lib/libcitro3d.a',
                 *(pro/'tools/bin'/name for name in ('picasso', '3dsxtool', 'smdhtool'))],
         'vita': [*(vita/'bin'/name for name in ('arm-vita-eabi-g++', 'vita-pack-vpk', 'vita-make-fself', 'vita-elf-create')),
@@ -114,10 +118,12 @@ def clean(full):
     if build.is_symlink():
         sys.exit('Refusing to clean a symlinked build directory')
     paths = [build/name for name in ('tmp', 'multiplayer-test', 'mp/protocol.h')]
-    for name in ('linux','linux-x86-lowend','linux-aarch64-rpi','openbsd','windows','3ds','vita'):
+    for name in ('linux','linux-x86-lowend','linux-aarch64-rpi','openbsd','windows','3ds','vita','switch'):
         folder = build/name
         if folder.is_symlink():
             sys.exit(f'Refusing to clean symlink {folder}')
+        if name == 'switch':
+            paths.extend(folder/sub for sub in ('engine','tls','aac','sanopendreas.nro','sanopendreas.nacp'))
         for pattern in ('*.o','*.d','sanopendreas','sanopendreas.exe','sanopendreas.vpk',
                         'sanopendreas.elf','sanopendreas.map','sanopendreas.smdh','sanopendreas.velf',
                         'sanopendreas.3dsx','sanopendreas-benchmark.3dsx','sanopendreas-benchmark.elf',
