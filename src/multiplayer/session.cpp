@@ -503,6 +503,53 @@ void Remote::syncWeapon(unsigned value,uint16_t sequence,uint32_t now) {
         weapon=value;
     }
 }
+// Rz(-heading) Rx(pitch) Ry(roll), WXYZ on the wire.
+static void wireRotation(const Spawn& pos,float (&q)[4]) {
+    const float half=-pos.angle*.00872664626f;
+    const float a=cosf(half),b=sinf(half),c=cosf(pos.pitch*.5f),d=sinf(pos.pitch*.5f);
+    const float e=cosf(pos.roll*.5f),f=sinf(pos.roll*.5f);
+    q[0]=a*c*e-b*d*f; q[1]=a*d*e-b*c*f;
+    q[2]=a*c*f+b*d*e; q[3]=b*c*e+a*d*f;
+}
+static void readRotation(Spawn& pos,float w,float x,float y,float z) {
+    const float scale=2/(w*w+x*x+y*y+z*z);
+    const float sine=scale*(w*x+y*z);
+    pos.pitch=asinf(fminf(1,fmaxf(-1,sine)));
+    if (fabsf(sine)>.999999f) {
+        pos.angle=-57.29578f*atan2f(scale*(w*z+x*y),1-scale*(y*y+z*z));
+        pos.roll=0;
+    } else {
+        pos.angle=-57.29578f*atan2f(scale*(w*z-x*y),1-scale*(z*z+x*x));
+        pos.roll=atan2f(scale*(w*y-x*z),1-scale*(x*x+y*y));
+    }
+}
+static void slerp(const float* a,const float* b,float t,float (&q)[4]) {
+    float dot=0;
+    for (int i=0;i<4;i++) dot+=a[i]*b[i];
+    float left=1-t,right=t;
+    if (fabsf(dot)<.99999f) {
+        const float theta=acosf(fabsf(dot)),inv=1/sinf(theta);
+        left=sinf(left*theta)*inv;
+        right=sinf(right*theta)*inv;
+    }
+    if (dot<0) right=-right;
+    for (int i=0;i<4;i++) q[i]=left*a[i]+right*b[i];
+}
+// CRemotePlayer::UpdateOnfootRotation retains 75% of the angular error
+// per reference frame. The upright case is the exact single-axis limit.
+static void footRotation(Spawn& out,const Spawn& from,const Spawn& to,unsigned age) {
+    if (age>=1000 || (from.angle==to.angle && from.pitch==to.pitch && from.roll==to.roll)) return;
+    const float remaining=powf(.75f,age*.03f);
+    if (!from.pitch && !from.roll && !to.pitch && !to.roll) {
+        out.angle=to.angle+remainderf(from.angle-to.angle,360.f)*remaining;
+        return;
+    }
+    float a[4],b[4],q[4];
+    wireRotation(from,a);
+    wireRotation(to,b);
+    slerp(a,b,1-remaining,q);
+    readRotation(out,q[0],q[1],q[2],q[3]);
+}
 void Remote::footSnapshot(const Spawn& next,const float* velocity,uint32_t now) {
     from=sample(now);
     // A burst of lost packets can exceed 500 ms while a runner is
@@ -533,18 +580,28 @@ Spawn Remote::sample(uint32_t now) const {
     const unsigned age=now-time;
     if (age>0x7fffffff) return to;
     Spawn out=to;
+    const bool onFoot=health && !car && !surf.vehicle && !surf.object;
     if (age<blendMs) {
-        float t=float(age)/blendMs;
-        out={from.x+t*(to.x-from.x),from.y+t*(to.y-from.y),from.z+t*(to.z-from.z),
-             from.angle+t*remainderf(to.angle-from.angle,360.f),to.skin};
+        const float t=float(age)/blendMs;
+        const float seconds=.001f*blendMs;
+        auto position=[&](float start,float target,float speed) {
+            const float delta=target-start;
+            // Along the line of travel the adaptive blend interval already
+            // corrects drift. Applying a second correction accelerates runners
+            // after packet loss. Ease stationary and lateral errors instead.
+            if (!onFoot || fabsf(speed)>.001f || fabsf(delta)<=.00001f) return start+t*delta;
+            // CRemotePlayer::UpdateOnfootSpeedAndPosition starts correction at
+            // 0.1 times the error per 50 Hz tick. Finish at the wire target.
+            const float rate=fminf(1.f,5*seconds);
+            return start+delta*t*(1-(1-rate)*(1-t)*(1-t));
+        };
+        out.x=position(from.x,to.x,travel[0]);
+        out.y=position(from.y,to.y,travel[1]);
+        out.z=position(from.z,to.z,travel[2]);
     }
-    if (!health || car || surf.vehicle || surf.object) return out;
-    // CRemotePlayer::UpdateOnfootRotation leaves 75% of the remaining
-    // rotation each frame. Use a 30 Hz reference and the shortest yaw arc.
-    if (age<1000 && from.angle!=to.angle) {
-        const float error=remainderf(from.angle-to.angle,360.f);
-        out.angle=to.angle+error*powf(.75f,age*.03f);
-    }
+    if (health && !car) footRotation(out,from,to,age);
+    else if (age<blendMs) out.angle=from.angle+float(age)/blendMs*remainderf(to.angle-from.angle,360.f);
+    if (!onFoot) return out;
     const float v2=travel[0]*travel[0]+travel[1]*travel[1]+travel[2]*travel[2];
     if (age>=blendMs) {
         float dt=fminf((age-blendMs)*.001f,fminf(.1f,blendMs*.002f));
@@ -791,7 +848,7 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
     float x=component(4),y=component(2),z=component(1);
     float w2=1-x*x-y*y-z*z;
     float w=sqrtf(fmaxf(0,w2))*((signs&8) ? -1.f : 1.f);
-    next.angle=-57.29578f*atan2f(2*(w*z+x*y),1-2*(z*z+y*y));
+    readRotation(next,w,x,y,z);
     unsigned ha=b.le(1),weapon=b.le(1)&63;
     unsigned special=b.le(1);
     // ProcessSpecialAction preserves the restraint/carry pose during
@@ -806,7 +863,8 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
     if (b.bits(1)) {
         surf.vehicle=b.le(2);
         for (float& f:surf.offset) f=readFloat();
-        if (surf.vehicle>=Surf::ObjectBase) {
+        if (surf.vehicle>=4100) surf={};
+        else if (surf.vehicle>=Surf::ObjectBase) {
             surf.object=surf.vehicle-Surf::ObjectBase;
             surf.vehicle=0;
             if (scene.findSlot(surf.object)<0) surf={};
@@ -1101,19 +1159,8 @@ static void objectQuaternion(const float* degrees,float* q,bool target) {
 // CObject::Process interpolates orientation by the fraction of travel.
 // The normalized linear limit avoids division by zero for equivalent poses.
 static void sampleRotation(Scene::Object& o,float t) {
-    const float* a=o.startQuat;
-    const float* b=o.targetQuat;
-    float dot=0;
-    for (int i=0;i<4;i++) dot+=a[i]*b[i];
-    float left=1-t,right=t;
-    if (fabsf(dot)<.99999f) {
-        const float theta=acosf(fabsf(dot)),inv=1/sinf(theta);
-        left=sinf(left*theta)*inv;
-        right=sinf(right*theta)*inv;
-    }
-    if (dot<0) right=-right;
     float q[4];
-    for (int i=0;i<4;i++) q[i]=left*a[i]+right*b[i];
+    slerp(o.startQuat,o.targetQuat,t,q);
     scm::ObjectPose pose{};
     if (!pose.setQuaternion(q[0],q[1],q[2],q[3])) return;
     const auto& m=pose.basis;
@@ -3734,15 +3781,9 @@ void Session::exitCar() {
     rpc(154,data,sizeof data);
 }
 static void writeRotation(Bits& b,const Spawn& pos) {
-    auto put=[&](float x) { uint32_t word; memcpy(&word,&x,4); b.le(4,word); };
-    {
-        float half=-pos.angle*.00872664626f;
-        // Rz(-heading) Rx(pitch) Ry(roll), WXYZ on the wire.
-        float a=cosf(half),b=sinf(half),c=cosf(pos.pitch*.5f),d=sinf(pos.pitch*.5f);
-        float e=cosf(pos.roll*.5f),f=sinf(pos.roll*.5f);
-        put(a*c*e-b*d*f); put(a*d*e-b*c*f);
-        put(a*c*f+b*d*e); put(b*c*e+a*d*f);
-    }
+    float q[4];
+    wireRotation(pos,q);
+    for (float x:q) { uint32_t word; memcpy(&word,&x,4); b.le(4,word); }
 }
 void Session::reportDamage(const VehicleDamage& damage) {
     auto* v=vehicle(riding);
@@ -4144,11 +4185,26 @@ void Session::replayShot(Remote& r,const Spawn& centre,const HitPose& body,float
     frame.local(ray);
     frame.local(point);
     const unsigned part=body.trace(point,ray,range);
+    float local[3]{};
+    auto* v=traceVehicle ? traceVehicle(start,direction,r.car,part ? riding : 0,range,local) : nullptr;
     const float end[]={start[0]+direction[0]*range,start[1]+direction[1]*range,start[2]+direction[2]*range};
-    const bool blocked=part && ((shotBlocked && shotBlocked(start,end)) ||
-        (dynamicCover && dynamicCover(start,end,r.car,riding,now,{})));
-    if (shotEffect) shotEffect(r.weapon,start,end,part && !blocked ? 1 : 0);
-    if (part && !blocked) impact(r.id,id,r.weapon,shotDamage(r.weapon),part);
+    const bool blocked=(part || v) && ((shotBlocked && shotBlocked(start,end)) ||
+        (dynamicCover && dynamicCover(start,end,r.car,v ? v->id : riding,now,{})));
+    if (shotEffect) shotEffect(r.weapon,start,end,blocked ? 0 : v ? 2 : part ? 1 : 0);
+    if (blocked) return;
+    if (v) {
+        if (!v->hp || v->id==r.car || protectedVehicle(v->id,r.id)) return;
+        if (vehicleImpact) vehicleImpact(*v,start,end);
+        driverHit(*v,r,r.weapon,shotDamage(r.weapon),local);
+    } else if (part) impact(r.id,id,r.weapon,shotDamage(r.weapon),part);
+}
+// Empty cars are handled by the shooter. Occupied cars have one damage authority.
+void Session::driverHit(Vehicle& v,const Remote& shooter,unsigned weapon,float amount,const float* offset) {
+    if (v.id!=riding || seat || shooter.car==riding || !v.hp || wasted || spectating) return;
+    if (tyreHit && tyreHit(v,offset,false)) return;
+    v.hp=int(fmaxf(1,v.hp-roundf(amount)));
+    v.hitBy=shooter.id;
+    v.hitWeapon=weapon;
 }
 void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     if (!settings.lagComp || phase!=Phase::Playing || n!=43 || p[3]>4) return;
@@ -4247,10 +4303,7 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         const float radius=v->passengers()>3 ? 13.f : 8.f;
         if (!(hypotf(tx-v->pos.x,ty-v->pos.y)<=radius && fabsf(tz-v->pos.z)<=5 &&
               hypotf(real(p+30),real(p+34))<=radius && fabsf(real(p+38))<=5)) return;
-        if (tyreHit && tyreHit(*v,offset,false)) return;
-        v->hp=int(fmaxf(1,v->hp-roundf(amount)));
-        v->hitBy=r->id;
-        v->hitWeapon=weapon;
+        driverHit(*v,*r,weapon,amount,offset);
         return;
     }
     if (p[3]!=1 || integer(p+4,2)!=id || health<=0) return;

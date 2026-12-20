@@ -239,6 +239,20 @@ static mp::VehicleDamage damageState(const pc_car::Car& c,const mp::Vehicle& v) 
     d.tyres=twoWheels(v.model) ? ((c.burst&10 ? 1 : 0)|(c.burst&5 ? 2 : 0)) : tyreOrder(c.burst);
     return d;
 }
+void applyVehicleShot(mp::Vehicle& v) {
+    if (v.hitBy<0) return;
+    const int i=int(&v-game().cars);
+    auto& c=pc_car::cars[i];
+    const bool local=unsigned(v.hitBy)==game().id;
+    if (pc_scm::rules().allowsCar({c.rules},scm::EntityRules::Bullet,local)) {
+        c.health=v.hp;
+        c.playerDamage=local;
+        auto& log=pc_scm::runtime().damage;
+        log.record(scm::Parent::Car,i+1,scm::Parent::Char,local ? 1 : 1001+v.hitBy);
+        log.setCause(scm::Parent::Car,i+1,v.hitWeapon);
+    } else v.hp=c.health;
+    v.hitBy=-1;
+}
 unsigned driverAudioInput;
 void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
     using namespace pc_car;
@@ -370,17 +384,7 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             v.damageDirty=false;
         }
         const bool wasAlive=!fresh && c.health>0;
-        if (v.hitBy>=0) {
-            const bool local=unsigned(v.hitBy)==g.id;
-            if (pc_scm::rules().allowsCar({c.rules},scm::EntityRules::Bullet,local)) {
-                c.health=v.hp;
-                c.playerDamage=local;
-                auto& log=pc_scm::runtime().damage;
-                log.record(scm::Parent::Car,i+1,scm::Parent::Char,local ? 1 : 1001+v.hitBy);
-                log.setCause(scm::Parent::Car,i+1,v.hitWeapon);
-            } else v.hp=c.health;
-            v.hitBy=-1;
-        }
+        applyVehicleShot(v);
         if (v.healthDirty && v.hp>=250) c.burnTicks=c.wreckTicks=0;
         // A local script can blow up an empty vehicle between network ticks.
         if (!fresh && !v.correction && !c.health && c.wreckTicks && !driven) v.hp=0;
@@ -3144,6 +3148,26 @@ static void lookAt(mp_camera& c,float x,float y,float z) {
     if (dx || dy || dz) c.pitch=-atan2f(dz,hypotf(dx,dy));
 }
 
+// CRemotePlayer::ApplySurfingMatrix moves the ped centre without inheriting
+// support rotation. Resolve the same pose for the avatar and spectator.
+static mp::Spawn footPosition(mp::Session& g,const mp::Remote& r,uint32_t now) {
+    auto pos=r.sample(now);
+    if (r.car || !r.health || now-r.time>=500) return pos;
+    if (r.surf.vehicle) {
+        if (auto* v=g.vehicle(r.surf.vehicle)) {
+            const int slot=int(v-g.cars);
+            const auto& car=pc_car::cars[slot];
+            if (carIDs[slot]==v->id && !v->spawned && g.visibleCar(*v) && car.exists && car.health)
+                pc_car::deckPoint(car,r.surf.offset,pos.x,pos.y,pos.z);
+        }
+    } else if (r.surf.object) {
+        const int slot=g.scene.findSlot(r.surf.object);
+        if (slot>=0 && visited[slot]==2 && !carried[slot])
+            mp_game::supportPoint(poses[slot],r.surf.offset,pos.x,pos.y,pos.z);
+    }
+    return pos;
+}
+
 // Sample after car and player interpolation, once per simulation tick.
 // Retain the last shot while the target is outside the streaming radius.
 static struct SpectatorCamera {
@@ -3158,7 +3182,7 @@ static struct SpectatorCamera {
         if (w.rpc==126) {
             auto* r=g.findRemote(w.target);
             if (!r) return false;
-            pos=r->sample(now);
+            pos=rendered ? footPosition(g,*r,now) : r->sample(now);
             car=r->car;
         } else if (w.rpc==127) car=w.target;
         else return false;
@@ -3509,6 +3533,24 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             mp::HitFrame({c.x,c.y,c.z,c.heading*57.29578f,0,c.pitch,c.roll}).local(local);
             if (!pc_car::traceTyre(c,local,nullptr,depth)) pc_car::bulletMark(c,origin,hit);
         };
+        g.traceVehicle=[](const float* from,const float* direction,unsigned source,unsigned occupantCar,
+                          float& range,float* local) -> mp::Vehicle* {
+            mp::Vehicle* hit=nullptr;
+            for (int i=0;i<pc_car::Capacity;++i) {
+                auto& v=game().cars[i];
+                const auto& c=pc_car::cars[i];
+                if (!c.exists || c.noCollision || v.id==source || carIDs[i]!=v.id ||
+                    v.spawned || v.correction || !game().visibleCar(v)) continue;
+                unsigned piece=0;
+                if (!pc_weapons::traceVehicle(c,from,direction,!hit && v.id==occupantCar,range,piece)) continue;
+                hit=&v;
+                local[0]=from[0]+direction[0]*range-c.x;
+                local[1]=from[1]+direction[1]*range-c.y;
+                local[2]=from[2]+direction[2]*range-c.z;
+                mp::HitFrame(carSpawn(c)).local(local);
+            }
+            return hit;
+        };
         g.tyreHit=[](mp::Vehicle& v,const float* local,bool shooter) {
             int slot=int(&v-game().cars);
             auto& c=pc_car::cars[slot];
@@ -3736,6 +3778,10 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             const int range=pc_weapons::remoteRange(r.weapon,interval);
             if (range) g.replayShot(r,centre,visible && posed ? body : fallback,range,interval);
         }
+        // Replay runs after syncCars. Consume damage before drive publishes local HP.
+        if (g.riding && !g.seat) {
+            if (auto* v=g.vehicle(g.riding)) applyVehicleShot(*v);
+        }
     }
     for (auto& r:g.peers) if (r.id>=0 && r.contact) {
         if (r.contactWeapon==16 || pc_heavy::handles(r.contactWeapon)) {
@@ -3835,28 +3881,18 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         const auto spin=same ? old.barrel : pc_ped::State::Barrel{};
         const float elapsed=same ? (now-avatar.aimTime)*.001f : 0.f;
         avatar.aimTime=now;
-        auto position=r.sample(now);
+        auto position=footPosition(g,r,now);
         if (r.car) targetFrame(r.id,false,position);
-        if (r.surf.vehicle && r.health && !r.car && now-r.time<500) {
-            if (auto* v=g.vehicle(r.surf.vehicle)) {
-                auto& car=pc_car::cars[v-g.cars];
-                if (car.exists && car.health) {
-                    pc_car::deckPoint(car,r.surf.offset,position.x,position.y,position.z);
-                }
-            }
-        }
-        if (r.surf.object && r.health && !r.car && now-r.time<500) {
-            int slot=g.scene.findSlot(r.surf.object);
-            if (slot>=0 && visited[slot]==2 && !carried[slot]) {
-                mp_game::supportPoint(poses[slot],r.surf.offset,position.x,position.y,position.z);
-            }
-        }
         avatars[i].update(r.action,r.id,position,now-r.time>300 ? 0.f : r.speed,r.health,now,r.car!=0,
             !pc_heavy::handles(r.weapon) && r.strikeTime && now-r.strikeTime<370,
             now-r.time<1000 ? peerAnimation(r) : 0,r.animationFlags);
         avatars[i].vehicleTask(r,now);
         auto& s=avatars[i].state;
         if (!*r.action.name && !r.car && r.animation>=1160 && r.animation<=1163) s.gunTravel=r.gunTravel;
+        if (!r.car && r.health) {
+            s.footPitch=position.pitch;
+            s.footRoll=position.roll;
+        }
         s.armour=r.armour;
         s.weapons.selected=r.weapon;
         const unsigned tier=pc_weapons::skillTier(r.weapon,g.weaponSkill(r.id,r.weapon));

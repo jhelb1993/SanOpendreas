@@ -170,6 +170,11 @@ callbacks. In modes 1 and 2 the server must see four callbacks, four
 GIVE reports and four TAKE reports. The clients also compare head and
 crouch hit locations.
 
+Run `python3 tools/tests/mp_combat.py ~/OmpServer --vehicle-shots` to
+check a door hit followed by a front tyre hit in each lag mode. Both
+clients must converge on 992 vehicle HP and one flat tyre. The driver
+must send one tyre update. Only modes 1 and 2 send BulletSync.
+
 In the default suite the first pair waits for mutual streaming, then checks three unarmed
 contacts, 84 remaining health and both clients seeing the fall and
 get-up clips. The second pair runs the knife menu test, first interrupting

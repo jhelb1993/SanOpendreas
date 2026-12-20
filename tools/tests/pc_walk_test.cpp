@@ -3350,6 +3350,37 @@ static void driveTest() {
                     if (auto* peer=mp_game::actor(j); peer && fabsf(peer->y-p.y)>5) { index=j; break; }
             }
             assert(index>=0 && cover());
+            if (getenv("PC_TEST_MP_VEHICLE_SHOTS")) {
+                mp_chat_open(); mp_text("/vehicle_ready"); mp_chat_send();
+                int slot=-1;
+                for (int i=0;i<300 && slot<0;i++) {
+                    step(1);
+                    for (int j=0;j<pc_car::Capacity;j++) {
+                        const auto& c=pc_car::cars[j];
+                        if (c.exists && (shooter ? c.remoteDriver : c.occupied)) slot=j;
+                    }
+                }
+                assert(slot>=0);
+                auto& car=pc_car::cars[slot];
+                step(40);
+                if (shooter) {
+                    const auto& hub=pc_car::modelFor(car.type).wheel[0];
+                    for (bool wheel:{false,true}) {
+                        float local[]={wheel ? hub[0] : 0.f,wheel ? hub[1] : 0.f,wheel ? hub[2]+car.travel[0] : 0.f};
+                        mp::HitFrame({car.x,car.y,car.z,car.heading*57.29578f,0,car.pitch,car.roll}).world(local);
+                        float end[]={car.x+local[0],car.y+local[1],car.z+local[2]};
+                        float start[]={p.x,p.y,end[2]};
+                        mp_game::fire(-1,22,start,end,slot+1);
+                        step(35);
+                    }
+                }
+                for (int i=0;i<200 && !car.burst;i++) step(1);
+                step(15);
+                fprintf(stderr,"Combat car HP %d tyre %d\n",int(car.health),int(car.burst));
+                assert(car.health==992 && car.burst==1);
+                step(40);
+                return;
+            }
             auto trace=[&](bool fire,float height,float lead=0.f) {
                 auto* peer=mp_game::actor(index);
                 assert(peer);

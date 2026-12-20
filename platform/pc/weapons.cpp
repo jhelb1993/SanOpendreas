@@ -368,31 +368,12 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
     for (int i=0;i<pc_car::Capacity;i++) {
         auto& c=pc_car::cars[i];
         if (!c.exists || c.noCollision || i+1==ownCar || (shooter==1 && vehicleAim && c.occupied)) continue;
-        float before=range;
-        bool body=pc_car::traceBody(c,a,direction,range) && range<before;
-        float local[]={a[0]-c.x,a[1]-c.y,a[2]-c.z},ray[]={dx,dy,dz};
-        auto frame=carFrame(c);
-        frame.local(local); frame.local(ray);
-        float tyreDepth=before;
-        unsigned tyre=pc_car::traceTyre(c,local,ray,tyreDepth);
-        // Spheres can overlap the outer sidewall. Never select a wheel
-        // behind the chassis or a nearer actor, wall or other vehicle.
-        if (tyre && tyreDepth<before && tyreDepth<=range+.18f) {
-            range=tyreDepth;
-            victim=-i-1;
-            piece=tyre;
-            continue;
-        }
-        if (!body) continue;
+        bool occupant=false;
         if (victim>0) {
             auto* s=mp_playing() ? mp_game::actor(victim-1) : pc_ped::lookup(victim);
-            if ((s ? s->car==i+1 : victim==1 && c.occupied) && throughWindow(c,a,direction,before)) {
-                range=before;
-                continue;
-            }
+            occupant=s ? s->car==i+1 : victim==1 && c.occupied;
         }
-        victim=-i-1;
-        piece=0;
+        if (traceVehicle(c,a,direction,occupant,range,piece)) victim=-i-1;
     }
     if (part) *part=victim!=1 ? piece : 0;
     if (depth) *depth=range;
@@ -490,6 +471,27 @@ void fire(const Gun& g,float yaw,float pitch) {
         }
     }
 }
+}
+bool traceVehicle(const pc_car::Car& c,const float* a,const float* direction,bool occupant,float& range,unsigned& piece) {
+    const float before=range;
+    float bodyDepth=before;
+    const bool body=pc_car::traceBody(c,a,direction,bodyDepth) && bodyDepth<before;
+    float local[]={a[0]-c.x,a[1]-c.y,a[2]-c.z},ray[]={direction[0],direction[1],direction[2]};
+    auto frame=carFrame(c);
+    frame.local(local);
+    frame.local(ray);
+    float tyreDepth=before;
+    unsigned tyre=pc_car::traceTyre(c,local,ray,tyreDepth);
+    // Body spheres can overlap the outer sidewall.
+    if (tyre && tyreDepth<before && tyreDepth<=bodyDepth+.18f) {
+        range=tyreDepth;
+        piece=tyre;
+        return true;
+    }
+    if (!body || (occupant && throughWindow(c,a,direction,before))) return false;
+    range=bodyDepth;
+    piece=0;
+    return true;
 }
 int scriptRay(const float* a,const float* b,int vehicle,float* end,unsigned& object) {
     float x=b[0]-a[0],y=b[1]-a[1],z=b[2]-a[2],horizontal=hypotf(x,y);

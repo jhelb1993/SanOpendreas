@@ -11,7 +11,7 @@ import time
 from mp_trajectory import run_pair
 
 
-def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=None, lag_mode=1):
+def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=None, lag_mode=1, vehicle_shots=False):
     port = 18321
     qawno = server / 'qawno'
     (root/'components').symlink_to(server/'components', target_is_directory=True)
@@ -45,6 +45,12 @@ def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=N
         for line in log.splitlines():
             if line.startswith('Combat '):
                 print(line)
+    if vehicle_shots:
+        assert all('Combat car HP 992 tyre 1' in log for log in logs)
+        assert len(re.findall(r'TYRES 1 0 [1-9]', server_log)) == 1, server_log[-1000:]
+        assert server_log.count('SHOT 1 -> 1 weapon 22 kind 2') == (2 if lag_mode else 0), server_log[-1000:]
+        assert 'TAKE ' not in server_log, server_log[-1000:]
+        return
     if seat_test == 'bike':
         assert bool(dropped) == loss
         assert all('Bike rollout OK' in log for log in logs)
@@ -112,11 +118,14 @@ def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=N
 
 
 if __name__ == '__main__':
-    if '--lag-modes' in sys.argv:
+    vehicle_shots = '--vehicle-shots' in sys.argv
+    if vehicle_shots:
+        os.environ['PC_TEST_MP_VEHICLE_SHOTS'] = '1'
+    if '--lag-modes' in sys.argv or vehicle_shots:
         for mode in (0, 1, 2):
             print(f'Server lag compensation mode {mode}')
             with tempfile.TemporaryDirectory() as tmp:
-                trial(Path(sys.argv[1]).resolve(), Path(tmp), False, False, lag_mode=mode)
+                trial(Path(sys.argv[1]).resolve(), Path(tmp), False, False, lag_mode=mode, vehicle_shots=vehicle_shots)
         sys.exit(0)
     if '--bike' in sys.argv:
         for jitter, loss in ((False, False), (True, False), (True, True)):

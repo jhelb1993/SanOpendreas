@@ -593,6 +593,9 @@ class Session {
     bool (*targetFrame)(unsigned number,bool car,Spawn& out)=nullptr;
     void (*shotEffect)(int weapon,const float* from,const float* to,unsigned kind)=nullptr;
     void (*vehicleImpact)(Vehicle&,const float* origin,const float* hit)=nullptr;
+    Vehicle* (*traceVehicle)(const float* origin,const float* direction,unsigned source,unsigned occupantCar,
+                             float& range,float* local)=nullptr;
+    void driverHit(Vehicle& v,const Remote& shooter,unsigned weapon,float amount,const float* offset);
     bool (*tyreHit)(Vehicle&,const float* local,bool localShooter)=nullptr;
     // Resolve delayed on-foot and seated hits from the original wire coordinates.
     void (*spaceChanged)()=nullptr;

@@ -1630,6 +1630,21 @@ bool sampleHitPose(int slot,const State& state,anim::Player& playback,mp::HitPos
         body.joint[3][i]+=.35f*(body.joint[2][i]-body.joint[3][i]);
     return true;
 }
+// Rotate around the synced ped centre before capturing hit zones and props.
+// Heading is applied separately by the actor transform.
+static void tiltFootPose(const State& state,const anim::Skeleton& rig,s32* world,float height) {
+    if ((!state.footPitch && !state.footRoll) || state.motion==Seated) return;
+    const mp::HitFrame tilt({0,0,0,0,0,state.footPitch,state.footRoll});
+    const float offset=(height-.9f)*4096;
+    for (int i=0;i<rig.numBones*12;i+=3) {
+        const float shift=i%12==9 ? offset : 0.f;
+        float v[]={float(world[i]),float(world[i+1]),world[i+2]+shift};
+        tilt.world(v);
+        world[i]=lroundf(v[0]);
+        world[i+1]=lroundf(v[1]);
+        world[i+2]=lroundf(v[2]-shift);
+    }
+}
 void render(int slot,const State& state,anim::Player& playback,const unsigned char light[3]) {
     const bool localPlayer=&playback==&alternatePose || (mp_playing() && mp_game::localClimber(state));
     const bool climbing=localPlayer && player::isClimbing();
@@ -1663,6 +1678,7 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
         else if (localPlayer) plantFeet(skeleton,world,lift);
         anim::shoulderBoneRotation(world,shoulders);
         bulletReaction(&state,skeleton,world);
+        tiltFootPose(state,skeleton,world,lift);
         mp_game::captureBones(&state,skeleton,world,lift);
         glPushMatrix();
         if (state.motion!=Seated) {
@@ -1720,6 +1736,7 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
         if (climbing) plantHands(m.rig,world,m.height);
         else if (localPlayer) plantFeet(m.rig,world,m.height);
         bulletReaction(&state,m.rig,world);
+        tiltFootPose(state,m.rig,world,m.height);
         if (mp_playing()) mp_game::captureBones(&state,m.rig,world,m.height);
     }
     if (shadow && !distant) drawShadow(state);

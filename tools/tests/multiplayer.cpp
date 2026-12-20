@@ -3797,6 +3797,55 @@ static void syncFrameChecks() {
     replay();
     assert(peer.lastBullet==2 && g.health==92);
     g.shotBlocked=nullptr;
+
+    // A nearer car shields the local player. Only its driver applies damage.
+    auto& coverCar=g.cars[0];
+    coverCar={};
+    coverCar.id=17;
+    g.carSlot[17]=1;
+    static Vehicle* replayCar;
+    replayCar=&coverCar;
+    g.traceVehicle=[](const float*,const float*,unsigned source,unsigned,float& depth,float* local) -> Vehicle* {
+        if (source==17 || depth<=4) return nullptr;
+        depth=4;
+        local[0]=.8f;
+        return replayCar;
+    };
+    auto nextShot=[&] {
+        const auto tick=peer.time+350;
+        g.update(tick);
+        peer.time=peer.aimTime=tick;
+        ++peer.aimSerial;
+        replay();
+    };
+    nextShot();
+    assert(g.health==92 && coverCar.hp==1000);
+    g.riding=17; g.seat=1;
+    nextShot();
+    assert(coverCar.hp==1000 && g.health==92);
+    g.seat=0;
+    g.shotBlocked=[](const float*,const float* end) { assert(end[1]==4); return true; };
+    nextShot();
+    assert(coverCar.hp==1000);
+    g.shotBlocked=nullptr;
+    g.team=peer.team=5;
+    g.vehicleFriendlyFire=false;
+    nextShot();
+    assert(coverCar.hp==1000);
+    g.vehicleFriendlyFire=true;
+    nextShot();
+    replay();
+    assert(coverCar.hp==992 && coverCar.hitBy==1 && coverCar.hitWeapon==22);
+    g.tyreHit=[](Vehicle& v,const float* local,bool own) {
+        assert(!own && local[0]==.8f);
+        v.damage.tyres|=1;
+        return true;
+    };
+    nextShot();
+    assert(coverCar.hp==992 && coverCar.damage.tyres==1 && g.health==92);
+    g.tyreHit=nullptr;
+    g.traceVehicle=nullptr;
+    replayCar=nullptr;
     g.leave();
 
     // Missing packed animations fall back to controls and planar velocity.
@@ -3847,6 +3896,15 @@ static void syncFrameChecks() {
     sendGait(16,0,0,0,0,11);
     sendGait(17,0,0,0,0,13);
     assert(!peer.action.special);
+    // Packet 207 with nonzero XYZ and a negative Z sign. A yaw-only
+    // decoder uses the wrong axis for this orientation.
+    g.update(900);
+    begin(18,207,31); bits(2,0); le(2,0);
+    put(1); put(2); put(3); bits(4,1);
+    le(2,16384); le(2,16384); le(2,32768);
+    le(1,240); le(2,0); put(0); bits(2,0); send();
+    assert(peer.serial==18 && peer.to.angle>67 && peer.to.angle<69 &&
+           peer.to.pitch>.14f && peer.to.pitch<.16f && peer.to.roll>.7f);
     g.leave();
     puts("FootSync gait keys, vertical speed, jump, landing and queued animation flags OK");
 
@@ -4090,7 +4148,7 @@ static void predictionChecks() {
     Remote late=r;
     late.footSnapshot({-.15f,.1f,0,0},east,150);
     assert(late.to.x==-.15f && late.sample(175).x==0);
-    assert(fabsf(late.sample(175).y-.05f)<.0001f);
+    assert(fabsf(late.sample(175).y-.040625f)<.0001f);
     assert(fabsf(late.sample(250).x-.1f)<.0001f);
     const float west[]={-5,0,0};
     late.footSnapshot({-.1f,.1f,0,0},west,250);
@@ -4101,6 +4159,28 @@ static void predictionChecks() {
     Remote turn=r;
     turn.from.angle=0; turn.to.angle=90;
     assert(fabsf(turn.sample(250).angle-90*(1-.75f*.75f*.75f))<.001f);
+    // A pitched and rolled pose must follow a single quaternion arc.
+    // Two 50 ms steps yield the same orientation as one 100 ms step.
+    Remote tilt{};
+    tilt.synced=true;
+    // WXYZ = (sqrt(0.5), 0, 0.5, -0.5) rotates 90 degrees around
+    // (0,1,-1)/sqrt(2). Its intermediate pitch is nonlinear.
+    tilt.to={0,0,0,54.73561f,7,-.52359878f,.95531662f};
+    tilt.surf.vehicle=1;
+    const auto halfway=tilt.sample(50);
+    const float sine=sinf(.78539816f*(1-powf(.75f,1.5f)));
+    assert(fabsf(halfway.pitch-asinf(-sine*sine))<.00001f);
+    assert(halfway.roll>0 && halfway.angle>0 && halfway.angle<55);
+    const auto full=tilt.sample(100);
+    tilt.from=halfway;
+    tilt.time=50;
+    const auto split=tilt.sample(100);
+    assert(fabsf(full.angle-split.angle)<.001f && fabsf(full.pitch-split.pitch)<.0001f &&
+           fabsf(full.roll-split.roll)<.0001f && split.skin==7);
+    tilt.surf={};
+    tilt.from=tilt.to={};
+    tilt.footSnapshot({1,0,0},stop,100);
+    assert(fabsf(tilt.sample(101).x-.005594f)<.00001f && tilt.sample(150).x==1);
     for (auto axis:{Spawn{2,2,1},Spawn{2.01f,0,0},Spawn{0,-2.01f,0},Spawn{0,0,-1.01f}}) {
         Remote correction{};
         correction.synced=true;

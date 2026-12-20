@@ -1,7 +1,9 @@
 #pragma once
 #include "platform/pc/pedestrians.h"
 
+namespace pc_car { struct Car; }
 namespace pc_weapons {
+bool traceVehicle(const pc_car::Car&,const float* origin,const float* direction,bool occupant,float& range,unsigned& piece);
 // Negative pitch looks up. Leave some clearance from the vertical pole.
 constexpr float FootPitchMin=-1.3962634f;    // 80 degrees
 constexpr float DriveByPitchMin=-1.0471976f; // 60 degrees

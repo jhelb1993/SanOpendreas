@@ -40,6 +40,7 @@ struct State {
     bool frozen=false,skipCollision=false;
     bool stayOnBike=false,bikeFall=false;
     int groundTicks=0;
+    float footPitch=0,footRoll=0;
     bool prone() const { return motion>=FallBack && motion<=FloorFace; }
     bool recovering() const { return prone() || motion==GetUp || motion==GetUpFront; }
     struct Barrel { float angle{},speed{}; } barrel{};

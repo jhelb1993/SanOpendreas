@@ -214,8 +214,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the shared 60 Hz weapon interval. Require movement within 150 ms and
   aim within 200 ms. Reject reloads, handcuffs and distant aim origins.
   Trace the current local pose in the foot or seat frame, falling back
-  to head and torso capsules if the skeleton is stale. Check map and
-  dynamic cover before reporting TAKE via RPC 115. No historical pose
+  to head and torso capsules if the skeleton is stale. Clip the ray to
+  the nearest visible vehicle or player using pc_weapons::traceVehicle
+  for wheel cylinders, chassis spheres and seat windows. Check map and
+  dynamic cover before reporting TAKE via RPC 115 or applying a car hit.
+  Only the driver commits remote vehicle damage before the next drive
+  update (health in 200, changed tyre bits in RPC 106). The shooter
+  handles empty vehicles. No historical pose
   matching occurs in this mode, so moving targets can leave the ray.
   For modes 1 and 2, reject self hits, unknown bullet target types and
   entity offsets outside ±300 m per axis before playing the shot.
@@ -397,9 +402,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   error exceeds 2 m on either horizontal axis or 1 m vertically. During
   verified continuous motion only, allow the horizontal error to reach
   8 m per axis while recovering from lost packets. Snap on support changes.
-  For characters on foot, decay the shortest heading error by 25 percent
-  per 1/30 s, independent of display rate. This adapts the reference
-  quaternion blend to the upright character's yaw.
+  For axes with negligible speed, start corrections at 0.1 times the
+  residual per 50 Hz tick and ease into the next snapshot. Moving axes
+  keep the adaptive interval to avoid a second acceleration after loss.
+  Packet 207 uses the full compressed quaternion. Decay the shortest
+  rotation error by 25 percent per 1/30 s with SLERP, including on moving
+  supports. Upright turns use the equivalent scalar yaw calculation.
+  Apply pitch and roll about the ped centre before sampling hit zones
+  and attachments. Heading stays in the outer character transform.
   FootSync preserves the animation flags except for queued markers with
   bit 31 set, which CRemotePlayer::UpdateOnfoot discards. Without an
   explicit animation, use the walk and sprint controls and horizontal
@@ -1311,6 +1321,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   offers Drive-by Uzi in /tests. PC_TEST_MP_DRIVEBY with PC_TEST_MP_CAR
   checks both seats, 0470, 041A and 02E0. Run multiplayer-test --driveby
   PORT alongside it to check the relayed state on a second client.
+  Remote avatars and the spectator camera share footPosition after
+  streaming. Recheck the vehicle slot and network ID before applying
+  a support transform. Keep the ped's own rotation and fall back to
+  the network position after 500 ms without a new sample.
   On-foot sync (207) carries a vehicle ID and a vehicle-local
   ped centre when standing on a streamed vehicle. The walker projects
   support patches from collision spheres and keeps the contact point in

@@ -34,7 +34,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 
 - [x] **1. Player movement and interpolation** — Compared packet 207 with `CRemotePlayer::UpdateOnfoot`, `UpdateOnfootSpeedAndPosition` and `UpdateOnfootRotation` in [remoteplayer.cpp](third_party/SampSourceClone/src/client/net/remoteplayer.cpp). RPC 86 still controls explicit animations. Related SCM commands are `0393`, `0611`–`0614` and `061A`. Opcode coverage is unchanged.
   - Linux tests cover walk, run and sprint at 2.6, 4.5 and 7.4 m/s, jump phases, corrections and packet loss. Two clients checked gait transitions with and without `UsePlayerPedAnims`. Vita and 3DS share the implementation and were build-tested only.
-  - Packet 207 remains **Partial**. We smooth upright yaw and use adaptive interpolation during packet loss. The reference blends quaternions and corrects velocity through GTA physics. The speeds above are local test inputs. A timed comparison with the Windows client is still open.
+  - Packet 207 remains **Partial**. See package 11 for quaternion interpolation and position correction. The speeds above are local test inputs. A timed comparison with the Windows client is still open.
 - [x] **2. Vehicle physics and sync** — Compared packets 200, 211, 209 and 210 with `CRemotePlayer::UpdateIncar`, `UpdateIncarSpeedAndPosition`, `UpdatePassenger`, `UpdateUnoccupied` and `UpdateTrailer` in [remoteplayer.cpp](third_party/SampSourceClone/src/client/net/remoteplayer.cpp).
   - RPCs 148 and 149 control hitch links. Related SCM commands include `0431`, `0432`, `046C`, `0676`, `0893`, `07AB` and `07AC`. Opcode coverage is unchanged.
   - Linux tests cover per-axis limits, reordered ownership changes and deferred hitches. Two-client open.mp tests cover all four seats, contested entry, carjacking, impacts, trailers and motorcycle falls. Vita and 3DS were build-tested only.
@@ -42,7 +42,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 - [x] **3. Weapons, hits and lag compensation** — Compared `CRemotePlayer::UpdateAim` and `UpdateBullet` with packets 203 and 206, and `CLocalPlayer::SendGiveDamage` and `SendTakeDamage` with RPC 115. Related SCM queries include `031D` and `051A`. Opcode coverage is unchanged.
   - Mode 0 uses current aim and fire controls without BulletSync. Modes 1 and 2 use local and world offsets respectively. The Linux test is documented in [the multiplayer guide](tools/multiplayer/README.md).
   - Both Linux clients confirmed all three InitGame modes. Vita and 3DS were build-tested only.
-  - **Partial** covers differences in shot timing, native weapon simulation and fallback hit geometry. Mode 0 cannot recover an exact muzzle ray from camera-only senders. Moving targets can yield different GIVE and TAKE reports. Mode 0 replay covers hits on the local player. Vehicle body and tyre hits still need a separate ray test.
+  - **Partial** covers differences in shot timing, native weapon simulation and fallback hit geometry. Mode 0 cannot recover an exact muzzle ray from camera-only senders. Moving targets can yield different GIVE and TAKE reports. See package 10 for mode 0 vehicle hits.
 
 ### High priority
 
@@ -68,6 +68,17 @@ and **Verified** requires matching behaviour in the tested scenarios.
   - Skins are global. Simple models follow the selected world and time window. Verified DFF and TXD files can serve multiple records. The renderer selects NoModelFile (18631) for rejected objects where available. Missing material names retain the mesh texture.
   - Linux open.mp tests cover world 0 → 7 → 0, cache reuse, stock and custom materials, malformed meshes, textures and collision data. Loopback HTTPS tests cover redirects, trust failures and CRC validation. Vita and 3DS were build-tested only.
   - **Partial** remains for the 512-record limit, serial transfers, platform mesh budgets and packs without the placeholder. Base collision remains available if custom collision fails. Standard 0.3.7 does not negotiate this artwork channel.
+
+- [x] **10. Vehicle hits without lag compensation** — Mode 0 traces remote fire against the current vehicle and occupant poses. The closest eligible hit wins. Vehicle health and tyre updates share the packet 206 damage path with modes 1 and 2. Empty vehicles remain shooter-managed.
+  - Reference points are `CRemotePlayer::UpdateAim` (203), `CRemotePlayer::UpdateBullet` (206) and `CLocalPlayer::ProcessVehicleDamage`. Driver sync (200) carries vehicle HP and RPC 106 carries changed tyre bits.
+  - Existing SCM hooks cover tyre state and protection (`0496`, `04FE`, `053F`) and damage attribution (`031E`, `051C`). Opcode coverage is unchanged.
+  - Two Linux clients on open.mp agreed on 992 HP and one burst front tyre in modes 0, 1 and 2. The server received one tyre update per run, with zero BulletSync callbacks in mode 0 and two in each other mode.
+  - **Partial** remains for camera-only aim, network timing and approximate body and window geometry.
+
+- [x] **11. On-foot rotation, correction and moving supports** — Packet 207 now retains all three rotation axes. Compared `CRemotePlayer::UpdateOnfootRotation`, `UpdateOnfootSpeedAndPosition` and `ApplySurfingMatrix`. The avatar and spectator camera resolve the same support transform. Related SCM animation commands remain as listed in package 1.
+  - Regression checks cover compressed nonzero XYZ, frame subdivision, heading wrap, support rotation, position correction and 42 latency and loss scenarios.
+  - Linux open.mp checks passed for skin-specific and player gaits, rotating platform contact and spectator modes.
+  - **Partial** remains for timing and motion. We normalize SLERP to 30 Hz, ease stationary-axis errors over the packet interval and retain adaptive timing for running and packet loss. The reference adjusts GTA physics velocity directly.
 
 ### Verification
 
@@ -252,7 +263,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 204 | PlayerWeaponsUpdate | - | Yes | Handled | Pending |  |
 | 205 | PlayerStatsSync | - | Yes | Handled | Pending |  |
 | 206 | PlayerBulletSync | Yes | Yes | Handled | Partial | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms, interpolating continuous samples up to 75 ms apart. Late shots preserve newer weapon selections. Check loaded map geometry and replay moving vehicle and solid prop cover within 25 ms of a matched target pose. Ambiguous timing uses stable cover because the packet lacks a shot timestamp. Stale skeletons use fallback zones. |
-| 207 | PlayerFootSync | Yes | Yes | Handled | Partial | Support-local rider offsets, per-axis correction, time-based yaw, planar gait speed, control-based movement when clips are absent and queued animation filtering. Adaptive packet-loss recovery differs from native physics. |
+| 207 | PlayerFootSync | Yes | Yes | Handled | Partial | Support-local rider offsets, per-axis correction, time-based quaternion SLERP, planar gait speed, control-based movement when clips are absent and queued animation filtering. Adaptive packet-loss recovery differs from native physics. |
 | 208 | PlayerMarkersSync | Yes | - | Handled | Pending |  |
 | 209 | PlayerUnoccupiedSync | Yes | Yes | Handled | Partial | World angular velocity, right/forward basis, source checks, bounded extrapolation and final stop. |
 | 210 | PlayerTrailerSync | Yes | Yes | Handled | Partial | Cab ownership, full trailer motion and SCM hitch fallback after 350 ms without a sample. |
