@@ -325,6 +325,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the 100 ms timer. For SetPlayerPosFindZ the destination gets priority
   before the first ground query. The server controls virtual world
   membership by sending object creation and removal events.
+  Online positions use the open.mp readPosVEC3 limits in
+  `src/multiplayer/coordinates.h` (absolute X/Y below 20000, Z strictly
+  between -1000 and 200000). RPC 17 limits exterior player movement
+  independently of object streaming. For RPC 13, gather the destination
+  column even when the previous player position lies outside the sector
+  range. Filter the shared online sector by individual instance bounds.
+  Long online ground probes in pc_scm::groundZ (02CE, 0819) skip empty
+  space using those bounds and trace overlapping 512 m segments to keep
+  the fixed-point transforms and hit fractions within range.
   Resolve handles by server ID
   after exchanges. If both pools fill,
   a new stream-in is required for additional entities. Disconnect clears

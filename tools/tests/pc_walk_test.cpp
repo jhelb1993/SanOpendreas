@@ -5675,6 +5675,27 @@ static void driveTest() {
             command("/remove");
             assert(!crate() && !solid(2497));
             capture("removed",true);
+            const auto& session=mp_game::radarSession();
+            for (bool low : {false,true}) {
+                const float x=low ? -6400.f : 4500.f,y=low ? 7250.f : -5100.f,z=low ? -450.f : 65000.f;
+                command(low ? "/lowmap" : "/highmap");
+                float floor=0;
+                fprintf(stderr,"Map teleport %.2f %.2f %.2f interior=%d\n",player::g.x,player::g.y,player::g.z,session.world.interior);
+                assert(mp_playing() && session.world.interior==(low ? 3 : 0));
+                assert(session.world.bounds.xmax==x+8 && session.world.bounds.ymin==y-8);
+                assert(material()->color==(low ? 0xff55ff55u : 0xff4040ffu));
+                assert(pc_scm::groundZ(x,y,z+10,floor) && fabsf(floor-z)<2);
+                assert(fabsf(player::g.z-floor-.6f)<.1f);
+                for (int i=0;i<90;++i) {
+                    waitFrames(1);
+                    pc_play_move(&view,&controls,0,0,0,.01f);
+                }
+                assert(fabsf(player::g.x-x)<.1f && fabsf(player::g.y-y)<.1f && fabsf(player::g.z-floor)<.1f);
+                capture(low ? "lowmap" : "highmap",true);
+            }
+            command("/mapreset");
+            assert(!placement(1224) && !session.world.interior && session.world.bounds.xmax==mp::WorldLimit);
+            assert(fabsf(player::g.x-2495)<.1f);
         }
         if (const char* role=getenv("PC_TEST_MP_TRAJECTORY")) {
             const bool shooter=!strcmp(role,"shooter");

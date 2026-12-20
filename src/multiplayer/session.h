@@ -1,5 +1,6 @@
 #pragma once
 #include "client.h"
+#include "coordinates.h"
 #include "download.h"
 #include "scene.h"
 #include "../game/scm_inventory.h"
@@ -485,7 +486,7 @@ class Session {
         float gravity=.008f;
         bool stunts{},ghost{};
         struct Bounds {
-            float xmax=3200,xmin=-3200,ymax=3200,ymin=-3200;
+            float xmax=WorldLimit,xmin=-WorldLimit,ymax=WorldLimit,ymin=-WorldLimit;
             unsigned constrain(float& x,float& y) const {
                 unsigned hit=0;
                 if (x<xmin || x>xmax) { x=x<xmin ? xmin : xmax; hit|=1; }

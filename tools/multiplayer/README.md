@@ -692,7 +692,15 @@ The server explicitly controls replacement and removal across worlds.
 The separate synthetic test fills 2,000 objects with all 32,000
 overrides and checks camera attachment, editor cancellation and reset.
 These counts measure retained client state. Active draw limits still
-apply, and object placement still uses the existing world bounds.
+apply. The fixture extends beyond the original map to X=4493.
+RPC 17 restricts exterior movement independently of streamed objects.
+
+With the Linux pc_walk_test built and game data installed, run
+`python3 tools/tests/mp_streaming.py ~/OmpServer --world` on loopback
+port 17778. In mp_world.pwn the same destinations are available under
+`/tests` as **High platform**, **Underground** and **Return to Grove**.
+The client checks the destination floor, player height after landing,
+material changes and reset of server bounds.
 
 On the visibility test server, open `/tests` and click **Streaming test**
 to add 24 actors, 63 vehicles and 36 crates. Click again to remove them. These entities

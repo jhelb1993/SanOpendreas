@@ -414,9 +414,6 @@ void Session::select(int delta) {
     index = (index + classes + (delta < 0 ? -1 : 1)) % classes;
     request();
 }
-static bool inWorld(float x,float y,float z) {
-    return fabsf(x)<=3200 && fabsf(y)<=3200 && z>=-100 && z<=1500;
-}
 void Session::clickMap(float x,float y,float z) {
     if (phase!=Phase::Playing || !inWorld(x,y,z) || fabsf(x)>3000 || fabsf(y)>3000) return;
     float point[]={x,y,z};
@@ -2037,8 +2034,8 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if (code==17 && n==16) {
         WorldSettings::Bounds b{real(p),real(p+4),real(p+8),real(p+12)};
-        if (b.xmin<b.xmax && b.ymin<b.ymax && b.xmin>=-20000 && b.xmax<=20000 &&
-            b.ymin>=-20000 && b.ymax<=20000) world.bounds=b;
+        if (b.xmin<b.xmax && b.ymin<b.ymax && b.xmin>=-WorldLimit && b.xmax<=WorldLimit &&
+            b.ymin>=-WorldLimit && b.ymax<=WorldLimit) world.bounds=b;
         return;
     }
     if (code==146 && n==4) {
@@ -3968,7 +3965,8 @@ void Session::impact(int attacker,int target,int weapon,float amount,int part,bo
 // PlayerFootSync (207), client-to-server layout. The wire has an actor
 // centre, WXYZ quaternion and velocity in units per 50 Hz simulation tick.
 void Session::onFoot(float x, float y, float z, float angle, float speed,unsigned animation,float travelOffset,Surf surf,float climbRate,GaitKey gait) {
-    if (wasted || spectating || riding || phase != Phase::Playing || now - sync < sendInterval(false) || !std::isfinite(x + y + z + angle + speed + travelOffset + climbRate))
+    if (wasted || spectating || riding || phase != Phase::Playing || now - sync < sendInterval(false) ||
+        !inWorld(x,y,z+.9f) || !std::isfinite(angle + speed + travelOffset + climbRate))
         return;
     sync = now;
     uint8_t packet[69] = {207};

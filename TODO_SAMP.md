@@ -29,11 +29,11 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 |---:|---|---|---|---|---|
 | 11 | SetPlayerName | Yes | - | Handled |  |
 | 12 | SetPlayerPosition | Yes | - | Handled |  |
-| 13 | SetPlayerPositionFindZ | Yes | - | Handled | SCM 02CE after destination collision loads. Falls back to supplied Z on a miss. |
+| 13 | SetPlayerPositionFindZ | Yes | - | Handled | SCM 02CE on the destination column, including high and underground objects. Falls back to supplied Z on a miss. |
 | 14 | SetPlayerHealth | Yes | - | Handled |  |
 | 15 | TogglePlayerControllable | Yes | - | Handled |  |
 | 16 | PlayerPlaySound | Yes | - | Handled | Ambient tracks and reset, helicopter controls, one replaceable mission voice and SCM 018C effects. Requires matching local samples and DSST tracks.
-| 17 | SetWorldBounds | Yes | - | Handled |  |
+| 17 | SetWorldBounds | Yes | - | Handled | Exterior player movement only. Streamed objects retain independent coordinates. |
 | 18 | GivePlayerMoney | Yes | - | Handled |  |
 | 19 | SetPlayerFacingAngle | Yes | - | Handled |  |
 | 20 | ResetPlayerMoney | Yes | - | Handled |  |

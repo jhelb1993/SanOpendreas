@@ -8,6 +8,7 @@
 #include "platform/pc/pickup_render.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
+#include "multiplayer/coordinates.h"
 #include "platform/pc/police.h"
 #include "platform/pc/police_chase.h"
 #include "platform/pc/radar.h"
@@ -19,6 +20,7 @@
 #include "game/world.h"
 #include "game/waterlevel.h"
 #include "game/collision.h"
+#include "game/collision_types.h"
 #include "game/zones.h"
 #include "platform/pc/population.h"
 #include "game/hospitals.h"
@@ -1819,7 +1821,33 @@ void sampleStunt(bool driver) {
 }
 bool groundZ(float x,float y,float z,float& floor) {
     col::Hit hit{};
-    if (!col::groundAt(x,y,z+.08f,-150.f,hit)) return false;
+    const bool online=mp_playing() || mp_connecting();
+    if (online && !mp::inWorld(x,y,z)) return false;
+    const float bottom=online ? mp::WorldBottom : -150.f;
+    float top=z+.08f;
+    // Keep Q12 local transforms and 16-bit hit fractions accurate at high
+    // altitude. Skip empty vertical space using the gathered instance boxes.
+    if (online && top-bottom>2048.f) {
+        int count=0;
+        const auto* near=col::nearInstances(count);
+        if (!near) return false;
+        const int cx=int(x*128),cy=int(y*128);
+        while (top>bottom) {
+            float start=bottom;
+            for (int i=0;i<count;++i) {
+                const auto& n=near[i];
+                if (cx<n.lo[0] || cx>n.hi[0] || cy<n.lo[1] || cy>n.hi[1] || n.lo[2]/128.f>top) continue;
+                start=fmaxf(start,fminf(top,n.hi[2]/128.f+1.f));
+            }
+            if (start<=bottom) return false;
+            float end=fmaxf(bottom,start-512.f);
+            if (col::groundAt(x,y,start,end,hit)) { floor=hit.z; return true; }
+            if (end<=bottom) return false;
+            top=end+.0625f;
+        }
+        return false;
+    }
+    if (top<=bottom || !col::groundAt(x,y,top,bottom,hit)) return false;
     floor=hit.z;
     return true;
 }

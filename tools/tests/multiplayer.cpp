@@ -1188,6 +1188,10 @@ static void physicsChecks() {
     markers[3]=40; markers[5]=0;
     g.datagram(markers,9);
     assert(!g.scores[7].marked);
+    assert(mp::inWorld(19999,-19999,199999) && mp::inWorld(-6400,7250,-999));
+    assert(!mp::inWorld(20000,0,0) && !mp::inWorld(0,-20000,0));
+    assert(!mp::inWorld(0,0,-1000) && !mp::inWorld(0,0,200000));
+    assert(!mp::inWorld(NAN,0,0) && !mp::inWorld(0,INFINITY,0));
     float bounds[]={20,-20,45,-12};
     send(17,bounds,16);
     float x=24,y=-20;

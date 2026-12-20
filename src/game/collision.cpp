@@ -855,10 +855,16 @@ static void gather(float x, float y, float z) {
 		// and the landing solver even when the floor is outside the sphere.
 		const int32_t dz = sv.c[2] < p[2] ? 0 : sv.c[2] - p[2];
 #endif
-		if (iabs(dx) > 0x4000 || iabs(dy) > 0x4000 || iabs(dz) > 0x4000) continue;
-		// sector reach is from the render radii: collision can stick out a bit
-		const int32_t limit = sv.reach + (streamRange + 32) * 16 + 1;
-		if (limit < 0x7000 && distanceSquared(dx, dy, dz) >= limit * limit) continue;
+#ifndef ARM9
+		// The shared online sector has no geographic centre. During RPC 13
+		// the player can still be thousands of metres from the query.
+		if (!sv.onlineSlots)
+#endif
+		{
+			if (iabs(dx) > 0x4000 || iabs(dy) > 0x4000 || iabs(dz) > 0x4000) continue;
+			const int32_t limit = sv.reach + (streamRange + 32) * 16 + 1;
+			if (limit < 0x7000 && distanceSquared(dx, dy, dz) >= limit * limit) continue;
+		}
 		for (int i = 0; i < sv.count; i++) {
 #ifdef ARM9
 			const uint64_t match = colNextInRange(sv.inst + i, sv.count - i, s_index, focusQ4);

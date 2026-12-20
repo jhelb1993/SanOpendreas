@@ -3,6 +3,7 @@
 #include "game/world.h"
 #include "game/ped_reaction.h"
 #include "platform/pc/multiplayer.h"
+#include "multiplayer/coordinates.h"
 #include "platform/pc/street.h"
 #include "platform/pc/custom_models.h"
 #include "game/animstore.h"
@@ -1142,7 +1143,7 @@ bool jetStep(State& s,scm::Combat& combat,int slot,anim::Player& pose) {
         col::Hit floor;
         bool grounded=v.z<=0 && col::groundAt(x,y,s.z+.25f,z-.06f,floor) && floor.nz>.55f;
         if (grounded) { z=floor.z; v.z=0; }
-        if (z< -100 || z>1500 || fabsf(x)>3200 || fabsf(y)>3200) { v={}; return false; }
+        if (mp_playing() ? !mp::inWorld(x,y,z) : (z< -100 || z>1500 || fabsf(x)>3200 || fabsf(y)>3200)) { v={}; return false; }
         s.x=x; s.y=y; s.z=z; s.jetFall=0;
         float drag=grounded ? .84f : .998f;
         v.x*=drag; v.y*=drag;

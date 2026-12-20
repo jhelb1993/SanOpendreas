@@ -3242,11 +3242,13 @@ void mp_restore_view(pc_world_view* v,const mp_camera* saved) {
 // RPC 13 uses the same vertical trace as 02CE. Allow the destination
 // sector and its collision records to arrive before accepting a floor.
 static bool resolveGround(mp::Spawn& p,uint32_t elapsed) {
-    col::update(p.x,p.y,p.z);
+    // Gather the entire column, including floating maps above the requested Z.
+    constexpr float ceiling=mp::WorldTop-1.f;
+    col::update(p.x,p.y,ceiling);
     if (col::pendingAt(p.x,p.y) && elapsed<2000) return false;
     float z;
-    if (pc_scm::groundZ(p.x,p.y,p.z,z) || pc_scm::groundZ(p.x,p.y,1500,z))
-        p.z=z+1.5f;
+    if ((pc_scm::groundZ(p.x,p.y,p.z,z) || pc_scm::groundZ(p.x,p.y,ceiling,z)) &&
+        mp::inWorld(p.x,p.y,z+1.5f)) p.z=z+1.5f;
     return true;
 }
 // Compare local SCM changes against the last applied snapshot before servicing

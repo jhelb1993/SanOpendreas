@@ -29,7 +29,7 @@ public OnPlayerDisconnect(playerid,reason) {
 forward StreamBatch();
 public StreamBatch() {
     for (new n=0;n<10 && count<1000;n++) {
-        new Float:x=2495.0-float(999-count)*2.0;
+        new Float:x=2495.0+float(999-count)*2.0;
         new id;
         if (count<500) {
             id=CreateObject(1224,x,-1658.0,13.25,0.0,0.0,0.0);

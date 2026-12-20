@@ -5,6 +5,7 @@
 #include "platform/pc/climb.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/multiplayer.h"
+#include "multiplayer/coordinates.h"
 #include "platform/pc/pedestrians.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
@@ -55,6 +56,7 @@ struct Combat {
 } combat;
 
 bool outside(float x,float y,float z) {
+	if (mp_playing()) return !mp::inWorld(x,y,z+.9f);
 	return !(fabsf(x)<=3200 && fabsf(y)<=3200 && z>=-100 && z<=1500);
 }
 

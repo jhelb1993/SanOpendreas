@@ -1,5 +1,6 @@
 #include <open.mp>
 new zone, car, crate[MAX_PLAYERS], box[MAX_PLAYERS];
+new deck[MAX_PLAYERS];
 const TestRows = 14;
 new TestActions[][][] = {
     {"Paint crate", "/paint"},
@@ -12,6 +13,9 @@ new TestActions[][][] = {
     {"Stop crate", "/stop"},
     {"Reset position", "/reset"},
     {"Remove crates", "/remove"},
+    {"High platform", "/highmap"},
+    {"Underground", "/lowmap"},
+    {"Return to Grove", "/mapreset"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -29,6 +33,10 @@ public OnGameModeInit() {
     zone=GangZoneCreate(2440.0,-1695.0,2510.0,-1640.0);
     return 1;
 }
+public OnPlayerConnect(playerid) {
+    deck[playerid]=INVALID_OBJECT_ID;
+    return 1;
+}
 public OnPlayerSpawn(playerid) {
     TestMenuHint(playerid);
     GangZoneShowForPlayer(playerid,zone,0x22CC6688);
@@ -43,6 +51,28 @@ public OnPlayerSpawn(playerid) {
 public OnPlayerCommandText(playerid,cmdtext[]) {
     if (TestMenu(playerid,cmdtext)) return 1;
     new id=crate[playerid];
+    if (!strcmp(cmdtext,"/highmap") || !strcmp(cmdtext,"/lowmap") || !strcmp(cmdtext,"/mapreset")) {
+        if (deck[playerid]!=INVALID_OBJECT_ID) {
+            DestroyPlayerObject(playerid,deck[playerid]);
+            deck[playerid]=INVALID_OBJECT_ID;
+        }
+        new bool:low=!strcmp(cmdtext,"/lowmap");
+        SetPlayerVirtualWorld(playerid,low ? 7 : 0);
+        SetPlayerInterior(playerid,low ? 3 : 0);
+        if (!strcmp(cmdtext,"/mapreset")) {
+            SetPlayerWorldBounds(playerid,20000.0,-20000.0,20000.0,-20000.0);
+            SetPlayerPos(playerid,2495.0,-1663.5,13.25);
+            return 1;
+        }
+        new Float:x=low ? -6400.0 : 4500.0, Float:y=low ? 7250.0 : -5100.0;
+        new Float:z=low ? -450.0 : 65000.0;
+        SetPlayerWorldBounds(playerid,x+8.0,x-8.0,y+8.0,y-8.0);
+        deck[playerid]=CreatePlayerObject(playerid,1224,x,y,z,0.0,0.0,0.0);
+        SetPlayerObjectMaterial(playerid,deck[playerid],0,-1,"none","none",low ? 0xFF55FF55 : 0xFFFF4040);
+        // Start below the sky platform to exercise the full-column fallback.
+        SetPlayerPosFindZ(playerid,x,y,low ? z+10.0 : z-10.0);
+        return 1;
+    }
     if (!strcmp(cmdtext,"/paint"))
         SetPlayerObjectMaterial(playerid,id,0,-1,"none","none",0xFFFF4040);
     else if (!strcmp(cmdtext,"/texture"))
