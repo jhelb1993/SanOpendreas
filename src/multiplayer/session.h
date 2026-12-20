@@ -14,6 +14,7 @@ enum class Phase {
     Authenticating,
     Joining,
     LoadingClass,
+    ClassDenied,
     Selecting,
     Spawning,
     Playing,
@@ -115,8 +116,12 @@ struct Remote {
         unsigned vehicle{},seat{};
         uint32_t start{};
         bool exiting{},taking{};
+        bool reserves(unsigned car,unsigned place,uint32_t now) const {
+            return vehicle==car && seat==place && !exiting && now-start<=6000;
+        }
     } door;
     int contactWeapon{};
+    uint16_t contactAnimation{}; // Preserve the strike across later movement snapshots.
     Spawn release{};
     float releasePitch{},releaseAngle{};
     bool released{},hasAim{},releaseCrouched{};
@@ -143,11 +148,11 @@ struct Remote {
     float aimZ{};
     float aimHeading{};
     uint16_t lastBullet{};
-    bool shotSeen{};
+    bool shotSeen{},shotCancelled{};
     uint8_t shotWeapon{};
     void syncWeapon(unsigned value,uint16_t sequence,uint32_t now);
-    bool visibleShot(uint32_t now) const {
-        return shotSeen && shotWeapon==weapon && now-shotTime<450 && health>0;
+    bool visibleShot(uint32_t now,unsigned windowMs=450) const {
+        return shotSeen && !shotCancelled && shotWeapon==weapon && now-shotTime<windowMs && health>0;
     }
     float travel[3]{}; // metres per second from packet 207
     void footSnapshot(const Spawn& next,const float* velocity,uint32_t now);
@@ -237,13 +242,22 @@ class Session {
     // RPC 155 carries ten bytes per connected player. Keep the decode
     // buffer out of the handheld thread stack.
     uint8_t rpcPayload[10000]{};
-    uint16_t localSkills[11]{};
-    // For remote players track only exceptions for the four
-    // twin-capable weapons, even when the player is outside stream range.
-    uint8_t singleOnly[1000]{};
-    static unsigned twinBit(unsigned skill) {
-        return skill==0 ? 1 : skill==4 ? 2 : skill==6 ? 4 : 0;
-    }
+    // RPC 34 can precede stream-in. Eleven 10-bit values per player.
+    // Zero-filled entries decode to the server default of 999.
+    struct Skills {
+        uint8_t data[14]{};
+        unsigned get(unsigned slot) const {
+            const unsigned i=slot*10/8, shift=slot*10%8;
+            return (((data[i]|unsigned(data[i+1])<<8)>>shift)&1023u)^999u;
+        }
+        void set(unsigned slot,unsigned level) {
+            const unsigned i=slot*10/8, shift=slot*10%8;
+            unsigned word=data[i]|unsigned(data[i+1])<<8;
+            word=(word&~(1023u<<shift))|((level^999u)<<shift);
+            data[i]=uint8_t(word);
+            data[i+1]=uint8_t(word>>8);
+        }
+    } skills[1000]{};
     void chatLine(const char* name,const uint8_t* text,unsigned size,unsigned color);
     char queued[4][129]{};
     unsigned queuedCount{},streamTick{};
@@ -254,15 +268,14 @@ class Session {
     void footSync(const uint8_t*,unsigned,uint16_t);
 
   public:
-    unsigned weaponSkill(int type) const {
+    unsigned weaponSkill(unsigned who,int type) const {
         // TEC-9 shares Uzi. Country rifle and sniper share the rifle stat.
-        int slot=type==32 ? 6 : type==33 || type==34 ? 10 : type-22;
-        return unsigned(slot)<11 ? localSkills[slot] : 999;
+        const unsigned slot=type==32 ? 6 : type==33 || type==34 ? 10 : unsigned(type)-22;
+        return who<1000 && slot<11 ? skills[who].get(slot) : 999;
     }
+    unsigned weaponSkill(int type) const { return weaponSkill(id,type); }
     bool twinWeapon(unsigned who,int type) const {
-        // TEC-9 shares the Micro Uzi stat. MP5 has no twin variant.
-        unsigned bit=type==32 ? twinBit(6) : type>=22 && type<=28 ? twinBit(type-22) : 0;
-        return who<1000 && bit && !(singleOnly[who]&bit);
+        return who<1000 && (type==22 || type==26 || type==28 || type==32) && weaponSkill(who,type)>=999;
     }
     void prioritize(const Spawn& eye,const Surf& support={});
     Remote* findRemote(unsigned player);
@@ -381,6 +394,7 @@ class Session {
     int focus=-1;
     unsigned highlight{};
     void navigate(int delta);
+    void navigateLabels(int delta);
     void respond(bool accept,const char* text);
     struct CashDrop {
         float x{},y{},z{};
@@ -476,7 +490,11 @@ class Session {
     Vehicle* vehicle(unsigned number);
     bool hitch(unsigned cab,unsigned trailer);
     bool driven(unsigned number) const;
+    bool seatBusy(unsigned number,unsigned place,int allowedDriver=-1) const;
     bool switchSeat();
+    uint32_t seatChanged{};
+    int previousSeat=-1;
+    bool manualSeat{};
     void motion(unsigned number,const Spawn&,const float* velocity,const float* turn,int hp,bool trailer,bool final=false);
     int boardingDriver=-1;
     bool canBoard(unsigned number,unsigned place,int driver=-1);
@@ -539,6 +557,8 @@ class Session {
     unsigned (*posePart)(int player,const float* local)=nullptr;
     float damageRemainder{};
     unsigned bodyPart(int player,const float* local,bool crouched) const;
+    void (*recordHit)(int attacker,int weapon)=nullptr;
+    void (*playerQuit)(unsigned player)=nullptr;
     void (*applyHit)(int& hp,int& shield,int amount)=nullptr;
     bool moved{}, turned{};
     struct Line {

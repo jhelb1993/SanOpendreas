@@ -6,7 +6,9 @@ static testColumns;
 static bool:testsOpen[MAX_PLAYERS];
 
 stock CreateTestMenu() {
-    #if TestRows > 24
+    #if TestRows > 28
+        const Float:spacing=13.5;
+    #elseif TestRows > 24
         const Float:spacing=14.0;
     #elseif TestRows > 22
         const Float:spacing=15.5;

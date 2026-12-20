@@ -10,6 +10,7 @@
 #include "platform/pc/police.h"
 #include "platform/pc/radar.h"
 #include "platform/pc/pedestrians.h"
+#include "platform/pc/gait.h"
 #include "audio/aepedaudio.h"
 #include "platform/pc/vehicle_pose.h"
 #include "game/collision.h"
@@ -77,7 +78,7 @@ struct SkinDef { char model[32],txd[32],type[32]; unsigned char group; } skins[3
 // walk start. The first four are the looping on-foot states.
 struct WalkGroup { char name[32]; unsigned char slots[4]; };
 WalkGroup groups[32];
-struct Cycle { unsigned id; animstore::Clip* handle; };
+struct Cycle { unsigned id; animstore::Clip* handle; bool moving; };
 Cycle cycles[64];
 unsigned groupCount,cycleCount;
 
@@ -115,7 +116,8 @@ void readGroups(original_world& world) {
                 unsigned j=1;
                 while (j<=cycleCount && cycles[j].id!=id) ++j;
                 if (j>=sizeof cycles/sizeof *cycles) break;
-                if (j>cycleCount) cycles[++cycleCount]={id,nullptr};
+                if (j>cycleCount) cycles[++cycleCount]={id,nullptr,false};
+                if (field<=3) cycles[j].moving=true;
                 slot=j;
                 break;
             }
@@ -797,12 +799,12 @@ bool approachDoor(Ped& p) {
     return true;
 }
 // CTaskSimpleGangDriveBy direction selection in vehicle coordinates.
-bool firingArc(Ped& p,float x,float y) {
+bool firingArc(Ped& p,float x,float y,float z) {
     const auto& c=pc_car::cars[p.state.car-1];
     const auto& q=p.aim;
-    float dx=x-p.state.x,dy=y-p.state.y;
-    float side=dx*cosf(c.heading)+dy*sinf(c.heading);
-    float forward=dy*cosf(c.heading)-dx*sinf(c.heading);
+    float ray[]={x-p.state.x,y-p.state.y,z-p.state.z};
+    mp::HitFrame({c.x,c.y,c.z,c.heading*57.29578f,0,c.pitch,c.roll}).local(ray);
+    const float side=ray[0],forward=ray[1];
     bool lateral=fabsf(side)>=fabsf(forward);
     switch (q.driveStyle) {
         case 0: return lateral && side<0;
@@ -867,7 +869,7 @@ bool runOrder(Ped& p) {
             if (distance<q.radius) p.reachedRange=true;
             else if (p.reachedRange && distance>q.radius) return false;
         }
-        if (!s.car || firingArc(p,x,y)) {
+        if (!s.car || firingArc(p,x,y,z)) {
             pc_weapons::shootAt(s,h,target,x,y,z,q.fire && (!s.car || q.mode>0),q.mode);
             if (s.aiming) p.firstBurst=false;
             if (s.fired) {
@@ -936,7 +938,11 @@ bool recoverCar(Ped& p) {
 void advance(Ped& p) {
     auto& s=p.state;
     s.aiming=s.fired=false;
-    if (s.shotAge>=0 && ++s.shotAge>60) s.shotAge=-1;
+    if (s.shotAge>=0) {
+        const unsigned tier=s.gunSkill ? s.gunSkill-1 : 1;
+        const unsigned ticks=s.car ? 27 : pc_weapons::shotTicks(s.gunType,tier,s.duck);
+        if (s.gunType!=s.weapons.selected || unsigned(++s.shotAge)>=ticks) s.shotAge=-1;
+    }
     if (p.command!=0x0713) s.aimBlend=s.seatYaw=0;
     if (p.swingDelay && s.motion!=Hurt) --p.swingDelay;
     if (p.combat.jetpack) { stopPair(p); p.duck=false; }
@@ -1267,6 +1273,11 @@ GaitClip gaitClip(unsigned skin,int motion) {
     const auto& c=cycles[groups[skins[skin].group].slots[motion]];
     if (!c.handle) return {};
     return {c.id,strchr(mp::animationName(c.id),':')+1,animstore::entry(c.handle)};
+}
+bool movingCycle(unsigned id) {
+    if (id==1266 || id==1231 || id==1246 || id==1216 || (id>=1158 && id<=1163)) return true;
+    for (unsigned i=1;i<=cycleCount;i++) if (cycles[i].id==id) return cycles[i].moving;
+    return false;
 }
 bool gaitAnimation(unsigned id) {
     if (!id) return false;

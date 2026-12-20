@@ -7,6 +7,8 @@
 #include "platform/pc/jetpack.h"
 #include "platform/pc/pickup_render.h"
 #include "platform/pc/weapons.h"
+#include "platform/pc/drive_aim.h"
+#include <initializer_list>
 #include "platform/pc/weapon_pose.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/multiplayer.h"
@@ -82,7 +84,7 @@ struct Assets {
     dff_geometry* body;
     float muzzle[3];
     GLuint texture;
-    animstore::Clip *fire,*reload;
+    animstore::Clip *fire,*reload,*duckFire,*duckReload,*poorFire,*proDuck,*copFire;
 } assets[AssetCount];
 animstore::Clip* driveClips[2][4]{};
 static animstore::Clip* driveClip(float yaw,bool right) {
@@ -111,7 +113,7 @@ struct Loadout {
     int parked[Count];
 } active,backup;
 struct Drop { float x,y,z; int type,count,life; } drops[16];
-int cooldown,loading,duration,hold,recoilTicks;
+int cooldown,loading,duration,hold,fireAge=-1,fireDuration;
 constexpr int HoldTicks=27;
 bool yolo,sight,freeAim,sprinting;
 // CWeaponInfo::LoadWeaponData, columns O/P/R and Z (hex flags).
@@ -201,7 +203,8 @@ void equip() {
     localSpin={};
     meleeTarget=0;
     raise=0;
-    cooldown=loading=duration=hold=recoilTicks=0;
+    cooldown=loading=duration=hold=fireDuration=0;
+    fireAge=-1;
     sight=freeAim=sprinting=false;
     sync();
     if (selected()>=0 && audio::enabled()) aeweapon::prepare(player::g.weaponType);
@@ -625,17 +628,19 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
     int t=s.weapons.selected,i=indexOf(t);
     if (i<0 || (shoot && !s.weapons.ammo(t))) return false;
     const auto& gun=guns[i];
-    float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
+    float a[]={s.x,s.y,s.z+(s.duck ? .72f : 1.15f)};
+    if (s.car) seatWorld(pc_car::cars[s.car-1],s.seat+1,.58f,a);
+    const float dx=x-a[0],dy=y-a[1],d=hypotf(dx,dy);
     if (d<.1f || d>gun.range) return false;
     float yaw=atan2f(dx,dy);
-    const float a[]={s.x,s.y,s.z+(s.car ? .58f : s.duck ? .72f : 1.15f)};
     if (s.car && hypotf(d,a[2]-z)>=gun.range) return false;
     float pitch=atan2f(a[2]-z,d);
     pc_scm::limitMountedAim(h,yaw,pitch);
     if (s.car) {
         const auto& c=pc_car::cars[s.car-1];
-        s.seatYaw=remainderf(-yaw-c.heading-pc_car::modelFor(c.type).seatYaw(s.seat+1)*.01745329252f,6.2831853f);
-        s.aimPitch=pitch;
+        const auto aim=seatAim(carFrame(c),pc_car::modelFor(c.type).seatYaw(s.seat+1),-yaw,pitch);
+        s.seatYaw=aim.yaw;
+        s.aimPitch=aim.pitch;
     } else s.heading=-yaw;
     unsigned part=0;
     float depth=0;
@@ -647,6 +652,8 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
         s.rounds=gun.capacity;
         s.delay=36;
     }
+    const auto* combat=pc_ped::combatRules(h);
+    s.gunSkill=combat ? combat->skill : 0;
     s.aiming=true;
     s.speed=0;
     if ((s.delay && --s.delay) || !shoot) return true;
@@ -790,15 +797,29 @@ void beginFrame(const pc_actions& input,float dt) {
 extern "C" float pc_weapon_zoom() {
     return !vehicleAim && sight && active.inv.selected==34 && armed() ? 3.f : 1.f;
 }
-static const Mobility& weaponMobility(int i) {
-    auto& levels=mobility[i];
-    int tier=1;
-    if (mp_playing()) {
-        unsigned skill=onlineSkill(guns[i].type);
-        if (levels[2].speed && skill>=levels[2].threshold) tier=2;
-        else if (skill<levels[1].threshold) tier=0;
-    } else if (auto skill=pc_scm::rules().playerCombat.skill) tier=skill-1; // 081A
-    return levels[tier].speed ? levels[tier] : levels[1];
+unsigned skillTier(int type,unsigned level) {
+    const int i=indexOf(type);
+    if (i<0) return 1;
+    const auto& levels=mobility[i];
+    if (levels[2].speed && level>=levels[2].threshold) return 2;
+    return levels[0].speed && level<levels[1].threshold ? 0 : 1;
+}
+static unsigned localTier(int i) {
+    if (mp_playing()) return skillTier(guns[i].type,onlineSkill(guns[i].type));
+    const unsigned skill=pc_scm::rules().playerCombat.skill; // 081A
+    return skill && skill<=4 ? skill-1 : 1;
+}
+static const Mobility& weaponMobility(int i,unsigned tier) {
+    const auto& levels=mobility[i];
+    return tier<4 && levels[tier].speed ? levels[tier] : levels[1];
+}
+static const Mobility& weaponMobility(int i) { return weaponMobility(i,localTier(i)); }
+unsigned shotTicks(int type,unsigned tier,bool duck) {
+    const int i=indexOf(type);
+    if (i<0) return HoldTicks;
+    const auto& m=weaponMobility(i,tier);
+    const int ticks=(duck ? m.duck : m.standing).ticks();
+    return ticks>HoldTicks ? ticks : HoldTicks;
 }
 bool jetWeapon(int type) {
     const int i=indexOf(type);
@@ -822,7 +843,7 @@ float advanceAim(float weight,float seconds,bool aim,bool fired) {
 float aimBlend() { return !rolling() && armed() ? raise : 0.f; }
 float shotYaw() { return aimYaw; }
 float shotPitch() { return aimPitch; }
-int shotAge() { return recoilTicks ? HoldTicks-recoilTicks : -1; }
+int shotAge() { return fireAge; }
 bool reloading() { return loading>0; }
 const char* name() {
     if (!vehicleAim && active.inv.selected==46) return "PARACHUTE";
@@ -904,7 +925,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     aimYaw=yaw; aimPitch=pitch;
     if (cooldown) --cooldown;
     if (hold) --hold;
-    if (recoilTicks) --recoilTicks;
+    if (fireAge>=0 && ++fireAge>=fireDuration) fireAge=-1;
     raise=advanceAim(raise,1.f/60,aiming(),false);
     if (loading) {
         if (!--loading) {
@@ -918,8 +939,9 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     if (!active.rounds[i]) { reload(); return; }
     if (rolling() || sprinting || !input.attack || (vehicleAim && !input.aim) || !pc_scm::rules().controls.fire) return;
     cooldown=g.interval;
-    recoilTicks=HoldTicks;
-    if (!vehicleAim) hold=HoldTicks;
+    fireAge=0;
+    fireDuration=vehicleAim ? HoldTicks : shotTicks(g.type,localTier(i),player::isCrouching());
+    if (!vehicleAim) hold=fireDuration;
     raise=1;
     if (g.type!=40) {
         --active.rounds[i];
@@ -935,7 +957,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
 void vehicleTick(const pc_world_view& view,const pc_actions& input,int steps) {
     if (!pc_scm::rules().controls.driveBy || !active.inv.at(4) || !pc_car::current().health) return;
     if (!vehicleAim) {
-        if (!input.aim || input.interact || (mp_playing() ? !mp_game::controllable() || mp_typing() || mp_modal() : !pc_scm::controlEnabled())) return;
+        if (!input.aim || input.interact || (mp_playing() ? !mp_game::weaponsAllowed() || !mp_game::controllable() || mp_typing() || mp_modal() : !pc_scm::controlEnabled())) return;
         vehicleAim=true;
         equip();
     }
@@ -1034,6 +1056,26 @@ bool loadStep(original_world& world) {
     if (block>=0) {
         a.fire=animstore::acquire(block,g.fire);
         if (g.reload) a.reload=animstore::acquire(block,g.reload);
+        // CAnimManager weapon association groups in the existing IFP blocks.
+        auto variants=[&](const char* duck,const char* load,const char* poor) {
+            a.duckFire=animstore::acquire(block,duck);
+            if (load) a.duckReload=animstore::acquire(block,load);
+            if (poor) a.poorFire=animstore::acquire(block,poor);
+        };
+        switch (g.type) {
+        case 22: case 26: case 28: case 32:
+            variants("colt45_crouchfire","colt45_crouchreload",nullptr);
+            a.proDuck=animstore::acquire(block,"2guns_crouchfire");
+            if (g.type==22) a.copFire=animstore::acquire(block,"colt45_fire_2hands");
+            break;
+        case 23: variants("SilenceCrouchfire","CrouchReload",nullptr); break;
+        case 24: variants("python_crouchfire","python_crouchreload","python_fire_poor"); break;
+        case 25: variants("shotgun_crouchfire",nullptr,"shotgun_fire_poor"); break;
+        case 27: variants("buddy_crouchfire","buddy_crouchreload",nullptr); break;
+        case 29: variants("UZI_crouchfire","UZI_crouchreload","UZI_fire_poor"); break;
+        case 30: case 31: variants("RIFLE_crouchfire","RIFLE_crouchload","RIFLE_fire_poor"); break;
+        }
+
     }
     ide_object obj{};
     std::strcpy(obj.name,g.model);
@@ -1105,8 +1147,8 @@ void close() {
         clip=nullptr;
     }
     for (auto& a:assets) {
-        if (a.fire) animstore::release(a.fire);
-        if (a.reload) animstore::release(a.reload);
+        for (auto* clip:{a.fire,a.reload,a.duckFire,a.duckReload,a.poorFire,a.proDuck,a.copFire})
+            if (clip) animstore::release(clip);
         if (a.texture) glDeleteTextures(1,&a.texture);
         dff_free_model(&a.mesh);
         a={};
@@ -1120,10 +1162,16 @@ float reloadWeight(int type,int age,bool local) {
     return local ? reloadBlend(duration-loading,duration) : reloadBlend(age,guns[i].load);
 }
 static void overlay(const anim::Skeleton& rig,anim::Local** poses,int count,int i,
-                    int shot,int reloadAge,float weight,bool local,bool duck) {
+                    int shot,int reloadAge,float weight,bool local,bool duck,unsigned tier) {
     if (i<0 || weight<=0) return;
     const auto& a=assets[i];
-    const auto& m=local ? weaponMobility(i) : mobility[i][1];
+    const auto& m=weaponMobility(i,tier);
+    auto* fire=a.fire;
+    if (duck) {
+        if (tier==2 && a.proDuck) fire=a.proDuck;
+        else if (a.duckFire) fire=a.duckFire;
+    } else if (!tier && a.poorFire) fire=a.poorFire;
+    else if (tier==3 && a.copFire) fire=a.copFire;
     const int time=(duck ? m.duck : m.standing).sample(shot);
     const float mix=reloadWeight(guns[i].type,reloadAge,local);
     auto layer=[&](animstore::Clip* clip,bool reload,float amount) {
@@ -1140,8 +1188,14 @@ static void overlay(const anim::Skeleton& rig,anim::Local** poses,int count,int 
         } else playback.time=time<playback.duration ? time : playback.duration;
         anim::overlayRotations(&rig,playback,poses,count,lroundf(4096*amount));
     };
-    if (mix<1) layer(a.fire,false,weight);
-    if (mix>0) layer(a.reload,true,mix*weight);
+    if (mix<1) layer(fire,false,weight);
+    if (mix>0) layer(duck && a.duckReload ? a.duckReload : a.reload,true,mix*weight);
+}
+int driveReloadAge() { return loading>0 ? duration-loading : -1; }
+DriveAim localDriveAim() {
+    const auto& c=pc_car::current();
+    const unsigned seat=mp_playing() ? mp_game::seat() : c.doorSeat;
+    return seatAim(carFrame(c),pc_car::modelFor(c.type).seatYaw(seat),-aimYaw,aimPitch);
 }
 bool driveClipReady(float yaw,bool right) { return driveClip(yaw,right)!=nullptr; }
 static bool drivePose(const anim::Skeleton& rig,anim::Local** poses,int count,float yaw,bool right,int age,float weight) {
@@ -1163,16 +1217,17 @@ void pose(const anim::Skeleton& rig,anim::Local** poses,int count) {
     if (weight>0 && vehicleAim && !loading) {
         const auto& c=pc_car::current();
         unsigned seat=mp_playing() ? mp_game::seat() : c.doorSeat;
-        float yaw=remainderf(-aimYaw-c.heading-pc_car::modelFor(c.type).seatYaw(seat)*.01745329252f,6.2831853f);
+        const float yaw=localDriveAim().yaw;
         if (drivePose(rig,poses,count,yaw,seat&1,shotAge(),weight)) return;
     }
-    if (weight>0) overlay(rig,poses,count,selected(),shotAge(),duration-loading,weight,true,player::isCrouching());
+    const int i=selected();
+    if (weight>0 && i>=0) overlay(rig,poses,count,i,shotAge(),duration-loading,weight,true,player::isCrouching(),localTier(i));
 }
 void npcPose(const pc_ped::State& s,const anim::Skeleton& rig,anim::Local* locals) {
     const int i=indexOf(s.weapons.selected);
     if (i>=0 && s.motion==pc_ped::Seated && s.reloadAge<0 &&
         drivePose(rig,&locals,1,s.seatYaw,s.driveRight,s.shotAge,s.aimBlend)) return;
-    if (i>=0) overlay(rig,&locals,1,i,s.shotAge,s.reloadAge,mp_playing() ? s.aimBlend : 1.f,false,s.duck);
+    if (i>=0) overlay(rig,&locals,1,i,s.shotAge,s.reloadAge,mp_playing() ? s.aimBlend : 1.f,false,s.duck,s.gunSkill ? s.gunSkill-1 : 1);
 }
 static void draw(int i,const dff_geometry* geometry=nullptr,float spin=0) {
     if (i<0 || !assets[i].body) return;

@@ -1,3 +1,4 @@
+#include "platform/pc/fight.h"
 #include "platform/pc/audio.h"
 #include "platform/pc/vehicle_velocity.h"
 #include "platform/pc/street.h"
@@ -10,6 +11,7 @@
 #include "platform/pc/police_chase.h"
 #include "platform/pc/radar.h"
 #include "platform/pc/pedestrians.h"
+#include "platform/pc/gait.h"
 #include "platform/pc/car.h"
 #include "game/tuning.h"
 #include "game/player.h"
@@ -275,6 +277,33 @@ struct VehicleHost final : scm::Host {
     }
     float carMass(int h) override {
         return doesCarExist(h) ? modelFor(cars[h-1].type).handling.mass : 0.f;
+    }
+    // 07D5, CPhysical::ApplyForce. The SCM offset is a world-space
+    // lever from the centre of mass. Convert 50 Hz increments to SI.
+    void forceCar(int h,const float* force,const float* offset) override {
+        if (isCarDead(h)) return;
+        auto& c=cars[h-1];
+        if (mp_playing() && (c.remoteDriver || (c.occupied && mp_game::passenger()))) return;
+        const auto& model=modelFor(c.type);
+        const auto& m=model.handling;
+        if (!(m.mass>0 && m.turn_mass>0)) return;
+        float speed[]={vx(c),vy(c),c.vertical},arm[3],impulse[3];
+        for (int i=0;i<3;i++) {
+            arm[i]=fmaxf(-12.f,fminf(12.f,offset[i]));
+            const float dv=50*fmaxf(-2.f,fminf(2.f,force[i]/m.mass));
+            impulse[i]=dv*m.mass;
+            const float limit=fmaxf(250.f,fabsf(speed[i]));
+            speed[i]=fmaxf(-limit,fminf(limit,speed[i]+dv));
+        }
+        if (!impulse[0] && !impulse[1] && !impulse[2]) return;
+        const float co=cosf(c.heading),si=sinf(c.heading);
+        c.speed=speed[1]*co-speed[0]*si;
+        c.lateral=speed[0]*co+speed[1]*si;
+        c.vertical=speed[2];
+        setWorldTurn(c,(arm[1]*impulse[2]-arm[2]*impulse[1])/m.turn_mass,
+                       (arm[2]*impulse[0]-arm[0]*impulse[2])/m.turn_mass,
+                       (arm[0]*impulse[1]-arm[1]*impulse[0])/m.turn_mass,true);
+        if (!c.occupied && !c.traffic) c.coast=70;
     }
     void setCarHeavy(int h,bool on) override {
         if (doesCarExist(h)) cars[h-1].heavy=on;
@@ -668,13 +697,16 @@ struct VehicleHost final : scm::Host {
     void taskEnterPassenger(int h,int car,int timeout,int seat) override { passengerTask(h,car,seat,timeout,false); }
     void taskClear(int h) override {
         if (!mp_playing()) mp_game::stopScriptPose(h);
-        if (h==1) cancelBoard();
+        if (h==1) { cancelBoard(); pc_fight::cancelFall(); }
         else { pc_ped::endRecovery(h); pc_ped::cancel(h); }
     }
     void taskRecover(int h,int op,bool front,float,float,int ms) override {
-        if (op==0x05BB && !mp_playing()) pc_ped::fall(h,front,ms);
+        if (op!=0x05BB || mp_playing()) return;
+        if (h==1) pc_fight::fall(front,ms);
+        else pc_ped::fall(h,front,ms);
     }
     int recoveryTask(int h) override {
+        if (h==1) return pc_fight::recovering() ? 0x05BB : 0;
         const auto* actor=pc_ped::lookup(h);
         return actor && actor->recovering() ? 0x05BB : 0;
     }
@@ -858,6 +890,7 @@ struct VehicleHost final : scm::Host {
     }
     const char* serverInfo(bool name,int& port) override { return mp_game::serverInfo(name,port); }
     void clickTextDraw(unsigned id) override { mp_game::clickTextDraw(id); }
+    int networkUI(unsigned op,int arg) override { return mp_game::networkUI(op,arg); }
     void networkChat(const char* line) override { mp_game::networkChat(line); }
     void setNetworkAction(unsigned action) override { mp_game::setNetworkAction(action); }
     int networkAction(unsigned id) override { return mp_game::networkAction(id); }
@@ -999,7 +1032,7 @@ struct VehicleHost final : scm::Host {
     float animationCommand(int actor,int op,const char* name,float value) override {
         if (mp_playing() || mp_game::animationCommand(actor,0x062e,nullptr,0x0605)==1)
             return mp_game::animationCommand(actor,op,name,value);
-        if (actor==1 && (op==0x0611 || op==0x0613 || op==0x061a)) return pc_actor_query(op,name);
+        if (actor==1 && pc_actor_query(0x0611,name)) return pc_ped::nativeAnimation(op,name,value);
         return Host::animationCommand(actor,op,name,value);
     }
     int charModel(int h) override {
@@ -1788,6 +1821,11 @@ void onlineLinks(bool entering) {
     static char savedShop[9];
     if (entering) memcpy(savedShop,runtime().loadedShopName(),sizeof savedShop);
     runtime().selectShop(entering ? "" : savedShop);
+    static scm::DamageHistory savedDamage;
+    if (entering) {
+        savedDamage=runtime().damage;
+        runtime().damage={};
+    } else runtime().damage=savedDamage;
     static scm::StuntStats savedStats;
     if (entering) {
         savedStats=runtime().stunts;

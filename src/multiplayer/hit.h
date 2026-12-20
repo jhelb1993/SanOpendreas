@@ -85,6 +85,24 @@ struct HitPose {
     // Ray versus finite cylinders capped with spheres. The direction is
     // unit length and range already includes walls and earlier intersections.
     unsigned trace(const float* origin,const float* dir,float& range) const {
+        // Move the ray origin just before the nearest joint. Squaring
+        // long ranges in the discriminant otherwise loses grazing hits.
+        float advance=range;
+        for (unsigned j=0;j<17;j++) if (mask&(1u<<j)) {
+            float along=0;
+            for (unsigned k=0;k<3;k++) along+=(joint[j][k]-origin[k])*dir[k];
+            advance=fminf(advance,along);
+        }
+        advance=fmaxf(0,advance-.25f); // All capsule radii are below .25 m.
+        float point[3];
+        for (unsigned k=0;k<3;k++) point[k]=origin[k]+advance*dir[k];
+        float remaining=range-advance;
+        unsigned result=traceNear(point,dir,remaining);
+        if (result) range=advance+remaining;
+        return result;
+    }
+private:
+    unsigned traceNear(const float* origin,const float* dir,float& range) const {
         unsigned result=0;
         for (auto s:segments) {
             if (!(mask&(1u<<s.a)) || !(mask&(1u<<s.b))) continue;
@@ -114,7 +132,8 @@ struct HitPose {
         }
         return result;
     }
-    unsigned part(const float* hit,unsigned now) const {
+public:
+    unsigned part(const float* hit,unsigned now,float* surface=nullptr) const {
         if (now-stamp>150 || (mask&31)!=31) return 0;
         float best=.12f;
         unsigned result=0;
@@ -129,6 +148,7 @@ struct HitPose {
             float gap=sqrtf(fmaxf(0,distance+t*(t*length-2*dot)))-s.radius;
             if (gap<best) { best=gap; result=s.part; }
         }
+        if (surface) *surface=fabsf(best);
         return result;
     }
 };
@@ -154,7 +174,8 @@ struct ImpactMatch {
 // Project the reported impact onto a short, continuous interval. Offsets
 // follow the target axes in mode 1 and stay in world space in mode 2.
 inline bool betweenHits(const Spawn& a,const Spawn& b,unsigned span,const float* point,
-                        const float* offset,unsigned mode,float& t,Spawn& pose,float& error) {
+                        const float* offset,unsigned mode,float& t,Spawn& pose,float& error,
+                        float minTravel=.1f) {
     if (!span || span>75) return false;
     const float dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
     const float yaw=remainderf(b.angle-a.angle,360.f);
@@ -165,7 +186,7 @@ inline bool betweenHits(const Spawn& a,const Spawn& b,unsigned span,const float*
     if (mode==1) { HitFrame(a).world(u); HitFrame(b).world(v); }
     float x=dx+v[0]-u[0],y=dy+v[1]-u[1],z=dz+v[2]-u[2];
     float length=x*x+y*y+z*z;
-    if (length<.01f) return false;
+    if (length<minTravel*minTravel) return false;
     t=((point[0]-a.x-u[0])*x+(point[1]-a.y-u[1])*y+(point[2]-a.z-u[2])*z)/length;
     if (!(t>0 && t<1)) return false;
     pose={a.x+t*dx,a.y+t*dy,a.z+t*dz,a.angle+t*yaw,a.skin,a.pitch+t*pitch,a.roll+t*roll};
@@ -202,7 +223,19 @@ struct HitHistory {
         if (time) *time={};
         if (mode!=1 && mode!=2) return 0;
         unsigned result=0;
-        ImpactMatch match;
+        ImpactMatch match,surfaceMatch;
+        unsigned surfacePart=0;
+        // The root can stay fixed through a crouch or arm raise. BulletSync
+        // reports the first contact, so prefer a matching capsule surface
+        // over empty space or a point deep inside a different pose.
+        auto sample=[&](const HitPose& pose,const float* relative,float error,unsigned stamp,bool closest) {
+            if (!closest && !(error<=.05f*.05f)) return;
+            float gap=0;
+            const unsigned part=pose.part(relative,pose.stamp,&gap);
+            if (closest) result=part;
+            if (part && error<=.05f*.05f && gap<=.035f &&
+                surfaceMatch.consider(error+gap*gap,stamp)) surfacePart=part;
+        };
         for (unsigned i=0;i<count;++i) {
             const auto& f=frames[(next+Capacity-1-i)%Capacity];
             if (now-f.pose.stamp>Window) break;
@@ -218,50 +251,86 @@ struct HitHistory {
                 const unsigned span=b.pose.stamp-f.pose.stamp;
                 Spawn centre;
                 float t,residual;
-                if (betweenHits(f.centre,b.centre,span,point,offset,mode,t,centre,residual) &&
-                    match.consider(residual,f.pose.stamp+unsigned(t*span+.5f))) {
+                if (betweenHits(f.centre,b.centre,span,point,offset,mode,t,centre,residual,.01f)) {
                     HitPose blended=f.pose;
                     blended.mask&=b.pose.mask;
                     for (unsigned j=0;j<17;j++) for (unsigned k=0;k<3;k++)
                         blended.joint[j][k]+=t*(b.pose.joint[j][k]-blended.joint[j][k]);
                     float rel[]={offset[0],offset[1],offset[2]};
                     if (mode==2) HitFrame(centre).local(rel);
-                    result=blended.part(rel,blended.stamp);
+                    const unsigned stamp=f.pose.stamp+unsigned(t*span+.5f);
+                    sample(blended,rel,residual,stamp,match.consider(residual,stamp));
                 }
             }
-            if (match.consider(error,f.pose.stamp))
-                result=f.pose.part(local,f.pose.stamp);
+            sample(f.pose,local,error,f.pose.stamp,match.consider(error,f.pose.stamp));
+        }
+        // Repeated surface contacts can identify a limb without dating
+        // the shot. Keep the timestamp ambiguous for moving cover.
+        if (!match.time().valid && surfaceMatch.found) {
+            if (time) *time=surfaceMatch.time();
+            return surfacePart;
         }
         if (time) *time=match.time();
-        return result;
+        return result ? result : surfacePart;
     }
 };
-// BulletSync mode 2 gives a world offset. Recover the axes at the
-// impact centre before testing a wheel on the currently rendered car.
-// Use observed transforms only. Never bridge packet stalls or interpolate
-// across teleports. Unsigned subtraction also handles a wrapping clock.
-template<class Sample>
-const Sample* coverSample(const Sample* frames,unsigned next,unsigned count,uint32_t now,ImpactTime time) {
-    if (!time.valid || now-time.stamp>HitHistory::Window) return nullptr;
-    const Sample* result=nullptr;
-    unsigned nearest=26;
+// Date cover from the target's inferred impact time. Prefer bracketing
+// observations. For sparse data retain the nearest sample within 25 ms.
+template<class Sample,class Pose,class Blend>
+bool coverAt(const Sample* frames,unsigned next,unsigned count,uint32_t now,ImpactTime time,
+             Pose& out,Blend blend) {
+    const unsigned age=now-time.stamp;
+    if (!time.valid || age>HitHistory::Window) return false;
+    const Sample *nearest=nullptr,*newer=nullptr;
+    unsigned distance=26;
     for (unsigned i=0;i<count;++i) {
         const auto& f=frames[(next+HitHistory::Capacity-1-i)%HitHistory::Capacity];
-        if (now-f.stamp>HitHistory::Window) break;
-        const auto a=now-time.stamp,b=now-f.stamp;
-        const auto diff=a>b ? a-b : b-a;
-        if (diff<nearest) { nearest=diff; result=&f; }
+        const unsigned elapsed=now-f.stamp;
+        if (elapsed>HitHistory::Window) break;
+        const unsigned gap=age>elapsed ? age-elapsed : elapsed-age;
+        if (gap<distance) { distance=gap; nearest=&f; }
+        if (elapsed>=age) {
+            if (gap && newer) {
+                const unsigned span=newer->stamp-f.stamp;
+                if (span<=75 && blend(f.pose,newer->pose,float(gap)/span,span,out)) return true;
+            }
+            break;
+        }
+        newer=&f;
     }
-    return result;
+    if (!nearest) return false;
+    out=nearest->pose;
+    return true;
+}
+
+inline bool continuousCover(float dx,float dy,float dz,unsigned span) {
+    const float limit=.15f+.09f*span;
+    return dx*dx+dy*dy+dz*dz<=limit*limit;
+}
+
+// ObjectPose stores local axes as rows. Blend unit quaternions on the
+// short arc so rotating doors retain a rigid collision basis.
+template<class Pose>
+bool blendProp(const Pose& a,const Pose& b,float t,unsigned span,Pose& out) {
+    if (!continuousCover(b.pos[0]-a.pos[0],b.pos[1]-a.pos[1],b.pos[2]-a.pos[2],span)) return false;
+    float q[4],r[4],dot=0;
+    a.quaternion(q);
+    b.quaternion(r);
+    for (int i=0;i<4;i++) dot+=q[i]*r[i];
+    if (!(fabsf(dot)>=.9659258f)) return false; // cos(30 degrees / 2)
+    for (int i=0;i<4;i++) q[i]+=t*((dot<0 ? -r[i] : r[i])-q[i]);
+    if (!out.setQuaternion(q[0],q[1],q[2],q[3])) return false;
+    for (int i=0;i<3;i++) out.pos[i]=a.pos[i]+t*(b.pos[i]-a.pos[i]);
+    return true;
 }
 struct VehicleHistory {
-    struct Sample { Spawn centre; uint32_t stamp; };
+    struct Sample { Spawn pose; uint32_t stamp; };
     Sample frames[HitHistory::Capacity]{};
     unsigned next{},count{};
     Sample anchor{};
     void clear() { next=count=0; }
     void record(const Spawn& p,uint32_t now) {
-        const auto& a=anchor.centre;
+        const auto& a=anchor.pose;
         if (!count || fabsf(p.x-a.x)>.02f || fabsf(p.y-a.y)>.02f || fabsf(p.z-a.z)>.02f ||
             fabsf(p.angle-a.angle)>.5f || fabsf(p.pitch-a.pitch)>.01f || fabsf(p.roll-a.roll)>.01f)
             anchor={p,now};
@@ -269,6 +338,18 @@ struct VehicleHistory {
         frames[next]={p,now};
         next=(next+1)%HitHistory::Capacity;
         if (count<HitHistory::Capacity) ++count;
+    }
+    bool cover(uint32_t now,ImpactTime time,Spawn& out) const {
+        return coverAt(frames,next,count,now,time,out,
+            [](const Spawn& a,const Spawn& b,float t,unsigned span,Spawn& p) {
+                const float dx=b.x-a.x,dy=b.y-a.y,dz=b.z-a.z;
+                const float yaw=remainderf(b.angle-a.angle,360.f),pitch=b.pitch-a.pitch;
+                const float roll=remainderf(b.roll-a.roll,6.2831853f);
+                if (!continuousCover(dx,dy,dz,span) || fabsf(yaw)>30 ||
+                    fabsf(pitch)>.5f || fabsf(roll)>.5f) return false;
+                p={a.x+t*dx,a.y+t*dy,a.z+t*dz,a.angle+t*yaw,a.skin,a.pitch+t*pitch,a.roll+t*roll};
+                return true;
+            });
     }
     bool stationary(uint32_t now) const {
         return count && now-anchor.stamp>=HitHistory::Window &&
@@ -282,20 +363,20 @@ struct VehicleHistory {
             const auto& f=frames[(next+HitHistory::Capacity-1-i)%HitHistory::Capacity];
             if (now-f.stamp>HitHistory::Window) break;
             float delta[]={offset[0],offset[1],offset[2]};
-            if (mode==1) HitFrame(f.centre).world(delta);
-            const float x=point[0]-delta[0]-f.centre.x,y=point[1]-delta[1]-f.centre.y,z=point[2]-delta[2]-f.centre.z;
+            if (mode==1) HitFrame(f.pose).world(delta);
+            const float x=point[0]-delta[0]-f.pose.x,y=point[1]-delta[1]-f.pose.y,z=point[2]-delta[2]-f.pose.z;
             if (i) {
                 const auto& b=frames[(next+HitHistory::Capacity-i)%HitHistory::Capacity];
                 const unsigned span=b.stamp-f.stamp;
                 Spawn pose;
                 float t,error;
-                if (betweenHits(f.centre,b.centre,span,point,offset,mode,t,pose,error) &&
+                if (betweenHits(f.pose,b.pose,span,point,offset,mode,t,pose,error) &&
                     match.consider(error,f.stamp+unsigned(t*span+.5f))) {
                     interpolated=pose;
                     centre=&interpolated;
                 }
             }
-            if (match.consider(x*x+y*y+z*z,f.stamp)) centre=&f.centre;
+            if (match.consider(x*x+y*y+z*z,f.stamp)) centre=&f.pose;
         }
         if (time) *time=match.time();
         if (!centre) return false;

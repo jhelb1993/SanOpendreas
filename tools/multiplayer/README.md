@@ -56,6 +56,25 @@ For a two-client Linux test, start a fresh fixture, launch
 `PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_CAR=1 PC_TEST_MP_TOW=1 build/linux/pc_walk_test game /tmp/drive`.
 The observer checks all four sedan seats and packets 209 and 210.
 
+In the vehicle fixture, open `/tests` on two clients. Choose **Motorcycle
+driver** on one and **Motorcycle passenger** on the other. Both use the
+same NRG-500. Run `python3 tools/tests/mp_combat.py ~/OmpServer --bike`
+for a two-client collision, rollout and recovery test with the Linux walk
+test executable. The second run delays traffic to the passenger by 65–105 ms.
+The third also drops every seventeenth packet after the driver connects.
+
+Run `python3 tools/tests/mp_combat.py ~/OmpServer --seats` to check two
+players approaching the same driver seat, a manual takeover and a driver
+resisting with the horn. Each case starts a fresh local server. The test
+uses the Linux walk test executable and delays traffic to the first client.
+
+Run `python3 tools/tests/mp_combat.py ~/OmpServer --collision` with the
+Linux walk test built. Two clients compare the parked car's health and
+resting position after an offset impact, first on loopback and then with
+jitter and packet loss. The driver also changes seats while coasting.
+The fixture positions the observer farther away so open.mp accepts the
+driver's unoccupied vehicle updates.
+
 Open `/tests` and choose **Bus passengers**, **Coach passengers** or
 **Van rear seats**. Board with aim and interact. Cycle seats with the same
 combination and exit with interact alone. The bus and coach keep passengers
@@ -137,12 +156,36 @@ make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
 python3 tools/tests/mp_combat.py ~/OmpServer
 ```
 
-The test checks a moving crate at a simulated impact age of 225 ms,
+The first pair waits for mutual streaming, then checks three unarmed
+contacts, 84 remaining health and both clients seeing the fall and
+get-up clips. The second pair runs the knife menu test, first interrupting
+the attacker with damage and then breaking contact by moving away.
+Only the final attempt should kill the target.
+
+The remaining trials check a moving crate at a simulated impact age of 225 ms,
 vehicle obstruction, standing, running, crouching and jumping targets,
-and damage reports with 65–105 ms of variable inbound delay and loss of
-every seventeenth datagram during play. Lost bullets may reduce the
-receiver's damage reports. Packet 206 has no shot timestamp. A target
-that stays in place may leave only stable cover usable for validation.
+and damage reports with 65–105 ms of variable inbound delay. The last
+two trials drop every seventeenth inbound datagram on the receiving client.
+The final trial increases the added delay to 100–200 ms. Lost bullets may reduce the
+receiver's damage reports. The running shot checks head contact (part 9)
+on both sides when all four bullets arrive. The first crouch frame checks
+that the clients agree on the limb during the stance change. The receiver also checks the
+SCM damage source and weapon. Packet 206 has no shot timestamp. A target
+that stays in place can still change pose. The multiplayer unit tests cover
+delayed headshots before ducking and standing up in both lag modes. When
+the same contact fits several widely separated poses, only stable cover
+can be used for validation.
+
+For an isolated check of moving cover and SCM damage history, run
+
+```sh
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_MP_COVER=1 build/linux/pc_walk_test game
+```
+
+The test uses a loopback socket. It checks a sliding barrier that turns
+through zero degrees, abrupt changes in pose, friendly fire, player ID
+999, RPC 138 and restoration of offline damage records. It executes
+031D/031E, 051A/051C, 0467 and 054E/054F in the VM.
 
 ### Session recovery and protocol coverage
 
@@ -266,6 +309,50 @@ make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_PICKUPS=1 build/linux/pc_walk_test game /tmp/pickups
 PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_PICKUPS=1 build/linux/pc_walk_test game
 ```
+
+### Server-controlled spawn
+
+Run `tools/tests/mp_spawn.pwn` as the main script on a local open.mp
+server at 127.0.0.1 port 18330. The first class is reserved. Confirm the
+message and press Right to select the second class. Request a spawn,
+confirm the server prompt and choose **Release** or **Force spawn**.
+After spawning, `/tests` reopens the spectator choice.
+
+To test both paths on Linux, keep the server running and execute
+
+```sh
+for mode in release force; do
+    SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_SPAWN="$mode" build/linux/pc_walk_test game "/tmp/spawn-$mode" || break
+done
+```
+
+Each run waits eleven seconds in the first dialog, verifies the camera,
+uses SAMPFUNCS 0BD0 to request a spawn and checks 0B61 before, during
+and after spectating. Expect one `SPAWN CONFIRMED 23` per run and the
+new position from RPC 68. The transport tests also exercise stale
+approvals, manual retries and timeouts when the server stops responding.
+
+### Roleplay login and character selection
+
+Run `tools/tests/mp_roleplay.pwn` as the main script on a private open.mp
+server. The login is a UI test with a public dummy password. Never enter
+a real password. Enter `demo`, select **Max West** to read the rules,
+go back, select **Chris Hill** and click **Enter the city** before spawning.
+Use `/tests` to reopen the flow. Up and Down scroll by one row. Left and
+Right move by eight rows. SDL also accepts Page Up and Page Down.
+Vita uses SELECT for the system keyboard and 3DS uses the touch keyboard.
+
+For the automated test bind the server to 127.0.0.1 port 18329 and run
+
+```sh
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_RP=1 build/linux/pc_walk_test game /tmp/rp
+```
+
+The test retries a rejected password, verifies masking and a cleared
+draft, sends literal colour-like input, navigates a ten-row table and
+returns from a long message. It checks SAMPFUNCS 0B47–0B49, 0B4C–0B4E
+and 0B54 in the live session. The server accepts the spawn only after
+the pre-spawn TextDraw click. Look for `ROLEPLAY CONFIRMED` in its log.
 
 ### Jetpack flight
 
@@ -700,7 +787,12 @@ The fake transport feeds encoded on-foot and driver packets at 20 Hz with
 simulated round trips of 50, 100, 150, 200, 250 and 300 ms. Each run drops
 a burst of 1, 5 or 10 out of 100 snapshots and delivers some packets out
 of order. The test checks accepted message numbers, forward foot travel,
-vehicle catch-up and final positions at 100 Hz. Separate cases cover
+vehicle catch-up and final positions at 100 Hz. On the straight course
+it also rejects backwards steps larger than 1 mm. A separate constant
+30 m/s run measures the display offset from the predicted target at
+10, 20, 30, 60 and 120 Hz. This excludes network delay. Collision tests
+cover capped residual velocity, new driver samples and ownership changes.
+Separate cases cover
 reordered bullets, seat updates and exit events, and hit matching across
 clock wrap, teleports and gaps in pose history. These are deterministic
 simulations. They do not measure public server latency.

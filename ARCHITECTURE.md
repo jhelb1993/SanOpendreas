@@ -143,12 +143,28 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   current password. Leaving cancels retries. Session::update alone never
   reconnects. RPC 40 resets game state while retaining the roster, chat,
   socket and delivery windows. RPC 139 starts class selection again.
+  RPC 128 with a false selection flag enters ClassDenied. Retain the
+  previous RPC 68 spawn data, hide the class actor and keep server UI and
+  camera controls active. Confirm retries the class request. Left and
+  Right select another class. Neither path requests a spawn until a valid
+  class is selected. An active server dialog, menu, TextDraw selection
+  or spectator camera extends the pending setup deadline while traffic
+  continues. Ten seconds of network silence still ends the connection.
+  RPC 129 decisions 0 and 1 apply only to an outstanding spawn request.
+  Spectator takeover cancels that request. Decision 2 forces a spawn with
+  the latest spawn information. SAMPFUNCS 0B61 tests whether the player is
+  alive and spawned outside spectator mode. 0BD0 sends a normal request
+  from class selection with no modal open and waits for approval.
   InitGame decodes the unaligned server settings and 212 vehicle flags.
   Aim sync uses the advertised interval (10 to 1000 ms, otherwise 50 ms).
   Packet 203 has an independent sequence window. Accept vertical aim
   without losing yaw, reject nonfinite camera data and retain camera mode,
   zoom, aspect and AimZ. Weapon state 3 starts one upper-body reload per
   transition. Repeated aim packets keep the pose alive without restarting it.
+  Remote shots latch their weapon animation duration when they arrive.
+  A weapon switch or newer reload cancels the visual recoil while preserving
+  the bullet serial for duplicate detection. Ordinary remote crouch transitions
+  use the local 140 ms PED blend. Scripted clips keep their own blend rates.
   Foot and driver sync use 15 ms on LAN. Otherwise the advertised interval
   grows by one millisecond per streamed ID in 2–119 or 0–119 respectively.
   The 0.3.7 client reads the multiplier without applying it to these rates.
@@ -158,7 +174,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   `src/multiplayer/hit.h`. Mode 2 subtracts position only. RPC 115
   uses the last rendered HAnim pose for players and actors. The manual
   shot ray intersects capped limb cylinders and the head sphere in model
-  space. A world obstruction still caps the ray. The seat dummy defines
+  space. Start the intersection calculation 25 cm before the nearest
+  projected joint for long rays to preserve precision at limb edges.
+  A world obstruction still caps the ray. The seat dummy defines
   the occupant origin. Apply the side-facing van rotation to the bones and
   the live car basis to the ray. Hidden seats provide no manual target.
   Live traces use fallback zones for missing or stale poses (over 150 ms).
@@ -168,6 +186,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   within 0.55 m and 400 ms, preferring the newest on ties. For gaps up to
   75 ms, project the impact onto the path between consecutive samples.
   Interpolate the centre, orientation and shared joints at that fraction.
+  The minimum projected travel is 1 cm for player poses and 10 cm for
+  vehicle poses. This includes slow steps during stance transitions.
   Skip large displacements and rotations. Vehicle hits use the same
   projection before transforming wheel offsets. Mode 1 rotates
   the offset to world space for comparison. Mode 2 transforms the offset
@@ -183,12 +203,23 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   server objects and vehicles. Skip the shooter and target cars. In both
   lag modes, use the matched local player or vehicle sample to date the
   impact. Near ties spanning more than 50 ms make the time ambiguous.
+  For an ambiguous player position, a second match compares the reported
+  contact against historical limb and head surfaces. Require at most 5 cm
+  of root error and 3.5 cm of surface error. A unique interval can distinguish
+  a head hit before a stationary player ducked from a later torso hit.
+  Repeated matches spanning more than 50 ms leave the impact time unknown.
+  Still use the best surface contact for the limb report. This keeps a
+  standing shin hit from becoming a torso hit during a crouch transition.
   With a usable time, trace third-party vehicles at their recorded position,
   heading, pitch and roll. Keep 64 rings of 16 resolved solid prop poses,
   keyed by scene slot and generation, including moving parent objects.
   Exclude accessories carried by vehicles or players. Require a cover
-  sample within 25 ms of the inferred time or a transform known to have
-  held since then. Without timing evidence, require 400 ms of stability.
+  transform at the inferred time. Interpolate between bracketing samples
+  up to 75 ms apart, rejecting jumps beyond 0.15 m plus 90 m/s of travel
+  and large rotations. Vehicles follow the shortest yaw and roll arcs.
+  Props interpolate normalized quaternions on the short arc to retain
+  rigid collision axes. Otherwise use a sample within 25 ms or a transform
+  known to have held since then. Without timing evidence, require 400 ms of stability.
   Missing models and discarded tracks cannot reconstruct moving cover.
   Blocked shots consume their serial before returning, so retransmission
   after cover moves cannot cause damage. When a newer sync snapshot
@@ -218,7 +249,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   PC_TEST_DRIVE=1 PC_TEST_ROLLOUT=1 exercises the offline exit in pc_walk_test.
   Run `python3 tools/tests/mp_combat.py ~/OmpServer` after building the Linux
   walk test for two-client cover, damage, hit reactions and exit checks.
-  Fire once each at a standing, moving, crouching and jumping target. The second
+  Fire once each at a standing, moving, crouching and jumping target.
+  After 80 cm of lateral movement the test aims at head height and checks
+  RPC 115 body part 9, SCM weapon damage and attacker attribution. The second
   trial delays server traffic to the target by 65–105 ms and requires all
   four damage reports on both clients. The third adds packet loss by dropping
   every seventeenth server datagram during play. Lost BulletSync can reduce TAKE reports.
@@ -375,8 +408,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   a clip, as they do for skaters. Skins 300–311 use the SAMP.ide groups
   embedded in the alias setup. The R5 alias overrides select fatman
   for Big Bear (5), woman for Kendl (65) and man for Claude (299).
-  Ordinary cycles retain their authored rate and local phase during
-  gait changes. Releasing sprint into idle selects RUN_STOP or RUN_STOPR
+  Ordinary cycles retain their authored rate. Local and remote gait
+  changes map the current foot phase, including fractional ticks, to the
+  new clip duration. FootSync carries the clip ID, so each receiver keeps
+  its own clock. Phone and held-item overlays keep a separate leg cursor.
+  Jump takeoff uses the weighted walk/run/sprint phase plus 0.367 cycles
+  to pick JUMP_launch (1197) or JUMP_launch_R (1198) once per launch.
+  SCM 0393/0612/0614 control speed, pause and seek on the active named
+  player clip. Changing clips resets speed and pause. Scripted animations
+  retain their own playback state. Ambient NPC tasks still have limited
+  playback controls. Releasing sprint into idle selects RUN_STOP or RUN_STOPR
   by foot phase. Movement interrupts the stop. Duck and gun strides track
   actual travel. Explicit server clips retain their rate.
   On foot, Story, YOLO and SA:MP share the upper-body gun overlay and
@@ -391,16 +432,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   SA:MP RPC 34 selects single or twin guns per player, including peers
   outside streaming range. Skill 999 or higher enables two Colt 45s,
   sawed-off shotguns, Micro Uzis or TEC-9s. The last two share skill 6.
-  Remote players retain these thresholds and use the left wrist (34)
-  for the second model. Local players retain all eleven RPC 34 levels
-  until disconnect. Offline 081A sets the tier directly (default standard).
+  The second model uses the left wrist (34). Session stores all eleven
+  RPC 34 levels in 14 bytes per player, including peers outside streaming
+  range. Quit and restart clear skill overrides before IDs are reused.
+  Offline 081A sets the tier directly (default standard).
   The shared client reads weapon.dat during loading. Skill thresholds
   select movement speed and separate move-aim and move-fire flags.
   The same rows supply standing and ducked loop start, end and fire
   frames. weapon_pose.h converts 30 Hz markers to 60 Hz sampling ticks.
-  Local clips use the selected skill (including SCM 081A). Remote clips
-  use standard skill because the peer skill cache only tracks dual wield.
-  The shot clock selects the animation frame independently of cooldown.
+  Both local and remote upper bodies select the corresponding standing,
+  crouched, poor-skill or dual-wield clips from the existing IFP blocks.
+  Missing variants fall back to the base clip. The on-foot shot clock
+  keeps the pose for at least 27 ticks and through the fire-to-end
+  interval of longer loops, independently of cooldown. Drive-by poses
+  retain the shorter 27-tick window.
   Reload clips blend over up to seven ticks at either end, reducing arm
   IK by the same weight. Only the upper body receives the reload layer.
   PC_TEST_WEAPONS captures reload entry, midpoint and return. PC_TEST_GRIPS
@@ -438,6 +483,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The target can move away before contact. Only a validated finisher
   bypasses team protection and armour. Local death plays 746. Ordinary
   melee damage triggers HIT_front (1175) when the victim survives.
+  The receiving client keeps the contact animation from packet 207
+  alongside the release position. CTaskSimpleFight hit types 1 and 2
+  start CTaskComplexFallAndGetUp on a grounded unarmed hit. The victim
+  sends KO_skid_back (1208) or KO_skid_front (1209), holds the final
+  pose for 700 ms and sends getup_front (1156) or getup (1155).
+  Incoming damage interrupts a knife attack before contact. The fall
+  and recovery do not send extra damage reports.
   For local locomotion and combat, 0611, 0613 and 061A read the active clip,
   normalized phase and duration in milliseconds from the actor controller.
   Scripted multiplayer actions keep their own animation cursor. The roll
@@ -735,6 +787,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   local open.mp RakNet frequency table. The session reassembles two split
   RPCs of up to 4608 bytes, with 16 pieces and a five-second expiry each.
   One dialog, 2048 global and 256 player TextDraws share the online HUD.
+  Server dialogs and selectable TextDraws work during class selection.
+  RPCs 83 and 134 update TextDraw focus separately from dialog selection.
+  The HUD measures up to four tab columns across all rows. For non-list
+  styles it wraps text to the viewport and stores eight visible spans.
+  List replies use the zero-based data row and the first cell without
+  colour tags. Input and password replies retain literal braces. Replacing
+  or closing the dialog invalidates the input revision and clears the draft.
+  SAMPFUNCS 0B47–0B49, 0B4C–0B4E and 0B54 route through the PC host to
+  that same dialog on Linux, Vita and 3DS. They expose selection and
+  metadata only. The script button path uses normal RPC 62 submission.
   TextDraw storage grows in pages of 96 through TAG_HUD.
   Selection, previews and pointer tests traverse the allocated pages.
   TextDraws load replacement spacing from fonts.dat. Model snapshots use
@@ -956,6 +1018,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and player skill (stat 229 via 0629 and 0652). 08C6 protects individual
   riders. A local driver releases after the contact solver, shares the
   existing rollout and get-up sequence and sends the normal SA:MP exit.
+  A horizontal velocity change above 8 m/s with health loss sends an
+  immediate driver snapshot. With a rear rider, the driver coasts for
+  150–250 ms based on the negotiated sync interval before RPC 154.
+  This gives the server time to relay packet 200 before
+  switching to on-foot sync. Packet 211 has no collision impulse, so a
+  local motorcycle passenger infers it from the velocity change between
+  consecutive damaged and pre-impact states (200, or the first 209 from
+  the same owner). Reject corrections, changes of driver, teleports and
+  gaps over 250 ms. Apply the passenger's own 08C6 setting and bike
+  skill. The passenger rolls from the rear seat without simulating the
+  bike or sending driver updates. Rollout clips 1052/1053 supersede the
+  remote door exit task. Missing impact snapshots can prevent detection.
   Offline NPCs use the pedestrian launch and recovery path. Remote seats
   remain server-controlled. PC_TEST_RULES with PC_TEST_BIKE checks BMX
   and NRG-500 handling and repeats an impact with rider protection toggled.
@@ -999,7 +1073,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   against mp_vehicle.pwn for the Linux vehicle control regression.
   RPCs 70/71 handle forced boarding and removal, 159/160/147 correct
   position, heading and health. Manual car entry sends RPC 26 at the
-  start of the approach. Keep packet 207 active until the local door
+  start of the approach. Remote door tasks reserve a seat for up to six
+  seconds. A passenger request carries only a flag, so estimate the first
+  free passenger seat until packet 211 supplies the actual index. Both
+  manual boarding and seat cycling respect these reservations.
+  Overlapping attempts favour the lower player ID. For the first 500 ms
+  after a local seat change, conflicting 200/211 updates use that same
+  tie-break. The losing client restores its previous seat if available,
+  otherwise it exits. A server placement via RPC 70 overrides this rule.
+  These are client-side decisions without a new network message.
+  Keep packet 207 active until the local door
   task finishes and the requested seat is rechecked. RPC 154 releases
   the seat when the player steps out, before closing the door.
   Its RakNet message number also rejects older driver and passenger
@@ -1041,7 +1124,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   vehicle loop uses the offline 60 Hz fire/reload timers and checks 0501.
   The muzzle follows the seat offset and traces exclude the shooter's
   car occupants. Eight drivebys.ifp clips select the upper body by seat
-  and direction. Arm IK corrects the barrel after sampling. Shot rays
+  and direction. The shared drive_aim.h helper transforms the world ray
+  into the pitched and banked vehicle frame, then accounts for side-facing
+  van benches. Local, remote and SCM 0713 shooters use this direction for
+  the clip and arm IK. NPC firing arcs and muzzle origins also follow the
+  vehicle frame. If AimSync and BulletSync are both stale, the driver look
+  keys provide a coarse side for the pose. A seated reload uses the
+  upper-body reload clip. During drive-by aim only an actual shot sets
+  the fire bit shared with nitro. Shot rays
   use the vehicle rotation and seat and roof bounds to approximate window
   openings if a chassis sphere would otherwise hide a seated player.
   pc_car::traceTyre intersects finite cylinders at the wheel dummies,
@@ -1109,6 +1199,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Remote collision velocity and wheel rates use the predicted tangent.
   Freeze motion after the prediction limit. Remote wheels use separate
   IDE axle diameters and powered helicopter rotors turn even in a hover.
+  VehicleFollow advances the shared collision and display position by
+  the predicted velocity, then smooths the remaining position error.
+  Ignore small backwards corrections along the direction of travel
+  while preserving lateral corrections, braking and reversals. Limit
+  forward steps to the remaining prediction window to avoid snapping
+  back at the end of a packet gap. After a local collision with a remote
+  driver, retain up to 12 m/s of horizontal velocity change for at most
+  100 ms. A new driver sample, ownership change, stream-in or explicit
+  correction discards this response. No extra packets are sent.
   Freeze the target during longer gaps. Ease large position errors over
   a longer interval after subtracting normal travel at the predicted
   speed. The horizontal snap distance starts at 8 m and adds up to
@@ -1122,11 +1221,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Use local car handles 1..Host::CarSlots and streamed actor handles 1001 + player ID
   for SCM queries. 046C addresses the driver and 0431/0432 use passenger
   zero-based indices up to the model-specific passenger capacity. The
-  offline and online SCM hosts share Vehicle::capacity for all 212
+  shared PC, Vita and 3DS host implements 07D5 with world-space force
+  and lever arm about the centre of mass. It converts 50 Hz increments
+  to per-second velocity and uses handling mass and turn mass. Parked
+  cars wake up, while a remote driver retains control. The Linux rules
+  test reads the resulting vector through 06A2 and checks torque.
+  The offline and online SCM hosts share Vehicle::capacity for all 212
   stock models. 01EA returns passenger capacity and 01E9 counts
   occupied passenger slots. Aim plus
   interact cycles through available seats while seated. Task 0676 can
-  request a local seat change. A new 200 or 211 carries the seat to the
+  request a local seat change. Cuffs, loss of control and passenger shop
+  menus prevent manual changes. Changing seats clears queued fire and
+  lets the next aim update through immediately. A new 200 or 211 carries the seat to the
   server. Vehicle meshes supply front and rear seat anchors where present.
   RPC 148/149 and the trailer ID in packet 200 feed the SCM host links
   behind 0893, 07AB and 07AC. Preserve offline car links across sessions.
@@ -1138,7 +1244,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Camera distance grows with the length of the combination.
   Cars displaced by impacts coast locally at 60 Hz. Packet 209 sends
   the right and forward axes, position, velocity, turn rate and health
-  at the negotiated interval plus a final stop. Packets 209 and 210
+  at the negotiated interval. Update the local damage snapshot on every
+  step, including throttled frames. Send a stop immediately and repeat
+  it twice at the negotiated interval while the same car remains at rest.
+  A switch from driver to passenger preserves coasting until a new driver
+  takes over or the server corrects the car. Packets 209 and 210
   encode angular velocity in world axes per simulation tick. Convert
   between the road solver or specialized vehicle rates and world axes.
   Integrate rotation about that vector between updates. The server
@@ -1549,7 +1659,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   on surviving knockdown hits before issuing the fight or flee order.
   Street NPCs and foot patrols finish the fall, wait for the requested
   ground interval, then get up. A negative interval holds the pose until
-  cancellation. A separate offline FightA_G checks the target handle,
+  cancellation. Player handle 1 shares the fall and recovery controller
+  with online melee. 062E reports 05BB until the get-up clip finishes.
+  Clearing tasks releases an indefinite hold. A separate offline FightA_G
+  checks the target handle,
   forward reach, height and line of sight again at tick 21. A surviving
   floor hit plays FLOOR_hit or FLOOR_hit_f and extends recovery. SA:MP
   keeps its own hit reporting and does not run the offline fall task.
@@ -2048,8 +2161,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   effects through Session::shotEffect without sending damage back.
   The mixer uses GENRL bank 27 for ped, car, wood, dirt, water, metal and
   wall impacts. The primary pellet requests one voice even with particles
-  disabled. Camera and gun arm share a 12-tick smooth recoil curve with
-  a reduced peak when crouching. The barrel lifts and elbow retracts
+  disabled. Camera and gun arm share a weapon-specific 4–16 tick recoil
+  curve with a reduced peak when crouching. Sniper shots also request
+  a decaying 200 ms camera shake that preserves stronger shakes. The barrel lifts and elbow retracts
   while gaze stays on target. Drive-by clips use the same barrel lift.
   The camera and wrist offsets never feed AimSync or the shot ray.
   Weapon strengths are local tuning values. SCM 0003 uses
@@ -2890,7 +3004,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   the ambient quota. Distant idle walkers can retire out of sight. Wanted
   officers use their own quota and still share the physical pool.
 - SCM 051A–051D read one immediate damage source per victim. The VM uses
-  separate keys for 12 cars, 16 script peds and the player (60 bytes for
+  separate keys for 12 cars, 16 script peds and the player on ARM9 (60 bytes for
   both arrays including the empty key). An additional byte per car stores
   the driver at collision time for 051C. This allows 051D to match the
   vehicle even after the driver leaves. An untracked player vehicle still
@@ -2905,6 +3019,12 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   references to it. 0547 checks recorded pedestrian contacts and then a
   standing or prone capsule against the oriented vehicle body, with 1 cm
   tolerance. The test includes the full segment between capsule endpoints.
+  On PC, Vita and 3DS, 16-bit source entries also hold SA:MP player
+  handles 1001–2000 without allocating victim slots for the roster.
+  Accepted incoming damage supplies the local player's weapon and source
+  for 031D and 051A. RPC 138 invalidates references to the departing
+  shooter on players and vehicles. Online play saves and restores the
+  offline damage history. ARM9 keeps byte-sized source entries.
 - `contact_log.h` collects resolved vehicle, pedestrian and script prop
   contacts in a 128-byte bit matrix indexed by physical pool slot. The
   player has slot zero. Each body has a mask for all 16 prop handles.

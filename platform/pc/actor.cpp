@@ -8,6 +8,7 @@
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/climb.h"
 #include "platform/pc/weapons.h"
+#include "platform/pc/drive_aim.h"
 #include "platform/pc/weapon_pose.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/scm.h"
@@ -19,6 +20,7 @@ extern "C" {
 #include "game/anim.h"
 #include "game/shoulders.h"
 #include "platform/pc/pedestrians.h"
+#include "platform/pc/gait.h"
 #include "game/animstore.h"
 #include "game/collision.h"
 #include "game/timecycle.h"
@@ -492,6 +494,9 @@ static const char* const pedNames[]={"IDLE_stance","WALK_player","run_player","s
                              "CLIMB_Jump","CLIMB_Jump_B","CLIMB_Stand_Finish",
                              "FALL_fall","FALL_land","FALL_collapse","KO_skid_back","getup","CAR_rollout_LHS","CAR_rollout_RHS","getup_front"};
 static animstore::Clip* stops[2];
+static animstore::Clip* rightLaunch;
+static float nativeRate=1;
+static bool nativePaused;
 static const char* const stopNames[]={"RUN_STOP","RUN_STOPR"};
 static unsigned gaitId;
 unsigned pc_ped::activeGaitId() { return gaitId; }
@@ -503,7 +508,7 @@ static const char* const actionNames[]={
         "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw",
         "KILL_Knife_Player","KILL_Knife_Ped_Damage","KILL_Knife_Ped_Die","Jetpack_Idle",
         "FightA_G","FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
-        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land","CAR_jackedLHS"
+        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land","CAR_jackedLHS","KO_skid_front"
 	};
 static const char* activePedName;
 static float cycleSpeed(anim::Clip clip,int duration);
@@ -525,6 +530,7 @@ extern "C" int pc_actor_step() {
 			clips[i]=animstore::acquire(block,pedNames[i]);
 			if (!clips[i]) { fprintf(stderr,"Missing clip %s\n",pedNames[i]); return -1; }
 		}
+        rightLaunch=animstore::acquire(block,"JUMP_launch_R");
         for (int i=0;i<2;i++) stops[i]=animstore::acquire(block,stopNames[i]);
         for (int i=PC_DUCK_FWD;i<=PC_GUN_RIGHT;i++) {
             auto clip=animstore::entry(clips[i]);
@@ -655,8 +661,23 @@ bool pc_weapons::rollDelta(int motion,int frame,float& side,float& forward) {
 static anim::Player alternatePose;
 static int alternateSlot=-1, alternateMovement=-1;
 static pc_ped::Motion alternateMotion;
+float pc_ped::nativeAnimation(int op,const char* name,float value) {
+    if (!pc_actor_query(0x0611,name)) return 0;
+    switch (op) {
+    case 0x0393: nativeRate=fminf(16,fmaxf(0,value)); break;
+    case 0x0612: nativePaused=value==0; break;
+    case 0x0614:
+        anim::setTime(playback,int(fminf(1,fmaxf(0,value))*playback.duration));
+        ticks=0;
+        if (alternateSlot>=0) anim::setTime(alternatePose,lroundf(pc_actor_phase()*alternatePose.duration));
+        break;
+    default: return pc_actor_query(op,name);
+    }
+    return 0;
+}
+
 static bool isGait(int motion) {
-    return (motion>=PC_WALK && motion<=PC_SPRINT) || (motion>=PC_DUCK_FWD && motion<=PC_GUN_RIGHT);
+    return motion==PC_SNEAK || (motion>=PC_WALK && motion<=PC_SPRINT) || (motion>=PC_DUCK_FWD && motion<=PC_GUN_RIGHT);
 }
 extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     if (unsigned(movement)>=PC_MOTION_COUNT) return 0;
@@ -671,7 +692,7 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     if (movement>=PC_FIGHT && movement<=PC_PUNCH3)
         clip=pc_fight::clip(pc_fight::active(),movement==PC_FIGHT ? 3 : movement-PC_PUNCH1);
     const char* name=movement<PC_TREAD ? pedNames[movement] : nullptr;
-    if (movement==PC_STOMP || movement==PC_JACKED) name=actionNames[movement-PC_OPEN_L];
+    if (movement==PC_STOMP || movement==PC_JACKED || movement==PC_FALL_BACK) name=actionNames[movement-PC_OPEN_L];
     if (movement>=PC_FIGHT && movement<=PC_KNIFE_DOWN) {
         name=actionNames[movement-PC_OPEN_L];
         if (movement<=PC_PUNCH3) {
@@ -681,6 +702,21 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
         }
     }
     unsigned nextId=0;
+    // CTaskSimpleJump::StartLaunchAnim chooses the takeoff foot once.
+    if (movement==PC_LAUNCH) {
+        bool right=current==PC_LAUNCH && gaitId==1198;
+        if (current>=PC_WALK && current<=PC_SPRINT && blendTime<.7f*blendDuration) {
+            float phase=pc_actor_phase()+.367f;
+            if (phase>1.f) phase-=1.f;
+            right=phase>=.5f;
+        }
+        nextId=1197;
+        if (right && rightLaunch) {
+            nextId=1198;
+            name="JUMP_launch_R";
+            clip=animstore::entry(rightLaunch);
+        }
+    }
     int stop=-1;
     if (movement<=PC_SPRINT) {
         static constexpr unsigned playerIds[]={1189,1266,1231,1246};
@@ -712,7 +748,7 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     static float stride=0;
     const bool gait=isGait(movement);
     if (movement!=current || playback.clip.data!=clip.data) {
-        const float phase=gait && isGait(current) ? pc_actor_phase() : 0;
+        const float phase=gait && isGait(current) ? pc_ped::stridePhase(playback,ticks) : 0;
 		previous=playback;
 		blendTime=current<0 || current>=PC_SEATED || movement>=PC_SEATED ? 0.f : Transition;
 		if (current==PC_IDLE && (movement==PC_RUN || movement==PC_SPRINT)) blendTime=.05f;
@@ -734,17 +770,18 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
         // Ordinary PED cycles run at their authored rate, even online.
         if (gaitId==1234 || gaitId==1235) playback.loop=false;
         stride=movement>=PC_DUCK_FWD && movement<=PC_GUN_RIGHT ? pc_ped::strideRate(playback) : 0;
-        if (phase>0) anim::setTime(playback,int(phase*playback.duration));
-		current=movement;
-		ticks=0;
+        ticks=pc_ped::resumeStride(playback,phase);
+        current=movement;
+        nativePaused=false;
+        nativeRate=1;
 	}
 	// Keep the mouth above the surface as the body rotates into a stroke.
 	const float target=movement==PC_CRAWL || movement==PC_BREAST ? .22f : 0.f;
 	swimLift+=(target-swimLift)*fminf(1.f,seconds*16.f);
 	const float maxRate=movement==PC_DUCK_FWD || movement==PC_DUCK_BACK ? 1.f : 1.6f;
-    ticks+=60*seconds*(gait && stride>0 ? fminf(maxRate,player::g.speed*stride) : 1.f);
+    if (!nativePaused) ticks+=60*seconds*nativeRate*(gait && stride>0 ? fminf(maxRate,player::g.speed*stride) : 1.f);
     const int start=playback.time;
-    anim::advance(playback,int(ticks));
+    if (ticks>=1) anim::advance(playback,int(ticks));
 	if (blendTime>0) {
 		anim::advance(previous,int(ticks));
 		blendTime=fmaxf(0,blendTime-seconds);
@@ -759,9 +796,10 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
                 alternatePose.extractRoot=true;
                 anim::setTime(alternatePose,playback.time);
             } else slot=-1;
-        } else if (slot!=alternateSlot || movement!=alternateMovement)
+        } else if (slot!=alternateSlot || movement!=alternateMovement) {
             pc_ped::animate(slot,m,alternatePose,true);
-        else anim::advance(alternatePose,int(ticks));
+            anim::setTime(alternatePose,lroundf(pc_actor_phase()*alternatePose.duration));
+        } else if (ticks>=1) anim::advance(alternatePose,int(ticks));
         alternateMotion=m;
     }
     alternateSlot=slot;
@@ -1085,12 +1123,6 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
         }
     }
 }
-static float driveYaw() {
-    const auto& c=pc_car::current();
-    unsigned seat=mp_playing() ? mp_game::seat() : c.doorSeat;
-    return remainderf(-pc_weapons::shotYaw()-c.heading-pc_car::modelFor(c.type).seatYaw(seat)*.01745329252f,6.2831853f);
-}
-
 // The drive-by clip already turns the torso. Correct only the gun arm
 // from its authored barrel direction to the actual firing ray.
 static void aimSeat(const anim::Skeleton& rig,s32* world,float pitch,float yaw,float weight) {
@@ -1237,8 +1269,11 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
                     seated.weapons.selected=player::g.weaponType;
                     seated.aiming=pc_weapons::aiming();
                     seated.aimBlend=pc_weapons::aimBlend();
-                    seated.aimPitch=pc_weapons::shotPitch();
-                    seated.seatYaw=driveYaw();
+                    const auto aim=pc_weapons::localDriveAim();
+                    seated.aimPitch=aim.pitch;
+                    seated.seatYaw=aim.yaw;
+                    seated.shotAge=pc_weapons::shotAge();
+                    seated.reloadAge=pc_weapons::driveReloadAge();
                     seated.driveRight=(mp_game::seat()&1)!=0;
                 }
                 pc_ped::render(slot,seated,door,light);
@@ -1280,10 +1315,12 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
         const float weight=pc_weapons::aimBlend()*(1-pc_weapons::reloadWeight(weapon,-1,true));
         const float kick=pc_weapons::recoil(weapon,pc_weapons::shotAge(),player::isCrouching());
         const unsigned seat=mp_playing() ? mp_game::seat() : pc_car::current().doorSeat;
-        if (current==PC_SEATED && pc_weapons::driveClipReady(driveYaw(),seat&1))
-            aimSeat(skeleton,world,pc_weapons::shotPitch()-3.f*kick,driveYaw(),weight);
-        else aimArms(skeleton,world,weapon,pc_weapons::shotPitch(),kick,
-                current!=PC_SEATED && pc_weapons::twin(weapon),weight,current==PC_SEATED ? driveYaw() : 0.f);
+        const auto aim=current==PC_SEATED ? pc_weapons::localDriveAim() :
+            pc_weapons::DriveAim{0,pc_weapons::shotPitch()};
+        if (current==PC_SEATED && pc_weapons::driveClipReady(aim.yaw,seat&1))
+            aimSeat(skeleton,world,aim.pitch-3.f*kick,aim.yaw,weight);
+        else aimArms(skeleton,world,weapon,aim.pitch,kick,
+                current!=PC_SEATED && pc_weapons::twin(weapon),weight,aim.yaw);
     }
     anim::shoulderBoneRotation(world,shoulders);
     bulletReaction(nullptr,skeleton,world);
@@ -1314,6 +1351,8 @@ extern "C" void pc_actor_close() {
         clip=nullptr;
     }
 	for (auto& c:clips) { if (c) animstore::release(c); c=nullptr; }
+    if (rightLaunch) animstore::release(rightLaunch);
+    rightLaunch=nullptr;
     for (auto& c:stops) { if (c) animstore::release(c); c=nullptr; }
 	for (auto& p:parts) {
 #ifdef __3DS__

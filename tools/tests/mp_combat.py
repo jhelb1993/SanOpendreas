@@ -11,7 +11,7 @@ import time
 from mp_trajectory import run_pair
 
 
-def trial(server, root, jitter, loss):
+def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=None):
     port = 18321
     qawno = server / 'qawno'
     (root/'components').symlink_to(server/'components', target_is_directory=True)
@@ -22,7 +22,8 @@ def trial(server, root, jitter, loss):
         'pawn': {'main_scripts': ['combat 1'], 'side_scripts': []},
         'rcon': {'enable': False},
     }))
-    subprocess.run([qawno/'pawncc', Path('tools/tests/mp_combat.pwn').resolve(),
+    fixture = {None: 'mp_vehicle.pwn', 4: 'mp_visibility.pwn'}.get(weapon, 'mp_combat.pwn')
+    subprocess.run([qawno/'pawncc', (Path('tools/tests')/fixture).resolve(),
                     f'-i{qawno}/include', '-ocombat.amx'], cwd=root/'gamemodes',
                    env=dict(os.environ, LD_LIBRARY_PATH=str(qawno)), check=True)
     with (root/'server.log').open('w') as output, subprocess.Popen(
@@ -30,7 +31,8 @@ def trial(server, root, jitter, loss):
         try:
             time.sleep(1)
             assert proc.poll() is None
-            logs, received, dropped = run_pair(port, jitter, 22, packet_loss=loss)
+            profile = dict(delays=(.100, .150, .125, .200)) if high_latency else {}
+            logs, received, dropped = run_pair(port, jitter, weapon, packet_loss=loss, seat_test=seat_test, **profile)
         finally:
             proc.terminate()
             try:
@@ -42,15 +44,86 @@ def trial(server, root, jitter, loss):
         for line in log.splitlines():
             if line.startswith('Combat '):
                 print(line)
+    if seat_test == 'bike':
+        assert bool(dropped) == loss
+        assert all('Bike rollout OK' in log for log in logs)
+        assert 'STATE 0 3 -> 1' in server_log and 'STATE 1 2 -> 1' in server_log, server_log[-1100:]
+        print(f'Bike driver and passenger falls OK, jitter {jitter}, dropped {dropped}/{received}')
+        return
+    if seat_test:
+        marker = 'driver 0 verified' if seat_test == 'race' else 'done=1'
+        assert all(marker in log for log in logs)
+        assert server_log.count('STATE 1 1 -> 2') == int(seat_test == 'jack'), server_log[-1400:]
+        print(f'Vehicle {seat_test} OK, jitter {jitter}')
+        return
+    if weapon is None:
+        outcomes = []
+        for log in logs:
+            result = re.search(r'Impact (?:driver|observer) ([-.0-9]+) ([-.0-9]+) ([-.0-9]+) hp (\d+)', log)
+            assert result, log[-900:]
+            outcomes.append(tuple(map(float, result.groups())))
+        a, b = outcomes
+        error = sum((a[i]-b[i])**2 for i in range(3))**.5
+        assert a[3] == b[3] and error < .05, outcomes
+        for vehicle, seat in ((1, 0), (3, 1)):
+            speeds = re.findall(
+                rf'LOOSE 1 {vehicle} .*? seat={seat} velocity=([-.0-9]+),([-.0-9]+)',
+                server_log)
+            assert any(float(x) or float(y) for x, y in speeds), speeds
+            assert len(speeds) >= 3 and all(
+                float(x) == float(y) == 0 for x, y in speeds[-3:]), speeds
+        assert bool(dropped) == loss
+        print(f'Parked car HP {a[3]:.0f}, stop error {error:.3f} m, dropped {dropped}/{received}')
+        return
+    if weapon == 4:
+        assert all("Paired team knife" in log for log in logs)
+        print("Knife interruption, retry and terminal contact OK")
+        return
+    if weapon == 0:
+        reports = re.findall(r'(GIVE|TAKE) 1 -> 0 weapon 0 part 3 amount 5.2', server_log)
+        assert reports.count('GIVE') == reports.count('TAKE') == 3, server_log[-900:]
+        print('Melee contact and recovery OK')
+        return
     reports = re.findall(r'(GIVE|TAKE) 1 -> 0 weapon 22 part [3-9] amount 8\.25', server_log)
     assert reports.count('GIVE') == 4, server_log[-900:]
-    assert (1 if loss else 4) <= reports.count('TAKE') <= 4, server_log[-900:]
+    phases = re.findall(r'Combat hit phase (\d+)', '\n'.join(logs))
+    assert sorted(phases) == ['1', '2', '4', '8'], phases
+    given, taken = (re.findall(rf'{event} 1 -> 0 weapon 22 part ([3-9]) amount 8\.25', server_log)
+                    for event in ('GIVE', 'TAKE'))
+    head, crouch = phases.index('1'), phases.index('2')
+    assert given[head] == '9', (phases, given)
+    assert (1 if loss else 4) <= len(taken) <= 4, server_log[-900:]
+    # A lost BulletSync leaves no sequence index on the receiving side.
+    if len(taken) == 4:
+        assert taken[head] == '9' and given[crouch] == taken[crouch], (phases, given, taken)
+        print(f'Combat head and crouch agree on parts {taken[head]} and {taken[crouch]}')
     assert server_log.count('EXIT 1 car ') == 1, server_log[-900:]
     assert bool(dropped) == loss
-    print(f'Cover and movement OK, jitter {jitter}, dropped {dropped}/{received}, reports {reports}')
+    print(f'Cover and movement OK, jitter {jitter}, high latency {high_latency}, dropped {dropped}/{received}, reports {reports}')
 
 
 if __name__ == '__main__':
+    if '--bike' in sys.argv:
+        for jitter, loss in ((False, False), (True, False), (True, True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                trial(Path(sys.argv[1]).resolve(), Path(tmp), jitter, loss, None, seat_test='bike')
+        sys.exit(0)
+    if '--seats' in sys.argv:
+        for seat_test in ('race', 'jack', 'resist'):
+            with tempfile.TemporaryDirectory() as tmp:
+                trial(Path(sys.argv[1]).resolve(), Path(tmp), True, False, None, seat_test=seat_test)
+        sys.exit(0)
+    if '--collision' in sys.argv:
+        for impaired in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                trial(Path(sys.argv[1]).resolve(), Path(tmp), impaired, impaired, None)
+        sys.exit(0)
+    with tempfile.TemporaryDirectory() as tmp:
+        trial(Path(sys.argv[1]).resolve(), Path(tmp), False, False, 0)
+    with tempfile.TemporaryDirectory() as tmp:
+        trial(Path(sys.argv[1]).resolve(), Path(tmp), False, False, 4)
     for jitter, loss in ((False, False), (True, False), (True, True)):
         with tempfile.TemporaryDirectory() as tmp:
             trial(Path(sys.argv[1]).resolve(), Path(tmp), jitter, loss)
+    with tempfile.TemporaryDirectory() as tmp:
+        trial(Path(sys.argv[1]).resolve(), Path(tmp), True, True, high_latency=True)

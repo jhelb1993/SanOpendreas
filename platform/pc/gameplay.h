@@ -24,7 +24,7 @@ enum pc_motion { PC_IDLE, PC_WALK, PC_RUN, PC_SPRINT, PC_JUMP, PC_LAUNCH, PC_LAN
                  PC_HURT, PC_DOWN, PC_KNIFE_IDLE, PC_KNIFE1, PC_KNIFE2, PC_KNIFE3,
                  PC_WINDUP, PC_THROW, PC_STEALTH, PC_STABBED, PC_KNIFE_DOWN, PC_JETPACK,
                  PC_STOMP, PC_SKYDIVE, PC_DIVE_ACCEL, PC_DIVE_LEFT, PC_DIVE_RIGHT, PC_PARA_OPEN, PC_PARA_FLOAT,
-                 PC_PARA_BRAKE, PC_PARA_LEFT, PC_PARA_RIGHT, PC_PARA_LAND, PC_JACKED, PC_MOTION_COUNT };
+                 PC_PARA_BRAKE, PC_PARA_LEFT, PC_PARA_RIGHT, PC_PARA_LAND, PC_JACKED, PC_FALL_BACK, PC_MOTION_COUNT };
 int pc_actor_motion(void);
 float pc_actor_phase(void);
 float pc_actor_query(int op,const char* name);

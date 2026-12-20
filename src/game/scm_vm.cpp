@@ -12586,6 +12586,31 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	}
 
+#ifndef ARM9
+	case 0x0B61: // SAMP_IS_MY_PLAYER_SPAWNED
+		updateCompareFlag(t,m_host && m_host->networkUI(op,0)>0);
+		return 0;
+	case 0x0BD0: // SAMP_SEND_REQUEST_SPAWN
+		if (m_host) m_host->networkUI(op,0);
+		return 0;
+	case 0x0B47: // SAMP_CLOSE_ACTIVE_DIALOG_WITH_BUTTON
+	case 0x0B49: // SAMP_SELECT_ACTIVE_DIALOG_LIST_ITEM
+	case 0x0B4C: // SAMP_IS_DIALOG_ACTIVE
+		collectParams(t,1);
+		if (t.faulted) return 2;
+		updateCompareFlag(t,m_host && m_host->networkUI(op,m_params[0].i)>=0);
+		return 0;
+	case 0x0B48: // SAMP_GET_ACTIVE_DIALOG_SELECTED_LIST_ITEM
+	case 0x0B4D: // SAMP_GET_DIALOG_STYLE
+	case 0x0B4E: // SAMP_GET_DIALOG_ID
+	case 0x0B54: { // SAMP_GET_DIALOG_LIST_ITEMS_COUNT
+		const int result=m_host ? m_host->networkUI(op,0) : -1;
+		storeGlobalOrLocalInt(result);
+		updateCompareFlag(t,result>=0);
+		return 0;
+	}
+#endif
+
 	default: {
 		// Complete GTA SA stock opcode parameter-metadata table (0x0000..0x0A4E):
 		// safely consumes exact typed arguments + outputs + varargs without IP desync.

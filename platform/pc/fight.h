@@ -45,6 +45,20 @@ inline int next(int group,unsigned mask,int current) {
     for (int i=current+1;i<int(styles[group].count);i++) if (mask&(1u<<i)) return i;
     return -1;
 }
+// CTaskComplexFallAndGetUp. Face down uses getup_front.
+bool fall(bool faceDown,int ms);
+bool recovering();
+void cancelFall();
+void interruptKnife();
+inline bool knocksDown(unsigned animation) {
+    for (int group=0;group<6;group++) {
+        const unsigned step=animation-styles[group].first;
+        if (step>=styles[group].count) continue;
+        const auto hit=move(group,step).hitType;
+        return hit==1 || hit==2;
+    }
+    return false;
+}
 int active();
 anim::Clip clip(int group,int step);
 int duration(int group,int step);

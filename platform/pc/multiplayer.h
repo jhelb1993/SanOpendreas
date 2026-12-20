@@ -34,6 +34,7 @@ bool showZones();
 bool weaponsAllowed();
 const char* serverInfo(bool name,int& port);
 void clickTextDraw(unsigned id);
+int networkUI(unsigned op,int arg);
 void networkChat(const char* line);
 void setNetworkAction(unsigned action);
 int networkAction(unsigned id);

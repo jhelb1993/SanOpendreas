@@ -344,10 +344,10 @@ void stepDamage() {
 
 // CBike::DamageKnockOffRider. Solver impulses are in kg m/s, while
 // damage intensity uses a 50 Hz velocity. Defer dismount until both
-// contact impulses have been applied. Only the local driver owns exits.
-static void riderHit(Car& c,Vec normal,float deltaSpeed) {
+// contact impulses have been applied. Each client owns its local rider.
+static void riderHit(Car& c,Vec normal,float deltaSpeed,bool passenger=false) {
     const bool local=c.occupied && c.stage==Stage::Free && &c==&current();
-    if (mp_playing() && (!local || mp_game::passenger())) return;
+    if (mp_playing() && (!local || mp_game::passenger()!=passenger)) return;
     const Frame frame(c);
     const float up=normal.dot(frame.up);
     const bool sanchez=modelFor(c.type).ide.id==468;
@@ -369,6 +369,13 @@ static void riderHit(Car& c,Vec normal,float deltaSpeed) {
     const float weight=forward*(longitudinal>0 ? 1-.6f*skill : 1.f)+other;
     if (local && !pc_scm::rules().stayOnBike && deltaSpeed*12.f*(1-.5f*skill)*weight>75.f)
         c.knockOffSpeed=fmaxf(magnitude(c),fminf(12,deltaSpeed*.5f));
+}
+
+void passengerImpact(Car& c,const float* delta) {
+    const Vec change{delta[0],delta[1],delta[2]};
+    const float speed=change.length();
+    if (speed>1 && speed<150 && modelFor(c.type).bike())
+        riderHit(c,change*(1.f/speed),speed,true);
 }
 
 // CAutomobile::VehicleDamage. Convert the solver impulse to the game's
@@ -1661,21 +1668,25 @@ bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
 
 bool releaseRider(Car& car) {
     const float speed=car.knockOffSpeed;
-    car.knockOffSpeed=0;
+    car.knockOffSpeed=car.riderDelay=0;
     if (!speed || !car.occupied || car.stage!=Stage::Free) return false;
+    const unsigned seat=mp_playing() ? mp_game::seat() : 0;
     int side=car.roll<0 ? -1 : 1;
+    if (seat) side=-side;
     Landing at{};
-    if (!clearDoor(car,side,at)) {
+    if (!clearDoor(car,side,at,seat)) {
         side=-side;
-        if (!clearDoor(car,side,at)) at={car.x,car.y,car.groundZ};
+        if (!clearDoor(car,side,at,seat)) at={car.x,car.y,mp_playing() ? car.z-modelFor(car.type).rideHeight : car.groundZ};
     }
     if (mp_playing()) {
-        mp_game::drive(vx(car),vy(car),0,0);
+        if (!seat) mp_game::drive(vx(car),vy(car),0,0);
         mp_game::leaveCar();
     }
     car.occupied=false;
-    car.coast=70;
-    car.rollRate=side*2.f;
+    if (!seat) {
+        car.coast=70;
+        car.rollRate=side*2.f;
+    }
     pc_actor_tick(side<0 ? PC_ROLLOUT_L : PC_ROLLOUT_R,0);
     pc_walk_rollout(at.x,at.y,at.z,speed,0,44);
     pc_scm::sampleStunt(false);
@@ -1728,7 +1739,7 @@ bool leave(bool immediate,bool manual=false) {
         (!aircraft.specialized() || aircraft.bike()) &&
         (aircraft.bike() ? speed2>=175.f : speed2>=250.f && speed2<=1250.f)) {
         const int seat=mp_playing() ? mp_game::seat() : c.doorSeat;
-        if (aircraft.bike() && !seat && mp_playing() && mp_game::passengerCount(selected+1)) return false;
+        if (aircraft.bike() && !seat && mp_playing() && mp_game::occupant(selected+1,0)) return false;
         const int preferred=aircraft.doorSide(seat);
         for (int side:{preferred,-preferred}) {
             if (side!=preferred && seat && aircraft.bus()) break;
@@ -2203,7 +2214,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     if (!current().occupied || current().stage!=Stage::Free || current().doorSeat)
         pc_scm::sampleStunt(false);
     if (mp_playing()) {
-        if (current().stage==Stage::Free && input->interact && !mp_typing() && !player::isDown() && !player::inAir() && !player::isClimbing()) {
+        if (current().stage==Stage::Free && !current().knockOffSpeed && input->interact && !mp_typing() && !player::isDown() && !player::inAir() && !player::isClimbing()) {
             if (current().occupied) {
                 if (input->aim) mp_game::switchSeat();
                 else if (leave(false,true)) {
@@ -2263,7 +2274,13 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         if (!c.occupied) { pc_walk_move(view,input,turn,look,dt); return; }
         col::update(c.x,c.y,c.z);
         bool passenger=mp_game::passenger();
-        if (passenger || mp_typing()) held=0;
+        if (passenger || mp_typing() || c.knockOffSpeed) held=0;
+        if (c.riderDelay>0) c.riderDelay-=dt;
+        if (c.knockOffSpeed && c.riderDelay<=0 && releaseRider(c)) {
+            accumulator=0;
+            pc_walk_camera(view,turn,look,dt);
+            return;
+        }
         int steps=0;
         accumulator+=dt;
         while (accumulator>=Step) {
@@ -2271,7 +2288,14 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             if (!passenger && !col::nearPending()) {
                 if (modelFor(c.type).specialized()) specialStep(c,held);
                 else drive(held);
-                if (c.knockOffSpeed && releaseRider(c)) {
+                // RPC 154 can overtake unreliable driver sync. Keep sending
+                // the damaged bike at the normal rate for a short handoff.
+                if (c.knockOffSpeed && c.riderDelay<=0 && mp_game::occupant(selected+1,0)) {
+                    const unsigned interval=mp_game::radarSession().sendInterval(true);
+                    c.riderDelay=fminf(.25f,fmaxf(.15f,3.f*(interval*.001f+Step)));
+                    held=0;
+                }
+                if (c.knockOffSpeed && c.riderDelay<=0 && releaseRider(c)) {
                     accumulator=0;
                     pc_walk_camera(view,turn,look,dt);
                     return;

@@ -2,6 +2,8 @@
 #include "src/multiplayer/codepage.h"
 #include "src/multiplayer/session.h"
 #include "src/multiplayer/hit.h"
+#include "platform/pc/drive_aim.h"
+#include "src/multiplayer/vehicle_follow.h"
 #include "src/multiplayer/rcon.h"
 #include "platform/pc/server_browser.h"
 #include "build/mp/protocol.h"
@@ -461,6 +463,97 @@ static void recoveryChecks() {
     assert(g.phase==Phase::Opening && !g.retries && !g.world.wanted && g.dialog.id<0);
     g.leave();
     puts("Restart, clock sync, unhandled IDs, retry limits, cancellation and server change OK");
+#endif
+}
+static void spawnFlowChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    auto send=shortRpc(g);
+    g.phase=Phase::LoadingClass;
+    g.classes=2;
+    uint8_t info[22]={4,23};
+    float pos[]={2497,-1664,13,90};
+    memcpy(info+6,pos,sizeof pos);
+    send(68,info,sizeof info);
+    const uint8_t deny[4]={},yes[4]={1},force[4]={2},bad[4]={1,1};
+    send(128,deny,1);
+    assert(g.phase==Phase::ClassDenied && io.opened);
+    g.accept();
+    assert(g.phase==Phase::LoadingClass);
+    send(128,deny,1);
+    g.select(-1);
+    assert(g.index==1 && g.phase==Phase::LoadingClass);
+    send(128,deny,1);
+    send(129,yes,4);
+    assert(g.phase==Phase::ClassDenied);
+    send(129,force,4);
+    assert(g.phase==Phase::Playing && g.spawn.skin==23 && g.team==4 && g.spawn.x==2497);
+    g.phase=Phase::Selecting;
+    g.accept();
+    send(129,bad,4);
+    assert(g.phase==Phase::Spawning);
+    send(129,deny,4);
+    assert(g.phase==Phase::Selecting);
+    g.accept();
+    send(124,yes,4);
+    send(129,yes,4);
+    assert(g.spectating && g.phase==Phase::Selecting);
+    g.select(-1);
+    assert(g.phase==Phase::Selecting && g.index==1);
+    send(129,force,4);
+    assert(!g.spectating && g.phase==Phase::Playing);
+    g.leave();
+    for (auto phase : {Phase::LoadingClass,Phase::Spawning}) {
+        g.join({},0);
+        g.phase=phase;
+        g.dialog.id=70;
+        g.update(8000);
+        send(15,yes,1);
+        g.update(15000);
+        assert(g.phase==phase);
+        // A pending dialog never masks a silent connection.
+        g.update(19000);
+        assert(g.phase==Phase::Failed && !io.opened);
+        g.leave();
+    }
+    puts("Class rejection, manual retry, server spawn, spectator takeover and login timeouts OK");
+#endif
+}
+static void dialogChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    g.phase=Phase::Selecting;
+    auto& d=g.dialog;
+    d.id=90; d.style=5; d.rows=3;
+    strcpy(d.body,"Name\tJob\nOne\tTaxi\nTwo\tMedic\nThree\tPolice");
+    g.navigate(-1);
+    assert(d.row==2);
+    uint8_t label[67]={7};
+    label[34]=1;
+    uint8_t select[5]={128};
+    assert(g.interfaceRpc(83,select,sizeof select));
+    assert(g.interfaceRpc(134,label,sizeof label));
+    assert(d.row==2 && g.focus>=0 && g.labels[g.focus].id==7);
+    const auto initial=io.sends;
+    g.respond(true,"");
+    assert(d.id<0 && io.sends==initial+1);
+    g.respond(true,"");
+    assert(io.sends==initial+2);
+    d.id=91; d.style=3;
+    const auto revision=g.dialogRevision;
+    uint8_t truncated[]={3,0,1,20,0,0},hide[]={255,255};
+    assert(g.interfaceRpc(61,truncated,sizeof truncated));
+    assert(d.id==91 && g.dialogRevision==revision);
+    assert(g.interfaceRpc(61,hide,sizeof hide));
+    assert(d.id<0 && g.dialogRevision!=revision && io.sends==initial+2);
+    g.leave();
+    puts("Pre-spawn dialog, overlapping TextDraw selection and server cancellation OK");
 #endif
 }
 static void legacyMenuChecks() {
@@ -1087,6 +1180,18 @@ void combatChecks() {
     skill[14]=112; // Level 999
     g.datagram(skill,sizeof skill);
     assert(g.twinWeapon(7,28) && g.twinWeapon(7,32));
+    // Fill all packed slots on an out-of-stream player. Adjacent levels
+    // must survive writes, including the shared rifle and SMG slots.
+    for (unsigned i=0;i<11;i++) {
+        unsigned level=100*i;
+        uint8_t data[]={231,3,uint8_t(i),0,0,0,uint8_t(level),uint8_t(level>>8)};
+        send(34,data,sizeof data);
+    }
+    for (unsigned i=0;i<10;i++) assert(g.weaponSkill(999,22+i)==100*i);
+    assert(g.weaponSkill(999,32)==600 && g.weaponSkill(999,33)==1000 && g.weaponSkill(999,34)==1000);
+    uint8_t quit[]={231,3,0};
+    send(138,quit,sizeof quit);
+    assert(g.weaponSkill(999,22)==999 && g.weaponSkill(999,34)==999 && g.weaponSkill(7,22)==500);
     // Server RPCs for GivePlayerWeapon, SetPlayerAmmo and ResetPlayerWeapons.
     const uint8_t give[]={0,0,50,92,20,22,228,1,96,0,0,1,16,0,0,0},ammo[]={0,0,50,52,20,145,225,129,96,144,0},reset[]={0,0,50,28,20,21,224,0};
     g.datagram(give,sizeof give);
@@ -1100,6 +1205,18 @@ void combatChecks() {
         Spawn rotated{0,0,0,heading,0,.46f,-.37f};
         float rel[]={.21f,-.73f,.4f};
         HitFrame frame(rotated);
+        // Reconstruct the barrel in world space for both van benches,
+        // ordinary seats, steep targets and a pitched, banked chassis.
+        for (float seat:{0.f,90.f,-90.f}) for (float yaw:{-2.9f,-1.57f,0.f,1.57f,2.9f})
+            for (float pitch:{-.95f,0.f,.67f}) {
+                const auto local=pc_weapons::seatAim(frame,seat,yaw,pitch);
+                float angle=local.yaw+seat*.01745329252f;
+                float dir[]={-sinf(angle)*cosf(local.pitch),cosf(angle)*cosf(local.pitch),-sinf(local.pitch)};
+                frame.world(dir);
+                assert(fabsf(dir[0]+sinf(yaw)*cosf(pitch))<.00001f);
+                assert(fabsf(dir[1]-cosf(yaw)*cosf(pitch))<.00001f);
+                assert(fabsf(dir[2]+sinf(pitch))<.00001f);
+            }
         frame.local(rel);
         frame.world(rel);
         assert(fabsf(rel[0]-.21f)<.0001f && fabsf(rel[1]+.73f)<.0001f && fabsf(rel[2]-.4f)<.0001f);
@@ -1154,11 +1271,24 @@ void combatChecks() {
     VehicleHistory cover;
     cover.record({0,5,0,0},0xfffffff5u);
     cover.record({5,5,0,0},70);
-    const auto* past=coverSample(cover.frames,cover.next,cover.count,200,when);
-    assert(past && past->centre.x==0);
-    assert(!coverSample(cover.frames,cover.next,cover.count,200,{30,true}));
-    assert(!coverSample(cover.frames,cover.next,cover.count,200,{70,false}));
-    assert(!coverSample(cover.frames,cover.next,cover.count,400,when));
+    Spawn past{};
+    assert(cover.cover(200,when,past) && past.x==0);
+    assert(!cover.cover(200,{30,true},past)); // 81 ms gap
+    assert(!cover.cover(200,{70,false},past));
+    assert(!cover.cover(400,when,past));
+    cover.clear();
+    cover.record({0,5,0,350,0,-.1f,3.1f},0xffffffe2u);
+    cover.record({4,5,0,10,0,.1f,-3.1f},30);
+    assert(cover.cover(100,{0,true},past));
+    assert(fabsf(past.x-2)<.001f && fabsf(past.angle-360)<.001f &&
+           fabsf(past.pitch)<.001f && fabsf(past.roll-3.141593f)<.001f);
+    assert(cover.cover(100,{15,true},past) && fabsf(past.x-3)<.001f);
+    cover.record({40,5,0,10},90);
+    assert(!cover.cover(100,{60,true},past)); // never bridge a teleport
+    cover.record({40,5,0,100},150);
+    assert(!cover.cover(200,{120,true},past));
+    for (unsigned k=1;k<=20;k++) cover.record({float(k),5,0,0},150+50*k);
+    assert(cover.cover(1200,{1125,true},past) && fabsf(past.x-19.5f)<.001f);
     assert(cars.local(contact,wheel,200,1,&when) && when.valid && when.stamp==0xfffffff0u);
     assert(fabsf(wheel[0]-.9f)<.001f && fabsf(wheel[1]-1.1f)<.001f && fabsf(wheel[2]+.4f)<.001f);
     assert(!cars.stationary(454));
@@ -1183,6 +1313,54 @@ void combatChecks() {
     assert(history.part(running,upright,2,300,&when)==9 && !when.valid);
     assert(!history.part(running,upright,2,600,&when) && !when.valid);
     assert(history.part(newPoint,lowHead,1,200)!=9);
+    // A stationary player ducks after a headshot, or stands up before
+    // receiving a crouched headshot at what is now chest height.
+    for (unsigned mode:{1u,2u}) {
+        const Spawn root{2,0,0,0};
+        for (bool ducked:{false,true}) {
+            history.clear();
+            auto first=ducked ? low : pose;
+            auto second=ducked ? pose : low;
+            first.stamp=100;
+            second.stamp=220;
+            const float offset[]={0,-.135f,ducked ? .14f : .6f};
+            const float hit[]={2,-.135f,offset[2]};
+            history.record(root,first);
+            history.record(root,second);
+            assert(history.part(hit,offset,mode,300,&when)==9 && when.valid && when.stamp==100);
+            // Only the original timestamp puts this car in the shot path.
+            cover.clear();
+            cover.record({0,0,0,0},100);
+            cover.record({5,0,0,0},220);
+            assert(cover.cover(300,when,past) && past.x==0);
+            first.stamp=280;
+            history.record(root,first);
+            assert(history.part(hit,offset,mode,300,&when)==9 && !when.valid);
+            assert(!cover.cover(300,when,past));
+            assert(!history.part(hit,offset,mode,700,&when) && !when.valid);
+        }
+    }
+    // Two standing samples place the bullet on the right shin. After
+    // ducking, the same point is inside the torso. The time is ambiguous.
+    for (unsigned mode:{1u,2u}) {
+        history.clear();
+        auto standing=pose;
+        standing.set(52,0,0,-.3f);
+        standing.set(53,0,0,-.6f);
+        const Spawn root{2,0,0,0};
+        for (unsigned stamp:{100u,175u}) {
+            standing.stamp=stamp;
+            history.record(root,standing);
+        }
+        auto duck=low;
+        duck.stamp=250;
+        duck.set(2,0,0,-.4f);
+        duck.set(3,0,0,-.3f);
+        history.record(root,duck);
+        const float point[]={2,-.085f,-.35f},rel[]={0,-.085f,-.35f};
+        assert(duck.part(rel,250)==3);
+        assert(history.part(point,rel,mode,300,&when)==8 && !when.valid);
+    }
     // Fast targets cross more than two search radii between observations.
     history.clear();
     pose.stamp=0xfffffff0u;
@@ -1216,6 +1394,24 @@ void combatChecks() {
     distance=5;
     assert(pose.trace(head,ray,distance)==9);
     assert(distance==0);
+    // One millimetre on either side of the head silhouette at 250 m.
+    float edge[]={-.134f,-250,.6f};
+    distance=260;
+    assert(pose.trace(edge,ray,distance)==9 && fabsf(distance-249.9836f)<.0002f);
+    edge[0]=-.136f;
+    distance=260;
+    assert(!pose.trace(edge,ray,distance) && distance==260);
+    // Slow lateral movement during a change of stance. The midpoint
+    // head contact is at chest height in the later frame.
+    for (unsigned mode:{1u,2u}) {
+        history.clear();
+        low.stamp=100;
+        pose.stamp=150;
+        history.record({0,0,0,0},low);
+        history.record({.08f,0,0,0},pose);
+        const float point[]={.04f,-.135f,.37f},offset[]={0,-.135f,.37f};
+        assert(history.part(point,offset,mode,300,&when)==9 && when.valid && when.stamp==125);
+    }
     // A raised forearm in front of the face must win over the head.
     pose.set(22,.1f,-.4f,.6f);
     pose.set(23,0,-.4f,.6f);
@@ -2247,6 +2443,29 @@ static void seatChecks() {
     assert(!g.startBoard(9,0) && g.health==100 && socket.sends==0);
     g.spectating=false;
     assert(!g.startBoard(9,1));
+    r.car=0;
+    r.door={9,0,0,false,false};
+    assert(!g.startBoard(9,0)); // Earlier approach wins even against a lower ID.
+    r.door.start=uint32_t(0)-6001;
+    assert(g.canBoard(9,0));
+    r.door={};
+    g.id=3;
+    assert(g.startBoard(9,1));
+    r.door={9,1,0,false,false};
+    assert(!g.finishBoard() && !g.riding); // Overlapping RPC 26, peer 2 wins.
+    g.id=0;
+    r.door={};
+    assert(g.startBoard(9,0));
+    r.door={9,0,0,false,false};
+    assert(g.finishBoard() && g.riding==9);
+    r.door={9,1,0,false,false};
+    assert(g.switchSeat() && g.seat==2);
+    g.exitCar();
+    r.door={};
+    r.car=9;
+    car.locked=1;
+    assert(!g.startBoard(9,0) && !g.startBoard(9,2));
+    car.locked=0;
     assert(g.startBoard(9,0) && !g.riding && g.boarding==9);
     r.seat=0;
     assert(!g.finishBoard() && !g.riding && !g.boarding);
@@ -2258,6 +2477,12 @@ static void seatChecks() {
     r.seat=1;
     assert(g.startBoard(9,0) && g.finishBoard() && g.riding==9 && !g.boarding);
     assert(g.switchSeat() && g.seat==2);
+    g.action.special=24;
+    assert(!g.switchSeat() && g.seat==2);
+    g.action.special=0;
+    g.controllable=false;
+    assert(!g.switchSeat() && g.seat==2);
+    g.controllable=true;
     assert(g.switchSeat() && g.seat==3);
     assert(g.switchSeat() && g.seat==0);
     car.model=411;
@@ -2620,6 +2845,54 @@ static void releaseChecks() {
             io.n=0; // Discard this snapshot. Later releases must still reach the wire.
         }
     }
+    // A shot queued while driving must not appear on the new seat.
+    auto& car=g.cars[0];
+    car.id=g.riding=9; car.model=560; car.hp=1000; g.carSlot[9]=1;
+    g.gear.give(28,90);
+    g.update(3000);
+    const float stopped[3]{};
+    g.drive({},stopped,1000,0,0); // Publish the changed loadout first.
+    g.aim(true,true,eye,0,0,30,false);
+    assert(g.switchSeat() && g.seat==1);
+    io.footOnly=false;
+    auto checkPassenger=[&](int flags,int weapon,int keys,int input) {
+        io.capture=true;
+        g.drive({},stopped,1000,0,input);
+        io.capture=false;
+        assert(io.n>25);
+        auto check=[&](int index,int value) {
+            int key=io.n-25+index;
+            int mask=((key-1)&1) ? (7777^0xcc) : 0;
+            assert(io.reply[key]==uint8_t(encodeByte[value]^mask));
+        };
+        check(0,211); check(3,flags); check(4,weapon); check(11,keys);
+        io.n=0;
+    };
+    checkPassenger(1,0,0,0);
+    g.update(3100);
+    g.aim(true,false,eye,0,0,30,false);
+    checkPassenger(65,28,0,4);
+    g.update(3200);
+    g.aim(true,true,eye,0,0,29,false);
+    checkPassenger(65,28,4,0);
+    g.update(3300);
+    g.action.special=24;
+    g.attack();
+    checkPassenger(129,0,0,4);
+    // Keep the next damage report and the local physics state in sync
+    // even if packet 209 is rate limited. A driver supersedes both.
+    g.action={};
+    const float slide[]={2,3,-1},spin[]={.25f,0,-.4f};
+    car.sentMotion=3300;
+    const unsigned sent=io.sends;
+    g.motion(9,{3,4,5,90},slide,spin,810,false,false);
+    assert(io.sends==sent && car.pos.x==3 && car.hp==810 && car.updated==3300);
+    assert(car.velocity[0]==2 && car.velocity[2]==-1 && car.angular[2]==-.4f);
+    g.motion(9,{4,5,6,90},stopped,stopped,810,false,true);
+    assert(io.sends==sent+1 && !car.velocity[0] && !car.angular[2]);
+    g.seat=0;
+    g.motion(9,{8,9,10,0},slide,spin,600,false,true);
+    assert(io.sends==sent+1 && car.pos.x==4 && car.hp==810);
     g.leave();
 }
 static void syncFrameChecks() {
@@ -2684,11 +2957,11 @@ static void syncFrameChecks() {
     put(1); put(2); put(3); put(.1f); put(0); put(0);
     put(0); put(0); put(.02f); put(875); send();
     assert(cab.loose && cab.hp==875 && cab.predicted(100).angle>5);
-    auto driver=[&](unsigned serial,unsigned keys) {
+    auto driver=[&](unsigned serial,unsigned keys,unsigned weapon=0) {
         // Optional thrust/train data precedes the trailer presence bit.
         begin(serial,200,44); le(2,9); le(2,128); le(2,0); le(2,keys);
         bits(4,0); le(4,0); le(2,0); put(1); put(2); put(3); put(0);
-        le(2,850); le(1,240); le(1,0); bits(3,3); le(4,12345); bits(1,1); le(2,10); send();
+        le(2,850); le(1,240); le(1,weapon); bits(3,3); le(4,12345); bits(1,1); le(2,10); send();
     };
     driver(5,128);
     assert(cab.remoteHandbrake && cab.remoteBrake);
@@ -2752,6 +3025,7 @@ static void syncFrameChecks() {
     aim(13,0,1,6);
     shoot(12,0);
     assert(peer.lastBullet==12 && peer.weaponState==3 && peer.aimOrigin[0]==6);
+    assert(!peer.visibleShot(peer.shotTime)); // A newer reload already took over.
     assert(g.health<hp);
     const int after=g.health;
     shoot(14,NAN);
@@ -2795,6 +3069,7 @@ static void syncFrameChecks() {
     peer.contact=false;
     peer.strikeTime-=350;
     swing(18,1137,0); // lost the neutral packet
+    assert(peer.contactAnimation==1137);
     assert(peer.contact);
     peer.contact=false;
     swing(17,1136,0);
@@ -2821,8 +3096,14 @@ static void syncFrameChecks() {
     shoot(28,0);
     swing(27,0,30);
     assert(peer.weapon==22 && peer.visibleShot(250));
+    assert(!peer.visibleShot(peer.shotTime+450));
+    assert(peer.visibleShot(peer.shotTime+1099,1100));
+    assert(!peer.visibleShot(peer.shotTime+1100,1100));
     swing(29,0,30);
     assert(!peer.visibleShot(250));
+    peer.syncWeapon(22,30,260);
+    assert(!peer.visibleShot(260)); // Switching back cannot replay recoil.
+    assert(peer.shotSeen && peer.lastBullet==28);
     const uint8_t door[]={1,0,9,0,1};
     shortRpc(g)(26,door,5,30);
     assert(peer.door.vehicle==9 && !peer.door.exiting);
@@ -2839,11 +3120,30 @@ static void syncFrameChecks() {
     shortRpc(g)(154,door,4,39);
     passenger(38,1);
     assert(!peer.car && !peer.door.vehicle);
+    g.update(850);
+    driver(40,256,28);
+    assert(peer.aiming && !peer.attacking && peer.aimHeading>1.57f);
+    driver(41,64|4,28);
+    assert(peer.aiming && peer.attacking && peer.aimHeading<-1.57f);
+    aim(42,1,0,1);
+    driver(43,256,28);
+    assert(peer.aiming && fabsf(peer.aimHeading)<.001f);
+    // Seat switches have no approach RPC. Resolve crossing 211s, but
+    // never let an older passenger snapshot override a forced RPC 70.
+    g.id=2;
+    g.riding=9; g.seat=1;
+    assert(g.switchSeat() && g.seat==2);
+    passenger(44,2);
+    assert(g.seat==1 && peer.seat==2);
+    const uint8_t forced[]={9,0,3};
+    shortRpc(g)(70,forced,3,45);
+    passenger(46,3);
+    assert(g.seat==3 && peer.seat!=3);
     g.leave();
 
     // Decode actual 20 Hz movement packets with one-way delay, jitter,
     // burst loss and order inversions. Sample the display at 100 Hz.
-    unsigned scenarios=0;
+    unsigned scenarios=0,backsteps=0,oldBacksteps=0;
     for (int ping:{50,100,150,200,250,300}) for (int loss:{1,5,10}) {
         g.join({},0);
         g.phase=Phase::Playing;
@@ -2860,7 +3160,7 @@ static void syncFrameChecks() {
             due[i]=i*50+ping/2+(jitter<-ping/2 ? -ping/2 : jitter);
             if (i>=40 && i<40+loss) due[i]=-1;
         }
-        float previous=0,rendered=0;
+        float previous=0,rendered=0,old=0,y=0,z=0;
         bool fresh=true;
         for (int now=0;now<=5400;now+=10) {
             g.update(now);
@@ -2884,12 +3184,17 @@ static void syncFrameChecks() {
             assert(x>=previous-.0001f && x<=peer.to.x+.501f);
             previous=x;
             float motion[3];
-            const float target=car.predicted(now,motion).x;
-            const float gap=fabsf(target-rendered);
-            float blend=car.renderBlend(gap,0,fabsf(motion[0]),.01f,true,fresh);
+            const auto target=car.predicted(now,motion);
+            const float before=rendered;
+            const float gap=fabsf(target.x-rendered);
+            const float oldStep=(target.x-old)*car.renderBlend(fabsf(target.x-old),0,fabsf(motion[0]),.01f,true,fresh);
+            old+=oldStep;
+            oldBacksteps+=oldStep<-.001f;
+            float blend=VehicleFollow::advance(car,now,target,motion,.01f,true,fresh,rendered,y,z);
+            backsteps+=rendered<before-.001f;
             assert(blend>0 && blend<=1);
             if (!fresh && gap<=20) assert(blend<1);
-            rendered+=(target-rendered)*blend;
+
             fresh=false;
         }
         assert(received==100-loss && last==99 && inversions);
@@ -2902,10 +3207,74 @@ static void syncFrameChecks() {
     assert(car.renderBlend(30,0,40,.016f,true,false)==1);
     car.correction=true;
     assert(car.renderBlend(12,0,40,.016f,true,false)==1);
+    printf("Driver backwards steps over 1 mm: %u -> %u\n",oldBacksteps,backsteps);
+    assert(!backsteps);
     printf("%u simulated RTT/loss scenarios (50-300 ms, 1/5/10%% drops) OK\n",scenarios);
 #endif
 }
+static void vehicleFollowChecks() {
+    Vehicle car{};
+    const float velocity[]={30,0,2};
+    for (int fps:{10,20,30,60,120}) {
+        float x=0,y=0,z=0,old=0;
+        for (int frame=1;frame<=fps;frame++) {
+            const float dt=1.f/fps;
+            const Spawn target{30.f*frame/fps,0,2.f*frame/fps};
+            old+=(target.x-old)*car.renderBlend(target.x-old,0,30,dt,true,false);
+            VehicleFollow::advance(car,0,target,velocity,dt,true,false,x,y,z);
+            assert(fabsf(x-target.x)<.0001f && fabsf(z-target.z)<.0001f);
+        }
+        printf("Driver lag at 30 m/s, %d Hz: %.3f -> %.3f m\n",fps,30-old,30-x);
+    }
+    float x=10,y=0,z=0;
+    VehicleFollow::advance(car,0,{7,1,0},velocity,.016f,true,false,x,y,z);
+    assert(fabsf(x-10)<.001f && y>0 && y<1);
+    const float reverse[]={-30,0,0};
+    VehicleFollow::advance(car,0,{9,1,0},reverse,.016f,true,false,x,y,z);
+    assert(x<10);
+    car.correction=true;
+    VehicleFollow::advance(car,0,{12,0,1},velocity,.016f,true,false,x,y,z);
+    assert(x==12 && y==0 && z==1);
+    car.correction=false;
+    // A passenger can observe the impact in driver sync or in the
+    // first unoccupied sample after the rider was thrown off.
+    for (unsigned scenario=0;scenario<6;scenario++) {
+        BikePassenger passenger;
+        Vehicle bike{};
+        bike.id=2; bike.driverId=1; bike.updated=100; bike.velocity[1]=22;
+        float change[3]{};
+        assert(!passenger.impact(bike,100,change));
+        bike.updated=150; bike.velocity[1]=2; bike.hp=930;
+        if (scenario==1) { bike.loose=true; bike.source=1; }
+        if (scenario==2) bike.correction=true;
+        if (scenario==3) bike.driverId=3;
+        if (scenario==4) bike.updated=400;
+        if (scenario==5) bike.hp=1000;
+        assert(passenger.impact(bike,bike.updated,change)==(scenario<2));
+        if (scenario<2) assert(change[1]==-20);
+        assert(!passenger.impact(bike,bike.updated,change));
+    }
+    VehicleFollow follow;
+    float motion[3]{};
+    car.driverSnapshot(42,{},velocity,100);
+    auto step=[&](unsigned now,bool push,float vx) {
+        car.predicted(now,motion);
+        follow.contact(car,now,.02f,push,vx,0,motion);
+        return motion[0];
+    };
+    assert(step(100,false,0)==30);
+    const float impact=step(120,true,-50);
+    assert(impact>20 && impact<21);
+    assert(step(140,false,impact)>impact && motion[0]<30);
+    car.driverSnapshot(42,{1.5f,0,0},velocity,150);
+    assert(step(160,true,0)==30);
+    assert(step(180,true,20)<30);
+    car.driverSnapshot(43,{},reverse,180);
+    assert(step(200,true,20)==-30);
+    assert(step(340,true,20)==0);
+}
 static void predictionChecks() {
+    vehicleFollowChecks();
     mp::Remote r{};
     r.synced=true;
     r.time=100;
@@ -3272,6 +3641,8 @@ int main(int argc, char **argv) {
     sessionChecks();
     outboundChecks();
     recoveryChecks();
+    spawnFlowChecks();
+    dialogChecks();
     legacyMenuChecks();
     orderingChecks();
     chatChecks();

@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def run_pair(port, impaired, weapon, *, packet_loss=True):
+def run_pair(port, impaired, weapon, *, seat_test=None, packet_loss=True, delays=(.065, .095, .075, .105)):
     server = ("127.0.0.1", port)
     clients = {}
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
@@ -30,8 +30,23 @@ def run_pair(port, impaired, weapon, *, packet_loss=True):
             (config / "multiplayer.cfg").write_text(f"{host} {port} Pair{int(impaired)}{role}\n")
             env = dict(os.environ, XDG_DATA_HOME=str(root), SDL_VIDEODRIVER="offscreen",
                        SDL_AUDIODRIVER="dummy", PC_TEST_FRONTEND="1", PC_TEST_DRIVE="1",
-                       PC_TEST_JOIN="1", PC_TEST_PROJECTILE=str(weapon))
-            env["PC_TEST_MP_COMBAT" if weapon == 22 else "PC_TEST_MP_TRAJECTORY"] = role
+                       PC_TEST_JOIN="1", PC_TEST_PROJECTILE=str(weapon or 0))
+            if seat_test:
+                env["PC_TEST_MP_CAR"] = "1"
+                if seat_test == "bike":
+                    env["PC_TEST_MP_BIKE"] = "driver" if role=="shooter" else "passenger"
+                elif seat_test == "race":
+                    env["PC_TEST_MP_RACE"] = str(Path(tmp) / "race")
+                else:
+                    env["PC_TEST_MP_JACK"] = "driver" if role=="observer" else role
+                    if seat_test == "resist":
+                        env["PC_TEST_MP_RESIST"] = "1"
+            elif weapon is None:
+                env.update(PC_TEST_MP_CAR="1", PC_TEST_MP_COLLISION="driver" if role=="shooter" else role)
+            elif weapon == 4:
+                env.update(PC_TEST_MP_STUNTS="1", PC_TEST_MP_KNIFE="attacker" if role=="shooter" else "target")
+            else:
+                env[{0: "PC_TEST_MP_MELEE", 22: "PC_TEST_MP_COMBAT"}.get(weapon, "PC_TEST_MP_TRAJECTORY")] = role
             with (root / "client.log").open("w") as log:
                 clients[role] = subprocess.Popen(
                     ["build/linux/pc_walk_test", "game", str(root / "shot")],
@@ -60,7 +75,7 @@ def run_pair(port, impaired, weapon, *, packet_loss=True):
                     if impaired and packet_loss and "shooter" in clients and received % 17 == 0:
                         dropped += 1
                         continue
-                    delay = (.065, .095, .075, .105)[received % 4] if impaired and "shooter" in clients else 0
+                    delay = delays[received % len(delays)] if impaired and "shooter" in clients else 0
                     heapq.heappush(queue, (time.monotonic() + delay, data))
                 elif peer[0] == server[0] and peer != server:
                     observer = peer

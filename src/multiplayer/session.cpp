@@ -109,7 +109,7 @@ constexpr unsigned Version = 4057;
 void Session::fail(const char *why,bool transient) {
     downloads.reset();
     retryable=transient && (retries || restarting || phase==Phase::Playing ||
-                            phase==Phase::Selecting || phase==Phase::Spawning);
+                            phase==Phase::ClassDenied || phase==Phase::Selecting || phase==Phase::Spawning);
     if (live() && phase!=Phase::Retry)
         io.close();
     phase = Phase::Failed;
@@ -160,8 +160,7 @@ void Session::resetGame() {
     memset(carSlot,0,sizeof carSlot);
     for (auto& peer:peers) peer={};
     for (auto& actor:actors) actor={};
-    for (auto& level:localSkills) level=999;
-    for (auto& mask:singleOnly) mask=0;
+    for (auto& levels:skills) levels={};
     for (auto& v:cars) v={};
     dialog={};
     menuId=menuRow=-1;
@@ -402,14 +401,14 @@ void Session::clickPlayer(unsigned who) {
     rpc(23,data,sizeof data);
 }
 void Session::request() {
-    if (phase==Phase::Selecting) preview.findZ=preview.position=preview.heading=false;
+    if (phase==Phase::Selecting || phase==Phase::ClassDenied) preview.findZ=preview.position=preview.heading=false;
     phase = Phase::LoadingClass;
     started = now;
     uint8_t data[] = {uint8_t(index), uint8_t(index >> 8)};
     rpc(128, data, 2);
 }
 void Session::select(int delta) {
-    if (phase != Phase::Selecting || classes < 2)
+    if ((phase!=Phase::Selecting && phase!=Phase::ClassDenied) || spectating || classes<2)
         return;
     index = (index + classes + (delta < 0 ? -1 : 1)) % classes;
     request();
@@ -468,11 +467,15 @@ void Session::ClassView::Track::sample(Spawn& p,uint32_t now) {
 }
 void Session::accept() {
     if (downloads.stage!=Downloads::Idle) return;
-    if (phase != Phase::Selecting)
-        return;
+    if (phase!=Phase::Selecting && phase!=Phase::ClassDenied) return;
     if (spectating) {
         // Send secondary attack through spectator sync until the mode releases us.
         spectatorSync(preview.camera ? preview.eye : spawn,16);
+        return;
+    }
+    if (phase==Phase::ClassDenied) {
+        // A rejected class is not a valid RequestSpawn. Retry only on user input.
+        request();
         return;
     }
     phase = Phase::Spawning;
@@ -483,6 +486,8 @@ void Remote::syncWeapon(unsigned value,uint16_t sequence,uint32_t now) {
     // Movement and bullets share RakNet message numbers but may arrive in
     // either order. A pre-shot snapshot still carries valid movement.
     if (shotSeen && now-shotTime<500 && uint16_t(sequence-lastBullet-1)>=32767) return;
+    // Keep lastBullet for ordering even after cancelling the visual kick.
+    if (weapon!=int(value) || health<=0) shotCancelled=true;
     if (weapon!=int(value)) {
         if (!aimSeen || uint16_t(sequence-aimSerial-1)<32767) weaponState=0;
         weapon=value;
@@ -750,6 +755,7 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
         if (finishing) r->knifeFinish=true;
         r->contact=true;
         r->contactWeapon=weapon;
+        r->contactAnimation=animation;
         r->strikeTime=now;
         r->release=next;
         r->releaseCrouched=special==1 || animation==1274 || animation==1216 ||
@@ -1204,10 +1210,20 @@ void Session::moveMenu(int delta) {
 }
 void Session::navigate(int delta) {
     if (dialog.id>=0) {
-        if (dialog.rows) dialog.row=(dialog.row+dialog.rows+delta)%dialog.rows;
+        if (dialog.list()) {
+            if (dialog.rows) dialog.row=(dialog.row+dialog.rows+delta%dialog.rows)%dialog.rows;
+        } else {
+            // Wrapped lines depend on the HUD width. The layout clamps the last page.
+            dialog.row+=delta;
+            if (dialog.row<0) dialog.row=0;
+            if (dialog.row>4096) dialog.row=4096;
+        }
         return;
     }
     if (menu()) return moveMenu(delta);
+    navigateLabels(delta);
+}
+void Session::navigateLabels(int delta) {
     if (!selecting) return;
     if (focus<0 && delta<0) focus=0;
     for (int i=0;i<labels.size();i++) {
@@ -1217,7 +1233,7 @@ void Session::navigate(int delta) {
     focus=-1;
 }
 void Session::clickTextDraw(unsigned id) {
-    if (phase!=Phase::Playing || id>65535) return;
+    if (phase<Phase::Joining || phase>Phase::Playing || id>65535) return;
     uint8_t data[]={uint8_t(id),uint8_t(id>>8)};
     rpc(83,data,2);
     if (id==65535) selecting=false;
@@ -1229,11 +1245,19 @@ void Session::respond(bool accept,const char* text) {
             item=dialog.row;
             text=dialog.line(item+(dialog.style==5));
         } else if (!dialog.input() || !accept) text="";
-        unsigned n=strcspn(text,"\r\n\t");
-        if (n>128) n=128;
+        // Send the displayed first column. Colour markup in user input is literal.
         uint8_t data[134]={uint8_t(dialog.id),uint8_t(dialog.id>>8),uint8_t(accept),
-                           uint8_t(item),uint8_t(unsigned(item)>>8),uint8_t(n)};
-        memcpy(data+6,text,n);
+                           uint8_t(item),uint8_t(unsigned(item)>>8)};
+        unsigned n=0;
+        while (*text && *text!='\r' && *text!='\n' && *text!='\t' && n<128) {
+            if (dialog.list() && *text=='{' && strspn(text+1,"0123456789abcdefABCDEF")==6 && text[7]=='}') {
+                text+=8;
+                continue;
+            }
+            data[6+n++]=uint8_t(*text++);
+        }
+        data[5]=uint8_t(n);
+        ++dialogRevision;
         dialog={};
         rpc(62,data,n+6);
     } else if (const auto* m=menu()) {
@@ -1637,7 +1661,7 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
             memcpy(l.text,p+off+2,size);
             l.text[size]=0;
         }
-        if (selecting && (focus<0 || !labels[focus].selectable)) navigate(1);
+        if (selecting && (focus<0 || !labels[focus].selectable)) navigateLabels(1);
         return true;
     }
     if (code==83 && n>=5) {
@@ -1645,7 +1669,7 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
         selecting=b.bits(1);
         highlight=b.le(4)>>8;
         focus=-1;
-        navigate(1);
+        navigateLabels(1);
         return true;
     }
     if (code==37 || code==39) { checkpoints[code==39]={}; return true; }
@@ -1948,7 +1972,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if (code==74) { forceClass=true; return; }
     if (code==15 && n>=1) { controllable=p[0]!=0; return; }
-    const bool staged=phase==Phase::Joining || phase==Phase::LoadingClass || phase==Phase::Selecting;
+    const bool staged=phase>=Phase::Joining && phase<=Phase::Spawning;
     if (code==80 && n>=3) {
         unsigned who=integer(p,2);
         if (who<1000) scores[who].hiddenTag=!p[2];
@@ -2091,7 +2115,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     if (interfaceRpc(code,p,n)) return;
     if (code==148 && n>=4) { hitch(integer(p+2,2),integer(p,2)); return; }
     if (code==149 && n>=2) { hitch(integer(p,2),0); return; }
-    if (code==71) { riding=seat=boarding=boardSeat=0; return; }
+    if (code==71) { riding=seat=boarding=boardSeat=0; trigger=sight=false; return; }
     if (code==26 || code==154) {
         if (n<(code==26 ? 5u : 4u)) return;
         auto* r=incomingPeer(integer(p,2));
@@ -2108,7 +2132,9 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 for (place=1;place<=v->passengers();place++) {
                     bool used=riding==number && seat==place;
                     for (const auto& other:peers)
-                        if (other.car==number && other.seat==place && other.health>0) used=true;
+                        if (&other!=r && other.id>=0 && other.health>0 &&
+                            ((other.car==number && other.seat==place) ||
+                             other.door.reserves(number,place,now))) used=true;
                     if (!used) break;
                 }
                 if (place>v->passengers()) return;
@@ -2212,7 +2238,12 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             } else if (code==70 && !wasted && !spectating && n>=3 && p[2]<=v->passengers()) {
                 if (!activateVehicle(number)) return;
                 boarding=boardSeat=0;
+                if (riding!=number || seat!=p[2]) {
+                    trigger=sight=false;
+                    aimSent=now-settings.aimMs;
+                }
                 riding=number;
+                manualSeat=false; // RPC 70 takes priority over local attempts.
                 if (findZ) moved=findZ=false;
                 action={};
                 seat=p[2];
@@ -2248,6 +2279,8 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 trigger=sight=false; repeatWeapon=0;
                 awaitingRespawn=false;
                 spectating=true;
+                // An outstanding request no longer authorizes a normal spawn.
+                if (phase==Phase::Spawning) phase=Phase::Selecting;
             }
         } else if (spectating) {
             // open.mp sets toSpawn when leaving spectate. Send Spawn (52)
@@ -2268,7 +2301,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     if (spectating && (code==126 || code==127) && n>=3) {
         unsigned target=integer(p,2);
         if (p[2]<1 || p[2]>3 || (code==126 ? target>=1000 || target==id : !target || target>=2000)) return;
-        if (phase==Phase::Selecting || phase==Phase::LoadingClass) phase=Phase::Playing;
+        if (staged && phase!=Phase::Joining) phase=Phase::Playing;
         preview.object=-1;
         watch={code,target,p[2],watch.revision+1};
         preview.camera=preview.look=false;
@@ -2277,12 +2310,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if (code==34 && n==8) { // SetPlayerSkillLevel
         unsigned who=integer(p,2), skill=integer(p+2,4), level=integer(p+6,2);
-        if (who==id && skill<11 && level<=1000) localSkills[skill]=level;
-        unsigned bit=twinBit(skill);
-        if (who<1000 && bit && level<=1000) {
-            if (level>=999) singleOnly[who]&=~bit;
-            else singleOnly[who]|=bit;
-        }
+        if (who<1000 && skill<11 && level<=1000) skills[who].set(skill,level);
         return;
     }
     if (code==21 || (code==22 && n>=8) || (code==67 && n>=4) || (code==145 && n>=3)) {
@@ -2347,7 +2375,8 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         scene.removeAccessories(integer(p,2));
         names[integer(p,2)][0]=0;
         scores[integer(p,2)]={};
-        singleOnly[integer(p,2)]=0;
+        skills[integer(p,2)]={};
+        if (playerQuit) playerQuit(integer(p,2));
         if (lastAttacker==int(integer(p,2))) lastAttacker=-1;
     }
     if (code==93 && n>=8) {
@@ -2597,9 +2626,12 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if ((code == 128 && phase == Phase::LoadingClass) || code == 68) {
         if (code == 128) {
-            if (!n || !p[0]) {
-                leave();
-                return fail("CLASS REJECTED");
+            if (!n) return;
+            if (!p[0]) {
+                // OnPlayerRequestClass may reject selection during login.
+                // Its unused payload must never replace SetSpawnInfo.
+                phase=Phase::ClassDenied;
+                return;
             }
             p++;
             n--;
@@ -2608,10 +2640,11 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             return fail("BAD SPAWN DATA");
         // SetSpawnInfo defines a future life. SetPlayerPos and SetPlayerSkin
         // only affect the current actor.
-        spawnInfo={real(p+6),real(p+10),real(p+14),real(p+18),integer(p+1,4)};
-        if (!validSkin(spawnInfo.skin,&downloads)) spawnInfo.skin=0;
-        if (!inWorld(spawnInfo.x,spawnInfo.y,spawnInfo.z) || !std::isfinite(spawnInfo.angle))
+        Spawn next{real(p+6),real(p+10),real(p+14),real(p+18),integer(p+1,4)};
+        if (!validSkin(next.skin,&downloads)) next.skin=0;
+        if (!inWorld(next.x,next.y,next.z) || !std::isfinite(next.angle))
             return fail("BAD SPAWN POSITION");
+        spawnInfo=next;
         spawnTeam=p[0];
         classGear={};
         if (n>=46) for (int i=2;i>=0;i--) {
@@ -2624,8 +2657,10 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         }
         return;
     }
-    if (code == 129 && n >= 4 && (phase == Phase::Spawning || awaitingRespawn || p[0] == 2)) {
-        if (!p[0]) {
+    if (code==129 && n>=4) {
+        const unsigned decision=integer(p,4);
+        if (decision>2 || (decision!=2 && phase!=Phase::Spawning && !awaitingRespawn)) return;
+        if (!decision) {
             if (awaitingRespawn) {
                 awaitingRespawn=wasted=false;
                 request();
@@ -2944,6 +2979,7 @@ void Session::dispatch(uint16_t serial,const uint8_t* p,unsigned n) {
                 r->zoom=p[32]&63;
                 r->aspect=p[33];
                 r->weaponState=p[32]>>6;
+                if (r->weaponState==3) r->shotCancelled=true;
                 r->aimSerial=serial;
                 r->aimSeen=r->hasAim=true;
                 r->aimTime=now;
@@ -3207,17 +3243,32 @@ bool Session::hitch(unsigned cab,unsigned trailer) {
     v->trailer=trailer;
     return true;
 }
+bool Session::seatBusy(unsigned number,unsigned place,int allowedDriver) const {
+    for (const auto& r:peers) {
+        if (r.id<0 || r.health<=0) continue;
+        if (r.car==number && r.seat==place && (place || r.id!=allowedDriver)) return true;
+        if (r.car || !r.door.reserves(number,place,now)) continue;
+        // An earlier approach has priority. If both attempts were already
+        // in progress when RPC 26 arrived, agree on the lower player ID.
+        if (boarding!=number || boardSeat!=place || unsigned(r.id)<id) return true;
+    }
+    return false;
+}
 bool Session::switchSeat() {
     auto* v=vehicle(riding);
-    if (!v || phase!=Phase::Playing || !v->hp) return false;
+    if (!v || phase!=Phase::Playing || !v->hp || wasted || spectating || action.special==24 ||
+        passengerShop.car || !controllable) return false;
     unsigned count=v->passengers()+1;
     for (unsigned step=1;step<count;step++) {
         unsigned next=(seat+step)%count;
-        bool taken=false;
-        for (auto& r:peers) if (r.car==riding && r.seat==next && r.health>0) taken=true;
-        if (taken) continue;
+        if (seatBusy(riding,next)) continue;
         // A new 211 or 200 reports the change without an exit event.
+        previousSeat=seat;
+        seatChanged=now;
+        manualSeat=true;
         seat=next;
+        trigger=sight=false;
+        aimSent=now-settings.aimMs;
         sync=now-sendInterval(true);
         return true;
     }
@@ -3226,10 +3277,8 @@ bool Session::switchSeat() {
 bool Session::canBoard(unsigned number,unsigned place,int driver) {
     auto* v=vehicle(number);
     if (wasted || spectating || !v || !visibleCar(*v) || phase!=Phase::Playing || riding || !v->hp || place>v->passengers()) return false;
-    if (driver>=0 && (place || v->locked==1)) return false;
-    for (auto& r:peers)
-        if (r.car==number && r.seat==place && r.health>0 && (driver<0 || r.id!=driver)) return false;
-    return true;
+    if (v->locked==1 || (driver>=0 && place)) return false;
+    return !seatBusy(number,place,driver);
 }
 bool Session::startBoard(unsigned number,unsigned place,int driver) {
     if (boarding || !canBoard(number,place,driver)) return false;
@@ -3245,10 +3294,18 @@ bool Session::startBoard(unsigned number,unsigned place,int driver) {
 }
 bool Session::finishBoard() {
     const unsigned number=boarding,place=boardSeat;
+    const bool ready=number && canBoard(number,place);
     boarding=boardSeat=0;
-    if (!number || !canBoard(number,place)) return false;
+    boardingDriver=-1;
+    if (!ready) return false;
+    previousSeat=-1;
+    manualSeat=true;
+    seatChanged=now;
+    sync=now-sendInterval(true);
     riding=number;
     seat=place;
+    trigger=sight=false;
+    aimSent=now-settings.aimMs;
     return true;
 }
 void Session::exitCar() {
@@ -3283,12 +3340,15 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
     auto* v=vehicle(riding);
     if (!v || phase!=Phase::Playing || !inWorld(pos.x,pos.y,pos.z)) return;
     const bool destroyed=!seat && !hp && v->hp>0;
+    // Send a severe impact before the rider releases the seat via RPC 154.
+    const bool crash=!seat && hp<v->hp &&
+        hypotf(velocity[0]-v->velocity[0],velocity[1]-v->velocity[1])>8;
     if (!seat) {
         v->pos=pos; v->hp=hp; v->turnRate=v->acceleration=0; v->driverId=65535;
         for (auto& w:v->angular) w=0;
         memcpy(v->velocity,velocity,sizeof v->velocity);
     }
-    if (!destroyed && now-sync<sendInterval(true)) return;
+    if (!destroyed && !crash && now-sync<sendInterval(true)) return;
     sync=now;
     uint8_t data[64]={uint8_t(seat ? 211 : 200)};
     Bits b(data,sizeof data);
@@ -3297,6 +3357,8 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
     // Keep the on-foot selection intact while slot 4 is in use.
     const bool cuffed=seat && action.special==24;
     const int weapon=!cuffed && (sight || trigger) ? gear.at(4) : 0;
+    // Nitro shares the fire key. Only a real shot sets it during aim.
+    if (cuffed || weapon) keys&=~4;
     if (weapon && trigger) keys|=4;
     trigger=false;
     if (seat) {
@@ -3336,8 +3398,17 @@ void Session::motion(unsigned number,const Spawn& pos,const float* velocity,cons
         for (auto& other:cars) if (other.trailer==number) return;
     }
     for (int i=0;i<3;i++) if (!std::isfinite(velocity[i]+turn[i])) return;
+    // Bullet damage can republish this car before the next physics tick.
+    // Keep the local snapshot coherent even on rate-limited frames.
     v->pos=pos;
     v->loose=false;
+    v->driverId=65535;
+    v->turnRate=v->acceleration=0;
+    v->updated=now;
+    for (int i=0;i<3;i++) {
+        v->velocity[i]=velocity[i];
+        v->angular[i]=turn[i];
+    }
     v->hp=hp;
     if (!final && now-v->sentMotion<sendInterval(trailer || riding)) return;
     v->sentMotion=now;
@@ -3417,6 +3488,26 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
     bool driveBy=false,cuffed=false;
     float speed=0;
     auto get=[&]() { uint32_t word=b.le(4); float f; memcpy(&f,&word,4); return f; };
+    // Two locally completed changes can cross before either peer sees
+    // the other's 200/211. Never displace an established or forced seat.
+    auto resolveSeat=[&]() {
+        if (!hp || riding!=v->id || seat!=place) return true;
+        if (!manualSeat || now-seatChanged>500 || unsigned(r->id)>id) {
+            r->serial=serial;
+            r->synced=true;
+            r->door={};
+            return false;
+        }
+        if (previousSeat>=0 && unsigned(previousSeat)<=v->passengers() &&
+            !seatBusy(riding,previousSeat,r->id)) {
+            seat=previousSeat;
+            manualSeat=false;
+            trigger=sight=false;
+            sync=now-sendInterval(true);
+            aimSent=now-settings.aimMs;
+        } else exitCar();
+        return true;
+    };
     if (*p==211) {
         const unsigned flags=b.le(1);
         cuffed=(flags&128)!=0;
@@ -3427,7 +3518,7 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
         hp=b.le(1); shield=b.le(1);
         b.le(4); keys=b.le(2);
         pos.x=get(); pos.y=get(); pos.z=get();
-        if (!b.ok || !inWorld(pos.x,pos.y,pos.z)) return;
+        if (!b.ok || !inWorld(pos.x,pos.y,pos.z) || !resolveSeat()) return;
     } else {
         int16_t steering=int16_t(b.le(2)); b.le(2); keys=b.le(2);
         driveBy=(keys&(256|64|4))!=0;
@@ -3453,7 +3544,7 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
         bool gearDown=b.bits(1)!=0;
         uint32_t auxiliary=b.bits(1) ? b.le(4) : 0;
         unsigned trailer=b.bits(1) ? b.le(2) : 0;
-        if (!b.ok || !inWorld(pos.x,pos.y,pos.z) || !(speed>=0 && speed<=100)) return;
+        if (!b.ok || !inWorld(pos.x,pos.y,pos.z) || !(speed>=0 && speed<=100) || !resolveSeat()) return;
         if (riding!=v->id || seat) {
             v->steering=steering;
             v->landingGear=gearDown;
@@ -3478,6 +3569,13 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
     r->time=now; r->synced=true; r->serial=serial;
     r->aiming=driveBy && (r->weapon==28 || r->weapon==29 || r->weapon==32);
     r->attacking=r->aiming && (keys&4);
+    // Driver look keys remain useful when AimSync was lost. Never
+    // overwrite a recent aim or bullet direction with the coarse side.
+    if (!place && r->aiming && !((r->hasAim || r->shotSeen) && now-r->aimTime<500)) {
+        const int side=int(bool(keys&256))-int(bool(keys&64));
+        r->aimHeading=pos.angle*.01745329252f+side*1.57079633f;
+        r->pitch=0;
+    }
     r->contact=false;
 }
 void Session::die(unsigned killer,int weapon) {
@@ -3594,6 +3692,8 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     r->shotWeapon=weapon;
     const bool current=!r->synced || uint16_t(serial-r->serial-1)<32767;
     if (current) r->weapon=weapon;
+    r->shotCancelled=r->weapon!=weapon || r->health<=0 ||
+        (r->weaponState==3 && r->aimSeen && now-r->aimTime<500 && uint16_t(serial-r->aimSerial-1)>=32767);
     // A newer AimSync may already have arrived. Still process damage once.
     if (r->weapon==weapon && (!r->aimSeen || now-r->aimTime>=500 || uint16_t(serial-r->aimSerial-1)<32767)) {
         r->weaponState=0;
@@ -3667,6 +3767,7 @@ void Session::impact(int attacker,int target,int weapon,float amount,int part,bo
     hitTime=now;
     damage(true,attacker,amount,weapon,part);
     if (!live()) return;
+    if (recordHit) recordHit(attacker,weapon);
     // Preserve fractional weapon damage across integer SCM health updates.
     const float total=amount+damageRemainder;
     int points=int(lroundf(total));
@@ -3830,8 +3931,12 @@ void Session::update(uint32_t t) {
     // open.mp Pawn Manager defaults to a 12 s GMX delay. Keep the
     // ordinary silence timeout, but allow longer for a live server to reload.
     const uint32_t setupTimeout=restarting ? 60000 : 10000;
+    // A live server can wait for credentials or a menu selection before
+    // answering a request. Keep the transport silence deadline independent.
+    if ((phase==Phase::LoadingClass || phase==Phase::Spawning || awaitingRespawn) &&
+        (dialog.id>=0 || menu() || selecting || spectating)) started=now;
     if (now - last > 10000 ||
-        ((phase != Phase::Selecting && phase != Phase::Playing) && now - started > setupTimeout)) {
+        ((phase!=Phase::Selecting && phase!=Phase::ClassDenied && phase!=Phase::Playing) && now-started>setupTimeout)) {
         return fail("SESSION TIMEOUT",true);
     }
     if (phase == Phase::Opening && now - sent >= 1000)
@@ -3861,7 +3966,7 @@ void Session::update(uint32_t t) {
         message(stats,sizeof stats*8,false);
         statsTime=now; sentDrunk=drunk; sentMoney=money;
     }
-    if (phase==Phase::Selecting && spectating)
+    if (spectating && phase>=Phase::LoadingClass && phase<Phase::Playing)
         spectatorSync(preview.camera ? preview.eye : spawn);
     if (phase==Phase::Playing && wasted && deathAge()>=3000) {
         if (spectating) {

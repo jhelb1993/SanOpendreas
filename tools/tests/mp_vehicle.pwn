@@ -1,6 +1,6 @@
 #include <open.mp>
 new truck, trailer;
-const TestRows = 28;
+const TestRows = 29;
 new TestActions[][][] = {
     {"Drive sedan", "/sedan"},
     {"Tow truck", "/tow"},
@@ -10,6 +10,8 @@ new TestActions[][][] = {
     {"Coach passengers", "/coachentry"},
     {"Van rear seats", "/vanentry"},
     {"Motorcycle entry", "/bikeentry"},
+    {"Motorcycle driver", "/bikerider"},
+    {"Motorcycle passenger", "/bikeback"},
     {"Boat entry", "/boatentry"},
     {"Plane entry", "/planeentry"},
     {"Helicopter entry", "/helientry"},
@@ -224,8 +226,11 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
   SetPlayerArmour(playerid,100.0);
   SetVehicleHealth(3,seat ? 0.0 : 125.0);
  }
+ else if (!strcmp(cmdtext,"/bikerider")) PutPlayerInVehicle(playerid,2,0);
+ else if (!strcmp(cmdtext,"/bikeback")) PutPlayerInVehicle(playerid,2,1);
  else if (!strcmp(cmdtext,"/jackdriver")) PutPlayerInVehicle(playerid,1,0);
  else if (!strcmp(cmdtext,"/smoke")) SetVehicleHealth(1,350.0);
+ else if (!strcmp(cmdtext,"/observeimpact")) SetPlayerPos(playerid,2475,-1663,13.3);
  else if (!strcmp(cmdtext,"/sedan")) PutPlayerInVehicle(playerid,3,0);
  else if (!strcmp(cmdtext,"/vanentry")) SetPlayerPos(playerid,1771.6,-2330.0,13.7);
  else if (!strcmp(cmdtext,"/busentry")) SetPlayerPos(playerid,1731.8,-2324.93,13.7);
@@ -252,7 +257,7 @@ public OnTrailerUpdate(playerid,vehicleid) {
  return 1;
 }
 public OnUnoccupiedVehicleUpdate(vehicleid,playerid,passenger_seat,Float:new_x,Float:new_y,Float:new_z,Float:vel_x,Float:vel_y,Float:vel_z) {
- printf("LOOSE %d %d %f %f",playerid,vehicleid,new_x,new_y);
+ printf("LOOSE %d %d %f %f seat=%d velocity=%f,%f",playerid,vehicleid,new_x,new_y,passenger_seat,vel_x,vel_y);
  return 1;
 }
 public OnPlayerSpawn(playerid) {

@@ -47,7 +47,13 @@ static inline int pc_mp_dialog_event(SDL_Window* window,const SDL_Event* event) 
         return 1;
     }
     if (event->type==SDL_TEXTINPUT && mp_dialog_input()) mp_text(event->text.text);
-    if (event->type==SDL_KEYDOWN) pc_mp_menu_key(event->key.keysym.sym);
+    if (event->type==SDL_KEYDOWN) {
+        SDL_Keycode key=event->key.keysym.sym;
+        if (event->key.repeat && (key==SDLK_RETURN || key==SDLK_KP_ENTER || key==SDLK_ESCAPE)) return 1;
+        if (key==SDLK_PAGEUP) key=SDLK_LEFT;
+        if (key==SDLK_PAGEDOWN) key=SDLK_RIGHT;
+        pc_mp_menu_key(key);
+    }
     return event->type==SDL_KEYDOWN || event->type==SDL_TEXTINPUT ||
            event->type==SDL_MOUSEBUTTONUP;
 }

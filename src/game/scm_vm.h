@@ -336,6 +336,7 @@ struct Host {
 #ifndef ARM9
 	virtual const char* serverInfo(bool,int& port) { port=0; return ""; }
 	virtual void clickTextDraw(unsigned) {}
+	virtual int networkUI(unsigned,int) { return -1; }
 	virtual void networkChat(const char*) {}
 	virtual void setNetworkAction(unsigned) {}
 	virtual int networkAction(unsigned) { return -1; }
@@ -1121,7 +1122,18 @@ struct DamageHistory {
 	static constexpr int StreetActors=25;
 #endif
 	static constexpr int Entries=1+Cars+1+Peds+StreetActors;
+#ifdef ARM9
 	uint8_t source[Entries]{};
+#else
+	// Online attacker handles 1001..2000 are sources only, never pool indices.
+	uint16_t source[Entries]{};
+#endif
+	static int attackerKey(Parent kind,int handle) {
+#ifndef ARM9
+		if (kind==Parent::Char && handle>=1001 && handle<=2000) return handle;
+#endif
+		return key(kind,handle);
+	}
 	// 051C needs the driver at impact even when 051D reports the car.
 	uint8_t driver[Cars]{};
 	// Store ID + 1 so a zero-filled slot differs from an unarmed hit (ID 0).
@@ -1147,7 +1159,7 @@ struct DamageHistory {
 	}
 	void record(Parent victim, int id, Parent attacker, int other) {
 		if (const int i=key(victim,id)) {
-			source[i]=key(attacker,other);
+			source[i]=attackerKey(attacker,other);
 			if (victim==Parent::Car) driver[id-1]=0;
 		}
 	}
@@ -1160,11 +1172,11 @@ struct DamageHistory {
 	bool byCar(int victim,int car,Host* host) const {
 		if (!key(Parent::Car,victim) || !key(Parent::Car,car)) return false;
 		const int src=source[victim];
-		return src==car || (src>=Ambient && host && host->contactSlot(Parent::Car,car)==contacts::car(src-Ambient));
+		return src==car || (src>=Ambient && src<Ambient+128 && host && host->contactSlot(Parent::Car,car)==contacts::car(src-Ambient));
 	}
 	bool matches(Parent victim, int id, Parent attacker, int other) const {
 		const int i = key(victim, id);
-		const int target=key(attacker,other);
+		const int target=attackerKey(attacker,other);
 		if (!i || !target) return false;
 		return source[i]==target || (victim==Parent::Car && attacker==Parent::Char && driver[id-1]==target);
 	}
@@ -1181,15 +1193,20 @@ struct DamageHistory {
 	}
 	bool byChar(int victim, int actor, Host* host) const {
 		const int src = source[key(Parent::Char,victim)];
-		if (!src || !key(Parent::Char,actor)) return false;
-		if (src == key(Parent::Char,actor)) return true;
+		if (!src || !attackerKey(Parent::Char,actor)) return false;
+		if (src == attackerKey(Parent::Char,actor)) return true;
+		if (src>=Ambient+128 || !key(Parent::Char,actor)) return false;
 		if (!host) return false;
 		if (src >= Ambient) return host->occupiedVehicleSlot(actor) == src - Ambient;
 		return src <= Cars && host->charInCar(actor,src);
 	}
 	void remove(Parent kind, int id) {
 		const int k = key(kind, id);
-		if (!k) return;
+		if (!k) {
+			if (const int remote=attackerKey(kind,id))
+				for (auto& s:source) if (s==remote) s=0;
+			return;
+		}
 		source[k] = cause[k] = 0;
 		if (kind==Parent::Car) driver[id-1]=0;
 		else for (auto& d:driver) if (d==k) d=0;

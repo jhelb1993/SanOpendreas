@@ -34,6 +34,7 @@ struct Movement {
     float x,y,z,tx,ty,tz,crest,travelOffset,gunSide,gunForward;
     player::Grip hands[2];
     bool falling;
+    bool fightFall;
     int recovery,hold,roll,rollFrame,rollout,shiftTicks;
     float exitSpeed;
     int deck;
@@ -318,9 +319,11 @@ static void hardLanding(float speed) {
 static bool recovering() {
     if (!move.recovery) return false;
     if (pc_actor_motion()==move.recovery && pc_actor_phase()>=1) {
-        if (move.hold) --move.hold;
+        if (move.hold) { if (move.hold>0) --move.hold; }
+        else if (move.fightFall && move.recovery==PC_KNOCKDOWN) move.recovery=PC_GETUP_FRONT;
+        else if (move.recovery==PC_FALL_BACK) move.recovery=PC_GETUP;
         else if (move.recovery==PC_KNOCKDOWN || move.recovery==PC_JACKED) move.recovery=PC_GETUP;
-        else { move.recovery=0; return false; }
+        else { move.fightFall=false; move.recovery=0; return false; }
     }
     jump=move.duckEdge=move.diveEdge=false;
     combat.queued=0;
@@ -671,6 +674,7 @@ bool pc_chute::airborne() { return move.skydive; }
 extern "C" void pc_walk_launch(float x,float y,float z) {
     pc_car::clearSurf(0);
     move.climb=move.roll=move.deck=move.recovery=move.rollout=0;
+    move.fightFall=false; move.hold=0;
     move.open=move.skydive=swimming=jump=false;
     move.launchX=x; move.launchY=y; vertical=z;
     if (z) grounded=false;
@@ -731,7 +735,34 @@ void pc_jetpack::controls(uint32_t held,bool drop) {
 bool pc_weapons::rolling() { return move.roll && move.duck && !pc_car::current().occupied; }
 float pc_weapons::travelOffset() { return move.travelOffset; }
 
+bool pc_fight::fall(bool faceDown,int ms) {
+    auto& p=player::g;
+    if (!grounded || swimming || ::move.climb || ::move.skydive || ::move.rollout || ::move.recovery ||
+        pc_jetpack::active() || pc_vehicle_busy() || pc_car::current().occupied || p.health<=0) return false;
+    combat={};
+    ::move.duck=false;
+    ::move.roll=0;
+    p.speed=0;
+    ::move.recovery=faceDown ? PC_KNOCKDOWN : PC_FALL_BACK;
+    ::move.hold=ms<0 ? -1 : int((int64_t(ms)*60+999)/1000);
+    ::move.fightFall=true;
+    pc_actor_tick(::move.recovery,0);
+    if (pc_actor_motion()==::move.recovery) return true;
+    cancelFall();
+    return false;
+}
+bool pc_fight::recovering() { return ::move.fightFall; }
+void pc_fight::cancelFall() {
+    if (!::move.fightFall) return;
+    ::move.fightFall=false;
+    ::move.recovery=::move.hold=0;
+    pc_actor_tick(PC_IDLE,0);
+}
+void pc_fight::interruptKnife() {
+    if (combat.knifeTicks && combat.knifeTicks<134) pc_ped::playerHit();
+}
 void pc_ped::playerHit() {
+    if (move.fightFall) return;
 	const auto& p=player::g;
 	aeped::sayPain(aeped::PAIN_CJ_BOXING,{p.x,p.y,p.z+1});
 	combat={};

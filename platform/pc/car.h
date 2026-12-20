@@ -112,6 +112,7 @@ struct Car {
     int gear=1;
     uint8_t surface[4];
     unsigned coast;
+    float riderDelay{}; // Send the impact to a network passenger before leaving.
     float knockOffSpeed{}; // Deferred until the vehicle contact solver finishes.
     int mission,style;
     float cruise;
@@ -152,6 +153,7 @@ struct Model {
     bool hasRearSeat;
 };
 void specialStep(Car&,uint32_t held);
+void passengerImpact(Car&,const float* delta);
 extern Car cars[Capacity];
 extern int selected;
 inline Car& current() { return cars[selected]; }

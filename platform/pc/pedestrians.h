@@ -19,6 +19,7 @@ struct State {
     Motion motion;
     int health=100, cash=0, armour=0, maxHealth=0;
     uint16_t rules=0;
+    uint8_t gunSkill=0; // 081A or RPC 34 tier + 1, zero selects standard.
     scm::Inventory weapons{};
     bool fired=false, aiming=false;
     float aimPitch=0;

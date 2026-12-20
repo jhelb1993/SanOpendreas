@@ -65,7 +65,7 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 47 | DestroyObject | Yes | - | Handled |  |
 | 48 | SetPlayerVirtualWorld | Yes | - | Handled | Select global and current-world downloads. |
 | 50 | PlayerRequestCommandMessage / PlayerCommandMessage | Yes | Yes | Handled | Chat and SCM 0AF9 share a bounded command queue. Incoming commands display as text only. |
-| 52 | PlayerSpawn | - | Yes | Handled |  |
+| 52 | PlayerSpawn | - | Yes | Handled | Acknowledge once when spectator release and forced spawn arrive together. |
 | 53 | OnPlayerDeath | - | Yes | Handled |  |
 | 54 | NPCConnect | - | Missing | Separate | Bot handshake, outside the player client. |
 | 55 | SendDeathMessage | Yes | - | Handled |  |
@@ -74,13 +74,13 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 58 | PlayerHideTextLabel | Yes | - | Handled |  |
 | 59 | SetPlayerChatBubble | Yes | - | Handled |  |
 | 60 | SendGameTimeUpdate | Yes | - | Handled | Server tick offset for shared visual phases. |
-| 61 | ShowDialog | Yes | - | Handled |  |
-| 62 | OnPlayerDialogResponse | - | Yes | Handled |  |
+| 61 | ShowDialog | Yes | - | Handled | Pre-spawn login, scrolling text and four-column lists. |
+| 62 | OnPlayerDialogResponse | - | Yes | Handled | Zero-based list index and first cell without colour tags. Typed text stays literal. |
 | 63 | PlayerDestroyPickup | Yes | - | Handled | Delete the matching ID and cancel unsent pickup contact. |
 | 65 | LinkVehicleToInterior | Yes | - | Handled | Preserve network state outside the active area. |
 | 66 | SetPlayerArmour | Yes | - | Handled |  |
 | 67 | SetPlayerArmedWeapon | Yes | - | Handled |  |
-| 68 | SetSpawnInfo | Yes | - | Handled |  |
+| 68 | SetSpawnInfo | Yes | - | Handled | Future spawn team, skin, transform and weapons survive a denied class. |
 | 69 | SetPlayerTeam | Yes | - | Handled |  |
 | 70 | PutPlayerInVehicle | Yes | - | Handled |  |
 | 71 | RemovePlayerFromVehicle | Yes | - | Handled |  |
@@ -131,11 +131,11 @@ Use `--write` to refresh counts and the diagnostic receive mask.
 | 121 | FlashGangZone | Yes | - | Handled |  |
 | 122 | StopObject | Yes | - | Handled |  |
 | 123 | SetVehiclePlate | Yes | - | Handled | Eight visible GTA plate cells. Embedded colour tags are stripped. |
-| 124 | TogglePlayerSpectating | Yes | - | Handled |  |
+| 124 | TogglePlayerSpectating | Yes | - | Handled | Supports pre-spawn cameras and cancels outstanding spawn requests. |
 | 126 | PlayerSpectatePlayer | Yes | - | Handled |  |
 | 127 | PlayerSpectateVehicle | Yes | - | Handled |  |
-| 128 | PlayerRequestClass / PlayerRequestClassResponse | Yes | Yes | Handled | Class response, team, spawn and weapons. Invalid skins fall back to model 0. Preview requires local models. |
-| 129 | PlayerRequestSpawn / PlayerRequestSpawnResponse / ImmediatelySpawnPlayer | Yes | Yes | Handled |  |
+| 128 | PlayerRequestClass / PlayerRequestClassResponse | Yes | Yes | Handled | Denial keeps the session alive for login, retry or another class. Invalid skins fall back to model 0. Preview requires local models. |
+| 129 | PlayerRequestSpawn / PlayerRequestSpawnResponse / ImmediatelySpawnPlayer | Yes | Yes | Handled | Approval and denial require a pending request. Decision 2 supports server-forced spawn. |
 | 130 | ConnectionRejected | Yes | - | Handled |  |
 | 131 | OnPlayerPickUpPickup | - | Yes | Handled | Sweep plausible motion segments and defer contact when the reliable window is full. |
 | 132 | OnPlayerSelectedMenuRow | - | Yes | Handled | Zero-based first-column row index. |

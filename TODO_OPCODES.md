@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 253 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
-| Partial | 79 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
+| Done | 257 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Partial | 78 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1288 | 712 | Platform support has not been reviewed. |
+| Unverified | 1285 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -509,7 +509,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | [`06BE`](src/game/scm_vm.cpp#L9008) | `GET_CAR_ROLL` | Unverified | Done |
 | [`0731`](src/game/scm_vm.cpp#L9009) | `SET_CAR_ROLL` | Unverified | Done |
 | [`077D`](src/game/scm_vm.cpp#L9010) | `GET_CAR_PITCH` | Unverified | Done |
-| [`07D5`](src/game/scm_vm.cpp#L7977) | `APPLY_FORCE_TO_CAR` | Unverified | Done |
+| [`07D5`](src/game/scm_vm.cpp#L7977) | `APPLY_FORCE_TO_CAR` | Done | Done |
 | [`07DA`](src/game/scm_vm.cpp#L8985) | `ADD_TO_CAR_ROTATION_VELOCITY` | Done | Done |
 | [`07DB`](src/game/scm_vm.cpp#L8986) | `SET_CAR_ROTATION_VELOCITY` | Done | Done |
 
@@ -720,7 +720,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
 | [`07FE`](src/game/scm_vm.cpp#L8337) | `GIVE_MELEE_ATTACK_TO_CHAR` | Done | Done |
-| [`05BB`](src/game/scm_vm.cpp#L8447) | `TASK_FALL_AND_GET_UP` | Partial | Done |
+| [`05BB`](src/game/scm_vm.cpp#L8447) | `TASK_FALL_AND_GET_UP` | Done | Done |
 | [`0673`](src/game/scm_vm.cpp#L8447) | `TASK_DIVE_AND_GET_UP` | Unverified | Done |
 | [`0946`](src/game/scm_vm.cpp#L8331) | `SET_CHAR_USES_UPPERBODY_DAMAGE_ANIMS_ONLY` | Unverified | Done |
 | [`0688`](src/game/scm_vm.cpp#L8445) | `TASK_TOGGLE_PED_THREAT_SCANNER` | Unverified | Done |
@@ -1849,8 +1849,8 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`050F`](src/game/scm_vm.cpp#L7420) | `GET_MAX_WANTED_LEVEL` | Done | Unverified |
 | [`0512`](src/game/scm_vm.cpp#L11186) | `PRINT_HELP_FOREVER` | Unverified | Unverified |
 | [`054C`](src/game/scm_vm.cpp#L12439) | `LOAD_MISSION_TEXT` | Unverified | Unverified |
-| [`054E`](src/game/scm_vm.cpp#L9873) | `CLEAR_CHAR_LAST_DAMAGE_ENTITY` | Unverified | Unverified |
-| [`054F`](src/game/scm_vm.cpp#L9874) | `CLEAR_CAR_LAST_DAMAGE_ENTITY` | Unverified | Unverified |
+| [`054E`](src/game/scm_vm.cpp#L9873) | `CLEAR_CHAR_LAST_DAMAGE_ENTITY` | Done | Unverified |
+| [`054F`](src/game/scm_vm.cpp#L9874) | `CLEAR_CAR_LAST_DAMAGE_ENTITY` | Done | Unverified |
 | [`0550`](src/game/scm_vm.cpp#L10504) | `FREEZE_OBJECT_POSITION` | Unverified | Unverified |
 | [`0555`](src/game/scm_vm.cpp#L7492) | `REMOVE_WEAPON_FROM_CHAR` | Done | Unverified |
 | [`055D`](src/game/scm_vm.cpp#L5878) | `MAKE_PLAYER_FIRE_PROOF` | Unverified | Unverified |
@@ -3787,20 +3787,20 @@ Extension commands are catalogued separately from the stock game. Their presence
 | `0B44` | `SAMP_CREATE_3D_TEXT` | Unverified | Unverified | SAMPFUNCS |
 | `0B45` | `SAMP_DELETE_3D_TEXT` | Unverified | Unverified | SAMPFUNCS |
 | `0B46` | `SAMP_DOES_3D_TEXT_EXIST` | Unverified | Unverified | SAMPFUNCS |
-| `0B47` | `SAMP_CLOSE_ACTIVE_DIALOG_WITH_BUTTON` | Unverified | Unverified | SAMPFUNCS |
-| `0B48` | `SAMP_GET_ACTIVE_DIALOG_SELECTED_LIST_ITEM` | Unverified | Unverified | SAMPFUNCS |
-| `0B49` | `SAMP_SELECT_ACTIVE_DIALOG_LIST_ITEM` | Unverified | Unverified | SAMPFUNCS |
+| `0B47` | `SAMP_CLOSE_ACTIVE_DIALOG_WITH_BUTTON` | Done | Unverified | SAMPFUNCS |
+| `0B48` | `SAMP_GET_ACTIVE_DIALOG_SELECTED_LIST_ITEM` | Done | Unverified | SAMPFUNCS |
+| `0B49` | `SAMP_SELECT_ACTIVE_DIALOG_LIST_ITEM` | Done | Unverified | SAMPFUNCS |
 | `0B4A` | `SAMP_GET_ACTIVE_DIALOG_EDITBOX_TEXT` | Unverified | Unverified | SAMPFUNCS |
 | `0B4B` | `SAMP_SET_ACTIVE_DIALOG_EDITBOX_TEXT` | Unverified | Unverified | SAMPFUNCS |
-| `0B4C` | `SAMP_IS_DIALOG_ACTIVE` | Unverified | Unverified | SAMPFUNCS |
-| `0B4D` | `SAMP_GET_DIALOG_STYLE` | Unverified | Unverified | SAMPFUNCS |
-| `0B4E` | `SAMP_GET_DIALOG_ID` | Unverified | Unverified | SAMPFUNCS |
+| `0B4C` | `SAMP_IS_DIALOG_ACTIVE` | Done | Unverified | SAMPFUNCS |
+| `0B4D` | `SAMP_GET_DIALOG_STYLE` | Done | Unverified | SAMPFUNCS |
+| `0B4E` | `SAMP_GET_DIALOG_ID` | Done | Unverified | SAMPFUNCS |
 | `0B4F` | `SAMP_GET_GAMESTATE` | Unverified | Unverified | SAMPFUNCS |
 | `0B50` | `SAMP_GET_OBJECT_BY_ID` | Unverified | Unverified | SAMPFUNCS |
 | `0B51` | `SAMP_GET_PICKUP_BY_ID` | Unverified | Unverified | SAMPFUNCS |
 | `0B52` | `SAMP_GET_OBJECT_ID` | Unverified | Unverified | SAMPFUNCS |
 | `0B53` | `SAMP_GET_PICKUP_ID` | Unverified | Unverified | SAMPFUNCS |
-| `0B54` | `SAMP_GET_DIALOG_LIST_ITEMS_COUNT` | Unverified | Unverified | SAMPFUNCS |
+| `0B54` | `SAMP_GET_DIALOG_LIST_ITEMS_COUNT` | Done | Unverified | SAMPFUNCS |
 | `0B55` | `SF_WORLD_COORDS_TO_WINDOW_SCREEN_COORDS` | Unverified | Unverified | SAMPFUNCS |
 | `0B56` | `SF_SET_BUTTON` | Unverified | Unverified | SAMPFUNCS |
 | `0B57` | `SAMP_GET_PLAYER_ANIMATION` | Unverified | Unverified | SAMPFUNCS |
@@ -3813,7 +3813,7 @@ Extension commands are catalogued separately from the stock game. Their presence
 | `0B5E` | `SF_GET_CURSOR_COORD` | Unverified | Unverified | SAMPFUNCS |
 | `0B5F` | `SF_WINDOW_SCREEN_COORDS_TO_GAME_SCREEN_COORDS` | Unverified | Unverified | SAMPFUNCS |
 | `0B60` | `SF_GAME_SCREEN_COORDS_TO_WINDOW_SCREEN_COORDS` | Unverified | Unverified | SAMPFUNCS |
-| `0B61` | `SAMP_IS_MY_PLAYER_SPAWNED` | Unverified | Unverified | SAMPFUNCS |
+| `0B61` | `SAMP_IS_MY_PLAYER_SPAWNED` | Done | Unverified | SAMPFUNCS |
 | `0B62` | `SAMP_GET_PLAYER_SPECIAL_ACTION` | Done | Unverified | SAMPFUNCS |
 | `0B63` | `SAMP_UNHOOK_LOCAL_CHAT_COMMAND` | Unverified | Unverified | SAMPFUNCS |
 | `0B64` | `SAMP_IS_PLAYER_NPC` | Unverified | Unverified | SAMPFUNCS |
@@ -3924,7 +3924,7 @@ Extension commands are catalogued separately from the stock game. Their presence
 | `0BCD` | `SAMP_SEND_EDIT_OBJECT` | Done | Unverified | SAMPFUNCS |
 | `0BCE` | `SAMP_SEND_EDIT_ATTACHED_OBJECT` | Done | Unverified | SAMPFUNCS |
 | `0BCF` | `SAMP_SEND_REQUEST_INTERIOR_CHANGE` | Unverified | Unverified | SAMPFUNCS |
-| `0BD0` | `SAMP_SEND_REQUEST_SPAWN` | Unverified | Unverified | SAMPFUNCS |
+| `0BD0` | `SAMP_SEND_REQUEST_SPAWN` | Done | Unverified | SAMPFUNCS |
 | `0BD1` | `SAMP_SEND_PICKED_UP_PICKUP` | Unverified | Unverified | SAMPFUNCS |
 | `0BD2` | `SAMP_SEND_MENU_SELECT_ROW` | Unverified | Unverified | SAMPFUNCS |
 | `0BD3` | `SAMP_SEND_QUIT_MENU` | Unverified | Unverified | SAMPFUNCS |

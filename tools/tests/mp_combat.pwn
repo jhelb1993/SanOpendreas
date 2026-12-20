@@ -10,6 +10,11 @@ public OnGameModeInit() {
 }
 public OnPlayerSpawn(playerid) { GivePlayerWeapon(playerid,WEAPON_COLT45,100); SetPlayerArmedWeapon(playerid,WEAPON_COLT45); return 1; }
 public OnPlayerCommandText(playerid,cmdtext[]) {
+    if (!strcmp(cmdtext,"/unarmed")) {
+        ResetPlayerWeapons(playerid);
+        SetPlayerFacingAngle(playerid,0.0);
+        return 1;
+    }
     if (!strcmp(cmdtext,"/slide")) {
         MoveObject(crate,2489.0,-1655.0,13.5,5.0);
         return 1;
