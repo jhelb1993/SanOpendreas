@@ -19,7 +19,9 @@ void Downloads::reset() {
     closeTransfer();
     for (auto& m:models) m.type=0;
     ++revision;
-    cursor=total=received=budget=world=0;
+    cursor=total=received=budget=world=redirects=0;
+    resolving=false;
+    host[0]=resource[0]=0;
     pending=false;
     stage=Idle;
 }
@@ -73,42 +75,218 @@ const char* Downloads::receive(unsigned code,const uint8_t* p,unsigned n,const C
     } else if (code==183 && stage==Url) {
         if (n<8 || p[0]!=6 || n!=7u+p[6]) return "BAD DL URL";
         if (p[1]!=1+cursor%2 || integer(p+2,4)!=models[cursor/2].crc[cursor%2]) return nullptr;
-        // Never resolve names or follow redirects. Connect only to the selected
-        // IPv4 peer on the game port or the default artwork port.
-        char url[256]{},prefix[32];
+        char url[256]{};
         memcpy(url,p+7,p[6]);
-        for (unsigned i=0;i<p[6];i++) if (p[7+i]<33 || p[7+i]>126) return "BAD DL URL";
-        snprintf(prefix,sizeof prefix,"http://%s:",cfg.ip);
-        if (strncmp(url,prefix,strlen(prefix))) return "DL REQUIRES SAME HOST HTTP";
-        char* port=url+strlen(prefix);
-        char* route=strchr(port,'/');
-        if (!route) return "BAD DL URL";
-        *route++=0;
-        if (strcmp(port,cfg.port) && strcmp(port,"7777")) return "DL PORT NOT ALLOWED";
-        snprintf(request,sizeof request,"GET /%s HTTP/1.0\r\nHost: %s:%s\r\nUser-Agent: SAMP/0.3\r\nConnection: close\r\n\r\n",route,cfg.ip,port);
-#ifdef __vita__
-        SceNetSockaddrIn a{};
-        a.sin_len=sizeof a;
-        a.sin_family=SCE_NET_AF_INET;
-        a.sin_port=sceNetHtons(atoi(port));
-        int yes=1;
-        fd=sceNetSocket("dl",SCE_NET_AF_INET,SCE_NET_SOCK_STREAM,SCE_NET_IPPROTO_TCP);
-        if (fd<0 || sceNetInetPton(SCE_NET_AF_INET,cfg.ip,&a.sin_addr)!=1 ||
-            sceNetSetsockopt(fd,SCE_NET_SOL_SOCKET,SCE_NET_SO_NBIO,&yes,sizeof yes)<0) return "DL SOCKET ERROR";
-        int result=sceNetConnect(fd,reinterpret_cast<SceNetSockaddr*>(&a),sizeof a);
-        if (result<0 && unsigned(result)!=SCE_NET_ERROR_EINPROGRESS) return "DL CONNECT ERROR";
-#else
-        sockaddr_in a{};
-        a.sin_family=AF_INET;
-        a.sin_port=htons(atoi(port));
-        fd=socket(AF_INET,SOCK_STREAM,0);
-        if (fd<0 || inet_pton(AF_INET,cfg.ip,&a.sin_addr)!=1 || fcntl(fd,F_SETFL,O_NONBLOCK)<0 ||
-            (connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof a)<0 && errno!=EINPROGRESS)) return "DL CONNECT ERROR";
-#endif
-        stage=Connect;
-        since=now;
+        if (strlen(url)!=p[6]) return "BAD DL URL";
+        redirects=0;
+        return openURL(cfg,url,now);
     }
     return nullptr;
+}
+
+// The worker owns no session memory. A cancelled lookup may finish after
+// disconnect, but only a matching hostname can consume its result.
+namespace {
+struct ArtworkDNS {
+    char host[254]{};
+    uint32_t address{};
+    std::atomic<bool> running{false};
+    void resolve() {
+#ifdef __vita__
+        int id=sceNetResolverCreate("artwork",nullptr,0);
+        if (id>=0) {
+            SceNetInAddr ip{};
+            if (!sceNetResolverStartNtoa(id,host,&ip,5000000,1,0)) address=ip.s_addr;
+            sceNetResolverDestroy(id);
+        }
+#else
+        addrinfo hints{},*list=nullptr;
+        hints.ai_family=AF_INET;
+        hints.ai_socktype=SOCK_STREAM;
+        if (!getaddrinfo(host,nullptr,&hints,&list)) {
+            for (auto* p=list;p;p=p->ai_next) if (p->ai_family==AF_INET && p->ai_addrlen>=sizeof(sockaddr_in)) {
+                address=reinterpret_cast<sockaddr_in*>(p->ai_addr)->sin_addr.s_addr;
+                if (Downloads::publicAddress(address)) break;
+            }
+            freeaddrinfo(list);
+        }
+#endif
+        running.store(false);
+    }
+    bool start(const char* name) {
+        strcpy(host,name);
+        address=0;
+        running.store(true);
+#ifdef __3DS__
+        if (threadCreate([](void* p){ static_cast<ArtworkDNS*>(p)->resolve(); },this,32768,0x31,-2,true)) return true;
+#elif defined(__vita__)
+        auto* t=SDL_CreateThread([](void* p){ static_cast<ArtworkDNS*>(p)->resolve(); return 0; },"artwork",this);
+        if (t) { SDL_DetachThread(t); return true; }
+#else
+        pthread_t t;
+        if (!pthread_create(&t,nullptr,[](void* p)->void* {
+            static_cast<ArtworkDNS*>(p)->resolve();
+            return nullptr;
+        },this)) { pthread_detach(t); return true; }
+#endif
+        running.store(false);
+        return false;
+    }
+} artworkDNS;
+}
+
+// Inspect the same network-order bytes used by connect(), including DNS results.
+bool Downloads::publicAddress(uint32_t address) {
+    uint8_t ip[4];
+    memcpy(ip,&address,4);
+    const unsigned a=ip[0],b=ip[1],c=ip[2];
+    return a && a!=10 && a!=127 && a<224 &&
+        !(a==100 && b>=64 && b<=127) && !(a==169 && b==254) &&
+        !(a==172 && b>=16 && b<=31) &&
+        !(a==192 && (b==168 || (b==0 && (c==0 || c==2)) || (b==88 && c==99))) &&
+        !(a==198 && (b==18 || b==19 || (b==51 && c==100))) &&
+        !(a==203 && b==0 && c==113);
+}
+
+const char* Downloads::openURL(const Config& cfg,const char* url,uint32_t now) {
+    if (!*url || strlen(url)>1023) return "BAD DL URL";
+    for (const char* p=url;*p;p++) if (*p<33 || *p>126 || *p=='\\') return "BAD DL URL";
+    char route[1024];
+    const bool http=!strncasecmp(url,"http://",7);
+    if (http || (redirects && !strncmp(url,"//",2))) {
+        const char* authority=url+(http ? 7 : 2);
+        size_t n=strcspn(authority,"/:?#");
+        if (!n || n>=sizeof host) return "BAD DL HOST";
+        memcpy(host,authority,n);
+        host[n]=0;
+        unsigned label=0;
+        for (unsigned i=0;i<n;i++) {
+            char c=host[i];
+            if (c=='.') {
+                if (!label || host[i-1]=='-') return "BAD DL HOST";
+                label=0;
+            } else {
+                if (!((c>='0' && c<='9') || (c>='a' && c<='z') || (c>='A' && c<='Z') ||
+                      (c=='-' && label)) || ++label>63) return "BAD DL HOST";
+            }
+        }
+        if (!label || host[n-1]=='-') return "BAD DL HOST";
+        const char* p=authority+n;
+        port=80;
+        if (*p==':') {
+            port=0;
+            for (++p;*p>='0' && *p<='9';++p) {
+                port=port*10+(*p-'0');
+                if (port>65535) return "BAD DL PORT";
+            }
+            if (!port) return "BAD DL PORT";
+        }
+        if (*p && *p!='/' && *p!='?' && *p!='#') return "BAD DL URL";
+        if (*p=='/') ++p;
+        snprintf(route,sizeof route,"/%s",p);
+    } else {
+        if (!redirects || url[strcspn(url,":/?#")]==':') return "DL REQUIRES HTTP";
+        size_t keep=0;
+        if (*url!='/') {
+            keep=strcspn(resource,"?");
+            if (*url!='?' && *url!='#') while (keep && resource[keep-1]!='/') --keep;
+        }
+        if (keep+strlen(url)>=sizeof route) return "DL URL LIMIT";
+        memcpy(route,resource,keep);
+        strcpy(route+keep,url);
+    }
+    route[strcspn(route,"#")]=0;
+    // Resolve literal dot segments, keeping the query and encoded octets intact.
+    char* out=resource;
+    for (const char* part=route;*part;) {
+        if (*part=='?') { strcpy(out,part); out+=strlen(part); break; }
+        const size_t length=strcspn(part+1,"/?")+1;
+        const bool parent=length==3 && !memcmp(part,"/..",3);
+        if (parent || (length==2 && part[1]=='.')) {
+            if (parent) while (out>resource && *--out!='/') {}
+            if (part[length]!='/') *out++='/';
+        } else {
+            memcpy(out,part,length);
+            out+=length;
+        }
+        part+=length;
+    }
+    *out=0;
+    const bool same=!strcmp(host,cfg.ip) && (port==unsigned(atoi(cfg.port)) || port==7777);
+    if (!same && (!cfg.publicDL || (port!=80 && port!=8080 && port!=7777))) return "DL HOST OR PORT BLOCKED";
+    char suffix[8];
+    snprintf(suffix,sizeof suffix,":%u",port);
+    int len=snprintf(request,sizeof request,"GET %s HTTP/1.0\r\nHost: %s%s\r\nUser-Agent: SAMP/0.3\r\nConnection: close\r\n\r\n",
+                     resource,host,port==80 ? "" : suffix);
+    if (len<0 || unsigned(len)>=sizeof request) return "DL URL LIMIT";
+    since=now;
+    uint32_t ip=0;
+#ifdef __vita__
+    bool numeric=sceNetInetPton(SCE_NET_AF_INET,host,&ip)==1;
+#else
+    bool numeric=inet_pton(AF_INET,host,&ip)==1;
+#endif
+    if (numeric) return connectHTTP(ip,same);
+    if (!strchr(host,'.') || same) return "BAD DL HOST";
+    stage=Resolve;
+    resolving=false;
+    return nullptr;
+}
+
+const char* Downloads::connectHTTP(uint32_t ip,bool same) {
+    if (!same && !publicAddress(ip)) return "DL NONPUBLIC ADDRESS";
+#ifdef __vita__
+    SceNetSockaddrIn a{};
+    a.sin_len=sizeof a;
+    a.sin_family=SCE_NET_AF_INET;
+    a.sin_addr.s_addr=ip;
+    a.sin_port=sceNetHtons(port);
+    int yes=1;
+    fd=sceNetSocket("dl",SCE_NET_AF_INET,SCE_NET_SOCK_STREAM,SCE_NET_IPPROTO_TCP);
+    if (fd<0 ||
+        sceNetSetsockopt(fd,SCE_NET_SOL_SOCKET,SCE_NET_SO_NBIO,&yes,sizeof yes)<0) return "DL SOCKET ERROR";
+    int result=sceNetConnect(fd,reinterpret_cast<SceNetSockaddr*>(&a),sizeof a);
+    if (result<0 && unsigned(result)!=SCE_NET_ERROR_EINPROGRESS) return "DL CONNECT ERROR";
+#else
+    sockaddr_in a{};
+    a.sin_family=AF_INET;
+    a.sin_addr.s_addr=ip;
+    a.sin_port=htons(port);
+    fd=socket(AF_INET,SOCK_STREAM,0);
+    if (fd<0 || fcntl(fd,F_SETFL,O_NONBLOCK)<0 ||
+        (connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof a)<0 && errno!=EINPROGRESS)) return "DL CONNECT ERROR";
+#endif
+    stage=Connect;
+    return nullptr;
+}
+
+const char* Downloads::response(const Config& cfg,uint32_t now) {
+    if (used<13 || (memcmp(header,"HTTP/1.1 ",9) && memcmp(header,"HTTP/1.0 ",9)) ||
+        header[12]!=' ' || memchr(header,0,used)) return "DL HTTP ERROR";
+    if (!memcmp(header+9,"200",3)) {
+        snprintf(temp,sizeof temp,"%s.part",path);
+        file=fopen(temp,"wb");
+        if (!file) return "DL CACHE ERROR";
+        stage=Body;
+        return nullptr;
+    }
+    if (memcmp(header+9,"301",3) && memcmp(header+9,"302",3) && memcmp(header+9,"303",3) &&
+        memcmp(header+9,"307",3) && memcmp(header+9,"308",3)) return "DL HTTP ERROR";
+    if (++redirects>5) return "DL REDIRECT LIMIT";
+    header[used-1]=0;
+    char* location=nullptr;
+    for (char* line=header;auto* end=strstr(line,"\r\n");line=end+2) {
+        *end=0;
+        if (strncasecmp(line,"Location:",9)) continue;
+        if (location) return "DL MULTIPLE LOCATIONS";
+        location=line+9;
+        location+=strspn(location," \t");
+        char* tail=end;
+        while (tail>location && (tail[-1]==' ' || tail[-1]=='\t')) *--tail=0;
+    }
+    if (!location || !*location) return "DL MISSING LOCATION";
+    closeTransfer();
+    return openURL(cfg,location,now);
 }
 
 static uint32_t modelCRC(uint32_t value,const uint8_t* p,unsigned n) {
@@ -156,6 +334,16 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
     if (stage==Idle) return nullptr;
     if (now-since>20000) return "DL TIMEOUT";
     if (received!=total || stage==Confirm || stage==Url) return nullptr;
+    if (stage==Resolve) {
+        if (artworkDNS.running.load()) return nullptr;
+        if (!resolving) {
+            if (!artworkDNS.start(host)) return "DL RESOLVER ERROR";
+            resolving=true;
+            return nullptr;
+        }
+        if (strcmp(artworkDNS.host,host) || !artworkDNS.address) return "DL DNS ERROR";
+        return connectHTTP(artworkDNS.address,false);
+    }
     if (stage==Scan) {
         if (now-since<100) return nullptr;
         for (;cursor<total*2;cursor++) {
@@ -223,12 +411,8 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
                 if (used==sizeof header) return "DL HEADER LIMIT";
                 header[used++]=buf[pos++];
                 if (used>=4 && !memcmp(header+used-4,"\r\n\r\n",4)) {
-                    if (used<13 || (memcmp(header,"HTTP/1.1 200 ",13) && memcmp(header,"HTTP/1.0 200 ",13)))
-                        return "DL HTTP ERROR";
-                    snprintf(temp,sizeof temp,"%s.part",path);
-                    file=fopen(temp,"wb");
-                    if (!file) return "DL CACHE ERROR";
-                    stage=Body;
+                    if (auto why=response(cfg,now)) return why;
+                    if (stage!=Body) return nullptr; // discard any redirect body
                     break;
                 }
             }

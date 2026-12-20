@@ -110,9 +110,17 @@ Node* onward(Node& a,Node& b,bool chase=false) {
     float score=chase ? -10000.f : -2.f;
     float x=b.p.x-a.p.x,y=b.p.y-a.p.y;
     float length=hypotf(x,y);
+    // A pedestrian can double back after the next link was chosen.
+    // Permit the return lane only when the target is well behind the
+    // junction. Avoid alternating between two nodes at a blocked corner.
+    bool reverse=false;
+    if (chase && !current().occupied) {
+        float dx=player::g.x-b.p.x*.125f,dy=player::g.y-b.p.y*.125f;
+        reverse=dx*x+dy*y<-.8f*length*fmaxf(25,hypotf(dx,dy));
+    }
     for (int i=0;i<b.p.numLinks;i++) {
         Node* n=link(b,i,chase);
-        if (!n || n==&a) continue;
+        if (!n || (n==&a && !reverse)) continue;
         float u=n->p.x-b.p.x,v=n->p.y-b.p.y;
         float len=hypotf(u,v);
         if (len<8) continue;
@@ -198,7 +206,7 @@ void advance(int i,float r) {
     const float dx=tx-c.x,dy=ty-c.y;
     const float distance=chase ? hypotf(dx,dy) : 0;
     const bool moving=driving && speed>=2;
-    const bool pullUp=chase && driving && !moving;
+    const bool pullUp=chase && !moving;
     const float forward=dy*cosf(c.heading)-dx*sinf(c.heading);
     if (d.barrierTicks) {
         // Release the cross-lane stop if the player passes, turns away,
@@ -216,10 +224,12 @@ void advance(int i,float r) {
             c.mission=BlockFar;
         // CCarAI::FindSwitchDistanceClose/Far. Keep the lane route while
         // a wall, a height difference or a blind corner separates the cars.
-        bool close=distance<=(d.direct ? 50 : 20);
-        // A fast patrol needs more than the normal 20 m switch distance
-        // to stop. Commit to a clear approach before the next lane bend.
-        if (pullUp && distance<50 && forward>.8f*distance) close=true;
+        bool close=distance<=(d.direct ? (driving ? 50 : 60) : 20);
+        // A pedestrian may be behind us after a pass or a sudden exit.
+        // Turn back along a clear street instead of following the next
+        // junction away. Leave room to complete the turn before rerouting.
+        if (pullUp && distance<50 && (forward>.8f*distance || (!driving && forward<0)))
+            close=true;
         if (!close && moving && distance<40)
             close=vx(target)*dx+vy(target)*dy<-.65f*speed*distance;
         if (close) {
@@ -238,6 +248,7 @@ void advance(int i,float r) {
     float x=route.targetX-c.x,y=route.targetY-c.y;
     // A blended turn can bypass the lane endpoint. Also check its normal plane.
     if (x*x+y*y<9 || x*(route.bx-route.ax)+y*(route.by-route.ay)<=0) {
+        if (chase && !driving && !d.direct) d.next=onward(*d.from,*d.to,true);
         if (!d.next && chase) d.next=d.from;
         if (!d.next) { c.speed=0; ++d.stopped; return; }
         d.junction={}; d.pass={};
@@ -259,14 +270,19 @@ void advance(int i,float r) {
             x+=vx(target)*lead; y+=vy(target)*lead;
             if (c.mission==HandbrakeStop && distance<10 &&
                 dx*vx(target)+dy*vy(target)<0) wanted=0;
-        } else {
-            const float gap=driving ? 6.f : 5.f;
-            wanted=fminf(wanted,sqrtf(16*fmaxf(0,distance-gap)));
         }
     } else if (remaining<196) wanted/=1+bend;
-    // v² = 2as. Reserve braking distance on the road graph too, before
-    // a direct line opens. steerTraffic can brake at 10.8 m/s² at full grip.
-    if (pullUp && (distance>20 || d.direct)) wanted=fminf(wanted,sqrtf(16*fminf(1,c.aiTraction)*fmaxf(0,distance-7)));
+    // On a clear approach use stopping distance instead of crawling
+    // the final 20 m at the pedestrian pursuit speed. Keep a margin
+    // below the available 15 m/s² (10.8 on the road graph).
+    const bool brakingForExit=pullUp && d.direct;
+    if (brakingForExit && !driving && forward>.8f*distance)
+        wanted=fmaxf(wanted,fminf(13.f,c.cruise));
+    if (pullUp && (distance>20 || d.direct)) {
+        const float gap=driving ? 7.f : 5.f;
+        const float decel=brakingForExit ? 12.f : 8.f;
+        wanted=fminf(wanted,sqrtf(2*decel*fminf(1,c.aiTraction)*fmaxf(0,distance-gap)));
+    }
     wanted*=1-.15f*c.flatCount();
     bool east=fabsf(route.laneY)>fabsf(route.laneX);
     if (!chase || c.style!=2) wanted=fminf(wanted,d.junction.limit(ticks,east,d.to->signal,remaining,c.speed));
@@ -286,14 +302,14 @@ void advance(int i,float r) {
     };
     for (const auto& b:cars)
         if (b.exists && !b.noCollision && &b!=&c) {
-            if (d.direct && moving && &b==&target) continue;
+            if (d.direct && driving && &b==&target) continue;
             if (d.pass.target && !d.pass.returning && &b==&cars[d.pass.target-1]) continue;
             yieldTo(b.x,b.y,b.z,6,2.25f);
         }
-    if (!current().occupied) yieldTo(player::g.x,player::g.y,player::g.z,3.5f,1.55f);
+    if (!driving && !brakingForExit) yieldTo(player::g.x,player::g.y,player::g.z,3.5f,1.55f);
     Car next=c;
     float turn=remainderf(atan2f(-x,y)-c.heading,6.2831853f);
-    if (pullUp && d.direct && distance<=9 && fabsf(c.z-target.z)<3) {
+    if (brakingForExit && distance<=(driving ? 9.f : 7.f)) {
         // Already in arrest range. Hold the heading even when the target
         // passes the bumper or the line trace clips a nearby street prop.
         wanted=turn=0;
@@ -308,7 +324,7 @@ void advance(int i,float r) {
         }
         next.brakeLights=c.speed>wanted+.5f;
     }
-    steerTraffic(next,wanted,turn,chase);
+    steerTraffic(next,wanted,turn,chase,brakingForExit);
     applyAirResistance(next);
     float travel=next.speed/60;
     next.x-=travel*sinf(next.heading);

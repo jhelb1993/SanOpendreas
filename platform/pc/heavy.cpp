@@ -1,13 +1,17 @@
 #include "platform/pc/street.h"
 #include "platform/pc/heavy.h"
+#include "platform/pc/ground_light.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
 #include "platform/pc/scm.h"
 #include "game/player.h"
+#include "game/world.h"
+#include "game/particles.h"
 #include "game/collision.h"
 #include "game/scm_vm.h"
 #include "audio/aeaudio.h"
+#include "audio/aepedaudio.h"
 #include "audio/aesoundmanager.h"
 #include "audio/audioengine.h"
 #include <GL/gl.h>
@@ -28,6 +32,33 @@ struct Vec {
 bool cast(Vec a,Vec b,col::Hit& hit) {
     float start[]={a.x,a.y,a.z},end[]={b.x,b.y,b.z};
     return col::castSegment(start,end,hit);
+}
+// Cosmetic pool independent of the explosive projectile budget. A pellet
+// gets a short impact but only the primary ray ejects a case.
+struct Round {
+    Vec start,end,normal,casePos,velocity;
+    float age;
+    unsigned kind;
+    bool active,eject,shell,bounced;
+};
+Round rounds[32]{};
+unsigned nextRound;
+void stepRound(Round& r) {
+    constexpr float dt=1.f/60;
+    r.age+=dt;
+    if (r.age>1.1f || (!r.eject && r.age>.32f)) { r.active=false; return; }
+    if (!r.eject) return;
+    r.velocity.z-=9.81f*dt;
+    Vec next=r.casePos+r.velocity*dt;
+    col::Hit wall;
+    if (cast(r.casePos,next,wall)) {
+        Vec n{wall.nx,wall.ny,wall.nz};
+        if (r.bounced) { r.eject=false; return; }
+        r.bounced=true;
+        r.velocity=(r.velocity-n*(1.55f*r.velocity.dot(n)))*.63f;
+        next=Vec{wall.x,wall.y,wall.z}+n*.015f;
+    }
+    r.casePos=next;
 }
 struct Projectile {
     int owner,type,life,target,attached,model;
@@ -57,7 +88,7 @@ template<class F> void actors(F f) {
 }
 // CExplosion::AddExplosion and CFireManager. Apply each pulse only once.
 // In multiplayer only the shooter and the affected local player report it.
-void damage(const Projectile& b) {
+void damage(const Projectile& b,int wreck=0) {
     const bool flame=b.type==37;
     const float radius=b.radius>0 ? b.radius : 8;
     auto power=[&](Vec pos) {
@@ -73,6 +104,27 @@ void damage(const Projectile& b) {
     };
     actors([&](int h,Vec pos) {
         if ((flame && h==b.owner) || (mp_playing() && h!=1 && b.owner!=1)) return;
+        // CVehicle::KillPedsInVehicle. Seat membership wins over stale
+        // animation coordinates, occlusion and normal distance falloff.
+        if (wreck && mp_playing()) {
+            // Each client resolves only its own received damage.
+            if (h!=1) return;
+            if (pc_car::cars[wreck-1].occupied) {
+                mp_game::heavyImpact(0,1,scm::Blast,200);
+                return;
+            }
+        } else if (wreck) {
+            auto* patrol=pc_police::officer(h);
+            const auto* s=pc_ped::lookup(h);
+            bool inside=h==1 ? pc_car::cars[wreck-1].occupied :
+                        patrol ? patrol->unit==wreck : s && s->car==wreck;
+            if (inside) {
+                int lethal=h==1 ? int(ceilf(player::g.health+player::g.armour)) :
+                                  s->health+s->armour;
+                pc_ped::scriptHit(h,lethal,false,scm::Blast,b.owner);
+                return;
+            }
+        }
         int hp=int(power(pos)+.5f);
         if (!hp) return;
         if (mp_playing()) mp_game::heavyImpact(b.owner,h,b.type,hp);
@@ -81,6 +133,12 @@ void damage(const Projectile& b) {
     for (int i=0;i<pc_car::Capacity;i++) {
         auto& c=pc_car::cars[i];
         if (!c.exists || !c.health || !pc_scm::rules().allowsCar({c.rules},scm::EntityRules::proofFor(b.type),b.owner==1)) continue;
+        if (wreck && mp_playing()) {
+            if (!c.occupied || mp_game::passenger()) continue;
+            int loss=int(power(center(c))*9);
+            if (loss>0) c.health=c.health>loss ? c.health-loss : 1;
+            continue;
+        }
         float strength=power(center(c));
         if (flame) {
             const auto& body=pc_car::modelFor(c.type).body;
@@ -92,11 +150,14 @@ void damage(const Projectile& b) {
         int hp=int(strength*(flame ? 3 : 9));
         if (!hp) continue;
         if (mp_playing()) { mp_game::heavyCar(i,hp,b.owner); continue; }
-        c.health=c.health>hp ? c.health-hp : 0;
+        // Fire and secondary vehicle blasts ignite nearby engines.
+        // Never recurse through a whole row of parked cars in one frame.
+        c.health=c.health>hp ? c.health-hp : (flame || wreck ? 1 : 0);
         c.playerDamage=b.owner==1;
         auto& log=pc_scm::runtime().damage;
         log.record(scm::Parent::Car,i+1,scm::Parent::Char,b.owner);
         log.setCause(scm::Parent::Car,i+1,b.type);
+        if (!c.health) pc_car::explode(c);
     }
 }
 constexpr int FlameEvent=3700;
@@ -182,6 +243,18 @@ void step(Projectile& b) {
     }
 }
 }
+void vehicleBlast(int car) {
+    const auto& c=pc_car::cars[car-1];
+    Projectile event{};
+    event.pos=center(c);
+    event.radius=9; // CExplosion::AddExplosion, EXPLOSION_CAR (4)
+    event.owner=!mp_playing() && c.playerDamage ? 1 : 0;
+    event.type=scm::Blast;
+    event.life=18;
+    pc_scm::runtime().effects.recordExplosion(c.x,c.y,c.z,4,world::area());
+    if (!mp_playing() || !mp_spectating()) damage(event,car);
+    for (auto& b:shots) if (!b.life) { b=event; break; }
+}
 void blast(float x,float y,float z,bool audible,int type,float radius,bool server) {
     // CExplosion::AddExplosion radii indexed by eExplosionType.
     static constexpr float radii[]={9,6,10,10,9,9,25,25,10,10,10,3,3};
@@ -196,12 +269,60 @@ void blast(float x,float y,float z,bool audible,int type,float radius,bool serve
 void detonate(int actor) {
     for (auto& b:shots) if (b.life && b.owner==actor && b.type==39) explode(b);
 }
+unsigned activeShots() {
+    unsigned count=0;
+    for (const auto& r:rounds) if (r.active) ++count;
+    return count;
+}
+void shot(int weapon,const float* from,const float* to,unsigned kind,bool eject) {
+    if (weapon && (weapon<22 || (weapon>34 && weapon!=38))) return;
+    // Secondary pellets do not consume extra mixer voices.
+    const bool audible=audio::enabled() && (eject || !weapon);
+    if (!particles::enabled && !audible) return;
+    Vec a{from[0],from[1],from[2]},b{to[0],to[1],to[2]};
+    float distance=(b-a).length();
+    if (!(distance>.001f && std::isfinite(distance))) return;
+    Vec dir=(b-a)*(1/distance);
+    Round r{};
+    r.active=true;
+    r.start=a;
+    r.end=b;
+    r.normal=dir*(-1);
+    r.kind=kind;
+    // BulletSync type zero can end at a wall or in empty air. Only
+    // generate chips at actual geometry, including remote object hits.
+    col::Hit wall;
+    bool surface=kind!=2 && cast(a,b+dir*.025f,wall);
+    if (surface) {
+        r.end={wall.x,wall.y,wall.z};
+        r.normal={wall.nx,wall.ny,wall.nz};
+        r.kind=pc_car::sandSurface(wall.surface) ? 5 : 3;
+    }
+    if (audible && r.kind) {
+        const aeped::Pos pos{r.end.x,r.end.y,r.end.z};
+        if (r.kind==1) aeped::bulletHitPed(pos);
+        else aeped::bulletHitSurface(pos,surface ? wall.surface : 0,r.kind==2);
+    }
+    if (!particles::enabled) return;
+    auto& slot=rounds[nextRound++%32];
+    r.eject=eject && weapon;
+    if (r.eject) {
+        const Vec side=Vec{dir.y,-dir.x,0}.unit();
+        r.shell=weapon>=25 && weapon<=27;
+        r.casePos=a+dir*fminf(.48f,distance*.5f)+side*.16f;
+        r.velocity=side*(1.55f+.17f*(nextRound%5))-dir*.48f+Vec{0,0,1.25f+.18f*(nextRound%4)};
+    }
+    slot=r;
+}
 void clear(int actor) {
     if (!actor && flameTime>0) {
         aesound::cancelEvent(FlameEvent,aesound::OWNER_WEAPON);
         flameTime=0;
     }
-    if (!actor) elapsed=0;
+    if (!actor) {
+        elapsed=0; nextRound=0;
+        for (auto& r:rounds) r={};
+    }
     for (auto& b:shots) if (!actor || b.owner==actor) b={};
 }
 bool sample(int actor,float* xyz,int& type,int& life) {
@@ -270,6 +391,7 @@ void update(float seconds) {
     elapsed+=fminf(.1f,fmaxf(0,seconds))*60;
     while (elapsed>=1) {
         elapsed-=1;
+        for (auto& r:rounds) if (r.active) stepRound(r);
         for (auto& b:shots) if (b.life) step(b);
     }
 }
@@ -285,7 +407,88 @@ static void burst(Vec p,float size,bool hot) {
         }
     }
 }
+static void drawRounds() {
+    if (!particles::enabled) return;
+    const auto& effects=pc_scm::runtime().effects;
+    bool visible=false;
+    for (const auto& r:rounds) if (r.active) { visible=true; break; }
+    if (!visible) for (const auto& p:effects.puffs) if (p.life) { visible=true; break; }
+    if (!visible) return;
+    glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT|GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glBegin(GL_TRIANGLES);
+    auto vertex=[](Vec p) { glVertex3f(p.x,p.z,-p.y); };
+    auto streak=[&](Vec a,Vec b,float width) {
+        for (Vec edge:{Vec{width,0,0},Vec{0,width,width}}) {
+            vertex(a-edge); vertex(a+edge); vertex(b);
+        }
+    };
+    for (const auto& r:rounds) if (r.active) {
+        const float t=r.age;
+        if (r.eject) {
+            const Vec d{.035f*cosf(38*t),.035f*sinf(38*t),.019f};
+            glColor4ub(250,192,83,255);
+            streak(r.casePos-d,r.casePos+d,.015f);
+            if (r.shell) {
+                glColor4ub(175,45,26,255);
+                streak(r.casePos,r.casePos+d*1.5f,.017f);
+            }
+        }
+        if (t<.065f) {
+            const Vec delta=r.end-r.start;
+            float len=delta.length();
+            if (len>2) {
+                Vec dir=delta.unit();
+                float tip=fminf(len,3+900*t);
+                glColor4f(1,.88f,.52f,.65f*(1-t/.065f));
+                streak(r.start+dir*fmaxf(1,tip-7),r.start+dir*tip,.014f);
+            }
+        }
+        // Vehicle impacts already follow the animated panel in car_model.
+        if (!r.kind || r.kind==2 || t>=.3f) continue;
+        float fade=1-t/.3f;
+        for (int i=0;i<5;i++) {
+            Vec v=r.normal*(.8f+.21f*i)+Vec{cosf(i*2.4f),sinf(i*2.4f),.2f*i};
+            if (v.dot(r.normal)<0) v=v*(-1);
+            Vec p=r.end+v*(.035f+t)-Vec{0,0,4.9f*t*t};
+            if (r.kind==1) glColor4f(.55f,.04f,.025f,fade);
+            else if (r.kind==5) glColor4f(.8f,.69f,.5f,fade*.7f);
+            else glColor4f(.92f,.85f,.71f,fade);
+            streak(p,p+v*.052f,(r.kind==5 ? .09f : .045f)*fade);
+        }
+    }
+    // 058A uses the VM's two short-lived world-space flash sprites.
+    for (const auto& p:effects.puffs) {
+        if (!p.life || p.area!=world::area() || !p.duration) continue;
+        const auto& s=p.sprite;
+        glColor4ub(s.r,s.g,s.b,uint8_t(p.alpha*p.life/p.duration));
+        Vec center{s.x,s.y,s.z};
+        float size=s.size*.5f;
+        for (Vec d:{Vec{size,0,0},Vec{0,size,0}}) {
+            vertex(center-d); vertex(center+d); vertex(center+Vec{0,0,size});
+            vertex(center-d); vertex(center+d); vertex(center-Vec{0,0,size});
+        }
+    }
+    glEnd();
+    glPopAttrib();
+}
 void draw() {
+    // CShadows::StoreShadowToBeRendered, SCM 016F. These last one frame
+    // and must remain visible even when particles are disabled.
+    const auto& fx=pc_scm::runtime().effects;
+    for (unsigned i=0;i<fx.shadowCount;i++) {
+        const auto& sh=fx.shadows[i];
+        const auto& c=sh.sprite;
+        col::Hit floor;
+        if (sh.texture<1 || sh.texture>6 || !col::groundAt(c.x,c.y,c.z+.5f,c.z-1.f,floor)) continue;
+        pc_ground::stamp(pc_ground::Mask(sh.texture),floor,sh.angle,c.size,c.size,
+                         c.r/255.f,c.g/255.f,c.b/255.f,sh.alpha/255.f);
+    }
+    drawRounds();
     for (auto& b:shots) if (b.life) {
         if (b.type==39) {
             glPushMatrix();

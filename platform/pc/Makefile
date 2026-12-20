@@ -81,12 +81,12 @@ build/windows/%.o: %.cpp $(HEADERS)
 $(SDL_DIR)/sanopendreas: platform/pc/controller_sdl.h $(SDL_C) $(HEADERS) platform/pc/main_sdl.c $(SDL_CPP_OBJ)
 	$(SDL_CC) $(SDL_FLAGS) $(CFLAGS) $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl) \
 		-DPC_PROFILE='"$(SDL_PROFILE)"' $(SDL_C) platform/pc/main_sdl.c $(SDL_CPP_OBJ) -o $@ \
-		$(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2 gl) $(SDL_CXX_LIB) -lz -lm
+		$(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2 gl) $(SDL_CXX_LIB) -pthread -lz -lm
 
 $(SDL_DIR)/pc_environment_test: $(SDL_C) $(HEADERS) tools/tests/pc_environment_test.c $(SDL_CPP_OBJ)
 	$(SDL_CC) $(SDL_FLAGS) $(CFLAGS) $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl) \
 		$(SDL_C) tools/tests/pc_environment_test.c $(SDL_CPP_OBJ) -o $@ \
-		$(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2 gl) $(SDL_CXX_LIB) -lz -lm
+		$(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2 gl) $(SDL_CXX_LIB) -pthread -lz -lm
 
 build/windows/sanopendreas.exe: $(COMMON) $(HEADERS) platform/pc/main_windows.c $(WIN_CPP_OBJ)
 	$(WINCC) $(CFLAGS) $(COMMON) platform/pc/main_windows.c \
@@ -103,7 +103,7 @@ $(SDL_DIR)/mp_radio_test: tools/tests/mp_radio_test.cpp $(SDL_DIR)/platform/pc/a
 $(SDL_DIR)/pc_walk_test: $(SDL_C) $(HEADERS) $(SDL_CPP_OBJ) $(SDL_DIR)/tools/tests/pc_walk_test.o
 	$(SDL_CC) $(SDL_FLAGS) $(CFLAGS) $(shell $(SDL_PKG_CONFIG) --cflags sdl2 gl) \
 		$(SDL_C) $(SDL_CPP_OBJ) $(SDL_DIR)/tools/tests/pc_walk_test.o -o $@ \
-		$(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2 gl) $(SDL_CXX_LIB) -lz -lm
+		$(SDL_LDFLAGS) $(shell $(SDL_PKG_CONFIG) --libs sdl2 gl) $(SDL_CXX_LIB) -pthread -lz -lm
 -include $(SDL_DIR)/tools/tests/pc_walk_test.d
 
 # Always run the converter on the build host, including for Pi cross builds.

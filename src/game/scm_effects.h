@@ -75,7 +75,7 @@ struct WorldEffects {
 		uint8_t alpha, area;
 		Type type;
 	};
-	struct Shadow { Corona sprite; float angle; uint8_t alpha; };
+	struct Shadow { Corona sprite; float angle; uint8_t alpha, texture; };
 	struct Fade { Corona sprite; uint8_t alpha, area; };
 	Binding bindings[Count]{};
 	Puff puffs[8]{};

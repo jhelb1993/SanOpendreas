@@ -124,7 +124,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   space. A world obstruction still caps the ray. The seat dummy defines
   the occupant origin. Apply the side-facing van rotation to the bones and
   the live car basis to the ray. Hidden seats provide no manual target.
-  Missing or stale poses (over 150 ms) use fallback zones. Integer SCM health
+  Live traces use fallback zones for missing or stale poses (over 150 ms).
+  For incoming on-foot hits, HitHistory keeps the last 16 local rendered
+  poses sampled at least 25 ms apart. BulletSync lacks a shot timestamp.
+  Match the reported impact and original offset to the nearest pose
+  within 0.55 m and 400 ms, preferring the newest on ties. Mode 1 rotates
+  the offset to world space for comparison. Mode 2 transforms the offset
+  to the historical local axes for limb classification. Without a match
+  use the live pose and fallback zones. Clear history on session start,
+  relocation, vehicle entry, spectating, death and respawn. History only
+  selects the body part after the static cover check. It never moves an
+  entity, authorizes a hit or changes the transmitted damage amount.
+  Integer SCM health
   carries fractional damage forward until spawn or a server health/armour
   update. InitGame instagib applies to peer firearm hits after team checks.
   Aim and bullet sequence checks preserve newer aim and reload state across
@@ -146,13 +157,23 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   their vehicle coasting. Online exits use RPC 154 and on-foot sync.
   PC_TEST_DRIVE=1 PC_TEST_ROLLOUT=1 exercises the offline exit in pc_walk_test.
   Run `python3 tools/tests/mp_combat.py ~/OmpServer` after building the Linux
-  walk test for two-client cover, motion, damage and exit checks. The second
-  trial delays server traffic to the target by 65–105 ms and drops every
-  seventeenth datagram during play. Lost BulletSync can reduce TAKE reports.
+  walk test for two-client cover, damage, hit reactions and exit checks.
+  Fire once each at a standing, moving, crouching and jumping target. The second
+  trial delays server traffic to the target by 65–105 ms and requires all
+  four damage reports on both clients. The third adds packet loss by dropping
+  every seventeenth server datagram during play. Lost BulletSync can reduce TAKE reports.
   Local chat radius filters RPC 101 when both positions are known. Server
   messages and commands stay independent of proximity.
   The online HUD respects zone visibility and weapon input checks the
   interior weapon flag. RPC 50 displays incoming commands as server text.
+  ChatControls in platform/pc/multiplayer.cpp consumes interactive
+  client commands before network queuing. SCM 0AF9 and dialog replies
+  bypass this dispatch. Session stamps 100 incoming lines at receipt.
+  The editor recalls 16 recent messages and local commands. Server
+  commands are excluded to avoid recalling credentials. Only numeric
+  preferences go to multiplayer.cfg.chat. Platform frame loops apply
+  the online FPS cap and request numbered BMPs beside multiplayer.cfg
+  using GL readback on Unix/Vita and the rotated 3DS top framebuffer.
   Local input and SCM 0AF9 share a four-line FIFO. Each service tick
   can submit one line of up to 128 bytes via RPC 50 (slash) or 101 (chat).
   Invalid formats skip through PARAM_END to preserve VM alignment.
@@ -288,6 +309,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   until disconnect. Offline 081A sets the tier directly (default standard).
   The shared client reads weapon.dat during loading. Skill thresholds
   select movement speed and separate move-aim and move-fire flags.
+  The same rows supply standing and ducked loop start, end and fire
+  frames. weapon_pose.h converts 30 Hz markers to 60 Hz sampling ticks.
+  Local clips use the selected skill (including SCM 081A). Remote clips
+  use standard skill because the peer skill cache only tracks dual wield.
+  The shot clock selects the animation frame independently of cooldown.
+  Reload clips blend over up to seven ticks at either end, reducing arm
+  IK by the same weight. Only the upper body receives the reload layer.
+  PC_TEST_WEAPONS captures reload entry, midpoint and return. PC_TEST_GRIPS
+  covers 17 poses and the loop and recoil timing helpers.
   Sprinting suppresses aim and fire while weapon timers keep advancing.
   Standing gun movement uses PED GunMove clips 1160–1163 and sends
   travel velocity independently of facing. Cache each clip's mean speed
@@ -552,12 +582,21 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   world marker. Chat bubbles (59) live on streamed peers and use their
   range, expiry and line of sight. GameText (73) uses seven independent
   timers for literal strings. PRINT_BIG (00BA) keeps its GXT queue.
-- PlayerPlaySound (16) and ADD_ONE_OFF_SOUND (018C) share ScriptEvent
-  mappings and the PC audio bank queue. Events 1800–1829 prefetch SCRIPT
-  banks within a 4 MiB allowance. Crane and script samples use distinct
-  roll-off distances. Up to 48 pending voices (16 layered events) wait for
-  PCM. Zero coordinates select the listener, other positions use world
-  attenuation except for front-end events. Script voices stop on leave.
+- PlayerPlaySound (16), ADD_ONE_OFF_SOUND (018C) and positional reports
+  (097A) share ScriptEvent mappings and the PC audio bank queue. Events
+  1800–1829 prefetch SCRIPT banks within a 4 MiB allowance. The last
+  keypad or Uncle Sam bank request selects the beep for 1028 until reset.
+  The PC audio backends read signed EventVol.dat levels through ID 1190.
+  Frontend and garage commands use the corresponding destination levels.
+  The mixer divides world distance by 1 for resident samples, 2 for
+  mission samples, 2.5 for cranes and 3 for events 1079–1082. Zero and
+  (-1000,-1000,-1000) select the listener. Mission samples also accept
+  (-1,0,0) and (1,0,0) for stereo, used together by the air horn.
+  Up to 48 pending voices (16 layered events) wait for PCM. Single-instance
+  checks include pending and playing sounds. Script voices stop on leave.
+  PC_TEST_MISSION_AUDIO with PC_TEST_DRIVE and PC_TEST_AUDIO covers
+  script cues, attenuation and ambience. The visibility fixture exposes
+  listening tests under /tests > Audio tests.
   RPC 16 replaces its mission voice for IDs from 2000, including pending
   samples. Zero stops that voice and ambience, one mutes interior ambience
   and 2–999 select an available DSST track. Script events 1000/1001 gate
@@ -723,6 +762,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - Online vehicle fires advance at 60 Hz in syncCars because ambient traffic
   is disabled. The driver or an observer of an empty car reports vehicle
   death once per client (RPC 136). Passengers follow the driver's health.
+  A lethal bullet leaves one health point for the five-second fuse.
+  Publish zero health (200 for drivers, 209 for loose vehicles) before
+  clearing the seat. A live-to-wreck transition applies blast damage to
+  the local player once, including 200 damage inside the source vehicle.
+  A newly streamed wreck does not replay the explosion. PC_TEST_MP_CAR_FIRE
+  selects driver or passenger in the vehicle fixture.
   A repair or a new vehicle stream resets the report flag. pc_car::waterState
   samples nine points across the rotated COL2/3 bounding box, falling back
   to collision sphere extents for missing bounds. SCM 02BF detects contact.
@@ -730,9 +775,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and apply the SA mass correction above 100 percent. Cars use a ratio
   of at least 1, or above 0.6 with incomplete tyre contact. Bikes use
   above 0.8 or above 0.4 respectively. Boats, upright player hovercraft
-  and amphibious helicopters have separate exemptions. This evaluates
-  static water levels for reports and scripts. Dynamic buoyancy forces,
-  rotor damage and progressive sinking are outside this test.
+  and amphibious helicopters have separate exemptions. In water, capsized
+  boats and boats below 250 HP lose displacement over four seconds
+  (two for wrecks). Flooding cuts power at 65 percent. A fully flooded
+  hull below the water surface triggers the existing vehicle death report.
+  Repair clears flooding. Water levels still come from static water.dat.
   pc_car::explode also handles SCM 020B.
 - Vehicle tuning uses the SCM component table in `scm_car_mods.inc`.
   RPC 164 carries fourteen one-based component bytes and a one-based
@@ -773,6 +820,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   boats. 01F3 checks online airborne vehicles even without a local driver.
   The Linux PC_TEST_MODELS test cycles through IDs 400–611 and checks
   dynamics for 446, 487, 522 and 593.
+  Aircraft and boats continue through specialStep after the driver leaves.
+  Helicopters probe four radial segments from the static_rotor DFF hub
+  against world collision. Rotor strikes reduce RPM and health with a
+  half-second cooldown. Lift scales with squared RPM and the RPM ceiling
+  falls from 650 to 250 HP. Remote clients estimate RPM from health and
+  engine state. Driver sync carries position, orientation and velocity.
+  SCM 0825 spins up aircraft and 0742 sets unattended plane throttle.
+  Planes lose lift and gain drag as the angle between pitch and flight
+  path grows. Hard landings feed the chassis damage solver.
+  PC_TEST_RULES with PC_TEST_IMMERSION covers both opcodes, sinking,
+  rotor failure, blade contact, repairs and high-incidence stalls.
   Bikes use wheel_front and wheel_rear transformed through the fork hierarchy
   for axle spacing and rotating wheels. The centre rises around the supporting
   axle during wheelies and stoppies. Front lift limits steering authority.
@@ -803,9 +861,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPC 139 selects manual ignition and lighting. SCM 020A/09B3 use the
   same lock state as manual boarding. 0918 controls ignition, 067F/0919
   control lamp overrides and 0A37 suppresses lights globally. Lamp glows use
-  DFF dummy positions. Near cars cast additive strips on the local ground
-  mesh using up to six samples per light and a center ray for obstacles.
-  The beam peaks near 3.6 m and fades by 12 m. Obstacles clip this profile.
+  DFF dummy positions. Nearby headlights project the twin or single
+  mask from particle.txd according to lamp spacing and damage. Each lamp
+  uses up to six ground samples and a separate obstacle ray. A wall cuts
+  the beam short without rescaling the texture. Wet roads boost reflections.
+  The portable meshes omit night vertex colors, so the exterior light tint
+  follows the day/night blend and weather outside lightning flashes.
+  On 3DS, untextured blended fans encode vertex alpha in the U coordinate
+  of a 16 by 8 RGBA4 ramp to preserve fades with a single material color.
   timecyc.dat controls beam intensity and ground shadow opacity. Rear
   light pools follow the ground normal. Driver keys supply remote brake
   state for 350 ms. Reverse lights use signed longitudinal speed.
@@ -824,6 +887,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   start of the approach. Keep packet 207 active until the local door
   task finishes and the requested seat is rechecked. RPC 154 releases
   the seat when the player steps out, before closing the door.
+  For manual entry into an occupied standard car, remember the driver's
+  peer ID during the approach. Only this reservation tolerates that
+  occupant. The driver requires RPC 26 followed by a recent on-foot
+  CAR_PULLOUT_LHS (1047) at a clear left door. Honking, a locked door,
+  movement above 1.5 m/s or SCM driver protection prevents release.
+  The owner sends RPC 154 and CAR_JACKEDLHS (1033), then gets up.
+  The entrant rechecks the empty seat before entering and at completion.
+  No forced ejection or private packet is sent to an incompatible peer.
+  PC_TEST_MP_JACK=driver and shooter use the vehicle fixture with
+  PC_TEST_MP_CAR. Set PC_TEST_MP_RESIST=1 for both to test resistance.
   Reuse the offline CAR clips, hinge timing and checked exit positions.
   Seat changes and forced placement skip the door sequence. Manual
   passengers use the same task for every valid seat. Bus and coach use
@@ -849,7 +922,23 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Micro Uzi, MP5 or TEC-9 without changing the on-foot selection. The
   vehicle loop uses the offline 60 Hz fire/reload timers and checks 0501.
   The muzzle follows the seat offset and traces exclude the shooter's
-  car occupants. Upper-body IK turns toward the camera in seat space.
+  car occupants. Eight drivebys.ifp clips select the upper body by seat
+  and direction. Arm IK corrects the barrel after sampling. Shot rays
+  use the vehicle rotation and seat and roof bounds to approximate window
+  openings if a chassis sphere would otherwise hide a seated player.
+  pc_car::traceTyre intersects finite cylinders at the wheel dummies,
+  accounting for steering and suspension. Packet 206 carries the impact
+  offset. The driver classifies that point and sends tyre status via
+  RPC 106. Empty cars retain local tyre damage until server correction.
+  For non-wheel hits, intersect the shot with the loaded DFF in atomic
+  space once per bullet. The shared frame chain applies dents and filters
+  hidden panels. Store eight local marks per vehicle and a short spark
+  timer. Front glass uses the windscreen panel in RPC 106. Side glass
+  and bullet marks are local effects reconstructed from observed shots,
+  cleared by repair or replacement and absent for late joiners. Road
+  vehicles below 600 HP emit smoke until the existing fire takes over.
+  PC_TEST_MP_TYRE=driver and shooter check tyre and body hits with two clients.
+  Each role also needs PC_TEST_MP_CAR with the vehicle fixture.
   Send aim (203), bullets (206), ammunition (204), the driver look keys
   in 200 and passenger drive-by flag 0x40 in 211. The vehicle fixture
   offers Drive-by Uzi in /tests. PC_TEST_MP_DRIVEBY with PC_TEST_MP_CAR
@@ -893,6 +982,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   word. The train sender projects velocity onto the forward axis. Integrate horizontal velocity
   along the turn for moving vehicles. Discard the rate on driver
   changes, stops, large corrections and unoccupied sync.
+  For aligned horizontal velocities from the same driver 30–200 ms
+  apart, estimate acceleration within -16 to +10 m/s². Integrate the
+  turning velocity with Simpson’s rule and stop braking at zero speed.
+  Remote collision velocity and wheel rates use the predicted tangent.
+  Freeze motion after the prediction limit. Remote wheels use separate
+  IDE axle diameters and powered helicopter rotors turn even in a hover.
   Freeze the target during longer gaps. Apply explicit
   server corrections immediately and keep the local driver authoritative.
   A vehicle hit in packet 206 carries type 2 and the server vehicle ID.
@@ -960,9 +1055,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   On Vita submit /rcon login alone to open a separate password IME.
   Console credentials never enter the server browser or saved favourites.
   The legacy connection provides no transport confidentiality.
-  The HUD wraps
-  up to twelve stored messages by measured glyph width. The newest six
-  rows (four on 3DS) remain visible with the editor open or closed.
+  The HUD wraps up to 100 stored messages by measured glyph width.
+  It shows 10 to 20 rows, with a fixed endpoint when scrolled back.
+  A hidden chat reappears temporarily while typing. PC_TEST_CLIENT_CHAT
+  in the Linux join test checks local settings, draft recall and quit.
   Chat and dialog input use Windows-1252 bytes on the wire. SDL UTF-8,
   Vita IME and 3DS touch keys feed one shared code point converter.
   The HUD resolves Western European accents through font1 rows 6-8.
@@ -1090,7 +1186,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   opens the original FEET, GENRL and PAIN_A archives. It queues individual
   PCM16 sounds and services them on the game thread with a 1.5 ms loading
   budget and 0.8 ms during play. Up to 512 samples and 16 MiB stay resident
-  until the audio device closes. Missing audio leaves gameplay available.
+  until the audio device closes. Preload fist, blade and other melee swipes
+  before the first swing. Missing audio leaves gameplay available.
   `platform/pc/audio.cpp` follows the camera and assigns the player and
   nearest vehicles to the shared eight vehicle entities. The shared
   manager prioritizes 32 virtual voices across 14 output channels. SDL
@@ -1247,7 +1344,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   exercises these commands through SCM bytecode. An ambient gang
   passenger may spawn in one moving offscreen traffic car. 0713 targets
   actors, cars or coordinates using range, fire rate and vehicle-relative
-  firing arcs. The nine styles approximate CTaskSimpleGangDriveBy.
+  firing arcs. Rotate target offsets, end the order after leaving the
+  acquired abort radius and hold aim at zero fire rate. The nine styles
+  approximate CTaskSimpleGangDriveBy, including its burst timer.
+  Fist contact uses two short body traces limited by world geometry and
+  the nearest melee target. EV_BODY_HIT uses collision bank 39, sample 65.
+  SCM melee proof and hidden damage are respected. Three hits on one
+  component select its damaged variant without detaching it. Online,
+  melee edges use the same collision path and vehicle ownership rules.
   If no stationary car provides cover, actors probe adjacent wall ends
   for a clear firing position. The common shot trace
   excludes the shooter's vehicle. 0501 gates driver fire with an SMG
@@ -1371,10 +1475,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   police_chase.h adapts CCarAI mission weights, cruise speeds and
   MellowOutChaseSpeed to the shared Unix, Vita and 3DS traffic loop.
   Change from road links to a clear intercept at 20 m (40 m head-on)
-  and back at 50 m or when obstructed. A clear approach to a stopped
-  vehicle can start at 50 m. Limit speed by remaining braking distance
-  and hold heading inside 9 m to prevent repeated U-turns. Officers wait for about 2.5 s
-  of slow target motion before exiting near an upright player vehicle.
+  and back at 50 m (60 m on foot) or when obstructed. A clear approach
+  to a stationary vehicle or pedestrian straight ahead can start at 50 m.
+  For pedestrians behind the patrol, turn back within 50 m on a clear
+  street. Otherwise reconsider the next link at each junction, allowing
+  the return lane when the pedestrian is well behind the junction.
+  Limit speed by remaining braking distance and hold heading inside 9 m
+  of a stopped car or 7 m of a pedestrian to allow dismounts without
+  repeated U-turns. On a clear, straight approach to a pedestrian the
+  patrol can maintain 13 m/s until the braking curve takes over. Plan
+  at 12 m/s² with up to 15 m/s² available at normal grip. Civilian and
+  moving-target braking stay unchanged. Officers confirm a slow player
+  vehicle for 12 ticks (0.2 s), including time on approach. They exit
+  below 2 m/s within 10 m, or after 24 ticks blocked within 25 m.
+  Clear the exit retry delay as soon as 05CD succeeds.
   When pursuit ends, nearby cruisers lose their siren and resume lane
   following. Offline dispatch is disabled during multiplayer.
   The camera check uses the current view pose and rendered aspect ratio
@@ -1416,9 +1530,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Vertex normals drive a sky-coloured highlight on paint and intact generic
   glass. This approximates an environment map and does not reflect nearby
   geometry. Indexed 3DS draws average up to eight samples per material.
-  Road shadows use wheel spacing and project a rounded footprint onto
-  the local collision plane, including parked network cars without wheel
-  contacts. Sun direction offsets the footprint and height fades it out.
+  Road shadows use wheel spacing and project car, bike or helicopter
+  masks onto the local collision plane, including parked network cars
+  without wheel contacts. Characters use the pedestrian mask. Missing
+  textures fall back to geometric footprints. Sun direction offsets the footprint and height fades it out.
   `platform/pc/car.cpp` shares the player
   and collision grid with the walking controller. Four ground probes sample
   the road below the rotated DFF wheel dummies. The mesh loader reads
@@ -1632,8 +1747,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   shared in scm_rules.h. Wheel rendering remaps FL/RL/FR/RR to FL/FR/RL/RR.
   Flats reduce grip and acceleration, add drag and pull toward the flat side.
   NPC traffic also lowers cruise speed. The shared carBurning rule drives
-  0495 and visual effects. Five seconds of fire disables the engine and
-  leaves a burning wreck for 20 seconds. Full repair clears both timers.
+  0495 and visual effects. Offline bullets, flames and secondary car blasts
+  leave at least one health point so further hits cannot skip the five-second
+  fire countdown. Direct explosive hits can destroy the car immediately.
+  Fire expiry and 020B produce one type 4 explosion (0356), with a 9 m
+  radius and line-of-sight attenuation by distance. The player, scripted
+  occupants and police in that vehicle take lethal 51 damage through the
+  normal proof and armour checks. Nearby vehicles can catch fire without
+  a recursive chain of explosions. Online blast authority stays with the
+  server. The wreck burns for 20 seconds. Full repair clears both timers.
+  PC_TEST_RULES with PC_TEST_CAR_FIRE covers repairs and occupant damage.
   PC_TEST_PARTS checks the VM and draws the damage stages. PC_TEST_STEER
   compares flat and intact handling.
 - The desktop collision source uses the shared roadprops thresholds plus
@@ -1656,9 +1779,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   clears the option. DL skin RPCs 32/68/128/153/171 preserve registered custom IDs.
   In `src/multiplayer/download.inc`, RPC 179 announces up to 512 models.
   RPC 48 selects global and current-world entries after a 100 ms debounce.
-  The shared session requests DFF and TXD by CRC32 (181/182), accepts
-  RPC 183 HTTP links only on the selected IPv4 address and game port or
-  7777, and pumps one nonblocking transfer at a time. Files are limited
+  The shared session requests DFF and TXD by CRC32 (181/182) and pumps
+  one nonblocking HTTP transfer at a time. By default RPC 183 links must
+  match the selected IPv4 address and game port or 7777. The optional
+  Public HTTP mode adds public IPv4 addresses on ports 80, 8080 and 7777.
+  A detached resolver holds no session pointers. The client checks the
+  resolved address and connects to those exact bytes. Each 301, 302,
+  303, 307 or 308 response repeats URL validation. Relative references
+  inherit the last authority. Limit each file to five redirects.
+  No cookies or game credentials are included. Files are limited
   to 32 MiB each and requests to 128 MiB per session. Size and CRC32
   are checked on download and reuse in `~/.sanopendreas-dl` or the
   handheld data directory's `dl` folder. RPC 184 reports completion and
@@ -1674,7 +1803,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   objects. Each tick handles one DFF with its embedded COL, one TXD upload
   or one geometry reduction. For eligible meshes the renderer selects the
   reduced index list beyond 42 m or six bounding radii, whichever is larger.
-  Base meshes cover failed loads. Embedded COL2–COL4 records up to 512 KiB
+  Base meshes cover failed loads. SetObjectMaterial uses a signed
+  16-bit source model for negative DL IDs. Look up its registered TXD
+  by model and texture name without requiring a resident source mesh.
+  A draw miss queues one private texture for a later streaming tick.
+  The independent override cache has the same slot count as the mesh
+  pool and clears on world, manifest and session changes. Stock sources
+  use the world texture cache. The 3DS renderer borrows its C3D texture
+  directly for the primitive. Missing names preserve the mesh texture.
+  Embedded COL2–COL4 records up to 512 KiB
   use the shared world collision packer. Missing or invalid COL falls back
   to the base collision. Server slots borrow records outside the world LRU
   and discard near references before eviction. Time windows and virtual
@@ -1707,9 +1844,39 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   through the centre of the shoulder camera, then checks the line from
   the weapon to the hit point for intervening cover. Assisted aim uses
   the original target cone and projects the reticle onto the shot line.
+  When no actor locks, use the centre ray for controller shots too.
+  Aim up to 80 degrees on foot or 60 degrees during a drive-by. These
+  are local tuning values. Shorten the shoulder boom on steep shots
+  and limit the vertical drop of the chase camera to clear the road.
+  PC_TEST_POLICE with PC_TEST_AIR_AIM fires at a helicopter collision
+  sphere in both modes. Add PC_TEST_PAD for controller aiming.
 - Linux, Vita and 3DS share offline firearms in `platform/pc/weapons.cpp`.
   The vehicle loading job prepares one original DFF/TXD and animation pair
-  per step. Skip the gunflash atomic and attach the body to bone 24.
+  per step. Attach the weapon to bone 24 (34 for the second hand).
+  Use the gunflash frame or the forward mesh extent to position a short
+  additive flash. The original flash atomic stays hidden.
+  `platform/pc/heavy.cpp` keeps 32 cosmetic rounds separate from explosive
+  projectiles. Each holds a tracer, impact and optional casing with gravity
+  and one bounce at 60 Hz. Shotgun pellets share one ejection. Local and
+  NPC fire use the hit ray. Accepted SA:MP BulletSync packets feed the same
+  effects through Session::shotEffect without sending damage back.
+  The mixer uses GENRL bank 27 for ped, car, wood, dirt, water, metal and
+  wall impacts. The primary pellet requests one voice even with particles
+  disabled. Camera and gun arm share a 12-tick smooth recoil curve with
+  a reduced peak when crouching. The barrel lifts and elbow retracts
+  while gaze stays on target. Drive-by clips use the same barrel lift.
+  The camera and wrist offsets never feed AimSync or the shot ray.
+  Weapon strengths are local tuning values. SCM 0003 uses
+  CamShakeNoPos decay and keeps a stronger active shake.
+  Remote hit capsules expire on posture changes. Local and remote skins
+  rotate the struck HAnim subtree for 230 ms using the reported body part.
+  A visual reaction never changes a peer's health. FootSync 207 distinguishes
+  combo clips after a lost neutral snapshot. Recheck the stealth target
+  until contact and resolve the nearest visible melee target on both sides.
+  Disabling particles does not disable hit detection. SCM 058A draws the
+  VM flash puffs. 06BC traces to the first obstruction and applies offline
+  damage subject to entity proofs. PC_TEST_RULES with PC_TEST_ROUNDS
+  exercises both commands, pool capacity and expiry.
   The 3DS staging script includes the firing set, pickup meshes and anim.img.
   Walk updates run the magazine, aim and reload timers at 60 Hz. Shots
   test map geometry, actors and car spheres in distance order. Offline
@@ -2837,7 +3004,10 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   actor origin. Deleting a parent releases its FX even during one-shot playback.
   095C uses eight moving smoke slots with normalized RGBA and up to five seconds
   of lifetime. 024F fades eight glows in submission order. 09E5 shares the 04D5
-  queue. 016F projects up to four flat sprites onto the ground. These draws share
+  queue. 016F queues up to four ground sprites per frame. The PC, Vita
+  and 3DS renderers use the six particle.txd masks, rotation in radians,
+  RGB and intensity on a local ground plane. Run PC_TEST_GROUND with
+  PC_TEST_DRIVE and PC_TEST_RULES to exercise all six masks and expiry. These draws share
   the 32-quad limit. 03A1 uses the separate location ring queue at half diameter.
   Handles include a serial to protect reused slots. Zero signals allocation failure.
   An extinguished script fire retains its position and handle until removal.

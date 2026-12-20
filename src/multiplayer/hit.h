@@ -132,6 +132,48 @@ struct HitPose {
         return result;
     }
 };
+// BulletSync has no shot timestamp. Match the reported impact to the
+// closest recent local frame. Never move a player or re-run world physics.
+struct HitHistory {
+    struct Sample {
+        Spawn centre;
+        HitPose pose;
+    };
+    static constexpr unsigned Capacity=16, Window=400;
+    Sample frames[Capacity]{};
+    unsigned next{},count{};
+    void clear() { next=count=0; }
+    void record(const Spawn& centre,const HitPose& pose) {
+        if ((pose.mask&31)!=31) return;
+        if (count && pose.stamp-frames[(next+Capacity-1)%Capacity].pose.stamp<25) return;
+        frames[next]={centre,pose};
+        next=(next+1)%Capacity;
+        if (count<Capacity) ++count;
+    }
+    unsigned part(const float* point,const float* offset,unsigned mode,unsigned now) const {
+        if (mode!=1 && mode!=2) return 0;
+        unsigned result=0;
+        float best=.55f*.55f;
+        for (unsigned i=0;i<count;++i) {
+            const auto& f=frames[(next+Capacity-1-i)%Capacity];
+            if (now-f.pose.stamp>Window) break;
+            float world[]={offset[0],offset[1],offset[2]};
+            float local[]={offset[0],offset[1],offset[2]};
+            const HitFrame axes(f.centre);
+            if (mode==1) axes.world(world);
+            else axes.local(local);
+            float dx=point[0]-f.centre.x-world[0],dy=point[1]-f.centre.y-world[1],dz=point[2]-f.centre.z-world[2];
+            float error=dx*dx+dy*dy+dz*dz;
+            if (!(error<best)) continue;
+            // The history window supersedes the live pose freshness limit.
+            if (unsigned part=f.pose.part(local,f.pose.stamp)) {
+                best=error;
+                result=part;
+            }
+        }
+        return result;
+    }
+};
 inline unsigned hitPart(float side,float height,bool crouched) {
     if (crouched) height+=.46f;
     if (height>.54f) return 9;

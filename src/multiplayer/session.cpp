@@ -1,4 +1,15 @@
 #include "session.h"
+#include <ctime>
+#include <atomic>
+#include <strings.h>
+#if defined(__vita__)
+#include <SDL_thread.h>
+#else
+#include <netdb.h>
+#ifndef __3DS__
+#include <pthread.h>
+#endif
+#endif
 #include <sys/stat.h>
 #if defined(__vita__)
 #include <psp2/net/net.h>
@@ -628,8 +639,15 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
                    (!r->attacking || r->weapon!=16 || animation==645 || animation==646);
     const bool finishing=weapon==4 && animation==747;
     if (!finishing) r->knifeFinish=false;
+    // A missing neutral snapshot must not swallow the next combo contact.
+    // Never reinterpret repeated 747 frames as ordinary knife hits.
+    const bool combo=animation!=r->animation && now-r->strikeTime>=150 &&
+        (weapon==4 ? animation>=749 && animation<=751 :
+         (animation>=1136 && animation<=1138) || (animation>=472 && animation<=474) ||
+         (animation>=482 && animation<=484) || (animation>=494 && animation<=496) ||
+         animation==504 || animation==505);
     bool melee=finishing ? !r->knifeFinish :
-        (weapon==0 || weapon==4) && (!r->attacking || now-r->strikeTime>=600);
+        (weapon==0 || weapon==4) && (!r->attacking || combo || now-r->strikeTime>=600);
     const bool heavy=weapon==35 || weapon==36 || weapon==37 || weapon==39 || weapon==40;
     bool pulse=heavy && (!r->attacking || r->weapon!=int(weapon) || now-r->strikeTime>=(weapon==37 ? 80u : 500u));
     // A late neutral snapshot can split a repeated release into two edges.
@@ -727,6 +745,10 @@ bool Session::tuning(unsigned car,unsigned event,unsigned a,unsigned b) {
 void Session::chatLine(const char* name,const uint8_t* text,unsigned size,unsigned color) {
     if (!size) return;
     auto& line=history[lines%History];
+    const auto received=std::time(nullptr);
+    line.timestamp[0]=0;
+    if (auto* local=std::localtime(&received))
+        std::strftime(line.timestamp,sizeof line.timestamp,"[%H:%M:%S] ",local);
     line.color=color;
     line.count=0;
     unsigned used=name ? snprintf(line.text,sizeof line.text,"%s: ",name) : 0;
@@ -1972,7 +1994,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
                 }
                 if (place>v->passengers()) return;
             }
-            r->door={number,place,now,false};
+            r->door={number,place,now,false,!place && driven(number)};
         } else if (r->car==number) {
             r->door={number,r->seat,now,true};
             r->car=r->seat=0;
@@ -2068,7 +2090,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
                 seat=p[2];
             } else if (code==159 && n>=14 && inWorld(real(p+2),real(p+6),real(p+10))) {
                 v->pos={real(p+2),real(p+6),real(p+10),v->pos.angle};
-                v->turnRate=0; v->driverId=65535;
+                v->turnRate=v->acceleration=0; v->driverId=65535;
                 for (float& component:v->velocity) component=0;
                 for (float& w:v->angular) w=0;
                 v->loose=false;
@@ -2077,7 +2099,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n) {
                 v->pos.angle=real(p+2);
                 for (float& w:v->angular) w=0;
                 v->loose=false;
-                v->turnRate=0; v->driverId=65535;
+                v->turnRate=v->acceleration=0; v->driverId=65535;
                 v->correction=true;
             } else if (code==147 && n>=6 && std::isfinite(real(p+2))) {
                 v->hp=int(fminf(65535,fmaxf(0,real(p+2))));
@@ -2922,19 +2944,28 @@ void Vehicle::driverSnapshot(unsigned driver,const Spawn& next,const float* spee
     const unsigned gap=now-updated;
     const float yaw=remainderf(next.angle-pos.angle,360.f);
     const float dx=next.x-pos.x,dy=next.y-pos.y;
-    turnRate=0;
+    acceleration=turnRate=0;
     for (auto& w:angular) w=0;
     // Driver sync has no angular velocity. Infer it only for consecutive
     // moving samples of the same car, avoiding corrections and spins.
     if (driver==driverId && !loose && !correction && gap>=15 && gap<=200 &&
-        fabsf(yaw)<=gap*.25f && speed[0]*speed[0]+speed[1]*speed[1]>1 &&
+        fabsf(yaw)<=gap*.25f &&
         dx*dx+dy*dy<=64 && fabsf(next.z-pos.z)<=4) {
-        turnRate=yaw*1000.f/gap;
-        angular[0]=(next.pitch-pos.pitch)*1000.f/gap;
-        angular[1]=remainderf(next.roll-pos.roll,6.2831853f)*1000.f/gap;
-        if (fabsf(angular[0])>5 || fabsf(angular[1])>5) angular[0]=angular[1]=0;
-        angular[2]=turnRate*.01745329252f;
-        HitFrame::worldRates(next,angular);
+        const float current=hypotf(speed[0],speed[1]);
+        const float previous=hypotf(velocity[0],velocity[1]);
+        const float change=(current-previous)*1000.f/gap;
+        // Reject impacts and reversals. Short gaps amplify arrival jitter.
+        if (gap>=30 && current>.1f && change>=-16 && change<=10 &&
+            speed[0]*velocity[0]+speed[1]*velocity[1]>.85f*current*previous)
+            acceleration=change;
+        if (current>1) {
+            turnRate=yaw*1000.f/gap;
+            angular[0]=(next.pitch-pos.pitch)*1000.f/gap;
+            angular[1]=remainderf(next.roll-pos.roll,6.2831853f)*1000.f/gap;
+            if (fabsf(angular[0])>5 || fabsf(angular[1])>5) angular[0]=angular[1]=0;
+            angular[2]=turnRate*.01745329252f;
+            HitFrame::worldRates(next,angular);
+        }
     }
     driverId=driver;
     loose=false;
@@ -2942,26 +2973,37 @@ void Vehicle::driverSnapshot(unsigned driver,const Spawn& next,const float* spee
     updated=now;
     memcpy(velocity,speed,sizeof velocity);
 }
-Spawn Vehicle::predicted(uint32_t time) const {
+Spawn Vehicle::predicted(uint32_t time,float* motion) const {
     Spawn out=pos;
     const unsigned age=time-updated;
+    if (motion) motion[0]=motion[1]=motion[2]=0;
     if (correction || age>0x7fffffff) return out;
-    float dt=fminf(age*.001f,.15f);
-    if (loose || driverId!=65535) HitFrame(pos).advance(out,angular,dt);
-    const float speed2=velocity[0]*velocity[0]+velocity[1]*velocity[1]+velocity[2]*velocity[2];
-    if (speed2*dt*dt>36.f) dt=6.f/sqrtf(speed2);
-    const float turn=turnRate*dt;
-    if (loose || fabsf(turn)<.01f) {
-        out.x+=velocity[0]*dt;
-        out.y+=velocity[1]*dt;
-    } else {
-        // Integrate the horizontal velocity along a constant-radius arc.
-        const float angle=turn*.01745329252f;
-        const float a=sinf(angle)*dt/angle,b=(1-cosf(angle))*dt/angle;
-        out.x+=a*velocity[0]-b*velocity[1];
-        out.y+=b*velocity[0]+a*velocity[1];
+    const float dt=fminf(age*.001f,.15f);
+    const bool driven=!loose && driverId!=65535;
+    const float speed=hypotf(velocity[0],velocity[1]);
+    const float accel=driven && speed>.1f ? acceleration : 0;
+    const float travel=accel<0 ? fminf(dt,-speed/accel) : dt;
+    if (loose || driven) HitFrame(pos).advance(out,angular,travel);
+    // Integrate rotating velocity at start, midpoint and end (Simpson).
+    // Braking stops horizontal travel without reversing or freezing a fall.
+    const float angle=driven ? turnRate*.01745329252f*travel*.5f : 0;
+    const float c=cosf(angle),s=sinf(angle);
+    const float end=accel ? fmaxf(0,1+accel*travel/speed) : 1;
+    const float mx=c*velocity[0]-s*velocity[1],my=s*velocity[0]+c*velocity[1];
+    const float vx=end*(c*mx-s*my),vy=end*(s*mx+c*my);
+    const float dx=(velocity[0]+2*(1+end)*mx+vx)*travel/6;
+    const float dy=(velocity[1]+2*(1+end)*my+vy)*travel/6;
+    const float dz=velocity[2]*dt;
+    const float distance2=dx*dx+dy*dy+dz*dz;
+    const float scale=distance2>36 ? 6/sqrtf(distance2) : 1;
+    out.x+=dx*scale;
+    out.y+=dy*scale;
+    out.z+=dz*scale;
+    if (motion && age<=150 && distance2<=36) {
+        motion[0]=vx;
+        motion[1]=vy;
+        motion[2]=velocity[2];
     }
-    out.z+=velocity[2]*dt;
     return out;
 }
 // Stock passenger counts. Seat 0 is always the driver.
@@ -3043,20 +3085,23 @@ bool Session::switchSeat() {
     }
     return false;
 }
-bool Session::canBoard(unsigned number,unsigned place) {
+bool Session::canBoard(unsigned number,unsigned place,int driver) {
     auto* v=vehicle(number);
     if (wasted || spectating || !v || !visibleCar(*v) || phase!=Phase::Playing || riding || !v->hp || place>v->passengers()) return false;
-    for (auto& r:peers) if (r.car==number && r.seat==place && r.health>0) return false;
+    if (driver>=0 && (place || v->locked==1)) return false;
+    for (auto& r:peers)
+        if (r.car==number && r.seat==place && r.health>0 && (driver<0 || r.id!=driver)) return false;
     return true;
 }
-bool Session::startBoard(unsigned number,unsigned place) {
-    if (boarding || !canBoard(number,place)) return false;
+bool Session::startBoard(unsigned number,unsigned place,int driver) {
+    if (boarding || !canBoard(number,place,driver)) return false;
     // RPC 26 announces an attempt. Keep sending on-foot sync until seated.
     uint8_t data[]={uint8_t(number),uint8_t(number>>8),uint8_t(place!=0)};
     rpc(26,data,sizeof data);
     if (!live()) return false;
     boarding=number;
     boardSeat=place;
+    boardingDriver=driver;
     action={};
     return true;
 }
@@ -3099,12 +3144,13 @@ void Session::reportDamage(const VehicleDamage& damage) {
 void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,int keys) {
     auto* v=vehicle(riding);
     if (!v || phase!=Phase::Playing || !inWorld(pos.x,pos.y,pos.z)) return;
+    const bool destroyed=!seat && !hp && v->hp>0;
     if (!seat) {
-        v->pos=pos; v->hp=hp; v->turnRate=0; v->driverId=65535;
+        v->pos=pos; v->hp=hp; v->turnRate=v->acceleration=0; v->driverId=65535;
         for (auto& w:v->angular) w=0;
         memcpy(v->velocity,velocity,sizeof v->velocity);
     }
-    if (now-sync<sendInterval(true)) return;
+    if (!destroyed && now-sync<sendInterval(true)) return;
     sync=now;
     uint8_t data[64]={uint8_t(seat ? 211 : 200)};
     Bits b(data,sizeof data);
@@ -3216,7 +3262,7 @@ void Session::motionSync(const uint8_t* p,unsigned n,uint16_t serial) {
     float hp=trailer ? float(v->hp) : get();
     if (!(hp>=0 && hp<=65535)) return;
     v->pos=pos; v->hp=int(hp); v->updated=now;
-    v->turnRate=0; v->driverId=65535;
+    v->turnRate=v->acceleration=0; v->driverId=65535;
     v->source=who; v->serial=serial; v->receivedMotion=true; v->loose=true;
     memcpy(v->velocity,speed,sizeof speed);
     memcpy(v->angular,turn,sizeof turn);
@@ -3341,12 +3387,17 @@ void Session::shoot(int target,int weapon,const float* origin,const float* hit,u
         memcpy(data+28,offset,12);
         if (settings.lagComp!=1) HitFrame(pos).local(offset);
     }
+    if (vehicleImpact) {
+        auto* v=vehicleHit ? vehicleHit : victim && victim->car ? vehicle(victim->car) : nullptr;
+        if (v && v->hp && v->id!=riding && !protectedVehicle(v->id,id)) vehicleImpact(*v,origin,hit);
+    }
     data[40]=weapon;
     if (settings.lagComp) message(data,sizeof data*8,false);
-    if (live() && vehicleHit && !driven(car) && !seat) {
+    if (live() && vehicleHit && vehicleHit->hp>0 && !driven(car) && !seat) {
         // An empty car has no driver to relay the hit. The server decides
         // whether to accept this shooter's unoccupied vehicle update.
-        vehicleHit->hp=int(fmaxf(0,vehicleHit->hp-roundf(shotDamage(weapon))));
+        if (tyreHit && tyreHit(*vehicleHit,offset,true)) return;
+        vehicleHit->hp=int(fmaxf(1,vehicleHit->hp-roundf(shotDamage(weapon))));
         vehicleHit->hitBy=id;
         vehicleHit->hitWeapon=weapon;
         motion(car,vehicleHit->pos,vehicleHit->velocity,vehicleHit->angular,vehicleHit->hp,false,true);
@@ -3359,7 +3410,9 @@ void Session::shoot(int target,int weapon,const float* origin,const float* hit,u
         }
     }
     if (live() && data[1]==1) {
-        damage(false,target,shotDamage(weapon),weapon,bodyPart(target,offset,victim->action.special==1));
+        victim->hitTime=now;
+        victim->hitPart=bodyPart(target,offset,victim->action.special==1);
+        damage(false,target,shotDamage(weapon),weapon,victim->hitPart);
     }
 }
 void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
@@ -3375,9 +3428,10 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     const float start[]={x,y,z},reported[]={tx,ty,tz};
     float offset[]={real(p+30),real(p+34),real(p+38)};
     for (float v:offset) if (!std::isfinite(v)) return;
+    const float wireOffset[]={offset[0],offset[1],offset[2]};
     const unsigned number=integer(p+4,2);
     const auto* car=p[3]==2 ? vehicle(number) : nullptr;
-    const auto* peer=p[3]==1 && number!=id ? findRemote(number) : nullptr;
+    auto* peer=p[3]==1 && number!=id ? findRemote(number) : nullptr;
     const auto* centre=car ? &car->pos : peer ? &peer->to :
         p[3]==1 && number==id && footPoseValid && !riding ? &footPose : nullptr;
     Spawn frame{};
@@ -3403,6 +3457,20 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         r->pitch=atan2f(z-tz,horizontal);
         r->aimTime=now;
     }
+    if (peer && peer->health>0 && (!shotBlocked || !shotBlocked(start,reported))) {
+        peer->hitTime=now;
+        peer->hitPart=bodyPart(number,offset,peer->action.special==1);
+    }
+    if (shotEffect && p[3]<=4) {
+        const float end[]={tx,ty,tz};
+        shotEffect(weapon,start,end,p[3]);
+    }
+    if (vehicleImpact && (p[3]==2 || p[3]==1)) {
+        auto* v=vehicle(p[3]==2 ? number : number==id ? riding : peer ? peer->car : 0);
+        const float impact[]={tx,ty,tz};
+        if (v && v->hp && v->id!=r->car && !protectedVehicle(v->id,r->id) &&
+            (!shotBlocked || !shotBlocked(start,impact))) vehicleImpact(*v,start,impact);
+    }
     // Only the driver publishes car health in packet 200. Passengers
     // and observers wait for that update instead of applying damage twice.
     if (p[3]==2) {
@@ -3413,7 +3481,8 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         if (!(hypotf(tx-v->pos.x,ty-v->pos.y)<=radius && fabsf(tz-v->pos.z)<=5 &&
               hypotf(real(p+30),real(p+34))<=radius && fabsf(real(p+38))<=5)) return;
         if (shotBlocked && shotBlocked(start,reported)) return;
-        v->hp=int(fmaxf(0,v->hp-roundf(amount)));
+        if (tyreHit && tyreHit(*v,offset,false)) return;
+        v->hp=int(fmaxf(1,v->hp-roundf(amount)));
         v->hitBy=r->id;
         v->hitWeapon=weapon;
         return;
@@ -3422,7 +3491,9 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     float ox=offset[0],oy=offset[1],oz=offset[2];
     if (!(hypotf(ox,oy)<2 && fabsf(oz)<2)) return;
     if (shotBlocked && shotBlocked(start,reported)) return;
-    impact(r->id,id,weapon,amount,bodyPart(id,offset,footDuck && !riding));
+    const unsigned part=pastPart && !riding && !moved && !wasted && !spectating
+        ? pastPart(reported,wireOffset,settings.lagComp,now) : 0;
+    impact(r->id,id,weapon,amount,part>=3 && part<=9 ? part : bodyPart(id,offset,footDuck && !riding));
 }
 void Session::impact(int attacker,int target,int weapon,float amount,int part,bool stealth) {
     if (wasted || spectating || phase!=Phase::Playing || !(amount>0 && amount<=200)) return;
@@ -3443,6 +3514,7 @@ void Session::impact(int attacker,int target,int weapon,float amount,int part,bo
     if (attacker==int(id)) attacker=65535;
     lastAttacker=attacker;
     lastWeapon=weapon;
+    lastPart=part;
     hitTime=now;
     damage(true,attacker,amount,weapon,part);
     if (!live()) return;

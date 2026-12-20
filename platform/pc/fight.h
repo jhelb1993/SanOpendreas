@@ -3,6 +3,8 @@
 #include "game/anim.h"
 
 namespace pc_fight {
+// Origin at fist height. A nearer wall or pedestrian takes precedence.
+bool strikeCar(int attacker,float x,float y,float z,float heading,float reach,int damage);
 // CTaskSimpleFight uses melee.dat groups 4..7, 15 and 16.
 // The final column in each row is the stance, separate from the strikes.
 struct Style {

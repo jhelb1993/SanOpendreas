@@ -10,9 +10,13 @@
 
 namespace ae {
 
-// EventVol.dat is one int8 per eAudioEvents (45401 of them, mostly script
-// events). The game events the port raises are all below 256: keep those.
+// EventVol.dat stores signed dB per eAudioEvents. Raw SCRIPT sample
+// numbers (2000+) are not mix events.
+#ifdef ARM9
 static constexpr int EVENT_VOLUMES = 256;
+#else
+static constexpr int EVENT_VOLUMES = 1191;
+#endif
 static int8_t s_eventVol[EVENT_VOLUMES];
 
 void loadEventVolumes() {

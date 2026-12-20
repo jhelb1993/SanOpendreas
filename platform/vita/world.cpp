@@ -291,7 +291,8 @@ void draw(const vw_place &place, const unsigned char *light,const mp_placement* 
             uint8_t rgba[4];
             auto color=mp_tint(mat,b->color,rgba);
 #ifdef __vita__
-            GLuint tex=mat && mat->kind==2 ? mp_text_texture(mat) : texture(mp_map_texture(mat,vw_texture(b)));
+            GLuint tex=mp_material_texture(mat);
+            if (!tex) tex=texture(mp_map_texture(mat,vw_texture(b)));
 #else
             GLuint tex = texture(vw_texture(b));
 #endif
@@ -519,7 +520,7 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     for (int i=0;i<count;i++) if (visibleObject(online[i])) {
         vw_place p{};
         p.instance=~0u;
-        if (online[i].custom && mp_draw_custom(&online[i],light)) { ++drawn; continue; }
+        if (online[i].custom && mp_draw_custom(&online[i],light,nullptr)) { ++drawn; continue; }
         p.model=online[i].model;
         if (unsigned(p.model)>=VW_MODELS || !catalog.mesh[p.model]) continue;
         p.mesh=catalog.mesh[p.model];
@@ -559,8 +560,18 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
 
 
 #if defined(__vita__) || defined(__3DS__)
+int mp_bind_stock_material(void*,const mp_material* mat) {
+    auto tex=vita::texture(mp_map_texture(mat,0));
+    if (!tex) return 0;
+#ifdef __3DS__
+    ctr::bindWorldTexture(tex);
+#else
+    glBindTexture(GL_TEXTURE_2D,tex);
+#endif
+    return 1;
+}
 unsigned mp_map_texture(const mp_material* mat,unsigned fallback) {
-    if (!mat || !*mat->texture || mat->model==65535) return fallback;
+    if (!mat || mat->kind!=1 || !*mat->texture || mat->model>=32768) return fallback;
     using namespace vita;
     uint64_t key=pc_key(PC_TEXTURE,mat->txd,mat->texture);
     struct Entry { uint64_t key; unsigned id; };

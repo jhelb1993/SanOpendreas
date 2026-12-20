@@ -172,8 +172,8 @@ void draw(const float *m, const unsigned char *p, unsigned size, C3D_Tex *(*text
             auto mat=obj && b->material<16 ? obj->materials[b->material] : nullptr;
             uint8_t rgba[4];
             auto color=mp_tint(mat,b->color,rgba);
-            auto tex=mat && mat->kind==2 ? entityTexture(mp_text_texture(mat)) :
-                texture(mp_map_texture(mat,vw_texture(b)));
+            auto tex=mat ? entityTexture(mp_material_texture(mat)) : nullptr;
+            if (!tex) tex=texture(mp_map_texture(mat,vw_texture(b)));
             auto env = C3D_GetTexEnv(0);
             C3D_TexEnvInit(env);
             auto channel = [&](int i) { return light ? color[i] * light[i] / 255 : color[i]; };

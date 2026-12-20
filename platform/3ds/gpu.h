@@ -14,6 +14,7 @@ void begin(const vita::Camera &camera, const pc_environment *env, bool fixed=fal
 void sky(const vita::Camera &camera, const pc_environment &env);
 void endFog();
 bool upload(C3D_Tex &texture, unsigned w, unsigned h, const unsigned char *pixels);
+void bindWorldTexture(C3D_Tex* texture);
 C3D_Tex* entityTexture(unsigned id);
 void draw(const float *matrix, const unsigned char *mesh, unsigned size, C3D_Tex *(*texture)(unsigned),
           const unsigned char *light, const float *pose,const mp_placement* obj);

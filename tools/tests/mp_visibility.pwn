@@ -164,6 +164,19 @@ public OnPlayerDisconnect(playerid,reason) {
 public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {
     if (dialogid==815) {
         static const cues[]={1062,1068,1076,1097,1142,1181,1183,1185,1187,0,1031,1150,1159,1163};
+        if (response && listitem>=sizeof cues+2 && listitem<=sizeof cues+7) {
+            new Float:x,Float:y,Float:z;
+            GetPlayerPos(playerid,x,y,z);
+            switch (listitem-sizeof cues) {
+                case 2: PlayerPlaySound(playerid,1164);
+                case 3: PlayerPlaySound(playerid,1079,x+3.0,y,z);
+                case 4: PlayerPlaySound(playerid,1079,x+30.0,y,z);
+                case 5: PlayerPlaySound(playerid,1081,x,y+4.0,z);
+                case 6: PlayerPlaySound(playerid,1082,x,y+4.0,z);
+                case 7: PlayerPlaySound(playerid,1176);
+            }
+            return 1;
+        }
         if (response && listitem==sizeof cues+1) {
             PlayAudioStreamForPlayer(playerid,"http://127.0.0.1:17932/radio.ogg");
             return 1;
@@ -296,7 +309,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     }
     if (!strcmp(cmdtext,"/sounds")) {
         if (TestActive(playerid)) TestClose(playerid);
-        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall\nPCM WAV stream\nOgg Vorbis stream","Select","Back");
+        ShowPlayerDialog(playerid,815,DIALOG_STYLE_LIST,"Mission audio","Go Go\nDuality\nBee\nAward\nOff-track betting\nTempest\nDriving award\nBike award\nPilot award\nStop music\nTarget shatter\nPickup\nExplosion\nFall\nPCM WAV stream\nOgg Vorbis stream\nStereo air horn\nFreezer door (3 m)\nFreezer door (30 m)\nStart conveyor\nStop conveyor\nTempest warp","Select","Back");
         return 1;
     }
     if (!strcmp(cmdtext,"/letters")) {

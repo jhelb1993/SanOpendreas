@@ -137,7 +137,13 @@ int main(int argc, char **argv) {
     uint64_t previous = SDL_GetPerformanceCounter();
     int running = 1, focused = 1, capture = 0, attack = 0, aim = 0;
     uint32_t previous_buttons = 0;
-    while (running) {
+    while (running && !mp_quit_requested()) {
+        const unsigned fpsCap=mp_fps_limit();
+        if (fpsCap) {
+            uint64_t freq=SDL_GetPerformanceFrequency();
+            uint64_t elapsed=SDL_GetPerformanceCounter()-previous;
+            if (elapsed<freq/fpsCap) SDL_Delay((uint32_t)((freq/fpsCap-elapsed)*1000/freq));
+        }
         int mx = 0, my = 0, clicked = 0;
         unsigned front_keys=0;
         SDL_Event event;
@@ -215,6 +221,15 @@ int main(int argc, char **argv) {
                     front_keys|=event.button.button==SDL_BUTTON_LEFT ? FRONT_OK : FRONT_BACK;
                 continue;
             }
+            if (stage==READY && mp_playing() && !mp_modal() && event.type==SDL_KEYDOWN) {
+                SDL_Keycode key=event.key.keysym.sym;
+                if (key==SDLK_PAGEUP || key==SDLK_PAGEDOWN) {
+                    mp_chat_scroll(key==SDLK_PAGEUP ? -1 : 1);
+                    continue;
+                }
+                if (!event.key.repeat && key==SDLK_F7) { mp_chat_toggle(); continue; }
+                if (!event.key.repeat && key==SDLK_F8) { mp_request_capture(); continue; }
+            }
             if (stage==READY && mp_playing() && !mp_typing() && event.type==SDL_KEYDOWN &&
                 !event.key.repeat && event.key.keysym.sym==SDLK_m) {
                 mp_map_toggle();
@@ -236,6 +251,8 @@ int main(int argc, char **argv) {
                 if (event.type==SDL_TEXTINPUT) mp_text(event.text.text);
                 if (event.type==SDL_KEYDOWN) {
                     switch (event.key.keysym.sym) {
+                    case SDLK_UP: mp_chat_recall(-1); break;
+                    case SDLK_DOWN: mp_chat_recall(1); break;
                     case SDLK_ESCAPE: mp_chat_cancel(); break;
                     case SDLK_BACKSPACE: mp_chat_delete(); break;
                     case SDLK_RETURN: case SDLK_KP_ENTER: mp_chat_send(); break;
@@ -388,6 +405,7 @@ int main(int argc, char **argv) {
             SDL_GL_GetDrawableSize(window,&w,&h);
             pc_world_draw(&view,w,h);
             pc_hud_draw(&view,w,h,0);
+            mp_capture_frame(w,h);
             SDL_GL_SwapWindow(window);
             continue;
         }
@@ -432,6 +450,7 @@ int main(int argc, char **argv) {
         SDL_GL_GetDrawableSize(window, &width, &height);
         pc_world_draw(&view, width, height);
         if (walking) pc_hud_draw(&view, width, height, dt);
+        mp_capture_frame(width,height);
         SDL_GL_SwapWindow(window);
         static unsigned frames;
         if (++frames % 30 == 0 || frames == 1) {

@@ -26,6 +26,12 @@ enum Damage : unsigned {
 constexpr unsigned Doors[]={Hood,Trunk,LeftFront,RightFront,LeftRear,RightRear};
 constexpr unsigned Panels[]={WingLF,WingRF,WingLR,WingRR,Glass,Front,Rear};
 struct Car {
+    struct {
+        struct Hit { float point[3],normal[3]; int frame; };
+        Hit hits[8]{};
+        unsigned count{},next{},windows{};
+        float sparkUntil{};
+    } scars;
     bool exists,occupied,traffic;
     bool heavy,noCollision;
     scm::CarAccess access{};
@@ -46,6 +52,11 @@ struct Car {
     int primaryColor=-1,secondaryColor=-1;
     int driverSkin=-1;
     int health=1000;
+    float flooding{},rotorRPM{},scriptThrottle=-1;
+    unsigned rotorCooldown{};
+    float rotorLimit() const {
+        return health>=650 ? 1.f : health<=250 ? 0.f : (health-250)/400.f;
+    }
     unsigned damaged,missing;
     uint8_t burst,freeDoors;
     bool playerDamage;
@@ -69,7 +80,7 @@ struct Car {
     enum class Ignition : uint8_t { Auto, Off, On };
     Ignition ignition=Ignition::Auto;
     bool engineOn() const {
-        return health>0 && !mods.engineBroken &&
+        return health>0 && flooding<.65f && !mods.engineBroken &&
                (ignition==Ignition::On || (ignition==Ignition::Auto && (occupied || traffic || remoteDriver)));
     }
     float engineRatio,rawSteer,rearSteer;
@@ -122,6 +133,7 @@ struct Model {
     vehparse_ide_entry ide;
     vehparse_handling_entry handling;
     float special[21]{};
+    float rotorHub[3]{},rotorRadius{};
     int passengers() const;
     bool bus() const { return (handling.model_flags&2)!=0; }
     bool vanRear(unsigned seat) const { return handling.anim_group==13 && seat>=2; }
@@ -197,9 +209,14 @@ void clearSurf(int handle);
 void followDeck();
 void deckOffset(int handle,float (&local)[3],float x,float y,float z);
 // Unit direction, nearest distance in world units. Shares the physics frame.
+// Local-space finite wheel cylinders. A null direction tests a synced hit point.
+unsigned traceTyre(const Car&,const float* local,const float* direction,float& depth);
 bool traceBody(const Car& car,const float* from,const float* direction,float& range);
 bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z);
 bool exitCar();
+bool dragDriver(float x,float y,float z);
+float effectTime();
+void bulletMark(Car& c,const float* origin,const float* hit);
 bool scriptBoard(int car,int place,int timeout,bool warp);
 void scriptLeave();
 void cancelBoard();

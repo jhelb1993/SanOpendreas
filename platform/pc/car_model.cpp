@@ -1,8 +1,12 @@
 #include "platform/pc/preview_assets.h"
+#include "platform/pc/audio.h"
+#include "multiplayer/hit.h"
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/police.h"
 #include "platform/pc/scm.h"
 #include "platform/pc/car.h"
+#include "platform/pc/ground_light.h"
+#include "game/weather.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/tyre_effects.h"
 #include "platform/pc/pedestrians.h"
@@ -418,6 +422,21 @@ bool readModel(original_world& world) {
         const auto& a=mesh.atomics[i];
         if (a.frame>=mesh.frame_count || a.geometry>=mesh.geometry_count) return false;
         if (!strcmp(mesh.frames[a.frame].name,"wheel")) wheel=a.geometry;
+        if (model.rotor() && !strcmp(mesh.frames[a.frame].name,"static_rotor")) {
+            const auto& blade=mesh.geometries[a.geometry];
+            const auto& hub=mesh.frames[a.frame];
+            for (int k=0;k<3;k++) model.rotorHub[k]=hub.pos[k];
+            for (int k=hub.parent;k>=0;k=mesh.frames[k].parent) {
+                const auto& parent=mesh.frames[k];
+                const auto& r=parent.rot;
+                const float x=model.rotorHub[0],y=model.rotorHub[1],z=model.rotorHub[2];
+                for (int j=0;j<3;j++) model.rotorHub[j]=parent.pos[j]+r[j]*x+r[j+3]*y+r[j+6]*z;
+            }
+            for (unsigned j=0;blade.vertices && j<blade.vertex_count;j++) {
+                const auto* v=blade.vertices+3*j;
+                model.rotorRadius=fmaxf(model.rotorRadius,hypotf(v[0],v[1]));
+            }
+        }
 #ifdef __3DS__
         if (parts[a.frame].lod && mesh.geometries[a.geometry].triangle_count)
             lodAtomic=int(i);
@@ -587,31 +606,48 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass,[[mayb
     }
 }
 
-bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool glass=false) {
-    int chain[32],n=0;
+// Rendering and bullet tests must agree on the active atomic and its
+// body-space offset, including parts bent by earlier collisions.
+int frameChain(int index,const Car& car,int (&chain)[32],float (&offset)[3],
+               unsigned isolated=0,bool low=false,bool glass=false) {
+    int n=0;
     bool matched=!isolated;
     unsigned component=0;
     for (int i=index;i>=0;i=mesh.frames[i].parent) {
         const auto& part=parts[i];
-        if (part.extra && (car.extras&0x80) && !(car.extras&part.extra)) return false;
-        if (n==32 || (part.lod && !low) || (part.bit&car.missing)) return false;
+        if (model.rotor() || model.plane()) {
+            const char* name=mesh.frames[i].name;
+            if (car.rotorRPM>.6f ? !strncmp(name,"static_rotor",12) || !strncmp(name,"static_prop",11)
+                                : !strncmp(name,"moving_rotor",12) || !strncmp(name,"moving_prop",11)) return 0;
+        }
+        if (part.extra && (car.extras&0x80) && !(car.extras&part.extra)) return 0;
+        if (n==32 || (part.lod && !low) || (part.bit&car.missing)) return 0;
         // Door glass can be a child of the hinge or share the door atomic.
         if (part.hinge>=2 && ((model.handling.model_flags&0x100) ||
-            (glass && (car.openWindows&(1u<<(part.hinge-2)))))) return false;
+            (glass && ((car.openWindows|car.scars.windows)&(1u<<(part.hinge-2)))))) return 0;
         if (part.bit==isolated) matched=true;
         if (!component && part.bit) component=part.bit;
-        if (part.damaged ? !(part.bit&car.damaged) : part.intact && (part.bit&car.damaged)) return false;
+        if (part.damaged ? !(part.bit&car.damaged) : part.intact && (part.bit&car.damaged)) return 0;
         chain[n++]=i;
     }
-    if (!matched) return false;
+    if (!matched) return 0;
     if (!isolated && component && car.dent(component)) {
-        // Body-space offset once per atomic, before the hinge transforms.
         const float d=car.dent(component)*.01f;
-        if (component&(Front|Rear)) glTranslatef(0,component==Front ? -d : d,0);
-        else if (component&(Hood|Trunk)) glTranslatef(0,component==Hood ? -d : d,d*.5f);
-        else if (component&(LeftFront|LeftRear|RightFront|RightRear))
-            glTranslatef(component&(LeftFront|LeftRear) ? d : -d,0,0);
+        if (component&(Front|Rear)) offset[1]=component==Front ? -d : d;
+        else if (component&(Hood|Trunk)) {
+            offset[1]=component==Hood ? -d : d;
+            offset[2]=d*.5f;
+        } else if (component&(LeftFront|LeftRear|RightFront|RightRear))
+            offset[0]=component&(LeftFront|LeftRear) ? d : -d;
     }
+    return n;
+}
+bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool glass=false) {
+    int chain[32];
+    float offset[3]{};
+    int n=frameChain(index,car,chain,offset,isolated,low,glass);
+    if (!n) return false;
+    if (offset[0] || offset[1] || offset[2]) glTranslatef(offset[0],offset[1],offset[2]);
     while (n) {
         int frame=chain[--n];
         const auto& f=mesh.frames[frame];
@@ -625,6 +661,8 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
             if (!strcmp(f.name,"moving_rotor2") || !strcmp(f.name,"static_rotor2"))
                 glRotatef(car.spin*114.59156f,1,0,0);
         }
+        if (model.plane() && (!strncmp(f.name,"static_prop",11) || !strncmp(f.name,"moving_prop",11)))
+            glRotatef(car.spin*57.29578f,0,1,0);
         if (parts[frame].bikeWheel) glRotatef(-car.spin*57.29578f,1,0,0);
         int hinge=parts[frame].hinge;
         if (hinge>=0 && car.doors[hinge]>0) {
@@ -684,16 +722,22 @@ void driver() {
 // CVehicle::DoHeadLightEffect. Fit a fading strip to nearby collision
 // surfaces. Stop at missing ground, abrupt drops and solid obstacles.
 void projectLights(const Car& car) const {
-    // Sample the two bright lobes more densely than the fading tail.
-    // A wall clips the profile instead of compressing it against the bumper.
-    static constexpr float distance[]={1.24f,2.35f,3.6f,5.5f,8.f,12.f};
+    // CVehicle::DoHeadLightReflectionImpl. Each half of the twin mask
+    // has its own obstacle ray. Clip UVs, never shrink a beam at a wall.
+    static constexpr float samples[]={0,.10f,.22f,.40f,.64f,1};
     static constexpr float opacity[]={0,.33f,.35f,.17f,.055f,0};
-    constexpr float range=distance[5];
     const float intensity=timecycle::loaded() ? fminf(1.25f,.30f+.07f*timecycle::current().lightOnGround) : 1;
     const float* lamp=model.lamps[0];
     if (!lamp[1] || !col::inWindow(car.x,car.y) || fabsf(car.roll)>1.1f) return;
     const float s=sinf(car.heading),c=cosf(car.heading);
-    glDisable(GL_TEXTURE_2D);
+    const bool twin=fabsf(lamp[0])>=.05f && !(car.brokenLights&5);
+    const float width=model.bike() ? 1.25f : fminf(4.f,fmaxf(1.25f,4*fabsf(lamp[0])));
+    const float range=1+4*width;
+    unsigned tex=pc_ground::texture(twin ? pc_ground::Headlights : pc_ground::Single);
+    if (tex) {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D,tex);
+    } else glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);
     glDepthMask(GL_FALSE);
     glBlendFunc(GL_SRC_ALPHA,GL_ONE);
@@ -704,25 +748,39 @@ void projectLights(const Car& car) const {
         float end[]={origin[0]-s*range,origin[1]+c*range,origin[2]+range*sinf(car.pitch)};
         col::Hit hit;
         const float reach=col::castSegment(origin,end,hit) ? range*hit.t : range;
-        if (reach<=distance[0]) continue;
-        struct Row { float x,y,z,r,dz,alpha; } rows[6];
+        if (reach<=1) continue;
+        struct Row { float x,y,z,r,dz,alpha,v; } rows[6];
         int n=0;
         float z=car.z-model.rideHeight;
         for (int i=0;i<6;i++) {
-            const float d=fminf(distance[i],reach);
+            const float d=fminf(1+samples[i]*(range-1),reach);
             float x=origin[0]-s*d,y=origin[1]+c*d;
             if (!col::groundAt(x,y,z+1.f,z-1.3f,hit) || hit.nz<.7f) break;
             z=hit.z;
-            float r=.37f+fminf(d,5.5f)*.29f;
+            float r=tex ? width : .37f+fminf(d,5.5f)*.29f;
+            const float t=(d-1)/(range-1);
             float alpha=opacity[i];
-            if (d<distance[i] && i) {
-                float t=(d-distance[i-1])/(distance[i]-distance[i-1]);
-                alpha=opacity[i-1]+t*(alpha-opacity[i-1]);
-            }
-            rows[n++]={x,y,z+.04f,r,-r*(c*hit.nx+s*hit.ny)/hit.nz,alpha*intensity};
+            if (t<samples[i] && i)
+                alpha=opacity[i-1]+(t-samples[i-1])/(samples[i]-samples[i-1])*(alpha-opacity[i-1]);
+            rows[n++]={x,y,z+.04f,r,-r*(c*hit.nx+s*hit.ny)/hit.nz,alpha*intensity,.992f-.984f*t};
             if (d>=reach) break;
         }
         if (n<2) continue;
+        if (tex) {
+            glColor4f(1,.91f,.81f,.32f*intensity*(1+.22f*weather::g.wetRoads));
+            glBegin(GL_QUAD_STRIP);
+            for (int i=0;i<n;i++) {
+                const auto& row=rows[i];
+                for (int edge:{-1,1}) {
+                    const float u=.5f+.492f*(twin ? (side+edge)*.5f : float(edge));
+                    const float lateral=(u-.5f)/.492f-(twin ? off/width : 0);
+                    glTexCoord2f(u,row.v);
+                    glVertex3f(row.x+c*width*lateral,row.z+row.dz*lateral,-row.y-s*width*lateral);
+                }
+            }
+            glEnd();
+            continue;
+        }
         glBegin(GL_TRIANGLES);
         auto vertex=[&](const Row& row,int edge) {
             glColor4f(1,.92f,.68f,edge ? 0 : row.alpha);
@@ -734,6 +792,7 @@ void projectLights(const Car& car) const {
         }
         glEnd();
     }
+    glDisable(GL_TEXTURE_2D);
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
@@ -786,7 +845,13 @@ void drawShadow(const Car& car) const {
     const float* sun=timecycle::vectorToSun();
     float offset=(.42f+lift)*finish.day;
     float strength=timecycle::loaded() ? timecycle::current().shadow/255.f : 1;
-    float opacity=(.22f+strength*(.22f+.28f*finish.day))*fmaxf(0,1-lift/1.8f);
+    float opacity=(.34f+strength*(.34f+.18f*finish.day))*fmaxf(0,1-lift/1.8f);
+    auto center=hit;
+    float dx=-s*forward-sun[0]*offset,dy=c*forward-sun[1]*offset;
+    center.x+=dx; center.y+=dy;
+    center.z-=(hit.nx*dx+hit.ny*dy)/hit.nz;
+    auto mask=model.bike() ? pc_ground::Bike : model.rotor() ? pc_ground::Heli : pc_ground::Car;
+    if (pc_ground::stamp(mask,center,car.heading,width*1.16f,length*1.13f,0,0,0,opacity)) return;
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
@@ -904,10 +969,10 @@ void draw(const Car& car,const unsigned char light[3]) {
         static constexpr unsigned bits[]={1,4,2,8};
         if (car.burst&bits[i]) {
             float diameter=i<2 ? model.ide.wheel_front : model.ide.wheel_rear;
-            glTranslatef(0,0,-.14f*diameter);
-            glScalef(1.08f,1,.72f);
+            glTranslatef(0,0,-.18f*diameter);
+            glScalef(1.14f,1,.64f);
         }
-        glRotatef(-(car.occupied ? car.wheelSpin[i] : car.spin)*57.29578f,1,0,0);
+        glRotatef(-((car.occupied || car.remoteDriver) ? car.wheelSpin[i] : car.spin)*57.29578f,1,0,0);
         if (!(i&1)) glScalef(-1,1,1);
         int rim=car.mods.fitted[12];
         if (rim && rim<195 && partsByID[rim].radius>.05f) {
@@ -947,7 +1012,7 @@ void draw(const Car& car,const unsigned char light[3]) {
                 pc_actor_draw(light);
                 glPopMatrix();
             }
-            if (!low && !mp_playing() && car.traffic) {
+            if (!low && !mp_playing() && car.traffic && car.health) {
                 const auto& seat=model.seat;
                 glPushMatrix();
                 glTranslatef(seat[0],seat[1],seat[2]);
@@ -974,10 +1039,12 @@ void draw(const Car& car,const unsigned char light[3]) {
         }
     }
     glDisable(GL_TEXTURE_2D);
+    if (!low) drawMarks(car);
     const bool emergency=car.signal() && !pc_scm::rules().vehicleBlackout;
     const bool fire=burning(car);
     const bool nitro=car.boosting && (car.occupied || car.remoteDriver) && car.engineOn() && car.mods.fitted[8] && exhaust[1];
-    if (lit || brake || reverse || emergency || fire || nitro) {
+    const bool smoke=!low && !fire && road && car.health>0 && car.health<600;
+    if (lit || brake || reverse || emergency || fire || nitro || smoke) {
         // Camera-facing, soft-edged puffs. Use eye-space offsets so the
         // flames stay upright as the vehicle pitches and rolls.
         GLfloat m[16];
@@ -1022,6 +1089,15 @@ void draw(const Car& car,const unsigned char light[3]) {
         if (emergency && (!mp_playing() || emergencyVehicle(model.ide.id))) {
             const bool red=flashPhase();
             puff(red ? -.38f : .38f,0,model.roofZ+.04f,.28f,.16f,red ? 1.f : .12f,.2f,red ? .06f : 1.f,1);
+        }
+        if (smoke) {
+            float strength=fminf(1,(600-car.health)/350.f);
+            float shade=.78f-.6f*strength;
+            for (int i=0;i<7;i++) {
+                float f=fmodf(effectTime()*.85f+i/7.f,1.f);
+                puff(.16f*sinf(i*8.f+effectTime()),model.wheelbase*.5f-car.speed*f*.09f,.54f+1.8f*f,
+                     .25f+.6f*f,.32f+.55f*f,shade,shade,shade,.62f*strength*(1-f));
+            }
         }
         if (fire) {
             float t=(car.wreckTicks ? 1500-car.wreckTicks : car.burnTicks)/60.f;
@@ -1079,6 +1155,141 @@ void fragment(const Fragment& piece,const unsigned char* light) {
     glPopMatrix();
 }
 
+// Intersect in atomic space only when a bullet arrives. Store the mark
+// there too, so it follows the panel and disappears with a detached part.
+struct RayVec {
+    float x,y,z;
+    RayVec operator+(RayVec b) const { return {x+b.x,y+b.y,z+b.z}; }
+    RayVec operator-(RayVec b) const { return {x-b.x,y-b.y,z-b.z}; }
+    RayVec cross(RayVec b) const { return {y*b.z-z*b.y,z*b.x-x*b.z,x*b.y-y*b.x}; }
+    float dot(RayVec b) const { return x*b.x+y*b.y+z*b.z; }
+    RayVec scaled(float s) const { return {x*s,y*s,z*s}; }
+};
+void mark(Car& car,const float* origin,const float* hit) {
+    if (!parts || !car.health || (car.rules&scm::EntityRules::HideDamage)) return;
+    mp::HitFrame basis({car.x,car.y,car.z,car.heading*57.29578f,0,car.pitch,car.roll});
+    float pos[]={origin[0]-car.x,origin[1]-car.y,origin[2]-car.z};
+    float ray[]={hit[0]-origin[0],hit[1]-origin[1],hit[2]-origin[2]};
+    basis.local(pos); basis.local(ray);
+    RayVec direction{ray[0],ray[1],ray[2]};
+    float length=sqrtf(direction.dot(direction));
+    if (!(length>.001f)) return;
+    direction=direction.scaled(1/length);
+    float nearest=length+.8f;
+    RayVec normal{},point{};
+    int frame=-1,window=-1;
+    for (unsigned i=0;i<mesh.atomic_count;i++) {
+        const auto& a=mesh.atomics[i];
+        if (int(a.geometry)==wheel) continue;
+        const auto& g=mesh.geometries[a.geometry];
+        if (!g.vertices || !g.triangles) continue;
+        int chain[32],hinge=-1;
+        float offset[3]{};
+        int n=frameChain(a.frame,car,chain,offset);
+        if (!n) continue;
+        bool windscreen=false,bikeWheel=false;
+        RayVec o{pos[0]-offset[0],pos[1]-offset[1],pos[2]-offset[2]},d=direction;
+        while (n) {
+            int k=chain[--n];
+            if (parts[k].bikeWheel) { bikeWheel=true; break; }
+            if (parts[k].hinge>=0) hinge=parts[k].hinge;
+            if (parts[k].bit&Glass) windscreen=true;
+            const auto& f=mesh.frames[k];
+            auto inverse=[&](RayVec v) {
+                const auto* r=f.rot;
+                auto dot=[&](int j) { return float(r[j]*v.x+r[j+1]*v.y+r[j+2]*v.z); };
+                RayVec q{dot(0),dot(3),dot(6)};
+                int h=parts[k].hinge;
+                if (h<0 || !car.doors[h]) return q;
+                float t=-doorDegrees(model.handling.model_flags,h)*car.doors[h]*.017453293f;
+                float c=cosf(t),s=sinf(t);
+                return h<2 ? RayVec{q.x,c*q.y-s*q.z,s*q.y+c*q.z} : RayVec{c*q.x-s*q.y,s*q.x+c*q.y,q.z};
+            };
+            o=inverse(o-RayVec{float(f.pos[0]),float(f.pos[1]),float(f.pos[2])});
+            d=inverse(d);
+        }
+        if (bikeWheel) continue;
+        auto vertex=[&](unsigned j) {
+            auto* v=g.vertices+3*j;
+            return RayVec{float(v[0]),float(v[1]),float(v[2])};
+        };
+        for (unsigned t=0;t<g.triangle_count;t++) {
+            const auto* idx=g.triangles+4*t;
+            if (idx[3]>=g.material_count || idx[0]>=g.vertex_count || idx[1]>=g.vertex_count || idx[2]>=g.vertex_count) continue;
+            RayVec v=vertex(idx[0]),u=vertex(idx[1])-v,w=vertex(idx[2])-v;
+            RayVec p=d.cross(w),s=o-v;
+            float det=u.dot(p);
+            if (fabsf(det)<1e-7f) continue;
+            float b=s.dot(p)/det;
+            if (b<0 || b>1) continue;
+            RayVec q=s.cross(u);
+            float c=d.dot(q)/det,dist=w.dot(q)/det;
+            if (c<0 || c+b>1 || dist<0 || dist>=nearest) continue;
+            const auto& mat=g.materials[idx[3]];
+            bool glass=mat.rgba[3]<240 || !strcasecmp(mat.texture,"vehicleshatter128");
+            int pane=windscreen ? 0 : glass && hinge>=2 ? hinge : -1;
+            if (pane>=2 && ((car.openWindows|car.scars.windows)&(1u<<(pane-2)))) continue;
+            nearest=dist;
+            window=pane;
+            frame=a.frame;
+            point=o+d.scaled(dist);
+            normal=u.cross(w);
+            normal=normal.scaled((det>0 ? 1.f : -1.f)/sqrtf(normal.dot(normal)));
+        }
+    }
+    if (frame<0) return;
+    auto& scars=car.scars;
+    if (window>=0) {
+        if (window>=2) scars.windows|=1u<<(window-2);
+        else if (car.damaged&Glass) car.missing|=Glass;
+        else car.damaged|=Glass;
+        pc_audio::event(car,aeveh::EV_WINDSCREEN);
+        return;
+    }
+    scars.hits[scars.next]={{point.x,point.y,point.z},{normal.x,normal.y,normal.z},frame};
+    scars.next=(scars.next+1)%8;
+    if (scars.count<8) ++scars.count;
+    scars.sparkUntil=effectTime()+.14f;
+}
+void drawMarks(const Car& car) {
+    const auto& scars=car.scars;
+    for (unsigned i=0;i<scars.count;i++) {
+        const auto& h=scars.hits[i];
+        if (unsigned(h.frame)>=mesh.frame_count) continue;
+        glPushMatrix();
+        if (applyFrame(h.frame,car)) {
+            glTranslatef(h.point[0],h.point[1],h.point[2]);
+            RayVec n{h.normal[0],h.normal[1],h.normal[2]};
+            RayVec u=n.cross(fabsf(n.z)<.9f ? RayVec{0,0,1} : RayVec{1,0,0});
+            u=u.scaled(1/sqrtf(u.dot(u)));
+            RayVec v=n.cross(u);
+            glBegin(GL_TRIANGLE_FAN);
+            glColor4f(.02f,.02f,.02f,1);
+            glVertex3f(n.x*.008f,n.y*.008f,n.z*.008f);
+            for (int j=0;j<=8;j++) {
+                float a=j*.78539816f;
+                RayVec edge=u.scaled(.031f*cosf(a))+v.scaled(.031f*sinf(a));
+                glColor4f(.38f,.36f,.33f,1);
+                glVertex3f(edge.x+n.x*.005f,edge.y+n.y*.005f,edge.z+n.z*.005f);
+            }
+            glEnd();
+            float t=1-(scars.sparkUntil-effectTime())/.14f;
+            if (i==(scars.next+7)%8 && t>=0 && t<1) {
+                glBegin(GL_TRIANGLES);
+                for (int j=0;j<5;j++) {
+                    RayVec dir=n.scaled(.25f)-u.scaled(.22f*cosf(j*5.f))-v.scaled(.22f*sinf(j*5.f));
+                    RayVec tip=dir.scaled(t+.15f),base=dir.scaled(t);
+                    glColor4f(1,.75f,.2f,1-t);
+                    glVertex3f(tip.x,tip.y,tip.z);
+                    for (int side:{-1,1}) glVertex3f(base.x+side*u.x*.014f,base.y+side*u.y*.014f,base.z+side*u.z*.014f);
+                }
+                glEnd();
+            }
+        }
+        glPopMatrix();
+    }
+}
+
 void unload() {
 #ifdef __3DS__
     for (unsigned i=0;i<compiled;++i) indexed[i].release();
@@ -1119,6 +1330,10 @@ void loadSurfaces(original_world& world) {
     free(limits);
     free(info);
 }
+}
+
+void bulletMark(Car& c,const float* origin,const float* hit) {
+    assets[c.type].mark(c,origin,hit);
 }
 
 bool upgradeReady(int part) {

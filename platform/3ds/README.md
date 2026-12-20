@@ -183,6 +183,21 @@ Characters missing from the font use a substitute. Server messages can
 switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
 
+On the touch keyboard, use D-pad Up and Down to recall input and L/R
+to scroll chat. Outside the keyboard, hold D-pad Left and press Select
+to toggle chat or hold D-pad Right and press Select for a top-screen
+screenshot.
+
+The client keeps 100 incoming messages and the last 16 local entries
+in memory. Server commands and dialog answers are excluded from recall.
+Use `/timestamp` for local receipt times, `/pagesize 10` for 10 to 20
+visible rows, `/fontsize 0` for a size adjustment from -3 to 5 and
+`/fpslimit 50` for an online cap from 20 to 90 FPS. The display refresh
+rate still applies. These preferences are saved in `multiplayer.cfg.chat`.
+Use `/pageup`, `/pagedown`, `/togglechat` and `/screenshot` for local
+controls. Numbered BMP files are saved next to `multiplayer.cfg`.
+`/q` or `/quit` exits the application.
+
 For servers you administer, use the in-game RCON console.
 Type `/rcon login <password>` in chat. The editor masks the password.
 Wait for the server to confirm login before using `/rcon players`.

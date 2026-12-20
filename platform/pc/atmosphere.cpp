@@ -1,4 +1,5 @@
 #include "platform/pc/atmosphere.h"
+#include "platform/pc/ground_light.h"
 #include "game/timecycle.h"
 #include "game/weather.h"
 #include "platform/uptime.h"
@@ -18,7 +19,10 @@ struct Sprite {
     uint16_t width{},height{};
 };
 Sprite cloud{"cloudmasked"},wisps{"cloudhigh"},glow{"coronastar"},moon{"coronamoon"};
-Sprite* sprites[]={&cloud,&wisps,&glow,&moon};
+Sprite ground[]={{"shad_car"},{"shad_ped"},{"shad_exp"},{"shad_heli"},
+                 {"headlight"},{"bloodpool_64"},{"shad_bike"},{"headlight1"}};
+Sprite* sprites[]={&cloud,&wisps,&glow,&moon,&ground[0],&ground[1],&ground[2],
+                   &ground[3],&ground[4],&ground[5],&ground[6],&ground[7]};
 
 // Keep the sky and weather passes outside the world and HUD matrices.
 struct Screen {
@@ -75,6 +79,38 @@ void disc(float x,float y,float r) {
 }
 }
 
+unsigned pc_ground::texture(Mask mask) {
+    return mask>=Car && mask<=Single ? ground[mask-1].id : 0;
+}
+
+bool pc_ground::stamp(Mask mask,const col::Hit& floor,float heading,float width,float length,
+                      float r,float g,float b,float opacity) {
+    const unsigned tex=texture(mask);
+    if (!tex || floor.nz<.65f || opacity<=0) return false;
+    const float s=sinf(heading),c=cosf(heading);
+    const bool additive=mask==Explosion || mask==Headlights || mask==Single;
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D,tex);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glColor4f(r,g,b,opacity);
+    glBegin(GL_TRIANGLE_FAN);
+    auto corner=[&](float x,float y) {
+        float dx=c*x*width-s*y*length,dy=s*x*width+c*y*length;
+        float z=floor.z+.028f-(floor.nx*dx+floor.ny*dy)/floor.nz;
+        glTexCoord2f(.5f+x*.49f,.5f-y*.49f);
+        glVertex3f(floor.x+dx,z,-floor.y-dy);
+    };
+    corner(-1,-1); corner(1,-1); corner(1,1); corner(-1,1);
+    glEnd();
+    glDepthMask(GL_TRUE);
+    if (additive) glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDisable(GL_BLEND);
+    glDisable(GL_TEXTURE_2D);
+    return true;
+}
+
 // World loading precedes GL context creation on Linux. Decode now and
 // defer only the small texture uploads until the first sky pass.
 void pc_sky_open(gamefiles* files) {
@@ -85,7 +121,12 @@ void pc_sky_open(gamefiles* files) {
     for (unsigned i=0;txd_get(data,length,i,&t);i++) {
         for (Sprite* s:sprites) {
             if (s->pixels || strcasecmp(s->name,t.name) || t.width>256 || t.height>256) continue;
-            txd_decode(&t,0,&s->pixels,&s->width,&s->height);
+            if (!txd_decode(&t,0,&s->pixels,&s->width,&s->height)) continue;
+            // Shadow masks store coverage in alpha and black in RGB.
+            // White makes scripted colours possible without changing coverage.
+            if (s==&ground[0] || s==&ground[1] || s==&ground[3] || s==&ground[6])
+                for (unsigned j=0;j<unsigned(s->width)*s->height;j++)
+                    s->pixels[4*j]=s->pixels[4*j+1]=s->pixels[4*j+2]=255;
         }
     }
     free(data);

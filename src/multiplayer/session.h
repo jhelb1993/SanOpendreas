@@ -65,7 +65,8 @@ struct Vehicle {
     unsigned driverId=65535;
     float turnRate{}; // degrees per second, driver snapshots only
     void driverSnapshot(unsigned driver,const Spawn& next,const float* speed,uint32_t now);
-    Spawn predicted(uint32_t now) const;
+    float acceleration{}; // horizontal speed change in m/s²
+    Spawn predicted(uint32_t now,float* motion=nullptr) const;
 };
 struct Action {
     char name[80]{};
@@ -107,7 +108,7 @@ struct Remote {
     struct DoorTask {
         unsigned vehicle{},seat{};
         uint32_t start{};
-        bool exiting{};
+        bool exiting{},taking{};
     } door;
     int contactWeapon{};
     Spawn release{};
@@ -127,6 +128,8 @@ struct Remote {
     uint16_t serial{};
     bool synced{}, aiming{}, fired{}, cuffed{};
     uint32_t aimTime{},shotTime{};
+    uint32_t hitTime{};
+    unsigned hitPart{};
     uint16_t aimSerial{},blendMs=50;
     uint32_t reloadStart{};
     bool aimSeen{};
@@ -439,8 +442,9 @@ class Session {
     bool driven(unsigned number) const;
     bool switchSeat();
     void motion(unsigned number,const Spawn&,const float* velocity,const float* turn,int hp,bool trailer,bool final=false);
-    bool canBoard(unsigned number,unsigned place);
-    bool startBoard(unsigned number,unsigned place);
+    int boardingDriver=-1;
+    bool canBoard(unsigned number,unsigned place,int driver=-1);
+    bool startBoard(unsigned number,unsigned place,int driver=-1);
     bool finishBoard();
     void exitCar();
     void drive(const Spawn&,const float* velocity,int hp,int steering,int keys);
@@ -452,6 +456,8 @@ class Session {
     bool gearChanged{}, resetGear{}, respawned{};
     int lastAttacker=-1, lastWeapon=255;
     uint32_t hitTime{};
+    unsigned lastPart{};
+    unsigned hitAge() const { return lastAttacker<0 ? ~0u : now-hitTime; }
     struct Score {
         int32_t points{};
         uint32_t pingMs{},rgb=0xffffff;
@@ -487,19 +493,25 @@ class Session {
     bool (*shotBlocked)(const float* from,const float* to)=nullptr;
     // Resolve a target against the rendered player, vehicle or occupant.
     bool (*targetFrame)(unsigned number,bool car,Spawn& out)=nullptr;
+    void (*shotEffect)(int weapon,const float* from,const float* to,unsigned kind)=nullptr;
+    void (*vehicleImpact)(Vehicle&,const float* origin,const float* hit)=nullptr;
+    bool (*tyreHit)(Vehicle&,const float* local,bool localShooter)=nullptr;
+    // Resolve delayed on-foot hits from the original wire coordinates.
+    unsigned (*pastPart)(const float* point,const float* offset,unsigned mode,uint32_t now)=nullptr;
     unsigned (*posePart)(int player,const float* local)=nullptr;
     float damageRemainder{};
     unsigned bodyPart(int player,const float* local,bool crouched) const;
     void (*applyHit)(int& hp,int& shield,int amount)=nullptr;
     bool moved{}, turned{};
     struct Line {
+        char timestamp[12]{};
         char text[176]{};
         unsigned color{};
         // One change per eight-byte {RRGGBB} tag, indexed in visible bytes.
         struct Change { unsigned rgb; uint8_t offset; } changes[22]{};
         unsigned count{};
     };
-    static constexpr unsigned History=12;
+    static constexpr unsigned History=100;
     Line history[History]{};
     unsigned lines{};
     bool chat(const char* text);

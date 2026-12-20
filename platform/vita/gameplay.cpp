@@ -34,7 +34,7 @@ void endKeyboard() {
     for (auto& ch:text) ch=0;
     mp_chat_cancel();
 }
-void openKeyboard(bool password=false) {
+void openKeyboard(bool password=false,unsigned recall=0) {
     if (sceSysmoduleIsLoaded(SCE_SYSMODULE_IME)!=0) {
         if (sceSysmoduleLoadModule(SCE_SYSMODULE_IME)<0) {
             mp_chat_notice("IME MODULE UNAVAILABLE");
@@ -56,6 +56,15 @@ void openKeyboard(bool password=false) {
     if (password || mp_password()) param.textBoxMode=SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD;
     param.maxTextLength=password ? 116 : 128;
     initial[0]=text[0]=0;
+    if (recall && !serverInput && !password) {
+        mp_chat_open();
+        while (recall--) mp_chat_recall(-1);
+        const auto* line=mp_draft();
+        unsigned i=0;
+        while (line[i] && i<128) { initial[i]=uint8_t(line[i]); ++i; }
+        initial[i]=0;
+        mp_chat_cancel();
+    }
     param.initialText=initial;
     param.inputTextBuffer=text;
     if (sceImeDialogInit(&param)<0) {
@@ -233,9 +242,21 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         pc_hud_draw(&view,Width,Height,0);
         return;
     }
+    static unsigned recall=0;
+    if (!dialog && mp_playing() && !mp_modal() && (pressed&SA_INPUT_SCREEN) &&
+        (held&(SA_INPUT_WALK|SA_INPUT_JUMP))) {
+        if (held&SA_INPUT_WALK) mp_chat_toggle();
+        else mp_request_capture();
+        pc_world_draw(&view,Width,Height);
+        pc_hud_draw(&view,Width,Height,0);
+        return;
+    }
     if (dialog || ((mp_dialog_input() || (mp_playing() && !mp_modal())) && (pressed & SA_INPUT_SCREEN))) {
         if (dialog) keyboardTick();
-        else openKeyboard();
+        else {
+            recall=!mp_dialog_input() && (held&SA_INPUT_HORN) ? recall%16+1 : 0;
+            openKeyboard(false,recall);
+        }
         pc_world_draw(&view,Width,Height);
         pc_hud_draw(&view,Width,Height,0);
         return;

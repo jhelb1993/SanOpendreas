@@ -2,6 +2,10 @@
 #include "platform/pc/pedestrians.h"
 
 namespace pc_weapons {
+// Negative pitch looks up. Leave some clearance from the vertical pole.
+constexpr float FootPitchMin=-1.3962634f;    // 80 degrees
+constexpr float DriveByPitchMin=-1.0471976f; // 60 degrees
+int scriptRay(const float* from,const float* to,int vehicle,float* end,unsigned& object);
 original_world& multiplayerAssets();
 bool hasProp(unsigned special);
 void drawProp(unsigned special,const anim::Skeleton& rig,const s32* world);
@@ -25,6 +29,7 @@ int magazine(int type);
 bool twin(int type,const pc_ped::State* actor=nullptr);
 bool shootAt(pc_ped::State& actor,int h,int target,float x,float y,float z,bool fire,int rate=0);
 bool shielded(float x,float y,float z,float tx,float ty,float tz,int car,int actor);
+bool driveClipReady(float yaw,bool right);
 void npcPose(const pc_ped::State& actor,const anim::Skeleton& rig,anim::Local* locals);
 void npcHand(const pc_ped::State& actor,const anim::Skeleton& rig,const s32* world);
 void network(bool enter);

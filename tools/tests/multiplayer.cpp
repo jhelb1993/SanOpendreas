@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
 
 namespace {
 using namespace mp;
@@ -889,6 +891,29 @@ void combatChecks() {
     assert(!pose.trace(from,ray,distance));
     assert(distance==.5f);
     assert(pose.part(raised,100)==6 && !pose.part(raised,200));
+    // A delayed shot hit a raised arm before the target moved and turned.
+    HitHistory history;
+    pose.stamp=0xfffffff0u;
+    history.record({10,20,3,90},pose);
+    const float reported[]={10-.46f,20+.08f,3+.58f};
+    const float worldOffset[]={-.46f,.08f,.58f};
+    pose.stamp=55;
+    history.record({12,20,3,0},pose);
+    assert(history.part(reported,raised,1,200)==6);
+    assert(history.part(reported,worldOffset,2,200)==6);
+    assert(!history.part(reported,worldOffset,0,200));
+    assert(!history.part(reported,raised,1,385));
+    history.clear();
+    assert(!history.part(reported,raised,1,200));
+    // The crouched head and upright chest occupy the same height.
+    HitPose low{};
+    for (int k=1;k<=5;k++) low.set(k,0,0,.15f*k-.61f);
+    low.stamp=10;
+    history.record({2,0,0,0},low);
+    history.record({2.4f,0,0,0},pose);
+    const float lowHead[]={0,0,.14f},oldPoint[]={2,0,.14f},newPoint[]={2.4f,0,.14f};
+    assert(history.part(oldPoint,lowHead,1,100)==9);
+    assert(history.part(newPoint,lowHead,1,100)!=9);
     // An origin inside a limb hits immediately, even pointing away.
     float inside[]={.25f,.125f,.425f};
     distance=5;
@@ -933,10 +958,19 @@ void combatChecks() {
     g.armour=5;
     uint8_t shot[48]={0,0,48,176,2,206,1,0,1};
     shot[47]=22;
+    static unsigned seenEffects;
+    seenEffects=0;
+    g.shotEffect=[](int weapon,const float*,const float*,unsigned kind) {
+        assert(weapon==22 && kind==1);
+        ++seenEffects;
+    };
     for (unsigned i=1;i<sizeof shot;i++) g.datagram(shot,i);
-    assert(g.health==100 && g.armour==5);
+    assert(g.health==100 && g.armour==5 && !seenEffects);
     g.datagram(shot,sizeof shot);
+    assert(seenEffects==1);
     g.datagram(shot,sizeof shot);
+    assert(seenEffects==1);
+    g.shotEffect=nullptr;
     assert(g.health==97 && !g.armour && g.lastAttacker==1);
     // Team zero is a real team. Individual peer changes must be immediate.
     uint8_t ownTeam[]={0,0,0},peerTeam[]={1,0,0};
@@ -1024,6 +1058,25 @@ void combatChecks() {
     g.actorRpc(171,actor,sizeof actor);
     assert(g.findActor(999) && !g.findActor(1));
     assert(target.hp==984 && target.hitBy==0);
+    g.riding=target.id;
+    g.tyreHit=[](Vehicle& v,const float*,bool local) {
+        assert(!local);
+        v.damage.tyres|=8;
+        return true;
+    };
+    shot[1]=5;
+    g.datagram(shot,sizeof shot);
+    assert(target.hp==984 && (target.damage.tyres&8));
+    g.tyreHit=nullptr;
+    target.hp=4;
+    shot[1]=6;
+    g.datagram(shot,sizeof shot);
+    assert(target.hp==1); // Fire owns the final transition.
+    target.hp=0;
+    shot[1]=7;
+    g.datagram(shot,sizeof shot);
+    assert(target.hp==0);
+    g.riding=0;
     g.armour=25;
     g.impact(g.id,g.id,54,18,3);
     assert(g.health==79 && g.armour==25 && g.lastWeapon==54);
@@ -1464,13 +1517,13 @@ static int chatBurst(const char* port) {
             }
             g.onFoot(g.spawn.x,g.spawn.y,g.spawn.z-.9f,0,0);
             if (g.lines>=seen+16) {
-                for (unsigned i=0;i<mp::Session::History;i++) {
+                for (unsigned i=0;i<16;i++) {
                     char expected[40];
                     snprintf(expected,sizeof expected,"Message %u / 16",16-i);
                     assert(!strcmp(g.history[(g.lines-1-i)%mp::Session::History].text,expected));
                 }
                 g.leave();
-                puts("All 16 chat messages arrived, newest 12 in order");
+                puts("All 16 chat messages arrived in order");
                 return 0;
             }
         }
@@ -1881,6 +1934,11 @@ static void seatChecks() {
     assert(g.startBoard(9,0) && !g.riding && g.boarding==9);
     r.seat=0;
     assert(!g.finishBoard() && !g.riding && !g.boarding);
+    assert(!g.startBoard(9,0) && !g.startBoard(9,0,3));
+    car.locked=1;
+    assert(!g.startBoard(9,0,2));
+    car.locked=0;
+    assert(g.startBoard(9,0,2) && !g.finishBoard() && !g.riding);
     r.seat=1;
     assert(g.startBoard(9,0) && g.finishBoard() && g.riding==9 && !g.boarding);
     assert(g.switchSeat() && g.seat==2);
@@ -2242,7 +2300,7 @@ static void syncFrameChecks() {
     begin(7,206,43); le(1,1); le(2,0);
     put(1); put(2); put(3); put(1); put(2.25f); put(3);
     put(0); put(.25f); put(0); le(1,22); send();
-    assert(classified);
+    assert(classified && g.lastPart==6 && g.hitAge()==0);
     g.riding=g.seat=0;
     g.settings.lan=true;
     begin(8,207,35); bits(2,0); le(2,0);
@@ -2258,6 +2316,12 @@ static void syncFrameChecks() {
     g.shotBlocked=[](const float* from,const float* to) {
         assert(from[0]==1 && to[0]==4);
         return true;
+    };
+    static unsigned pastCalls=0;
+    g.pastPart=[](const float* hit,const float* rel,unsigned mode,uint32_t)->unsigned {
+        assert(mode==2 && hit[0]==4 && rel[0]==0 && rel[1]==.25f);
+        ++pastCalls;
+        return 7;
     };
     const int hp=g.health;
     shoot(10,0);
@@ -2277,6 +2341,29 @@ static void syncFrameChecks() {
     g.settings.lagComp=0;
     shoot(15,0);
     assert(g.health==after && peer.lastBullet==12);
+    assert(g.lastPart==7 && pastCalls==1);
+    g.pastPart=nullptr;
+    auto swing=[&](unsigned serial,int animation,int weapon) {
+        begin(serial,207,35); bits(2,0); le(2,4);
+        put(1); put(2); put(3); bits(4,0); le(4,0); le(2,0);
+        le(1,240); le(1,weapon); le(1,0); put(0); bits(2,1); le(2,animation); le(2,260); send();
+    };
+    swing(16,1136,0);
+    assert(peer.contact);
+    peer.contact=false;
+    peer.strikeTime-=350;
+    swing(18,1137,0); // lost the neutral packet
+    assert(peer.contact);
+    peer.contact=false;
+    swing(17,1136,0);
+    swing(19,1137,0);
+    assert(!peer.contact);
+    swing(20,747,4);
+    assert(peer.contact && peer.knifeContact);
+    peer.contact=false;
+    peer.strikeTime-=700;
+    swing(21,747,4);
+    assert(!peer.contact);
     g.leave();
 #endif
 }
@@ -2315,6 +2402,27 @@ static void predictionChecks() {
         assert(fabsf(p.angle-(-179.f+40*dt))<.001f);
         assert(p.x<0 && fabsf(p.y-(.25f+5*dt))<.002f);
     }
+    float motion[3];
+    v.predicted(250,motion);
+    assert(fabsf(motion[0]+.34878f)<.001f && fabsf(motion[1]-4.98782f)<.001f);
+    v.predicted(301,motion);
+    assert(!motion[0] && !motion[1] && !motion[2]);
+    // At 20 Hz, predict a missing braking packet without reversing past zero.
+    mp::Vehicle braking{};
+    const float rolling[]={0,1,-2},slow[]={0,.5f,-2};
+    braking.driverSnapshot(7,{},rolling,100);
+    braking.driverSnapshot(7,{},slow,150);
+    auto halted=braking.predicted(300,motion);
+    assert(fabsf(halted.y-.0125f)<.0001f && fabsf(halted.z+.3f)<.0001f);
+    assert(!motion[1] && motion[2]==-2);
+    braking.driverSnapshot(7,{},rolling,200);
+    assert(fabsf(braking.predicted(300,motion).y-.15f)<.0001f && fabsf(motion[1]-2)<.001f);
+    braking.driverSnapshot(8,{},slow,250);
+    assert(!braking.acceleration);
+    braking.driverSnapshot(8,{},fast,300);
+    assert(!braking.acceleration && fabsf(braking.predicted(450,motion).x-6)<.001f && !motion[0]);
+    braking.correction=true;
+    assert(!braking.predicted(420,motion).x && !motion[0]);
     v.driverSnapshot(7,{0,1,0,-174},stop,300);
     assert(v.predicted(450).angle==-174 && v.predicted(450).y==1);
     v.driverSnapshot(7,{200,200,0,-170},east,350);
@@ -2371,7 +2479,92 @@ static int restartTest(const char* port,bool reconnect) {
     g.leave();
     return 1;
 }
+static void redirectChecks() {
+    Config cfg;
+    cfg.dl=true;
+    Downloads d;
+    assert(d.openURL(cfg,"http://cdn.example.org/model",0));
+    cfg.publicDL=true;
+    for (auto addr:{"10.0.0.1","127.0.0.1","169.254.169.254","192.168.1.1","172.16.0.1","224.0.0.1"})
+        assert(!Downloads::publicAddress(inet_addr(addr)));
+    assert(Downloads::publicAddress(inet_addr("8.8.8.8")));
+    for (auto url:{"http://127.0.0.1:80/", "http://192.168.0.1/", "http://user@cdn.example.org/",
+                   "http://cdn.example.org:25/", "https://cdn.example.org/", "http://cdn.example.org/\rx"})
+        assert(d.openURL(cfg,url,0) && d.fd<0);
+    assert(!d.openURL(cfg,"http://cdn.example.org/a/b.dff",0) && d.stage==Downloads::Resolve);
+    auto response=[&](const char* line) {
+        d.used=snprintf(d.header,sizeof d.header,"HTTP/1.1 307 Temporary Redirect\r\n%s\r\n\r\n",line);
+        return d.response(cfg,1);
+    };
+    assert(!response("location: ../new/a?x=1#fragment") && !strcmp(d.resource,"/new/a?x=1"));
+    assert(!response("LOCATION: //media.example.org:8080/tex.txd") && !strcmp(d.host,"media.example.org"));
+    assert(!response("Location: ?token=abc") && !strcmp(d.resource,"/tex.txd?token=abc"));
+    assert(response("Location: /first\r\nLocation: /second"));
+    assert(response("Location: http://169.254.169.254/"));
+    assert(response("Location: /sixth") && d.redirects==6);
+    d.reset();
+
+    // A shortened IPv4 literal takes the resolver path on Linux. The
+    // resulting loopback address must still be blocked before connect.
+    assert(!d.openURL(cfg,"http://127.1/test",0) && d.stage==Downloads::Resolve);
+    const char* rejected=nullptr;
+    for (unsigned i=0;i<2000 && !rejected;i++) {
+        unsigned next;
+        uint32_t sum;
+        rejected=d.tick(cfg,i,next,sum);
+        usleep(1000);
+    }
+    assert(rejected && d.fd<0 && (!strcmp(rejected,"DL NONPUBLIC ADDRESS") ||
+                                  !strcmp(rejected,"DL DNS ERROR")));
+    d.reset();
+
+    // Exercise the nonblocking HTTP pump including a redirect body and
+    // a second TCP connection. The CRC is the standard 123456789 vector.
+    int listener=socket(AF_INET,SOCK_STREAM,0);
+    sockaddr_in local{};
+    local.sin_family=AF_INET;
+    local.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    socklen_t length=sizeof local;
+    assert(listener>=0 && !bind(listener,reinterpret_cast<sockaddr*>(&local),length));
+    assert(!getsockname(listener,reinterpret_cast<sockaddr*>(&local),&length) && !listen(listener,2));
+    snprintf(cfg.port,sizeof cfg.port,"%u",unsigned(ntohs(local.sin_port)));
+    char dir[]="/tmp/sanopendreas-http-XXXXXX";
+    assert(mkdtemp(dir));
+    snprintf(d.path,sizeof d.path,"%s/test.dff",dir);
+    d.total=d.received=1;
+    d.models[0].size[0]=9;
+    d.models[0].crc[0]=0xcbf43926;
+    char url[100];
+    snprintf(url,sizeof url,"http://127.0.0.1:%s/a/start",cfg.port);
+    assert(!d.openURL(cfg,url,1));
+    unsigned now=1,action;
+    uint32_t checksum;
+    auto pump=[&](Downloads::Stage target) {
+        for (int i=0;i<1000 && d.stage!=target;i++) {
+            if (auto why=d.tick(cfg,++now,action,checksum)) { fprintf(stderr,"%s\n",why); assert(false); }
+            usleep(1000);
+        }
+        assert(d.stage==target);
+    };
+    for (int i=0;i<2;i++) {
+        pump(Downloads::Header);
+        int peer=accept(listener,nullptr,nullptr);
+        char request[512]{};
+        assert(peer>=0 && recv(peer,request,sizeof request-1,0)>0);
+        assert(strstr(request,i ? "GET /final HTTP/" : "GET /a/start HTTP/"));
+        const char* reply=i ? "HTTP/1.0 200 OK\r\n\r\n123456789" :
+            "HTTP/1.1 302 Found\r\nLocation: ../final\r\n\r\nignored";
+        assert(send(peer,reply,strlen(reply),0)==ssize_t(strlen(reply)));
+        close(peer);
+        pump(i ? Downloads::Scan : Downloads::Connect);
+    }
+    close(listener);
+    assert(d.models[0].ready==1 && !remove(d.path) && !rmdir(dir));
+    puts("DL public address policy, redirect limits, relative URLs and HTTP checksum OK");
+}
+
 static void downloadChecks() {
+    redirectChecks();
     mp::Config cfg;
     assert(!cfg.dl);
     cfg.dl=true;

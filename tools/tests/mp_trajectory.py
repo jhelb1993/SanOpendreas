@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def run_pair(port, impaired, weapon):
+def run_pair(port, impaired, weapon, *, packet_loss=True):
     server = ("127.0.0.1", port)
     clients = {}
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as relay:
@@ -57,7 +57,7 @@ def run_pair(port, impaired, weapon):
                 data, peer = relay.recvfrom(65535)
                 if peer == server and observer:
                     received += 1
-                    if impaired and "shooter" in clients and received % 17 == 0:
+                    if impaired and packet_loss and "shooter" in clients and received % 17 == 0:
                         dropped += 1
                         continue
                     delay = (.065, .095, .075, .105)[received % 4] if impaired and "shooter" in clients else 0

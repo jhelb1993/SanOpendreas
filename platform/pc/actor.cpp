@@ -7,6 +7,7 @@
 #include "platform/pc/vehicle_pose.h"
 #include "platform/pc/climb.h"
 #include "platform/pc/weapons.h"
+#include "platform/pc/weapon_pose.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/scm.h"
 #include "game/scm_rules.h"
@@ -19,6 +20,8 @@ extern "C" {
 #include "platform/pc/pedestrians.h"
 #include "game/animstore.h"
 #include "game/collision.h"
+#include "game/timecycle.h"
+#include "platform/pc/ground_light.h"
 #include "game/player.h"
 #include "mem/mem.h"
 #include "src/platform/files.h"
@@ -212,6 +215,13 @@ template<class Actor> void drawShadow(const Actor& p) {
 	if (!col::groundAt(p.x,p.y,p.z+.12f,p.z-3.f,hit) || hit.nz<.65f) return;
 	const float height=fmaxf(0,p.z-hit.z);
 	const float radius=.51f+height*.08f;
+	const float day=timecycle::loaded() ? 1-timecycle::dayNightBalance() : 0;
+	const float* sun=timecycle::vectorToSun();
+	const float shift=(.23f+.32f*height)*day;
+	hit.x-=sun[0]*shift; hit.y-=sun[1]*shift;
+	hit.z+=shift*(sun[0]*hit.nx+sun[1]*hit.ny)/hit.nz;
+	if (pc_ground::stamp(pc_ground::Ped,hit,day>0 ? atan2f(-sun[0],sun[1]) : p.heading,
+	                     radius,radius*(1+.68f*day),0,0,0,(.64f+.15f*day)*(1-height/3.f))) return;
 	glDisable(GL_TEXTURE_2D);
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
@@ -341,7 +351,7 @@ static const char* const actionNames[]={
         "knife_IDLE","knife_1","knife_2","knife_3","WEAPON_start_throw","WEAPON_throw",
         "KILL_Knife_Player","KILL_Knife_Ped_Damage","KILL_Knife_Ped_Die","Jetpack_Idle",
         "FightA_G","FALL_skydive","FALL_skydive_accel","FALL_skydive_L","FALL_skydive_R",
-        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land"
+        "PARA_open","PARA_float","PARA_decel","PARA_steerL","PARA_steerR","PARA_land","CAR_jackedLHS"
 	};
 static const char* activePedName;
 static float cycleSpeed(anim::Clip clip,int duration);
@@ -396,7 +406,7 @@ extern "C" int pc_actor_step() {
             if (index<0) index=animstore::openArchive(grenade ? "grenade.ifp" : "knife.ifp");
             archive=index;
         }
-        if (motion>=PC_SKYDIVE) {
+        if (motion>=PC_SKYDIVE && motion<=PC_PARA_LAND) {
             if (paraBlock<0) paraBlock=animstore::openArchive("parachute.ifp");
             archive=paraBlock;
         }
@@ -509,7 +519,7 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     if (movement>=PC_FIGHT && movement<=PC_PUNCH3)
         clip=pc_fight::clip(pc_fight::active(),movement==PC_FIGHT ? 3 : movement-PC_PUNCH1);
     const char* name=movement<PC_TREAD ? pedNames[movement] : nullptr;
-    if (movement==PC_STOMP) name=actionNames[movement-PC_OPEN_L];
+    if (movement==PC_STOMP || movement==PC_JACKED) name=actionNames[movement-PC_OPEN_L];
     if (movement>=PC_FIGHT && movement<=PC_KNIFE_DOWN) {
         name=actionNames[movement-PC_OPEN_L];
         if (movement<=PC_PUNCH3) {
@@ -717,6 +727,22 @@ static void rotateJoint(const anim::Skeleton& rig,s32* world,int joint,const flo
     }
 }
 
+// Apply the impulse to a single HAnim subtree, leaving locomotion running.
+static void bulletReaction(const pc_ped::State* state,const anim::Skeleton& rig,s32* world) {
+    if (!mp_playing()) return;
+    float weight=0;
+    unsigned part=mp_game::hitReaction(state,weight);
+    if (!part) return;
+    constexpr int tags[]={2,1,32,22,41,51,4};
+    int tag=tags[part-3];
+    const float up[]={0,0,4096};
+    const float tilt[]={part==5 || part==7 ? -850.f : part==6 || part==8 ? 850.f : 0.f,
+        part==9 ? -1300.f : part==4 ? -250.f : -640.f,4096};
+    for (int i=0;i<rig.numBones;i++) if (rig.nodes[i].boneId==tag) {
+        rotateJoint(rig,world,i,up,tilt,weight);
+        return;
+    }
+}
 static void pointJoint(const anim::Skeleton& rig,s32* world,int joint,int end,const float* target,float weight=1) {
     const auto* origin=world+12*joint+9;
     float a[3],b[3];
@@ -787,7 +813,7 @@ static void solveLimb(const anim::Skeleton& rig,s32* world,int end,const float* 
 // CPedIK::PointGunInDirection. Keep the IFP torso, with elbows below and outside the grip.
 // Align the weapon's local X axis with the shot and keep the support hand
 // on the fore-end of two-handed weapons.
-static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,int age,bool twin,float weight,float seatYaw=0) {
+static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,float kick,bool twin,float weight,float seatYaw=0) {
     if (weight<=0 || !pc_weapons::magazine(weapon)) return;
     int right=-1,left=-1,chest=-1,neck=-1,head=-1,spine=-1;
     for (int i=0;i<rig.numBones;i++) {
@@ -799,8 +825,10 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
         if (rig.nodes[i].boneId==34) left=i;
     }
     if (right<0) return;
-    float kick=age>=0 && age<10 ? sinf((age+1)*.2856f) : 0;
-    pitch=fminf(1.25f,fmaxf(-1.25f,pitch-.09f*kick));
+    // Camera and wrist share the same shot clock. Keep the eyes on the
+    // intended target while the barrel rises and the elbow absorbs travel.
+    const float look=fminf(.85f,fmaxf(-.85f,pitch));
+    pitch=fminf(1.25f,fmaxf(-1.45f,pitch-3.f*kick));
     const float dir[]={0,cosf(pitch),-sinf(pitch)};
     // weapon.dat assigns the Micro Uzi and Tec-9 to the one-handed
     // Colt group. Silenced and Python brace the shooting hand instead.
@@ -812,7 +840,6 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
     // CTaskSimpleUseGun::AimGun uses arm IK for sidearms and directs
     // the upper torso for long guns. Keep the head over the neck while
     // looking down the sights, independently of the idle head tilt.
-    const float look=fminf(.85f,fmaxf(-.85f,pitch+.09f*kick));
     const float upAxis[]={0,0,4096};
     if (both && chest>=0) {
         const float lean[]={0,sinf(look*.55f),cosf(look*.55f)};
@@ -837,7 +864,7 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
         auto* base=world+12*shoulder+9;
         // Keep a pistol in line with the firing shoulder. Pull long guns
         // inward so the other hand can still reach the fore-end.
-        const float reach=(brace ? .47f : heavy ? .19f : launcher ? .26f : both ? .29f : .565f)-.035f*kick;
+        const float reach=(brace ? .47f : heavy ? .19f : launcher ? .26f : both ? .29f : .565f)-.85f*kick;
         const float rise=heavy ? -.28f : launcher ? -.025f : both ? .055f : .085f;
         float target[]={brace ? base[0]*.18f : both ? base[0]*.6f : base[0]+sign*.045f*4096,
                         base[1]+4096*(reach*dir[1]-rise*dir[2]),
@@ -907,7 +934,24 @@ static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,
     }
 }
 static float driveYaw() {
-    return remainderf(-pc_weapons::shotYaw()-pc_car::current().heading,6.2831853f);
+    const auto& c=pc_car::current();
+    unsigned seat=mp_playing() ? mp_game::seat() : c.doorSeat;
+    return remainderf(-pc_weapons::shotYaw()-c.heading-pc_car::modelFor(c.type).seatYaw(seat)*.01745329252f,6.2831853f);
+}
+
+// The drive-by clip already turns the torso. Correct only the gun arm
+// from its authored barrel direction to the actual firing ray.
+static void aimSeat(const anim::Skeleton& rig,s32* world,float pitch,float yaw,float weight) {
+    for (int i=0;i<rig.numBones;i++) if (rig.nodes[i].boneId==24) {
+        int elbow=rig.nodes[i].parent;
+        int arm=elbow>=0 ? rig.nodes[elbow].parent : -1;
+        if (arm<0) return;
+        auto* hand=world+12*i;
+        float barrel[]={float(hand[0]),float(hand[1]),float(hand[2])};
+        float dir[]={-sinf(yaw)*cosf(pitch),cosf(yaw)*cosf(pitch),-sinf(pitch)};
+        rotateJoint(rig,world,arm,barrel,dir,weight);
+        return;
+    }
 }
 
 static void plantHands(const anim::Skeleton& rig,s32* world,float height) {
@@ -1043,6 +1087,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
                     seated.aimBlend=pc_weapons::aimBlend();
                     seated.aimPitch=pc_weapons::shotPitch();
                     seated.seatYaw=driveYaw();
+                    seated.driveRight=(mp_game::seat()&1)!=0;
                 }
                 pc_ped::render(slot,seated,door,light);
                 return;
@@ -1078,11 +1123,18 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
 	anim::blendWorld(&skeleton,poses,weights,oldWeight ? 2 : 1,world);
 	if (climbing) plantHands(skeleton,world,lift+swimLift);
     else plantFeet(skeleton,world,lift+swimLift);
-    if (gun && pc_weapons::aimBlend()>0 && !pc_weapons::reloading())
-        aimArms(skeleton,world,player::g.weaponType,pc_weapons::shotPitch(),pc_weapons::shotAge(),
-                current!=PC_SEATED && pc_weapons::twin(player::g.weaponType),pc_weapons::aimBlend(),
-                current==PC_SEATED ? driveYaw() : 0.f);
+    if (gun && pc_weapons::aimBlend()>0) {
+        const int weapon=player::g.weaponType;
+        const float weight=pc_weapons::aimBlend()*(1-pc_weapons::reloadWeight(weapon,-1,true));
+        const float kick=pc_weapons::recoil(weapon,pc_weapons::shotAge(),player::isCrouching());
+        const unsigned seat=mp_playing() ? mp_game::seat() : pc_car::current().doorSeat;
+        if (current==PC_SEATED && pc_weapons::driveClipReady(driveYaw(),seat&1))
+            aimSeat(skeleton,world,pc_weapons::shotPitch()-3.f*kick,driveYaw(),weight);
+        else aimArms(skeleton,world,weapon,pc_weapons::shotPitch(),kick,
+                current!=PC_SEATED && pc_weapons::twin(weapon),weight,current==PC_SEATED ? driveYaw() : 0.f);
+    }
     anim::shoulderBoneRotation(world,shoulders);
+    bulletReaction(nullptr,skeleton,world);
     if (mp_playing()) mp_game::captureBones(nullptr,skeleton,world,lift+swimLift);
 	const auto& p=player::g;
 	if (current<PC_TREAD || current>=PC_FIGHT) drawShadow(p);
@@ -1295,7 +1347,7 @@ static void cuffPose(const anim::Skeleton& rig,s32* world,float weight) {
         reachWrist(rig,world,hand,target,8);
     }
 }
-static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* current,s32* world) {
+static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* current,s32* world,bool localPlayer=false) {
     if (s.lowerBody) {
         // HAnim pelvis, left leg and right leg. The upper-body action
         // keeps its own clock while the feet follow the movement cycle.
@@ -1310,9 +1362,15 @@ static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* cu
     const anim::Local* layers[]={current,s.prior};
     const s32 weights[]={4096-s.priorWeight,s.priorWeight};
     anim::blendWorld(&rig,layers,weights,s.priorWeight ? 2 : 1,world);
-    if (mp_playing() && s.aimBlend>0 && s.reloadAge<0 && !(mp_game::localClimber(s) && pc_weapons::reloading()))
-        aimArms(rig,world,s.weapons.selected,s.aimPitch,s.shotAge,
-                s.motion!=Seated && pc_weapons::twin(s.weapons.selected,&s),s.aimBlend,s.seatYaw);
+    if (s.aimBlend>0) {
+        const int weapon=s.weapons.selected;
+        const float weight=s.aimBlend*(1-pc_weapons::reloadWeight(weapon,s.reloadAge,localPlayer));
+        const float kick=pc_weapons::recoil(weapon,s.shotAge,s.duck);
+        if (s.motion==Seated && pc_weapons::driveClipReady(s.seatYaw,s.driveRight))
+            aimSeat(rig,world,s.aimPitch-3.f*kick,s.seatYaw,weight);
+        else if (mp_playing())
+            aimArms(rig,world,weapon,s.aimPitch,kick,s.motion!=Seated && pc_weapons::twin(weapon,&s),weight,s.seatYaw);
+    }
     if (s.special==24) cuffPose(rig,world,weights[0]/4096.f);
 }
 // Sample independently of visibility. Off-screen actors may never have
@@ -1356,10 +1414,11 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
             else pc_weapons::npcPose(state,skeleton,local);
         }
         s32 world[N*12];
-        composePose(state,skeleton,local,world);
+        composePose(state,skeleton,local,world,localPlayer);
         if (climbing) plantHands(skeleton,world,lift);
         else if (localPlayer) plantFeet(skeleton,world,lift);
         anim::shoulderBoneRotation(world,shoulders);
+        bulletReaction(&state,skeleton,world);
         mp_game::captureBones(&state,skeleton,world,lift);
         glPushMatrix();
         if (state.motion!=Seated) {
@@ -1413,9 +1472,10 @@ void render(int slot,const State& state,anim::Player& playback,const unsigned ch
             if (localPlayer) pc_weapons::pose(m.rig,&layer,1);
             else pc_weapons::npcPose(state,m.rig,locals);
         }
-        composePose(state,m.rig,locals,world);
+        composePose(state,m.rig,locals,world,localPlayer);
         if (climbing) plantHands(m.rig,world,m.height);
         else if (localPlayer) plantFeet(m.rig,world,m.height);
+        bulletReaction(&state,m.rig,world);
         if (mp_playing()) mp_game::captureBones(&state,m.rig,world,m.height);
     }
     if (shadow) drawShadow(state);

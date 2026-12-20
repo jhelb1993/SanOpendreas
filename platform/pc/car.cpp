@@ -1,5 +1,8 @@
+#include "game/scm_vm.h"
+#include "platform/pc/fight.h"
 #include "src/multiplayer/session.h"
 #include "platform/pc/street.h"
+#include "platform/pc/heavy.h"
 #include "platform/pc/parachute.h"
 #include "platform/pc/jetpack.h"
 #include "platform/pc/vehicle_pose.h"
@@ -28,8 +31,10 @@ namespace pc_car {
 Car cars[Capacity]{};
 int selected;
 static bool night;
-static float blink;
+static float blink,effects;
+float effectTime() { return effects; }
 void lightClock(int hour,float dt) {
+    effects+=dt;
     night=hour>=20 || hour<6;
     blink=fmodf(blink+dt,.512f);
 }
@@ -206,7 +211,10 @@ bool overlaps(const Car& c,const Car& ignore) {
 }
 
 void repair(Car& c) {
+    c.scars={};
     c.health=1000;
+    c.flooding=0;
+    c.rotorCooldown=0;
     c.rolloverThirds=0;
     c.mods.engineBroken=false;
     c.ignition=Car::Ignition::Auto;
@@ -238,6 +246,9 @@ void explode(Car& c) {
     c.boosting=false;
     if (!(c.rules&scm::EntityRules::HideDamage)) c.damaged|=Hood|Front|Glass;
     if (magnitude(c)>.1f) c.coast=60;
+    // Mark the source wreck before applying area damage. Online the
+    // server owns explosion events and occupant health.
+    if (!mp_playing()) pc_heavy::vehicleBlast(int(&c-cars)+1);
 }
 
 // Snapshot the still-attached mesh once, including its current hinge angle.
@@ -300,6 +311,12 @@ void stepDamage() {
             c.health-=c.rolloverThirds/3;
             c.rolloverThirds%=3;
             if (c.health<1) c.health=1;
+        }
+        if (modelFor(c.type).boat() && (c.health<250 || c.upZ()<0 || c.flooding>0) &&
+            waterState(c)!=WaterState::Dry) {
+            if (!c.occupied && !c.contacts && c.flooding<1) c.coast=70;
+            c.burnTicks=0;
+            continue;
         }
         if (!burning(c)) { c.burnTicks=0; continue; }
         if (++c.burnTicks>=5*60) {
@@ -480,6 +497,7 @@ WaterState waterState(const Car& c) {
         depth+=fminf(height,fmaxf(0,surface-c.z-offset.z-lo.z));
     }
     if (depth<=0) return WaterState::Dry;
+    if (m.boat() && c.flooding>=1 && c.z+hi.z<level) return WaterState::Drowning;
     if (m.boat() || (m.ide.id==539 && c.occupied && c.upZ()>.3f)) return WaterState::Touching;
     // Handling buoyancy is mass * 0.8 / percentSubmerged, normalized
     // by mass / 125. Models heavier than their buoyancy use the 1.05 correction.
@@ -1014,7 +1032,8 @@ void specialStep(Car& c,uint32_t held) {
     const int tilt=!!(held&SA_INPUT_NOSE_UP)-!!(held&SA_INPUT_NOSE_DOWN);
     const int turn=!!(held&SA_INPUT_LEFT)-!!(held&SA_INPUT_RIGHT);
     const bool power=c.engineOn();
-    const float gas=power ? throttle : 0;
+    const bool scripted=m.plane() && !c.occupied && c.scriptThrottle>=0;
+    const float gas=power ? (scripted ? c.scriptThrottle : throttle) : 0;
     const float top=limit(m.handling.max_vel*50,10,100);
     const float speed=fabsf(c.speed);
     const bool brake=held&SA_INPUT_JUMP;
@@ -1048,9 +1067,18 @@ void specialStep(Car& c,uint32_t held) {
         }
         c.spin=remainderf(c.spin+c.speed*Step/fmaxf(.2f,m.ide.wheel_front*.5f),6.2831853f);
     } else if (m.boat()) {
+        // CBoat::ProcessControl. Reduce displacement as the hull fills.
         if (wet && c.z<waterZ+.85f) {
-            float plane=limit(speed*speed*h[3]*.00006f,0,.45f);
-            gravity=limit((waterZ+.08f+plane-c.z)*32-c.vertical*7,-12,18);
+            const bool capsized=c.upZ()<0;
+            if (c.health<250 || capsized)
+                c.flooding=fminf(1,c.flooding+Step*(c.health ? .25f : .5f));
+            else if (c.flooding<1) c.flooding=towards(c.flooding,0,Step*.5f);
+            const float buoyancy=1-c.flooding;
+            const float plane=limit(speed*speed*h[3]*.00006f,0,.45f)*buoyancy;
+            gravity=limit((waterZ+.08f+plane-c.z)*32+9.81f,0,28)*buoyancy
+                    -9.81f-c.vertical*(7-3*c.flooding);
+            if (capsized) roll=c.roll;
+            c.speed=towards(c.speed,0,Step*c.flooding*speed*2);
             float thrust=limit(h[0]*12,3,15);
             c.speed+=Step*gas*thrust;
             c.speed=towards(c.speed,0,Step*(.12f+speed*limit((1-h[8])*50,.025f,.35f)+thrust*speed*speed/(top*top)));
@@ -1061,28 +1089,61 @@ void specialStep(Car& c,uint32_t held) {
             pitch=plane*.26f+gas*.045f;
         } else if (c.supported) c.speed=towards(c.speed,0,Step*9);
     } else if (m.rotor()) {
-        if (power) {
-            float climb=limit(h[0]*18,6,18);
-            pitch=tilt*.48f;
-            roll=c.steer*.32f;
-            yaw=c.steer*1.25f;
-            gravity=limit((gas*climb-c.vertical)*2.5f,-9.81f,12);
-            follow(c.speed,-sinf(c.pitch)*top,1.15f);
-            follow(c.lateral,-sinf(c.roll)*9,1.6f);
+        // CHeli::ProcessControl. A streamed airborne helicopter starts
+        // at operating RPM. Ground starts must spin up before lifting.
+        const float target=power ? c.rotorLimit() : 0;
+        if (!c.contacts && !c.rotorRPM && !c.vertical && !c.rotorCooldown) c.rotorRPM=target;
+        c.rotorRPM=towards(c.rotorRPM,target,Step*(power ? .65f : .4f));
+        c.spin=remainderf(c.spin+35*c.rotorRPM*Step,6.2831853f);
+        if (c.rotorCooldown) --c.rotorCooldown;
+        if (c.health && !c.noCollision && !c.rotorCooldown && c.rotorRPM>.35f && m.rotorRadius>0) {
+            const Frame frame(c);
+            const auto& hub=m.rotorHub;
+            const Vec center=origin(c)+frame.rotate(hub[0],hub[1],hub[2]);
+            const float start[]={center.x,center.y,center.z};
+            for (int i=0;i<4;i++) {
+                const float phase=c.spin+i*1.57079633f;
+                const Vec tip=center+frame.rotate(m.rotorRadius*cosf(phase),m.rotorRadius*sinf(phase),0);
+                const float end[]={tip.x,tip.y,tip.z};
+                col::Hit blade;
+                if (!col::castSegment(start,end,blade)) continue;
+                c.rotorCooldown=30;
+                bool visual=false;
+                if (reportImpact(c,nullptr,visual)) {
+                    c.health=c.health>300 ? c.health-300 : 1;
+                    c.rotorRPM*=.55f;
+                    pc_audio::event(c,aeveh::EV_CRASH,m.handling.mass);
+                }
+                break;
+            }
         }
+        const float lift=c.rotorRPM*c.rotorRPM;
+        const float climb=limit(h[0]*18,6,18);
+        pitch=tilt*.48f*lift;
+        roll=c.steer*.32f*lift;
+        yaw=c.steer*1.25f*lift;
+        gravity+=lift*limit(9.81f+(gas*climb-c.vertical)*2.5f,0,21.81f);
+        follow(c.speed,-sinf(c.pitch)*top,1.15f*lift);
+        follow(c.lateral,0,1.6f*lift);
     } else {
         float thrust=limit(h[0]*18,4,24);
         float cruise=fmaxf(40,top);
         float liftSpeed=limit(24*sqrtf(.02f/fmaxf(h[9],.005f)),14,36);
         float air=limit(c.speed/liftSpeed,0,1);
-        float lift=air*air;
+        // CPlane::ProcessControl. High incidence separates the airflow
+        // even at cruise speed. Recover by lowering the nose.
+        const float incidence=c.pitch-atan2f(c.vertical,fmaxf(1,c.speed));
+        const float stall=limit((fabsf(incidence)-.38f)/.55f,0,1);
+        const float lift=air*air*(1-.85f*stall);
+        c.rotorRPM=towards(c.rotorRPM,power ? .3f+.7f*fmaxf(0,gas) : 0,Step);
+        c.spin=remainderf(c.spin+32*c.rotorRPM*Step,6.2831853f);
         c.speed+=Step*(thrust*fmaxf(0,gas)-9.81f*sinf(c.pitch)*lift);
-        c.speed=towards(c.speed,0,Step*(thrust*speed*speed/(cruise*cruise)+
+        c.speed=towards(c.speed,0,Step*(thrust*speed*speed/(cruise*cruise)+stall*air*5+
             (c.contacts && (brake || throttle<0) ? 12 : 0)));
         pitch=tilt*limit(fabsf(h[7])*1800,.35f,.75f)*air;
-        if (!c.contacts) pitch-=(1-lift)*.55f;
+        if (!c.contacts) pitch=pitch*(1-stall)-(1-lift)*.55f;
         roll=c.contacts ? 0 : c.steer*limit(fabsf(h[5])*350,.45f,1.15f)*air;
-        yaw=c.contacts ? c.steer*limit(c.speed*.13f,0,.8f) : 9.81f*tanf(c.roll)/fmaxf(speed,10);
+        yaw=c.contacts ? c.steer*limit(c.speed*.13f,0,.8f) : 9.81f*limit(tanf(c.roll),-3,3)*lift/fmaxf(speed,10);
         gravity+=lift*(9.81f*cosf(c.roll)+limit((sinf(c.pitch)*c.speed-c.vertical)*2,-12,20));
         follow(c.lateral,0,3);
     }
@@ -1142,6 +1203,8 @@ void specialStep(Car& c,uint32_t held) {
         hit.nz>.45f && b[2]<=hit.z+clearance+tolerance && c.vertical<=0) {
         b[2]=hit.z+clearance;
         c.groundZ=hit.z;
+        if ((m.rotor() || m.plane()) && c.vertical<-5 && c.health)
+            impact(c,{0,0,-1},{hit.x,hit.y,hit.z},(-c.vertical-4)*m.handling.mass,c,nullptr);
         c.vertical=0;
         c.supported=true;
         c.contacts=m.bike() ? (c.pitch>.16f ? 4 : c.pitch<-.16f ? 1 : 5) : 15;
@@ -1159,7 +1222,7 @@ void specialStep(Car& c,uint32_t held) {
         c.supported=c.contacts!=0;
     }
     c.x=b[0]; c.y=b[1]; c.z=b[2];
-    c.engineRatio=limit(speed/top,0,1);
+    c.engineRatio=m.rotor() || m.plane() ? c.rotorRPM : limit(speed/top,0,1);
 }
 
 // CAutomobile::ProcessAI. Previous wheel contacts feed the 500 ms delay
@@ -1250,9 +1313,16 @@ void freeMotion(Car& car) {
 }
 
 void coastStep(Car& car) {
-    if (modelFor(car.type).bike()) {
+    if (modelFor(car.type).specialized()) {
         specialStep(car,0);
-        if (car.coast && !--car.coast && (!car.contacts || magnitude(car)>.2f)) car.coast=1;
+        if (car.flooding>=1 && waterState(car)==WaterState::Drowning) {
+            car.coast=0;
+            car.speed=car.lateral=car.vertical=0;
+            return;
+        }
+        if (car.coast && !--car.coast && ((!car.contacts && !car.supported) ||
+            magnitude(car)>.2f || fabsf(car.vertical)>.1f || (car.flooding>0 && !car.contacts) ||
+            (car.scriptThrottle>0 && car.engineOn()))) car.coast=1;
         return;
     }
     WheelContact wheels[4]{};
@@ -1287,16 +1357,20 @@ void camera(pc_world_view& view,float turn,float look,float dt,bool aiming) {
     const float slip=car.speed>0 ? atan2f(car.lateral,fmaxf(5,car.speed)) : 0;
     view.yaw=orbit-car.heading+.6f*slip;
     pc_world_move(&view,0,0,0,-look,0,dt);
-    view.pitch=fmaxf(aiming ? -.25f : .08f,fminf(.9f,view.pitch));
+    view.pitch=fmaxf(aiming ? pc_weapons::DriveByPitchMin : .08f,fminf(.9f,view.pitch));
     // Keep the full combination in view, including a box trailer's roof.
     float tow=mp_playing() ? mp_game::towLength() : 0;
-    if (tow) view.pitch=fmaxf(view.pitch,.32f);
+    if (tow && !aiming) view.pitch=fmaxf(view.pitch,.32f);
     const float pivot[]={car.x,car.y,car.z+(tow ? 1.75f : .85f)};
     const auto& m=modelFor(car.type);
     float distance=m.plane() || m.rotor() ? 16.f : m.boat() ? 11.f : 7.8f;
     if (tow) distance=fmaxf(distance,10.f+tow);
     float back=distance*cosf(view.pitch);
-    const float goal[]={car.x-back*sinf(view.yaw),car.y-back*cosf(view.yaw),pivot[2]+distance*sinf(view.pitch)};
+    // Keep the eye above the road. Rotating the full chase boom below
+    // the horizon would put the camera inside the car on a ground hit.
+    float rise=distance*sinf(view.pitch);
+    if (aiming) rise=fmaxf(-.5f,rise);
+    const float goal[]={car.x-back*sinf(view.yaw),car.y-back*cosf(view.yaw),pivot[2]+rise};
     col::Hit h;
     float t=col::castCamera(pivot,goal,h) ? fmaxf(.02f,h.t-.035f) : 1;
     view.x=pivot[0]+t*(goal[0]-pivot[0]);
@@ -1308,7 +1382,7 @@ void camera(pc_world_view& view,float turn,float look,float dt,bool aiming) {
 
 void orbitCamera(pc_world_view& view) {
     orbit=remainderf(view.yaw+current().heading,6.2831853f);
-    camera(view,0,0,0,false);
+    camera(view,0,0,0,pc_weapons::driving());
 }
 
 // Approximate horizontal support patches from the model COL spheres.
@@ -1323,6 +1397,51 @@ void deckOffset(int handle,float (&local)[3],float x,float y,float z) {
     Vec delta=Vec{x,y,z}-origin(car);
     local[0]=delta.dot(f.right); local[1]=delta.dot(f.forward); local[2]=delta.dot(f.up);
 }
+// CWeapon::FireInstantHit / CVehicle::BurstTyre. Use the same dummies,
+// steering and suspension travel as the renderer. DFF wheels are FL FR RL RR.
+unsigned traceTyre(const Car& car,const float* local,const float* direction,float& depth) {
+    const auto& m=modelFor(car.type);
+    if (m.boat() || m.rotor() || m.plane()) return 0;
+    unsigned mask=0;
+    for (int i=0;i<4;i+=m.bike() ? 2 : 1) {
+        const float radius=.5f*(i<2 ? m.ide.wheel_front : m.ide.wheel_rear);
+        if (radius<=.05f) continue;
+        const auto& hub=m.wheel[i];
+        float angle=car.wheelAngle(m.handling.handling_flags,i<2);
+        float c=cosf(angle),s=sinf(angle),u=local[0]-hub[0],v=local[1]-hub[1];
+        float x=c*u+s*v,y=c*v-s*u,z=local[2]-hub[2]-(m.bike() ? 0.f : car.travel[i]);
+        float width=radius*(m.bike() ? .26f : .38f);
+        float t=0;
+        if (!direction) {
+            // Allow for quantization and suspension movement between peers.
+            if (fabsf(x)>width+.035f || hypotf(y,z)>radius+.055f) continue;
+        } else {
+            float dx=c*direction[0]+s*direction[1],dy=c*direction[1]-s*direction[0],dz=direction[2];
+            float end=depth;
+            if (fabsf(dx)<.00001f) {
+                if (fabsf(x)>width) continue;
+            } else {
+                t=fmaxf(t,-x/dx-width/fabsf(dx));
+                end=fminf(end,-x/dx+width/fabsf(dx));
+            }
+            if (t>end) continue;
+            float a=dy*dy+dz*dz,b=y*dy+z*dz,q=y*y+z*z-radius*radius;
+            if (a<1.e-10f) {
+                if (q>0) continue;
+            } else {
+                float disc=b*b-a*q;
+                if (disc<0) continue;
+                t=fmaxf(t,(-b-sqrtf(disc))/a);
+                if (t>end || t>(-b+sqrtf(disc))/a) continue;
+            }
+        }
+        depth=t;
+        mask=scm::tyreMask(m.bike() ? 4+i/2 : (i%2)*2+i/2);
+        if (!direction) break;
+    }
+    return mask;
+}
+
 bool traceBody(const Car& car,const float* from,const float* direction,float& range) {
     const Frame frame(car);
     const auto& body=modelFor(car.type).body;
@@ -1494,11 +1613,7 @@ int action;
 int exitTicks;
 float exitSpeed;
 
-bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
-    const auto& m=modelFor(c.type);
-    float at[3];
-    entryPoint(m,place,side,at);
-    point(c,at[0],at[1],out.x,out.y);
+bool clearLanding(const Car& c,Landing& out) {
     col::Hit h;
     const float a[]={c.x,c.y,c.z+.3f},b[]={out.x,out.y,c.z+.3f};
     if (col::castSegment(a,b,h) || !col::groundAt(out.x,out.y,c.z+.3f,c.z-1.6f,h) || h.nz<.65f) return false;
@@ -1512,6 +1627,14 @@ bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
         if (col::sphereContact(p,col::PED_RADIUS,normal,surface)) return false;
     }
     return true;
+}
+
+bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
+    const auto& m=modelFor(c.type);
+    float at[3];
+    entryPoint(m,place,side,at);
+    point(c,at[0],at[1],out.x,out.y);
+    return clearLanding(c,out);
 }
 
 bool releaseRider(Car& car) {
@@ -1698,6 +1821,11 @@ void boardStep() {
     if (t<1) return;
     switch (c.stage) {
     case Stage::Open:
+        if (mp_playing() && !c.doorSeat && c.remoteDriver) {
+            if (!left || magnitude(c)>1.5f) cancelBoard();
+            else begin(Stage::Pull,PC_PULL);
+            break;
+        }
         if (!mp_playing() && !c.doorSeat && (c.traffic || pc_ped::occupant(selected+1,-1))) {
             // Recheck the seat after opening. A mission may have changed
             // the driver's protection during the approach.
@@ -1718,7 +1846,10 @@ void boardStep() {
         }
         begin(Stage::Enter,left ? PC_ENTER_L : PC_ENTER_R);
         break;
-    case Stage::Pull: begin(Stage::Enter,PC_ENTER_L); break;
+    case Stage::Pull:
+        if (mp_playing() && c.remoteDriver) cancelBoard();
+        else begin(Stage::Enter,PC_ENTER_L);
+        break;
     case Stage::Enter:
         if (!mp_playing() && !c.doorSeat && pc_ped::occupant(selected+1,-1)) {
             cancelBoard();
@@ -1758,6 +1889,26 @@ void boardStep() {
 }
 
 bool exitCar() { return leave(true); }
+bool dragDriver(float x,float y,float z) {
+    auto& c=current();
+    const auto& model=modelFor(c.type);
+    Landing out{};
+    if (!c.occupied || c.stage!=Stage::Free || c.hornHeld || !c.health || magnitude(c)>1.5f ||
+        model.specialized() || model.bus() || !c.access.canEnter(true) ||
+        (pc_scm::rules().player.flags&(scm::EntityRules::StayWhenJacked|scm::EntityRules::NoDrag|scm::EntityRules::NeverLeave)) ||
+        !clearDoor(c,-1,out) || hypotf(x-out.x,y-out.y)>1.25f || fabsf(z-out.z-.9f)>1.2f) return false;
+    // Leave space for the person pulling the driver out where possible.
+    Landing back=out;
+    back.x+=.85f*sinf(c.heading);
+    back.y-=.85f*cosf(c.heading);
+    if (clearLanding(c,back)) out=back;
+    mp_game::leaveCar();
+    c.occupied=false;
+    pc_walk_resume(out.x,out.y,out.z);
+    player::g.heading=c.heading;
+    pc_walk_jacked();
+    return true;
+}
 }
 
 extern "C" int pc_vehicle_step(pc_world_view* view) {
@@ -1792,6 +1943,61 @@ extern "C" void pc_vehicle_close(pc_world_view* view) {
     accumulator=orbit=0;
 }
 
+// CTaskSimpleFight contact / CAutomobile::VehicleDamage. A fist can
+// dent the body but never tears off parts or bursts tyres like a crash.
+bool pc_fight::strikeCar(int attacker,float x,float y,float z,float heading,float reach,int damage) {
+    using namespace pc_car;
+    const float ray[]={-sinf(heading),cosf(heading),0};
+    float best=fminf(1.18f,reach);
+    int slot=-1;
+    for (float drop : {0.f,.24f}) {
+        float from[]={x,y,z-drop},to[]={x+ray[0]*best,y+ray[1]*best,z-drop};
+        col::Hit wall;
+        float limit=col::castSegment(from,to,wall) ? best*wall.t : best;
+        for (int i=0;i<Capacity;i++) {
+            const auto& c=cars[i];
+            if (!c.exists || c.noCollision || !c.health || modelFor(c.type).specialized()) continue;
+            if (traceBody(c,from,ray,limit) && limit<best) { best=limit; slot=i; }
+        }
+    }
+    if (slot<0) return false;
+    auto& c=cars[slot];
+    const bool local=attacker==1;
+    if (mp_playing()) {
+        const auto& g=mp_game::radarSession();
+        if (g.protectedVehicle(g.cars[slot].id,local ? g.id : unsigned(attacker-1001))) return true;
+    }
+    pc_audio::event(c,aeveh::EV_BODY_HIT);
+    if (!pc_scm::rules().allowsCar({c.rules},scm::EntityRules::Melee,local)) return true;
+    int loss=damage>1 ? damage/2 : 1;
+    if (mp_playing()) {
+        if (c.health>1) mp_game::heavyCar(slot,loss>=c.health ? c.health-1 : loss,attacker);
+    } else c.health=c.health>loss ? c.health-loss : 1;
+    c.playerDamage=local;
+    auto& log=pc_scm::runtime().damage;
+    log.record(scm::Parent::Car,slot+1,scm::Parent::Char,attacker);
+    log.setCause(scm::Parent::Car,slot+1,0);
+    if (c.rules&scm::EntityRules::HideDamage) return true;
+    const auto& m=modelFor(c.type);
+    float dx=x+best*ray[0]-c.x,dy=y+best*ray[1]-c.y;
+    float lateral=dx*cosf(c.heading)+dy*sinf(c.heading);
+    float along=dy*cosf(c.heading)-dx*sinf(c.heading);
+    unsigned part;
+    if (along>m.wheel[0][1]) part=Front;
+    else if (along<m.wheel[2][1]) part=Rear;
+    else {
+        if (!c.access.canDamageDoors()) return true;
+        bool rear=m.hasRearSeat && along<(m.seat[1]+m.rearSeat[1])*.5f;
+        part=Doors[(rear ? 4 : 2)+(lateral>0)];
+    }
+    if (!(c.missing&part)) {
+        auto& dent=c.dent(part);
+        if (dent<6) ++dent;
+        if (dent>=3) c.damaged|=part;
+    }
+    return true;
+}
+
 // A driver must be pulled out on the left. If the player approached on
 // the other side, try a clear walk around one end of the stopped car.
 static bool approach(const pc_car::Car& c,int side,pc_car::Approach& path,int place=0) {
@@ -1799,8 +2005,8 @@ static bool approach(const pc_car::Car& c,int side,pc_car::Approach& path,int pl
     const auto& p=player::g;
     path={};
     const int handle=int(&c-cars)+1;
-    const bool occupied=!mp_playing() && !place && (c.traffic || pc_ped::occupant(handle,-1));
-    if (occupied && (modelFor(c.type).specialized() || !pc_ped::canTakeDriverSeat(handle))) return false;
+    const bool occupied=!place && (mp_playing() ? c.remoteDriver : c.traffic || pc_ped::occupant(handle,-1));
+    if (occupied && (modelFor(c.type).specialized() || (!mp_playing() && !pc_ped::canTakeDriverSeat(handle)))) return false;
     path.side=place ? modelFor(c.type).doorSide(place) : occupied ? -1 : side;
     bool around=side!=path.side;
     path.count=around ? 3 : 1;
@@ -2142,7 +2348,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             }
             else if (car.occupied && car.noCollision) freeMotion(car);
             else if (car.occupied && !col::nearPending()) {
-                if (modelFor(car.type).bike()) specialStep(car,held);
+                if (modelFor(car.type).specialized()) specialStep(car,held);
                 else drive(held);
                 pc_scm::sampleStunt(true);
             }

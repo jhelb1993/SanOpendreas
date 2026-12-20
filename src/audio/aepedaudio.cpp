@@ -225,9 +225,9 @@ void pedHit(const Pos& p) {
 	aesound::play(s);
 }
 
-void bulletHitPed(const Pos& p) {
+static void bulletHit(const Pos& p,int first) {
 	if (!audio::enabled()) return;
-	const uint16_t id = (uint16_t)ae::randInt(7, 9);   // BULPED1L..3L
+	const uint16_t id = (uint16_t)ae::randInt(first,first+2);
 	if (aebank::find(ae::BANK_GENRL_BULLET_HITS, id) < 0) return;
 	Params s;
 	s.bank = ae::BANK_GENRL_BULLET_HITS;
@@ -238,6 +238,15 @@ void bulletHitPed(const Pos& p) {
 	s.owner = aesound::OWNER_PED;
 	s.event = ae::AE_BULLET_HIT;
 	aesound::play(s);
+}
+
+void bulletHitPed(const Pos& p) { bulletHit(p,7); }
+
+// CAECollisionAudioEntity::ReportBulletHit, GENRL bank 27.
+void bulletHitSurface(const Pos& p,uint8_t surface,bool vehicle) {
+	const unsigned flags=audioOf(surface);
+	bulletHit(p,vehicle ? 4 : flags&SA_WOOD ? 19 : flags&SA_WATER ? 16 :
+		flags&SA_METAL ? 10 : flags&(SA_SAND|SA_GRASS|SA_LONG_GRASS|SA_GRAVEL) ? 1 : 13);
 }
 
 }

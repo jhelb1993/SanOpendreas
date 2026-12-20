@@ -6,8 +6,12 @@ void fire(int actor,int type,const float* origin,float yaw,float pitch,unsigned 
 // Read-only trajectory probe for the Linux multiplayer test.
 bool sample(int actor,float* xyz,int& type,int& life);
 void detonate(int actor);
+void vehicleBlast(int car);
 void blast(float x,float y,float z,bool sound,int type=-1,float radius=0,bool server=false);
 void update(float seconds);
 void clear(int actor=0);
+// Hit kind follows BulletSync: 0 map/miss, 1 character, 2 vehicle, 3/4 object.
+void shot(int weapon,const float* from,const float* to,unsigned kind,bool eject=true);
+unsigned activeShots();
 void draw();
 }

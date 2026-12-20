@@ -1,6 +1,6 @@
 #include <open.mp>
 new truck, trailer;
-const TestRows = 26;
+const TestRows = 28;
 new TestActions[][][] = {
     {"Drive sedan", "/sedan"},
     {"Tow truck", "/tow"},
@@ -53,6 +53,10 @@ new TestActions[][][] = {
     {"Camera path", "/watchpath"},
     {"Stop watching", "/watchoff"},
     {"Physical flags", "/physics"},
+    {"Burn sedan (driver)", "/burncar"},
+    {"Wreck sedan (passenger)", "/wreckcar"},
+    {"Drive Infernus", "/jackdriver"},
+    {"Engine smoke", "/smoke"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -213,6 +217,15 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
   AttachTrailerToVehicle(trailer,truck);
  } else if (!strcmp(cmdtext,"/detach")) DetachTrailerFromVehicle(truck);
  else if (!strcmp(cmdtext,"/attach")) AttachTrailerToVehicle(trailer,truck);
+ else if (!strcmp(cmdtext,"/burncar") || !strcmp(cmdtext,"/wreckcar")) {
+  new seat = !strcmp(cmdtext,"/wreckcar");
+  RepairVehicle(3);
+  PutPlayerInVehicle(playerid,3,seat);
+  SetPlayerArmour(playerid,100.0);
+  SetVehicleHealth(3,seat ? 0.0 : 125.0);
+ }
+ else if (!strcmp(cmdtext,"/jackdriver")) PutPlayerInVehicle(playerid,1,0);
+ else if (!strcmp(cmdtext,"/smoke")) SetVehicleHealth(1,350.0);
  else if (!strcmp(cmdtext,"/sedan")) PutPlayerInVehicle(playerid,3,0);
  else if (!strcmp(cmdtext,"/vanentry")) SetPlayerPos(playerid,1771.6,-2330.0,13.7);
  else if (!strcmp(cmdtext,"/busentry")) SetPlayerPos(playerid,1731.8,-2324.93,13.7);

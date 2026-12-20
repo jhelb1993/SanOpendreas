@@ -9,6 +9,7 @@
 #include "audio/aeweatheraudio.h"
 #include "game/scm_rules.h"
 #include "platform/pc/scm.h"
+#include "game/world.h"
 #endif
 #include <math.h>
 
@@ -61,4 +62,15 @@ extern "C" void pc_environment_update(const sa_clock* time, float fraction, floa
 	const float start=end*fmaxf(0.f,fminf(.90f,float(c.fogStart)/c.farClip));
 	*out={{c.skyTopR,c.skyTopG,c.skyTopB},{c.skyBotR,c.skyBotG,c.skyBotB},{},start,end};
 	timecycle::worldLight(out->light[0],out->light[1],out->light[2]);
+#ifndef _WIN32
+	// The portable world meshes omit the second, night-time prelight set.
+	// Approximate warm street lighting outdoors, fading it in bad weather.
+	if (!world::area() && !weather::g.lightningFlash) {
+		const float night=timecycle::dayNightBalance();
+		const float warm=night*fmaxf(0.f,1.f-.65f*weather::g.rain-.55f*weather::g.foggyness-.8f*weather::g.sandstorm);
+		out->light[0]=uint8_t(out->light[0]*(1.f-.10f*night+.08f*warm));
+		out->light[1]=uint8_t(out->light[1]*(1.f-.10f*night-.21f*warm));
+		out->light[2]=uint8_t(out->light[2]*(1.f-.06f*night-.43f*warm));
+	}
+#endif
 }

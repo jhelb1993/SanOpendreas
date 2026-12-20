@@ -36,5 +36,6 @@ void sayPedPain(bool female, PedPain ctx, const Pos& p);
 void pedHit(const Pos& p);
 // AE_BULLET_HIT on a ped (GENRL_BULLET_HITS BULPED1..3)
 void bulletHitPed(const Pos& p);
+void bulletHitSurface(const Pos& p,uint8_t surface,bool vehicle);
 
 }

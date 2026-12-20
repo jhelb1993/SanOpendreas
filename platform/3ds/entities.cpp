@@ -9,12 +9,13 @@
 namespace {
 constexpr unsigned Capacity = 150000, Slots = 512;
 pc_vertex *vertices;
-C3D_Tex textures[Slots];
+C3D_Tex textures[Slots],alphaRamp;
 bool taken[Slots];
 struct State {
     bool texture, blend, add, offset;
     bool depth = true, test = true;
     unsigned color = 0xffffffff, id;
+    C3D_Tex* worldTexture=nullptr;
 } state, attributes[8];
 unsigned attrDepth, depth, used, start;
 C3D_Mtx model[32], projection, savedProjection;
@@ -26,6 +27,12 @@ unsigned char channel(float f) { return (unsigned char)(fminf(1, fmaxf(0, f)) * 
 namespace ctr {
 bool initEntities() {
     vertices = (pc_vertex *)linearAlloc(sizeof(pc_vertex) * Capacity);
+    // PICA uses a constant colour. Interpolate alpha via the otherwise
+    // unused UVs of untextured fans (lamp halos, tail pools and shadows).
+    u16 ramp[8*16];
+    for (int i=0;i<128;i++) ramp[i]=0xfff0|(i&15);
+    if (vertices && upload(alphaRamp,16,8,reinterpret_cast<const u8*>(ramp)))
+        C3D_TexSetWrap(&alphaRamp,GPU_CLAMP_TO_EDGE,GPU_CLAMP_TO_EDGE);
     return vertices;
 }
 void resetEntities(const C3D_Mtx &proj, const C3D_Mtx &view, int location) {
@@ -39,6 +46,7 @@ void resetEntities(const C3D_Mtx &proj, const C3D_Mtx &view, int location) {
 void closeEntities() {
     if (vertices)
         linearFree(vertices);
+    if (alphaRamp.data) C3D_TexDelete(&alphaRamp);
     for (auto &tex : textures)
         if (tex.data)
             C3D_TexDelete(&tex);
@@ -50,6 +58,9 @@ void glBegin(int mode) {
     start = used;
     primitive = mode;
 }
+static bool fanGradient() {
+    return primitive==GL_TRIANGLE_FAN && !state.texture && state.blend && alphaRamp.data;
+}
 void glVertex3f(float x, float y, float z) {
     if (used >= Capacity)
         return;
@@ -60,7 +71,10 @@ void glVertex3f(float x, float y, float z) {
         vertices[used + 1] = vertices[used - 1];
         used += 2;
     }
-    vertices[used++] = {{x, y, z}, {u, v}};
+    if (fanGradient()) {
+        float alpha=float(state.color>>24)/255.f;
+        vertices[used++]={{x,y,z},{(.5f+15*alpha)/16,.5f}};
+    } else vertices[used++] = {{x, y, z}, {u, v}};
 }
 void glTexCoord2d(float x, float y) {
     u = x;
@@ -89,12 +103,13 @@ static bool bindGeometry(const pc_vertex *data) {
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uniform, &m);
     return true;
 }
-static void bindMaterial() {
+static void bindMaterial(bool gradient=false) {
     auto env = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env);
-    C3D_TexEnvColor(env, state.color);
-    if (state.texture && state.id < Slots && textures[state.id].data) {
-        C3D_TexBind(0, textures + state.id);
+    C3D_TexEnvColor(env, gradient ? state.color|0xff000000u : state.color);
+    auto* texture=state.worldTexture ? state.worldTexture : ctr::entityTexture(state.id);
+    if (gradient || (state.texture && texture)) {
+        C3D_TexBind(0, gradient ? &alphaRamp : texture);
         C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT);
         C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
     } else
@@ -114,7 +129,7 @@ void glEnd() {
         return;
     if (!bindGeometry(vertices + start))
         return;
-    bindMaterial();
+    bindMaterial(fanGradient());
     C3D_DrawArrays(primitive == GL_TRIANGLE_FAN ? GPU_TRIANGLE_FAN
                    : primitive == GL_QUAD_STRIP ? GPU_TRIANGLE_STRIP
                                                 : GPU_TRIANGLES,
@@ -223,7 +238,9 @@ void glDeleteTextures(int n, const unsigned *ids) {
             taken[ids[i]] = false;
         }
 }
-void glBindTexture(int, unsigned id) { state.id = id; }
+void glBindTexture(int, unsigned id) { state.id = id; state.worldTexture=nullptr; }
+// Borrow the map cache entry for the current primitive only.
+void ctr::bindWorldTexture(C3D_Tex* tex) { state.id=0; state.worldTexture=tex; }
 void glTexParameteri(int, int, int) {} // All shared entity textures use linear filtering.
 int glGetError() {
     int e = error;

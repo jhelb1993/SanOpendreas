@@ -167,6 +167,10 @@ bool loadStep() {
         ae::loadEventVolumes();
         aeped::loadSurfaceAudio();
         aeped::preload();
+        // A first swing can precede any request for the weapon bank.
+        aebank::pin(ae::BANK_GENRL_WEAPONS,ae::SND_WEAPONS_WEAPON_SWIPE);
+        aebank::pin(ae::BANK_GENRL_WEAPONS,ae::SND_WEAPONS_WEAPON_SWIPE_METAL);
+        aebank::requestBank(ae::BANK_GENRL_BULLET_HITS,true);
         aeweather::preload();
         for (unsigned i=20;i<=29;i++) aebank::pin(39,i);
         for (unsigned i:{2u,65u,68u}) aebank::pin(39,i);
@@ -226,6 +230,52 @@ static int ambientTrack;
 // RPC 16 owns a single replaceable mission voice (SCM slot 1).
 static constexpr int NetworkVoice=32002;
 static unsigned variation;
+static bool uncleSamKeypad;
+
+// CAEScriptAudioEntity forwards these commands to other audio entities.
+// Their mix levels belong to the destination event in EventVol.dat.
+static int mixEvent(int id) {
+    switch (id) {
+    case 1035: case 1153: case 1165: return 159; // garage opening
+    case 1036: case 1154: case 1166: return 160;
+    case 1052: case 1054: return 40;
+    case 1053: case 1055: return 14;
+    case 1056: return 44;
+    case 1057: return 45;
+    case 1058: case 1137: case 1138: case 1139: case 1149: return 43;
+    case 1083: return 1;
+    case 1084: return 2;
+    case 1085: return 4;
+    case 1133: return 46;
+    case 1134: return 16;
+    case 1144: return 118;
+    case 1150: return 7;
+    case 1157: return 145;
+    case 1159: return 129;
+    case 1189: return 63;
+    default: return id;
+    }
+}
+
+static bool singleInstance(int id) {
+    return id==1012 || (id>=1042 && id<=1044) || (id>=1047 && id<=1051) ||
+           id==1067 || (id>=1079 && id<=1082) || id==1122 || id==1124 ||
+           id==1167 || (id>=1176 && id<=1178);
+}
+
+static void positionCue(aesound::Params& p,float x,float y,float z,bool frontend=false) {
+    const bool missionBank=p.bank>=147;
+    const bool stereo=missionBank && (x==-1 || x==1) && !y && !z;
+    if (frontend || stereo || (!x && !y && !z) || (x==-1000 && y==-1000 && z==-1000)) {
+        p.flags=aesound::SOUND_FRONT_END;
+        p.x=stereo ? x : 0;
+        return;
+    }
+    p.x=x; p.y=y; p.z=z;
+    if (p.event>=1079 && p.event<=1082) p.rollOff=3;
+    else p.rollOff=p.bank==44 ? 2.5f : missionBank ? 2.f : 1.f;
+}
+
 // CAEPoliceScannerAudioEntity sequences speech on one frontend voice.
 // Queue the next clips up front so disk latency doesn't interrupt a word.
 namespace scanner {
@@ -307,7 +357,7 @@ void stopScriptSounds() {
     scanner::queue={};
     muteHelicopters=muteInterior=ambientPaused=false;
     ambientTrack=0;
-    crane=false;
+    crane=uncleSamKeypad=false;
     variation=0;
     for (auto& cue:pending) cue={};
     if (device) {
@@ -316,7 +366,7 @@ void stopScriptSounds() {
     }
 }
 void networkSound(unsigned event,float x,float y,float z) {
-    if (!device) return;
+    if (!device || event>45400 || (event && (!isfinite(x) || !isfinite(y) || !isfinite(z)))) return;
     if (!event || event>=2000) {
         // CLEAR_MISSION_AUDIO before LOAD, POSITION and PLAY. This also
         // cancels a sample still waiting in the bank loader.
@@ -335,8 +385,7 @@ void networkSound(unsigned event,float x,float y,float z) {
             auto& p=cue.params;
             p.bank=clip.bank; p.id=clip.sample;
             p.event=NetworkVoice; p.owner=aesound::OWNER_SCRIPT;
-            if (!x && !y && !z) p.flags=aesound::SOUND_FRONT_END;
-            else { p.x=x; p.y=y; p.z=z; p.rollOff=2; }
+            positionCue(p,x,y,z);
             aebank::pin(p.bank,p.id);
             break;
         }
@@ -358,6 +407,7 @@ void scriptSound(int event,float x,float y,float z) {
     auto clip=E::clip(event);
     if (event>=1800 && event<=1829) {
         // Mission slot events name a bank, never a playable sample.
+        if (event==1804 || event==1823) uncleSamKeypad=event==1823;
         const auto bank=scm::VoiceClip::mission(event);
         if (bank.whole()) aebank::requestBank(bank.bank,false);
         return;
@@ -374,6 +424,10 @@ void scriptSound(int event,float x,float y,float z) {
     case 1040: case 1091: case 1092: case 1093: case 1094: case 1096:
     case 1099: case 1106: case 1112: case 1146: case 1160: return;
     case 1002: clip={39,64}; speed=.79f; break;
+    case 1010: clip.sample=variation++%3; break;
+    case 1017: clip.sample=3+variation++%3; break;
+    case 1028: if (uncleSamKeypad) clip={345,3}; break;
+    case 1176: speed=.38f; break;
     case 1019: crane=true; aebank::requestBank(44,true); return;
     case 1020: if (!crane) return; clip={44,1}; loop=true; break;
     case 1021: case 1022:
@@ -404,7 +458,7 @@ void scriptSound(int event,float x,float y,float z) {
         aesound::cancelEvent(stop,aesound::OWNER_SCRIPT);
     }
     if ((!clip.bank && event!=1163) || clip.whole()) return;
-    if (loop) {
+    if (loop || singleInstance(event)) {
         if (aesound::playing(event,aesound::OWNER_SCRIPT)) return;
         for (auto& cue:pending) if (cue.event==event) return;
     }
@@ -416,23 +470,24 @@ void scriptSound(int event,float x,float y,float z) {
             p.owner=aesound::OWNER_SCRIPT;
             p.event=event<=32767 ? event : -1;
             p.speed=speed;
-            p.volume=volume;
-            if ((!x && !y && !z) || sound.bank==59 || sound.bank==60 || event==1134 || event==1164)
-                p.flags=aesound::SOUND_FRONT_END;
-            else {
-                p.x=x; p.y=y; p.z=z;
-                // CAEScriptAudioEntity::PlayMissionBankSound uses twice
-                // the resident range. Crane sounds use a 2.5 multiplier.
-                p.rollOff=sound.bank==44 ? 2.5f : sound.bank>=147 ? 2.f : 1.f;
-            }
+            p.volume=ae::defaultVolume(mixEvent(event))+volume;
+            if (event==1164) positionCue(p,sound.sample ? 1.f : -1.f,0,0);
+            else positionCue(p,x,y,z,sound.bank==59 || sound.bank==60 || event==1134);
             aebank::pin(p.bank,p.id);
             break;
         }
     };
-    queue(clip,event==1113 || event==1118 ? -18.f : 0.f);
+    float gain=0;
+    if (event==1113 || event==1118) gain=-18;
+    if (event==1135) gain=5;
+    if (event==1136) gain=-3;
+    if (event==1144) gain=-6;
+    queue(clip,gain);
     switch (event) {
     case 1007: case 1108: case 1126: queue({clip.bank,1}); break;
+    case 1081: queue({clip.bank,0}); break;
     case 1128: queue({351,2}); break;
+    case 1164: queue({clip.bank,1}); break;
     case 1130: case 1135: queue({143,40}); break;
     case 1131: speed=.79f; queue({39,50}); break;
     case 1141: queue({39,uint16_t(20+variation++%12)}); break;

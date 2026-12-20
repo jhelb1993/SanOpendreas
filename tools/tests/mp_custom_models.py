@@ -64,10 +64,26 @@ def run(root, fixture):
         'AddCharModel(7, 20001, "swat.dff", "swat.txd");\n'
         'AddSimpleModel(-1, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n'
         'AddSimpleModel(-1, 1337, -1001, "swat.dff", "swat.txd");\n')
-    (root / "gamemodes/test.pwn").write_text('''#include <open.mp>
+    script = '''#include <open.mp>
+new cone;
 main() {}
+public OnPlayerCommandText(playerid, cmdtext[]) {
+    if (!strcmp(cmdtext, "/private")) {
+        #if defined STOCK_CONE
+            DestroyObject(cone);
+            cone = CreateObject(1238,2496.0,-1663.5,12.8,0.0,0.0,0.0);
+        #endif
+        SetObjectMaterial(cone, 0, -1001, "server_only", "SWAT");
+    }
+    else if (!strcmp(cmdtext, "/missing"))
+        SetObjectMaterial(cone, 0, -1001, "server_only", "missing");
+    else if (!strcmp(cmdtext, "/stock"))
+        SetObjectMaterial(cone, 0, 1337, "swat.txd", "swat");
+    else return 0;
+    return 1;
+}
 public OnGameModeInit() {
-    CreateObject(-1000,2496.0,-1663.5,12.8,0.0,0.0,0.0);
+    cone = CreateObject(-1000,2496.0,-1663.5,12.8,0.0,0.0,0.0);
     CreateObject(-1001,2495.0,-1724.0,12.8,0.0,0.0,0.0);
     AddPlayerClass(20001,2495.0,-1663.5,13.25,0.0);
     return 1;
@@ -76,7 +92,10 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
     printf("Models confirmed %d world %d", playerid, virtualworld);
     return 1;
 }
-''')
+'''
+    if fixture == "stock":
+        script = "#define STOCK_CONE\n" + script
+    (root / "gamemodes/test.pwn").write_text(script)
     subprocess.run([compiler / "pawncc", "test.pwn", f"-i{compiler}/include", "-otest.amx"],
                    cwd=root / "gamemodes", env=dict(os.environ, LD_LIBRARY_PATH=str(compiler)), check=True)
     (root / "sanopendreas/multiplayer.cfg").write_text(f"{host} {port} LocalDrive\n")
@@ -86,7 +105,7 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
             assert proc.poll() is None
             env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root), SDL_VIDEODRIVER="offscreen",
                        SDL_AUDIODRIVER="dummy", PC_TEST_DRIVE="1", PC_TEST_FRONTEND="1", PC_TEST_JOIN="1",
-                       PC_TEST_MP_DL="1", PC_TEST_DL_FIXTURE=fixture)
+                       PC_TEST_MP_DL="1", PC_TEST_DL_FIXTURE="valid" if fixture == "stock" else fixture)
             subprocess.run(["build/linux/pc_walk_test", "game", root / "view"], env=env, check=True, timeout=90)
         finally:
             proc.terminate()
@@ -96,18 +115,26 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
                 proc.kill()
     assert "Models confirmed 0 world 0" in (root / "log.txt").read_text()
     # Count red pixels in the cone region of the fixed 640x360 spawn view.
-    image = (root / "view-joined.ppm").read_bytes().split(b"\n", 3)[3]
-    assert len(image) == 640 * 360 * 3
-    reds = 0
-    for y in range(175, 260):
-        for x in range(345, 415):
-            i = (y * 640 + x) * 3
-            r, g, b = image[i:i + 3]
-            reds += r > 140 and g < 75 and b < 75
+    def red_pixels(name):
+        image = (root / f"view-{name}.ppm").read_bytes().split(b"\n", 3)[3]
+        assert len(image) == 640 * 360 * 3
+        reds = 0
+        for y in range(175, 260):
+            for x in range(345, 415):
+                i = (y * 640 + x) * 3
+                r, g, b = image[i:i + 3]
+                reds += r > 140 and g < 75 and b < 75
+        return reds
+
+    reds = red_pixels("joined")
     assert (reds > 100) == (not broken), reds
+    if fixture in ("valid", "stock"):
+        counts = [red_pixels(name) for name in ("private", "missing", "stock")]
+        assert counts[0] < 50 and counts[1] > 100 and counts[2] < 50, counts
+        print(f"{fixture} cone red pixels before and after server material changes:", reds, counts)
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    for fixture in ("valid", "badcol", "broken"):
+    for fixture in ("valid", "stock", "badcol", "broken"):
         run(Path(tmp) / fixture, fixture)
 print("0.3.DL skin, object, COL, LOD and malformed-file fallback OK")

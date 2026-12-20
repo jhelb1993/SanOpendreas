@@ -66,6 +66,7 @@ struct CustomAsset {
     bool loadDictionary(const mp::Downloads::Model& m) {
         const auto& session=mp_game::modelSession();
         length=m.size[1];
+        if (length>FileMiB*1024*1024) return false;
         auto* bytes=static_cast<uint8_t*>(scratch.alloc(length));
         if (!session.readModel(m,1,bytes)) return false;
         dictionary=bytes;
@@ -115,6 +116,31 @@ void buildLod(const dff_geometry& g,cluster_result& lod) {
         cluster_free(&lod);
 }
 
+static bool uploadImage(GLuint& texture,const Image& image) {
+    glGenTextures(1,&texture);
+    if (!texture) return false;
+    glBindTexture(GL_TEXTURE_2D,texture);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,image.w,image.h,0,GL_RGBA,GL_UNSIGNED_BYTE,image.data);
+    return glGetError()==GL_NO_ERROR;
+}
+
+// SetObjectMaterial sends its source model as a 16-bit field. A negative
+// simple model identifies a private TXD even if its DFF was never placed.
+struct ServerMaterial {
+    int model{};
+    char name[64]{};
+    GLuint texture{};
+    unsigned used{};
+    bool pending{};
+    void clear() {
+        if (texture) glDeleteTextures(1,&texture);
+        *this={};
+    }
+};
+ServerMaterial overrides[ObjectSlots];
+unsigned materialTick;
 struct ServerObject {
     int id{};
     dff_model mesh{};
@@ -153,12 +179,7 @@ struct ServerObject {
                 if (!*name) continue;
                 Image image;
                 if (!g.uvs || !asset.image(name,image)) return false;
-                glGenTextures(1,textures+k);
-                glBindTexture(GL_TEXTURE_2D,textures[k]);
-                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-                glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,image.w,image.h,0,GL_RGBA,GL_UNSIGNED_BYTE,image.data);
-                if (!textures[k] || glGetError()!=GL_NO_ERROR) return false;
+                if (!uploadImage(textures[k],image)) return false;
             }
         }
         return true;
@@ -170,6 +191,7 @@ int serverHour;
 
 void mp_game::clearObjects() {
     for (auto& o:serverObjects) o.clear();
+    for (auto& entry:overrides) entry.clear();
     memset(rejected,0,sizeof rejected);
 }
 
@@ -202,7 +224,37 @@ static bool inHours(const mp::Downloads::Model& m) {
                                          serverHour>=m.on || serverHour<m.off);
 }
 
+unsigned mp_material_texture(const mp_material* mat) {
+    if (!mat) return 0;
+    if (mat->kind==2) return mp_text_texture(mat);
+    if (mat->kind!=1 || mat->model<32768 || !*mat->texture) return 0;
+    const int id=int(mat->model)-65536;
+    if (id< -30000 || id> -1000) return 0;
+    ServerMaterial* slot=nullptr;
+    for (auto& e:overrides) {
+        if (e.model==id && !strcasecmp(e.name,mat->texture)) {
+            e.used=materialTick;
+            return e.texture;
+        }
+        if (!slot || !e.model || (slot->model && materialTick-e.used>materialTick-slot->used))
+            slot=&e;
+    }
+    // A miss only queues work. Never read the server cache during drawing.
+    if (slot && (!slot->model || materialTick-slot->used>3)) {
+        const auto& dl=mp_game::modelSession().downloads;
+        const int k=dl.index(id);
+        if (k<0 || dl.models[k].ready!=3) return 0;
+        slot->clear();
+        slot->model=id;
+        slot->used=materialTick;
+        slot->pending=true;
+        memcpy(slot->name,mat->texture,sizeof slot->name);
+    }
+    return 0;
+}
+
 bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,float z,int hour) {
+    ++materialTick;
     const bool timeChanged=serverHour!=hour;
     serverHour=hour;
     focusX=x; focusY=y; focusZ=z;
@@ -259,6 +311,20 @@ bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,f
         }
         return true;
     }
+    for (auto& e:overrides) if (e.pending) {
+        e.pending=false;
+        const int k=dl.index(e.model);
+        if (k<0 || materialTick-e.used>3) { e.clear(); continue; }
+        CustomAsset source;
+        Image img;
+        if (source.loadDictionary(dl.models[k]) && source.image(e.name,img) &&
+            !uploadImage(e.texture,img)) {
+            glDeleteTextures(1,&e.texture);
+            e.texture=0;
+        }
+        // Keep failed lookups cached as well, until eviction or world change.
+        return timeChanged;
+    }
     for (unsigned i=0;i<n;i++) {
         auto& o=serverObjects[wanted[i].slot];
         if (o.nextLod<o.mesh.geometry_count) {
@@ -270,7 +336,7 @@ bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,f
     return timeChanged;
 }
 
-int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
+int mp_draw_custom(const mp_placement* p,const unsigned char* light,void* view) {
     static const unsigned char white[]={255,255,255};
     if (!light) light=white;
     const auto& dl=mp_game::modelSession().downloads;
@@ -295,8 +361,11 @@ int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
             bool far=useLod(o,i,dx*dx+dy*dy+dz*dz);
             for (unsigned j=0;j<g.material_count;j++,k++) {
                 const auto* mat=p->materials[k];
-                GLuint tex=mat && mat->kind==2 ? mp_text_texture(mat) : o.textures[k];
-                if (tex) { glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D,tex); }
+                GLuint tex=mp_material_texture(mat);
+                const bool stock=!tex && mat && mp_bind_stock_material(view,mat);
+                if (!tex && !stock) tex=o.textures[k];
+                if (tex) glBindTexture(GL_TEXTURE_2D,tex);
+                if (tex || stock) glEnable(GL_TEXTURE_2D);
                 else glDisable(GL_TEXTURE_2D);
                 uint8_t rgba[4];
                 auto c=mp_tint(mat,g.materials[j].rgba,rgba);
@@ -307,7 +376,7 @@ int mp_draw_custom(const mp_placement* p,const unsigned char* light) {
                     if (tri[3]!=j) continue;
                     for (int v=0;v<3;v++) {
                         auto pos=g.vertices+3*tri[v];
-                        if (tex && g.uvs) glTexCoord2f(g.uvs[2*tri[v]],g.uvs[2*tri[v]+1]);
+                        if ((tex || stock) && g.uvs) glTexCoord2f(g.uvs[2*tri[v]],g.uvs[2*tri[v]+1]);
                         if (far) {
                             auto& r=lod.representatives[tri[v]];
                             glVertex3f(r.x,r.z,-r.y);

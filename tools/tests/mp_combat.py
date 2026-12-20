@@ -11,7 +11,7 @@ import time
 from mp_trajectory import run_pair
 
 
-def trial(server, root, impaired):
+def trial(server, root, jitter, loss):
     port = 18321
     qawno = server / 'qawno'
     (root/'components').symlink_to(server/'components', target_is_directory=True)
@@ -30,7 +30,7 @@ def trial(server, root, impaired):
         try:
             time.sleep(1)
             assert proc.poll() is None
-            logs, received, dropped = run_pair(port, impaired, 22)
+            logs, received, dropped = run_pair(port, jitter, 22, packet_loss=loss)
         finally:
             proc.terminate()
             try:
@@ -43,14 +43,14 @@ def trial(server, root, impaired):
             if line.startswith('Combat '):
                 print(line)
     reports = re.findall(r'(GIVE|TAKE) 1 -> 0 weapon 22 part [3-9] amount 8\.25', server_log)
-    assert reports.count('GIVE') == 3, server_log[-900:]
-    assert (1 if impaired else 3) <= reports.count('TAKE') <= 3, server_log[-900:]
+    assert reports.count('GIVE') == 4, server_log[-900:]
+    assert (1 if loss else 4) <= reports.count('TAKE') <= 4, server_log[-900:]
     assert server_log.count('EXIT 1 car ') == 1, server_log[-900:]
-    assert not impaired or dropped
-    print(f'Cover and movement OK, jitter {impaired}, dropped {dropped}/{received}, reports {reports}')
+    assert bool(dropped) == loss
+    print(f'Cover and movement OK, jitter {jitter}, dropped {dropped}/{received}, reports {reports}')
 
 
 if __name__ == '__main__':
-    for loss in (False, True):
+    for jitter, loss in ((False, False), (True, False), (True, True)):
         with tempfile.TemporaryDirectory() as tmp:
-            trial(Path(sys.argv[1]).resolve(), Path(tmp), loss)
+            trial(Path(sys.argv[1]).resolve(), Path(tmp), jitter, loss)

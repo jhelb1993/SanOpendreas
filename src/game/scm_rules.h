@@ -419,6 +419,14 @@ struct Presentation {
 	float bumpX=0, bumpY=0, amplitude=0;
 	uint32_t phase=0, bumpMs=0, shakeMs=0, duration=0;
 	uint8_t pattern=0;
+	// ShakeCam / CamShakeNoPos. One unit of force decays per second.
+	void shakeCam(int ms) {
+		const float old=duration ? amplitude*shakeMs/duration : 0;
+		if (ms<=0 || ms*.001f<=(old>2.f ? 2.f : old)) return;
+		duration=shakeMs=uint32_t(ms);
+		amplitude=ms*.001f;
+		pattern=1;
+	}
 	void tick(uint32_t ms) {
 		credits.tick(ms);
 		extraColour.tick(ms);

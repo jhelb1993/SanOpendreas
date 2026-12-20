@@ -52,7 +52,8 @@ struct Ped {
     int stolenCar=0, pursuit=0, atDoor=0;
     bool resumeTraffic=false, forcedExit=false;
     int gang=-1,scanDelay=0,enemy=0;
-    bool passive=false,riding=false,firstBurst=false;
+    bool passive=false,riding=false,firstBurst=false,reachedRange=false;
+    int driveBurst=0;
     scm::Attitudes attitudes{};
     scm::Combat combat{};
     int combo=-1,contact=10,damage=8;
@@ -701,9 +702,9 @@ void followSeat(State& s) {
     const auto& car=pc_car::cars[s.car-1];
     float x,y,z;
     seatPosition(car,s.seat,x,y,z);
-    s.x=car.x+x*cosf(car.heading)-y*sinf(car.heading);
-    s.y=car.y+x*sinf(car.heading)+y*cosf(car.heading);
-    s.z=car.z+z;
+    float at[]={x,y,z};
+    mp::HitFrame({car.x,car.y,car.z,car.heading*57.29578f,0,car.pitch,car.roll}).world(at);
+    s.x=car.x+at[0]; s.y=car.y+at[1]; s.z=car.z+at[2];
     s.heading=car.heading;
 }
 static int targetCar(int enemy) {
@@ -787,7 +788,7 @@ bool approachDoor(Ped& p) {
 bool firingArc(Ped& p,float x,float y) {
     const auto& c=pc_car::cars[p.state.car-1];
     const auto& q=p.aim;
-    float dx=x-c.x,dy=y-c.y;
+    float dx=x-p.state.x,dy=y-p.state.y;
     float side=dx*cosf(c.heading)+dy*sinf(c.heading);
     float forward=dy*cosf(c.heading)-dx*sinf(c.heading);
     bool lateral=fabsf(side)>=fabsf(forward);
@@ -795,7 +796,7 @@ bool firingArc(Ped& p,float x,float y) {
         case 0: return lateral && side<0;
         case 1: return lateral && side>0;
         case 2: case 3: return lateral && (!p.firstBurst || (side>0)==(q.driveStyle==3));
-        case 4: return lateral && (side>0)==q.rightSeat;
+        case 4: return lateral;
         case 5: return !lateral && forward>0;
         case 6: return !lateral && forward<0;
         case 7: return !lateral;
@@ -811,16 +812,35 @@ bool runOrder(Ped& p) {
     if (p.remaining>0) --p.remaining;
     float x=q.point[0],y=q.point[1],z=q.point[2];
     int target=q.actor,car=q.car;
-    if (target && !car) car=targetCar(target);
+    int occupied=target ? targetCar(target) : 0;
+    if (target && !car && !s.car) car=occupied;
+    mp::Spawn frame{};
     if (car) {
         if (car==s.car || car<1 || car>pc_car::Capacity) return false;
         const auto& c=pc_car::cars[car-1];
         if (!c.exists || !c.health) return false;
         x=c.x; y=c.y; z=c.z; target=-car;
+        frame={x,y,z,c.heading*57.29578f,0,c.pitch,c.roll};
+    } else if (target && occupied) {
+        if (occupied==s.car || occupied>pc_car::Capacity) return false;
+        const auto& c=pc_car::cars[occupied-1];
+        if (!c.exists || !c.health) return false;
+        frame={c.x,c.y,c.z,c.heading*57.29578f,0,c.pitch,c.roll};
+        float seat[3];
+        pc_car::seatPoint(pc_car::modelFor(c.type),target==1 ? c.doorSeat : lookup(target)->seat+1,seat);
+        seat[2]+=.48f;
+        mp::HitFrame(frame).world(seat);
+        x=c.x+seat[0]; y=c.y+seat[1]; z=c.z+seat[2];
     } else if (target) {
         if (!opponent(target,x,y,z)) return false;
         auto* other=lookup(target);
         z+=other && other->duck ? .65f : 1.f;
+        frame.angle=(other ? other->heading : player::g.heading)*57.29578f;
+    }
+    if (s.car && target) {
+        float offset[]={q.point[0],q.point[1],q.point[2]};
+        mp::HitFrame(frame).world(offset);
+        x+=offset[0]; y+=offset[1]; z+=offset[2];
     }
     float d=hypotf(x-s.x,y-s.y);
     Motion before=s.motion;
@@ -830,10 +850,25 @@ bool runOrder(Ped& p) {
         s.duck=!s.car && !p.combat.noDuck && (p.duck || p.command==0x0634);
         s.motion=s.car ? Seated : s.duck ? Crouch : Idle;
         s.speed=0;
-        if (!s.car || ((q.radius<=0 || d<=q.radius || p.combat.ignoreRange) && firingArc(p,x,y))) {
-            pc_weapons::shootAt(s,h,target,x,y,z,q.fire,q.mode);
-            if (s.fired) p.firstBurst=false;
+        if (s.car && q.radius>0 && !p.combat.ignoreRange) {
+            float distance=hypotf(d,z-s.z);
+            if (distance<q.radius) p.reachedRange=true;
+            else if (p.reachedRange && distance>q.radius) return false;
         }
+        if (!s.car || firingArc(p,x,y)) {
+            pc_weapons::shootAt(s,h,target,x,y,z,q.fire && (!s.car || q.mode>0),q.mode);
+            if (s.aiming) p.firstBurst=false;
+            if (s.fired) {
+                s.shotAge=0;
+                if (s.car && s.rounds) {
+                    // CTaskSimpleGangDriveBy::ProcessPed burst and attack timer.
+                    if (!p.driveBurst) p.driveBurst=2+pick(s.rounds>1 ? s.rounds-1 : 1);
+                    if (--p.driveBurst) s.delay=8;
+                    else s.delay=12+pick(q.mode<98 ? (98-q.mode)*6 : 1);
+                }
+            }
+        }
+        if (s.car) s.aimBlend=pc_weapons::advanceAim(s.aimBlend,1.f/60,s.aiming,s.fired);
     }
     animate(p.type,s.motion,p.player,before!=s.motion);
     return true;
@@ -888,7 +923,9 @@ bool recoverCar(Ped& p) {
 }
 void advance(Ped& p) {
     auto& s=p.state;
-    s.aiming=false;
+    s.aiming=s.fired=false;
+    if (s.shotAge>=0 && ++s.shotAge>60) s.shotAge=-1;
+    if (p.command!=0x0713) s.aimBlend=s.seatYaw=0;
     if (p.swingDelay && s.motion!=Hurt) --p.swingDelay;
     if (p.combat.jetpack) { stopPair(p); p.duck=false; }
     if (jetStep(s,p.combat,p.type,p.player)) return;
@@ -1358,7 +1395,11 @@ void order(int h,int op,const scm::AimOrder& q) {
     cancel(h);
     p->command=op;
     p->aim=q;
+    if (op==0x0713) p->aim.mode=q.mode<0 ? 0 : q.mode>100 ? 100 : q.mode;
+    p->driveBurst=0;
     p->firstBurst=true;
+    p->reachedRange=false;
+    p->state.driveRight=q.rightSeat;
     p->remaining=q.ms<0 ? -1 : int((int64_t(q.ms)*60+999)/1000);
 }
 bool ordered(int h,int op) {
@@ -1486,8 +1527,7 @@ void drawPassengers(int car,const unsigned char light[3]) {
         }
         glPushMatrix();
         glTranslatef(x,y,z);
-        if (p.state.aiming) glRotatef((p.state.heading-c.heading)*57.29578f,0,0,1);
-        else if (model.vanRear(p.state.seat+1)) glRotatef(model.seatYaw(p.state.seat+1),0,0,1);
+        if (model.vanRear(p.state.seat+1)) glRotatef(model.seatYaw(p.state.seat+1),0,0,1);
         render(p.type,p.state,p.player,light);
         glPopMatrix();
     }
@@ -1770,7 +1810,14 @@ int target(float heading,float range) {
 }
 
 void strike(float heading,int damage,bool knock,int stomp) {
-    if (int h=stomp ? floorTarget(heading) : target(heading,1.65f)) {
+    int h=stomp ? floorTarget(heading) : target(heading,1.65f);
+    const auto& p=player::g;
+    if (!stomp && !p.weaponType) {
+        const auto* other=h ? lookup(h) : nullptr;
+        float reach=other ? hypotf(other->x-p.x,other->y-p.y) : 1.65f;
+        if (pc_fight::strikeCar(1,p.x,p.y,p.z+.9f,heading,reach,damage)) return;
+    }
+    if (h) {
         if (stomp && h!=stomp) return;
         if (const auto* s=lookup(h)) aeped::pedHit({s->x,s->y,s->z+1});
         // Keep the same temperament for repeated hits on this civilian.

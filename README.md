@@ -79,6 +79,24 @@ The Windows SA:MP client is optional. If you have `SAMP.img`, place it at
 `game/SAMP/SAMP.img` before staging to enable extra skins, handcuffs and
 the fishing animation.
 
+For an artwork-enabled 0.3.DL server, select the server first. Press
+**0.3.DL Downloads** to cycle through the following options before
+choosing **Join Game**. Changing the endpoint resets the selection.
+
+- **OFF** uses the standard protocol.
+- **ON / SAME HOST** allows HTTP downloads from the game server IP on the
+  game port or port 7777.
+- **PUBLIC HTTP** also allows public IPv4 addresses and DNS names on
+  ports 80, 8080 and 7777. External hosts receive your IP address.
+
+The client follows up to five HTTP redirects per file under the selected
+policy. HTTPS and IPv6 are unsupported. HTTP is unencrypted. Only enable
+downloads for servers you trust. The limits
+are 32 MiB per file and 128 MiB of downloads per session. Linux stores
+the cache in `~/.sanopendreas-dl`. Vita and 3DS use the `dl` folder in
+the application data directory. Oversized or unreadable models use the
+base game model where available.
+
 ## Project status
 
 SanOpendreas is under active development. Feature support varies by platform.

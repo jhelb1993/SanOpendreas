@@ -66,6 +66,12 @@ void chatTouch(u32 down) {
         else mp_chat_open();
         return;
     }
+    if (!mp_dialog_input()) {
+        if (down&KEY_DUP) return mp_chat_recall(-1);
+        if (down&KEY_DDOWN) return mp_chat_recall(1);
+        if (down&KEY_L) return mp_chat_scroll(-1);
+        if (down&KEY_R) return mp_chat_scroll(1);
+    }
     if (down&KEY_B) return mp_chat_cancel();
     if (down&KEY_A) return mp_chat_send();
     if (down&KEY_Y) return mp_chat_delete();
@@ -201,6 +207,12 @@ int main() {
     }
 #endif
     while (aptMainLoop()) {
+        if (mp_quit_requested()) break;
+        const unsigned cap=mp_fps_limit();
+        if (cap) {
+            const u32 elapsed=u32(osGetTime())-previous;
+            if (elapsed<1000/cap) svcSleepThread((1000/cap-elapsed)*1000000LL);
+        }
         const u64 tick = svcGetSystemTick();
         hidScanInput();
         u32 down = hidKeysDown(), held = hidKeysHeld(), now = osGetTime();
@@ -237,6 +249,10 @@ int main() {
         }
         if (mp_playing() && (down&KEY_START)) {
             mp_close();
+            down=held=0;
+        } else if (mp_playing() && !mp_modal() && !mp_typing() && (down&KEY_SELECT) && (held&(KEY_DLEFT|KEY_DRIGHT))) {
+            if (held&KEY_DLEFT) mp_chat_toggle();
+            else mp_request_capture();
             down=held=0;
         } else if (mp_playing() && (down&KEY_SELECT) && (mp_map_open() || (held&KEY_DDOWN)) && !mp_typing()) {
             mp_map_toggle();
@@ -387,6 +403,7 @@ int main() {
         if ((ready && !explore) || connecting) pc_weather_overlay(yaw,400.f/240,1);
         if ((ready && !explore) || connecting)
             pc_hud_draw(&game, 400, 240, menu ? 0 : dt);
+        mp_capture_frame(400,240);
         metrics.sample(tick, wait, resume);
         C3D_FrameEnd(0);
 #ifdef CTR_BENCHMARK

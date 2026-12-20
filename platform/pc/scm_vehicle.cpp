@@ -468,6 +468,21 @@ struct VehicleHost final : scm::Host {
         // 0423 affects AI control only, as in veh::setAITraction.
         if (doesCarExist(h)) cars[h-1].aiTraction=factor;
     }
+    void spinRotor(int h) override {
+        if (isCarDead(h)) return;
+        auto& c=cars[h-1];
+        const auto& m=modelFor(c.type);
+        if ((!m.rotor() && !m.plane()) || c.mods.engineBroken) return;
+        c.ignition=Car::Ignition::On;
+        c.rotorRPM=1;
+        if (!c.occupied) c.coast=70;
+    }
+    void planeThrottle(int h,float value) override {
+        if (isCarDead(h) || !modelFor(cars[h-1].type).plane()) return;
+        auto& c=cars[h-1];
+        c.scriptThrottle=value;
+        if (!c.occupied && c.engineOn()) c.coast=70;
+    }
     void setCarForwardSpeed(int h,float v) override {
         if (!isCarDead(h) && isfinite(v)) {
             auto& car=cars[h-1];
@@ -522,7 +537,7 @@ struct VehicleHost final : scm::Host {
     // CCam::Process_FollowPed_SA stores the orbit angles in radians.
     bool unfixedCamera(float vertical,float horizontal) override {
         if (!scene) return false;
-        scene->pitch=fminf(1.12f,fmaxf(-.35f,-vertical));
+        scene->pitch=fminf(1.12f,fmaxf(pc_weapons::FootPitchMin,-vertical));
         scene->yaw=atan2f(-cosf(horizontal),-sinf(horizontal));
         if (current().occupied) orbitCamera(*scene);
         else pc_walk_camera(scene,0,0,0);
@@ -690,6 +705,38 @@ struct VehicleHost final : scm::Host {
     }
     bool charSwimming(int h) override { return h==1 && player::isSwimming(); }
     int swimState(int h) override { return h==1 ? player::swimState() : 0; }
+    void scriptTrace(const float* a,const float* b,int damage,int source) override {
+        if (source && !doesCarExist(source)) return;
+        unsigned object=0;
+        float end[3];
+        int target=pc_weapons::scriptRay(a,b,source,end,object);
+        // A local SCM visual must never issue multiplayer damage reports.
+        if (damage<=0 || mp_playing()) return;
+        if (target>0) {
+            auto* actor=pc_ped::lookup(target);
+            if (!actor && target!=1) return;
+            auto proof=target==1 ? pc_scm::rules().player : scm::EntityRules{actor->rules};
+            if (!proof.allows(scm::EntityRules::Bullet)) return;
+            int before=getCharHealth(target);
+            damageChar(target,damage,true);
+            if (getCharHealth(target)<before) {
+                auto& log=pc_scm::runtime().damage;
+                log.record(scm::Parent::Char,target,scm::Parent::Car,source);
+                log.setCause(scm::Parent::Char,target,scm::UnknownDamage);
+            }
+        } else if (target<0) {
+            auto& c=cars[-target-1];
+            if (!c.health || !pc_scm::rules().allowsCar({c.rules},scm::EntityRules::Bullet)) return;
+            auto& log=pc_scm::runtime().damage;
+            log.record(scm::Parent::Car,-target,scm::Parent::Car,source);
+            log.setCause(scm::Parent::Car,-target,scm::UnknownDamage);
+            bulletMark(c,a,end);
+            if (damage>=c.health) explode(c);
+            else c.health-=damage;
+        } else if (object) {
+            if (auto* o=objects.get(object)) o->hit(damage,scm::EntityRules::Bullet,scm::UnknownDamage,false);
+        }
+    }
     // 06BD shares the DS host's five category flags. Online scene slots
     // belong to the object mask, including those with server-provided COL.
     bool clearSight(const float* a,const float* b,int mask) override {

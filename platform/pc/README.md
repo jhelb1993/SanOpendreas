@@ -254,10 +254,14 @@ original path network. Standard targets eight traffic cars and Low-End five.
 Drivers observe signal phases and can pass parked or slow cars on long,
 clear road segments. Collision damage depends on impulse, vehicle mass,
 handling data and player involvement. Hard impacts damage body panels and may crack the
-windscreen. A strong side impact can puncture a tyre, slowing the car
+windscreen. Punching a car produces a metal thump. Repeated punches dent
+doors and bumpers. A shot to a wheel or a strong side impact can puncture
+a tyre, slowing the car
 and pulling it toward the damaged side. Repeated severe impacts can tear
 off a door or bumper. Below 250 health, a car that can take fire damage
-burns for five seconds before losing power. The wreck burns for another
+burns for five seconds before exploding. Get out and
+move at least nine metres away. The blast can kill occupants even with
+full armour and set nearby vehicles on fire. The wreck burns for another
 20 seconds. A disabled car loses propulsion but can still slide or be
 pushed. Glancing impacts transfer sideways momentum and turn both cars.
 Bumpers, doors, hoods and trunk lids can shift inward on impact. Repairs
@@ -297,6 +301,9 @@ Armed pedestrians can crouch behind parked cars and take turns stepping
 out to fire. A gang passenger can engage rivals from passing traffic.
 The offline driver can fire an SMG while aiming. Hold the right mouse
 button and fire with the left, or hold LB and fire with RB on a gamepad.
+You can aim up to 80 degrees on foot and 60 degrees during a drive-by.
+For high targets like helicopters, use the centre crosshair when there
+is no lock. Weapon range still applies.
 Your previous weapon stays selected for use on foot. Run
 `PC_TEST_DRIVE=1 PC_TEST_TACTICS=1 build/linux/pc_walk_test game`
 to check cover, passenger tasks and the driver fire restriction.
@@ -548,6 +555,13 @@ or the first test car when on foot. Start the engine from the menu if
 the server has turned it off. Tap the horn on an emergency vehicle or
 one with a server-enabled siren to toggle it.
 
+To test a carjacking with two clients, have the driver choose Drive
+Infernus in `/tests`. The other player uses the normal enter key at the
+driver's door. Hold the horn during the pull to resist, or drive away
+before the pull starts. This horn control is specific to SanOpendreas.
+Both clients must support the seat handoff. A server warp skips the
+manual sequence. Choose Engine smoke to lower the Infernus to 350 HP.
+
 For a side-by-side vehicle check, run tools/tests/mp_vehicle.pwn on a fresh
 open.mp server. Stay on foot at spawn and use /tests. Choose Window camera,
 then Mark for me, Remove marker, Open windows and Close windows. Choose
@@ -577,6 +591,20 @@ The HUD supports German umlauts, sharp S and other accented Latin letters.
 Characters missing from the font use a substitute. Server messages can
 switch colours within a line using `{RRGGBB}`.
 Chat lines stay visible until newer messages push them off the screen.
+
+Use Up and Down while typing to recall input and restore the draft.
+Page Up and Page Down scroll the chat. F7 toggles chat visibility.
+Press F8 outside the editor for a screenshot.
+
+The client keeps 100 incoming messages and the last 16 local entries
+in memory. Server commands and dialog answers are excluded from recall.
+Use `/timestamp` for local receipt times, `/pagesize 10` for 10 to 20
+visible rows, `/fontsize 0` for a size adjustment from -3 to 5 and
+`/fpslimit 50` for an online cap from 20 to 90 FPS. The display refresh
+rate still applies. These preferences are saved in `multiplayer.cfg.chat`.
+Use `/pageup`, `/pagedown`, `/togglechat` and `/screenshot` for local
+controls. Numbered BMP files are saved next to `multiplayer.cfg`.
+`/q` or `/quit` exits the application.
 
 For servers you administer, use the in-game RCON console.
 Type `/rcon login <password>` in chat. The editor masks the password.

@@ -125,6 +125,12 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
 		return PC_HURT;
 	}
     if (!mp_playing() || p.weaponType!=4 || swimming || !grounded) c.knifeTicks=0;
+    if (c.knifeTicks && c.knifeTicks<134 && (mp_typing() || mp_modal() ||
+        !mp_game::controllable() || mp_game::knifeTarget(p.heading)!=c.knifeId)) {
+        c={};
+        c.recover=5;
+        return PC_KNIFE_IDLE;
+    }
     if (c.knifeTicks) {
         // CTaskSimpleStealthKill. KNIFE.IFP victim contact ends at tick
         // 134, while the attacker finishes the follow-through at 160.
@@ -190,7 +196,7 @@ int fight(const pc_actions& input,float& yaw,float& pitch) {
 		c.frame=c.queued=0;
 	} else if (c.queued) --c.queued;
 	if (!start && !c.frame) return input.aim ? (knife ? PC_KNIFE_IDLE : PC_FIGHT) : -1;
-	if (++c.frame==4 && audio::enabled()) aeped::swing(0,{p.x,p.y,p.z+1});
+	if (++c.frame==4 && audio::enabled()) aeped::swing(knife ? 4 : 0,{p.x,p.y,p.z+1});
 	if (grenade && c.frame<24) mp_game::windup(p.heading,pitch);
     if (c.stomp) {
         const auto& kick=melee::move(0,melee::MOVE_GROUND);
@@ -313,7 +319,7 @@ static bool recovering() {
     if (!move.recovery) return false;
     if (pc_actor_motion()==move.recovery && pc_actor_phase()>=1) {
         if (move.hold) --move.hold;
-        else if (move.recovery==PC_KNOCKDOWN) move.recovery=PC_GETUP;
+        else if (move.recovery==PC_KNOCKDOWN || move.recovery==PC_JACKED) move.recovery=PC_GETUP;
         else { move.recovery=0; return false; }
     }
     jump=move.duckEdge=move.diveEdge=false;
@@ -881,8 +887,17 @@ extern "C" void pc_walk_move(pc_world_view* view,const pc_actions* input,float t
 	auto& p=player::g;
 	dt=fminf(dt,.1f);
 	if (turn || look) move.frameArrival=false;
+    // Let a deliberate vertical stick movement escape the pedestrian
+    // lock cone. Neutral input still acquires nearby targets offline.
+    pc_actions manual;
+    if (input->aim && !input->free_aim && fabsf(look)>.5f) {
+        manual=*input;
+        manual.free_aim=1;
+        input=&manual;
+    }
 	pc_world_move(view,0,0,turn,-look,0,dt);
-	view->pitch=fminf(1.12f,fmaxf(-.35f,view->pitch));
+	const bool aiming=(input->aim && pc_weapons::armed()) || pc_weapons::aiming() || pc_scm::mountedCar();
+	view->pitch=fminf(1.12f,fmaxf(aiming ? pc_weapons::FootPitchMin : -.35f,view->pitch));
     pc_car::followDeck();
 	if (outside(p.x,p.y,p.z)) recover();
     const auto& rules=pc_scm::rules();
@@ -940,6 +955,12 @@ extern "C" void pc_walk_restart(pc_world_view* view,float x,float y,float z,floa
 	camera(*view);
 }
 
+extern "C" void pc_walk_jacked() {
+    move.recovery=PC_JACKED;
+    move.hold=12;
+    pc_actor_tick(PC_JACKED,0);
+    if (pc_actor_motion()!=PC_JACKED) move.recovery=PC_KNOCKDOWN;
+}
 extern "C" void pc_walk_resume(float x,float y,float z) {
 	auto& p=player::g;
 	p.x=x; p.y=y; p.z=z; p.speed=0;

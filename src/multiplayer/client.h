@@ -4,7 +4,7 @@
 namespace mp {
 struct Config {
     char ip[16] = "127.0.0.1", port[6] = "7777", nick[21] = "Player";
-    bool dl=false;
+    bool dl=false,publicDL=false;
     bool valid() const;
 };
 struct Info {

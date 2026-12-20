@@ -23,6 +23,7 @@ struct State {
     bool fired=false, aiming=false;
     float aimPitch=0;
     float seatYaw=0;
+    bool driveRight=false;
     int shotAge=-1;
     int gunType=0, rounds=0, delay=0;
     int car=0,seat=-1;

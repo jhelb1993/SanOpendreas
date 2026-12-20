@@ -123,11 +123,16 @@ static void airSupport(bool pursue) {
         }
         ++f.age;
         float dx=c->x-p.x,dy=c->y-p.y,r=hypotf(dx,dy);
-        c->spin=fmodf(c->spin+.52f,6.2831853f);
         if (!c->health || world::area() || r>250 || (!required && r>100 && offCamera(c->x,c->y,c->z,12))) {
             *c={}; f={}; f.cooldown=15*60;
             continue;
         }
+        if (c->rotorLimit()<.75f) {
+            specialStep(*c,0);
+            continue;
+        }
+        c->rotorRPM=c->rotorLimit();
+        c->spin=fmodf(c->spin+.52f*c->rotorRPM,6.2831853f);
         if (!required) {
             c->x+=dx/fmaxf(1,r)*.45f; c->y+=dy/fmaxf(1,r)*.45f; c->z+=.12f;
             if (c->z>p.z+120) { *c={}; f={}; }
@@ -196,6 +201,7 @@ void Patrol::leave() {
         if (!passenger) { c.traffic=false; c.mission=0; c.speed=0; }
         passenger=0;
         unit=0;
+        wait=0; // The retry timer only applies while still seated.
         cop.x=x; cop.y=y; cop.z=z;
         motion(pc_ped::Idle);
         break;
@@ -203,6 +209,11 @@ void Patrol::leave() {
 }
 
 void Patrol::hurt(int hp) {
+    if (hp<=0 && unit) {
+        const auto& c=pc_car::cars[unit-1];
+        cop.x=c.x; cop.y=c.y; cop.z=c.z;
+        passenger=unit=0;
+    }
     cop.health=hp>0 ? hp : 0;
     if (!cop.health) { combat.jetpack=false; cop.special=0; }
     hold={};
@@ -354,10 +365,11 @@ void Patrol::advance() {
         // CCarAI::UpdateCarAI. A momentary brake tap must not empty a cruiser.
         const auto& target=current();
         const bool slow=target.occupied && magnitude(target)<(c.mission==RamClose ? 2.5f : 2.f);
-        slowTicks=slow ? (slowTicks<151 ? slowTicks+1 : 151) : 0;
+        constexpr int confirmStop=12; // 200 ms, counted during approach
+        slowTicks=slow ? (slowTicks<confirmStop ? slowTicks+1 : confirmStop) : 0;
         if (stuck>60*8 && distance()>30 && offCamera(c.x,c.y,c.z,5)) { dismiss(); return; }
-        const bool stop=!c.health || !target.occupied || target.upZ()<0 || slowTicks>150;
-        if (stop && (distance()<=10 || (stuck>120 && distance()<25 && !target.occupied)) &&
+        const bool stop=!c.health || !target.occupied || target.upZ()<0 || slowTicks>=confirmStop;
+        if (stop && (distance()<=10 || (stuck>=24 && distance()<25)) &&
             fabsf(c.z-p.z)<3 && magnitude(c)<2 && !wait) {
             dismount(actor(),unit);
             wait=15;

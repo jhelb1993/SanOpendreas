@@ -1,4 +1,6 @@
 #include "runtime.h"
+#include "platform/pc/multiplayer.h"
+#include <psp2/kernel/threadmgr.h>
 #include "platform/pc/frontend.h"
 #include <psp2/ctrl.h>
 #include <psp2/kernel/processmgr.h>
@@ -46,7 +48,12 @@ int main() {
     Camera camera = spawn();
     uint64_t last = sceKernelGetProcessTimeWide(), sample = last;
     unsigned frames = 0, fps = 0;
-    for (;;) {
+    while (!mp_quit_requested()) {
+        const unsigned cap=mp_fps_limit();
+        if (cap) {
+            const auto elapsed=sceKernelGetProcessTimeWide()-last;
+            if (elapsed<1000000/cap) sceKernelDelayThread(1000000/cap-elapsed);
+        }
         const auto controls = readPad();
         if ((controls.held & (SA_INPUT_PAUSE | SA_INPUT_SCREEN)) == (SA_INPUT_PAUSE | SA_INPUT_SCREEN))
             break;
@@ -59,6 +66,7 @@ int main() {
             sample = now;
         }
         play(camera, controls, dt, fps, choice==FRONT_YOLO);
+        if (!chatKeyboardActive()) mp_capture_frame(Width,Height);
         vglSwapBuffers(chatKeyboardActive() ? GL_TRUE : GL_FALSE);
         ++frames;
     }

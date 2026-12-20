@@ -7,7 +7,7 @@ namespace pc_car {
 // CCarCtrl. Distances in metres, PC speed in m/s, shared rules in 50 Hz units.
 // SET_CAR_TRACTION scales the route controller's acceleration and braking.
 // As in the DS path follower, steering authority saturates at double grip.
-inline void steerTraffic(Car& car,float wanted,float turn,bool chase) {
+inline void steerTraffic(Car& car,float wanted,float turn,bool chase,bool pullUp=false) {
     const float grip=car.aiTraction;
     const bool running=car.engineOn();
     if (!running) wanted=0;
@@ -16,7 +16,9 @@ inline void steerTraffic(Car& car,float wanted,float turn,bool chase) {
     // multiplier. The route's speed target still protects junctions.
     if (running && accel>0 && car.speed>2.5f && wanted>car.speed+accel &&
         car.mods.boost(false)) accel*=2;
-    car.speed+=fmaxf(-.18f*grip,fminf(accel,wanted-car.speed));
+    // Reserve the harder stop for a patrol pulling up to dismount.
+    const float brake=(pullUp ? .25f : .18f)*grip;
+    car.speed+=fmaxf(-brake,fminf(accel,wanted-car.speed));
     // cTransmission::CalculateGearForSimpleCar changes one gear per tick.
     const auto& model=modelFor(car.type);
     if (running) {

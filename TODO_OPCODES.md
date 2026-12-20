@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 246 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Done | 253 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
 | Partial | 79 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 9 | 0 | The required platform behaviour is missing. |
-| Unverified | 1295 | 712 | Platform support has not been reviewed. |
+| Unverified | 1288 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -235,7 +235,7 @@ ambient speech while allowing scripted dialogue.
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
 | [`05D7`](src/game/scm_vm.cpp#L8563) | `EXTEND_ROUTE` | Unverified | Done |
-| [`097A`](src/game/scm_vm.cpp#L10883) | `REPORT_MISSION_AUDIO_EVENT_AT_POSITION` | Unverified | Done |
+| [`097A`](src/game/scm_vm.cpp#L10883) | `REPORT_MISSION_AUDIO_EVENT_AT_POSITION` | Done | Done |
 | [`0A09`](src/game/scm_vm.cpp#L10852) | `SHUT_CHAR_UP_FOR_SCRIPTED_SPEECH` | Unverified | Done |
 
 ## Free roam parking, shoppers and voice contexts
@@ -585,7 +585,7 @@ Animation queries cover scripted layers and visible base motion. Text measuremen
 | [`04D2`](src/game/scm_vm.cpp#L6871) | `PLANE_GOTO_COORDS` | Unverified | Done |
 | [`070F`](src/game/scm_vm.cpp#L6872) | `PLANE_FLY_IN_DIRECTION` | Unverified | Done |
 | [`0710`](src/game/scm_vm.cpp#L6873) | `PLANE_FOLLOW_ENTITY` | Unverified | Done |
-| [`0742`](src/game/scm_vm.cpp#L6896) | `SET_PLANE_THROTTLE` | Unverified | Done |
+| [`0742`](src/game/scm_vm.cpp#L6896) | `SET_PLANE_THROTTLE` | Done | Done |
 | [`0745`](src/game/scm_vm.cpp#L6915) | `PLANE_STARTS_IN_AIR` | Unverified | Done |
 | [`08E6`](src/game/scm_vm.cpp#L6863) | `SET_PLANE_UNDERCARRIAGE_UP` | Unverified | Done |
 | [`091F`](src/game/scm_vm.cpp#L6916) | `GET_PLANE_UNDERCARRIAGE_POSITION` | Unverified | Done |
@@ -1062,7 +1062,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`04FA`](src/game/scm_vm.cpp#L7054) | `CLEAR_EXTRA_COLOURS` | Done | Partial |
 | [`053E`](src/game/scm_vm.cpp#L8664) | `GET_RANDOM_CAR_OF_TYPE_IN_AREA_NO_SAVE` | Unverified | Partial |
 | [`0606`](src/game/scm_vm.cpp#L6814) | `LOAD_PATH_NODES_IN_AREA` | Unverified | Partial |
-| [`06BC`](src/game/scm_vm.cpp#L5940) | `FIRE_SINGLE_BULLET` | Unverified | Partial |
+| [`06BC`](src/game/scm_vm.cpp#L5940) | `FIRE_SINGLE_BULLET` | Done | Partial |
 | [`06BD`](src/game/scm_vm.cpp#L9163) | `IS_LINE_OF_SIGHT_CLEAR` | Done | Partial |
 | [`06F8`](src/game/scm_vm.cpp#L8545) | `GET_NTH_CLOSEST_CAR_NODE_WITH_HEADING` | Unverified | Partial |
 | [`0702`](src/game/scm_vm.cpp#L6815) | `GET_PERCENTAGE_TAGGED_IN_AREA` | Unverified | Partial |
@@ -1155,7 +1155,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`0003`](src/game/scm_vm.cpp#L5063) | `SHAKE_CAM` | Unverified | Partial |
+| [`0003`](src/game/scm_vm.cpp#L5063) | `SHAKE_CAM` | Done | Partial |
 | [`00C2`](src/game/scm_vm.cpp#L9162) | `IS_POINT_ON_SCREEN` | Unverified | Partial |
 | [`00C3`](src/game/scm_vm.cpp#L5111) | `DEBUG_ON` | Unverified | Partial |
 | [`00C4`](src/game/scm_vm.cpp#L5112) | `DEBUG_OFF` | Unverified | Partial |
@@ -1194,7 +1194,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 
 | Opcode | Command | PC | NDS/DSi |
 |---|---|---|---|
-| [`016F`](src/game/scm_vm.cpp#L6065) | `DRAW_SHADOW` | Unverified | Partial |
+| [`016F`](src/game/scm_vm.cpp#L6065) | `DRAW_SHADOW` | Done | Partial |
 | [`020C`](src/game/scm_vm.cpp#L5956) | `ADD_EXPLOSION` | Partial | Partial |
 | [`024F`](src/game/scm_vm.cpp#L6067) | `DRAW_CORONA` | Unverified | Partial |
 | [`02CF`](src/game/scm_vm.cpp#L6092) | `START_SCRIPT_FIRE` | Unverified | Partial |
@@ -1203,7 +1203,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`03A1`](src/game/scm_vm.cpp#L5918) | `DRAW_SPHERE` | Unverified | Partial |
 | [`04D5`](src/game/scm_vm.cpp#L6068) | `DRAW_WEAPONSHOP_CORONA` | Unverified | Partial |
 | [`0565`](src/game/scm_vm.cpp#L5957) | `ADD_EXPLOSION_NO_SOUND` | Partial | Partial |
-| [`058A`](src/game/scm_vm.cpp#L5939) | `ADD_BIG_GUN_FLASH` | Unverified | Partial |
+| [`058A`](src/game/scm_vm.cpp#L5939) | `ADD_BIG_GUN_FLASH` | Done | Partial |
 | [`064B`](src/game/scm_vm.cpp#L6170) | `CREATE_FX_SYSTEM` | Unverified | Partial |
 | [`064C`](src/game/scm_vm.cpp#L6180) | `PLAY_FX_SYSTEM` | Unverified | Partial |
 | [`064E`](src/game/scm_vm.cpp#L6181) | `STOP_FX_SYSTEM` | Unverified | Partial |
@@ -2003,7 +2003,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0801`](src/game/scm_vm.cpp#L12309) | `GET_CAMERA_FOV` | Unverified | Unverified |
 | [`0811`](src/game/scm_vm.cpp#L7881) | `GET_CAR_CHAR_IS_USING` | Unverified | Unverified |
 | [`081E`](src/game/scm_vm.cpp#L9488) | `IS_THIS_MODEL_A_BOAT` | Unverified | Unverified |
-| [`0825`](src/game/scm_vm.cpp#L6439) | `SET_HELI_BLADES_FULL_SPEED` | Unverified | Unverified |
+| [`0825`](src/game/scm_vm.cpp#L6439) | `SET_HELI_BLADES_FULL_SPEED` | Done | Unverified |
 | [`0826`](src/game/scm_vm.cpp#L11949) | `DISPLAY_HUD` | Unverified | Unverified |
 | [`082A`](src/game/scm_vm.cpp#L5821) | `SET_PLAYER_DUCK_BUTTON` | Done | Unverified |
 | [`0835`](src/game/scm_vm.cpp#L7528) | `GET_CURRENT_DATE` | Unverified | Unverified |

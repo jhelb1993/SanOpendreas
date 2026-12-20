@@ -5060,9 +5060,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t, 1);
 		updatePc(t, m_params[0].i);
 		return 0;
-	case 0x0003: // SHAKE_CAM strength
-		collectParams(t, 1);
-		return 0;
+	case 0x0003: collectParams(t, 1); // SHAKE_CAM
+		if (!t.faulted) m_rules.presentation.shakeCam(m_params[0].i);
+		return t.faulted ? 2 : 0;
 	case 0x004D: // GOTO_IF_FALSE addr
 		collectParams(t, 1);
 		if (!t.condResult) updatePc(t, m_params[0].i);
@@ -6079,7 +6079,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (shadow) {
 			if (effects.shadowCount>=4 || !isfinite(m_params[4].f) || m_params[6].i<=0) return 0;
 			if (m_host) c.z=m_host->getGroundZ(c.x,c.y,c.z);
-			effects.shadows[effects.shadowCount++]={c,m_params[4].f*.01745329252f,rgb(m_params[6].i)};
+			effects.shadows[effects.shadowCount++]={c,m_params[4].f,rgb(m_params[6].i),rgb(m_params[0].i)}; // DrawShadow takes radians.
 		} else if (op==0x024F) {
 			if (effects.fadeCount>=8) return 0;
 			auto& f=effects.fades[effects.fadeCount++];
@@ -10912,7 +10912,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			m_rules.muteHelis = event == 1000;
 			return 0;
 		}
-		if (op==0x018C && m_host->oneOffSound(event,src.xyz)) return 0;
+		if (point && m_host->oneOffSound(event,src.xyz)) return 0;
 		if (const int track=ScriptEvent::track(event)) {
 			if (track<0 || m_host->scriptAudioAvailable()) m_host->missionAmbience(track);
 			return 0;
