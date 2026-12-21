@@ -11,11 +11,12 @@ help:
 	  '  openbsd               Build on OpenBSD with gmake' \
 	  '  portmaster            Build ARM64 ZIP and stage the local ports/ tree' \
 	  '  android               Build ARM64 APK (android-install / android-data via adb)' \
+	  '  psp / psp-run         Build PSP free roam / stage and run in PPSSPP' \
 	  '  switch                Build the Switch NRO for original game data' \
 	  '  vita                  Prepare the VPK, world and game folder' \
 	  '  3ds                   Prepare the SD card tree in build/3ds/sd/' \
 	  '  nds / dsi             Build one ROM with embedded assets (BlocksDS)' \
-	  '  pc-assets / vita-assets / 3ds-assets   Convert data only' \
+	  '  pc-assets / vita-assets / 3ds-assets / psp-assets   Convert data only' \
 	  '  doctor [TARGET=...]   Check game data and build dependencies' \
 	  '  install / uninstall   Add or remove the Unix client in PREFIX/bin' \
 	  '  PREFIX=/usr/local     Override with PREFIX=$$HOME/.local for one user' \
@@ -31,6 +32,7 @@ ifneq ($(ASSETS),0)
 linux openbsd switch ds-prepare: check-game
 linux-lowend rpi portmaster: pc-assets
 vita: vita-assets
+psp: psp-assets
 3ds: 3ds-stage
 else
 3ds:
@@ -63,6 +65,49 @@ android-install: android
 android-data: check-game
 	sh platform/vita/stage.sh "$(PC_SOURCE)" build/android/game --update
 	"$(ADB)" push --sync build/android/game /sdcard/Android/data/org.sanopendreas.game/files/
+
+PSPDEV ?= $(HOME)/pspdev
+HOST_CXX ?= c++
+PSP_GAME := build/psp/PSP/GAME/SanOpendreas
+PPSSPP ?= ppsspp
+PSP_MEMSTICK ?= $(or $(XDG_CONFIG_HOME),$(HOME)/.config)/ppsspp
+PSP_INSTALL := $(PSP_MEMSTICK)/PSP/GAME/SanOpendreas
+.PHONY: psp psp-assets psp-test psp-install psp-run
+psp:
+	@mkdir -p $(PSP_GAME)
+	PATH="$(PSPDEV)/bin:$$PATH" PSPDEV="$(PSPDEV)" $(MAKE) -C build/psp -f ../../platform/psp/Makefile EBOOT.PBP
+	cp build/psp/EBOOT.PBP $(PSP_GAME)/
+
+psp-install: psp
+	@mkdir -p "$(PSP_INSTALL)"
+	@for name in EBOOT.PBP world.spw actors.spa world.dwld; do \
+	    src="$(PSP_GAME)/$$name"; dst="$(PSP_INSTALL)/$$name"; \
+	    if ! cmp -s "$$src" "$$dst"; then \
+	        cp "$$src" "$$dst.tmp" && mv "$$dst.tmp" "$$dst" || exit 1; \
+	    fi; \
+	done
+psp-run: psp-install
+	"$(PPSSPP)" "$(PSP_INSTALL)/EBOOT.PBP"
+
+build/psp/convert: platform/psp/convert.cpp platform/psp/pack.h platform/vita/world_pack.h platform/pc/assets/lowend.h src/game/world_area.h
+	@mkdir -p build/psp
+	$(HOST_CXX) -I. -std=c++17 -O2 -Wall -Wextra -Werror $< -lz -o $@
+
+psp-assets: vita-assets build/psp/convert build/psp/actors_convert
+	$(MAKE) -f tools/portable/Makefile build/asset_build web/resources.json
+	build/asset_build --source "$(PC_SOURCE)" --output build/psp/collision-data --section world
+	@mkdir -p $(PSP_GAME)
+	@cmp -s build/psp/collision-data/data/world.dwld $(PSP_GAME)/world.dwld || cp build/psp/collision-data/data/world.dwld $(PSP_GAME)/world.dwld
+	@if [ ! -f $(PSP_GAME)/world.spw ] || [ build/vita/world.vw -nt $(PSP_GAME)/world.spw ] || [ build/psp/convert -nt $(PSP_GAME)/world.spw ]; then \
+	    build/psp/convert build/vita/world.vw $(PSP_GAME)/world.tmp && mv $(PSP_GAME)/world.tmp $(PSP_GAME)/world.spw; \
+	else echo '[cache] $(PSP_GAME)/world.spw'; fi
+
+	build/psp/actors_convert "$(PC_SOURCE)" $(PSP_GAME)/actors.tmp
+	mv $(PSP_GAME)/actors.tmp $(PSP_GAME)/actors.spa
+
+psp-test: psp-assets
+	$(HOST_CXX) -I. -std=c++17 -O2 -Wall -Wextra -Werror -Isrc -Iplatform/pc -DSANOPENDREAS_PSP -ffunction-sections -Wl,--gc-sections src/game/collision.cpp platform/pc/mem/mem.cpp platform/pc/platform/log.cpp platform/psp/terrain.cpp src/game/pedmove_core.cpp platform/psp/world.cpp platform/psp/actors.cpp platform/psp/sound.cpp platform/psp/test.cpp -lz -o build/psp/host_test
+	build/psp/host_test $(PSP_GAME)/world.spw $(PSP_GAME)/actors.spa $(PSP_GAME)/world.dwld
 
 switch:
 	$(MAKE) -f platform/switch/Makefile switch
@@ -157,3 +202,10 @@ install:
 
 uninstall:
 	@if test -f "$(INSTALL_PATH)" || test -L "$(INSTALL_PATH)"; then rm "$(INSTALL_PATH)"; fi
+
+PSP_PARSERS := $(addprefix build/psp/host/,$(addsuffix .o,dff_mesh img txd ifp pedpath pedparse vehparse vehpack))
+build/psp/host/%.o: tools/portable/%.c tools/portable/%.h
+	@mkdir -p $(@D)
+	$(CC) -std=c11 -O2 -Wall -Wextra -c $< -o $@
+build/psp/actors_convert: platform/psp/actors_convert.cpp platform/psp/sound.h src/game/shoulders.h platform/psp/actors.h platform/psp/world.h platform/psp/pack.h $(PSP_PARSERS)
+	$(HOST_CXX) -I. -std=c++17 -O2 -Wall -Wextra -Werror $< $(PSP_PARSERS) -lz -o $@

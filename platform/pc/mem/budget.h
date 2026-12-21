@@ -5,7 +5,7 @@
 namespace mem::budget {
 
 constexpr int AUDIO_SOUNDS = 32;
-#ifdef __3DS__
+#if defined(__3DS__) || defined(SANOPENDREAS_PSP)
 constexpr size_t COL_CACHE_BYTES = 4 * 1024 * 1024;
 #else
 constexpr size_t COL_CACHE_BYTES = 64 * 1024 * 1024;

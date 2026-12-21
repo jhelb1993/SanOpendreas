@@ -25,6 +25,166 @@ The nds and dsi shortcuts share a source stamp and prepare NitroFS once
 before packaging. ASSETS=0 bypasses preparation for code iteration.
 3DS staging generates its own collision pack unless DS_DATA is specified.
 
+The experimental PSP free-roam target uses the host side of the Vita pipeline.
+platform/psp/convert.cpp reads world.vw and writes SPW1 with the same
+one-based IDs, a checksummed directory, daytime exterior placements,
+GU-ready UV/XYZ vertices and indexed batches. Textures are at most 64
+pixels per axis, alpha-weighted and swizzled in 16-byte by 8-row blocks
+for GU_PSM_4444. platform/psp/world.cpp selects nearby geometry through
+a 128-unit grid and uses an 8 MiB cache. Cache compaction runs between
+synchronized frames. The PSP backend in main.cpp submits GU lists while
+the Linux test substitutes a draw validator. The PSP requests 64 MiB mode
+with MEMSIZE=1 in PARAM.SFO and reserves an 11 MiB heap. terrain.cpp
+reads the sector grid, placements and collision directory of world.dwld
+generated from the selected PC source. It converts transform rows to
+the PC basis and passes exterior sectors to src/game/collision.cpp. The
+shared solver streams COL records independently of rendering with a
+4 MiB cache, 48 m streaming range and 14 m near list. Ground, wall and
+camera probes map PSP (x,y,z) to SA (x,-z,y). Movement advances in
+steps of at most 0.22 m. The player uses the PC body spheres and the
+controlled vehicle uses three longitudinal spheres. Horizontal motion
+waits for pending near records or missing ground. The driver tries both
+sides before exiting. Scripted IPLs and destructible props are excluded.
+clip.h clips nearby
+triangles against the near plane and four projected guard planes before
+GE submission. A 12,288-vertex scratch buffer survives until GU sync.
+Unmodified batches and overflow retain the original indexed path.
+With a stationary camera and all requested records resident, drawWorld
+replays up to 1,200 cached submissions, leaving both the arena and clipped
+vertices untouched. A camera change invalidates the list before compaction.
+Rotating views load up to six records per frame, other views up to sixteen.
+The runtime requests 333 MHz CPU and 166 MHz bus clocks. Vehicle batches
+share a draw when they use the same texture and component pivot.
+
+platform/psp/actors_convert.cpp uses the portable IMG, DFF, TXD, IFP and
+path parsers to build SPAL (actors.spa). It bakes the player outfit and
+three pedestrian skins, applies the shared shoulder correction, and
+stores indexed vehicle meshes with baked vertex lighting. Road and foot
+links are one-based within each graph. actors.cpp validates the packet
+and keeps it in a 22 MiB buffer. Player input shares pedmove_core with Linux. The PSP blends
+twelve samples per idle, walk, run and sprint cycle using PED clip durations,
+preserving phase across gait changes. The foot camera casts from a 1.15 m
+pivot to a 4.3 m boom and hides the player below 0.65 m clearance. Six civilian walkers and four civilian
+cars use bounded pools and steer between path nodes. SPAL stores eight
+samples per non-looping CAR and JUMP clip and six per NPC action. CAR clips retain translation
+relative to the door. Seat, hinge and wheel pivots come from DFF frames.
+The door state machine checks both exits against terrain and nearby cars.
+Each civilian traffic slot has a seated driver and a separate pedestrian slot
+for a displaced driver. CAR_pullout_LHS and CAR_jackedLHS share the door
+timer. A moving exit rolls the player along the street while the unoccupied
+vehicle coasts. The converter centres rollout poses to avoid duplicating travel.
+The displaced driver follows the original door-relative root track,
+then blends into getup at the landing point. Manual exits use the
+CVehicle::CanPedJumpOutCar squared horizontal speed limits converted
+from 50 Hz units. Slower vehicles brake before the door opens. Normal and damaged DFF parts share hinges. On foot, R plus D-pad down
+latches free aim until R is released. Each shot follows the camera ray
+and checks the path from the player for cover. Tyre hits use wheel pivots.
+The upper body and wrist pitch together when aiming manually. Flat tyres
+reduce grip and create asymmetric drag.
+The PSP converter reads the rubber-to-tarmac adhesion value from
+surface.dat and surfinfo.dat. Automobile steering applies the signed
+square stick response and the speed limit from CAutomobile::ProcessControl.
+Reverse, countersteering during a slide and handbrake turns retain full
+lock. The planar solver caps yaw by combined tyre grip. Bikes retain
+their separate steering limit. Driving uses handling.cfg via vehparse and
+substeps up to 1/60 s. SPAL adds mass, traction loss and damage multiplier
+to the six vehicle rigs. Two additional parked slots hold a BMX and
+NRG-500 near the start. They share the vehicle controller with narrower
+collision probes, separate wheel radii and speed-dependent lean. Forks,
+wheels and the rider inherit chassis roll. The BMX and BIKES animation
+packages supply seated and riding poses and left/right mount clips.
+Dismount reverses the mount clip. The player and controlled vehicle
+bypass distance culling because the stored on-foot position can be far
+from the current seat. The rear axle anchors wheelies and the front axle anchors stoppies.
+The converter reads both angle limits from handling.cfg and bakes
+forward and backward poses. The CBike approximation integrates pitch
+rate using the two stability multipliers from handling.cfg. Speed,
+steering and stick pressure determine lift. Crossing the balance limit
+cancels the run and triggers the rider fall. Pitch reduces steering authority. PSP
+tracks time and ground distance locally using the bike criteria of
+04FC, 07F1 and 07F2. The HUD shows the run after 200 ms. On landing
+the WHEEL rules pay one dollar per five metres after five seconds on
+the rear wheel or per two metres after two seconds on the front wheel.
+Hops, impacts and dismounts cancel the attempt.
+BMX hops integrate height above streamed ground with gravity, raised
+terrain probes and a ceiling ray. Hard impacts detach the rider after
+the physics substep. The rider slides against terrain and vehicles
+while BIKE_fall_off plays, then uses getup if still alive. The BMX has no engine or fuel fire.
+The NRG uses idle and rev samples from GENRL bank 124. Lateral speed persists across yaw changes.
+The handbrake lowers grip during turns. Three discs per vehicle resolve
+driver contacts with mass-weighted impulses. Traffic moves under recoil
+for 0.65 seconds before returning to its path. Wall push normals distinguish
+crashes from terrain stalls. Impacts and bullets deplete 1000 condition
+points per car. Low condition reduces acceleration and zero disables power.
+Smoke starts below 600 health. Below 250 a five-second countdown
+leads to a single car explosion. SPAL stores the GENRL fire loop and
+two explosion layers from bank 52. The PSP uses the PC nine-metre
+radius, distance falloff and collision ray to evaluate blast damage.
+Secondary fires age on subsequent simulation steps. The driver dies
+if still seated. Wrecks keep collision for 20 seconds, with a longer
+lifetime for patrols whose deployed officer is still nearby. The PSP
+draws a darkened shell with the front doors removed and depth-tested
+camera-facing smoke, flame and blast particles.
+Jump height offsets the body and collision spheres
+above the terrain probe. The analog stick controls movement or camera with
+L held. Triangle enters and exits, Cross sprints or accelerates, Square
+jumps or brakes and R applies the handbrake. No gameplay VM is linked.
+
+Drive-by mode uses the SMG slot, two seated PED clips and three BIKES
+clips. The D-pad selects a side or the NRG forward view. Circle fires
+from the seat and the trace excludes the occupied vehicle. Cancelling
+restores the previous weapon. The BMX keeps its hop.
+
+On foot, Circle attacks and R selects visible pedestrians. SPAL includes
+two punch clips, Colt fire and reload over the idle base, and pedestrian
+hit and fall poses. The converter stores one static mesh per gun,
+muzzle offsets from the gunflash frames and the right wrist (bone 24)
+for each player and armed NPC pose. The runtime interpolates the wrist
+with the same weights as the body. Ten firearms use standard skill magazine
+sizes, damage and loop intervals. The converter bakes the RIFLE, SHOTGUN
+and BUDDY firing loops, reload poses and GRENADE throw. The sawn-off
+shares the BUDDY poses with the SPAS. Shotguns trace 15 pellets (four for
+the SPAS) and accumulate damage per pedestrian before resolving hits.
+Three independent grenade slots advance at up to 1/60 s per step. After
+2.5 seconds each uses the vehicle blast damage and occlusion checks
+within nine metres, even after a weapon swap. A six-entry
+impact pool draws depth-tested dust, sparks and hit particles. Muzzle
+flashes follow the transformed barrel except on the silenced pistol. Shots use the local COL segment query and oriented vehicle
+boxes within 13 m. Melee contacts resolve during the swing. Dead peds
+stop blocking movement and release their pool slot after eight seconds.
+The GU overlay displays health, cash, magazine, reserve and lock or hit feedback.
+SPAL includes a linear 768 by 768 radar atlas from the 144 exterior tiles,
+swizzled weapon icons and a font1 digit sheet. The HUD inverse-rotates
+a 64 by 64 circular sample around the player or driver each frame.
+One simulated second advances the clock by one minute and removes one
+chaos point outside police observation. Pedestrian hits use pc_street points and the PC wanted
+thresholds. SPAL adds lapd1, copcarla, an independent police wrist track and
+a BUSTED glyph sheet. Two extra car and pedestrian slots serve dispatch.
+CWanted permits the second patrol from two stars. Higher levels still
+share this two-car PSP pool.
+A bounded search visits up to 64 linked road nodes around the suspect,
+then the patrol switches to local steering and ground probes near the
+target. Officers appear at a checked door point and share pedestrian
+movement, cover checks and firing. Arrest requires 1.1 seconds in range.
+A 2.8 second freeze precedes the Grove Street reset. No lighting cycle yet.
+The PSP converter bakes fear, temper and fighting rates from pedstats.dat
+for the four resident profiles. Each pedestrian can flee, approach, swing
+or return pistol fire. A hit cancels the pending retaliation. Gang members use the shared Colt mesh. The twelve reward slots
+hold rotating cash and Colt meshes for 30 seconds independently of corpse
+lifetime. Death resets the street after three seconds and preserves cash
+and ammunition. The PSP free-roam loop runs without an SCM host.
+
+The SPAL converter reads BankLkup.dat and extracts 34 mono PCM16 samples
+from FEET and GENRL into the existing checksummed blob. actors.cpp checks
+rates and offsets before handing the resident table to platform/psp/sound.cpp.
+Gameplay sends sample triggers, pitch and stereo gains through a fixed
+single-producer queue. A PSP worker mixes 512 stereo frames per block at
+44.1 kHz on one sceAudio channel with linear interpolation. Six fixed
+loop voices cover player idle and revs, skids, the nearest moving vehicle
+a patrol siren and the nearest vehicle fire. Ten rotating voices play footsteps, weapon layers,
+doors, engine start, impacts and explosions. Pause and free camera mute playback
+without advancing sample positions. Host tests invoke the same mixer directly.
+
 Android builds the shared SDL client as libmain.so for ARM64. The launcher
 imports PC files into the app's external files/game directory or reuses the
 ADB-staged copy. SDLActivity passes that path to SDL_main. GL4ES translates

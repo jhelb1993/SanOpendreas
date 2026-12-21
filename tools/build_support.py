@@ -40,6 +40,7 @@ def doctor(root, target):
     host = platform.system()
     pro = Path(os.getenv('DEVKITPRO', '/opt/devkitpro'))
     arm = Path(os.getenv('DEVKITARM', pro/'devkitARM'))
+    psp = Path(os.getenv('PSPDEV', Path.home()/'pspdev'))
     vita = Path(os.getenv('VITASDK', '/usr/local/vitasdk'))
     ds = Path(os.getenv('BLOCKSDS', '/opt/wonderful/thirdparty/blocksds/core'))
     wonderful = Path(os.getenv('WONDERFUL_TOOLCHAIN', '/opt/wonderful'))
@@ -53,6 +54,8 @@ def doctor(root, target):
                    pro/'libnx/lib/libnx.a', pro/'libnx/default_icon.jpg',
                    *(pro/'tools/bin'/name for name in ('elf2nro', 'nacptool')),
                    *(pro/'portlibs/switch/lib'/f'lib{name}.a' for name in ('SDL2','EGL','glapi','drm_nouveau','z'))],
+        'psp': [*(psp/'bin'/name for name in ('psp-g++','psp-gcc','psp-config','psp-prxgen','pack-pbp','mksfoex')),
+                psp/'psp/sdk/lib/build.mak', psp/'psp/sdk/lib/libpspgu.a', psp/'psp/sdk/lib/libpspgum.a', psp/'psp/lib/libz.a'],
         '3ds': [arm/'bin/arm-none-eabi-g++', pro/'libctru/lib/libctru.a', pro/'libctru/lib/libcitro3d.a',
                 *(pro/'tools/bin'/name for name in ('picasso', '3dsxtool', 'smdhtool'))],
         'vita': [*(vita/'bin'/name for name in ('arm-vita-eabi-g++', 'vita-pack-vpk', 'vita-make-fself', 'vita-elf-create')),
@@ -119,10 +122,14 @@ def clean(full):
     if build.is_symlink():
         sys.exit('Refusing to clean a symlinked build directory')
     paths = [build/name for name in ('tmp', 'multiplayer-test', 'mp/protocol.h')]
-    for name in ('linux','linux-x86-lowend','linux-aarch64-rpi','openbsd','windows','3ds','vita','switch','portmaster'):
+    for name in ('linux','linux-x86-lowend','linux-aarch64-rpi','openbsd','windows','3ds','vita','switch','portmaster','psp'):
         folder = build/name
         if folder.is_symlink():
             sys.exit(f'Refusing to clean symlink {folder}')
+        if name == 'psp':
+            paths.extend(folder/sub for sub in ('EBOOT.PBP','PARAM.SFO','sanopendreas.prx','convert','actors_convert','host','PSP/GAME/SanOpendreas/EBOOT.PBP'))
+            if full:
+                paths.extend((folder/'PSP',folder/'collision-data'))
         if name == 'portmaster':
             paths.extend(folder/sub for sub in ('tls','aac','sanopendreas.zip','sd/ports/sanopendreas/sanopendreas.aarch64'))
             if full:

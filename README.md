@@ -24,6 +24,7 @@ Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
 | [PS Vita](platform/vita/README.md#build-and-install) | `make -j4 vita` | VPK, world.vw and game/ in `build/vita/` |
 | [Nintendo 3DS](platform/3ds/README.md) | `make -j4 3ds` | Copy the contents of `build/3ds/sd/` to the SD root |
 | [Android ARM64](#android-arm64-experimental) | `make -j4 android` | `build/android/SanOpendreas.apk` |
+| [PSP free roam](platform/psp/README.md) | `make -j4 psp` | Copy `build/psp/PSP/` to the Memory Stick root or use `make -j4 psp-run` |
 | [Nintendo Switch](#nintendo-switch-experimental) | `make -j4 switch` | `build/switch/sanopendreas.nro` |
 | Nintendo DS | `make -j4 nds` | `build/fat-sanopendreas.nds` |
 | Nintendo DSi | `make -j4 dsi` | `build/fat-sanopendreas.dsi` |
