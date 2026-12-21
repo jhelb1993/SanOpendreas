@@ -533,7 +533,8 @@ stops refreshes. Settings are stored in `multiplayer.cfg` under SDL's
 sanopendreas preference directory. Only **Join Game** sends the nickname.
 
 On foot, press F4, Down, Enter to join. Use Left/Right to choose a class
-and Enter to spawn. F4 leaves and restores the offline player. The legacy
+and Enter to spawn. During play, F4 requests another class after death.
+Shift+F4 leaves and restores the offline player. The legacy
 client requires the [open.mp protocol tables](../../README.md#samp-setup),
 which the build downloads automatically when needed. Choose **SA:MP** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before

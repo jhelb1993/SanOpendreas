@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 274 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Done | 279 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
 | Partial | 76 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 0 | 0 | The required platform behaviour is missing. |
-| Unverified | 1279 | 712 | Platform support has not been reviewed. |
+| Unverified | 1274 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -1271,7 +1271,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0513`](src/game/scm_vm.cpp#L11187) | `PRINT_HELP_FOREVER_WITH_NUMBER` | Unverified | Partial |
 | [`059C`](src/game/scm_vm.cpp#L11096) | `SET_ONSCREEN_COUNTER_FLASH_WHEN_FIRST_DISPLAYED` | Unverified | Partial |
 | [`060D`](src/game/scm_vm.cpp#L11039) | `SET_TEXT_DROPSHADOW` | Unverified | Partial |
-| [`06D5`](src/game/scm_vm.cpp#L11391) | `CREATE_CHECKPOINT` | Unverified | Partial |
+| [`06D5`](src/game/scm_vm.cpp#L11391) | `CREATE_CHECKPOINT` | Done | Partial |
 | [`074B`](src/game/scm_vm.cpp#L9446) | `DRAW_SPRITE_WITH_ROTATION` | Unverified | Partial |
 | [`075B`](src/game/scm_vm.cpp#L12477) | `SET_RADAR_ZOOM` | Unverified | Partial |
 | [`076F`](src/game/scm_vm.cpp#L11182) | `IS_MESSAGE_BEING_DISPLAYED` | Unverified | Partial |
@@ -1285,7 +1285,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0912`](src/game/scm_vm.cpp#L10986) | `SET_MESSAGE_FORMATTING` | Unverified | Partial |
 | [`0937`](src/game/scm_vm.cpp#L11015) | `DRAW_WINDOW` | Unverified | Partial |
 | [`0989`](src/game/scm_vm.cpp#L10987) | `SET_HELP_MESSAGE_BOX_SIZE` | Unverified | Partial |
-| [`0996`](src/game/scm_vm.cpp#L11404) | `SET_CHECKPOINT_HEADING` | Unverified | Partial |
+| [`0996`](src/game/scm_vm.cpp#L11404) | `SET_CHECKPOINT_HEADING` | Done | Partial |
 | [`09A3`](src/game/scm_vm.cpp#L9422) | `DRAW_CROSSHAIR` | Unverified | Partial |
 | [`09C1`](src/game/scm_vm.cpp#L11197) | `ADD_NEXT_MESSAGE_TO_PREVIOUS_BRIEFS` | Unverified | Partial |
 | [`09EE`](src/game/scm_vm.cpp#L11129) | `FORCE_BIG_MESSAGE_AND_COUNTER` | Unverified | Partial |
@@ -1601,7 +1601,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`00F2`](src/game/scm_vm.cpp#L8816) | `LOCATE_CHAR_ANY_MEANS_CHAR_2D` | Unverified | Unverified |
 | [`00F3`](src/game/scm_vm.cpp#L8816) | `LOCATE_CHAR_ON_FOOT_CHAR_2D` | Unverified | Unverified |
 | [`00F4`](src/game/scm_vm.cpp#L8816) | `LOCATE_CHAR_IN_CAR_CHAR_2D` | Unverified | Unverified |
-| [`00FE`](src/game/scm_vm.cpp#L8830) | `LOCATE_CHAR_ANY_MEANS_3D` | Unverified | Unverified |
+| [`00FE`](src/game/scm_vm.cpp#L8830) | `LOCATE_CHAR_ANY_MEANS_3D` | Done | Unverified |
 | [`00FF`](src/game/scm_vm.cpp#L8830) | `LOCATE_CHAR_ON_FOOT_3D` | Unverified | Unverified |
 | [`0100`](src/game/scm_vm.cpp#L8830) | `LOCATE_CHAR_IN_CAR_3D` | Unverified | Unverified |
 | [`0101`](src/game/scm_vm.cpp#L8831) | `LOCATE_STOPPED_CHAR_ANY_MEANS_3D` | Unverified | Unverified |
@@ -1949,7 +1949,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`06C9`](src/game/scm_vm.cpp#L9664) | `REMOVE_CHAR_FROM_GROUP` | Unverified | Unverified |
 | [`06D1`](src/game/scm_vm.cpp#L5570) | `SET_VAR_TEXT_LABEL16` | Unverified | Unverified |
 | [`06D2`](src/game/scm_vm.cpp#L5570) | `SET_LVAR_TEXT_LABEL16` | Unverified | Unverified |
-| [`06D6`](src/game/scm_vm.cpp#L11409) | `DELETE_CHECKPOINT` | Unverified | Unverified |
+| [`06D6`](src/game/scm_vm.cpp#L11409) | `DELETE_CHECKPOINT` | Done | Unverified |
 | [`06D9`](src/game/scm_vm.cpp#L6955) | `DELETE_MISSION_TRAINS` | Unverified | Unverified |
 | [`06DA`](src/game/scm_vm.cpp#L6956) | `MARK_MISSION_TRAINS_AS_NO_LONGER_NEEDED` | Unverified | Unverified |
 | [`06DB`](src/game/scm_vm.cpp#L6454) | `DELETE_ALL_TRAINS` | Unverified | Unverified |
@@ -1999,7 +1999,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`07D0`](src/game/scm_vm.cpp#L7529) | `GET_CURRENT_DAY_OF_WEEK` | Unverified | Unverified |
 | [`07D6`](src/game/scm_vm.cpp#L5495) | `IS_INT_LVAR_EQUAL_TO_INT_VAR` | Unverified | Unverified |
 | [`07D7`](src/game/scm_vm.cpp#L5501) | `IS_FLOAT_LVAR_EQUAL_TO_FLOAT_VAR` | Unverified | Unverified |
-| [`07F3`](src/game/scm_vm.cpp#L11398) | `SET_CHECKPOINT_COORDS` | Unverified | Unverified |
+| [`07F3`](src/game/scm_vm.cpp#L11398) | `SET_CHECKPOINT_COORDS` | Done | Unverified |
 | [`07F6`](src/game/scm_vm.cpp#L9680) | `GET_GROUP_SIZE` | Unverified | Unverified |
 | [`07FB`](src/game/scm_vm.cpp#L9461) | `SWITCH_ENTRY_EXIT` | Unverified | Unverified |
 | [`07FD`](src/game/scm_vm.cpp#L9676) | `DOES_GROUP_EXIST` | Unverified | Unverified |

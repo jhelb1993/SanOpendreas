@@ -108,6 +108,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     }
     SetPlayerShopName(playerid,"");
     if (!strcmp(cmdtext,"/findz",true)) {
+        ClearPlayerWorldBounds(playerid);
         SetPlayerInterior(playerid,0);
         SetPlayerPosFindZ(playerid,2495.0,-1663.5,55.0);
     } else if (!strcmp(cmdtext,"/food",true) || !strcmp(cmdtext,"/arms",true)) {
@@ -126,6 +127,8 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         }
     } else if (!strcmp(cmdtext,"/house",true)) {
         SetPlayerInterior(playerid,3);
+        // All three interiors lie outside this exterior test area.
+        SetPlayerWorldBounds(playerid,2496.0,2488.0,-1658.0,-1670.0);
         SetPlayerPos(playerid,2496.05,-1695.24,1014.75);
     } else if (!strcmp(cmdtext,"/burger",true)) {
         SetPlayerPos(playerid,363.11,-74.87,1001.51);
@@ -134,6 +137,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         SetPlayerInterior(playerid,6);
         SetPlayerPos(playerid,246.78,63.90,1003.65);
     } else if (!strcmp(cmdtext,"/outside",true)) {
+        ClearPlayerWorldBounds(playerid);
         SetPlayerPos(playerid,2495.0,-1663.5,13.4);
         SetPlayerInterior(playerid,0);
     } else return 0;

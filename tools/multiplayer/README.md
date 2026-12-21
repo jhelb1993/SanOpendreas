@@ -60,12 +60,15 @@ In the vehicle fixture, open `/tests` on two clients. Choose **Motorcycle
 driver** on one and **Motorcycle passenger** on the other. Both use the
 same NRG-500. Run `python3 tools/tests/mp_combat.py ~/OmpServer --bike`
 for a two-client collision, rollout and recovery test with the Linux walk
-test executable. The second run delays traffic to the passenger by 65–105 ms.
+test executable. The driver uses server placement. The passenger walks
+to the occupied bike from five metres away using aim and interact.
+The second run delays traffic to the passenger by 65–105 ms.
 The third also drops every seventeenth packet after the driver connects.
 
 Run `python3 tools/tests/mp_combat.py ~/OmpServer --seats` to check two
 players approaching the same driver seat, a manual takeover and a driver
-resisting with the horn. Each case starts a fresh local server. The test
+resisting with the horn. Only a successful takeover should display
+“Car Jacked!” for one second. Each case starts a fresh local server. The test
 uses the Linux walk test executable and delays traffic to the first client.
 
 Run `python3 tools/tests/mp_combat.py ~/OmpServer --collision` with the
@@ -115,10 +118,17 @@ Load `tools/tests/mp_death.pwn` with the shared `mp_test_menu.inc` on the
 local open.mp fixture at port 17777. Use `/tests` to die in a car, change
 the next spawn, force class selection or deny the next spawn. Each action
 waits 650 ms before applying lethal damage. Close the menu and press jump
-during the three-second death camera to request another class manually.
+during the death camera to request another class manually. F4 queues the
+same choice before death. Shift+F4 disconnects. **Deny next spawn** forces
+class selection and rejects the first confirmation. Confirm again to spawn.
+
+The death hold starts after the landing and animation, with a bounded
+fallback for missing data. A normal death reuses the approved class.
+The Linux harness checks six deaths, seven spawns including the initial
+spawn, and six permission requests including one denial.
 
 ```sh
-PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_DEATH=1 build/linux/pc_walk_test game /tmp/death
+python3 tools/tests/mp_streaming.py ~/OmpServer --death
 PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_DEATH=1 build/linux/pc_walk_test game
 ```
 
@@ -302,7 +312,14 @@ PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_PREVIEW=1 build/lin
 Refresh staged Vita and 3DS data to include the LD_* sprite dictionaries.
 Only models available in the local archives or world pack can be displayed.
 
-### Pickups
+### Checkpoints and pickups
+
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --pickups` after
+building the Linux walk harness to start an isolated fixture. In the
+standalone pickup menu, **Next checkpoint** cycles through race types
+0–8. Look north for a regular checkpoint, a race gate and a green
+world marker in map slot 99. The race direction points uphill.
+**Clear** removes both checkpoints, the map icon and the pickups.
 
 Run `tools/tests/mp_pickups.pwn` with `mp_test_menu.inc`. Open `/tests`
 and select **3D pickups**. The menu closes and four collectible items
@@ -310,7 +327,7 @@ appear north of the player. The fixture starts the player with 50 health
 and no armour. Each contact removes just that pickup and the server
 restores health, fills armour, pays $100 or gives an M4 with 120 rounds.
 Use `/tests` again to recreate the row or choose another test.
-**Contact test** places money at the player. The server confirms RPC 131
+**Contact test** places a scripted type 1 money pickup at the player. The server confirms RPC 131
 and removes the pickup without awarding money. **Clear** removes the row.
 
 In the standalone pickup fixture, **Pool stress** creates 160 display
@@ -523,6 +540,19 @@ For the Linux walk harness set `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
 PC_TEST_JOIN=1 PC_TEST_MP_VISIBILITY=1`. Start
 `build/multiplayer-test --visibility-peer PORT` on localhost after
 LocalDrive joins. The peer stands at the player test position.
+The automated test also switches the peer's team, pauses movement
+updates for 4.1 seconds and checks that the AFK status clears on resume.
+The pause is specific to the test peer. Normal clients can use **Change team**
+in the menu to test the new colour without interrupting movement.
+
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --targets` to launch
+both clients and a temporary local server. **Arm pistol** disables
+camera reporting. **Reset camera** enables it again. Aim at the actor or the second player and use **Weapon
+targets** to check the weapon IDs. Release aim to clear both to 65535.
+The local open.mp build reads the weapon player ID in
+`GetPlayerCameraTargetPlayer`. The fixture therefore checks the camera
+player ID on the client for RPC 168 and reads weapon IDs on the server
+for packet 204.
 
 ### Object editor
 
@@ -684,15 +714,21 @@ Use `PC_TEST_STEER=1` separately for steering and throttle checks.
 
 Run `tools/tests/mp_physics.pwn` with the shared `mp_test_menu.inc` and
 open `/tests`. Select **Low gravity**, **Limit area** and **Launch player**
-to test the eastern boundary. **Clear limits** removes the restriction.
+to test the eastern boundary. Expect an inward bounce, a one-second
+warning and a switch to fists with ammunition preserved. **Clear limits**
+removes the restriction.
 Select **Enter car** before testing **Launch car** and **Spin car**.
 **Ghost cars** disables vehicle pair collisions and keeps map collisions.
 **Reset** restores the fixture defaults.
 
-The Linux walk harness uses `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
-PC_TEST_JOIN=1 PC_TEST_MP_PHYSICS=1` with the client pointed at this
-fixture. Use an empty local server with default gravity and no spawn
-protection. The test includes a damaging explosion and two car jumps.
+Run the Linux walk harness against a temporary loopback server with
+`python3 tools/tests/mp_streaming.py ~/OmpServer --physics`. This checks
+the boundary on foot and in a car, gravity, explosion damage, vehicle
+collisions and stunt bonuses. It also checks a scripted exit, mid-air
+freeze and release, and a ground-seeking teleport out of the car. Run `python3 tools/tests/mp_streaming.py
+~/OmpServer --interiors` to check that exterior boundaries do not affect
+the house, restaurant or police station. Both fixtures use UDP port 17777.
+Run them one at a time.
 
 ## Entity streaming
 
@@ -859,9 +895,12 @@ model extras, charge consumption and actual chassis movement.
 Run the visibility fixture and open `/tests`. **Change team** cycles
 through blue (0), red (1) and no team (255). With two players, compare
 gunfire on the same team and on different teams. **Vehicle death**
-creates a Landstalker with 125 HP. Wait five seconds for the explosion
-and check the server log for a single vehicle death callback. Select
-the same button again to remove the vehicle.
+creates a Landstalker with 125 HP. Wait five seconds for the explosion.
+As an observer you should see no death callback. Within 15 seconds, select
+the same button again to repair the car and take the wheel. Select it a
+third time to leave the car and start another fire. Expect one server
+callback after the second explosion. A fourth click clears the vehicle.
+Run this sequence with `python3 tools/tests/mp_streaming.py ~/OmpServer --wreck`.
 
 The Linux multiplayer test accepts `--team-target PORT` and
 `--team-shooter PORT` on two clients. For the driver and shooter test,

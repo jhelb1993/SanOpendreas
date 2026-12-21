@@ -530,9 +530,9 @@ void advance(const pc_actions& controls,float& yaw,float& pitch) {
         }
 	}
     if (mp_playing()) {
-        unsigned hit=mp_game::constrain(p.x,p.y);
-        if (hit&1) move.launchX=0;
-        if (hit&2) move.launchY=0;
+        float vx=(p.x-x)/Step,vy=(p.y-y)/Step;
+        if (mp_game::enforceBounds(p.x,p.y,p.z,vx,vy,vertical))
+            pc_walk_launch(vx,vy,vertical);
     }
 	p.speed=hypotf(p.x-x,p.y-y)/Step;
     move.travelOffset=(gunMove || move.roll || move.rollout || launched) && p.speed>.01f ? remainderf(atan2f(x-p.x,p.y-y)-p.heading,6.2831853f) : 0;
@@ -935,7 +935,9 @@ extern "C" void pc_walk_move(pc_world_view* view,const pc_actions* input,float t
 	if (outside(p.x,p.y,p.z)) recover();
     const auto& rules=pc_scm::rules();
     if (mp_playing() || !rules.skipPlayerCollisionLoad) col::update(p.x,p.y,p.z);
-    if (!mp_playing() && rules.playerFrozen) {
+    // CPed::SetControllable combines 01B4 with FREEZE_CHAR_POSITION (04D7).
+    if (mp_playing() ? mp_game::frozen() : rules.playerFrozen) {
+        move.launchX=move.launchY=0;
         accumulator=vertical=p.speed=0;
         jump=false;
         pc_actor_tick(PC_IDLE,dt);

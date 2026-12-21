@@ -80,6 +80,52 @@ and **Verified** requires matching behaviour in the tested scenarios.
   - Linux open.mp checks passed for skin-specific and player gaits, rotating platform contact and spectator modes.
   - **Partial** remains for timing and motion. We normalize SLERP to 30 Hz, ease stationary-axis errors over the packet interval and retain adaptive timing for running and packet loss. The reference adjusts GTA physics velocity directly.
 
+- [x] **12. Outgoing movement and aim timing** — Compared RPC 139 and packets 200, 203, 207 and 211 with `CLocalPlayer::Process`, `NeedsToSendOnfootData`, `NeedsToSendIncarData`, `HasDataChanged` and `CGame::CountUsedPlayerSlots` in the 0.3.DL reference.
+  - Both movement rates count streamed peers independently of their server IDs. LAN uses 15 ms. On-foot and driver control changes send immediately. Passengers retain the vehicle interval. The reference maps wire lag mode 0 to internal mode 2 for aim timing.
+  - **Partial** covers intentional differences. The reference defines the driver input comparison but its main loop only checks the timer. We also keep independent movement and aim refresh clocks, preserve fire repeats and use the shared streamed peer pool instead of GTA ped allocations.
+  - Linux regression tests cover low and high server IDs, deferred peers, input changes, idle refreshes, passengers and all three lag modes. Two Linux clients on local open.mp verified gait transitions and agreed on 992 HP and one burst tyre in lag modes 0, 1 and 2. Other platforms were build-tested only.
+  - Native packet scheduling does not implement the raw SAMPFUNCS commands `0BC0` through `0BC3`. Their status in [TODO_OPCODES.md](TODO_OPCODES.md) remains unverified.
+
+- [x] **13. World boundaries** — Compared RPC 17 with `CLocalPlayer::ProcessWorldBoundaries`, `ProcessVehicleWorldBoundaries` and `CEntity::EnforceWorldBoundries`. Existing packets 207 and 200 report the resulting motion. RPCs 65, 118 and 156 retain their interior handling.
+  - Moving across an exterior edge reverses the normal velocity to 10 m/s inward and sets 5 m/s upward. The local player switches to fists through the existing `01B9` host and uses the same launch path as `083C`. No new SCM coverage. The warning uses GameText style 5 for one second.
+  - Linux open.mp tests passed with `mp_streaming.py --physics` and `--interiors`. They cover the four edges, stationary correction, retained ammunition, warning expiry, driver rebound and interior transitions. Other targets were build-tested only.
+  - **Partial** reflects two differences. The local solver clamps positions to the area before applying the impulse, including stationary teleports. It handles simultaneous X and Y crossings together while the reference checks X first.
+
+- [x] **14. Vehicle entry and seat ownership** — Compared `CLocalPlayer::ProcessPassengerEntry` and `CRemotePlayer::EnterVehicle`, `ExitVehicle` and `ChangeState` with RPCs 26 and 154 and packets 200, 207 and 211.
+  - Passenger input checks an eight-metre radius, routes to the passenger door and puts away weapon 46 via the existing `01B9` gear path. The vehicle tasks share the hosts used by `05CA`, `05CB` and `05CD`. Server placement and removal (70/71) remain separate. No new SCM coverage.
+  - Linux packet tests passed with standard and low-end pools, including deferred reservations and reordered seat updates. Two-client open.mp tests passed for seat contention, takeover, resistance and manual motorcycle boarding with jitter and packet loss. All eight targets built. Runtime tests were Linux-only.
+  - **Partial** — We select the nearest reachable vehicle with a free seat. The reference requests the nearest vehicle and leaves access to the game. A successful takeover shows the same one-second style 5 message. Our owner validates the pullout and plays the fall instead of warping the driver upward on a remote state change.
+
+- [x] **15. Server placement, exit, teleports and control** — Compared `CPed::PutIntoVehicle`, `ExitVehicle`, `SetControllable` and the position and velocity handlers in `scriptrpc.cpp`. The related SCM commands are `036A`, `0430`, `05CD`, `01B4`, `04D7`, `02CE`, `083C` and `07DB`. No new VM handlers.
+  - RPC 70 supersedes pending removal and position changes. RPC 71 keeps the seat until the exit task releases the player. Teleports clear surfing and old velocity requests. Freezing stops on-foot motion and queued input without freezing the vehicle.
+  - Linux packet tests passed with both pool sizes. Local open.mp fixtures covered physics, interiors, seat contention, carjacking and motorcycles. All eight targets built. Runtime tests were Linux-only.
+  - **Partial** — The local collision solver chooses the exit and falls back to the roof if both doors are blocked. Vehicle velocity stays driver-owned. The client bounds velocity components and ignores player impulses while frozen. The reference uses GTA's physics and native task timing.
+
+- [x] **16. Weapons, ammo and aiming** — Compared `CLocalPlayer::UpdateWeapons`, `CLocalPlayer::Process`, `CPed::GiveWeapon` and the weapon RPC handlers. Existing SCM paths include `048F`, `0555`, `01B2`, `017B` and `01B9`. No new VM handlers.
+  - Weapon grants select melee weapons too. Packet 204 sends slot changes and independent manual aim targets. Packet 205 repeats the current balance and drunk level after more than one second.
+  - Linux packet tests passed with both pool sizes. Two-client open.mp tests confirmed that looking alone leaves the weapon target empty, then checked actor, player and cleared targets with camera reporting disabled. Vehicle hits passed in lag modes 0, 1 and 2. All eight targets built. Runtime tests were Linux-only.
+  - **Partial** — Target selection uses our collision and aim ray. The local open.mp player camera getter reads the weapon target. RPC 168 still carries the camera player separately.
+
+- [x] **17. Death, respawn and class selection** — Compared `CLocalPlayer::Process`, `PrepareForClassSelection`, `ToggleSpectating`, `WastedNotification` and `ScrWorldPlayerDeath`. Related SCM commands are `0118`, `0223`, `0226` and `035F`. No new VM handlers.
+  - After death the client reuses its approved class via RPC 52. F4, jump while dead or RPC 74 routes the next life through class selection. RPC 129 can deny a request or force a spawn. Spectator mode waits for the server and packet 212 carries actual input.
+  - Linux open.mp tests cover six deaths, seven spawns, a denied request, changed spawn data and two-client spectating. Gun Game credited three pistol kills and advanced the shooter to weapon 23.
+  - **Partial** — The local animation cursor and ground contact stand in for GTA ped states 54 and 55. A 2500 ms fallback limits the wait before the three-second hold. Death notices use text for weapon IDs. Live tests ran on Linux only.
+
+- [x] **18. Checkpoints, map icons and pickups** — Compared `CGame::ProcessCheckpoints`, `CreateRacingCheckpoint`, `CNetGame::CreateMapIcon` and `CPickupPool::SendNotification`. Reviewed SCM `00FE`, `0213`, `032B`, `06D5`, `06D6`, `07F3` and `0996`.
+  - Normal and race gates coexist. Race types 0–8 use separate visuals and the direction uses all three coordinates. Map icon slots support replacement and removal. Ordinary pickup notifications have a 15-update cooldown. Scripted type 1 stays visible and repeats after three seconds. Type 14 requires a vehicle.
+  - Linux open.mp tests covered all race types, icon removal, four server rewards and contact without a reward. Offline tests exercised all 32 script handles and rejected stale deletion. Packet tests passed with both pool sizes.
+  - **Partial** — Procedural geometry and time-based ring motion approximate the original assets and physics. Pickup detection uses swept proximity and server ownership. Special offline pickup behaviours remain incomplete.
+
+- [x] **19. Player radar and nameplates** — Compared `CNetGame::Packet_MarkersSync`, `CRemotePlayer::SetMarkerPosition`, `SetMarkerState`, `Process`, `ScrSetPlayerTeam` and `ScrSetPlayerColor`. Reviewed RPCs 69, 72, 80, 137–139 and packet 208. SCM 0187, 0164 and 0165 already handle script blips. Network markers keep separate ownership.
+  - Global radar uses the live peer position when streamed and the latest signed marker coordinates otherwise. Omitted IDs keep their state. Hidden markers and zero alpha override the position. Disconnect clears pending and active driver references.
+  - Two Linux clients on open.mp verified independent tag and marker controls, team colour, a pause in movement updates and recovery. The AFK label indicates missing movement sync, which can also occur during network loss.
+  - **Partial** — Text replaces the original pause icon. Nameplate layout, overlap suppression and map collision visibility depend on the local renderer. The vehicle status timer uses the shared speed estimate.
+
+- [x] **20. Vehicle damage and wrecks** — Compared `CLocalPlayer::ProcessVehicleDamage`, `CVehiclePool::Process`, `SendDestroyNotification` and open.mp `Vehicle::repair`. Reviewed RPCs 106, 136, 147, 164 and 165 and sync packets 200 and 209.
+  - The driver captures the initial damage state and sends changes once. Full health followed by an empty damage mask repairs the car across frame boundaries. A former driver can report a wreck after exiting. Passengers and uninvolved observers cannot. Wrecks expire after 15 seconds unless repaired or replaced.
+  - Linux transport tests cover damage changes, repair, ID reuse and expiry. The open.mp visibility fixture checks an observer explosion, repair, entry, exit and a second fire with one server callback. The offline test covers SCM 0119, 0185, 020B, 0224 and 0227.
+  - **Partial** — The active driver can report destruction before leaving the seat. Vehicle submersion uses the local collision and water model. Damage visuals depend on the available models.
+
 ### Verification
 
 - [x] Add a **Client parity** column to both inventories and update `tools/multiplayer/check_samp.py` to validate `Pending`, `Partial` and `Verified` independently of dispatch status.
@@ -93,33 +139,33 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | ID | Name | RX | TX | Status | Client parity | Notes |
 |---:|---|---|---|---|---|---|
 | 11 | SetPlayerName | Yes | - | Handled | Pending |  |
-| 12 | SetPlayerPosition | Yes | - | Handled | Pending |  |
-| 13 | SetPlayerPositionFindZ | Yes | - | Handled | Pending | SCM 02CE on the destination column, including high and underground objects. Falls back to supplied Z on a miss. |
-| 14 | SetPlayerHealth | Yes | - | Handled | Pending |  |
-| 15 | TogglePlayerControllable | Yes | - | Handled | Pending |  |
+| 12 | SetPlayerPosition | Yes | - | Handled | Partial | Clear vehicle, support and pending motion before placement. |
+| 13 | SetPlayerPositionFindZ | Yes | - | Handled | Partial | SCM 02CE on the destination column, including high and underground objects. Falls back to supplied Z on a miss. |
+| 14 | SetPlayerHealth | Yes | - | Handled | Partial | Server lethal correction |
+| 15 | TogglePlayerControllable | Yes | - | Handled | Partial | Control lock with on-foot freeze and input reset. |
 | 16 | PlayerPlaySound | Yes | - | Handled | Pending | Ambient tracks and reset, helicopter controls, one replaceable mission voice and SCM 018C effects. Requires matching local samples and DSST tracks.
-| 17 | SetWorldBounds | Yes | - | Handled | Pending | Exterior player movement only. Streamed objects retain independent coordinates. |
+| 17 | SetWorldBounds | Yes | - | Handled | Partial | Exterior walker and driver rebound, warning and on-foot disarm. See package 13 for corner and warp handling. |
 | 18 | GivePlayerMoney | Yes | - | Handled | Pending |  |
 | 19 | SetPlayerFacingAngle | Yes | - | Handled | Pending |  |
 | 20 | ResetPlayerMoney | Yes | - | Handled | Pending |  |
-| 21 | ResetPlayerWeapons | Yes | - | Handled | Pending |  |
-| 22 | GivePlayerWeapon | Yes | - | Handled | Pending |  |
+| 21 | ResetPlayerWeapons | Yes | - | Handled | Verified | Slot removal |
+| 22 | GivePlayerWeapon | Yes | - | Handled | Verified | Pistol and knife grants |
 | 23 | OnPlayerClickPlayer | - | Yes | Handled | Pending |  |
 | 24 | SetVehicleParams | Yes | - | Handled | Pending | Four independent windows and six handling-based hinges shared with SCM 095E. |
 | 25 | PlayerConnect | - | Yes | Handled | Pending |  |
-| 26 | OnPlayerEnterVehicle / EnterVehicle | Yes | Yes | Handled | Pending |  |
+| 26 | OnPlayerEnterVehicle / EnterVehicle | Yes | Yes | Handled | Partial | Passenger approach and ordered door reservations. See package 14. |
 | 27 | PlayerBeginObjectSelect / OnPlayerSelectObject | Yes | Yes | Handled | Pending |  |
 | 28 | PlayerCancelObjectEdit | Yes | - | Handled | Pending |  |
 | 29 | SetPlayerTime | Yes | - | Handled | Pending |  |
 | 30 | TogglePlayerClock | Yes | - | Handled | Pending |  |
 | 32 | PlayerStreamIn | Yes | - | Handled | Partial | 200 peers with distance and spectate priority. Active avatars remain platform-limited. |
 | 33 | SetPlayerShopName | Yes | - | Handled | Pending | Restaurant and Ammu-Nation menus. No animated clerks or counter triggers. |
-| 34 | SetPlayerSkillLevel | Yes | - | Handled | Pending |  |
+| 34 | SetPlayerSkillLevel | Yes | - | Handled | Partial | Skill tiers and shared skills |
 | 35 | SetPlayerDrunkLevel | Yes | - | Handled | Pending |  |
 | 36 | PlayerShowTextLabel | Yes | - | Handled | Pending | 1024 global and 1024 player-specific IDs. Replacements preserve the old label on decode or allocation failure. |
-| 37 | DisableCheckpoint | Yes | - | Handled | Pending |  |
-| 38 | SetRaceCheckpoint | Yes | - | Handled | Pending |  |
-| 39 | DisableRaceCheckpoint | Yes | - | Handled | Pending |  |
+| 37 | DisableCheckpoint | Yes | - | Handled | Verified | Independent removal |
+| 38 | SetRaceCheckpoint | Yes | - | Handled | Partial | Types 0–8 with full XYZ direction and procedural visuals |
+| 39 | DisableRaceCheckpoint | Yes | - | Handled | Verified | Independent removal |
 | 40 | PlayerClose | Yes | - | Handled | Pending | Keep transport and roster until the next PlayerInit. |
 | 41 | PlayAudioStreamForPlayer | Yes | - | Handled | Pending | HTTP(S) MP3, Vorbis, PCM WAV, optional ADTS AAC, redirects, M3U/PLS and unencrypted packed audio or MPEG-TS HLS. Origin consent, retries, volume and spatial attenuation. |
 | 42 | StopAudioStreamForPlayer | Yes | - | Handled | Pending |  |
@@ -130,34 +176,34 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 47 | DestroyObject | Yes | - | Handled | Partial | Release camera and rider references, remove collision and sample any promoted replacement. |
 | 48 | SetPlayerVirtualWorld | Yes | - | Handled | Partial | 0.3.DL world selection for downloads and local cash drops. Reset spatial history on change. |
 | 50 | PlayerRequestCommandMessage / PlayerCommandMessage | Yes | Yes | Handled | Pending | Chat and SCM 0AF9 share a bounded command queue. Incoming commands display as text only. |
-| 52 | PlayerSpawn | - | Yes | Handled | Pending | Acknowledge once when spectator release and forced spawn arrive together. |
-| 53 | OnPlayerDeath | - | Yes | Handled | Pending |  |
+| 52 | PlayerSpawn | - | Yes | Handled | Verified | Acknowledge once when spectator release and forced spawn arrive together. |
+| 53 | OnPlayerDeath | - | Yes | Handled | Verified | Player kills and environmental deaths |
 | 54 | NPCConnect | - | Missing | Separate | Pending | Bot handshake, outside the player client. |
-| 55 | SendDeathMessage | Yes | - | Handled | Pending |  |
-| 56 | SetPlayerMapIcon | Yes | - | Handled | Pending |  |
+| 55 | SendDeathMessage | Yes | - | Handled | Partial | Text notices and cause history |
+| 56 | SetPlayerMapIcon | Yes | - | Handled | Partial | Four styles, local sprite availability |
 | 57 | RemoveVehicleComponent | Yes | - | Handled | Pending |  |
 | 58 | PlayerHideTextLabel | Yes | - | Handled | Pending | Frees the label string and retires its slot. Duplicate hides are harmless. |
 | 59 | SetPlayerChatBubble | Yes | - | Handled | Pending |  |
 | 60 | SendGameTimeUpdate | Yes | - | Handled | Pending | Server tick offset for shared visual phases. |
 | 61 | ShowDialog | Yes | - | Handled | Partial | Scrolling text, four-column lists and editable input. Font metrics differ. |
 | 62 | OnPlayerDialogResponse | - | Yes | Handled | Partial | Zero-based rows and first-cell colour stripping. Cancelled input stays local. |
-| 63 | PlayerDestroyPickup | Yes | - | Handled | Pending | Delete the matching ID and cancel unsent pickup contact. |
+| 63 | PlayerDestroyPickup | Yes | - | Handled | Verified | Delete the matching ID and cancel unsent pickup contact. |
 | 65 | LinkVehicleToInterior | Yes | - | Handled | Pending | Keep streamed state while filtering rendering, collision and shots by interior. |
-| 66 | SetPlayerArmour | Yes | - | Handled | Pending |  |
-| 67 | SetPlayerArmedWeapon | Yes | - | Handled | Pending |  |
-| 68 | SetSpawnInfo | Yes | - | Handled | Pending | Future spawn team, skin, transform and weapons survive a denied class. |
-| 69 | SetPlayerTeam | Yes | - | Handled | Pending |  |
-| 70 | PutPlayerInVehicle | Yes | - | Handled | Pending |  |
-| 71 | RemovePlayerFromVehicle | Yes | - | Handled | Pending |  |
-| 72 | SetPlayerColor | Yes | - | Handled | Pending |  |
+| 66 | SetPlayerArmour | Yes | - | Handled | Partial | Armour on vehicle entry and respawn |
+| 67 | SetPlayerArmedWeapon | Yes | - | Handled | Verified | Inventory selection |
+| 68 | SetSpawnInfo | Yes | - | Handled | Verified | Future spawn team, skin, transform and weapons survive a denied class. |
+| 69 | SetPlayerTeam | Yes | - | Handled | Verified | Team changes apply to local and streamed players independently of colour. |
+| 70 | PutPlayerInVehicle | Yes | - | Handled | Partial | Immediate placement, seat validation, parachute holster and exit cancellation. |
+| 71 | RemovePlayerFromVehicle | Yes | - | Handled | Partial | 05CD exit task with passenger train exemptions and blocked-door fallback. |
+| 72 | SetPlayerColor | Yes | - | Handled | Verified | Per-player RGB and radar alpha, including transparent markers. |
 | 73 | SendGameText | Yes | - | Handled | Pending |  |
-| 74 | ForcePlayerClassSelection | Yes | - | Handled | Pending |  |
+| 74 | ForcePlayerClassSelection | Yes | - | Handled | Verified | Class selection on death and spectator release |
 | 75 | AttachObjectToPlayer | Yes | - | Handled | Pending |  |
 | 76 | PlayerInitMenu | Yes | - | Handled | Pending | Fixed-width labels, one or two columns and 12 row flags. |
 | 77 | PlayerShowMenu | Yes | - | Handled | Pending | Reuses cached definitions and selects the first enabled row. |
 | 78 | PlayerHideMenu | Yes | - | Handled | Pending | Closes the matching menu without a player exit event. |
 | 79 | CreateExplosion | Yes | - | Handled | Pending |  |
-| 80 | ShowPlayerNameTagForPlayer | Yes | - | Handled | Pending |  |
+| 80 | ShowPlayerNameTagForPlayer | Yes | - | Handled | Verified | Independent name and health bar visibility without hiding radar or chat. |
 | 81 | AttachCameraToObject | Yes | - | Handled | Partial | Promotes queued camera targets and parents. Samples the shared object pose. |
 | 82 | InterpolateCamera | Yes | - | Handled | Partial | Independent eased eye and target tracks, with nonpositive durations ignored. |
 | 83 | PlayerBeginTextDrawSelect / OnPlayerSelectTextDraw | Yes | Yes | Handled | Partial | Highest selectable ID wins on mouse release. Only the active target is highlighted. |
@@ -167,11 +213,11 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 87 | ClearPlayerTasks | Yes | - | Handled | Partial | Clear clip flags and gait. Reject stale movement after cancellation. |
 | 88 | SetPlayerSpecialAction | Yes | - | Handled | Partial | SCM 0AFD and 0B62. Hand offsets, wrist-aligned cuffs, gait overlays, transitions and loop-only action 68 particles. Requires local models.
 | 89 | SetPlayerFightingStyle | Yes | - | Handled | Pending |  |
-| 90 | SetPlayerVelocity | Yes | - | Handled | Pending |  |
-| 91 | SetVehicleVelocity | Yes | - | Handled | Pending |  |
+| 90 | SetPlayerVelocity | Yes | - | Handled | Partial | On-foot launch at 50 Hz scale, discarded on freeze or teleport. |
+| 91 | SetVehicleVelocity | Yes | - | Handled | Partial | Driver-only linear and world angular velocity, discarded on seat replacement. |
 | 93 | SendClientMessage | Yes | - | Handled | Partial | Inline RGB changes survive wrapping. Line breaks depend on the viewport. |
 | 94 | SetPlayerWorldTime | Yes | - | Handled | Pending |  |
-| 95 | PlayerCreatePickup | Yes | - | Handled | Pending | 4096 paged slots including legacy drops. Render up to 128 nearby items within 90 m. |
+| 95 | PlayerCreatePickup | Yes | - | Handled | Partial | 4096 paged slots including legacy drops. Render up to 128 nearby items within 90 m. |
 | 96 | SCMEvent | Yes | Yes | Handled | Pending | SCM 0AFC triggers shop entry and exit. Passengers follow the driver. SCM 06ED, 0229 and 06E7 sync tuning changes. |
 | 97 | DestroyWeaponPickup | Yes | - | Handled | Pending | Legacy one-byte owner. Regular server pickups use RPC 63. |
 | 98 | SetVehicleTyreStatus | Yes | - | Handled | Pending |  |
@@ -181,8 +227,8 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 103 | ClientCheck | Yes | Yes | Partial | Pending | Type 2 samples native player or occupied vehicle physics and SCM proofs. Unrepresented solver bits stay clear. Type 72 reports uptime. Checksums for Windows process memory (5, 69) and runtime model or collision structures (70, 71) remain unsupported. |
 | 104 | EnableStuntBonusForPlayer | Yes | - | Handled | Pending |  |
 | 105 | PlayerTextDrawSetString | Yes | - | Handled | Partial | Updates retain selection and layout settings. Font metrics differ. |
-| 106 | SetVehicleDamageStatus | Yes | Yes | Handled | Pending | Live bumper and hinge removal emits debris once. Initial snapshots only set damage. Rear doors have no damage byte. |
-| 107 | SetCheckpoint | Yes | - | Handled | Pending |  |
+| 106 | SetVehicleDamageStatus | Yes | Yes | Handled | Partial | Initial driver baseline and deduplicated updates. Live bumper and hinge removal emits debris once. Initial snapshots only set damage. Rear doors have no damage byte. |
+| 107 | SetCheckpoint | Yes | - | Handled | Partial | Independent tube and radar marker |
 | 108 | ShowGangZone | Yes | - | Handled | Pending | 1024 paged radar zones with slot reuse, colour updates and server-timed flashing. |
 | 111 | ToggleWidescreen | Yes | - | Handled | Pending |  |
 | 112 | PlayCrimeReport | Yes | - | Handled | Pending | Scanner voice queue uses GENRL and SCRIPT. Unknown phrases are skipped. |
@@ -199,28 +245,28 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 124 | TogglePlayerSpectating | Yes | - | Handled | Partial | Resets the watched target on enable. Coalesces release with a forced spawn in the same update. |
 | 126 | PlayerSpectatePlayer | Yes | - | Handled | Partial | Prioritize watched players and their vehicles. Hold the last view during stream gaps. |
 | 127 | PlayerSpectateVehicle | Yes | - | Handled | Partial | Normal, side and fixed cameras use the current network vehicle identity. |
-| 128 | PlayerRequestClass / PlayerRequestClassResponse | Yes | Yes | Handled | Pending | Denial keeps the session alive for login, retry or another class. Invalid skins fall back to model 0. Preview requires local models. |
-| 129 | PlayerRequestSpawn / PlayerRequestSpawnResponse / ImmediatelySpawnPlayer | Yes | Yes | Handled | Pending | Approval and denial require a pending request. Decision 2 supports server-forced spawn. |
+| 128 | PlayerRequestClass / PlayerRequestClassResponse | Yes | Yes | Handled | Partial | Denial keeps the session alive for login, retry or another class. Invalid skins fall back to model 0. Preview requires local models. |
+| 129 | PlayerRequestSpawn / PlayerRequestSpawnResponse / ImmediatelySpawnPlayer | Yes | Yes | Handled | Verified | Approval and denial require a pending request. Decision 2 supports server-forced spawn. |
 | 130 | ConnectionRejected | Yes | - | Handled | Pending |  |
-| 131 | OnPlayerPickUpPickup | - | Yes | Handled | Pending | Sweep plausible motion segments and defer contact when the reliable window is full. |
+| 131 | OnPlayerPickUpPickup | - | Yes | Handled | Partial | Sweep plausible motion segments and defer contact when the reliable window is full. |
 | 132 | OnPlayerSelectedMenuRow | - | Yes | Handled | Pending | Zero-based first-column row index. |
 | 133 | SetPlayerWantedLevel | Yes | - | Handled | Pending |  |
 | 134 | PlayerShowTextDraw | Yes | - | Handled | Partial | Draw in ascending ID order. All text styles, replacement spacing, hit areas and model camera presets. Mesh bounds provide fallback framing when COL data is absent.
 | 135 | PlayerHideTextDraw | Yes | - | Handled | Partial | Removal releases the slot and moves keyboard focus to another selectable label. |
-| 136 | VehicleDeath | - | Yes | Handled | Pending |  |
-| 137 | PlayerJoin | Yes | - | Handled | Pending |  |
-| 138 | PlayerQuit | Yes | - | Handled | Partial |  |
-| 139 | PlayerInit | Yes | - | Handled | Pending | LAN 15 ms, streamed player rate adjustment, death money, vehicle preload hints and mode flags. The stock send rate does not apply the multiplier.
+| 136 | VehicleDeath | - | Yes | Handled | Partial | Current or last driver only. One report per destruction. See package 20. |
+| 137 | PlayerJoin | Yes | - | Handled | Verified | Reset colour, marker and tag state when a roster ID returns. |
+| 138 | PlayerQuit | Yes | - | Handled | Partial | Release driver, damage, marker, tag and roster state. See package 19. |
+| 139 | PlayerInit | Yes | - | Handled | Partial | LAN 15 ms, streamed player rate adjustment, death money, vehicle preload hints and mode flags. The stock send rate does not apply the multiplier.
 | 140 | OnPlayerExitedMenu | - | Yes | Handled | Pending | Empty payload on user cancellation. |
-| 144 | RemovePlayerMapIcon | Yes | - | Handled | Pending |  |
-| 145 | SetPlayerAmmo | Yes | - | Handled | Pending |  |
+| 144 | RemovePlayerMapIcon | Yes | - | Handled | Verified | Removal by slot |
+| 145 | SetPlayerAmmo | Yes | - | Handled | Verified | 16-bit ammo update |
 | 146 | SetPlayerGravity | Yes | - | Handled | Pending |  |
-| 147 | SetVehicleHealth | Yes | - | Handled | Pending |  |
+| 147 | SetVehicleHealth | Yes | - | Handled | Partial | Integer HP. Positive health cancels wreck expiry. Repairs can span separate frames. |
 | 148 | AttachTrailer | Yes | - | Handled | Partial | Active and deferred tractors share hitch state. |
 | 149 | DetachTrailer | Yes | - | Handled | Partial | Active and deferred tractors share hitch state. |
 | 152 | SetPlayerWeather | Yes | - | Handled | Pending |  |
 | 153 | SetPlayerSkin | Yes | - | Handled | Partial | Validated stock skin IDs for local, active and queued players. Extra skins require local SA:MP assets. |
-| 154 | OnPlayerExitVehicle / ExitVehicle | Yes | Yes | Handled | Pending | Manual road vehicle bailouts send one exit and sync the rollout on foot. |
+| 154 | OnPlayerExitVehicle / ExitVehicle | Yes | Yes | Handled | Partial | Delayed exits preserve newer approaches. Manual road vehicle bailouts send one exit and sync the rollout on foot. |
 | 155 | SendPlayerScoresAndPings / OnPlayerRequestScoresAndPings | Yes | Yes | Handled | Pending |  |
 | 156 | SetPlayerInterior | Yes | - | Handled | Pending | Update the active area and reset spatial history on change. |
 | 157 | SetPlayerCameraPosition | Yes | - | Handled | Partial | Explicit eye position cancels its motion track and follow target. |
@@ -231,11 +277,11 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 162 | SetPlayerCameraBehindPlayer | Yes | - | Handled | Partial | Clear object attachment, tracked target and both interpolation channels. |
 | 163 | PlayerStreamOut | Yes | - | Handled | Partial |  |
 | 164 | StreamInVehicle | Yes | - | Handled | Partial | Initial interior, 700 vehicles with proximity swaps, protected seats and immediate RPC 70 promotion. Active physics slots remain platform-limited. |
-| 165 | StreamOutVehicle | Yes | - | Handled | Partial |  |
-| 166 | PlayerDeath | Yes | - | Handled | Pending |  |
+| 165 | StreamOutVehicle | Yes | - | Handled | Partial | Wreck expiry and stream-out share seat, trailer, support and driver cleanup. |
+| 166 | PlayerDeath | Yes | - | Handled | Partial | Clears vehicle, attack and movement state |
 | 167 | DisableRemoteVehicleCollisions | Yes | - | Handled | Pending |  |
-| 168 | OnPlayerCameraTarget | - | Yes | Handled | Pending |  |
-| 170 | SetPlayerCameraTargeting | Yes | - | Handled | Pending |  |
+| 168 | OnPlayerCameraTarget | - | Yes | Handled | Partial | Independent camera IDs |
+| 170 | SetPlayerCameraTargeting | Yes | - | Handled | Verified | Camera reporting toggle |
 | 171 | ShowActorForPlayer | Yes | - | Handled | Pending | Stock 50 streamed actors, validated skins and reusable slots. Rendering needs the local skin assets. |
 | 172 | HideActorForPlayer | Yes | - | Handled | Pending |  |
 | 173 | ApplyActorAnimationForPlayer | Yes | - | Handled | Pending | All 1812 indexed clips passed the Linux loader test. FishingIdle requires SAMP/SAMP.img. |
@@ -260,12 +306,12 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 200 | PlayerVehicleSync | Yes | Yes | Handled | Partial | Driver input, distinct brake and handbrake bits, axle steering, three-axis prediction, bounded catch-up after aligned driver gaps, landing gear and shared thrust/train word. Physics and aircraft visuals remain engine-specific. |
 | 201 | PlayerRconCommand | - | Yes | Handled | Pending | /rcon sends packet 201 with a 32-bit byte count. Server replies arrive as messages. |
 | 203 | PlayerAimSync | Yes | Yes | Handled | Partial | Ordered camera vectors, vertical aim, camera metadata and weapon state including remote reloads. Ignore late pre-shot aim. |
-| 204 | PlayerWeaponsUpdate | - | Yes | Handled | Pending |  |
-| 205 | PlayerStatsSync | - | Yes | Handled | Pending |  |
+| 204 | PlayerWeaponsUpdate | - | Yes | Handled | Partial | Manual aim and slot deltas |
+| 205 | PlayerStatsSync | - | Yes | Handled | Verified | Periodic balance and drunk level |
 | 206 | PlayerBulletSync | Yes | Yes | Handled | Partial | Lag modes 0–2, rendered player, vehicle and seat frames, articulated hit zones. Match recent seated poses and mode-2 wheel offsets over 400 ms, interpolating continuous samples up to 75 ms apart. Late shots preserve newer weapon selections. Check loaded map geometry and replay moving vehicle and solid prop cover within 25 ms of a matched target pose. Ambiguous timing uses stable cover because the packet lacks a shot timestamp. Stale skeletons use fallback zones. |
 | 207 | PlayerFootSync | Yes | Yes | Handled | Partial | Support-local rider offsets, per-axis correction, time-based quaternion SLERP, planar gait speed, control-based movement when clips are absent and queued animation filtering. Adaptive packet-loss recovery differs from native physics. |
-| 208 | PlayerMarkersSync | Yes | - | Handled | Pending |  |
+| 208 | PlayerMarkersSync | Yes | - | Handled | Verified | Validate all entries first. Update listed roster IDs only and prefer live positions when streamed. |
 | 209 | PlayerUnoccupiedSync | Yes | Yes | Handled | Partial | World angular velocity, right/forward basis, source checks, bounded extrapolation and final stop. |
 | 210 | PlayerTrailerSync | Yes | Yes | Handled | Partial | Cab ownership, full trailer motion and SCM hitch fallback after 350 ms without a sample. |
-| 211 | PlayerPassengerSync | Yes | Yes | Handled | Partial | Seat anchor, live vehicle transform, cuffed and drive-by flags. Model visibility still applies. |
+| 211 | PlayerPassengerSync | Yes | Yes | Handled | Partial | Seat anchor, live vehicle transform, cuffed and drive-by flags. Newer seat claims displace stale remote occupants. Model visibility still applies. |
 | 212 | PlayerSpectatorSync | - | Yes | Handled | Partial | Signed axes, button edges and camera position. Local sync interval is 50 ms. |

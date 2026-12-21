@@ -1,6 +1,7 @@
 #include <open.mp>
 #if !defined VISIBILITY_MENU
-const TestRows = 9;
+const TestRows = 10;
+new gateType[MAX_PLAYERS];
 new TestActions[][][] = {
     {"3D pickups", "/models"},
     {"Contact test", "/contact"},
@@ -10,6 +11,7 @@ new TestActions[][][] = {
     {"Reset HUD", "/resethud"},
     {"Scoreboard", "/scoretest"},
     {"Pool stress", "/poolstress"},
+    {"Next checkpoint", "/gate"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -51,9 +53,26 @@ public OnPlayerConnect(playerid) {
 #if !defined VISIBILITY_MENU
 public OnPlayerSpawn(playerid) {
     ClearItems(playerid);
+    gateType[playerid]=0;
     SetPlayerHealth(playerid,50.0);
     SetPlayerArmour(playerid,0.0);
     TestMenuHint(playerid);
+    return 1;
+}
+public OnPlayerEnterCheckpoint(playerid) {
+    printf("GATE normal enter %d",playerid);
+    return 1;
+}
+public OnPlayerLeaveCheckpoint(playerid) {
+    printf("GATE normal leave %d",playerid);
+    return 1;
+}
+public OnPlayerEnterRaceCheckpoint(playerid) {
+    printf("GATE race enter %d",playerid);
+    return 1;
+}
+public OnPlayerLeaveRaceCheckpoint(playerid) {
+    printf("GATE race leave %d",playerid);
     return 1;
 }
 public OnPlayerClickTextDraw(playerid,Text:clickedid) {
@@ -67,6 +86,17 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
 stock PickupCommand(playerid, const cmdtext[]) {
     new Float:x,Float:y,Float:z;
     GetPlayerPos(playerid,x,y,z);
+    #if !defined VISIBILITY_MENU
+        if (!strcmp(cmdtext,"/gate")) {
+            new kind=gateType[playerid];
+            gateType[playerid]=(kind+1)%9;
+            SetPlayerCheckpoint(playerid,x-4.0,y+8.0,z,1.5);
+            SetPlayerRaceCheckpoint(playerid,CP_TYPE:kind,x+2.0,y+8.0,z+(kind>=3 ? 2.0 : 0.0),
+                x+2.0,y+16.0,z+8.0,2.0);
+            SetPlayerMapIcon(playerid,99,x+6.0,y+8.0,z,0,0x62E5C4FF,MAPICON_GLOBAL_CHECKPOINT);
+            return 1;
+        }
+    #endif
     if (!strcmp(cmdtext,"/scoretest")) {
         if (TestActive(playerid)) TestClose(playerid);
         SetPlayerScore(playerid,-42);
@@ -123,12 +153,16 @@ stock PickupCommand(playerid, const cmdtext[]) {
     if (!strcmp(cmdtext,"/contact")) {
         ClearItems(playerid);
         contactOnly[playerid]=true;
-        items[playerid][0]=CreatePlayerPickup(playerid,1212,2,x,y,z);
+        items[playerid][0]=CreatePlayerPickup(playerid,1212,1,x,y,z);
         return 1;
     }
     if (!strcmp(cmdtext,"/clear")) {
         #if !defined VISIBILITY_MENU
             if (stressActive[playerid] && TestActive(playerid)) TestClose(playerid);
+            DisablePlayerCheckpoint(playerid);
+            DisablePlayerRaceCheckpoint(playerid);
+            RemovePlayerMapIcon(playerid,99);
+            gateType[playerid]=0;
         #endif
         ClearItems(playerid);
         return 1;

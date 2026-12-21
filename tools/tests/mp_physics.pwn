@@ -1,5 +1,5 @@
 #include <open.mp>
-const TestRows = 8;
+const TestRows = 10;
 new TestActions[][][] = {
     {"Low gravity", "/low"},
     {"Normal gravity", "/normal"},
@@ -14,6 +14,10 @@ new TestActions[][][] = {
     {"Solid cars", "/solid"},
     {"Stunt bonus on", "/bonus"},
     {"Stunt bonus off", "/nobonus"},
+    {"Exit vehicle", "/exitcar"},
+    {"Freeze", "/freeze"},
+    {"Unfreeze", "/unfreeze"},
+    {"Find ground", "/floor"},
     {"Reset", "/reset"},
     {"Close", "/"}
 };
@@ -47,6 +51,10 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         CreateExplosionForPlayer(playerid,x,y+4.0,z,0,6.0);
     }
     else if (!strcmp(cmdtext,"/car",true)) PutPlayerInVehicle(playerid,car,0);
+    else if (!strcmp(cmdtext,"/exitcar",true)) RemovePlayerFromVehicle(playerid);
+    else if (!strcmp(cmdtext,"/freeze",true)) TogglePlayerControllable(playerid,false);
+    else if (!strcmp(cmdtext,"/unfreeze",true)) TogglePlayerControllable(playerid,true);
+    else if (!strcmp(cmdtext,"/floor",true)) SetPlayerPosFindZ(playerid,2495.0,-1663.5,55.0);
     else if (!strcmp(cmdtext,"/boost",true)) SetVehicleVelocity(car,0.45,0.0,0.30);
     else if (!strcmp(cmdtext,"/spin",true)) SetVehicleAngularVelocity(car,0.0,0.0,0.08);
     else if (!strcmp(cmdtext,"/ghost",true)) DisableRemoteVehicleCollisions(playerid,true);

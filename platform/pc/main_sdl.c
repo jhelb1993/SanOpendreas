@@ -304,6 +304,11 @@ int main(int argc, char **argv) {
                     front_keys|=event.button.button==SDL_BUTTON_LEFT ? FRONT_OK : FRONT_BACK;
                 continue;
             }
+            if (stage==READY && mp_playing() && event.type==SDL_KEYDOWN &&
+                event.key.keysym.sym==SDLK_F4 && !(event.key.keysym.mod&KMOD_SHIFT)) {
+                if (!event.key.repeat && !mp_typing() && !mp_modal()) mp_choose_class();
+                continue;
+            }
             if (stage==READY && mp_playing() && !mp_modal() && event.type==SDL_KEYDOWN) {
                 SDL_Keycode key=event.key.keysym.sym;
                 if (key==SDLK_PAGEUP || key==SDLK_PAGEDOWN) {

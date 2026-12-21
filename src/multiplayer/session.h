@@ -1,5 +1,6 @@
 #pragma once
 #include "client.h"
+#include "../game/checkpoint.h"
 #include "coordinates.h"
 #include "download.h"
 #include "scene.h"
@@ -49,6 +50,8 @@ struct Vehicle {
     uint8_t upgrades[17]{};
     int8_t paintjob=-1;
     bool tuningDirty{},remoteBoost{},remoteBrake{},remoteHandbrake{},deathReported{};
+    bool wrecked{},repairPending{};
+    uint32_t wreckSince{};
     float velocity[3]{};
     unsigned trailer{};
     uint32_t thrustOrTrainSpeed{};
@@ -125,6 +128,8 @@ struct Remote {
             return vehicle==car && seat==place && !exiting && now-start<=6000;
         }
     } door;
+    int doorSerial=-1;
+    uint32_t doorTime{};
     int contactWeapon{};
     uint16_t contactAnimation{}; // Preserve the strike across later movement snapshots.
     Spawn release{};
@@ -174,18 +179,28 @@ class Session {
     unsigned edgeCount{}, keyVehicle{}, keySeat{};
     bool sampled{};
     KeySample takeKeys();
+    KeySample sentKeys{};
+    bool controlsChanged() const;
+    // 207 is the largest local movement payload. 200 and 211 share its clock.
+    uint8_t lastMovement[69]{}, lastAim[32]{};
+    uint32_t movementSent{};
+    void publishMovement(const uint8_t* packet,unsigned bytes,bool force);
+    void resetSync();
     Transport &io;
     Deferred<Remote,200-entity_limits::Players> waitingPeers;
     Deferred<Vehicle,700-entity_limits::Vehicles> waitingCars;
     Remote* incomingPeer(unsigned player);
     Vehicle* incomingCar(unsigned number);
+    unsigned lastDriven{},damageVehicle{};
+    void removeVehicle(Vehicle& v);
+    void expireWrecks();
     void swapCar(Vehicle& active,Vehicle& pending);
     Config config;
     uint32_t sync{}, last{}, started{}, ping{}, sent{}, now{};
     uint16_t port{}, number{}, cookie{};
     void spawnPlayer();
     Spawn spawnInfo{};
-    bool awaitingRespawn{}, forceClass{}, wasted{}, releasePending{};
+    bool spawnApproved{}, forceClass{}, wasted{}, releasePending{};
     struct Delivery {
         uint16_t serial{}, index{};
         uint8_t reliability{}, channel{};
@@ -226,11 +241,12 @@ class Session {
     void onRpc(unsigned, const uint8_t *, unsigned,int serial);
     void request();
     scm::Inventory classGear{}, sentGear{};
-    uint32_t aimSent{}, gearSent{}, died{};
-    uint32_t statsTime{},sentMoney{},sentDrunk{};
+    uint32_t aimSent{}, gearSent{}, died{}, downAt{};
+    uint32_t statsTime{};
+    uint16_t targetPlayer=65535,targetActor=65535;
     bool trigger{}, sight{};
     uint8_t repeatWeapon{},releaseAim[32]{};
-    void sendGear();
+    void sendGear(bool targetChanged=false);
     uint32_t releaseTime{};
     struct Reliable {
         uint8_t data[256];
@@ -408,15 +424,15 @@ class Session {
     };
     static constexpr int MaxLabels=2048+256;
     Pages<Label,MaxLabels,96,mem::TAG_HUD> labels;
-    struct Marker {
-        int id=-1,model{},type{};
-        float x{},y{},z{},radius{},nextX{},nextY{},nextZ{};
-    } checkpoints[2];
+    using Marker=scm::Checkpoint;
+    Marker checkpoints[2];
     struct Pickup {
         int id=-1,model{},type{};
         float x{},y{},z{};
         int droppedBy=-1;
         bool inside{},fresh=true,pending{};
+        uint8_t cooldown{};
+        uint32_t lastReport{};
     };
     static constexpr int MaxPickups=4096, VisiblePickups=128;
     SlotPages<Pickup,MaxPickups,128> pickups;
@@ -454,7 +470,9 @@ class Session {
     bool dead() const { return wasted; }
     uint32_t deathAge() const { return wasted ? now-died : 0; }
     bool choosingClass() const { return forceClass; }
-    void changeClassOnDeath() { if (wasted && !awaitingRespawn) forceClass=true; }
+    void changeClassOnDeath() { if (phase==Phase::Playing && !spectating) forceClass=true; }
+    // Renderer reports the end of PEDSTATE_DIE once the body has landed.
+    void deathSettled() { if (wasted && !spectating && deathAge()<downAt) downAt=deathAge(); }
     struct Spectator {
         unsigned rpc{},target{},mode{},revision{};
     } watch;
@@ -497,7 +515,7 @@ class Session {
     void changeInterior(uint8_t area);
     void resetSpatialState();
     bool tuning(unsigned car,unsigned event,unsigned a,unsigned b=0);
-    void reportVehicleDeath(unsigned number);
+    void reportVehicleDeath(unsigned number,bool sunk=false);
     struct Velocity {
         float x{},y{},z{};
         unsigned vehicle{};
@@ -526,6 +544,8 @@ class Session {
     } world;
     void reportDamage(const VehicleDamage& damage);
     unsigned riding{},seat{},boarding{},boardSeat{};
+    bool serverPlacement{},exitRequested{};
+    void clearSeat();
     Vehicle* vehicle(unsigned number);
     bool hitch(unsigned cab,unsigned trailer);
     bool driven(unsigned number) const;
@@ -559,7 +579,7 @@ class Session {
         bool known{},npc{},hiddenTag{};
         uint8_t alpha=255;
         int16_t x{},y{},z{};
-        bool marked{};
+        bool marked{},markerKnown{};
     } scores[1000]{};
     const char* nickname(unsigned who) const {
         if (who>=1000) return "";
@@ -571,7 +591,10 @@ class Session {
         unsigned mode{};
         uint16_t last[4]{};
     } visibility;
+    bool radarPlayer(unsigned who,float& x,float& y) const;
+    bool playerPaused(const Remote& peer) const;
     void cameraTarget(unsigned kind,unsigned number);
+    void weaponTarget(unsigned player=65535,unsigned actor=65535);
     void requestScores();
     void clickPlayer(unsigned who);
     void clickMap(float x,float y,float z);

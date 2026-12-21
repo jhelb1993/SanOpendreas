@@ -1,7 +1,7 @@
 #include <open.mp>
 // The local open.mp server exports only the short SA:MP native name.
 native bool:CameraPassThrough(playerid,objectid) = SetPlayerObjectNoCameraCol;
-const TestRows = 20;
+const TestRows = 22;
 new TestActions[][][] = {
     {"Hide names", "/hide"}, {"Show names", "/show"},
     {"Hide markers", "/off"}, {"Show markers", "/on"},
@@ -9,6 +9,7 @@ new TestActions[][][] = {
     {"Look at actor", "/actor"}, {"Look at car", "/car"},
     {"Look at crate", "/crate"}, {"Look at player", "/peer"},
     {"Read targets", "/read"},
+    {"Arm pistol", "/pistol"}, {"Weapon targets", "/weaponids"},
     {"3D pickups", "/models"},
     {"TextDraw demo", "/letters"}, {"Sign text", "/sign"},
     {"Fighting style", "/fightstyle"},
@@ -52,10 +53,10 @@ public RidePlatform(playerid) {
     MoveObject(platform[playerid],2491.0,-1657.0,16.0,1.6,0.0,0.0,90.0);
     return 1;
 }
-new wreck[MAX_PLAYERS];
+new wreck[MAX_PLAYERS],wreckStage[MAX_PLAYERS];
 public OnVehicleDeath(vehicleid,killerid) {
     for (new i=0;i<MAX_PLAYERS;i++) if (wreck[i]==vehicleid) {
-        printf("Vehicle death test vehicle=%d reporter=%d",vehicleid,killerid);
+        printf("Vehicle death test vehicle=%d reporter=%d stage=%d",vehicleid,killerid,wreckStage[i]);
         SendClientMessage(i,-1,"OnVehicleDeath received. Click Vehicle death again to clear.");
         break;
     }
@@ -226,6 +227,9 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         } else SendClientMessage(playerid,-1,"Stand still facing north. Have another player choose Knife attacker.");
         return 1;
     }
+    // Only the automated MarkerPeer understands this fixture signal.
+    if (!strcmp(cmdtext,"/pausepeer") && playerid==0 && IsPlayerConnected(1))
+        return SendClientMessage(1,-1,"Pause sync");
     if (!strcmp(cmdtext,"/teamtest")) {
         if (TestActive(playerid)) TestClose(playerid);
         new team=GetPlayerTeam(playerid);
@@ -237,15 +241,29 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     }
     if (!strcmp(cmdtext,"/wrecktest")) {
         if (TestActive(playerid)) TestClose(playerid);
-        if (wreck[playerid]) {
+        if (wreck[playerid] && wreckStage[playerid]==1) {
+            new car=wreck[playerid];
+            RepairVehicle(car);
+            PutPlayerInVehicle(playerid,car,0);
+            wreckStage[playerid]=2;
+            SendClientMessage(playerid,-1,"Repaired. Select Vehicle death to exit and start a second fire.");
+        } else if (wreck[playerid] && wreckStage[playerid]==2) {
+            RemovePlayerFromVehicle(playerid);
+            SetPlayerPos(playerid,2495.0,-1663.5,13.25);
+            SetVehicleHealth(wreck[playerid],125.0);
+            wreckStage[playerid]=3;
+            SendClientMessage(playerid,-1,"Last driver test. Wait for the server confirmation.");
+        } else if (wreck[playerid]) {
             DestroyVehicle(wreck[playerid]);
             wreck[playerid]=0;
+            wreckStage[playerid]=0;
         } else {
             new car=CreateVehicle(400,2490.0,-1657.0,13.45,90.0,3,3,-1);
             if (car==INVALID_VEHICLE_ID) return SendClientMessage(playerid,-1,"Vehicle pool full.");
             wreck[playerid]=car;
+            wreckStage[playerid]=1;
             SetVehicleHealth(car,125.0);
-            SendClientMessage(playerid,-1,"Watch the burning Landstalker for five seconds.");
+            SendClientMessage(playerid,-1,"Observe the explosion. Select Vehicle death again within 15s for repair and entry.");
         }
         return 1;
     }
@@ -401,9 +419,18 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         SetPlayerCameraLookAt(playerid,2495.0,-1663.5,14.0,CAMERA_CUT);
         MoveObject(camera[playerid],2500.0,-1668.0,17.0,2.0);
     } else if (!strcmp(cmdtext,"/reset",true)) {
+        EnablePlayerCameraTarget(playerid,true);
         SetCameraBehindPlayer(playerid);
         if (camera[playerid]) DestroyObject(camera[playerid]);
         camera[playerid]=0;
+    } else if (!strcmp(cmdtext,"/pistol",true)) {
+        GivePlayerWeapon(playerid,WEAPON_COLT45,20);
+        SetPlayerArmedWeapon(playerid,WEAPON_COLT45);
+        EnablePlayerCameraTarget(playerid,false);
+    } else if (!strcmp(cmdtext,"/weaponids",true)) {
+        new msg[96];
+        format(msg,sizeof msg,"Weapon player %d actor %d",GetPlayerTargetPlayer(playerid),GetPlayerTargetActor(playerid));
+        SendClientMessage(playerid,-1,msg);
     } else if (!strcmp(cmdtext,"/read",true)) {
         new msg[128];
         format(msg,sizeof msg,"Camera object %d vehicle %d player %d actor %d",GetPlayerCameraTargetObject(playerid),

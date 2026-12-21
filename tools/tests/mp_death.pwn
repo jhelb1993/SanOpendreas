@@ -25,6 +25,7 @@ public OnPlayerClickTextDraw(playerid,Text:clickedid) {
     return TestClick(playerid,clickedid);
 }
 public OnPlayerRequestSpawn(playerid) {
+    printf("REQUEST %d",playerid);
     if (!deny[playerid]) return 1;
     deny[playerid]=false;
     return 0;
@@ -55,6 +56,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     } else if (!strcmp(cmdtext,"/classdeath")) {
         ForceClassSelection(playerid);
     } else if (!strcmp(cmdtext,"/denyspawn")) {
+        ForceClassSelection(playerid);
         deny[playerid]=true;
     } else return 0;
     SetTimerEx("Fatal",650,false,"i",playerid);

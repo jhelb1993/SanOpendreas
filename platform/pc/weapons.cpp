@@ -712,6 +712,14 @@ bool engage(pc_ped::State& s,int h,float d,int victim) {
     auto* o=pc_ped::lookup(victim);
     return o && o->health>0 && shootAt(s,h,victim,o->x,o->y,o->z+(o->duck ? .65f : 1.f),true);
 }
+// Return the streamed body under the manual sight. Never acquire a lock.
+int networkTarget() {
+    if (!sight || !available() || selected()<0) return 0;
+    float eye[3];
+    aimEye(aimYaw,aimPitch,eye);
+    const float boom=pc_weapon_zoom()==1.f ? (vehicleAim ? 8.f : 3.f) : 0.f;
+    return trace(eye,aimYaw,aimPitch,guns[selected()].range+boom);
+}
 int target() {
     if (mp_playing() || !available()) return 0;
     if (meleeTarget && selected()<0) {

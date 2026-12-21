@@ -31,6 +31,7 @@
 #include <platform/files.h>
 #include <math.h>
 #include <GL/gl.h>
+#include "platform/pc/checkpoint_render.h"
 #include <stddef.h>
 
 namespace pc_car {
@@ -67,6 +68,8 @@ struct VehicleHost final : scm::Host {
         return selected+1;
     }
     int createPickup(int model,int type,float x,float y,float z,int ammo) override {
+        if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return 0;
+        if (z<=-100.f) z=getGroundZ(x,y,player::g.z)+.5f;
         int h=Host::createPickup(model,type,x,y,z,ammo);
         if (h) pickups.extra[h-1-scm::Pickups::Stock].droppedAt=ticks;
         return h;
@@ -147,6 +150,47 @@ struct VehicleHost final : scm::Host {
         if (h==1) return player::g.fired;
         const auto* actor=mp_playing() ? mp_game::remote(h) : pc_ped::lookup(h);
         return actor && actor->fired;
+    }
+    // CCheckpoints::PlaceMarker. Keep one-frame LOCATE markers separate
+    // from script handles and from the server's two checkpoint slots.
+    scm::Checkpoint gates[32],locations[16];
+    int gateArea[32]{};
+    unsigned generation=0,locationCount=0;
+    scm::Checkpoint* gate(int h) {
+        if (h<=0) return nullptr;
+        auto& m=gates[h%32];
+        return m.id==h ? &m : nullptr;
+    }
+    int createCheckpoint(int type,float x,float y,float z,float nx,float ny,float nz,float r) override {
+        scm::Checkpoint m{-1,type,x,y,z,r,nx,ny,nz,clockMs};
+        if (!m.valid()) return 0;
+        for (int i=0;i<32;i++) if (gates[i].id<0) {
+            generation=generation%0x3ffffff+1;
+            m.id=int(generation*32)+i;
+            gateArea[i]=objectArea();
+            gates[i]=m;
+            return m.id;
+        }
+        return 0;
+    }
+    void deleteCheckpoint(int h) override {
+        if (auto* m=gate(h)) *m={};
+    }
+    void moveCheckpoint(int h,float x,float y,float z) override {
+        if (auto* m=gate(h)) m->move(x,y,z);
+    }
+    void setCheckpointHeading(int h,float degrees) override {
+        if (auto* m=gate(h)) {
+            m->nextX=m->x-sinf(degrees/Deg);
+            m->nextY=m->y+cosf(degrees/Deg);
+            m->nextZ=m->z;
+        }
+    }
+    void drawLocation(float x,float y,float z,float r) override {
+        scm::Checkpoint m{0,2,x,y,z,r};
+        if (locationCount>=16 || !m.valid()) return;
+        if (z<=-100.f) m.z=getGroundZ(x,y,player::g.z)+.5f;
+        locations[locationCount++]=m;
     }
     struct Corner { float x,y,z; } corners[16];
     unsigned cornerCount=0;
@@ -1458,10 +1502,11 @@ bool startScript(pc_world_view& view,float x,float y,float z) {
     host.controlEnabled=true;
     host.daysPassed=host.bikeSkill=0;
     host.radar.reset();
-    host.cornerCount=0;
+    host.cornerCount=host.locationCount=0;
     host.deathMs=host.clockMs=host.ticks=host.remainder=0;
     host.setWanted(0,false);
     host.pickups.reset();
+    for (auto& m:host.gates) m={};
     vm.setHost(&host);
     if (!vm.openBuffer(reinterpret_cast<const uint8_t*>(&program),sizeof program,Objective+4,false)) return false;
     loadJumps(vm.events);
@@ -1582,7 +1627,7 @@ static void updateItem(scm::Pickups::Point& p,scm::Pickups::Extra& e) {
 }
 
 void updateScript(unsigned ms) {
-    host.cornerCount=0;
+    host.cornerCount=host.locationCount=0;
     host.turfMs=host.turfMs>ms ? host.turfMs-ms : 0;
     host.clockMs+=ms;
     host.remainder+=ms*60;
@@ -1851,6 +1896,11 @@ void pc_ped::drawCash() {
         glPopAttrib();
     }
     if (mp_playing() || mp_visible()) return;
+    pc_checkpoint::Vec pos{player::g.x,player::g.y,player::g.z};
+    for (int i=0;i<32;i++) if (host.gates[i].id>=0 && host.gateArea[i]==host.objectArea())
+        pc_checkpoint::draw(host.gates[i],host.clockMs,pos,host.scene->yaw);
+    for (unsigned i=0;i<host.locationCount;i++)
+        pc_checkpoint::draw(host.locations[i],host.clockMs,pos,host.scene->yaw);
     for (int i=scm::Pickups::Stock;i<scm::Pickups::Capacity;i++) {
         const auto& p=host.pickups.points[i];
         if (p.kind!=scm::Pickups::Item || !p.live() || p.area!=host.objectArea()) continue;

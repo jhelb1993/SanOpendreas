@@ -12,6 +12,8 @@ stock CreateTestMenu() {
         const Float:spacing=14.0;
     #elseif TestRows > 22
         const Float:spacing=15.5;
+    #elseif TestRows == 22
+        const Float:spacing=16.5;
     #elseif TestRows >= 20
         const Float:spacing=18.0;
     #else

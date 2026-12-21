@@ -1353,6 +1353,34 @@ static void rulesTest() {
     }
     if (getenv("PC_TEST_PICKUPS")) {
         vm.setGlobalFloat(80,p.x); vm.setGlobalFloat(84,p.y); vm.setGlobalFloat(88,p.z+.5f);
+        vm.setGlobalFloat(112,2.f);
+        auto gate=[&](int type) {
+            run({0xd5,6,I,uint8_t(type),G,80,0,G,84,0,G,88,0,G,80,0,G,84,0,G,88,0,G,112,0,G,116,0});
+            return vm.globalInt(116);
+        };
+        assert(!gate(9));
+        int handles[32];
+        for (int i=0;i<32;i++) assert((handles[i]=gate(i%9))>0);
+        assert(!gate(1));
+        vm.setGlobalInt(120,handles[3]);
+        run({0xf3,7,G,120,0,G,80,0,G,84,0,G,88,0,0x96,9,G,120,0,G,112,0,0xd6,6,G,120,0});
+        int replacement=gate(4);
+        assert(replacement && replacement!=handles[3]);
+        run({0xd6,6,G,120,0});
+        assert(!gate(1)); // Deleting a stale handle cannot free its replacement.
+        handles[3]=replacement;
+        for (int h:handles) {
+            vm.setGlobalInt(120,h);
+            run({0xd6,6,G,120,0});
+        }
+        auto locate=[&] {
+            return run({0xfe,0,I,1,G,80,0,G,84,0,G,88,0,G,112,0,G,112,0,G,112,0,I,1});
+        };
+        assert(locate());
+        vm.setGlobalFloat(88,p.z+8);
+        assert(!locate());
+        vm.setGlobalFloat(88,p.z+.5f);
+        puts("SCM checkpoint capacity, stale handles, movement, heading and 3D location OK");
         p.health=p.maxHealth-10;
         assert(run({0x13,2,S,216,4,I,2,G,80,0,G,84,0,G,88,0,G,92,0, 0xd1,9,G,92,0}));
         assert(run({0x5b,6,G,92,0,G,96,0,G,100,0,G,104,0, 0x8c,4,G,96,0,G,100,0,G,104,0}));
@@ -2880,7 +2908,7 @@ static void driveTest() {
             assert(cfg);
             fprintf(cfg,"127.0.0.1 17779 Gait%s\n",pair && !strcmp(pair,"2") ? "Two" : "One");
             fclose(cfg);
-        } else if (account || getenv("PC_TEST_MP_PLATFORM") || getenv("PC_TEST_MP_INTERIORS") || getenv("PC_TEST_MP_KEYS") || spawnFlow || getenv("PC_TEST_MP_RP") || getenv("PC_TEST_MP_AVATARS") || getenv("PC_TEST_MP_CAR") || getenv("PC_TEST_MP_UI") || getenv("PC_TEST_MP_WORLD") ||
+        } else if (account || getenv("PC_TEST_MP_PHYSICS") || getenv("PC_TEST_MP_PLATFORM") || getenv("PC_TEST_MP_INTERIORS") || getenv("PC_TEST_MP_KEYS") || spawnFlow || getenv("PC_TEST_MP_RP") || getenv("PC_TEST_MP_AVATARS") || getenv("PC_TEST_MP_CAR") || getenv("PC_TEST_MP_UI") || getenv("PC_TEST_MP_WORLD") ||
             getenv("PC_TEST_MP_PICKUPS") || getenv("PC_TEST_MP_PREVIEW") || getenv("PC_TEST_MP_CHAT") || getenv("PC_TEST_MP_DEATH") || getenv("PC_TEST_MP_WATCH") || getenv("PC_TEST_MP_SURF")) {
             FILE* cfg=fopen(path,"w");
             assert(cfg);
@@ -3506,12 +3534,12 @@ static void driveTest() {
             };
             auto button=[&](int row) {
                 mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
-                assert(g.selecting && mp_pointer(510,82+18*row,640,448,1));
+                assert(g.selecting && mp_pointer(510,82+16.5f*row,640,448,1));
                 poll(35);
             };
             auto demo=[&](int row) {
                 mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
-                assert(g.selecting && mp_pointer(34,82+18*row,640,448,1));
+                assert(g.selecting && mp_pointer(34,82+16.5f*row,640,448,1));
                 poll(35);
                 assert(!g.selecting);
             };
@@ -3601,27 +3629,34 @@ static void driveTest() {
             }
             if (getenv("PC_TEST_MP_WRECK")) {
                 assert(g.team==255);
-                demo(18); assert(g.team==0);
-                demo(18); assert(g.team==1);
-                demo(18); assert(g.team==255);
-                demo(19);
+                demo(20); assert(g.team==0);
+                demo(20); assert(g.team==1);
+                demo(20); assert(g.team==255);
+                demo(21);
                 int i=0;
                 while (i<mp::Session::MaxCars && g.cars[i].model!=400) ++i;
                 assert(i<mp::Session::MaxCars);
                 const auto& v=g.cars[i];
                 const auto& car=pc_car::cars[i];
                 assert(v.hp==125 && car.health==125 && car.burnTicks>0 && !v.deathReported);
+                for (int t=0;t<340 && car.health;t++) poll(1);
+                assert(!v.deathReported && !v.hp && !car.health && car.wreckTicks);
+                demo(21);
+                assert(v.hp==1000 && car.health==1000 && !car.wreckTicks && !car.damaged && !car.missing);
+                assert(g.riding==v.id && !g.seat);
+                demo(21);
+                assert(!g.riding && v.hp==125 && !v.deathReported);
                 for (int t=0;t<340 && !v.deathReported;t++) poll(1);
                 assert(v.deathReported && !v.hp && !car.health && car.wreckTicks);
                 poll(40);
-                demo(19);
+                demo(21);
                 assert(!v.id && !car.exists);
                 puts("Team switch 255/0/1/255, timed wreck and stream-out OK");
                 return;
             }
             if (getenv("PC_TEST_MP_TUNING")) {
                 using namespace pc_car;
-                demo(17);
+                demo(19);
                 poll(80);
                 int i=0;
                 while (i<Capacity && g.cars[i].model!=560) ++i;
@@ -3641,14 +3676,14 @@ static void driveTest() {
                     capture(label);
                 };
                 inspect("tuned");
-                demo(17);
+                demo(19);
                 assert(c.primaryColor==3 && c.secondaryColor==6 && c.paintjob==1 && paintReady(560,1));
                 inspect("repaint");
-                demo(17);
+                demo(19);
                 for (auto part:c.mods.fitted) assert(!part);
                 assert(!c.mods.boostTicks && c.paintjob==-1 && !paintReady(560,1));
                 inspect("stock");
-                demo(17);
+                demo(19);
                 assert(!g.cars[i].id && !c.exists);
                 puts("Sultan stream, kit, remaps, colours, component removal and despawn OK");
                 return;
@@ -3700,7 +3735,7 @@ static void driveTest() {
                 int baseCars,baseObjects,cars,objects;
                 counts(baseCars,baseObjects);
                 for (int round=0;round<2;round++) {
-                    demo(16);
+                    demo(18);
                     poll(35);
                     counts(cars,objects);
                     fprintf(stderr,"Streamed %d cars, %d objects\n",cars,objects);
@@ -3726,7 +3761,7 @@ static void driveTest() {
                         assert(pc_car::cars[i].exists && g.carSlot[g.cars[i].id]==i+1);
                     for (int i=0;i<mp::Scene::Capacity;i++) if (g.scene.objects[i].id>=0)
                         assert(g.scene.findSlot(g.scene.objects[i].id)==i);
-                    demo(16);
+                    demo(18);
                     poll(10);
                     counts(cars,objects);
                     assert(cars==baseCars && objects==baseObjects);
@@ -3750,7 +3785,7 @@ static void driveTest() {
             }
             if (getenv("PC_TEST_MP_PLATFORM")) {
                 auto& p=player::g;
-                demo(15);
+                demo(17);
                 poll(15);
                 int id=mp_game::surfObject();
                 fprintf(stderr,"Object %d at %.3f %.3f %.3f\n",id,p.x,p.y,p.z);
@@ -3771,11 +3806,11 @@ static void driveTest() {
                 pc_play_move(&view,&hop,0,0,0,1.f/60);
                 poll(8);
                 assert(!mp_game::surfObject());
-                demo(15);
+                demo(17);
                 assert(g.scene.findSlot(id)<0);
-                demo(15);
+                demo(17);
                 assert(mp_game::surfObject()>0);
-                demo(15);
+                demo(17);
                 assert(!mp_game::surfObject());
                 puts("Object surfing rotation, lift, jump, removal and recreation OK");
                 return;
@@ -3785,7 +3820,7 @@ static void driveTest() {
                     const int group=pass%6;
                     auto& style=pc_fight::styles[group];
                     mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
-                    assert(g.selecting && mp_pointer(34,82+18*14,640,448,1));
+                    assert(g.selecting && mp_pointer(34,82+16.5f*16,640,448,1));
                     poll(16);
                     assert(g.dialog.id==814);
                     for (int i=0;i<group;i++) mp_keypress(MP_DOWN,t);
@@ -3819,12 +3854,12 @@ static void driveTest() {
             mp_keypress(MP_ACCEPT,t);
             poll(20);
             assert(g.dialog.id<0);
-            demo(12);
+            demo(14);
             capture("textdraw",true);
-            demo(12);
-            demo(13);
+            demo(14);
+            demo(15);
             capture("sign",true);
-            demo(13);
+            demo(15);
             for (bool pass:{false,true,false}) {
                 button(16);
                 float a[]={2495,-1664.5f,14.1f},b[]={2495,-1666.5f,14.1f};
@@ -3911,7 +3946,7 @@ static void driveTest() {
             };
             auto button=[&](int row) {
                 mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll(18);
-                assert(g.selecting && mp_pointer(510,82+18*row,640,448,1));
+                assert(g.selecting && mp_pointer(510,82+16.5f*row,640,448,1));
                 poll(20);
             };
             button(11);
@@ -3954,7 +3989,7 @@ static void driveTest() {
                 assert(!mp_modal() && g.lines && strstr(g.history[(g.lines-1)%g.History].text,expected));
             };
             cmd("/tests");
-            assert(g.selecting && mp_pointer(510,82+18*6,640,448,1));
+            assert(g.selecting && mp_pointer(510,82+16.5f*6,640,448,1));
             cmd("");
             assert(mp_object_editor()==27);
             capture("pick",true);
@@ -4046,10 +4081,12 @@ static void driveTest() {
             cmd("",160);
             assert(vis.mode==1 && vis.tags && vis.distance==42 && vis.targeting);
             assert(peer.marked && peer.x==2495 && peer.y==-1659);
-            cmd("/hide"); assert(peer.hiddenTag && peer.alpha);
+            float mx,my;
+            assert(session.radarPlayer(1,mx,my));
+            cmd("/hide"); assert(peer.hiddenTag && peer.alpha && session.radarPlayer(1,mx,my));
             cmd("/show"); assert(!peer.hiddenTag);
-            cmd("/off"); assert(!peer.alpha);
-            cmd("/on"); assert(peer.alpha);
+            cmd("/off"); assert(!peer.alpha && !session.radarPlayer(1,mx,my));
+            cmd("/on",85); assert(peer.alpha && session.radarPlayer(1,mx,my));
             cmd("/track");
             float x=session.preview.eye.x;
             cmd("",35);
@@ -4065,17 +4102,59 @@ static void driveTest() {
             check("/actor","Camera object 65535 vehicle 65535 player 65535 actor 0");
             check("/car","Camera object 65535 vehicle 1 player 65535 actor 65535");
             check("/crate","Camera object 1 vehicle 65535 player 65535 actor 65535");
-            check("/peer","Camera object 65535 vehicle 65535 player 1 actor 65535");
+            // This open.mp version reads the weapon player from its camera
+            // player getter. Check the actual RPC 168 slot independently.
+            cmd("/peer");
+            assert(vis.last[2]==1);
+            auto readWeapon=[&](const char* expected) {
+                const unsigned lines=session.lines;
+                cmd("/weaponids");
+                assert(session.lines>lines);
+                const auto* line=session.history[(session.lines-1)%mp::Session::History].text;
+                fprintf(stderr,"Weapon target check: %s, expected %s\n",line,expected);
+                assert(!strcmp(line,expected));
+            };
+            readWeapon("Weapon player 65535 actor 65535");
+            cmd("/reset");
+            cmd("/pistol");
+            assert(!vis.targeting && player::g.weaponType==22);
+            auto checkWeapon=[&](float x,bool aiming,const char* expected) {
+                controls.aim=aiming;
+                controls.free_aim=1;
+                const float dx=x-player::g.x,dy=-1659.f-player::g.y;
+                // The free-aim camera sits 0.95 m right of the player.
+                view.yaw=atan2f(dx,dy)-asinf(.95f/hypotf(dx,dy));
+                view.pitch=.045f;
+                cmd("",15);
+                readWeapon(expected);
+            };
+            checkWeapon(2492,true,"Weapon player 65535 actor 0");
+            checkWeapon(2495,true,"Weapon player 1 actor 65535");
+            checkWeapon(2495,false,"Weapon player 65535 actor 65535");
+            cmd("/reset"); assert(vis.targeting);
+            cmd("/pausepeer",215);
+            assert(session.peerSlot[1]);
+            const auto& remote=session.peers[session.peerSlot[1]-1];
+            assert(session.playerPaused(remote));
+            assert((remote.team==0 && peer.rgb==0x28AAFF) || (remote.team==1 && peer.rgb==0xFF6040));
+            cmd("",90);
+            assert(!session.playerPaused(remote));
+            puts("Radar visibility, team colour, paused peer and resumed sync OK");
             mp_close();
             return;
         }
         if (getenv("PC_TEST_MP_PHYSICS")) {
             auto& p=player::g;
+            bool sawExit=false;
             auto cmd=[&](const char* s,int frames=25) {
                 if (*s) { mp_chat_open(); mp_text(s); mp_chat_send(); }
                 for (int i=0;i<frames;i++) {
                     SDL_Delay(16); t+=16;
                     mp_tick(t,&view);
+                    if (pc_car::current().stage==pc_car::Stage::Leave) {
+                        assert(mp_game::radarSession().riding);
+                        sawExit=true;
+                    }
                     pc_play_move(&view,&controls,0,0,0,.016f);
                 }
                 auto& c=pc_car::current();
@@ -4088,12 +4167,30 @@ static void driveTest() {
             assert(fabsf(mp_game::gravityScale()-.5f)<.001f);
             cmd("/bounds");
             float z=p.z;
+            const auto& session=mp_game::radarSession();
+            auto armed=*pc_weapons::inventory(1);
+            armed.selected=22;
+            pc_scm::applyGear(armed,false);
+            assert(p.weaponType==22);
             cmd("/launch");
-            assert(p.z>z+1 && fabsf(p.x-2496)<.05f);
-            cmd("",125);
-            cmd("/clear");
-            float x=2501,y=-1664;
-            assert(!mp_game::constrain(x,y));
+            const auto& warning=session.banners[5];
+            assert(p.z>z+.5f && p.x<2495.8f && p.x>2488);
+            assert(!p.weaponType && !session.gear.selected && session.gear.ammo(22)==armed.ammo(22));
+            assert(warning.duration==1000 && strstr(warning.text,"~r~world boundries"));
+            // Exercise the other three edges and a stationary out-of-area warp.
+            float x=2487,y=-1664,vx=-4,vy=2,vz=-2;
+            assert(mp_game::enforceBounds(x,y,z,vx,vy,vz) && x==2488 && vx==10 && vy==2 && vz==5);
+            y=-1657;
+            assert(mp_game::enforceBounds(x,y,z,vx,vy,vz) && y==-1658 && vx==10 && vy==-10);
+            y=-1671;
+            assert(mp_game::enforceBounds(x,y,z,vx,vy,vz) && y==-1670 && vy==10);
+            x=2501; vx=vz=0;
+            assert(!mp_game::enforceBounds(x,y,z,vx,vy,vz) && x==2496 && !vx && !vz);
+            // Clear before hitting the opposite wall and restarting the timer.
+            cmd("/clear",125);
+            assert(!*warning.text);
+            x=2501; vx=4;
+            assert(!mp_game::enforceBounds(x,y,z,vx,vy,vz) && x==2501 && vx==4);
             cmd("/normal");
             cmd("/boom");
             assert(p.health>0 && p.health<100);
@@ -4106,6 +4203,20 @@ static void driveTest() {
             };
             cmd("/car",60);
             assert(pc_car::current().occupied && !testOverlap());
+            cmd("/exitcar",155);
+            assert(sawExit && !session.riding && !pc_car::current().occupied);
+            cmd("/launch",5);
+            cmd("/freeze",10);
+            assert(!session.controllable && p.z>12.6f);
+            const float frozenX=p.x,frozenZ=p.z;
+            cmd("",20);
+            assert(p.x==frozenX && p.z==frozenZ);
+            cmd("/unfreeze",90);
+            assert(session.controllable && p.z<frozenZ);
+            cmd("/car",45);
+            cmd("/floor",60);
+            assert(!session.riding && !session.findZ && fabsf(p.x-2495)<.2f && fabsf(p.z-12.4f)<.4f);
+            cmd("/car",60);
             cmd("/solid");
             assert(testOverlap());
             impactComparison();
@@ -4125,6 +4236,13 @@ static void driveTest() {
             cash=p.money;
             cmd("/boost",140);
             assert(int(p.money)==cash);
+            cmd("/reset",60);
+            cmd("/car",60);
+            cmd("/bounds");
+            cmd("/boost",25);
+            assert(pc_car::current().occupied && pc_car::vx(pc_car::current())<0);
+            assert(*warning.text && p.x<2496);
+            cmd("/clear");
             cmd("/low");
             cmd("/ghost");
             mp_close();
@@ -4789,11 +4907,12 @@ static void driveTest() {
                 }
             };
             auto& p=player::g;
-            for (int step=0;step<5;step++) {
+            for (int step=0;step<6;step++) {
+                if (step==5) mp_choose_class(); // F4 before death
                 mp_chat_open(); mp_text("/tests"); mp_chat_send();
                 frame(16);
                 assert(mp_modal());
-                int row=step==4 ? 0 : step;
+                int row=step>=4 ? 0 : step;
                 assert(mp_pointer(34,82+20*row,640,448,1));
                 frame(18);
                 if (!row) assert(pc_car::current().occupied && p.armour==80);
@@ -4815,12 +4934,22 @@ static void driveTest() {
                 assert(view.z>eye+1);
                 mp_restore_view(&view,&saved);
                 if (step<2) capture(step ? "death-foot" : "death",true);
-                frame(119);
+                for (int i=0;i<300 && mp_dead();i++) frame(1);
                 if (step>=2) {
                     assert(mp_connecting());
-                    if (step==2) { mp_keypress(MP_RIGHT,t); frame(12); }
+                    auto waitForClass=[&] {
+                        for (int i=0;i<120 && mp_game::radarSession().phase!=mp::Phase::Selecting;i++) frame(1);
+                        assert(mp_game::radarSession().phase==mp::Phase::Selecting);
+                    };
+                    waitForClass();
+                    if (step==2) { mp_keypress(MP_RIGHT,t); waitForClass(); }
                     mp_keypress(MP_ACCEPT,t);
                     frame(20);
+                    if (step==3) {
+                        waitForClass();
+                        mp_keypress(MP_ACCEPT,t);
+                        frame(20);
+                    }
                 }
                 assert(mp_playing() && !mp_dead() && mp_game::controllable() && p.health==100 && !p.armour);
                 assert(fabsf(p.x-(step ? 2498 : 2495))<.2f);
@@ -5002,7 +5131,19 @@ static void driveTest() {
             if (const char* role=getenv("PC_TEST_MP_BIKE")) {
                 const bool driver=!strcmp(role,"driver");
                 const auto& session=mp_game::radarSession();
-                mp_chat_open(); mp_text(driver ? "/bikerider" : "/bikeback"); mp_chat_send();
+                if (driver) {
+                    mp_chat_open(); mp_text("/bikerider"); mp_chat_send();
+                } else {
+                    for (int i=0;i<1200 && !session.driven(2);i++) step({});
+                    assert(session.driven(2));
+                    // Approach the occupied bike from five metres away.
+                    pc_walk_resume(2495.f,-1658.f,pc_car::cars[session.carSlot[2]-1].z-.5f);
+                    for (int i=0;i<15;i++) step({});
+                    pc_actions enter{};
+                    enter.aim=enter.interact=1;
+                    step(enter);
+                    assert(session.boarding==2 && session.boardSeat==1);
+                }
                 bool ready=false;
                 for (int i=0;i<1500 && !ready;i++) {
                     step({});
@@ -5086,6 +5227,7 @@ static void driveTest() {
                         step({},resist ? SA_INPUT_HORN : 0);
                 }
                 bool ready=false,pulled=false,done=false;
+                unsigned pulledAt=0;
                 for (int frame=0;frame<650 && !done;frame++) {
                     pc_actions a{};
                     auto& car=pc_car::current();
@@ -5099,6 +5241,15 @@ static void driveTest() {
                     step(a,resist && driver ? SA_INPUT_HORN : 0);
                     if (driver && car.occupied) ready=true;
                     if (driver ? pc_actor_motion()==PC_JACKED : pc_car::current().stage==pc_car::Stage::Pull) pulled=true;
+                    if (driver) {
+                        const auto& banner=mp_game::radarSession().banners[5];
+                        bool notified=!strcmp(banner.text,"~r~Car Jacked~w~!");
+                        if (pulled && !pulledAt) {
+                            assert(!resist && notified && banner.duration==1000);
+                            pulledAt=banner.start;
+                        }
+                        assert(notified==(pulled && t-pulledAt<1000));
+                    }
                     if (resist) {
                         if (ready) assert(pc_car::current().occupied==driver);
                         done=ready && (driver ? frame>310 && !pulled : pulled && pc_car::current().stage==pc_car::Stage::Free);
@@ -6115,6 +6266,32 @@ static void driveTest() {
             };
             mp_chat_open(); mp_text("/tests"); mp_chat_send();
             poll();
+            const auto& markers=mp_game::radarSession();
+            for (int i=0;i<=8;i++) {
+                assert(mp_modal() && mp_pointer(34,242,640,448,1));
+                poll(18);
+                const auto& m=markers.checkpoints[1];
+                assert(markers.checkpoints[0].id==0 && m.id==1 && m.type==i && m.radius==2.f);
+                assert(m.forward().z>.5f && markers.icons[99].style==3 && markers.icons[99].rgba==0x62e5c4ff);
+                if (i==1 || i==4) capture(i==1 ? "finish" : "air",true);
+            }
+            // The server observes entry and exit from on-foot sync, even
+            // with TextDraw selection active. Cross the raised gate last.
+            const auto origin=player::g;
+            for (const auto& m:markers.checkpoints) {
+                player::g.x=m.x;
+                player::g.y=m.y;
+                player::g.z=m.z-.9f;
+                poll(35);
+            }
+            player::g.x=origin.x;
+            player::g.y=origin.y;
+            player::g.z=origin.z;
+            poll(35);
+            assert(mp_pointer(34,122,640,448,1));
+            poll();
+            assert(markers.checkpoints[0].id<0 && markers.checkpoints[1].id<0 && markers.icons[99].sprite<0);
+            puts("Normal checkpoint, nine race types, altitude and icon removal OK");
             assert(mp_modal() && mp_pointer(34,82,640,448,1));
             poll(150);
             int count=0;

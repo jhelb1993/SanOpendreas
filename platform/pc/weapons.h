@@ -25,6 +25,7 @@ void activate(int handle,int type);
 void setAmmo(int handle,int type,int count);
 void remove(int handle,int type);
 int target();
+int networkTarget();
 int cameraTrace(const float eye[3],float yaw,float pitch,float& depth,int ownCar);
 bool engage(pc_ped::State& actor,int handle,float distance,int victim=1);
 int magazine(int type);

@@ -232,7 +232,7 @@ bool dragDriver(float x,float y,float z);
 float effectTime();
 void bulletMark(Car& c,const float* origin,const float* hit);
 bool scriptBoard(int car,int place,int timeout,bool warp);
-void scriptLeave();
+void scriptLeave(bool forced=false);
 void cancelBoard();
 void doorPoint(const Car& car,float (&at)[3]);
 }

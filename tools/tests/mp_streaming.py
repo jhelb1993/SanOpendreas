@@ -9,10 +9,18 @@ import tempfile
 import time
 
 
-def run(server, root, world=False, platform=False, gait=None, avatars=False, interface=False, watch=False):
+def run(server, root, world=False, platform=False, gait=None, avatars=False, interface=False, watch=False, physics=False, interiors=False, targets=False, death=False, pickups=False, wreck=False):
     host = '127.0.0.1'
-    render = watch or interface or world or platform or avatars or gait is not None
-    if watch:
+    render = wreck or pickups or death or targets or interiors or physics or watch or interface or world or platform or avatars or gait is not None
+    if pickups:
+        port, fixture = 17777, 'mp_pickups.pwn'
+    elif death:
+        port, fixture = 17777, 'mp_death.pwn'
+    elif interiors:
+        port, fixture = 17777, 'mp_interiors.pwn'
+    elif physics:
+        port, fixture = 17777, 'mp_physics.pwn'
+    elif watch:
         port, fixture = 17777, 'mp_vehicle.pwn'
     elif interface:
         port, fixture = 17777, 'mp_interface.pwn'
@@ -20,7 +28,7 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
         port, fixture = 17779, 'mp_avatars.pwn'
     elif world:
         port, fixture = 17778, 'mp_world.pwn'
-    elif platform:
+    elif platform or targets or wreck:
         port, fixture = 17777, 'mp_visibility.pwn'
     else:
         port, fixture = 18333, 'mp_streaming.pwn'
@@ -56,7 +64,56 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
                 env = dict(os.environ, SDL_VIDEODRIVER='offscreen', SDL_AUDIODRIVER='dummy',
                            XDG_DATA_HOME=str(root), PC_TEST_DRIVE='1', PC_TEST_JOIN='1')
                 client = ['build/linux/pc_walk_test', 'game', root / 'view']
-                if watch:
+                if targets or wreck:
+                    data = root / 'sanopendreas'
+                    data.mkdir(exist_ok=True)
+                    (data / 'multiplayer.cfg').write_text(f'{host} {port} LocalDrive\n')
+                    env['PC_TEST_FRONTEND'] = '1'
+                if targets:
+                    with subprocess.Popen(client, env=dict(env, PC_TEST_MP_VISIBILITY='1')) as local:
+                        try:
+                            for _ in range(400):
+                                if 'LocalDrive has joined' in log.read_text(errors='replace'):
+                                    break
+                                if local.poll() is not None:
+                                    raise RuntimeError('client exited before joining')
+                                time.sleep(.05)
+                            else:
+                                raise RuntimeError('first client did not join')
+                            observer = Path('build/multiplayer-test').resolve()
+                            with subprocess.Popen([observer, '--visibility-peer', str(port)], cwd=root) as peer:
+                                try:
+                                    if local.wait(timeout=60) or peer.wait(timeout=10):
+                                        raise RuntimeError('target check failed')
+                                finally:
+                                    if peer.poll() is None:
+                                        peer.kill()
+                        finally:
+                            if local.poll() is None:
+                                local.kill()
+                elif wreck:
+                    subprocess.run(client, env=dict(env, PC_TEST_MP_STUNTS='1', PC_TEST_MP_WRECK='1'),
+                                   check=True, timeout=75)
+                    trace = log.read_text(errors='replace')
+                    assert trace.count('Vehicle death test vehicle=') == 1 and 'reporter=0 stage=3' in trace
+                elif pickups:
+                    subprocess.run(client, env=dict(env, PC_TEST_MP_PICKUPS='1', PC_TEST_MP_POOLS='1'),
+                                   check=True, timeout=100)
+                    trace = log.read_text(errors='replace')
+                    assert trace.count('Money pickup confirmed for 0') == 1
+                    for gate in ('normal', 'race'):
+                        for event in ('enter', 'leave'):
+                            assert trace.count(f'GATE {gate} {event} 0') == 1, (gate, event)
+                elif death:
+                    subprocess.run(client, env=dict(env, PC_TEST_MP_DEATH='1'), check=True, timeout=100)
+                    trace = log.read_text(errors='replace')
+                    assert trace.count('DEATH 0 killer ') == 6 and trace.count('SPAWN 0 model ') == 7
+                    assert trace.count('REQUEST 0') == 6
+                elif interiors:
+                    subprocess.run(client, env=dict(env, PC_TEST_MP_INTERIORS='1'), check=True, timeout=90)
+                elif physics:
+                    subprocess.run(client, env=dict(env, PC_TEST_MP_PHYSICS='1'), check=True, timeout=90)
+                elif watch:
                     observer = Path('build/multiplayer-test').resolve()
                     with subprocess.Popen([observer, '--spectated', str(port)], cwd=root) as peer:
                         try:
@@ -124,6 +181,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('server', type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--wreck', action='store_true', help='observe, repair and report a destroyed vehicle')
+    mode.add_argument('--pickups', action='store_true', help='test all race gates, map icons and pickup contacts')
+    mode.add_argument('--death', action='store_true', help='test death, class selection and respawns')
+    mode.add_argument('--targets', action='store_true', help='test camera and weapon targets independently')
+    mode.add_argument('--interiors', action='store_true', help='test interiors with exterior bounds')
+    mode.add_argument('--physics', action='store_true', help='test world bounds and server physics')
     mode.add_argument('--watch', action='store_true', help='test spectator cameras and packet 212')
     mode.add_argument('--interface', action='store_true', help='test dialogs, chat editing and TextDraw selection')
     mode.add_argument('--world', action='store_true', help='render custom map objects')
@@ -132,4 +195,4 @@ if __name__ == '__main__':
     mode.add_argument('--gait', choices=['swat', 'player'], help='compare two clients using skin or player gaits')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sanopendreas-streaming-') as folder:
-        run(args.server.resolve(), Path(folder), args.world, args.platform, args.gait, args.avatars, args.interface, args.watch)
+        run(args.server.resolve(), Path(folder), args.world, args.platform, args.gait, args.avatars, args.interface, args.watch, args.physics, args.interiors, args.targets, args.death, args.pickups, args.wreck)

@@ -214,8 +214,16 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   A weapon switch or newer reload cancels the visual recoil while preserving
   the bullet serial for duplicate detection. Ordinary remote crouch transitions
   use the local 140 ms PED blend. Scripted clips keep their own blend rates.
-  Foot and driver sync use 15 ms on LAN. Otherwise the advertised interval
-  grows by one millisecond per streamed ID in 2–119 or 0–119 respectively.
+  Foot, driver and passenger sync use 15 ms on LAN. Otherwise the
+  advertised interval grows by one millisecond per streamed peer,
+  including deferred peers regardless of server ID. Changed pad axes,
+  buttons and selectors bypass the interval on foot and as driver.
+  Passengers consume queued edges on the vehicle clock. Session compares
+  serialized movement and aim separately and refreshes unchanged data
+  on the first eligible tick after 500 ms. Fire and critical vehicle
+  damage bypass duplicate suppression. On foot, the idle camera sends
+  every second. Active aim uses the advertised aim interval in wire lag
+  mode 0 and 100 ms in modes 1 and 2. Shots retain immediate aim updates.
   The 0.3.7 client reads the multiplier without applying it to these rates.
   Two spare vehicle requests can preload models flagged by InitGame.
   Live vehicles take precedence. Disabled lag compensation suppresses BulletSync.
@@ -386,7 +394,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Online positions use the open.mp readPosVEC3 limits in
   `src/multiplayer/coordinates.h` (absolute X/Y below 20000, Z strictly
   between -1000 and 200000). RPC 17 limits exterior player movement
-  independently of object streaming. For RPC 13, gather the destination
+  independently of object streaming. On crossing a limit the walker or
+  local driver clamps to the edge, rises 0.04 m and receives 10 m/s
+  inward and 5 m/s upward if moving across the edge. Preserve tangential
+  velocity. The warning occupies GameText style 5 for one second.
+  On foot the 01B9 host selects fists without removing weapons and the
+  083C launch path applies the impulse. Passengers and spectators follow
+  their targets. For RPC 13, gather the destination
   column even when the previous player position lies outside the sector
   range. Filter the shared online sector by individual instance bounds.
   Long online ground probes in pc_scm::groundZ (02CE, 0819) skip empty
@@ -727,11 +741,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The local death state retains the online scene and chat, clears seats and
   equipment, stops gameplay sync, and plays PC_DOWN under a rising camera.
   RPC 68 stages the next spawn separately from live position and skin changes.
-  After three seconds RPC 129 requests spawn approval. Denial, RPC 74 or
-  pressing jump during the hold returns to class selection. The client sends
-  RPC 52 on approval and reapplies the class inventory. Under RPC 124 the
-  spectator camera takes precedence and secondary attack in packet 212 asks
-  for release. Online death never charges an offline hospital fee.
+  The three-second hold begins when the death clip finishes on the ground.
+  A 2500 ms fallback bounds the animation wait for missing clips, absent
+  collision or a headless client. An approved class respawns through RPC 52
+  with the staged inventory. F4 during play, jump while dead or RPC 74
+  requests class selection after death. A new class needs RPC 128 followed
+  by RPC 129 approval. Denial leaves selection active. Server-forced spawn
+  can override the hold. Under RPC 124, only player input supplies secondary
+  attack in packet 212 and the server controls spectator release.
+  Online death never charges an offline hospital fee.
 - Interior changes on Unix, Vita and 3DS use one active area in the PC
   SCM host. RPC 156 updates it even during class selection. RPC 118
   reports each change once. Disconnect restores the offline area.
@@ -777,21 +795,30 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   suspends player collision gathering or the held NPC's ground probes.
   0605 uses the shared avatar animation player and releases its clip
   on task cancellation, deletion or shutdown.
-- Linux, Vita and 3DS read tag distance, line of sight, global tag
+- The shared client reads tag distance, line of sight, global tag
   visibility and marker mode from InitGame. RPC 80 gates individual
-  nameplates and health bars independently of chat bubbles. Player
-  colours retain the marker alpha. Packet 208 replaces the global radar
-  snapshot only after validation, including players outside the avatar
-  pool. Streamed mode draws directly from the current peers.
+  nameplates and health bars independently of chat bubbles. After movement
+  sync stops, nameplates show [AFK] after 1.5 seconds for moving players
+  or 3 seconds for stationary players and passengers. Packet 208 is
+  validated before updating the listed roster IDs. In global mode the
+  radar follows interpolated peers and falls back to signed coordinates
+  outside the avatar pool. An explicit hide or zero colour alpha wins.
+  Streamed mode draws current peers only. RPC 138 releases radar state
+  and vehicle driver and damage references before player ID reuse.
 - RPC 81 uses the resolved scene pose for the camera eye after movement
   and parent attachment. Look-at interpolation remains independent.
   RPC 170 enables camera targeting. The active view ray uses weapon
   body tests and resident object COL in local coordinates. Changes send
   RPC 168 with object, vehicle, player and actor IDs in that order.
-  While targeting is enabled, packet 204 mirrors the player slot because
-  open.mp reads its camera player getter from the weapons target. That
-  server path requires weapons to be allowed and shares the player ID
-  with GetPlayerTargetPlayer.
+  Packet 204 independently reports the manually aimed player or actor
+  from the weapon trace. Releasing aim clears both IDs to 65535. The
+  local open.mp checkout reads GetPlayerCameraTargetPlayer from the
+  weapon field, so verify camera-only player targets on RPC 168.
+  CLocalPlayer::UpdateWeapons checks 13 inventory slots after 100 ms
+  since the last send or on a selection or target change. Only changed
+  slots are sent, including emptied slots. A target change alone sends
+  the two IDs. Packet 205 reports balance and drunk level after more
+  than 1000 ms even when both values are unchanged.
 - RPC 27 selects a streamed scene instance by its projected origin or
   controller focus. The server resolves global vs player ownership from
   ID and model. RPC 117 supplies the scope bit for object edits. The
@@ -972,7 +999,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   images of at most 128 by 128 pixels. Handheld map objects can also use
   validated world.vw geometry and RGBA4 textures. Disconnect releases the
   cache. Handheld staging includes the local LD_* dictionaries.
-  Checkpoints use the SCM radar projection. SlotPages stores up to 4096
+  Normal and racing checkpoints use independent slots and red radar blips.
+  The shared backends draw their geometry with platform/pc/checkpoint_render.h.
+  Types 0–2 draw an arrow, a finish flag or an empty tube. Types 3–8
+  orient the ring from the full XYZ vector towards the next checkpoint.
+  The script host owns 32 independent generation-checked handles for
+  06D5/06D6, 07F3 and 0996. One-frame LOCATE markers (including 00FE)
+  use 16 separate slots. Neither pool occupies a server slot. The server
+  receives movement sync and determines checkpoint entry and exit.
+  SlotPages stores up to 4096
   pickups (including legacy weapon drops) and 1024 radar zones. Allocate
   TAG_WORLD pages of 128 pickups or 64 zones on demand, reuse deleted
   slots and free overflow on session or game mode reset. Both equipment
@@ -984,7 +1019,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Ignore the previous position on spawn, relocation, area or vehicle
   changes and for newly streamed items. Keep one pending RPC 131 per
   pickup if the reliable window is full. A replacement or deletion
-  cancels pending contact. The server grants rewards and controls
+  cancels pending contact. CPickupPool::SendNotification suppresses
+  duplicate contacts for 15 pickup updates except on the vehicle path.
+  Offline 0213 and 032B resolve sentinel Z coordinates from ground collision.
+  The server grants online rewards and controls
   removal. The Linux SDL event handler keeps text input
   active through character keydowns. During dialog or TextDraw selection
   SDL releases relative mouse capture. Clicks use the same HUD scale and
@@ -1097,8 +1135,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   valid. Target selection and damage checks share Session::teammate.
   InitGame controls whether players may damage a teammate's vehicle.
 - Online vehicle fires advance at 60 Hz in syncCars because ambient traffic
-  is disabled. The driver or an observer of an empty car reports vehicle
-  death once per client (RPC 136). Passengers follow the driver's health.
+  is disabled. Only the driver or last local driver after exit reports
+  vehicle death (RPC 136). A new remote driver or stream invalidates that
+  claim. Passengers follow the driver's health. Session::expireWrecks
+  retires active and deferred vehicles after 15 seconds at zero health
+  through the same cleanup as RPC 165. A positive health correction
+  cancels expiry. Driver damage sync starts with a local baseline and
+  reports changed panels, doors, lights and tyres via RPC 106. An empty
+  damage mask after RPC 147 at full health repairs the physical car even
+  when those two messages are consumed in separate frames.
   A lethal bullet leaves one health point for the five-second fuse.
   Publish zero health (200 for drivers, 209 for loose vehicles) before
   clearing the seat. A live-to-wreck transition applies blast damage to
@@ -1115,7 +1160,8 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and amphibious helicopters have separate exemptions. In water, capsized
   boats and boats below 250 HP lose displacement over four seconds
   (two for wrecks). Flooding cuts power at 65 percent. A fully flooded
-  hull below the water surface triggers the existing vehicle death report.
+  hull remains a sinking boat. The online sunk-vehicle notification
+  excludes boats and applies only within 200 metres of the player.
   Repair clears flooding. Water levels still come from static water.dat.
   pc_car::explode also handles SCM 020B.
 - Vehicle tuning uses the SCM component table in `scm_car_mods.inc`.
@@ -1242,9 +1288,23 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPC 24 but rear door damage has no separate byte. Combine PC_TEST_MP_CAR
   and PC_TEST_MP_PARAMS with PC_TEST_DRIVE, PC_TEST_JOIN and PC_TEST_FRONTEND
   against mp_vehicle.pwn for the Linux vehicle control regression.
-  RPCs 70/71 handle forced boarding and removal, 159/160/147 correct
+  RPC 70 places the local player immediately (036A/0430), superseding
+  earlier exit and ground-search tasks. Reject destroyed vehicles and
+  occupied driver seats. RPC 71 requests the shared 05CD exit task.
+  Keep the current seat through the door animation until the release
+  frame sends RPC 154. Models 538 and 570 ignore the request. If both
+  doors are blocked, release above the roof. A newer player teleport
+  (12/13) drops seat state, support links and queued velocity before
+  placing the walker. RPC 15 clears input edges and freezes the walker
+  via the same branch as 04D7. Vehicle physics continues with no input.
+  RPC 90 applies to the free walker. Only the driver applies linear and
+  angular RPC 91 updates, scoped to the current seat and vehicle.
+  RPCs 159/160/147 correct
   position, heading and health. Manual car entry sends RPC 26 at the
-  start of the approach. Remote door tasks reserve a seat for up to six
+  start of the approach. Passenger input searches within eight metres
+  of vehicle centres and routes directly to a free passenger seat, even
+  on an occupied motorcycle. Successful requests holster weapon 46.
+  Remote door tasks reserve a seat for up to six
   seconds. A passenger request carries only a flag, so estimate the first
   free passenger seat until packet 211 supplies the actual index. Both
   manual boarding and seat cycling respect these reservations.
@@ -1259,12 +1319,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Its RakNet message number also rejects older driver and passenger
   snapshots, even when the first seat update is still in flight. A newer
   seat assignment takes precedence over delayed exit messages.
+  Each peer keeps the last door RPC serial for six seconds independently
+  of on-foot updates. Conflicting remote 211 snapshots use the newer
+  server message number to recover a seat after a missing exit.
+  Seat searches include deferred players until the server streams them
+  out, even if the renderer gives another player their active slot.
   For manual entry into an occupied standard car, remember the driver's
   peer ID during the approach. Only this reservation tolerates that
   occupant. The driver requires RPC 26 followed by a recent on-foot
   CAR_PULLOUT_LHS (1047) at a clear left door. Honking, a locked door,
   movement above 1.5 m/s or SCM driver protection prevents release.
-  The owner sends RPC 154 and CAR_JACKEDLHS (1033), then gets up.
+  The owner sends RPC 154 and CAR_JACKEDLHS (1033), displays the
+  one-second style 5 carjacking message, then gets up.
   The entrant rechecks the empty seat before entering and at completion.
   No forced ejection or private packet is sent to an incompatible peer.
   PC_TEST_MP_JACK=driver and shooter use the vehicle fixture with
@@ -1531,7 +1597,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   editing, the world keeps rendering and mp_tick services the session.
   After spawn, `mp_tick` saves the offline player and hides local traffic
   and pedestrians. `pc_play_move` runs movement, combat and driving, bypassing PCDRIVE.
-  F4 or Start leaves, resets nearby collision and restores the player and
+  Shift+F4 or Start leaves, resets nearby collision and restores the player and
   draw callbacks. The PC/Vita SCM host implements actor position and
   heading setters for 00A1, 0972, 08C7, 09BC and 0173. Network spawn
   uses the same centre-to-feet conversion and health setter. Group warps
@@ -1923,8 +1989,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Desktop, Vita and 3DS stream pickup objects such as money (1212), health
   (1240) and armour (1242) through the map renderer without adding collisions.
   Weapons use the equipment mesh pool. The 3DS staging list also includes
-  the default.ide weapon models in pickup_meshes.inc. Online type 1 is
-  display-only. Only the server grants online rewards.
+  the default.ide weapon models in pickup_meshes.inc. Online type 1 stays
+  visible and reports continued contact every three seconds. Type 14 requires
+  a vehicle. Bribes also work in vehicles. Only the server grants online rewards.
   Offline 0213 and 032B items use the shared pickup pool. Walking over an
   eligible item restores health or armour, removes one wanted star, grants
   money or gives the weapon with explicit or default ammunition. Street

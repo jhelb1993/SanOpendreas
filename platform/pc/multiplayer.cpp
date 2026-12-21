@@ -58,6 +58,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <GL/gl.h>
+#include "platform/pc/checkpoint_render.h"
 #include <cstdio>
 #include <cstring>
 
@@ -267,6 +268,11 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
     }
     bool detonated[Capacity]{};
     bool wasInside=current().occupied;
+    if (g.serverPlacement) {
+        // A new RPC 70 supersedes a leave task even for the same seat.
+        pc_car::cancelBoard();
+        clearSurf(0);
+    }
     if (!g.riding || !g.seat || !wasInside || g.dead() || g.spectating)
         bikePassenger={};
     auto& target=current();
@@ -372,7 +378,7 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
         }
         if (fresh || v.damageDirty) {
             // RepairVehicle pairs full health with an empty damage mask.
-            if (!fresh && v.healthDirty && v.hp==1000 && v.damage==mp::VehicleDamage{}) {
+            if (!fresh && (v.healthDirty || v.repairPending) && v.hp==1000 && v.damage==mp::VehicleDamage{}) {
                 auto ignition=c.ignition;
                 repair(c);
                 c.ignition=ignition;
@@ -381,11 +387,14 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             const unsigned previousBurst=c.burst;
             applyDamage(c,v,!fresh && unsigned(modelFor(c.type).ide.id)==v.model);
             if (!fresh && (c.burst&~previousBurst)) pc_audio::event(c,aeveh::EV_TYRE_BURST);
-            v.damageDirty=false;
+            v.damageDirty=v.repairPending=false;
         }
         const bool wasAlive=!fresh && c.health>0;
         applyVehicleShot(v);
-        if (v.healthDirty && v.hp>=250) c.burnTicks=c.wreckTicks=0;
+        if (v.healthDirty && v.hp>0) {
+            c.wreckTicks=0;
+            if (v.hp>=250) c.burnTicks=0;
+        }
         // A local script can blow up an empty vehicle between network ticks.
         if (!fresh && !v.correction && !c.health && c.wreckTicks && !driven) v.hp=0;
         v.healthDirty=false;
@@ -407,7 +416,10 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
         if (!c.occupied || g.seat) c.hornHeld=false;
         if (fresh || v.sirenDirty) c.siren=v.siren;
         v.sirenDirty=false;
-        if (c.occupied) selected=i;
+        if (c.occupied) {
+            selected=i;
+            c.doorSeat=g.seat;
+        }
         const bool foreignSeat=g.seat && !c.occupied;
         // A repeated stop must not erase a new local impact. A moving
         // remote body or explicit server correction still takes priority.
@@ -442,7 +454,7 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             explode(c);
             detonated[i]=true;
         }
-        if (!v.hp && (fresh || c.remoteDriver || (c.occupied && g.seat))) v.deathReported=true;
+
         if (v.hp>=250) c.wreckTicks=0;
         c.health=v.hp;
         c.speed=c.lateral=c.vertical=0;
@@ -515,22 +527,25 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
                 }
             } else c.burnTicks=0;
             if (!c.health) {
-                if (!v.deathReported && !c.wreckTicks) {
+                if (!v.wrecked && !v.deathReported && !c.wreckTicks) {
                     explode(c);
                     detonated[i]=true;
                 }
                 // Publish the final health before the occupant's death
                 // clears riding. Passengers never own this transition.
-                if (detonated[i] && v.hp>0) {
-                    if (c.occupied) {
-                        float vel[]={vx(c),vy(c),c.vertical};
-                        g.drive(carSpawn(c),vel,0,0,0);
-                    } else sendMotion(i,false,true);
+                if (detonated[i] && v.hp>0 && c.occupied) {
+                    float vel[]={vx(c),vy(c),c.vertical};
+                    g.drive(carSpawn(c),vel,0,0,0);
                 }
+                const bool publishLoose=detonated[i] && !c.occupied && v.hp>0 && !v.deathReported;
                 v.hp=0;
                 g.reportVehicleDeath(v.id);
+                if (publishLoose && v.deathReported) sendMotion(i,false,true);
             } else if (!v.deathReported && model.ide.id==int(v.model)) {
-                if (waterState(c)==WaterState::Drowning) g.reportVehicleDeath(v.id);
+                if (!model.boat() && waterState(c)==WaterState::Drowning) {
+                    const float dx=c.x-player::g.x,dy=c.y-player::g.y,dz=c.z-player::g.z;
+                    if (dx*dx+dy*dy+dz*dz<200.f*200.f) g.reportVehicleDeath(v.id,true);
+                }
             }
         }
         looseTime-=1.f/60;
@@ -1203,34 +1218,8 @@ void drawMarkers() {
         }
         glEnd();
     }
-    for (auto& m:g.checkpoints) if (m.id>=0) {
-        float r=fminf(100,m.radius);
-        glColor3ub(255,m.id ? 186 : 44,36);
-        glBegin(GL_TRIANGLES);
-        for (int i=0;i<32;i++) {
-            float a=i*.19634954f,b=a+.19634954f;
-            auto vertex=[&](float angle,float rad) {
-                glVertex3f(m.x+cosf(angle)*rad,m.z-.65f,-m.y-sinf(angle)*rad);
-            };
-            vertex(a,r); vertex(b,r); vertex(a,r*.84f);
-            vertex(b,r); vertex(b,r*.84f); vertex(a,r*.84f);
-        }
-        float dir=atan2f(m.nextY-m.y,m.nextX-m.x);
-        float dx=cosf(dir),dy=sinf(dir);
-        for (int i=0;i<4;i++) {
-            float a=i*1.57079633f,b=a+1.57079633f;
-            if (m.id && (m.nextX!=m.x || m.nextY!=m.y)) {
-                glVertex3f(m.x+dx,m.z+1,-m.y-dy);
-                glVertex3f(m.x+dy*cosf(a)*.45f,m.z+1+sinf(a)*.45f,-m.y+dx*cosf(a)*.45f);
-                glVertex3f(m.x+dy*cosf(b)*.45f,m.z+1+sinf(b)*.45f,-m.y+dx*cosf(b)*.45f);
-            } else {
-                glVertex3f(m.x,m.z+.45f,-m.y);
-                glVertex3f(m.x+.45f*cosf(a),m.z+1.5f,-m.y+.45f*sinf(a));
-                glVertex3f(m.x+.45f*cosf(b),m.z+1.5f,-m.y+.45f*sinf(b));
-            }
-        }
-        glEnd();
-    }
+    for (const auto& m:g.checkpoints)
+        pc_checkpoint::draw(m,previousTick,{player::g.x,player::g.y,player::g.z},activeView->yaw);
     const mp::Session::Pickup* nearest[mp::Session::VisiblePickups];
     const int count=g.nearbyPickups(activeView->x,activeView->y,activeView->z,nearest);
     for (int i=0;i<count;i++) {
@@ -2383,8 +2372,32 @@ void followObject() {
 }
 float gravityScale() { return mp_playing() ? game().world.gravity/.008f : 1.f; }
 bool ghostCars() { return mp_playing() && game().world.ghost; }
-unsigned constrain(float& x,float& y) {
-    return mp_playing() && !game().world.interior ? game().world.bounds.constrain(x,y) : 0;
+// CLocalPlayer::ProcessWorldBoundaries / ProcessVehicleWorldBoundaries.
+// Keep the local clamp for warps outside the server area and narrow corners.
+bool enforceBounds(float& x,float& y,float& z,float& vx,float& vy,float& vz) {
+    if (!mp_playing()) return false;
+    auto& g=game();
+    if (g.world.interior || g.spectating || g.dead() || (g.riding && g.seat)) return false;
+    const auto& bounds=g.world.bounds;
+    const unsigned hit=bounds.constrain(x,y);
+    if (!hit) return false;
+    auto& line=g.banners[5];
+    line.start=previousTick;
+    line.duration=1000;
+    strcpy(line.text,"Stay within the ~r~world boundries");
+    if (!g.riding) {
+        // Reuse SET_CURRENT_CHAR_WEAPON (01B9) without clearing ammo or slots.
+        g.gear=*pc_weapons::inventory(1);
+        g.gear.selected=0;
+        pc_scm::applyGear(g.gear,false);
+    }
+    // CEntity::EnforceWorldBoundries uses velocity per 50 Hz tick.
+    z+=.04f;
+    bool bounce=false;
+    if ((hit&1) && vx!=0) { vx=x==bounds.xmin ? 10.f : -10.f; bounce=true; }
+    if ((hit&2) && vy!=0) { vy=y==bounds.ymin ? 10.f : -10.f; bounce=true; }
+    if (bounce) vz=5.f;
+    return bounce;
 }
 // One fixed-step sample per local driver frame. Require a grounded takeoff
 // so server warps into the air cannot themselves award a jump.
@@ -2521,7 +2534,17 @@ int freeSeat(int slot,bool passenger) {
         if (g.canBoard(carIDs[slot],i)) return int(i);
     return -1;
 }
-bool startBoard(int slot,unsigned place) { return game().startBoard(carIDs[slot],place,place ? -1 : manualDriver(slot)); }
+bool startBoard(int slot,unsigned place) {
+    auto& g=game();
+    if (!g.startBoard(carIDs[slot],place,place ? -1 : manualDriver(slot))) return false;
+    // CLocalPlayer::ProcessPassengerEntry puts away the parachute.
+    if (place && pc_weapons::inventory(1)->selected==46) {
+        g.gear=*pc_weapons::inventory(1);
+        g.gear.selected=0;
+        pc_scm::applyGear(g.gear,false);
+    }
+    return true;
+}
 bool finishBoard() { return game().finishBoard(); }
 void cancelBoard() {
     auto& g=game();
@@ -2583,9 +2606,16 @@ void drive(float vx,float vy,int steer,int keys) {
     }
     const bool active=pc_weapons::driving() && !mp_modal() && !mp_typing();
     const bool aiming=active && pc_weapons::aiming();
-    float eye[3]={};
-    const float yaw=pc_weapons::shotYaw(),pitch=pc_weapons::shotPitch();
-    if (aiming || pc_weapons::reloading()) pc_weapons::aimEye(yaw,pitch,eye);
+    float eye[3]={c.x,c.y,c.z};
+    float yaw=pc_weapons::shotYaw(),pitch=pc_weapons::shotPitch();
+    if (aiming || pc_weapons::reloading() || (active && player::g.fired))
+        pc_weapons::aimEye(yaw,pitch,eye);
+    else if (activeView) {
+        // Driver camera heartbeat uses the current view, even without a weapon.
+        eye[0]=activeView->x; eye[1]=activeView->y; eye[2]=activeView->z;
+        yaw=activeView->yaw;
+        pitch=activeView->pitch;
+    }
     g.gear=*pc_weapons::inventory(1);
     g.aim(aiming,active && player::g.fired,eye,yaw,pitch,player::g.weapon.clip,pc_weapons::reloading());
     if (aiming && !g.seat) keys|=pc_weapons::localDriveAim().yaw>0 ? 256 : 64;
@@ -2651,6 +2681,7 @@ void seats(int slot,const float*,const unsigned char* light) {
         glPopMatrix();
     }
 }
+bool frozen() { return !game().controllable; }
 bool controllable() { return game().controllable && !game().passengerShop.car && !game().spectating && !game().dead(); }
 void fall(int points) {
     auto& g=game();
@@ -3608,7 +3639,6 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         };
         g.playerQuit=[](unsigned id) {
             pc_scm::runtime().damage.remove(scm::Parent::Char,1001+id);
-            for (auto& v:game().cars) if (v.hitBy==int(id)) v.hitBy=65535;
         };
         vehicles = view->draw_vehicle;
         pc_scm::onlineLinks(true);
@@ -3667,6 +3697,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     if (g.moved || g.turned) {
         const auto &p = g.spawn;
         if (g.moved) {
+            platformSupport={};
             auto& car=pc_car::current();
             if (car.stage!=pc_car::Stage::Free) {
                 car.entryDoor()=0;
@@ -3701,7 +3732,13 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     const auto streamFocus=g.spectating ? spectator.focus(g,*view,now) :
         mp::Spawn{player::g.x,player::g.y,player::g.z};
     g.prioritize(streamFocus,pinned);
+    if (g.serverPlacement) platformSupport={};
     syncCars(dt,streamFocus,pinned.vehicle);
+    g.serverPlacement=false;
+    if (g.exitRequested && pc_car::current().occupied && carIDs[pc_car::selected]==g.riding) {
+        g.exitRequested=false;
+        pc_car::scriptLeave(true);
+    }
     for (int i=0;i<pc_car::Capacity;++i) {
         const auto& c=pc_car::cars[i];
         if (carIDs[i] && c.exists) vehicleHistory[i].record(carSpawn(c),now);
@@ -3712,7 +3749,11 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         for (auto& r:g.peers) {
             if (!r.door.taking || r.door.vehicle!=g.riding || now-r.door.start>6000 ||
                 r.car || !r.synced || r.health<=0 || now-r.time>400 || r.animation!=1047) continue;
-            if (pc_car::dragDriver(r.to.x,r.to.y,r.to.z)) break;
+            if (pc_car::dragDriver(r.to.x,r.to.y,r.to.z)) {
+                // CRemotePlayer::ChangeState, after the local seat is released.
+                g.banners[5]={now,1000,"~r~Car Jacked~w~!"};
+                break;
+            }
             r.door={}; // Resistance or an obstructed exit ends this attempt.
         }
     }
@@ -3828,11 +3869,15 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         p.speed=0;
         p.fired=false;
         col::Hit ground;
-        if (col::groundAt(p.x,p.y,p.z+.65f,p.z-3.f,ground) && ground.nz>.5f) {
+        const bool floorFound=col::groundAt(p.x,p.y,p.z+.65f,p.z-3.f,ground) && ground.nz>.5f;
+        if (floorFound) {
             const float age=g.deathAge()*.001f;
             p.z=fmaxf(ground.z,p.z-9.81f*age*dt);
         }
         pc_actor_tick(deathMotion,dt);
+        if (pc_actor_motion()==deathMotion && pc_actor_phase()>=1.f &&
+            floorFound && p.z-ground.z<.1f)
+            g.deathSettled();
     }
     if (player::g.armour!=g.armour) pc_scm::setPlayerArmour(g.armour);
     const auto &local = player::g;
@@ -3952,6 +3997,11 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     }
     if (g.spectating) spectator.update(g,*view,now,dt);
     reportCameraTarget(view);
+    const int hit=g.spectating || g.dead() ? 0 : pc_weapons::networkTarget();
+    if (hit>int(mp::Session::MaxRemote))
+        g.weaponTarget(65535,g.actors[hit-1-mp::Session::MaxRemote].id);
+    else if (hit>0) g.weaponTarget(avatars[hit-1].id);
+    else g.weaponTarget();
     if (g.spectating) {
         mp_camera saved;
         bool fixed=mp_fixed_view(view,&saved);
@@ -4586,7 +4636,8 @@ static void drawTags(float width,float height,float focal) {
         pc_visibility::TagRect rect{};
         if (tag) {
             const char* name=game().nickname(avatar.id);
-            snprintf(label,sizeof label,"%s (%d)",*name ? name : "Player",avatar.id);
+            snprintf(label,sizeof label,"%s (%d)%s",*name ? name : "Player",avatar.id,
+                     game().playerPaused(game().peers[c.slot]) ? " [AFK]" : "");
             half=.5f*pc_text_width(label,14);
             float extent=fmaxf(37,half)+2;
             rect={u-extent,b-26,u+extent,b+(a.armour ? 16.f : 10.f)};
@@ -4611,8 +4662,8 @@ static void drawTags(float width,float height,float focal) {
         pc_menu_text(label,u-half,b-24,14,score.rgb);
         box(u-37,b,74,a.armour ? 14 : 8,0x160e10);
         box(u-35,b+2,70,4,0x551818);
-        box(u-35,b+2,.7f*a.health,4,0xd63838);
-        if (a.armour) box(u-35,b+8,.7f*a.armour,4,0xd6e0ee);
+        box(u-35,b+2,.7f*std::clamp(int(a.health),0,100),4,0xd63838);
+        if (a.armour) box(u-35,b+8,.7f*std::clamp(int(a.armour),0,100),4,0xd6e0ee);
     }
 }
 // Server strings use tabs, colour tags and GTA formatting controls.
@@ -5378,6 +5429,8 @@ void mp_draw(float width, float height) {
             if (*line.text && previousTick-line.time<8000)
                 pc_menu_text(line.text,width*.59f,height*.32f+18*i,13,0xffffff);
         }
+        if (!mp_dead() && game().choosingClass() && !mp_spectating() && !mp_modal())
+            pc_menu_text("Change class after death",30,54,14,0xffca72);
         if (mp_dead() && !mp_spectating() && !mp_modal())
             pc_menu_text(game().choosingClass() ? "Returning to class selection" : "Jump to change class",
                          width*.5f-90,height*.75f,16,0xffca72);
@@ -5389,7 +5442,7 @@ void mp_draw(float width, float height) {
 #elif defined(__SWITCH__)
         pc_menu_text("MINUS CHAT   UP+MINUS PLAYERS   PLUS LEAVE", 30, 32, 12, 0x6defbe);
 #else
-        pc_menu_text("ONLINE   T CHAT   TAB PLAYERS   M MAP   F4 LEAVE", 30, 32, 12, 0x6defbe);
+        pc_menu_text("T CHAT   TAB PLAYERS   M MAP   F4 CLASS   SHIFT+F4 LEAVE", 30, 32, 12, 0x6defbe);
 #endif
         return;
     }

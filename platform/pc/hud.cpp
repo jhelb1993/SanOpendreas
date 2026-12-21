@@ -292,20 +292,19 @@ void markers(const original_world& world,float c,float s,float radius) {
         // 018A / 018B semantics, indexed by the server's slot, independent of SCM handles.
         const auto& session=mp_game::radarSession();
         const auto& vis=session.visibility;
-        auto marker=[&](unsigned id,float mx,float my) {
+        auto marker=[&](unsigned id) {
+            float mx,my;
+            if (!session.radarPlayer(id,mx,my)) return;
             const auto& score=session.scores[id];
-            if (id==session.id || !score.alpha) return;
             unsigned col=score.rgb;
             draw(mx,my,IconCount,4,false,{uint8_t(col>>16),uint8_t(col>>8),uint8_t(col),score.alpha});
         };
         if (vis.mode==2 || (vis.mode==1 && !vis.snapshot)) {
             for (const auto& peer:session.peers)
-                if (unsigned(peer.id)<1000) marker(peer.id,peer.to.x,peer.to.y);
+                if (peer.id>=0) marker(peer.id);
         } else if (vis.mode==1) {
-            for (unsigned id=0;id<1000;id++) {
-                const auto& score=session.scores[id];
-                if (score.marked) marker(id,score.x,score.y);
-            }
+            for (unsigned id=0;id<1000;id++)
+                if (session.scores[id].marked || session.peerSlot[id]) marker(id);
         }
         const auto* icons=session.icons;
         for (int i=0;i<100;i++) {
@@ -316,7 +315,7 @@ void markers(const original_world& world,float c,float s,float radius) {
                  {uint8_t(col>>24),uint8_t(col>>16),uint8_t(col>>8),uint8_t(col)});
         }
         if (mp_game::checkpoint(false,x,y)) draw(x,y,IconCount,6,false,{255,44,36,255});
-        if (mp_game::checkpoint(true,x,y)) draw(x,y,IconCount,6,false,{255,186,36,255});
+        if (mp_game::checkpoint(true,x,y)) draw(x,y,IconCount,6,false,{255,44,36,255});
         return;
     }
     const auto& war=pc_scm::rules().war;

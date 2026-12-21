@@ -1705,9 +1705,9 @@ void begin(Stage stage,int motion) {
     pc_actor_tick(motion,0);
 }
 
-bool leave(bool immediate,bool manual=false) {
+bool leave(bool immediate,bool manual=false,bool forced=false) {
     auto& c=current();
-    if (!immediate && !c.access.canPlayerExit()) return false;
+    if (!immediate && !forced && !c.access.canPlayerExit()) return false;
     const auto& aircraft=modelFor(c.type);
     if (!immediate && c.stage==Stage::Free && (aircraft.plane() || aircraft.rotor())) {
         col::Hit floor;
@@ -1755,8 +1755,8 @@ bool leave(bool immediate,bool manual=false) {
         }
         return false;
     }
-    if (c.stage!=Stage::Free || c.shuffleTicks || magnitude(c)>1 || (!c.contacts && !c.supported && !(mp_playing() && mp_game::passenger())) ||
-        fabsf(c.vertical)>1 || fabsf(c.pitchRate)+fabsf(c.rollRate)>1) return false;
+    if (c.stage!=Stage::Free || c.shuffleTicks || (!forced && (magnitude(c)>1 || (!c.contacts && !c.supported && !(mp_playing() && mp_game::passenger())) ||
+        fabsf(c.vertical)>1 || fabsf(c.pitchRate)+fabsf(c.rollRate)>1))) return false;
     if (mp_playing()) c.doorSeat=mp_game::seat();
     const int preferred=modelFor(c.type).doorSide(c.doorSeat);
     for (int side:{preferred,-preferred}) {
@@ -2084,10 +2084,16 @@ void pc_car::cancelBoard() {
         pc_actor_tick(PC_IDLE,0);
     }
 }
-void pc_car::scriptLeave() {
+void pc_car::scriptLeave(bool forced) {
     if (current().occupied && current().stage==Stage::Free) {
         current().shuffleTicks=0;
-        if (leave(false) && !current().occupied && mp_playing()) mp_game::leaveCar();
+        if (!leave(false,forced,forced) && forced) {
+            // No safe door. Honour the removal even when both exits are blocked.
+            auto& c=current();
+            c.occupied=false;
+            pc_walk_resume(c.x,c.y,c.z+modelFor(c.type).roofZ+.1f);
+        }
+        if (!current().occupied && mp_playing()) mp_game::leaveCar();
     }
 }
 bool pc_car::scriptBoard(int car,int place,int timeout,bool warp) {
@@ -2123,12 +2129,13 @@ bool pc_car::scriptBoard(int car,int place,int timeout,bool warp) {
     return true;
 }
 
-static int nearDoor(pc_car::Approach& chosen) {
+static int nearDoor(pc_car::Approach& chosen,int* passengerSeat=nullptr) {
     using namespace pc_car;
     const auto& p=player::g;
     if (current().occupied || current().stage!=Stage::Free) return -1;
     int nearest=-1;
-    float best=2.2f;
+    // CLocalPlayer::ProcessPassengerEntry measures from the vehicle centre.
+    float best=passengerSeat ? 8.f : 2.2f;
     for (int i=0;i<Capacity;i++) {
         const auto& car=cars[i];
         if (!car.exists || !car.health || !car.access.canEnter(true) || magnitude(car)>1.5f || fabsf(p.z-car.z)>1.6f) continue;
@@ -2143,20 +2150,31 @@ static int nearDoor(pc_car::Approach& chosen) {
             point(car,door[0],door[1],x,y);
         } else point(car,side*1.3f,.15f,x,y);
         float d=hypotf(p.x-x,p.y-y);
-        if (mp_playing() && modelFor(car.type).boat() && d<=best) {
+        int place=0;
+        if (passengerSeat) {
+            d=hypotf(hypotf(p.x-car.x,p.y-car.y),p.z+.9f-car.z);
+            if (d>=best) continue;
+            place=mp_game::freeSeat(i,true);
+            if (place<1) continue;
+        }
+        if (mp_playing() && m.boat() && d<=best) {
             float pos[3],level;
-            entryPoint(modelFor(car.type),0,side,pos);
+            entryPoint(m,place,side,pos);
             Landing edge{};
             point(car,pos[0],pos[1],edge.x,edge.y);
             if (!water::levelAt(edge.x,edge.y,level)) continue;
             edge.z=level-1.25f;
             chosen={}; chosen.side=side; chosen.count=1; chosen.points[0]=edge;
+            if (passengerSeat) *passengerSeat=place;
             nearest=i; best=d;
             continue;
         }
         if (player::isSwimming()) continue;
         Approach candidate;
-        if (d<=best && approach(car,side,candidate)) { nearest=i; best=d; chosen=candidate; }
+        if (d<=best && approach(car,side,candidate,place)) {
+            if (passengerSeat) *passengerSeat=place;
+            nearest=i; best=d; chosen=candidate;
+        }
     }
     return nearest;
 }
@@ -2225,12 +2243,12 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                     view->pitch=.18f;
                 }
             } else {
-                int slot=nearDoor(route);
-                int seat=slot<0 ? -1 : mp_game::freeSeat(slot,input->aim);
+                int seat=-1;
+                int slot=nearDoor(route,input->aim ? &seat : nullptr);
+                if (slot>=0 && !input->aim) seat=mp_game::freeSeat(slot,false);
                 if (seat>=0) {
                     auto& target=cars[slot];
-                    const bool reachable=((target.upZ()>.65f || modelFor(target.type).bike()) &&
-                        (!seat || modelFor(target.type).boat() || approach(target,route.side,route,seat)));
+                    const bool reachable=target.upZ()>.65f || modelFor(target.type).bike();
                     if (reachable && mp_game::startBoard(slot,seat)) {
                         if (!seat && modelFor(target.type).bike()) target.roll=target.rollRate=0;
                         selected=slot;
@@ -2302,9 +2320,8 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
                     pc_walk_camera(view,turn,look,dt);
                     return;
                 }
-                unsigned hit=mp_game::constrain(c.x,c.y);
-                if (hit) {
-                    float x=hit&1 ? 0 : vx(c),y=hit&2 ? 0 : vy(c);
+                float x=vx(c),y=vy(c);
+                if (mp_game::enforceBounds(c.x,c.y,c.z,x,y,c.vertical)) {
                     c.speed=y*cosf(c.heading)-x*sinf(c.heading);
                     c.lateral=x*cosf(c.heading)+y*sinf(c.heading);
                 }
