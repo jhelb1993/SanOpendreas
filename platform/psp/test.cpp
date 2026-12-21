@@ -1,21 +1,27 @@
+#include "game/combat_rules.h"
+#include "game/vehicle_interaction.h"
 #include <initializer_list>
 #include "actors.h"
 #include "clip.h"
 #include "game/collision.h"
+#include "game/pedmove_core.h"
 #include <cassert>
 #include <cstdio>
 #include <cmath>
 
 namespace street {
+void patrolForTest();
 void theftFixture();
 void damageFixture();
 bool displacedForTest();
 Point carForTest();
 Point wheelForTest();
 unsigned flatsForTest();
+void handlingForTest();
 Point steeringForTest(unsigned,float,float,bool=false);
 float flatPullForTest(unsigned);
 bool panelsForTest();
+unsigned chaosForTest();
 void wantedFixture(unsigned);
 float policeRange(bool);
 void commandeerForTest();
@@ -32,9 +38,13 @@ void bikeFixture(unsigned,float,float);
 const vw_place* riderForTest();
 Point stuntForTest();
 Point motionForTest(unsigned);
+void movementFixture();
+Point movementForTest();
+bool crouchingForTest();
 void parkForTest(float,float,float);
 void advanceClock(float);
 void combatForTest(float,float,bool,bool=false);
+bool proneForTest();
 int healthForTest();
 void prepareOpponent(bool,unsigned,int);
 float rangeForTest();
@@ -109,6 +119,26 @@ static void audioTest() {
     puts("PSP PCM samples, panning, siren loop, pause and stop passed");
 }
 int main(int argc,char** argv) {
+    using namespace vehicle_action;
+    for (float sign:{-1.f,1.f}) {
+        for (bool side:{false,true}) {
+            auto roll=[&](float v,bool bike) { return canRoll(side ? 0 : sign*v,side ? sign*v : 0,bike); };
+            assert(!roll(15.81f,false) && roll(15.82f,false));
+            assert(roll(35.35f,false) && !roll(35.36f,false));
+            assert(!roll(13.22f,true) && roll(13.23f,true) && roll(36,true));
+        }
+    }
+    static_assert(canRoll(15,5,false) && canRoll(25,25,false) && !canRoll(15,5,true,true));
+    static_assert(finish(Stage::Open,true,false,false).next==Stage::Pull);
+    static_assert(finish(Stage::Shut,true,false,false).seat==Seat::Reject);
+    static_assert(finish(Stage::Leave,false,false,false).seat==Seat::Release);
+    unsigned tyreMask=0,panels=0;
+    assert(!puncture(tyreMask,1,true) && puncture(tyreMask,1) && !puncture(tyreMask,1));
+    assert(mark(panels,2) && !mark(panels,2) && mark(panels,6) && panels==6);
+    unsigned fuse=299;
+    assert(advanceFire(fuse,1u,300u) && !advanceFire(fuse,1u,300u));
+    assert(afterHit(100,120)==1 && afterHit(0,120)==0 && blastPower(9)==0);
+
     if (argc!=4 || !openWorld(argv[1]) || !openTerrain(argv[3])) return 1;
     // A road triangle crossing both the near plane and the GE guard band.
     guard::Frustum guard;
@@ -265,6 +295,50 @@ int main(int argc,char** argv) {
         puts("PSP stoppie, bonus thresholds, crash cancellation and single payment passed");
         puts("PSP rider at 100 m, wheelie, hop, impact and recovery passed");
     }
+    // Replay the same straight line on the real terrain at three update rates.
+    static_assert(pedmove::contacts(0,2,30)==1 && pedmove::contacts(2,17,30)==2);
+    static_assert(pedmove::contacts(29,18,30)==3 && pedmove::contacts(0,2,30,6)==0);
+    static_assert(pedmove::launchRight(.3f) && !pedmove::launchRight(.9f));
+    for (int hz:{20,30,60}) {
+        for (int gait=0;gait<4;gait++) {
+            street::movementFixture();
+            for (int i=0;i<30;i++) street::update({},1.f/hz);
+            auto start=street::movementForTest();
+            street::Controls keys{};
+            keys.forward=gait==0 ? .4f : 1;
+            keys.fast=gait==2;
+            keys.duck=gait==3;
+            for (int i=0;i<hz;i++) {
+                street::update(keys,1.f/hz);
+                keys.duck=false;
+                street::draw();
+            }
+            auto end=street::movementForTest();
+            printf("PSP %d Hz gait %d distance %.3f contacts %.0f\n",hz,gait,start.x-end.x,end.z-start.z);
+            constexpr float expected[]={1.3f,4.5f,7.4f,3.406f};
+            constexpr int contacts[]={2,3,4,3};
+            assert(fabsf(start.x-end.x-expected[gait])<.02f);
+            assert(end.z-start.z==contacts[gait]);
+            assert(street::crouchingForTest()==(gait==3));
+            keys.fast=true;
+            street::update(keys,1.f/hz);
+            assert(!street::crouchingForTest());
+        }
+        street::reset();
+        street::Controls keys{};
+        keys.jump=true;
+        float peak=0,landed=0;
+        for (int i=1;i<=2*hz;i++) {
+            street::update(keys,1.f/hz);
+            keys.jump=false;
+            street::draw();
+            const float height=street::movementForTest().y;
+            peak=fmaxf(height,peak);
+            if (peak && !height && !landed) landed=float(i)/hz;
+        }
+        printf("PSP %d Hz jump peak %.3f m landing %.3f s\n",hz,peak,landed);
+        assert(fabsf(peak-.922f)<.01f && landed>.8f && landed<.86f);
+    }
     street::reset();
     input={}; input.jump=true;
     auto standing=street::update(input,.01f);
@@ -309,6 +383,7 @@ int main(int argc,char** argv) {
         assert(a.x>1 && a.x<12 && a.z<1000 && b.z<1000);
         assert(side ? b.y<-3 : b.x>3);
     }
+    street::handlingForTest();
     for (unsigned id=street::PedCount;id<=street::Patrol;id++) {
         for (float speed:{5.f,10.f,15.f,20.f}) {
             auto right=street::steeringForTest(id,speed,1);
@@ -317,7 +392,7 @@ int main(int argc,char** argv) {
                    id,3.6f*speed,right.x*57.29578f,right.y*57.29578f,right.z);
             assert(fabsf(right.y+left.y)<.001f);
             assert(right.y>0 && fabsf(right.z)<.1f);
-            if (speed==15) assert(right.y>.65f && right.x>.45f);
+            if (speed==15) assert(right.y>.35f && right.y<1.f && right.x>.45f);
         }
     }
     auto lock=[](float speed,float stick,bool hand=false) {
@@ -412,7 +487,7 @@ int main(int argc,char** argv) {
     for (int i=0;i<1500;i++) {
         street::update({},1.f/60);
         if (i%15==0) street::draw();
-        if (i<230) assert(street::policeRange(false)<0);
+        if (i<359) assert(street::policeRange(false)<0);
         if (street::hud(0,radar).busted) { arrested=true; break; }
     }
     assert(arrested);
@@ -421,18 +496,18 @@ int main(int argc,char** argv) {
 
     street::reset();
     street::wantedFixture(105);
-    for (int i=0;i<630 && street::policeRange(true)<0;i++) street::update({},1.f/60);
+    for (int i=0;i<950 && street::policeRange(true)<0;i++) street::update({},1.f/60);
     assert(street::policeRange(true)>0);
     street::commandeerForTest();
     input={}; input.forward=1;
-    for (int i=0;i<290;i++) street::update(input,1.f/60);
+    for (int i=0;i<420;i++) street::update(input,1.f/60);
     assert(street::backupActive() && street::driving());
     street::reset();
     street::wantedFixture(220);
     for (int i=0;i<900;i++) {
         street::update({},1.f/60);
         if (i%10==0) street::draw();
-        if (i<470) assert(!street::backupActive());
+        if (i<539) assert(!street::backupActive());
     }
     printf("Reinforcements %d, health %u, cop %.2f\n",street::backupActive(),street::combat().health,street::policeRange(true));
     assert(street::backupActive() && street::combat().health<100);
@@ -442,7 +517,8 @@ int main(int argc,char** argv) {
     input={}; input.forward=1;
     for (int i=0;i<110;i++) street::update(input,1.f/60);
     assert(!street::hud(0,radar).busted && street::driving());
-    puts("PSP dispatch, arrest, release, backup and driving escape passed");
+    street::patrolForTest();
+    puts("PSP dispatch, blocked roads, full pool, despawn, arrest interruption and escape passed");
     street::reset();
     auto first=street::hud(0,radar);
     assert(first.minutes==720 && !first.stars && radar[0]==0 && radar[36*64]);
@@ -456,8 +532,39 @@ int main(int argc,char** argv) {
     street::update(input,.016f);
     assert(street::healthForTest()==100);
     for (int i=0;i<18;i++) { street::update({},.016f); street::draw(); }
-    assert(street::healthForTest()==82);
+    auto advance=[&](int frames,street::Controls controls={}) {
+        for (int i=0;i<frames;i++) {
+            street::update(controls,1.f/60);
+            street::draw();
+        }
+    };
+    assert(street::healthForTest()==94);
+    static_assert(combat_rules::assisted(false,false));
+    static_assert(!combat_rules::assisted(false,true));
+    static_assert(!combat_rules::trigger(true,false,true,false,true,true));
+    static_assert(!combat_rules::trigger(true,false,false,true,false,true));
+    static_assert(combat_rules::magazine(4,17)==4);
+    static_assert(combat_rules::reloadTicks(combat_rules::stats(22),true)==35);
+    for (bool stomp:{false,true}) {
+        street::combatForTest(0,-1,false);
+        advance(30);
+        advance(76,input);
+        assert(street::healthForTest()==70 && street::proneForTest());
+        if (stomp) {
+            advance(40,input);
+            assert(street::healthForTest()==45 && street::proneForTest());
+        }
+        advance(240);
+        assert(!street::proneForTest() && street::healthForTest()==(stomp ? 45 : 70));
+    }
     for (int i=0;i<30;i++) street::update({},.016f);
+    puts("PSP three-hit combo, grounded kick and recovery passed");
+    street::combatForTest(0,-6,false);
+    advance(30);
+    input={}; input.swap=1; advance(1,input);
+    input={}; input.aim=input.attack=input.fast=true; input.forward=1;
+    advance(5,input);
+    assert(!street::combat().locked && street::combat().ammo==17 && street::healthForTest()==100);
     for (int cover=0;cover<3;cover++) {
         bool wall=cover==2;
         street::combatForTest(wall ? 5 : 1,wall ? 0 : -8,cover==1,wall);
@@ -476,24 +583,24 @@ int main(int argc,char** argv) {
         if (cover) continue;
         for (int i=0;i<63;i++) { street::update(input,.016f); street::draw(); }
         assert(street::healthForTest()==0 && !street::combat().locked);
+        // Repeated shots on one victim within ten seconds count once.
+        assert(!street::hud(0,radar).stars);
+        assert(street::chaosForTest()>=29 && street::chaosForTest()<=30);
+        street::wantedFixture(50);
         assert(street::hud(0,radar).stars==1);
         street::advanceClock(120);
         assert(!street::hud(0,radar).stars);
         puts("PSP clock rollover, radar, weapon icon and wanted decay passed");
         for (int i=0;i<300 && !street::combat().reloading;i++) street::update(input,.016f);
         assert(street::combat().reloading && !street::combat().ammo);
-        for (int i=0;i<65;i++) { street::update({},.016f); street::draw(); }
+        advance(69);
+        assert(street::combat().reloading && !street::combat().ammo);
+        advance(1);
         assert(!street::combat().reloading && street::combat().ammo==17 && street::combat().reserve==51);
     }
     street::reset();
     assert(!street::combat().selected && street::combat().reserve==68);
     assert(!street::hud(0,radar).stars);
-    auto advance=[&](int frames,street::Controls controls={}) {
-        for (int i=0;i<frames;i++) {
-            street::update(controls,1.f/60);
-            street::draw();
-        }
-    };
     street::combatForTest(0,-6,false);
     input={}; input.swap=1;
     advance(1,input);
@@ -557,13 +664,23 @@ int main(int argc,char** argv) {
     street::clearTrafficForTest();
     auto beforeJump=street::carForTest();
     advance(1,input);
+    advance(3);
+    assert(street::driving());
+    advance(1);
     auto exit=street::stuntForTest();
-    assert(!street::driving() && exit.x>0 && street::combat().health<100);
+    assert(!street::driving() && exit.x>0 && street::combat().health==100);
     advance(15);
     assert(street::carForTest().z<beforeJump.z-1 && street::stuntForTest().z<exit.z-.3f);
     advance(190);
     assert(!street::stuntForTest().x);
-    puts("PSP flat tyre, panel variants, carjacking and moving exit passed");
+    street::bikeFixture(street::NRG,16,0);
+    street::clearTrafficForTest();
+    advance(1,input);
+    advance(20);
+    assert(street::driving());
+    advance(1);
+    assert(!street::driving() && street::stuntForTest().x>0 && street::combat().health==100);
+    puts("PSP flat tyre, panel variants, carjacking and moving car and bike exits passed");
     for (unsigned model : {street::PedCount,street::NRG,street::BMX}) for (int side=-1;side<=1;side++) {
         street::driveByFixture(model,side,false);
         advance(20);
@@ -604,7 +721,7 @@ int main(int argc,char** argv) {
         advance(1,input);
         assert(effects[street::Contact]==1 && effects[street::Flash]==(id!=street::Silenced));
         assert(street::healthForTest()==remainingHealth[id]);
-        advance(id==street::Shotgun ? 67 : 55);
+        advance(id==street::Shotgun ? 70 : 55);
         input={}; input.swap=-1;
         advance(1,input);
         assert(street::combat().selected==id-1);
@@ -671,7 +788,7 @@ int main(int argc,char** argv) {
     input.swap=true;
     advance(1,input);
     advance(16);
-    assert(street::healthForTest()==57 && street::combat().health==100);
+    assert(street::healthForTest()==69 && street::combat().health==100);
     opponent(true,17,12);
     advance(140);
     assert(!street::combat().health);

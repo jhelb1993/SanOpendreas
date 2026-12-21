@@ -1,7 +1,21 @@
+#include "game/traffic_route.h"
+#include "game/pursuit.h"
+#include "game/dispatch.h"
+#include "game/arrest.h"
+#include "game/ped_reaction.h"
+#include "game/combat_rules.h"
+#include "game/melee.h"
+#include "game/vehicle_interaction.h"
+#include "game/vehicle_handling.h"
 #include "actors.h"
-#include "platform/pc/street.h"
+#include "game/wanted_rules.h"
+#include "game/weather.h"
 #include "game/collision.h"
 #include "game/pedmove_core.h"
+#include <algorithm>
+#ifndef __PSP__
+#include <cassert>
+#endif
 #include <array>
 #include <cmath>
 #include <initializer_list>
@@ -11,6 +25,7 @@
 namespace street {
 namespace {
 Directory dir;
+handling::Gear ratios[Cash-PedCount][7];
 alignas(64) unsigned char data[MaxBytes];
 const Node* graph;
 struct Actor {
@@ -25,37 +40,83 @@ struct Actor {
     unsigned flats,panels;
     float jacked;
     int health=100;
+    bool knocked;
     float reaction,alert,wait,swing,detour,flash;
     bool brave,hostile,shooting,dropped;
     unsigned rounds,cash;
+    int gear=1;
 };
 Actor hero,cars[8],people[12],seats[4];
+constexpr unsigned RouteBudget=64;
+constexpr pursuit::Budget PatrolRange{72,90};
+float policeFraction;
 struct Unit {
-    unsigned path[64],next,hops;
-    float delay,hold,stuck;
+    unsigned path[RouteBudget],next,hops;
+    veh::Dispatch delay;
+    arrest::Hold hold;
+    int stuck,slow,retry,mission;
     bool deployed;
 };
 Unit units[2];
 float busted;
-bool observed;
 Actor* driver;
 bool pendingDoor,behind,stopToExit;
-constexpr int Approach=-1, Shuffle=Actions, Pull=Actions+1;
+using vehicle_action::Stage;
+struct RollingExit {
+    Actor* car;
+    int side;
+    float ticks;
+} rollingExit;
 struct Door {
     Actor* car;
     Point out;
-    int side,action;
+    int side;
+    Stage action;
     float t;
     bool exiting;
 } door;
-float ride,jumpTime,lift;
+float ride,jumpTime,lift,duckCommand;
+bool crouching,jumping;
+unsigned jumpClip;
+float jumpPhase;
+#ifndef __PSP__
+unsigned stepCount;
+#endif
+// Sample ballistic height independently of the three baked clip lengths.
+void advanceJump(float dt,bool moving,bool sprint) {
+    constexpr float flight=2*pedmove::JumpSpeed/pedmove::Gravity;
+    jumpTime+=dt;
+    if (jumpClip==Jump || jumpClip==JumpRight) {
+        if (jumpTime<dir.duration[jumpClip]) {
+            jumpPhase=jumpTime/dir.duration[jumpClip];
+            return;
+        }
+        jumpTime-=dir.duration[jumpClip];
+        jumpClip=Jump+1;
+    }
+    if (jumpClip==Jump+1) {
+        if (jumpTime<flight) {
+            lift=jumpTime*(pedmove::JumpSpeed-.5f*pedmove::Gravity*jumpTime);
+            jumpPhase=jumpTime/flight;
+            return;
+        }
+        lift=0;
+        jumpTime-=flight;
+        jumpClip=moving ? Jump+2 : Plant;
+        jumpTime*=pedmove::landingRate(moving,sprint);
+    } else if (jumpClip==Jump+2 && sprint) jumpTime+=dt;
+    jumpPhase=jumpTime/dir.duration[jumpClip];
+    if (jumpPhase>=1) jumping=false;
+}
 struct RiderFall { float time,vx,vz,height,vertical; unsigned clip=BikeFall; };
 RiderFall tumble;
 unsigned zoom;
 float yaw,pitch,eyeDistance;
 Camera view;
 pedmove::State motion;
-enum Gait { Idle,Walk,Run,Sprint };
+using Gait=pedmove::MoveState;
+constexpr Gait Idle=pedmove::PEDMOVE_NONE,Walk=pedmove::PEDMOVE_WALK,
+               Run=pedmove::PEDMOVE_RUN,Sprint=pedmove::PEDMOVE_SPRINT;
 struct Cycle { Gait gait; float phase; };
 Cycle active,previous;
 float transition,remaining;
@@ -65,15 +126,24 @@ void animate(Gait gait,float dt) {
     if (active.gait!=gait) {
         previous=active;
         active={gait,gait!=Idle && previous.gait!=Idle ? previous.phase : 0};
-        remaining=transition=previous.gait==Idle && gait>=Run ? .05f : .14f;
+        remaining=transition=pedmove::transitionTime(previous.gait==Idle,gait>=Run);
     }
     const auto& m=dir.model[0];
     float seconds[]={m.idle.duration,m.walk.duration,m.run.duration,m.sprint.duration};
     auto advance=[&](Cycle& c) { c.phase=fmodf(c.phase+dt/seconds[c.gait],1); };
-    bool left=active.phase<.5f;
-    advance(active);
-    if (gait!=Idle && left!=(active.phase<.5f) && !jumpTime)
-        sfx::play(left ? sfx::StepL : sfx::StepR,gait==Walk ? .26f : .39f,gait==Sprint ? 1.13f : 1);
+    const float before=active.phase;
+    if (crouching && gait!=Idle) active.phase=fmodf(before+dt/dir.duration[DuckMove],1);
+    else advance(active);
+    if (gait!=Idle && !jumping) {
+        const unsigned contacts=pedmove::contacts(before,active.phase,1.f,
+            crouching ? pedmove::DuckStepDelay/dir.duration[DuckMove] : 0.f);
+        const float volume=gait==Walk ? .26f : .39f,pitch=gait==Sprint ? 1.13f : 1;
+#ifndef __PSP__
+        stepCount+=unsigned(bool(contacts&1))+unsigned(bool(contacts&2));
+#endif
+        if (contacts&1) sfx::play(sfx::StepL,volume,pitch);
+        if (contacts&2) sfx::play(sfx::StepR,volume,pitch);
+    }
     if (remaining>0) {
         advance(previous);
         remaining=fmaxf(0,remaining-dt);
@@ -111,12 +181,16 @@ float smooth(float t,float lo,float hi) {
 }
 // CTaskComplexEnterCarAsDriver. The CAR clips start at the door and
 // translate the pelvis to the front seat by 0.951, 0.486, -0.350 m.
-bool doorPoint(Actor& car,int side,Point& out) {
+Point doorOffset(const Actor& car,int side) {
     auto seat=rig(car).pivot[0];
     float s=sinf(car.yaw),c=cosf(car.yaw);
     float x=side*(seat.x+.951f),z=seat.z+.486f;
     if (bike(car)) { x=side*.84f; z=seat.z; }
-    float dx=c*x-s*z,dz=s*x+c*z;
+    return {c*x-s*z,0,s*x+c*z};
+}
+bool doorPoint(Actor& car,int side,Point& out) {
+    const auto offset=doorOffset(car,side);
+    const float dx=offset.x,dz=offset.z;
     out={car.x,car.y,car.z};
     moveTerrain(out.x,out.y,out.z,dx,dz,car.yaw,false);
     if (distance(out.x-car.x-dx,out.z-car.z-dz)>.09f || fabsf(out.y-car.y)>.5f) return false;
@@ -135,7 +209,7 @@ void requestDoor() {
     Actor* car=driver;
     if (!car) {
         float best=3.2f;
-        for (auto& b:cars) if (b.model && b.condition>=250 && !onDuty(b) && distance(b.speed,b.lateral)<1 && fabsf(b.y-hero.y)<2 && separation(b,hero)<best) {
+        for (auto& b:cars) if (b.model && b.condition>=vehicle_action::FireThreshold && !onDuty(b) && distance(b.speed,b.lateral)<1 && fabsf(b.y-hero.y)<2 && separation(b,hero)<best) {
             car=&b; best=separation(b,hero);
         }
     }
@@ -147,17 +221,16 @@ void requestDoor() {
         if (!driver || !doorPoint(*car,1,out)) return;
         side=1;
     }
-    // CVehicle::CanPedJumpOutCar uses squared horizontal speed at 50 Hz.
-    float speed2=car->speed*car->speed+car->lateral*car->lateral;
-    if (driver && (bike(*car) ? speed2>=175 : speed2>=250 && speed2<=1250)) {
-        bailOut(*car,out,side);
+    if (driver && vehicle_action::canRoll(car->speed,car->lateral,bike(*car))) {
+        rollingExit={car,side,0};
         return;
     }
-    if (driver && speed2>=1) {
+    if (driver && distance(car->speed,car->lateral)>1) {
         stopToExit=true;
         return;
     }
-    door={car,out,side,driver ? (side==1 ? Shuffle : int(Leave)) : Approach,0,driver!=nullptr};
+    const Stage start=!driver ? Stage::Approach : side>0 && !bike(*car) ? Stage::Shuffle : Stage::Leave;
+    door={car,out,side,start,0,driver!=nullptr};
     car->pitch=car->pitchRate=car->lean=0;
     car->speed=car->spin=car->lateral=car->recoil=car->steer=car->wheelAngle=0;
     if (driver) {
@@ -168,16 +241,24 @@ void requestDoor() {
 }
 unsigned clipIndex() {
     if (bike(*door.car)) return (door.car->model==BMX ? BmxMount : NrgMount)+(door.side>0);
-    if (door.action==Pull) return PullOut;
-    return door.action==Shuffle ? 2*Actions : unsigned(door.action)+(door.side>0 ? Actions : 0u);
+    const unsigned offset=door.side>0 ? Actions : 0u;
+    switch (door.action) {
+    case Stage::Pull: return PullOut;
+    case Stage::Shuffle: return 2*Actions;
+    case Stage::Enter: return offset+Enter;
+    case Stage::Shut: return offset+Shut;
+    case Stage::Leave: return offset+Leave;
+    case Stage::Close: return offset+Close;
+    default: return offset+Open;
+    }
 }
 float clipTime() {
     if (bike(*door.car)) return door.exiting ? 1-door.t : door.t;
-    return door.action==Shuffle && door.exiting ? 1-door.t : door.t;
+    return door.action==Stage::Shuffle && door.exiting ? 1-door.t : door.t;
 }
 void stepDoor(float dt) {
     auto& car=*door.car;
-    if (door.action==Approach) {
+    if (door.action==Stage::Approach) {
         float dx=door.out.x-hero.x,dz=door.out.z-hero.z,d=distance(dx,dz);
         if (d>.035f) {
             float step=fminf(d,dt*1.7f);
@@ -190,56 +271,35 @@ void stepDoor(float dt) {
         car.to=0;
         hero.x=door.out.x; hero.y=door.out.y; hero.z=door.out.z;
         hero.yaw=car.yaw;
-        door.action=Open;
+        door.action=vehicle_action::finish(door.action,false,bike(car),false).next;
         door.t=remaining=0;
     }
-    if (bike(car)) {
-        door.t=fminf(1,door.t+dt/dir.duration[clipIndex()]);
-        ride=smooth(clipTime(),0,1);
-        if (door.t>=1) {
-            if (!door.exiting) {
-                driver=&car;
-                if (car.model==NRG) sfx::play(sfx::Starter,.44f);
-            }
-            active=previous={}; remaining=hero.speed=0;
-            door={};
-        }
-        return;
-    }
-    if (!door.t && (door.action==Open || door.action==Leave)) sfx::play(sfx::DoorOpen,.47f);
+    const bool saddle=bike(car);
+    if (!saddle && !door.t && (door.action==Stage::Open || door.action==Stage::Leave))
+        sfx::play(sfx::DoorOpen,.47f);
     door.t=fminf(1,door.t+dt/dir.duration[clipIndex()]);
-    float t=door.t;
-    switch (door.action) {
-    case Open: car.hinge=smooth(t,.2f,.65f); break;
-    case Enter: ride=smooth(t,0,1); break;
-    case Shut: car.hinge=1-smooth(t,.15f,.6f); break;
-    case Leave: car.hinge=smooth(t,0,.3f); ride=1-smooth(t,0,1); break;
-    case Close: car.hinge=1-smooth(t,.25f,.65f); break;
-    default: break;
+    if (!saddle) car.hinge=vehicle_action::hinge(door.action,door.t,car.hinge);
+    if (door.action==Stage::Enter) ride=smooth(door.t,0,1);
+    if (door.action==Stage::Leave) ride=1-smooth(door.t,0,1);
+    if (door.t<1) return;
+    if (door.action==Stage::Shut || door.action==Stage::Close) sfx::play(sfx::DoorClose,.54f);
+    if (door.action==Stage::Pull && car.occupied) pullDriver(car);
+    const auto change=vehicle_action::finish(door.action,car.occupied,saddle,door.side>0,door.exiting);
+    if (change.seat==vehicle_action::Seat::Take) {
+        driver=&car;
+        if (car.condition && car.model!=BMX) sfx::play(sfx::Starter,.47f);
     }
-    if (t<1) return;
-    if (door.action==Shut || door.action==Close) sfx::play(sfx::DoorClose,.54f);
-    door.t=0;
-    if (door.action==Open && car.occupied) { door.action=Pull; return; }
-    if (door.action==Pull) {
-        pullDriver(car);
-        door.action=Enter;
-        return;
-    }
-    if (door.action==Shut && door.side>0) door.action=Shuffle;
-    else if (door.action==Shuffle && door.exiting) door.action=Leave;
-    else if (door.action==Shut || door.action==Shuffle || door.action==Close) {
-        if (door.action!=Close) {
-            driver=&car;
-            if (car.condition) sfx::play(sfx::Starter,.47f);
-        }
-        active=previous={}; remaining=0;
-        hero.speed=0;
+    if (change.seat==vehicle_action::Seat::Reject) car.hinge=ride=0;
+    if (change.next==Stage::Free) {
+        active=previous={}; remaining=hero.speed=0;
         door={};
-    } else ++door.action;
+    } else {
+        door.action=change.next;
+        door.t=0;
+    }
 }
 // CAutomobile::ProcessControl, reduced to a planar bicycle model.
-void drive(Actor& a,Controls in,float dt) {
+bool drive(Actor& a,Controls in,float dt) {
     auto& h=rig(a);
     float throttle=a.condition ? in.forward : 0;
     float frontDecel=0;
@@ -253,45 +313,44 @@ void drive(Actor& a,Controls in,float dt) {
             if (!a.height) a.vertical=0;
             a.pitch=approach(a.pitch,0,dt*2);
             a.pitchRate=0;
-            return; // No tyre forces in the air.
+            return false; // No tyre forces in the air.
         }
-        // CBike::ProcessControl approximation. Stick pressure changes pitch
-        // velocity around the supporting axle. Stability damps corrections.
-        bool front=a.pitch<0 || (!a.pitch && throttle<0);
-        float sign=front ? -1.f : 1.f;
-        float limit=front ? h.stoppie : h.wheelie;
-        float stability=front ? h.stoppieStability : h.wheelieStability;
-        float load=throttle*sign>0 && !in.brake ? sign*in.pull : 0;
-        float speed=smooth(a.speed,front ? 2.f : 1.5f,front ? 6.f : 4.f);
-        if (!front) speed*=1-smooth(a.speed,.76f*h.limit,h.limit);
-        float lift=load*speed-.65f-.42f*fabsf(in.side);
-        if (a.pitch || lift>0) {
-            float rate=sign*lift*4.35f*limit;
-            a.pitchRate+=(rate-a.pitchRate)*(dt*9/(.5f+stability));
-            a.pitch+=a.pitchRate*dt;
-            if (a.pitch*sign<=0) a.pitch=a.pitchRate=0;
-            in.side*=1-.65f*fminf(1,fabsf(a.pitch)/limit);
-        }
-        // Holding the front brake harder trades travel for more lift.
-        if (in.pull<-.18f && throttle<0 && !in.brake && a.speed>=0) {
-            float decel=2.7f+6*fmaxf(0,-in.pull-.65f);
-            frontDecel=h.brake+(decel-h.brake)*speed;
-        }
+        const handling::Bike bikeSpec{h.wheelie,h.stoppie,h.wheelieStability,h.stoppieStability,h.limit};
+        auto result=handling::balance(bikeSpec,a.pitch,a.pitchRate,a.speed,throttle,in.pull,in.side,in.brake,h.brake,dt);
+        in.side*=result.steering;
+        frontDecel=result.brake;
+        if (result.fell) return true;
     }
     if (a.model==BMX && throttle>0 && !in.brake)
         a.cadence=fmodf(a.cadence+dt*fminf(1.7f,.35f+fabsf(a.speed)*.17f),1);
     bool sliding=in.brake && fabsf(a.speed)>4 && fabsf(in.side)>.2f;
-    if (in.brake) a.speed=approach(a.speed,0,(sliding ? .72f : 1.6f)*h.brake*dt);
+    const auto& gears=ratios[a.model-PedCount];
+    const bool braking=handling::braking(throttle,a.speed);
+    a.gear=handling::shift(gears,int(h.gears),a.gear,braking ? 0 : throttle,a.speed);
+    if (!bike(a) && (braking || in.brake)) {
+        // ProcessCarWheelPair on a level road, two contact patches per axle.
+        float stop=0;
+        for (int i=0;i<2;i++) {
+            const bool front=i==0;
+            float grip=handling::axleForce(h.grip*dir.roadGrip*handling::ContactGrip,h.tractionBias,front);
+            const float demand=in.brake && !front ? 100.f : braking ?
+                handling::axleForce(h.brake,h.brakeBias,front) : 0.f;
+            if (demand>grip) grip*=h.loss;
+            const unsigned axle=(a.flats>>(2*i))&3;
+            const float contacts=2.f-.5f*((axle&1)+(axle>>1));
+            stop+=fminf(grip,demand)*contacts;
+        }
+        a.speed=approach(a.speed,0,stop*dt);
+    } else if (in.brake) a.speed=approach(a.speed,0,(sliding ? .72f : 1.6f)*h.brake*dt);
     else if (frontDecel) a.speed=approach(a.speed,0,frontDecel*dt);
-    else if (throttle*a.speed<0) a.speed=approach(a.speed,0,h.brake*dt);
+    else if (braking) a.speed=approach(a.speed,0,h.brake*dt);
     else if (!throttle) a.speed=approach(a.speed,0,(.65f+.003f*a.speed*a.speed)*dt);
     else {
         float limit=(throttle<0 ? h.reverse : h.limit)*(a.flats ? .68f : 1.f);
         if (bike(a) && throttle<0) limit=1.45f;
         if (a.model==BMX && throttle>0) limit=fminf(11,limit);
-        float gear=floorf(fabsf(a.speed)/limit*h.gears);
-        float boost=throttle<0 ? 1 : 1+.8f*fmaxf(0,1-gear/(h.gears-1));
-        a.speed=approach(a.speed,throttle*limit,h.accel*boost*dt*(a.condition<250 ? .45f : 1.f));
+        const float accel=gears[a.gear].accel*(a.condition<250 ? .45f : 1.f);
+        a.speed=approach(a.speed,throttle*limit,accel*dt);
     }
     // CA vehicle tyre states (0496/04FE). Uneven rolling resistance
     // pulls toward the flat side and a damaged front tyre costs steering.
@@ -303,15 +362,9 @@ void drive(Actor& a,Controls in,float dt) {
     // CAutomobile::ProcessControlInputs and ProcessControl. Keep the
     // signed square response, with road adhesion in the forward speed cap.
     bool twoWheels=bike(a);
-    float input=fminf(1,fmaxf(-1,in.side));
-    a.steer+=(input-a.steer)*fminf(1,10*dt);
-    if (!input && fabsf(a.steer)<.005f) a.steer=0;
+    a.steer=handling::steer(a.steer,in.side,dt);
     float traction=h.grip*(twoWheels ? 1.f : dir.roadGrip);
-    float lock=h.lock;
-    bool counter=a.steer*a.lateral<0 && fabsf(a.lateral)>2.5f;
-    if (twoWheels || (a.speed>.5f && !in.brake && !counter))
-        lock=fminf(lock,asinf(fminf(1,40*traction/fmaxf(.01f,a.speed*a.speed))));
-    a.wheelAngle=lock*a.steer*fabsf(a.steer);
+    a.wheelAngle=handling::wheelAngle(a.steer,h.lock,a.speed,a.lateral,traction,in.brake,true,twoWheels);
     float wheelbase=h.pivot[LR].z-h.pivot[LF].z;
     // Rotate the velocity into the new body frame before applying tyre
     // friction. Locked rear wheels keep more of the sideways momentum.
@@ -324,11 +377,17 @@ void drive(Actor& a,Controls in,float dt) {
     // Approximate ProcessCarWheelPair with four contact impulses.
     // Limit yaw by available lateral acceleration at speed. A locked
     // rear axle can rotate the chassis while the tyres slide sideways.
-    float grip=(twoWheels ? 18.f : 4*2.5f)*traction*(a.flats ? .54f : 1);
+    float grip=(twoWheels ? 18.f : 4*handling::ContactGrip)*traction*(a.flats ? .54f : 1);
     if (sliding) turn*=1.45f;
     if (!twoWheels) {
         float maxYaw=grip/fmaxf(1,fabsf(a.speed));
         if (sliding) maxYaw=fminf(3.2f,1.45f*maxYaw);
+        else {
+            // Approximate front tyre scrub at saturation. Use the available
+            // lock so increasing the stick cannot reduce the yaw limit.
+            const float lock=handling::wheelAngle(1,h.lock,a.speed,0,traction,false,true);
+            maxYaw*=h.loss*(1-h.loss*sinf(lock));
+        }
         turn=fminf(maxYaw,fmaxf(-maxYaw,turn));
     }
     a.spin=approach(a.spin,turn,dt*(sliding ? 6 : 9));
@@ -339,6 +398,7 @@ void drive(Actor& a,Controls in,float dt) {
     if (sliding) grip*=.28f*h.loss;
     else if (fabsf(side)>1) grip*=h.loss;
     a.lateral=approach(side,0,grip*dt);
+    return false;
 }
 // Apply the same local roll to the body, wheels and rider.
 void leanMatrix(float* m,float roll) {
@@ -415,18 +475,45 @@ struct BalanceRun {
 BalanceRun balance;
 
 unsigned minutes,chaos;
-unsigned wanted() {
-    unsigned level=0;
-    for (unsigned limit:{50u,180u,550u,1200u,2400u,4600u}) level+=chaos>=limit;
-    return level;
+using wanted_rules::Crime;
+unsigned wanted() { return wanted_rules::stars(chaos); }
+wanted_rules::Queue<> crimes;
+uint32_t crimeTime;
+float crimeFraction;
+void applyCrime(const wanted_rules::Report& event) {
+    chaos=wanted_rules::score(chaos,event.type);
+}
+bool policeNear(float radius) {
+    for (unsigned i=0;i<2;i++) {
+        const auto& cop=people[6+i];
+        const auto& car=cars[4+i];
+        const auto& source=units[i].deployed ? cop : car;
+        if (units[i].deployed ? cop.model!=Cop || cop.health<=0
+                              : car.model!=Patrol || !car.condition || &car==driver) continue;
+        if (fabsf(source.y-focus().y)<5 && separation(source,focus())<radius) return true;
+    }
+    return false;
+}
+void reportCrime(Crime crime,int victim) {
+    const bool seen=policeNear(wanted_rules::radius(crime));
+    crimes.add(crimeTime,crime,victim,false,seen,applyCrime);
+    chaos=wanted_rules::detect(chaos,crime,seen);
 }
 float fraction;
 // Standard skill rows of weapon.dat. The time between shots is the
 // animation loop length at 30 Hz.
-struct Gun { unsigned clip,damage; float period; };
-constexpr Gun guns[WeaponCount]={{},{17,25,9.f/30},{17,40,12.f/30},{7,140,24.f/30},
-                                {50,20,4.f/30},{50,20,4.f/30},{1,10,32.f/30},{2,10,9.f/30},{7,15,10.f/30},
-                                {30,30,4.f/30},{50,30,4.f/30},{5,0,1}};
+using combat_rules::stats;
+constexpr combat_rules::Stats guns[WeaponCount]={
+    {},stats(22),stats(23),stats(24),stats(28),stats(32),stats(25),stats(26),
+    stats(27),stats(30),stats(31),{16,5,0,13,60,0}
+};
+// Restrict traces and lock-on to loaded collision geometry.
+float shotRange() { return fminf(13.f,float(guns[weapon.selected].range)); }
+float reloadDuration() { return combat_rules::reloadTicks(guns[weapon.selected])/60.f; }
+constexpr float FloorTime=combat_rules::floorTicks/60.f;
+bool prone(const Actor& a) {
+    return a.knocked && a.health>0 && a.reaction<dir.duration[Fall]+FloorTime;
+}
 bool shotgun(Weapon id) { return id>=Shotgun && id<=Spas; }
 bool rifle(Weapon id) { return id==AK47 || id==M4; }
 unsigned reloadClip() { return rifle(weapon.selected) ? RifleLoad : shotgun(weapon.selected) ? ShellLoad : Reload; }
@@ -474,8 +561,8 @@ void vehicleSounds(bool brake) {
     float rev=0;
     if (running) {
         auto& h=rig(*driver);
-        float gear=fminf(h.gears-1,floorf(speed/h.limit*h.gears));
-        rev=fminf(1,speed/(h.limit*(gear+1)/h.gears));
+        const auto& gear=ratios[driver->model-PedCount][driver->gear];
+        rev=fminf(1,speed/(driver->gear ? gear.up : h.reverse));
     }
     bool green=driver && driver->model==PedCount;
     bool nrg=driver && driver->model==NRG;
@@ -508,9 +595,9 @@ void panelHit(Actor& a,Point hit,bool heavy) {
     float x=hit.x-a.x,z=hit.z-a.z,c=cosf(a.yaw),s=sinf(a.yaw);
     float side=x*c+z*s,front=x*s-z*c;
     if (front>halfLength(a)*.6f) {
-        if (heavy || hit.y-a.y<1.05f) a.panels|=1u<<Hood;
-        if (heavy || hit.y-a.y>=1.05f) a.panels|=1u<<Glass;
-    } else if (fabsf(front)<1.5f) a.panels|=1u<<(side<0 ? Left : Right);
+        if (heavy || hit.y-a.y<1.05f) vehicle_action::mark(a.panels,1u<<Hood);
+        if (heavy || hit.y-a.y>=1.05f) vehicle_action::mark(a.panels,1u<<Glass);
+    } else if (fabsf(front)<1.5f) vehicle_action::mark(a.panels,1u<<(side<0 ? Left : Right));
 }
 void dent(Actor& a,float speed,Point where) {
     if (&a==driver && bike(a)) a.impactSpeed=fmaxf(a.impactSpeed,speed);
@@ -518,7 +605,7 @@ void dent(Actor& a,float speed,Point where) {
     panelHit(a,where,speed>8);
     int loss=int((speed-2)*22*rig(a).damage);
     if (loss && driver) a.playerDamage=true;
-    a.condition=loss>=a.condition ? 0 : a.condition-loss;
+    a.condition=vehicle_action::afterHit(a.condition,loss);
     if (&a==driver) sfx::play(sfx::Crash,fminf(.72f,speed*.06f));
     impact(where,Spark);
 }
@@ -583,7 +670,9 @@ void roll(Actor& a,float dt) {
     } else if (blocked) a.speed=a.lateral=0;
     a.phase=fmodf(a.phase+a.speed*dt/(a.model==BMX ? .27f : a.model==NRG ? .34f : .35f),6.283185f);
 }
-unsigned strike;
+unsigned strike,combo;
+Actor* stompTarget;
+float strikeLength;
 float actionTime,cooldown;
 bool contact;
 Actor* target;
@@ -671,7 +760,7 @@ bool clearShot(Point ped,bool report=false,const Point* start=nullptr,Point* int
     if (intersection) *intersection=surface;
     if (closest<1 && report) {
         if (struck) {
-            if (onDuty(*struck) && chaos<200) chaos=200;
+            if (onDuty(*struck)) reportCrime(weapon.selected ? Crime::ShootCop : Crime::AssaultCop,-1-int(struck-cars));
             int loss=weapon.selected ? guns[weapon.selected].damage : 5;
             struck->playerDamage=true;
             if (weapon.selected && !bike(*struck)) {
@@ -682,15 +771,14 @@ bool clearShot(Point ped,bool report=false,const Point* start=nullptr,Point* int
                     float u=x*c+z*s-p.x,v=z*c-x*s-p.z,h=surface.y-struck->y-p.y;
                     if (fabsf(u)>.32f || v*v+h*h>.37f*.37f) continue;
                     unsigned bit=1u<<(k-LF);
-                    if (!(struck->flats&bit)) sfx::play(sfx::Crash,.44f,1.6f);
-                    struck->flats|=bit;
+                    if (vehicle_action::puncture(struck->flats,bit)) sfx::play(sfx::Crash,.44f,1.6f);
                     impact(surface,Dust);
                     weapon.hit=.18f;
                     return false;
                 }
             }
             panelHit(*struck,surface,false);
-            struck->condition=loss>=struck->condition ? 0 : struck->condition-loss;
+            struck->condition=vehicle_action::afterHit(struck->condition,loss);
         }
         float t=fmaxf(0,closest-.005f);
         impact({origin.x+(ped.x-origin.x)*t,from[2]+(to[2]-from[2])*t,origin.z+(ped.z-origin.z)*t},kind);
@@ -698,12 +786,25 @@ bool clearShot(Point ped,bool report=false,const Point* start=nullptr,Point* int
     return closest>=1;
 }
 bool visible(const Actor& p) { return clearShot({p.x,p.y,p.z}); }
-Actor* acquire(float heading,float range,float cone) {
+Actor* floorTarget(float heading) {
+    Actor* best=nullptr;
+    float range=melee::REACH+.3f;
+    float sn=sinf(heading),cs=cosf(heading);
+    for (auto& p:people) {
+        if (!p.model || !prone(p) || fabsf(p.y-hero.y)>1.f) continue;
+        float x=p.x-hero.x,z=p.z-hero.z,along=x*sn-z*cs;
+        if (!combat_rules::floorReach(along,x*cs+z*sn,range) || !visible(p)) continue;
+        best=&p;
+        range=fabsf(along);
+    }
+    return best;
+}
+Actor* acquire(float heading,float range,float cone,bool standing=false) {
     auto origin=shotOrigin();
     Actor* best=nullptr;
     float score=1e9f;
     for (auto& p:people) {
-        if (!p.model || p.health<=0 || fabsf(p.y-focus().y)>2) continue;
+        if (!p.model || p.health<=0 || (standing && p.knocked) || fabsf(p.y-focus().y)>2) continue;
         float dx=p.x-origin.x,dz=p.z-origin.z,d=distance(dx,dz);
         if (d>range || d<.01f) continue;
         float error=fabsf(angle(atan2f(dx,-dz)-heading));
@@ -769,7 +870,7 @@ void hurt(int amount) {
     weapon.health=hero.health;
     hero.reaction=.001f;
     pendingDoor=false;
-    jumpTime=lift=0;
+    jumpTime=lift=0; jumping=false;
     fight({},0,false);
     pedmove::reset(motion);
 }
@@ -794,7 +895,9 @@ void bailOut(Actor& a,Point out,int side) {
     float speed=distance(a.speed,a.lateral);
     driver=nullptr; ride=0;
     hero.x=out.x; hero.y=out.y; hero.z=out.z; hero.yaw=a.yaw; hero.speed=0;
-    hurt(int(fminf(100,fmaxf(0,speed-5)*1.65f)));
+    // A clean rollout locks input through get-up without a fixed HP loss.
+    hero.reaction=.001f;
+    pedmove::reset(motion);
     tumble={.001f,.68f*v.x+side*cosf(a.yaw),.68f*v.z+side*sinf(a.yaw),.12f,1.1f,
             bike(a) ? BikeFall : side<0 ? RollLeft : RollRight};
     a.pitch=a.pitchRate=a.lean=0;
@@ -803,15 +906,15 @@ void bailOut(Actor& a,Point out,int side) {
 }
 void pullDriver(Actor& car) {
     auto& p=people[8+(&car-cars)];
+    crimes.forget(2+int(&p-people));
     car.occupied=false;
-    chaos+=pc_street::points(pc_street::Crime::Theft);
-    if (chaos>6900) chaos=6900;
+    reportCrime(Crime::Theft,-1-int(&car-cars));
     p={}; p.model=2; p.displaced=true;
     p.x=door.out.x; p.z=door.out.z; p.y=door.out.y; p.yaw=car.yaw;
     float c=cosf(car.yaw),s=sinf(car.yaw);
     moveTerrain(p.x,p.y,p.z,c*dir.landing.x-s*dir.landing.z,s*dir.landing.x+c*dir.landing.z,car.yaw,false);
     p.jacked=.001f;
-    p.brave=roll(100)<dir.temper[p.model];
+    p.brave=peds::fightsBack(dir.temper[p.model],roll(100));
     respond(p,false,true);
     sfx::play(sfx::PedHit,.45f);
 }
@@ -843,26 +946,26 @@ void slideRider(float dt) {
 float blastPower(const Actor& source,const Actor& other) {
     float dx=other.x-source.x,dy=other.y-source.y,dz=other.z-source.z;
     float r2=dx*dx+dy*dy+dz*dz;
-    if (r2>=81) return 0;
+    if (r2>=vehicle_action::BlastRadius*vehicle_action::BlastRadius) return 0;
     float from[]={source.x,-source.z,source.y+.9f},to[]={other.x,-other.z,other.y+.9f};
     col::Hit wall;
     if (r2>.01f && col::castSegment(from,to,wall) && wall.t<.98f) return 0;
-    return 140*(1-sqrtf(r2)/9);
+    return vehicle_action::blastPower(sqrtf(r2));
 }
 void blast(Actor& a) {
     float gain=1/(1+.095f*separation(a,focus())),pan=panOf(a);
     sfx::play(sfx::Explosion,gain*.75f,1,pan);
     sfx::play(sfx::BlastBass,gain*.41f,1,pan);
     if (a.playerDamage) {
-        chaos+=pc_street::points(a.model==Cash+Grenade ? pc_street::Crime::Explosion : pc_street::Crime::Wreck);
-        if (chaos>6900) chaos=6900;
+        if (a.model==Cash+Grenade) reportCrime(Crime::Explosion,1);
+        else reportCrime(Crime::Wreck,-1-int(&a-cars));
     }
     if (a.model==Patrol) units[&a-cars-4].deployed=true;
 
     // Resolve the seat before detaching the player. While driving the
     // hidden pedestrian still has the coordinates of the entry point.
-    bool seated=driver==&a;
-    int loss=seated ? 100 : int(blastPower(a,focus()));
+    const bool seated=driver==&a || (door.car==&a && door.exiting && door.action!=Stage::Close);
+    int loss=seated ? vehicle_action::occupantDamage(hero.health,0) : int(blastPower(a,focus())+.5f);
     if (seated || door.car==&a || (loss>=hero.health && (driver || door.car))) {
         if (driver) {
             hero.x=driver->x; hero.y=driver->y; hero.z=driver->z; hero.yaw=driver->yaw;
@@ -881,7 +984,7 @@ void blast(Actor& a) {
         }
     }
     for (auto& p:people) if (p.model && p.health>0) {
-        int amount=int(blastPower(a,p));
+        int amount=int(blastPower(a,p)+.5f);
         if (!amount) continue;
         p.health=p.health>amount ? p.health-amount : 0;
         p.reaction=.001f; p.speed=p.swing=0;
@@ -890,14 +993,16 @@ void blast(Actor& a) {
         if (p.health) respond(p,true,a.playerDamage);
     }
     for (auto& b:cars) if (&b!=&a && b.model && !b.wreck) {
-        int amount=int(9*blastPower(a,b));
+        int amount=vehicle_action::blastDamage(blastPower(a,b));
         if (!amount) continue;
-        if (b.condition) b.condition=b.condition>amount ? b.condition-amount : 1;
+        b.condition=vehicle_action::afterHit(b.condition,amount);
         b.playerDamage|=a.playerDamage;
     }
 }
 void explode(Actor& a) {
-    a.wreck=20;
+    if (a.wreck) return;
+    a.wreck=vehicle_action::WreckSeconds;
+    a.occupied=false;
     a.condition=0;
     a.speed=a.lateral=a.recoil=a.spin=a.hinge=0;
     blast(a);
@@ -924,9 +1029,11 @@ void fires(float dt) {
                 }
                 a={};
             }
-        } else if (a.model!=BMX && a.condition<250) a.burn+=dt;
+        } else if (a.model!=BMX && a.condition<vehicle_action::FireThreshold)
+            vehicle_action::advanceFire(a.burn,dt,float(vehicle_action::FuseSeconds));
+        else a.burn=0;
     }
-    for (auto& a:cars) if (a.model && !a.wreck && a.burn>=5) explode(a);
+    for (auto& a:cars) if (a.model && !a.wreck && a.burn>=vehicle_action::FuseSeconds) explode(a);
     float volume=0,pan=0;
     for (auto& a:cars) if (a.model && a.burn && (!a.wreck || a.wreck>16)) {
         float d=separation(a,focus());
@@ -961,7 +1068,7 @@ void plume(const Actor& a,const Camera& c) {
         }
     }
 }
-bool respondStep(Actor& p,float dt) {
+bool respondStep(Actor& p,float dt,const Point* doorGoal=nullptr) {
     if (!p.alert) return false;
     bool officer=p.model==Cop;
     auto& victim=focus();
@@ -987,7 +1094,7 @@ bool respondStep(Actor& p,float dt) {
             if (d<=reach+.15f && fabsf(angle(heading-p.yaw))<.75f && visible(p)) {
                 if (fightingCar && driver->condition>0) {
                     panelHit(*driver,{p.x,p.y+1,p.z},false);
-                    driver->condition=driver->condition>4 ? driver->condition-4 : 0;
+                    driver->condition=vehicle_action::afterHit(driver->condition,4);
                 } else hurt(p.shooting ? (officer ? 7 : 12) : 9);
             }
         }
@@ -1004,7 +1111,8 @@ bool respondStep(Actor& p,float dt) {
         }
         return true;
     }
-    if (officer) {
+    if (doorGoal) heading=atan2f(doorGoal->x-p.x,p.z-doorGoal->z);
+    if (officer && !visible(p)) {
         // Walk along the nearest side to the bumper before cutting across.
         for (auto& b:cars) if (b.model && &b!=driver && separation(p,b)<3.6f) {
             float c=cosf(b.yaw),s=sinf(b.yaw);
@@ -1026,29 +1134,32 @@ bool respondStep(Actor& p,float dt) {
         if (fabsf(x*c+z*s)<halfWidth(b)+.27f && fabsf(x*s-z*c)<halfLength(b)+.3f && distance(x,z)<separation(p,b)) blocked=true;
     }
     for (auto& b:people) if (&b!=&p && b.model && b.health>0 &&
-        distance(p.x+dx-b.x,p.z+dz-b.z)<.6f && separation(p,b)<.6f+step) blocked=true;
-    if (blocked || moveTerrain(p.x,p.y,p.z,dx,dz,p.yaw,false)) p.detour=1.25f;
+        distance(p.x+dx-b.x,p.z+dz-b.z)<fminf(.6f,separation(p,b))) blocked=true;
+    if (blocked || moveTerrain(p.x,p.y,p.z,dx,dz,p.yaw,false)) {
+        // Try the other shoulder when the current side is also obstructed.
+        p.detour=p.detour>1.f ? -1.55f : 1.55f;
+    }
     else {
         p.phase=fmodf(p.phase+step/dir.model[p.model].run.stride,1);
         p.detour=approach(p.detour,0,dt*2);
     }
     return true;
 }
-void damage(Actor* p,int amount) {
+void damage(Actor* p,int amount,bool knock=false) {
     if (weapon.selected && weapon.selected!=Silenced) for (auto& other:people) {
         if (&other!=p && other.model && other.health>0 && !other.alert &&
             separation(focus(),other)<12 && visible(other)) respond(other,true,false);
     }
     if (!p) return;
-    using pc_street::Crime;
-    if (p->model==Cop) {
-        chaos+=pc_street::points(weapon.selected ? Crime::ShootCop : Crime::AssaultCop);
-        if (weapon.selected && chaos<200) chaos=200;
-    } else chaos+=pc_street::points(weapon.selected ? Crime::Shooting : Crime::Assault);
-    if (chaos>6900) chaos=6900;
+    reportCrime(p->model==Cop ? (weapon.selected ? Crime::ShootCop : Crime::AssaultCop)
+                              : (weapon.selected ? Crime::Shooting : Crime::Assault),2+int(p-people));
     respond(*p,weapon.selected,true);
     p->health=p->health>amount ? p->health-amount : 0;
-    p->reaction=.001f;
+    // A floor hit extends the hold without replaying the fall from standing.
+    bool down=p->knocked;
+    p->knocked=down || knock;
+    p->reaction=down ? dir.duration[Fall] : .001f;
+    p->swing=0;
     p->speed=0;
     p->yaw=atan2f(focus().x-p->x,p->z-focus().z);
     weapon.hit=.17f;
@@ -1112,14 +1223,14 @@ void projectiles(float dt) {
     }
 }
 void scatter() {
-    unsigned pellets=weapon.selected==Spas ? 4 : 15;
+    unsigned pellets=combat_rules::pellets(guns[weapon.selected].type);
     float s=sinf(yaw),c=cosf(yaw);
     float slope=target ? (target->y-hero.y-.24f)/fmaxf(.1f,separation(hero,*target)) : 0;
     unsigned hits[sizeof people/sizeof *people]={};
     for (unsigned k=0;k<pellets;k++) {
         float radius=.05f*sqrtf(float(k)/pellets);
         float side=radius*cosf(k*2.4f),up=slope+radius*sinf(k*2.4f);
-        float depth=13;
+        float depth=shotRange();
         Actor* nearest=nullptr;
         for (auto& p:people) if (p.model && p.health>0) {
             float x=p.x-hero.x,z=p.z-hero.z,d=x*s-z*c;
@@ -1133,7 +1244,7 @@ void scatter() {
     bool any=false;
     for (auto& p:people) if (unsigned count=hits[&p-people]) {
         impact({p.x,p.y+1.18f,p.z},Contact);
-        damage(&p,count*guns[weapon.selected].damage);
+        damage(&p,combat_rules::damage(guns[weapon.selected],count));
         any=true;
     }
     if (!any) damage(nullptr,0);
@@ -1146,12 +1257,12 @@ void fireManual() {
     Point start{eye.x,eye.y,eye.z};
     float s=sinf(yaw),c=cosf(yaw),cp=cosf(aimPitch),sp=sinf(aimPitch);
     unsigned hits[sizeof people/sizeof *people]={};
-    unsigned pellets=shotgun(weapon.selected) ? (weapon.selected==Spas ? 4 : 15) : 1;
+    unsigned pellets=combat_rules::pellets(guns[weapon.selected].type);
     for (unsigned k=0;k<pellets;k++) {
         float radius=.05f*sqrtf(float(k)/pellets);
         float side=radius*cosf(k*2.4f),up=radius*sinf(k*2.4f);
         Point ray{s*(cp-up*sp)+c*side,sp+up*cp,-c*(cp-up*sp)+s*side};
-        float depth=13+eyeDistance;
+        float depth=shotRange()+eyeDistance;
         Actor* victim=nullptr;
         for (auto& p:people) if (p.model && p.health>0) {
             float x=p.x-eye.x,z=p.z-eye.z;
@@ -1172,7 +1283,7 @@ void fireManual() {
     }
     bool any=false;
     for (auto& p:people) if (hits[&p-people]) {
-        damage(&p,hits[&p-people]*guns[weapon.selected].damage);
+        damage(&p,combat_rules::damage(guns[weapon.selected],hits[&p-people]));
         any=true;
     }
     if (!any) damage(nullptr,0);
@@ -1190,26 +1301,30 @@ void fight(Controls in,float dt,bool enabled) {
     weapon.hit=fmaxf(0,weapon.hit-dt);
     weapon.flash=fmaxf(0,weapon.flash-dt);
     cooldown=fmaxf(0,cooldown-dt);
+    if (cooldown<.00001f) cooldown=0;
     if (!enabled || (in.swap && !cooldown)) {
         if (enabled) select(Weapon((unsigned(weapon.selected)+(in.swap>0 ? 1u : WeaponCount-1u))%WeaponCount));
         weapon.aiming=weapon.locked=weapon.reloading=contact=false;
+        combo=melee::MOVE_GROUND; stompTarget=nullptr;
         target=nullptr;
         actionTime=cooldown=0;
         if (!enabled) return;
     }
     if (weapon.reloading) {
         actionTime+=dt;
-        if (actionTime>=dir.duration[reloadClip()]) {
-            unsigned size=guns[weapon.selected].clip;
-            unsigned transfer=weapon.reserve<size ? weapon.reserve : size;
+        if (actionTime+.00001f>=reloadDuration()) {
+            unsigned transfer=combat_rules::magazine(weapon.reserve,guns[weapon.selected].capacity);
             weapon.reserve-=transfer; weapon.ammo=transfer;
             weapon.reloading=false; actionTime=0;
+            return;
         }
     }
-    weapon.aiming=in.aim && !weapon.reloading;
+    const bool sprint=!driver && in.fast && (in.side || in.forward) && !crouching;
+    weapon.aiming=in.aim && !weapon.reloading && !sprint;
+    const float range=shotRange();
     float heading=driver ? driveBy.heading() : yaw;
     auto origin=shotOrigin();
-    target=weapon.aiming && !freeAim ? acquire(heading,weapon.selected ? 13.f : 2.f,driver ? .2f : .85f) : nullptr;
+    target=weapon.aiming && combat_rules::assisted(false,freeAim) ? acquire(heading,weapon.selected ? range : 2.f,driver ? .2f : .85f,!weapon.selected) : nullptr;
     weapon.locked=target!=nullptr;
     if (target) heading=atan2f(target->x-origin.x,origin.z-target->z);
     if (!driver) yaw=heading;
@@ -1227,41 +1342,40 @@ void fight(Controls in,float dt,bool enabled) {
         }
         if (weapon.reloading || cooldown>0) return;
         if (!weapon.ammo && weapon.reserve) {
-            if (weapon.selected==Shotgun) {
-                // The pump action is already included in the firing cycle.
-                --weapon.reserve; ++weapon.ammo;
-                return;
-            }
             weapon.reloading=true;
             sfx::play(rifle(weapon.selected) ? sfx::RifleReload : shotgun(weapon.selected) ? sfx::ShellReload : sfx::Reload,.48f);
             actionTime=0;
-        } else if (in.attack && weapon.ammo) {
+        } else if (weapon.ammo && combat_rules::trigger(in.attack,false,sprint,driver!=nullptr,in.aim,enabled)) {
             auto spec=guns[weapon.selected];
             --weapon.ammo;
             fireSound(weapon.selected,1,0);
-            cooldown=spec.period;
+            cooldown=spec.interval/60.f;
             weapon.flash=.075f;
             if (freeAim) { fireManual(); return; }
             if (shotgun(weapon.selected)) { scatter(); return; }
-            Actor* victim=target ? target : acquire(heading,13,.04f);
+            Actor* victim=target ? target : acquire(heading,range,.04f);
             if (victim) impact({victim->x-.18f*sinf(heading),victim->y+1.18f,victim->z+.18f*cosf(heading)},Contact);
-            else clearShot({origin.x+13*sinf(heading),origin.y-1.18f,origin.z-13*cosf(heading)},true);
+            else clearShot({origin.x+range*sinf(heading),origin.y-1.18f,origin.z-range*cosf(heading)},true);
             damage(victim,spec.damage);
         }
     } else {
         if (in.attack && !cooldown) {
             sfx::play(sfx::Swipe,.34f);
-            strike=strike==Punch ? Punch+1 : Punch;
-            cooldown=dir.duration[strike];
+            stompTarget=floorTarget(hero.yaw);
+            combo=stompTarget ? unsigned(melee::MOVE_GROUND) : combo<2 ? combo+1 : 0;
+            strike=stompTarget ? Stomp : combo==2 ? Finisher : Punch+combo;
+            strikeLength=cooldown=melee::chainTicks(melee::move(0,combo))/60.f;
             contact=true;
-        }
-        if (contact && cooldown<=dir.duration[strike]*.58f) {
+        } else if (!cooldown) combo=melee::MOVE_GROUND;
+        const auto& hit=melee::move(0,combo);
+        if (contact && strikeLength-cooldown+.00001f>=melee::hitTicks(hit)/60.f) {
             contact=false;
-            auto victim=acquire(hero.yaw,1.55f,.85f);
+            auto victim=stompTarget ? (floorTarget(hero.yaw)==stompTarget ? stompTarget : nullptr)
+                                    : acquire(hero.yaw,1.65f,.85f,true);
             if (victim) sfx::play(sfx::Punch,.57f);
-            else if (!clearShot({hero.x+1.55f*sinf(hero.yaw),hero.y-.18f,hero.z-1.55f*cosf(hero.yaw)},true))
+            else if (!stompTarget && !clearShot({hero.x+1.55f*sinf(hero.yaw),hero.y-.18f,hero.z-1.55f*cosf(hero.yaw)},true))
                 sfx::play(sfx::Crash,.27f,1.15f);
-            damage(victim,18);
+            damage(victim,hit.damage,melee::knocksDown(0,combo));
         }
     }
 }
@@ -1285,6 +1399,7 @@ unsigned next(const Node& node,unsigned previous,const Node* nodes) {
     return best;
 }
 void spawn(Actor& a,bool car,unsigned slot) {
+    crimes.forget(car ? -1-int(slot) : 2+int(slot));
     auto& origin=focus();
     auto nodes=paths(car);
     unsigned count=car ? dir.roads : dir.total-dir.roads;
@@ -1315,7 +1430,7 @@ void spawn(Actor& a,bool car,unsigned slot) {
         a.model=(car ? PedCount : 1)+slot%3;
     }
     if (!car && a.model) {
-        a.brave=a.model==1 || roll(100)<dir.temper[a.model];
+        a.brave=a.model==1 || peds::fightsBack(dir.temper[a.model],roll(100));
         a.rounds=a.model==1 && !roll(3) ? 17 : 0;
         a.cash=roll(31);
     }
@@ -1334,8 +1449,7 @@ void runOver(Actor& a) {
         p.speed=p.swing=0; p.reaction=.001f;
         p.yaw=atan2f(-v.x,v.z);
         if (p.health) respond(p,true,true);
-        chaos+=pc_street::points(p.model==Cop ? pc_street::Crime::RunOverCop : pc_street::Crime::HitAndRun);
-        if (chaos>6900) chaos=6900;
+        reportCrime(p.model==Cop ? Crime::RunOverCop : Crime::HitAndRun,2+int(&p-people));
         sfx::play(sfx::PedHit,.55f);
         a.speed*=.94f; a.lateral*=.94f;
         impact({p.x,p.y+.8f,p.z},Contact);
@@ -1374,7 +1488,10 @@ void follow(Actor& a,bool car,unsigned slot,float dt) {
             if (a.reaction>8) a={};
             return;
         }
-        if (a.reaction<dir.duration[Hit]) return;
+        if (a.knocked) {
+            if (a.reaction<dir.duration[Fall]+FloorTime+dir.duration[GetUp]) return;
+            a.knocked=false;
+        } else if (a.reaction<dir.duration[Hit]) return;
         a.reaction=0;
     }
     if (a.displaced && a.jacked>0) {
@@ -1447,9 +1564,9 @@ unsigned roadsNear(const Actor& suspect,Route* route) {
             route[0]={i,0}; count=1;
         }
     }
-    for (unsigned i=0;i<count && count<64;i++) {
+    for (unsigned i=0;i<count && count<RouteBudget;i++) {
         for (unsigned link:graph[route[i].node].link) {
-            if (!link || count==64) break;
+            if (!link || count==RouteBudget) break;
             unsigned j=0;
             while (j<count && route[j].node!=link-1) ++j;
             if (j==count) route[count++]={link-1,i};
@@ -1458,9 +1575,16 @@ unsigned roadsNear(const Actor& suspect,Route* route) {
     return count;
 }
 bool dispatch(Actor& car,Unit& unit) {
-    Route route[64];
+    if (car.model) return false;
+    Route route[RouteBudget];
     auto& suspect=focus();
-    unsigned count=roadsNear(suspect,route);
+    Actor goal=suspect;
+    if (driver) {
+        float lead=pursuit::roadLead(distance(suspect.speed,suspect.lateral));
+        auto v=velocity(suspect);
+        goal.x+=lead*v.x; goal.z+=lead*v.z;
+    }
+    unsigned count=roadsNear(goal,route);
     float best=1e6f;
     for (unsigned i=1;i<count;i++) {
         auto& n=graph[route[i].node];
@@ -1474,36 +1598,56 @@ bool dispatch(Actor& car,Unit& unit) {
         for (auto& b:cars) if (b.model && distance(b.x-x,b.z-z)<8) clear=false;
         if (!clear) continue;
         best=score;
+        crimes.forget(-1-int(&car-cars));
+        crimes.forget(8+int(&car-cars-4));
         car={}; car.model=Patrol; car.x=x; car.z=z; car.y=n.z*.125f;
         auto& next=graph[route[route[i].parent].node];
         car.yaw=atan2f(next.x-n.x,next.y-n.y);
         car.speed=9;
-        unit.hops=0;
+        unit.next=unit.hops=0;
         for (unsigned j=i;j;j=route[j].parent) unit.path[unit.hops++]=route[route[j].parent].node;
     }
-    return car.model!=0;
+    if (!car.model) return false;
+    unit.mission=pursuit::chooseMission(wanted(),roll(4));
+    return true;
 }
 void chase(Actor& car,Unit& u,float dt,unsigned level) {
     auto& a=focus();
     float d=separation(car,a);
-    bool stop=!driver || distance(a.speed,a.lateral)<1;
+    const float speed=driver ? distance(a.speed,a.lateral) : a.speed;
+    const bool stop=!driver || speed<2;
+    const float cruise=pursuit::cruiseSpeed(level,rig(car).gearTop/50.f);
+    float desired=pursuit::chaseSpeed(cruise,level,d,driver!=nullptr,speed);
     while (u.hops) {
         auto& n=graph[u.path[u.next]];
         if (distance(n.x*.125f-car.x,-n.y*.125f-car.z)>2) break;
         ++u.next; --u.hops;
     }
     float dx=a.x-car.x,dz=a.z-car.z;
-    if (u.hops && d>14) {
+    const float forward=dx*sinf(car.yaw)-dz*cosf(car.yaw);
+    const bool direct=!u.hops || d<=14;
+    if (!direct) {
         auto& n=graph[u.path[u.next]];
         dx=n.x*.125f-car.x; dz=-n.y*.125f-car.z;
         car.y=approach(car.y,n.z*.125f,dt*4);
-    } else if (driver) {
+    } else if (!stop) {
         auto v=velocity(a);
-        dx+=v.x*.35f; dz+=v.z*.35f;
+        float lead=pursuit::intercept(d,desired,speed,false);
+        if (u.mission==pursuit::HandbrakeStop && d<10 && dx*v.x+dz*v.z<0) desired=0;
+        dx+=v.x*lead; dz+=v.z*lead;
     }
     float error=angle(atan2f(dx,-dz)-car.yaw);
+    if (stop) {
+        desired=pursuit::approachSpeed(desired,cruise,d,driver!=nullptr,direct,forward,1);
+        if (d<=(driver ? 9.f : 7.f)) desired=error=0;
+    }
     car.yaw=angle(car.yaw+approach(0,error,dt*2.3f));
-    float desired=fminf(12+level*3,stop ? fmaxf(0,(d-5)*1.7f) : d+fabsf(a.speed));
+    const float sn=sinf(car.yaw),cs=cosf(car.yaw);
+    for (const auto& other:cars) {
+        if (!other.model || &other==&car || (&other==driver && direct)) continue;
+        float x=other.x-car.x,z=other.z-car.z;
+        desired=veh::yieldSpeed(desired,x*sn-z*cs,x*cs+z*sn,other.y-car.y,6,2.25f);
+    }
     if (car.flats) desired*=.48f;
     if (fabsf(error)>1) desired=fminf(4,desired);
     car.speed=approach(car.speed,desired,dt*(desired<car.speed ? 22 : 7));
@@ -1514,13 +1658,17 @@ void chase(Actor& car,Unit& u,float dt,unsigned level) {
         car.y=ground(car.x,car.y,car.z);
         roll(car,dt);
     }
-    u.stuck=car.speed<1 && d>8 ? u.stuck+dt : 0;
 }
 void police(float dt) {
-    unsigned level=wanted();
-    observed=false;
-    bool replaceFirst=cars[4].model && (driver==cars+4 || !cars[4].condition ||
-        (units[0].deployed && (!people[6].model || !people[6].health)));
+    policeFraction+=dt*60;
+    const int ticks=int(policeFraction);
+    policeFraction-=ticks;
+    unsigned level=hero.health ? wanted() : 0;
+    auto active=[](unsigned i) {
+        const auto& car=cars[4+i];
+        const auto& cop=people[6+i];
+        return car.model && &car!=driver && car.condition && (!units[i].deployed || (cop.model && cop.health));
+    };
     for (unsigned i=0;i<2;i++) {
         auto& u=units[i];
         auto& car=cars[4+i];
@@ -1528,66 +1676,80 @@ void police(float dt) {
         auto& a=focus();
 
         if (!car.model) {
-            bool backup=i && !replaceFirst;
-            if (level<(backup ? 2u : 1u)) { u.delay=0; continue; }
-            u.delay+=dt;
-            if (u.delay>=(backup ? 8.f : 4.f) && !dispatch(car,u)) u.delay-=1;
+            // Reserve the first empty slot for the initial dispatch. A
+            // commandeered car still occupies its slot but no longer counts.
+            bool backup=active(1-i) || (i && !cars[4].model);
+            const bool needed=level>=(backup ? 2u : 1u);
+            u.delay.update(ticks,needed,false);
+            u.retry=needed ? std::max(0,u.retry-ticks) : 0;
+            if (!u.retry && u.delay.patrol(backup ? 1 : 0) && !dispatch(car,u)) u.retry=60;
             continue;
         }
         bool occupied=&car==driver || &car==door.car;
         float d=separation(car,a);
-        if (!occupied && d>90 && (!cop.model || separation(cop,a)>40)) {
-            if (target==&cop) target=nullptr;
+        bool hidden=(car.x-a.x)*sinf(view.yaw)-(car.z-a.z)*cosf(view.yaw)<0;
+        if (!occupied && pursuit::retire(PatrolRange,d,u.stuck,hidden) && (!cop.model || separation(cop,a)>40)) {
+            if (target==&cop) { target=nullptr; weapon.locked=false; }
             car={}; cop={}; u={}; continue;
         }
         if (car.recoil>0 && !occupied) follow(car,true,0,dt);
         if (cop.model && cop.reaction>0) {
-            u.hold=0;
+            u.hold={};
             follow(cop,false,0,dt);
             continue;
         }
         if (!level || !hero.health) {
+            u.hold={}; u.slow=u.stuck=0;
             if (!occupied && !car.recoil) car.speed=0;
             cop.alert=cop.speed=cop.swing=0; cop.hostile=false;
-            if (!occupied && d>32 && (!cop.model || separation(cop,a)>32)) { car={}; cop={}; u={}; }
+            if (!occupied && d>32 && (!cop.model || separation(cop,a)>32)) {
+                if (target==&cop) { target=nullptr; weapon.locked=false; }
+                car={}; cop={}; u={};
+            }
             continue;
         }
         if (!u.deployed) {
-            observed|=d<20 && fabsf(a.y-car.y)<3 && car.condition>0 && u.stuck<2;
-            if (car.recoil>0) continue;
+            if (occupied || car.recoil>0) { u.slow=u.stuck=0; continue; }
             if (car.condition) chase(car,u,dt,level);
             else car.speed=0;
-            if (d>11 || fabsf(car.y-a.y)>2 || fabsf(car.speed)>1.5f || (driver && fabsf(a.speed)>1)) continue;
+            const float speed=distance(car.speed,car.lateral);
+            u.stuck=speed<2 ? u.stuck+ticks : 0;
+            u.slow=pursuit::confirm(u.slow,ticks,driver!=nullptr,distance(a.speed,a.lateral));
+            if (separation(car,a)>13 || !pursuit::dismount(!car.condition,driver!=nullptr,false,u.slow,u.stuck,
+                                   separation(car,a),car.y-a.y,speed)) continue;
             Point out;
             int side=(a.x-car.x)*cosf(car.yaw)+(a.z-car.z)*sinf(car.yaw)>0 ? 1 : -1;
             if (!doorPoint(car,side,out) && !doorPoint(car,-side,out)) continue;
             car.speed=car.lateral=0;
-            u.deployed=true;
+            u.deployed=true; u.slow=u.stuck=0;
             cop={}; cop.model=Cop; cop.x=out.x; cop.y=out.y; cop.z=out.z;
             cop.brave=true; cop.rounds=17; cop.wait=1.25f;
         }
         if (!cop.model) continue;
         float range=separation(cop,a);
         if (range>14 || fabsf(cop.y-a.y)>2) {
-            u.hold=0;
+            u.hold={};
             cop.speed=cop.swing=0;
             if (!occupied && range>24 && d>24 && car.condition) {
                 cop={}; u.deployed=false; u.hops=0;
             }
             continue;
         }
-        bool seen=driver || visible(cop);
-        observed|=range<10 && seen;
-        bool canArrest=driver ? distance(a.speed,a.lateral)<.7f : !door.car && !jumpTime && seen;
-        float reach=driver ? 2.95f : 1.35f;
-        if (canArrest && range<=reach) {
-            cop.speed=cop.swing=0; cop.yaw=atan2f(a.x-cop.x,cop.z-a.z);
-            u.hold+=dt;
-            if (u.hold>=1.1f) { busted=2.8f; return; }
+        Point goal{a.x,a.y,a.z};
+        if (driver) {
+            const auto offset=doorOffset(a,-1);
+            goal.x+=offset.x; goal.z+=offset.z;
+        }
+        const bool driving=driver!=nullptr;
+        float dx=goal.x-cop.x,dz=goal.z-cop.z;
+        if (!door.car && !jumping && arrest::stationary(driving,driving ? distance(a.speed,a.lateral) : a.speed) &&
+            u.hold.inReach(driving,dx,dz,goal.y-cop.y) && visible(cop)) {
+            cop.speed=cop.swing=0; cop.yaw=atan2f(dx,-dz);
+            if (u.hold.advance(driving,ticks)) { busted=2.8f; return; }
         } else {
-            u.hold=0;
+            u.hold={};
             cop.hostile=true; cop.alert=2;
-            respondStep(cop,dt);
+            respondStep(cop,dt,driving ? &goal : nullptr);
         }
     }
 }
@@ -1648,8 +1810,12 @@ void render(Actor& a,const Camera& c) {
         driverFrame=StandUp-1+smooth(a.jacked,0,.45f)+
                     smooth(a.jacked,.45f,.45f+dir.duration[GetUp])*(DriverEnd-1-StandUp);
     } else if (a.model && a.reaction>0) {
-        unsigned k=a.health<=0 ? Fall : Hit;
-        phase=PedHit+(k-Hit)*NpcSteps+unsigned(fminf(1,a.reaction/dir.duration[k])*(NpcSteps-1));
+        unsigned k=a.health<=0 || a.knocked ? Fall : Hit;
+        float pose=fminf(1,a.reaction/dir.duration[k]);
+        // Civilian meshes have a fall strip but no separate get-up strip.
+        if (a.knocked && a.health>0 && !prone(a))
+            pose=fmaxf(0,1-(a.reaction-dir.duration[Fall]-FloorTime)/dir.duration[GetUp]);
+        phase=PedHit+(k-Hit)*NpcSteps+unsigned(pose*(NpcSteps-1));
     } else if (a.swing>0) {
         phase=(a.shooting ? PedFire : PedPunch)+unsigned(a.swing/dir.duration[a.shooting ? Fire : Punch]*(NpcSteps-1));
     } else if (armed && !a.speed) {
@@ -1660,7 +1826,7 @@ void render(Actor& a,const Camera& c) {
     float s=sinf(a.yaw),co=cosf(a.yaw);
     float y=a.y;
     if (!a.seated && a.model<Cash && &a!=&focus() && separation(a,focus())<8) y=ground(a.x,y,a.z);
-    bool acting=&a==&hero && door.car && door.action!=Approach;
+    bool acting=&a==&hero && door.car && door.action!=Stage::Approach;
     if (acting) y=door.car->y+rig(*door.car).pivot[0].y+.350f;
     float matrix[]={co,0,s,0, 0,1,0,0, -s,0,co,0, a.x,y+.015f,a.z,1};
     memcpy(a.place.matrix,matrix,sizeof matrix);
@@ -1751,7 +1917,7 @@ void render(Actor& a,const Camera& c) {
             Sample current(active,b.stride),prior(previous,b.stride);
             float weight=remaining>0 ? remaining/transition : 0;
             bool fighting=weapon.reloading || cooldown>0 || (weapon.aiming && weapon.selected);
-            if (mounted || acting || jumpTime>0 || fighting || hero.reaction) {
+            if (mounted || acting || jumping || fighting || hero.reaction || crouching) {
                 unsigned k=acting ? clipIndex() : Jump;
                 float t=acting ? clipTime() : jumpTime;
                 if (mounted) {
@@ -1780,23 +1946,22 @@ void render(Actor& a,const Camera& c) {
                 } else if (hero.reaction) {
                     k=hero.health ? Hit : Fall;
                     t=fminf(1,hero.reaction/dir.duration[k]);
-                } else if (weapon.reloading) { k=reloadClip(); t=actionTime/dir.duration[k]; }
+                } else if (weapon.reloading) { k=reloadClip(); t=actionTime/reloadDuration(); }
                 else if (fighting && weapon.selected) {
                     auto id=weapon.selected;
                     k=id==Grenade ? Throw : rifle(id) ? RifleFire : id==Shotgun ? ShellFire : shotgun(id) ? ShortFire : Fire;
                     if (id==Grenade) t=cooldown ? 1-cooldown/dir.duration[k] : 0;
-                    else if (k!=Fire) t=cooldown ? 1-cooldown/guns[id].period : 0;
-                    else t=.28f+(cooldown>0 ? .30f*(1-cooldown/guns[id].period) : 0);
+                    else if (k!=Fire) t=cooldown ? 1-cooldown*60/guns[id].interval : 0;
+                    else t=.28f+(cooldown>0 ? .30f*(1-cooldown*60/guns[id].interval) : 0);
                 }
-                else if (fighting) { k=strike; t=1-cooldown/dir.duration[k]; }
-                else if (!acting) {
-                    while (k<Jump+2 && t>=dir.duration[k]) t-=dir.duration[k++];
-                    t=fminf(1,t/dir.duration[k]);
-                }
-                float f=t*(DoorSteps-1);
-                unsigned frame=4*Steps+k*DoorSteps;
+                else if (fighting) { k=strike; t=(strikeLength-cooldown)/dir.duration[k]; }
+                else if (!acting && jumping) { k=jumpClip; t=jumpPhase; }
+                else if (!acting && crouching) { k=active.gait==Idle ? Duck : DuckMove; t=active.phase; }
+                const unsigned last=samples(k)-1;
+                float f=fminf(1,fmaxf(0,t))*last;
+                unsigned frame=actionStart(k);
                 current.left=(frame+unsigned(f))*b.stride;
-                current.right=f>=DoorSteps-1 ? current.left : current.left+b.stride;
+                current.right=f>=last ? current.left : current.left+b.stride;
                 current.t=f-unsigned(f);
                 weight=0;
             }
@@ -1837,7 +2002,7 @@ void render(Actor& a,const Camera& c) {
         }
         submit(a.place,vertices,batch,ids,&tex,pixels);
     }
-    if (!a.model && (!mounted || driveBy.active()) && !tumble.time && hero.health && weapon.selected && !door.car && !jumpTime &&
+    if (!a.model && (!mounted || driveBy.active()) && !tumble.time && hero.health && weapon.selected && !door.car && !jumping &&
         (weapon.selected!=Grenade || (weapon.ammo && (!cooldown || contact))))
         heldGun(a,weapon.selected,wrist,weapon.flash,c);
     if (armed) heldGun(a,Pistol,dir.hand[wristBase(a.model)+phase],a.flash,c);
@@ -1900,6 +2065,7 @@ bool open(const char* path) {
     for (unsigned offset:dir.icons) if (!valid(offset,8192)) return false;
     for (auto& wrist:dir.hand) for (float v:wrist.basis) if (!(fabsf(v)<6)) return false;
     for (auto p:dir.muzzle) if (!(fabsf(p.x)<2 && fabsf(p.y)<2 && fabsf(p.z)<2)) return false;
+    if (!(dir.duckStride>0 && dir.duckStride<10)) return false;
     if (!(dir.roadGrip>0 && dir.roadGrip<20)) return false;
     if (!(fabsf(dir.landing.x)<5 && fabsf(dir.landing.z)<5)) return false;
     for (float t:dir.duration) if (!(t>0 && t<6)) return false;
@@ -1912,9 +2078,11 @@ bool open(const char* path) {
               h.stoppieStability>0 && h.stoppieStability<=2)) return false;
     }
     for (auto& h:dir.rig) {
-        if (!(h.accel>0 && h.brake>0 && h.limit>0 && h.reverse>0 && h.gears>1 && h.grip>0 &&
+        if (!(h.accel>0 && h.brake>0 && h.limit>0 && h.reverse>0 && h.gears>=1 && h.gears<=6 && h.gears==int(h.gears) && h.gearTop>0 && h.gearTop<500 && h.grip>0 &&
+              h.brakeBias>=0 && h.brakeBias<=1 && h.tractionBias>=0 && h.tractionBias<=1 &&
               h.mass>=100 && h.mass<10000 && h.loss>0 && h.loss<=1 && h.damage>0 && h.damage<10 &&
               h.lock>0 && h.lock<1.5f && h.pivot[LR].z-h.pivot[LF].z>1)) return false;
+        handling::transmission(ratios[&h-dir.rig],int(h.gears),h.gearTop,-h.reverse,h.accel,h.handlingFlags);
         for (auto p:h.pivot) if (!(fabsf(p.x)<5 && fabsf(p.y)<5 && fabsf(p.z)<5)) return false;
     }
     graph=reinterpret_cast<const Node*>(data+dir.nodes);
@@ -1948,22 +2116,27 @@ bool open(const char* path) {
     return true;
 }
 void reset() {
-    driveBy={}; freeAim=false; stopToExit=false;
+    driveBy={}; freeAim=false; stopToExit=false; rollingExit={};
     balance={};
     sfx::reset();
     driver=nullptr;
-    for (unsigned i=1;i<WeaponCount;i++) inventory[i]={guns[i].clip,guns[i].clip>17 ? 99u : guns[i].clip*4};
+    for (unsigned i=1;i<WeaponCount;i++) {
+        unsigned size=guns[i].capacity;
+        inventory[i]={size,size>17 ? 99u : size*4};
+    }
     inventory[Grenade].reserve=0;
     for (auto& g:grenades) g={};
     for (auto& fx:impacts) fx={};
     for (auto& u:units) u={};
-    observed=false; busted=plumeTime=0;
+    busted=plumeTime=policeFraction=0;
+    crimes={}; crimeTime=0; crimeFraction=0;
     minutes=720; fraction=0; chaos=0;
     weapon={Fists,false,false,false,17,68,0,0,100,0};
     for (auto& r:rewards) r={};
-    target=nullptr; strike=Punch+1; actionTime=cooldown=0; contact=false;
+    target=nullptr; strike=Punch; combo=melee::MOVE_GROUND; stompTarget=nullptr; actionTime=cooldown=0; contact=false;
     tumble={};
-    pendingDoor=behind=false; door={}; ride=jumpTime=lift=0; zoom=0;
+    crouching=false;
+    pendingDoor=behind=false; door={}; ride=jumpTime=lift=0; jumping=false; duckCommand=0; zoom=0;
     pedmove::reset(motion);
     active=previous={}; transition=remaining=0;
     tick=0; yaw=0; pitch=-.19f;
@@ -2006,9 +2179,76 @@ unsigned dropsForTest() {
     for (auto& r:rewards) if (r.life>0) ++count;
     return count;
 }
+bool proneForTest() { return prone(people[0]); }
 int healthForTest() { return people[0].health; }
 // Host regression fixture for the narrow parking space beside a Ganton wall.
+unsigned chaosForTest() { return chaos; }
 void wantedFixture(unsigned points) { chaos=points; }
+void patrolForTest() {
+    reset();
+    for (auto& c:cars) c={};
+    for (auto& p:people) p={};
+    chaos=220;
+    const float step=1.f/60;
+    auto& car=cars[4];
+    auto& second=cars[5];
+    auto& unit=units[0];
+    // Force a failed road search. A retry must not advance a stale path.
+    const float home=hero.x;
+    hero.x=10000;
+    for (int i=0;i<360;i++) police(step);
+    assert(!car.model && unit.retry==60 && !unit.hops);
+    hero.x=home;
+    for (int i=0;i<59;i++) police(step);
+    assert(!car.model);
+    police(step);
+    assert(car.model==Patrol && unit.hops && !unit.next);
+    // A stationary queue blocks the road. Removing it must resume pursuit.
+    car.x=hero.x; car.z=hero.z+42; car.y=hero.y; car.yaw=0; car.speed=0;
+    unit.hops=0;
+    auto& obstacle=cars[1];
+    obstacle=car; obstacle.model=PedCount; obstacle.z-=5;
+    for (int i=0;i<90;i++) police(step);
+    assert(!car.speed && unit.stuck==90 && !unit.deployed);
+    obstacle.y+=4;
+    for (int i=0;i<20;i++) police(step);
+    assert(car.speed>0 && !unit.stuck);
+    obstacle={};
+    // Both reserved slots in use. Reject another dispatch without mutating
+    // either vehicle. The player can keep a patrol car past the cull range.
+    second=car; second.x+=4;
+    assert(!dispatch(car,unit) && !dispatch(second,units[1]));
+    assert(car.model==Patrol && second.model==Patrol);
+    driver=&second;
+    car.x=second.x+100;
+    unit.hold.advance(false,40);
+    unit.deployed=true;
+    auto& cop=people[6];
+    cop.model=Cop; cop.x=car.x; cop.z=car.z; cop.y=car.y;
+    target=&cop; weapon.locked=true;
+    police(step);
+    assert(!car.model && !cop.model && !target && !weapon.locked && !unit.hold.ticks && !unit.deployed);
+    assert(driver==&second && second.model==Patrol);
+    // An interrupted driver's arrest must start from zero.
+    reset();
+    for (auto& c:cars) c={};
+    for (auto& p:people) p={};
+    chaos=100;
+    driver=&cars[0]; *driver=hero; driver->model=PedCount;
+    car=*driver; car.model=Patrol; car.z+=7;
+    unit.deployed=true;
+    auto offset=doorOffset(*driver,-1);
+    cop.model=Cop; cop.x=driver->x+offset.x; cop.y=driver->y; cop.z=driver->z+offset.z;
+    for (int i=0;i<119;i++) police(step);
+    assert(!busted && unit.hold.ticks==119);
+    driver->lateral=.4f;
+    police(step);
+    assert(!busted && !unit.hold.ticks);
+    driver->lateral=0;
+    for (int i=0;i<40;i++) police(3*step);
+    assert(busted);
+    reset();
+}
 void commandeerForTest() {
     driver=&cars[4];
     ride=1;
@@ -2100,6 +2340,49 @@ Point steeringForTest(unsigned model,float speed,float side,bool hand=false) {
     }
     return {a.wheelAngle,a.yaw,a.lateral};
 }
+void handlingForTest() {
+    Controls in{};
+    in.side=1;
+    Actor car{};
+    car.model=PedCount;
+    const auto& gears=ratios[0];
+    const int n=int(rig(car).gears);
+    for (int i=1;i<n;i++) {
+        const float middle=.5f*(gears[i].up+gears[i+1].down);
+        assert(handling::shift(gears,n,i,1,middle)==i);
+        assert(handling::shift(gears,n,i+1,1,middle)==i+1);
+        assert(handling::shift(gears,n,i,1,gears[i].up+.01f)==i+1);
+        assert(handling::shift(gears,n,i+1,0,gears[i+1].down-.01f)==i);
+    }
+    for (float speed:{6.f,14.f,28.f,-5.f}) {
+        car={}; car.model=PedCount; car.speed=speed;
+        for (int i=0;i<18;i++) drive(car,in,1.f/60);
+        float radius=fabsf(car.speed/car.spin);
+        printf("PSP Greenwood %.0f m/s radius %.2f m\n",speed,radius);
+        // PC_TEST_STEER, same Greenwood, 18 ticks from straight ahead.
+        const float reference=speed==6 ? 6.73f : speed==14 ? 11.92f : speed==28 ? 34.79f : 6.61f;
+        assert(fabsf(radius-reference)<reference*.1f);
+    }
+    for (bool hand:{false,true}) {
+        car={}; car.model=PedCount; car.speed=12;
+        in={}; in.brake=hand; in.forward=hand ? 0 : -1;
+        float metres=0;
+        for (int i=0;i<240 && car.speed>.5f;i++) {
+            drive(car,in,1.f/60);
+            metres+=fabsf(car.speed)/60;
+        }
+        printf("PSP Greenwood 12 m/s %s brake %.2f m\n",hand ? "hand" : "foot",metres);
+        assert(car.speed<=.5f && fabsf(metres-(hand ? 5.97f : 3.32f))<.25f);
+    }
+    for (unsigned model:{BMX,NRG}) for (int sign:{1,-1}) {
+        car={}; car.model=model;
+        in={}; in.forward=in.pull=sign;
+        int ticks=0;
+        do { car.speed=10; ++ticks; } while (!drive(car,in,1.f/60) && ticks<90);
+        printf("PSP %u %s fall at %d ticks\n",model,sign>0 ? "wheelie" : "stoppie",ticks);
+        assert(ticks==(sign<0 ? 46 : model==BMX ? 49 : 47));
+    }
+}
 float flatPullForTest(unsigned mask) {
     Actor a{};
     a.model=PedCount; a.speed=10; a.flats=mask;
@@ -2149,6 +2432,15 @@ void balanceForTest(bool front,float seconds,float metres,bool crash) {
     balance.sample(a,0,.016f);
 }
 float leanForTest() { return driver ? driver->lean : 0; }
+void movementFixture() {
+    reset();
+    // Hold all ambient slots off the replay path, independent of spawn RNG.
+    for (auto& p:people) { p={}; p.model=1; p.x=hero.x+25; p.y=hero.y; p.z=hero.z; }
+    for (auto& a:cars) { a={}; a.model=PedCount; a.x=hero.x+25; a.y=hero.y; a.z=hero.z; }
+    stepCount=0;
+}
+Point movementForTest() { return {hero.z,lift,float(stepCount)}; }
+bool crouchingForTest() { return crouching; }
 Point motionForTest(unsigned index) {
     auto& a=cars[index];
     return {a.speed,a.lateral,float(a.condition)};
@@ -2184,12 +2476,20 @@ Hud hud(float angle,uint16_t* radar) {
             data+dir.letters,balance.shown};
 }
 void advanceClock(float dt) {
+    crimeFraction+=dt*1000;
+    crimeTime+=uint32_t(crimeFraction);
+    crimeFraction-=uint32_t(crimeFraction);
     fraction+=dt;
     while (fraction>=1) {
         fraction-=1;
         minutes=(minutes+1)%1440;
-        if (chaos && !observed) --chaos;
+        if (chaos && !policeNear(18)) {
+            const auto region=weather::findRegion(focus().x,-focus().z);
+            const bool remote=region==weather::REGION_DEFAULT || region==weather::REGION_DESERT;
+            chaos=wanted_rules::decay(chaos,1,remote,driver && driver->model==Patrol);
+        }
     }
+    crimes.update(crimeTime,applyCrime);
 }
 Camera update(Controls in,float dt) {
     if (busted>0) {
@@ -2236,6 +2536,7 @@ Camera update(Controls in,float dt) {
     behind=in.behind;
     if (in.centre) { yaw=centre.yaw; pitch=-.19f; }
     if (in.cycle) zoom=(zoom+1)%3;
+    if (driver!=rollingExit.car) rollingExit={};
     if (!driver) stopToExit=false;
     if (stopToExit) {
         if (in.enter || distance(driver->speed,driver->lateral)<1) {
@@ -2246,20 +2547,29 @@ Camera update(Controls in,float dt) {
             in.brake=true;
         }
     }
+    if (rollingExit.car) in={};
     driveBy.update(in,dt);
-    if (!door.car && !jumpTime && !cooldown && !weapon.reloading) pendingDoor|=in.enter;
+    if (!door.car && !jumping && !cooldown && !weapon.reloading) pendingDoor|=in.enter;
     if (pendingDoor && ready) {
         pendingDoor=false;
         requestDoor();
     }
-    if (!driver && !door.car && !jumpTime && !cooldown && !weapon.reloading && in.jump && ready) jumpTime=.0001f;
+    if (rollingExit.car) in={};
+    const bool free=!driver && !door.car && !jumping && !cooldown && !weapon.reloading && !hero.reaction && ready;
+    crouching=pedmove::crouch(crouching,in.duck,!driver && !door.car && !hero.reaction &&
+        !jumping && !in.aim && !in.attack && !weapon.reloading && !cooldown,in.fast,in.jump);
+    if (free && in.jump) {
+        jumpClip=active.gait!=Idle && pedmove::launchRight(active.phase) ? JumpRight : Jump;
+        jumpTime=0;
+        jumping=true;
+    }
     // A streaming stall or look-back must not allow firing ahead of the
     // next shot, or cancel an almost complete magazine change.
     if (!ready || behind) {
         in.attack=in.aim=false;
         contact=false;
     }
-    fight(in,dt,(!driver || driveBy.active()) && !door.car && !jumpTime && !hero.reaction);
+    fight(in,dt,(!driver || driveBy.active()) && !door.car && !jumping && !hero.reaction);
     if (tumble.time) {
         if (ready) {
             int steps=1+int(dt*60);
@@ -2274,25 +2584,27 @@ Camera update(Controls in,float dt) {
             if (!in.look && !in.turn) yaw=angle(yaw+angle(a.yaw-yaw)*dt*4);
         } else {
             if (weapon.aiming || weapon.reloading || cooldown>0) in.side=in.forward=0;
-            if (jumpTime>0) {
-                jumpTime+=dt;
-                float t=(jumpTime-dir.duration[Jump])/dir.duration[Jump+1];
-                lift=t>0 && t<1 ? 3.2f*t*(1-t) : 0;
-                if (jumpTime>=dir.duration[Jump]+dir.duration[Jump+1]+dir.duration[Jump+2]) jumpTime=0;
-            }
             // Map the analog stick to the PC walk modifier and use the same
             // input_bridge heading convention (PSP Z is negative world Y).
-            bool walk=!in.fast && distance(in.side,in.forward)<.6f;
-            float heading=-a.yaw,target=heading;
-            bool start=motion.moveBlend==0;
+            bool walk=crouching || (!in.fast && distance(in.side,in.forward)<.6f);
+            float heading=-a.yaw;
             pedmove::Input stick{in.side*128,in.forward*128,walk,true,-yaw};
-            if (pedmove::control(motion,stick,dt*30,target)) {
-                if (start) heading=target;
-                else pedmove::turn(heading,target,dt,false);
-                a.yaw=-heading;
-                gait=walk ? Walk : in.fast ? Sprint : Run;
-            }
-            a.speed=gait==Walk ? 2.6f*.5f : gait==Run ? 4.5f : gait==Sprint ? 7.4f : 0;
+            bool moving=pedmove::steer(motion,stick,dt,heading);
+            a.yaw=-heading;
+            gait=pedmove::gait(moving,walk,in.fast);
+            a.speed=pedmove::speed(gait);
+            if (crouching && dt>0) {
+                // Match the desktop 60 Hz ramp even on a 20 Hz render frame.
+                const int ticks=std::max(1,int(dt*60+.5f));
+                float scale=0;
+                for (int i=0;i<ticks;i++) {
+                    duckCommand=pedmove::duckCommand(duckCommand,moving ? 1.f : 0.f,dt/ticks);
+                    scale+=pedmove::duckStrideScale(duckCommand);
+                }
+                a.speed=dir.duckStride/dir.duration[DuckMove]*(scale/ticks);
+                if (a.speed>0) gait=Walk;
+            } else duckCommand=0;
+            if (jumping) advanceJump(dt,gait>=Run,in.fast);
         }
         int steps=driver ? 1+int(dt*60) : 1;
         float sub=dt/steps;
@@ -2300,8 +2612,7 @@ Camera update(Controls in,float dt) {
             if (driver) {
                 if (!ready) break;
                 a.impactSpeed=0;
-                drive(a,in,sub);
-                if (bike(a) && (a.pitch>rig(a).wheelie || a.pitch<-rig(a).stoppie)) {
+                if (drive(a,in,sub)) {
                     balance={};
                     a.impactSpeed=fmaxf(4,fabsf(a.speed)*.65f);
                     eject(a,velocity(a));
@@ -2336,6 +2647,16 @@ Camera update(Controls in,float dt) {
         }
     }
 
+    if (rollingExit.car && ready && driver==rollingExit.car) {
+        rollingExit.ticks+=dt*60;
+        Point out;
+        const bool saddle=bike(*driver);
+        if (!doorPoint(*driver,rollingExit.side,out)) rollingExit={};
+        else if (rollingExit.ticks>=vehicle_action::releaseTicks(saddle)) {
+            bailOut(*driver,out,rollingExit.side);
+            rollingExit={};
+        }
+    }
     for (unsigned i=0;i<4;i++) follow(cars[i],true,i,dt);
     for (unsigned i=0;i<6;i++) follow(people[i],false,i,dt);
     for (unsigned i=8;i<12;i++) if (people[i].model) follow(people[i],false,i,dt);
@@ -2366,7 +2687,7 @@ void draw() {
         if (!a.occupied || !a.condition || separation(a,focus())>24) continue;
         auto& p=seats[i];
         p.model=2; p.seated=true; p.yaw=a.yaw;
-        p.jacked=door.car==&a && door.action==Pull ? door.t : 0;
+        p.jacked=door.car==&a && door.action==Stage::Pull ? door.t : 0;
         auto seat=rig(a).pivot[0];
         if (p.jacked>0) {
             p.x=door.out.x; p.y=door.out.y; p.z=door.out.z;

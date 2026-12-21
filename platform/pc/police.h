@@ -15,6 +15,8 @@ struct Patrol {
     scm::Combat combat{};
     int unit,wait,stuck,slowTicks;
     bool chasing;
+    float approachX,approachY;
+    int approachTicks;
     int passenger; // 0 driver, 1 front, 2 and 3 rear
     int skin() const;
     arrest::Hold hold;
@@ -48,6 +50,7 @@ int chooseUnit(int stars,unsigned roll);
 int flights();
 extern bool ready,detained;
 bool plan(pc_car::Car& spawn);
+bool scriptedUnit(float x,float y,float z,float tx,float ty,bool block);
 void assign(Patrol& patrol,int handle);
 bool dispatch(const pc_car::Car& spawn);
 bool callFoot(float x,float y,float z);

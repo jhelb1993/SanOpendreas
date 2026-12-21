@@ -521,7 +521,7 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             if (afloat && !c.occupied && !parents[i] && !v.loose && !c.contacts && c.flooding<1)
                 c.coast=70;
             if (!afloat && c.health>0 && !c.wreckTicks && burning(c)) {
-                if (++c.burnTicks>=300) {
+                if (vehicle_action::advanceFire(c.burnTicks,1u,vehicle_action::FuseSeconds*60u)) {
                     explode(c);
                     detonated[i]=true;
                 }
@@ -3084,12 +3084,21 @@ void mp_close() {
     mp_chat_cancel();
     visible = editing = boot = pendingJoin = false;
 }
-// 0003 and scripted shakes supply the visual intensity offline. Keep the view perturbation
-// out of the persistent camera angles and weapon aim.
-void mp_camera_sway(float* yaw,float* pitch) {
-    const auto& fx=pc_scm::rules().presentation;
-    float shake=mp_playing() ? blastShake*fmaxf(0,1.f-(previousTick-blastTime)/350.f) :
-        (fx.duration ? fx.amplitude*fx.shakeMs/fx.duration : 0);
+// Apply scripted effects after sampling the shot. Never feed these angles
+// back into the player camera, weapon aim or network camera reports.
+static void cameraSway(float* yaw,float* pitch,float& roll,bool fixed) {
+    const bool online=mp_playing();
+    if (!online) {
+        const auto& fx=pc_scm::rules().presentation;
+        if (fx.bumpMs) {
+            *yaw+=fx.bumpX*(fx.bumpMs/280.f);
+            *pitch+=fx.bumpY*(fx.bumpMs/280.f);
+        }
+        if (fx.shakeMs)
+            scm::cameraShake(fx.pattern,fx.duration-fx.shakeMs,fx.duration,fx.amplitude,*yaw,*pitch,roll);
+    }
+    if (fixed) return;
+    float shake=online ? blastShake*fmaxf(0,1.f-(previousTick-blastTime)/350.f) : 0;
     const int age=pc_weapons::shotAge(),weapon=player::g.weaponType;
     // CWeapon::FireSniper, CamShakeNoPos(0.2). Preserve stronger shakes.
     if (weapon==34 && age>=0 && age<12 && player::g.health>0)
@@ -3108,6 +3117,11 @@ void mp_camera_sway(float* yaw,float* pitch) {
     *yaw+=strength*.00029f*sinf(1.65f*t);
     *pitch+=strength*.00016f*sinf(2.4f*t);
 }
+void mp_camera_sway(float* yaw,float* pitch) {
+    float roll=0;
+    cameraSway(yaw,pitch,roll,false);
+}
+
 bool mp_game::widescreen() {
     return game().live() ? game().world.widescreen : pc_scm::rules().scriptWidescreen; // 02A3
 }
@@ -3260,12 +3274,17 @@ static struct SpectatorCamera {
 } spectator;
 
 // Offline SCM and online RPCs both override just the render pass.
-int mp_fixed_view(pc_world_view* v,mp_camera* saved) {
+static int fixedView(pc_world_view* v,mp_camera* saved,mp_lens* lens) {
     mp_camera shot{v->x,v->y,v->z,v->yaw,v->pitch};
     *saved=shot;
     if (!mp_playing()) {
         scm::CameraView view;
         if (!pc_scm::cameraView(view)) return 0;
+        if (lens) {
+            lens->roll=view.roll;
+            // SCM specifies horizontal degrees on a 4:3 reference screen.
+            lens->halfHeight=.75f*tanf(view.fov*.00872664626f);
+        }
         shot.x=view.eye[0]; shot.y=view.eye[1]; shot.z=view.eye[2];
         lookAt(shot,view.target[0],view.target[1],view.target[2]);
     } else if (game().spectating && spectator.valid) shot=spectator.shot;
@@ -3288,6 +3307,18 @@ int mp_fixed_view(pc_world_view* v,mp_camera* saved) {
     }
     mp_restore_view(v,&shot);
     return 1;
+}
+int mp_fixed_view(pc_world_view* v,mp_camera* saved) {
+    return fixedView(v,saved,nullptr);
+}
+int mp_render_view(pc_world_view* v,mp_camera* saved,mp_lens* lens) {
+    *lens={};
+    const int fixed=fixedView(v,saved,lens);
+    if (fixed && !lens->halfHeight) lens->halfHeight=MP_FIXED_HALF_HEIGHT;
+    lens->yaw=v->yaw;
+    lens->pitch=v->pitch;
+    cameraSway(&lens->yaw,&lens->pitch,lens->roll,fixed);
+    return fixed;
 }
 static void reportCameraTarget(pc_world_view* view) {
     auto& g=game();
@@ -3387,6 +3418,10 @@ static void reportTuning() {
     }
 }
 static int padValues[20];
+int pc_script_panel(void) {
+    return !mp_playing() && !mp_connecting() && pc_scm::runtime().activePanel();
+}
+
 int pc_pad_value(int pad,int button) {
     return pad==0 && unsigned(button)<20 ? padValues[button] : 0;
 }
@@ -3591,8 +3626,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             if (!mask) return false;
             if (!(c.rules&scm::EntityRules::ProtectTyres) &&
                 pc_scm::rules().allowsCar({c.rules},scm::EntityRules::Bullet,shooter)) {
-                if (mask&~c.burst) pc_audio::event(c,aeveh::EV_TYRE_BURST);
-                c.burst|=mask;
+                if (vehicle_action::puncture(c.burst,mask)) pc_audio::event(c,aeveh::EV_TYRE_BURST);
                 // Only the driver can send RPC 106. Preserve local flat
                 // tyres on an empty car until the server replaces damage.
                 if (v.damageDirty) v.damage.tyres|=damageState(c,v).tyres;
@@ -4930,11 +4964,7 @@ static bool objectPoint(int i,const pc_world_view& v,float width,float height,fl
 }
 static constexpr mp_key editKeys[]={MP_UP,MP_DOWN,MP_LEFT,MP_RIGHT,MP_DELETE,MP_ACCEPT,MP_BACK};
 static float editorFocal(float height,bool fixed) {
-#ifdef __3DS__
-    float normal=mp_ctr_half_height(pc_weapon_zoom());
-#else
-    float normal=.7f/pc_weapon_zoom();
-#endif
+    float normal=pc_game_half_height(pc_weapon_zoom());
     return .5f*height/(fixed ? MP_FIXED_HALF_HEIGHT : normal);
 }
 static void editorPointer(float x,float y,float width,float height,int clicks) {

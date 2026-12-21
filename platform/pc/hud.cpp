@@ -1,3 +1,5 @@
+#include "game/scm_vm.h"
+#include "platform/pc/preview_assets.h"
 #include "platform/pc/textdraw.h"
 #include <platform/files.h>
 #include "platform/pc/scm.h"
@@ -626,6 +628,8 @@ void pc_menu_text(const char *s,float x,float y,float size,unsigned rgb) {
     glDisable(GL_TEXTURE_2D);
 }
 
+namespace { void scriptHud(float width,float height); }
+
 extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float dt) {
     if (width<=0 || height<=0 || (job<=Side*Side && !mp_connecting())) return;
     float scale=fminf(height/720.f,width/960.f);
@@ -693,6 +697,7 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
         if (mp_dead() || pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
         else if (pc_police::banner()) digits("BUSTED",width/scale*.5f+132,height/scale*.43f,44,77,121,175,226);
     }
+    if (!mp_playing() && !mp_visible() && !mp_connecting()) scriptHud(width/scale,height/scale);
     mp_draw(width/scale,height/scale);
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
@@ -786,15 +791,15 @@ float letterWidth(unsigned face,int glyph,bool proportional) {
 void tint(unsigned argb) { glColor4ub(argb>>16,argb>>8,argb,argb>>24); }
 }
 
-pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,float height,
-                                        bool draw,bool selected,unsigned highlight) {
-    float sx=width/640,sy=height/448,x=l.x*sx,y=l.y*sy;
+static pc_textdraw::Bounds layoutLabel(const mp::Session::Label& l,float width,float height,
+                                        bool draw,bool selected,unsigned highlight,bool script) {
+    float sx=width/640,sy=height/(script ? 480 : 448),x=l.x*sx,y=l.y*sy;
     if (l.image()) return {x,y,l.right*sx,l.bottom*sy};
     unsigned style=l.style<4 ? l.style : 1;
     int face=(style==0 || style==2) && alternateFont ? 0 : 1;
     const bool right=l.flags&4,center=!right && (l.flags&8),prop=l.flags&16;
-    const float advanceScale=fminf(8,fabsf(l.w));
-    const float sw=advanceScale*sx,sh=fminf(12,fabsf(l.h))*sy*.5f;
+    const float advanceScale=script ? l.w : fminf(8,fabsf(l.w));
+    const float sw=advanceScale*sx,sh=(script ? l.h : fminf(12,fabsf(l.h))*.5f)*sy;
     // Break lines before scaling, even for fractional pixel advances.
     const float limit=center ? l.bottom : right ? fabsf(l.right-l.x) : l.right-l.x;
     const float row=18*sh;
@@ -865,7 +870,7 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
     span*=sx;
     // TextSize uses horizontal HUD units on both axes for fonts 0–3.
     // Only the painted box has padding. Sprite coordinates use separate axes.
-    Bounds result{start(span),y,span,high};
+    pc_textdraw::Bounds result{start(span),y,span,high};
     if (l.selectable) {
         float clickable=(center ? l.right : l.bottom)*sx;
         result.h=clickable>0 ? clickable : 0;
@@ -887,6 +892,181 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
         }
     }
     return result;
+}
+
+pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,float height,
+                                        bool draw,bool selected,unsigned highlight) {
+    return layoutLabel(l,width,height,draw,selected,highlight,false);
+}
+
+namespace {
+// Script coordinates use 640x480 and a full glyph height. Keep the network
+// TextDraw canvas and size limits independent of these native commands.
+const char* scriptString(const char* key) {
+    const auto* value=reinterpret_cast<const char*>(TheText.get(key));
+    return value && *value && strcmp(value,"MISSING") ? value : nullptr;
+}
+void scriptLine(const scm::TextDraw& line,int fade) {
+    const auto* source=scriptString(line.key);
+    if (!source) return;
+    const auto& s=line.style;
+    const unsigned opacity=s.beforeFade ? 31-fade : 31;
+    if (!opacity) return;
+    auto pack=[&](scm::TextColour c) {
+        return (c.a*opacity/31<<24)|(unsigned(c.b)<<16)|(unsigned(c.g)<<8)|c.r;
+    };
+    mp::Session::Label l{};
+    line.format(source,l.text,sizeof l.text);
+    l.x=line.x; l.y=line.y;
+    l.w=s.width; l.h=s.height;
+    l.style=s.font;
+    l.colour=pack(s.colour);
+    l.background=pack(s.drop);
+    l.shadow=s.shadow; l.outline=s.edge;
+    l.flags=(s.background ? 1 : 0)|(s.centre ? 8 : s.right ? 4 : 0)|(s.proportional ? 16 : 0);
+    l.box=pack({0,0,0,160});
+    const float wrap=s.centre ? s.centreSize : s.right ? line.x : s.wrap-line.x;
+    l.bottom=wrap>0 && wrap<640 ? wrap : 640;
+    l.right=l.x+(s.right ? -l.bottom : l.bottom);
+    layoutLabel(l,640,480,true,false,0,true);
+}
+
+// Use the same 256x192 panel layout as ScriptMenu::hit on the DS.
+void scriptPanel(const scm::ScriptMenu& p) {
+    const auto layout=p.layout();
+    const int x=layout.x,y=layout.y,w=layout.w,rows=y+18;
+    constexpr unsigned gold=0xf4bb43,white=0xf2f6ff,dark=0x0e1722;
+    auto rect=[](int left,int top,int width,int height,unsigned rgb) {
+        glColor3ub(rgb>>16,rgb>>8,rgb);
+        glRectf(left,top,left+width,top+height);
+    };
+    auto label=[](int left,int top,int width,int align,unsigned colour,const char* key,
+                  const scm::ScriptMenu::Cell* cell=nullptr) {
+        if (!*key || width<4) return;
+        const char* source=scriptString(key);
+        scm::TextDraw line{};
+        if (cell) {
+            line.count=cell->count;
+            memcpy(line.numbers,cell->numbers,sizeof line.numbers);
+        }
+        char text[128];
+        line.format(source ? source : key,text,sizeof text);
+        for (char* c=text;*c;c++) if (*c=='\n') *c=' ';
+        const float size=8,span=pc_text_width(text,size,sizeof text);
+        const float fit=span>width ? width/span : 1;
+        const float offset=(width-span*fit)*(align==1 ? .5f : align==2 ? 1.f : 0.f);
+        glPushMatrix();
+        glTranslatef(left+offset,top,0);
+        glScalef(fit,1,1);
+        pc_menu_text(text,0,0,size,colour);
+        glPopMatrix();
+        glDisable(GL_TEXTURE_2D);
+    };
+    if (p.background) rect(x,y,w,layout.h,dark);
+    rect(x,y,w,15,0x182a3d);
+    rect(x,y+15,w,1,gold);
+    label(x+4,y+1,w-8,p.alignment,gold,p.header);
+    if (p.grid) {
+        for (int i=0;i<p.Colours;++i) {
+            const int col=i%p.Across,left=x+col*w/p.Across,top=rows+i/p.Across*16;
+            const int width=x+(col+1)*w/p.Across-left;
+            if (i==p.selected || p.marked(i)) rect(left,top,width,16,i==p.selected ? white : gold);
+            const auto* rgb=pc_car::previewPaint(i);
+            rect(left+2,top+2,width-4,12,rgb && p.enabled(i) ? (rgb[0]<<16)|(rgb[1]<<8)|rgb[2] : dark);
+        }
+        return;
+    }
+    if (p.selected>=0) rect(x+1,rows+(p.selected+layout.titles)*12,w-2,12,0x305172);
+    int offset=0;
+    for (int i=0;i<p.count;++i) {
+        const auto& column=p.columns[i];
+        const int left=x+w*offset/layout.weights;
+        offset+=column.width ? column.width : p.width/p.count;
+        const int width=x+w*offset/layout.weights-left-8;
+        if (layout.titles) label(left+4,rows,width,column.align,gold,column.title);
+        for (int j=0;j<layout.rows;++j) {
+            const auto& cell=column.cells[j];
+            const unsigned colour=!p.enabled(j) ? 0x7d8795 : p.marked(j) ? gold : white;
+            label(left+4,rows+(j+layout.titles)*12,width,column.align,colour,cell.key,&cell);
+        }
+    }
+}
+
+// COnscreenTimer reads SCM variables every frame, including while frozen.
+void missionValues(const scm::MissionHud& hud) {
+    auto row=[](const scm::HudValue& value,int y,bool timer) {
+        if (!value.ref || ((value.flashMs/125)&1)) return;
+        const char* label=*value.key ? scriptString(value.key) : nullptr;
+        if (label) {
+            float size=fminf(13,13*140/fmaxf(1,pc_text_width(label,13,128)));
+            float x=520-pc_text_width(label,size,128);
+            pc_menu_text(label,x+1,y+1,size,0);
+            pc_menu_text(label,x,y,size,0xffcc75);
+        }
+        int n=value.value();
+        if (!timer && value.alternate) {
+            glDisable(GL_TEXTURE_2D);
+            glColor3ub(0,0,0);
+            glRectf(526,y+2,618,y+14);
+            glColor3ub(219,65,50);
+            glRectf(528,y+4,528+.88f*fminf(100,fmaxf(0,n)),y+12);
+            return;
+        }
+        char text[24];
+        if (timer) {
+            int seconds=n>0 ? n/1000 : 0;
+            snprintf(text,sizeof text,"%02d:%02d",seconds/60,seconds%60);
+        } else snprintf(text,sizeof text,"%d",n);
+        float size=fminf(14,14*92/fmaxf(1,pc_text_width(text,14,24)));
+        float x=618-pc_text_width(text,size,24);
+        pc_menu_text(text,x+1,y+1,size,0);
+        pc_menu_text(text,x,y,size,0xffffff);
+    };
+    if (hud.statMs) {
+        char text[48];
+        snprintf(text,sizeof text,"STAT %d  %+.4g",hud.statId,double(hud.change));
+        pc_menu_text(text,441,236,13,0);
+        pc_menu_text(text,440,235,13,hud.change<0 ? 0xff7777 : 0x77ffbb);
+    }
+    row(hud.timer,135,true);
+    for (int i=0;i<4;++i) row(hud.counters[i],155+20*i,false);
+    if (!hud.help.active()) return;
+    const auto* source=scriptString(hud.help.key);
+    if (!source) return;
+    mp::Session::Label l{};
+    hud.help.format(source,nullptr,l.text,sizeof l.text);
+    l.x=20; l.y=22; l.right=300;
+    l.w=.4f; l.h=.85f; l.style=1; l.flags=1|16;
+    l.colour=0xffffffff; l.background=0xff000000; l.box=0xb0000000; l.shadow=1;
+    layoutLabel(l,640,480,true,false,0,true);
+}
+
+void scriptHud(float width,float height) {
+    const auto& vm=pc_scm::runtime();
+    const auto& text=vm.textCommands();
+    const auto& fade=vm.fade();
+    const auto& hud=vm.missionHud();
+    const bool show=vm.visibility().hud || hud.force;
+    bool values=show && (hud.timer.ref || hud.statMs || hud.help.active());
+    if (show) for (const auto& c:hud.counters) values|=c.ref!=nullptr;
+    if (!text.count && !vm.panel(0) && !vm.panel(1) && !fade.alpha && !values) return;
+    glDisable(GL_TEXTURE_2D);
+    glPushMatrix();
+    glLoadIdentity();
+    if (fade.alpha) {
+        glColor4ub(fade.r,fade.g,fade.b,fade.alpha*255/31);
+        glRectf(0,0,width,height);
+    }
+    const float scale=fminf(width/640,height/480);
+    glTranslatef((width-scale*640)/2,(height-scale*480)/2,0);
+    glScalef(scale,scale,1);
+    if (values && !fade.alpha) missionValues(hud);
+    glDisable(GL_TEXTURE_2D);
+    for (int i=0;i<text.count;++i) scriptLine(text.lines[i],fade.alpha);
+    glScalef(2.5f,2.5f,1);
+    for (int slot=0;slot<2;++slot) if (const auto* panel=vm.panel(slot)) scriptPanel(*panel);
+    glPopMatrix();
+}
 }
 
 namespace {

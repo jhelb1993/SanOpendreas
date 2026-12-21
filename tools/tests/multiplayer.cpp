@@ -1,3 +1,4 @@
+#include "src/game/combat_rules.h"
 #include <chrono>
 #include "src/multiplayer/codepage.h"
 #include "src/multiplayer/session.h"
@@ -5053,6 +5054,11 @@ static int compatibilityTest(const char* port) {
 }
 
 int main(int argc, char **argv) {
+    // A controller may request lock-on offline. Online, neither input mode
+    // can steer the crosshair, even while firing from a vehicle.
+    static_assert(combat_rules::assisted(false,false));
+    static_assert(!combat_rules::assisted(true,false));
+    static_assert(!combat_rules::assisted(true,true));
     if (argc==3 && !strcmp(argv[1],"--compat")) return compatibilityTest(argv[2]);
     if (argc==4 && !strcmp(argv[1],"--https")) return tlsDownload(argv[2],argv[3]);
     if (argc==3 && !strcmp(argv[1],"--dl")) return downloadTest(argv[2]);

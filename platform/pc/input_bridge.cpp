@@ -20,18 +20,14 @@ extern "C" void pc_actions_update(uint32_t held, uint32_t pressed, float camera_
 	pad::update(input::get());
 	const pad::Pad& p = pad::get();
 	if (dt > 0.1f) dt = 0.1f;
-	const bool starting = motion.moveBlend == 0;
-	float target = heading;
 	const pedmove::Input movement = {(float)p.walkLR, (float)p.walkUD,
 	                                 p.pedWalk, true, camera_yaw};
-	const bool moving = pedmove::control(motion, movement, dt * 30.0f, target);
-	if (moving && starting) heading = target;
-	else if (moving) pedmove::turn(heading, target, dt, false);
+	const bool moving = pedmove::steer(motion,movement,dt,heading);
 	float sine, cosine;
 	trig::sincos(heading, sine, cosine);
 	// Keyboard directions are digital. Keep the stick ramp for animation
 	// state only, so movement starts on the first simulation tick.
-	const float blend = p.pedWalk ? .5f : 1.f;
+	const float blend = pedmove::stickScale(p.pedWalk);
 	actions->world_x = moving ? -sine * blend : 0.0f;
 	actions->world_y = moving ? cosine * blend : 0.0f;
 	actions->walk = p.pedWalk;

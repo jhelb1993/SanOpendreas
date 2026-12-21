@@ -2,6 +2,7 @@
 #include "src/multiplayer/material.h"
 #ifdef __cplusplus
 namespace world { struct SectorView; }
+namespace pc_scm { int objectSectors(world::SectorView* out,int capacity); }
 namespace mp_game {
 int objectSector(world::SectorView* out,int capacity);
 int collisionModel(int id);

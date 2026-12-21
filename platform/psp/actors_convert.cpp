@@ -1,3 +1,5 @@
+#include "src/game/ped_reaction.h"
+#include "src/game/vehicle_handling.h"
 // Host-only DFF skinning and IFP sampling. Keep the PSP runtime independent
 // of the desktop renderer and avoid per-character bone matrices on the GE.
 #include "actors.h"
@@ -320,9 +322,9 @@ static void finish(Model& model) {
             floor[f]=std::min(floor[f],vertices[b.vertices+b.stride*f+v].y);
     }
     // Car clips retain root motion relative to the door, including seat height.
-    if (&model==dir.model) for (unsigned f=4*Steps;f<4*Steps+Jump*DoorSteps && f<model.frames;f++) floor[f]=0;
-    if (&model==dir.model) for (unsigned f=4*Steps+Pedal*DoorSteps;f<model.frames;f++)
-        if (f<4*Steps+BikeFall*DoorSteps || (f>=4*Steps+CarLeft*DoorSteps && f<4*Steps+RollLeft*DoorSteps)) floor[f]=0;
+    if (&model==dir.model) for (unsigned f=4*Steps;f<actionStart(Jump) && f<model.frames;f++) floor[f]=0;
+    if (&model==dir.model) for (unsigned f=actionStart(Pedal);f<model.frames;f++)
+        if (f<actionStart(BikeFall) || (f>=actionStart(CarLeft) && f<actionStart(RollLeft))) floor[f]=0;
     unsigned id=&model-dir.model;
     if (id==2) {
         floor[DriverSeat]=0;
@@ -332,8 +334,8 @@ static void finish(Model& model) {
     }
     // The runtime moves the rolling player through collision.
     // Centre each pose to avoid applying the authored travel twice.
-    unsigned first=id==0 ? 4*Steps+RollLeft*DoorSteps : model.frames;
-    for (unsigned f=first;f<model.frames;f++) {
+    unsigned first=id==0 ? actionStart(RollLeft) : model.frames;
+    for (unsigned f=first;f<model.frames && f<actionStart(JumpRight);f++) {
         float xmin=100,xmax=-100,zmin=100,zmax=-100;
         for (unsigned i=model.first;i<dir.parts;i++) {
             auto& b=dir.part[i];
@@ -431,6 +433,7 @@ static void character(Archive& archive,unsigned id,const char* name) {
         model.run=motion("run_player");
         model.sprint=motion("sprint_civi");
         model.idle=motion("idle_stance");
+        dir.duckStride=motion("GunCrouchFwd").stride;
     }
     const char* parts[]={"vest","head","hands","jeans","sneaker"};
     const char* dictionaries[]={"player_torso","player_face",nullptr,"jeansdenim","sneakerbincblk"};
@@ -454,7 +457,8 @@ static void character(Archive& archive,unsigned id,const char* name) {
                     "BMX_pedal","BMX_still","BIKEs_Ride","BIKEs_Still",
                     "BMX_jumponL","BMX_jumponR","BIKEs_jumponL","BIKEs_jumponR",
                     "BMX_bunnyhop","BMX_back","BIKEs_Back","BMX_fwd","BIKEs_Fwd","BIKE_fall_off","getup",
-                    "Driveby_L","Driveby_R","BIKEs_drivebyLHS","BIKEs_drivebyRHS","BIKEs_drivebyFT","CAR_pullout_LHS","CAR_rollout_LHS","CAR_rollout_RHS"};
+                    "Driveby_L","Driveby_R","BIKEs_drivebyLHS","BIKEs_drivebyRHS","BIKEs_drivebyFT","CAR_pullout_LHS","CAR_rollout_LHS","CAR_rollout_RHS",
+                    "JUMP_launch_R","FALL_land","WEAPON_crouch","GunCrouchFwd","FightA_3","FightA_G"};
                 static_assert(sizeof(actions)/sizeof(*actions)==Clips);
                 if (id==2 && f>=DriverSeat) {
                     if (f==DriverSeat) poses.push_back(skin(m,*g.skin,"CAR_sit",0,false));
@@ -472,7 +476,8 @@ static void character(Archive& archive,unsigned id,const char* name) {
                     poses.push_back(skin(m,*g.skin,"run_civi",float(f-PedRun)/NpcSteps,false));
                     continue;
                 }
-                unsigned k=id ? (f>=PedFire ? Fire : f>=PedPunch ? Punch : Hit+(f-start)/NpcSteps) : (f-start)/DoorSteps;
+                unsigned k=id ? (f>=PedFire ? Fire : f>=PedPunch ? Punch : Hit+(f-start)/NpcSteps) : 0;
+                if (!id) while (f>=actionStart(k+1)) ++k;
                 auto ped=clips;
                 if (k==Fire || k==Reload) clips=pistol;
                 else if (k==RifleFire || k==RifleLoad) clips=rifle;
@@ -484,9 +489,10 @@ static void character(Archive& archive,unsigned id,const char* name) {
                     bool bicycle=k<=BMXStill || (k>=BmxMount && k<NrgMount) || k==Bunny || k==BmxBack || k==BmxForward;
                     clips=bicycle ? bmx : bikes;
                 }
-                unsigned samples=id ? NpcSteps : DoorSteps;
-                float t=float((f-start)%samples)/(samples-1);
-                if (!t) {
+                unsigned count=id ? NpcSteps : samples(k);
+                unsigned key=id ? (f-start)%NpcSteps : f-actionStart(k);
+                float t=count==1 ? 0.f : float(key)/(count-1);
+                if (!key) {
                     unsigned a=0;
                     while (a<ifp_animation_count(clips) && strcasecmp(ifp_animation_name(clips,a),actions[k])) ++a;
                     ifp_sequence_info root{};
@@ -563,10 +569,14 @@ static void car(Archive& archive,unsigned id,std::string name,unsigned paint,con
     for (size_t i=0;i<count;i++) {
         auto& h=entries[i];
         if (strcasecmp(h.name,id==Patrol ? "POLICE_LA" : name.c_str())) continue;
-        rig.accel=h.engine_accel*2500;
-        rig.brake=h.brake_decel*2500;
-        rig.limit=h.max_flat*50;
-        rig.reverse=-h.max_reverse*50;
+        rig.accel=handling::acceleration(h.engine_accel);
+        rig.gearTop=handling::speed(h.max_vel);
+        rig.handlingFlags=h.handling_flags;
+        rig.brakeBias=h.brake_bias;
+        rig.tractionBias=h.traction_bias;
+        rig.brake=handling::acceleration(h.brake_decel);
+        rig.limit=handling::speed(h.max_flat);
+        rig.reverse=-handling::speed(h.max_reverse);
         rig.lock=h.steering_lock*.017453293;
         rig.grip=h.traction_mult;
         rig.mass=h.mass; rig.loss=h.traction_loss; rig.damage=h.damage_mult;
@@ -884,7 +894,7 @@ int main(int argc,char** argv) {
         while (j<count && strcasecmp(types[j].name,profiles[i])) ++j;
         check(j<count,profiles[i]);
         auto v=types[j].values;
-        dir.temper[i]=std::clamp(int(50+v[3]-v[2]),0,100);
+        dir.temper[i]=peds::temperament(v[3],v[2]);
         dir.fightRate[i]=std::clamp(int(v[8]),0,100);
     }
     free(types);
@@ -926,5 +936,5 @@ int main(int argc,char** argv) {
     dir.checksum=crc32(0,blob.data(),dir.size);
     f=fopen(argv[2],"wb");
     check(f && fwrite(&dir,sizeof dir,1,f)==1 && fwrite(blob.data(),dir.size,1,f)==1 && !fclose(f),"output");
-    printf("SPAL %u bytes, %u parts, %u road and %u pedestrian nodes\n",dir.size,dir.parts,dir.roads,dir.total-dir.roads);
+    printf("SPAO %u bytes, %u parts, %u road and %u pedestrian nodes\n",dir.size,dir.parts,dir.roads,dir.total-dir.roads);
 }

@@ -1,3 +1,5 @@
+#include "platform/pc/multiplayer.h"
+#include "platform/pc/group_commands.h"
 #include "platform/pc/pad_state.h"
 #include "game.h"
 #include "platform/pc/atmosphere.h"
@@ -82,6 +84,17 @@ void closeGame() {
     original_world_close(&game.world);
 }
 void move(unsigned held, unsigned down, float dt) {
+    if (pc_script_panel()) {
+        pc_actions idle{};
+        pc_sample_pad(held&KEY_A ? SA_INPUT_PRIMARY : held&KEY_B ? SA_INPUT_SECONDARY : 0,0,
+                      int(!!(held&KEY_RIGHT))-int(!!(held&KEY_LEFT)),
+                      int(!!(held&KEY_DOWN))-int(!!(held&KEY_UP)),0,0);
+        pc_play_move(&game,&idle,0,0,0,dt);
+        return;
+    }
+    const bool orders=(held & KEY_R) && !pc_vehicle_state().occupied_handle && !mp_playing() && !mp_connecting();
+    pc_group_input(orders && (held & KEY_DUP),orders && (held & KEY_DDOWN),game.yaw);
+    if (orders) { held &= ~(KEY_DUP|KEY_DDOWN); down &= ~(KEY_DUP|KEY_DDOWN); }
     if ((held & KEY_L) && !pc_vehicle_state().occupied_handle) {
         if (down & KEY_DLEFT) pc_weapon_cycle(-1);
         if (down & KEY_DRIGHT) pc_weapon_cycle(1);

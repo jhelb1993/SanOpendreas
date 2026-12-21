@@ -2,6 +2,7 @@
 
 #include "engine/types.h"
 #include "game/fitness.h"
+#include "game/wanted_rules.h"
 
 #include "game/text/gxt.h"
 
@@ -182,12 +183,9 @@ void scriptCrouch(bool enabled);
 bool isDiving();
 bool isParachuting();
 bool isSniperZoom();
-// CWanted::RegisterCrime -> ReportCrimeNow multipliers: chaos points, stars at
-// 50 / 180 / 550 / 1200 / 2400 / 4600 (UpdateWantedLevel), one point lost per
-// second without police within 18 m (CWanted::Update).
-enum Crime : uint8_t { CRIME_DAMAGED_PED, CRIME_DAMAGED_COP, CRIME_STAB_PED, CRIME_STAB_COP, CRIME_KILL_PED_WITH_CAR,
-                       CRIME_EXPLOSION, CRIME_AIM_GUN, CRIME_STOLEN_CAR };
-void registerCrime(Crime c);
+using wanted_rules::Crime;
+void registerCrime(Crime crime,int victim,bool reduced=false);
+void forgetCrimeVictim(int victim);
 void suspendWanted();
 int suspendedStars();
 void setWantedLevel(int level);   // CWanted::SetWantedLevel (chaos 0 / 70 / 200 / 570 / 1220 / 2420 / 4620)

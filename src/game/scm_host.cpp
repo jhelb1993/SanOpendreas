@@ -1,4 +1,5 @@
 #include "game/scm_host.h"
+#include "game/scm_player_rules.h"
 #include "game/scm_follow.h"
 #include "backend/prop_motion.h"
 
@@ -288,13 +289,10 @@ public:
 	float getPlayerHeading() override { return player::g.heading * RAD_TO_DEG; }
 	void resetUponResurrection() override { player::resetUponResurrection(); }
 	void increasePlayerLimit(bool armour,int amount) override {
-		auto& g=player::g;
-		float& limit=armour ? g.maxArmour : g.maxHealth;
-		limit=fmaxf(armour ? 0.f : 1.f,limit+amount);
-		(armour ? g.armour : g.health)=limit;
+		scm::player_rules::increaseLimit(player::g,armour,amount);
 	}
 	int playerMaxArmour() override {
-		return player::g.maxArmour>=float(INT32_MAX) ? INT32_MAX : int(player::g.maxArmour);
+		return scm::player_rules::points(player::g.maxArmour);
 	}
 	int buildingIndex(int model) override { return world::scriptModel(model); }
 	bool playerTarget(scm::Parent kind,int h) override {
@@ -310,7 +308,7 @@ public:
 		return fabsf(x)<=32768.f && fabsf(y)<=32768.f && water::levelAt(x,y,z) ? z : 0.f;
 	}
 	void setPlayerHealth(int hp) override { player::g.health = (float)hp; }
-	int getPlayerHealth() override { return (int)player::g.health; }
+	int getPlayerHealth() override { return scm::player_rules::points(player::g.health); }
 	bool isPlayerDead() override { return player::g.health <= 0.0f; }
 	bool canStartMission() override {
 		return !cutscene::active() && s_sceneState != SceneState::Queued && player::canStartMission();
@@ -481,7 +479,7 @@ public:
 		world::requestScene(s.x,s.y,s.heading);
 	}
 	bool cutsceneSkipped() override { return cutscene::wasSkipped(); }
-	void addMoney(int delta) override { player::g.money += delta; }
+	void addMoney(int delta) override { player::g.money=scm::player_rules::moneyAfter(player::g.money,delta); }
 	int getMoney() override { return player::g.money; }
 	int wantedLevel() override { return player::g.wantedLevel; }
 	bool arrested(int actor) override {
@@ -511,7 +509,7 @@ public:
 	}
 	void suspendWanted() override { player::suspendWanted(); }
 	void setWanted(int level, bool noDrop) override {
-		if (!noDrop || level > player::g.wantedLevel) player::setWantedLevel(level);
+		if (scm::player_rules::applyWanted(player::g.wantedLevel,level,noDrop)) player::setWantedLevel(level);
 	}
 	void giveWeapon(int weaponId, int ammo) override { player::giveWeapon(weaponId, ammo); }
 	bool isPlayerInAnyCar() override { return player::driving(); }
@@ -2341,8 +2339,7 @@ public:
 	void setCharWeapon(int h,int type) override {
 		if (h==1) { player::selectWeapon(type); return; }
 		auto* p=inventoryActor(h);
-		if (!p || !p->state.inventory.has(type)) return;
-		p->state.inventory.selected=type;
+		if (!p || !scm::player_rules::selectWeapon(p->state.inventory,type)) return;
 		if (p->worldPed>=0) peds::setScriptPedWeapon(p->worldPed,type);
 	}
 	int getCharWeapon(int h) override {

@@ -1,3 +1,4 @@
+#include "platform/pc/script_stream.h"
 #include "platform/pc/preview_assets.h"
 #include "runtime.h"
 #include "src/game/world_area.h"
@@ -537,6 +538,14 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     if (MeshBytes - used < VW_MAX)
         compact();
 #if defined(__vita__) || defined(__3DS__)
+    int ids[PC_SCRIPT_MODELS];
+    unsigned requested=pc_script_models(ids);
+    for (unsigned i=0;i<requested;++i) {
+        unsigned id=ids[i];
+        if (id>=300 && (id<400 || id>611) && id<VW_MODELS && catalog.mesh[id])
+            acquire(catalog.mesh[id]);
+    }
+    if (!pc_ambient_streaming()) reads=0;
     int count,first;
     auto* plan=mp_render_plan(c.x,c.y,c.z,radius,&count,&first);
     unsigned reserve=reads/4;
@@ -707,6 +716,12 @@ unsigned mp_map_texture(const mp_material* mat,unsigned fallback) {
 #endif
 
 #if defined(__vita__) || defined(__3DS__)
+int pc_packed_mesh_state(int id) {
+    using namespace vita;
+    unsigned key=unsigned(id)<VW_MODELS ? catalog.mesh[id] : 0;
+    if (!file || !key || key>header.records || !records[key].size) return -1;
+    return meshes[key].stamp ? 1 : 0;
+}
 unsigned preview::packedMesh(unsigned id,uint8_t* output,unsigned capacity) {
     using namespace vita;
     unsigned key=id<VW_MODELS ? catalog.mesh[id] : 0;

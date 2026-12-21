@@ -7,9 +7,10 @@ namespace ctr {
 // including weapon zoom and fixed multiplayer cameras.
 struct Frustum {
     float x, y, z, cy, sy, cp, sp;
-    float w,h,rx,ry;
+    float w,h,rx,ry,sr,cr;
     unsigned frame;
-    void begin(const vita::Camera &c,float halfHeight) {
+    void begin(const vita::Camera &c,float halfHeight,float roll=0) {
+        sr=sinf(roll*.01745329252f); cr=cosf(roll*.01745329252f);
         h = halfHeight + .01f;
         w = halfHeight * (400.f/240) + .01f;
         rx = sqrtf(1+w*w);
@@ -25,8 +26,9 @@ struct Frustum {
     }
     bool outside(float dx, float dy, float dz, float r) const {
         float ahead = sy * dx - cy * dz, f = cp * ahead + sp * dy;
-        return f < -r || fabsf(cy * dx + sy * dz) > w * f + rx * r ||
-               fabsf(cp * dy - sp * ahead) > h * f + ry * r;
+        const float right=cy*dx+sy*dz,upward=cp*dy-sp*ahead;
+        return f < -r || fabsf(cr*right-sr*upward) > w * f + rx * r ||
+               fabsf(sr*right+cr*upward) > h * f + ry * r;
     }
     // Game coordinates are (east, north, up). Negative means culled.
     float distanceSquared(float east, float north, float up, float radius) const {

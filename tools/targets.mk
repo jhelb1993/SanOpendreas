@@ -207,5 +207,5 @@ PSP_PARSERS := $(addprefix build/psp/host/,$(addsuffix .o,dff_mesh img txd ifp p
 build/psp/host/%.o: tools/portable/%.c tools/portable/%.h
 	@mkdir -p $(@D)
 	$(CC) -std=c11 -O2 -Wall -Wextra -c $< -o $@
-build/psp/actors_convert: platform/psp/actors_convert.cpp platform/psp/sound.h src/game/shoulders.h platform/psp/actors.h platform/psp/world.h platform/psp/pack.h $(PSP_PARSERS)
+build/psp/actors_convert: platform/psp/actors_convert.cpp src/game/ped_reaction.h src/game/vehicle_handling.h platform/psp/sound.h src/game/shoulders.h platform/psp/actors.h platform/psp/world.h platform/psp/pack.h $(PSP_PARSERS)
 	$(HOST_CXX) -I. -std=c++17 -O2 -Wall -Wextra -Werror $< $(PSP_PARSERS) -lz -o $@

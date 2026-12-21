@@ -98,11 +98,18 @@ unsigned randomIndex(unsigned n) {
     return (seed>>8)%n;
 }
 
+// CPathFind::SwitchRoadsOffInArea. Preserve the source flags across restores.
+bool closed(const Node& node,bool emergency=false) {
+    auto path=node.p;
+    pc_scm::rules().traffic.paths.apply(path,true);
+    return (path.flags & (emergency ? 6 : 7))!=0;
+}
+
 Node* link(const Node& a,int i,bool emergency=false) {
     auto key=a.links[i];
     if (key.area>=64 || key.node>=areas[key.area].count) return nullptr;
     auto* b=areas[key.area].nodes+key.node;
-    return (b->p.flags & (emergency ? 6 : 7)) ? nullptr : b;
+    return closed(*b,emergency) ? nullptr : b;
 }
 
 // CCarCtrl route choice. Prefer straight roads but occasionally turn at junctions.
@@ -154,7 +161,7 @@ void spawn(int slot) {
         unsigned start=randomIndex(area.count);
         for (unsigned i=0;i<area.count;i++) {
             auto& a=area.nodes[(start+i)%area.count];
-            if (a.p.flags || !a.p.numLinks || distance2(a.p.x*.125f,a.p.y*.125f)>125*125) continue;
+            if (!a.p.numLinks || distance2(a.p.x*.125f,a.p.y*.125f)>125*125 || closed(a)) continue;
             auto* b=link(a,randomIndex(a.p.numLinks));
             Driver d{};
             if (!b || !d.route.segment(a.p,b->p)) continue;
@@ -193,6 +200,9 @@ void advance(int i,float r) {
     if (!c.health || (c.supported && !c.contacts)) { c.speed=0; ++d.stopped; return; }
     using namespace pc_police;
     const bool chase=pursuitMission(c.mission) && driver(i+1);
+    if (d.to && closed(*d.to,chase)) { c.speed=0; ++d.stopped; return; }
+    if (d.from && d.to && (!d.next || closed(*d.next,chase)))
+        d.next=onward(*d.from,*d.to,chase);
     const auto& target=current();
     const auto& p=player::g;
     const bool driving=target.occupied;
@@ -261,8 +271,7 @@ void advance(int i,float r) {
         if (moving) {
             // Lead a crossing target. A blocking car aims ahead of the
             // bonnet, a ram mission aims for the vehicle itself.
-            float lead=fminf(1.25f,distance/fmaxf(8,wanted+speed*.5f));
-            if (c.mission!=RamClose) lead+=3.5f/speed;
+            float lead=pursuit::intercept(distance,wanted,speed,c.mission==RamClose);
             x+=vx(target)*lead; y+=vy(target)*lead;
             if (c.mission==HandbrakeStop && distance<10 &&
                 dx*vx(target)+dy*vy(target)<0) wanted=0;
@@ -272,13 +281,7 @@ void advance(int i,float r) {
     // the final 20 m at the pedestrian pursuit speed. Keep a margin
     // below the available 15 m/s² (10.8 on the road graph).
     const bool brakingForExit=pullUp && d.direct;
-    if (brakingForExit && !driving && forward>.8f*distance)
-        wanted=fmaxf(wanted,fminf(13.f,c.cruise));
-    if (pullUp && (distance>20 || d.direct)) {
-        const float gap=driving ? 7.f : 5.f;
-        const float decel=brakingForExit ? 12.f : 8.f;
-        wanted=fminf(wanted,sqrtf(2*decel*fminf(1,c.aiTraction)*fmaxf(0,distance-gap)));
-    }
+    if (pullUp) wanted=pursuit::approachSpeed(wanted,c.cruise,distance,driving,d.direct,forward,c.aiTraction);
     wanted*=1-.15f*c.flatCount();
     bool east=fabsf(route.laneY)>fabsf(route.laneX);
     if (!chase || c.style!=2) wanted=fminf(wanted,d.junction.limit(ticks,east,d.to->signal,remaining,c.speed));
@@ -292,8 +295,7 @@ void advance(int i,float r) {
     auto yieldTo=[&](float px,float py,float pz,float gap,float width) {
         float dx=px-c.x,dy=py-c.y;
         float ahead=dy*co-dx*s;
-        if (ahead>0 && fabsf(dx*co+dy*s)<width && fabsf(pz-c.z)<2)
-            wanted=fminf(wanted,fmaxf(0,(ahead-gap)*1.2f));
+        wanted=veh::yieldSpeed(wanted,ahead,dx*co+dy*s,pz-c.z,gap,width);
     };
     for (const auto& b:cars)
         if (b.exists && !b.noCollision && &b!=&c) {
@@ -354,7 +356,7 @@ bool roadLeg(Driver& d,const Car& c,float dx,float dy,bool wander) {
         for (unsigned i=0;i<area.count;i++) {
             auto& a=area.nodes[i];
             float x=a.p.x*.125f-c.x,y=a.p.y*.125f-c.y;
-            if (a.p.flags || fabsf(a.p.z*.125f-c.z)>4 || x*x+y*y>625) continue;
+            if (fabsf(a.p.z*.125f-c.z)>4 || x*x+y*y>625 || closed(a)) continue;
             for (int j=0;j<a.p.numLinks;j++) {
                 auto* b=link(a,j);
                 if (!b) continue;
@@ -465,6 +467,39 @@ void advanceOrder(int i) {
 }
 }
 
+// CStuckCarCheck. Search a real road leg before changing the vehicle.
+bool recoverOnRoad(int slot,int nodes) {
+    if (slot<0 || slot>=Capacity) return false;
+    auto& c=cars[slot];
+    if (!c.exists || !c.health || c.stage!=Stage::Free) return false;
+    Driver d{};
+    const float dx=-sinf(c.heading),dy=cosf(c.heading);
+    if (!roadLeg(d,c,dx,dy,true)) return false;
+    for (int step=0;step<=nodes && step<=32;step++) {
+        const float x=(d.from->p.x+d.to->p.x)*.0625f+d.route.laneX;
+        const float y=(d.from->p.y+d.to->p.y)*.0625f+d.route.laneY;
+        const float z=d.route.height(d.from->p,d.to->p,x,y)+veh::TrafficRoute::surfaceOffset;
+        col::Hit hit;
+        bool safe=col::groundAt(x,y,z+3,z-3,hit) && hit.nz>.65f;
+        for (const auto& other:cars)
+            if (&other!=&c && other.exists && fabsf(other.z-z)<3 && hypotf(other.x-x,other.y-y)<5) safe=false;
+        if (safe && (step==nodes || !d.next || step==32)) {
+            c.x=x; c.y=y; c.z=hit.z+modelFor(c.type).rideHeight;
+            c.heading=atan2f(d.from->p.x-d.to->p.x,d.to->p.y-d.from->p.y);
+            c.speed=c.lateral=c.vertical=c.yawRate=c.pitch=c.roll=c.pitchRate=c.rollRate=0;
+            c.supported=false; c.contacts=0; c.groundZ=c.z;
+            c.coast=0; c.balanceTicks=c.balanceZ=0;
+            if (c.traffic || c.order.driver) drivers[slot]=d;
+            return true;
+        }
+        if (!d.next) break;
+        d.from=d.to; d.to=d.next;
+        if (!d.route.segment(d.from->p,d.to->p)) break;
+        d.next=onward(*d.from,*d.to);
+    }
+    return false;
+}
+
 void Car::stopOrder() {
     if (!order.driver) return;
     if ((mission==60 || mission==61) && pc_ped::ordered(order.driver,0x0713))
@@ -497,7 +532,7 @@ bool loadRoads(original_world& world) {
             auto& n=area.nodes[i];
             const auto& src=nodes[i];
             n.p.x=src.x; n.p.y=src.y; n.p.z=src.z;
-            n.p.flags=(src.flags>>5)&7; // closed roads, roadblocks and water
+            n.p.pad=n.p.flags=(src.flags>>5)&7; // closed roads, roadblocks and water
             n.p.numLinks=src.link_count;
             for (int j=0;j<src.link_count;j++) n.links[j]=src.links[j];
             area.left=fminf(area.left,src.x*.125f);
@@ -579,7 +614,7 @@ void trafficStep(bool lowEnd) {
         spawnPhase+=policy.carRate;
         if (spawnPhase>=period) {
             spawnPhase-=period;
-            if (slot>=0 && count<limit) spawn(slot);
+            if (policy.streaming && slot>=0 && count<limit) spawn(slot);
         }
     }
     ++ticks;
@@ -633,6 +668,37 @@ int chooseUnit(int stars,unsigned roll) {
     return Cruiser;
 }
 
+bool scriptedUnit(float x,float y,float z,float tx,float ty,bool block) {
+    using namespace pc_car;
+    if (modelFor(Cruiser).ide.id!=Vehicle || pc_scm::rules().traffic.blocked(Vehicle)) return false;
+    int slot=-1;
+    for (int i=1;i<pc_car::Capacity;i++) {
+        const auto& other=cars[i];
+        if (!other.exists) slot=i;
+        else if (hypotf(other.x-x,other.y-y)<5 && fabsf(other.z-z)<3) return false;
+    }
+    if (slot<0) return false;
+    Car c{};
+    c.exists=true; c.type=Cruiser;
+    c.x=x; c.y=y; c.z=z+modelFor(Cruiser).rideHeight;
+    c.heading=atan2f(x-tx,ty-y);
+    c.mission=chooseMission(player::g.wantedLevel,randomIndex(4));
+    c.cruise=cruiseSpeed(player::g.wantedLevel,modelFor(Cruiser).handling.max_vel);
+    Driver route{};
+    if (!roadLeg(route,c,tx-x,ty-y,true)) return false;
+    auto* officerPtr=officer(create(x,y,z));
+    if (!officerPtr) return false;
+    if (block) route.barrierTicks=8*60;
+    const auto saved=pendingPatrol;
+    pendingPatrol=route;
+    resetDamage(slot);
+    cars[slot]=c;
+    assign(*officerPtr,slot+1);
+    pendingPatrol=saved;
+    officerPtr->chasing=true;
+    return true;
+}
+
 bool plan(pc_car::Car& spawn) {
     using namespace pc_car;
     int type=chooseUnit(player::g.wantedLevel,randomIndex(6));
@@ -644,7 +710,7 @@ bool plan(pc_car::Car& spawn) {
     const auto& target=current();
     // Aim for an intercept on the road network, including side streets
     // ahead of a fast player. Bound prediction on sharp turns.
-    float lead=target.occupied ? fminf(2.f,45.f/fmaxf(1,magnitude(target))) : 0;
+    float lead=target.occupied ? pursuit::roadLead(magnitude(target)) : 0;
     float goalX=p.x+lead*vx(target),goalY=p.y+lead*vy(target);
     // CWanted::UpdateWantedLevel roadblock weights. Roll once per
     // reinforcement, not once per lane or frame. Keep one mobile pursuit.
@@ -660,7 +726,7 @@ bool plan(pc_car::Car& spawn) {
         if (area.left>p.x+145 || area.right<p.x-145 || area.bottom>p.y+145 || area.top<p.y-145) continue;
         for (unsigned i=0;i<area.count;i++) {
             auto& a=area.nodes[i];
-            if ((a.p.flags & 6) || distance2(a.p.x*.125f,a.p.y*.125f)>145*145) continue;
+            if (distance2(a.p.x*.125f,a.p.y*.125f)>145*145 || closed(a,true)) continue;
             for (int j=0;j<a.p.numLinks;j++) {
                 Node* b=link(a,j,true);
                 Driver d{};

@@ -8,11 +8,11 @@ extern "C" {
 #include "game/collision_types.h"
 #include "game/player.h"
 #include "platform/pc/roadside.h"
-#include "game/scm_host.h"
 #include "game/world.h"
 #include "mem/mem.h"
 #include "platform/collision_source.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -193,6 +193,7 @@ int sectors(SectorView* out,int capacity) {
 }
 int sectorsAt(SectorView* out,int capacity,float focusX,float focusY) {
 	int count=mp_game::objectSector(out,capacity);
+	if (count<capacity) count+=pc_scm::objectSectors(out+count,capacity-count);
 	const int cx=cell(focusX),cy=cell(focusY);
 	for (int y=cy-5;y<=cy+5;++y) for (int x=cx-5;x<=cx+5;++x) {
 		if (unsigned(x)>=Grid || unsigned(y)>=Grid || count>=capacity) continue;
@@ -229,13 +230,6 @@ bool uproot(const col::Near& n,roadprops::Impact& hit,int dx,int dy,int dz) {
     }
     return false;
 }
-}
-
-// Script objects are separate from the static IPL grid.
-namespace scm_host {
-bool objectIgnoresVehicle(int,int) { return false; }
-bool objectSolid(int) { return false; }
-bool objectContact(int,int,float,int,int) { return false; }
 }
 
 namespace pc_car {

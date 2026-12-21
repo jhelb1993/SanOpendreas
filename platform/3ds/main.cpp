@@ -1,3 +1,4 @@
+#include "platform/pc/mp_projection.h"
 #include "src/multiplayer/codepage.h"
 #include "gpu.h"
 #include "platform/pc/atmosphere.h"
@@ -420,16 +421,16 @@ int main() {
         }
         mp_camera savedView;
         const bool connecting=!explore && mp_connect_view(&game,&savedView);
-        const bool fixed=ready && !explore && !connecting && mp_fixed_view(&game,&savedView);
-        float yaw=game.yaw,pitch=game.pitch;
-        if (ready && !explore && !fixed) mp_camera_sway(&yaw,&pitch);
+        mp_lens lens{game.yaw,game.pitch,0,0};
+        const bool fixed=ready && !explore && !connecting && mp_render_view(&game,&savedView,&lens);
+        const float yaw=lens.yaw,pitch=lens.pitch;
         auto view = explore ? camera : vita::Camera{game.x, game.z, -game.y, yaw, -pitch};
         pc_environment env{};
         if (ready || connecting)
             pc_environment_update(&game.clock, game.clock_fraction, game.x, game.y, game.z, game.view_range,
                                   &env);
         const u64 wait = svcGetSystemTick();
-        ctr::begin(view, ready || connecting ? &env : nullptr, fixed);
+        ctr::begin(view, ready || connecting ? &env : nullptr, lens.halfHeight, lens.roll);
         const u64 resume = svcGetSystemTick();
         if (ready || connecting) {
             game.aspect = 400.f / 240;

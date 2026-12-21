@@ -17,7 +17,23 @@ constexpr unsigned Pedal=Throw+1, BMXStill=Pedal+1, NrgRide=BMXStill+1, NrgStill
 constexpr unsigned BmxMount=NrgStill+1, NrgMount=BmxMount+2, Bunny=NrgMount+2;
 constexpr unsigned BmxBack=Bunny+1, NrgBack=BmxBack+1, BmxForward=NrgBack+1, NrgForward=BmxForward+1, BikeFall=NrgForward+1, GetUp=BikeFall+1;
 constexpr unsigned CarLeft=GetUp+1, CarRight=CarLeft+1, BikeLeft=CarRight+1, BikeRight=BikeLeft+1, BikeFront=BikeRight+1;
-constexpr unsigned PullOut=BikeFront+1, RollLeft=PullOut+1, RollRight=RollLeft+1, Clips=RollRight+1, HeroFrames=4*Steps+Clips*DoorSteps;
+constexpr unsigned PullOut=BikeFront+1, RollLeft=PullOut+1, RollRight=RollLeft+1, JumpRight=RollRight+1;
+constexpr unsigned Plant=JumpRight+1, Duck=Plant+1, DuckMove=Duck+1, Finisher=DuckMove+1, Stomp=Finisher+1, Clips=Stomp+1;
+// Three mounted poses always sample frame zero. Reuse the other 21 frames.
+constexpr unsigned samples(unsigned k) {
+    if (k==BMXStill || k==NrgRide || k==NrgStill || k==Duck) return 1;
+    // Reallocate twelve door samples to two melee clips without growing the mesh pool.
+    if (k==Open || k==Close || k==Open+Actions || k==Close+Actions) return 5;
+    if (k==Finisher || k==Stomp) return 6;
+    return k==JumpRight || k==Plant ? 6 : DoorSteps;
+}
+constexpr unsigned actionStart(unsigned k) {
+    unsigned start=4*Steps;
+    for (unsigned i=0;i<k;i++) start+=samples(i);
+    return start;
+}
+constexpr unsigned HeroFrames=actionStart(Clips);
+static_assert(HeroFrames==4*Steps+JumpRight*DoorSteps);
 constexpr unsigned NpcSteps=6, PedHit=1+Steps, PedPunch=PedHit+2*NpcSteps;
 constexpr unsigned PedRun=PedPunch+NpcSteps, PedFire=PedRun+NpcSteps, PedFrames=PedFire+NpcSteps;
 constexpr unsigned DriverVertices=1104;
@@ -29,7 +45,8 @@ struct Point { float x,y,z; };
 struct Rig {
     Point pivot[Components]; // Chassis slot holds the right front seat
     float accel,brake,limit,reverse,lock,grip,gears,mass,loss,damage,wheelie,stoppie;
-    float wheelieStability,stoppieStability;
+    float wheelieStability,stoppieStability,gearTop,brakeBias,tractionBias;
+    unsigned handlingFlags;
 };
 struct Part {
     unsigned vertices,indices,pixels,count,stride,colour,component;
@@ -51,13 +68,14 @@ struct Directory {
     Point muzzle[WeaponCount];
     unsigned temper[PedCount],fightRate[PedCount];
     float duration[Clips];
+    float duckStride;
     Point landing;
     float roadGrip;
     Rig rig[Cash-PedCount];
     Model model[Models];
     Part part[384];
 };
-constexpr unsigned Signature=0x4c415053; // SPAL
+constexpr unsigned Signature=0x4f415053; // SPAO
 enum class DriveAim { Off, Left, Right, Forward, Cancel };
 struct Controls {
     float side,forward,turn,tilt;
@@ -66,7 +84,7 @@ struct Controls {
     bool aim=false,attack=false;
     int swap=0;
     float pull=0;
-    bool hop=false,freeAim=false;
+    bool hop=false,freeAim=false,duck=false;
     DriveAim direction=DriveAim::Off;
 };
 struct Combat {

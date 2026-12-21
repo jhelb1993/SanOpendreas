@@ -8,9 +8,10 @@ namespace pc_visibility {
 // modelview, including camera shake, fixed cameras and weapon zoom.
 struct View {
     float x{},y{},z{},sx{},cx{},sp{},cp{},w{},h{},rx{},ry{},farPlane{};
-    float lod=48;
+    float lod=48,sr=0,cr=1;
     void begin(float east,float north,float up,float yaw,float pitch,float halfHeight,
-               float aspect,float farDistance,bool lowEnd) {
+               float aspect,float farDistance,bool lowEnd,float roll=0) {
+        sr=sinf(roll*.01745329252f); cr=cosf(roll*.01745329252f);
         x=east; y=north; z=up;
         sx=sinf(yaw); cx=cosf(yaw); sp=sinf(pitch); cp=cosf(pitch);
         h=halfHeight; w=h*aspect;
@@ -22,9 +23,10 @@ struct View {
         if (!farPlane) return 0;
         float dx=east-x,dy=north-y,dz=up-z;
         float ahead=sx*dx+cx*dy,depth=cp*ahead-sp*dz;
+        const float right=cx*dx-sx*dy,upward=sp*ahead+cp*dz;
         if (depth < -radius || depth>farPlane+radius ||
-            fabsf(cx*dx-sx*dy)>w*depth+rx*radius ||
-            fabsf(sp*ahead+cp*dz)>h*depth+ry*radius) return -1;
+            fabsf(cr*right-sr*upward)>w*depth+rx*radius ||
+            fabsf(sr*right+cr*upward)>h*depth+ry*radius) return -1;
         return dx*dx+dy*dy+dz*dz;
     }
 };
@@ -44,7 +46,7 @@ inline bool occupants[entity_limits::Vehicles]{};
 extern "C"
 #endif
 void pc_entity_view(float x,float y,float z,float yaw,float pitch,float halfHeight,
-                    float aspect,float farDistance,int lowEnd);
+                    float aspect,float farDistance,int lowEnd,float roll);
 
 #ifdef __cplusplus
 extern "C"

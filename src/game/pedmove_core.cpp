@@ -64,6 +64,15 @@ void turn(float& heading, float target, float dt, bool aiming) {
 #endif
 }
 
+bool steer(State& s,const Input& in,float dt,float& heading) {
+	const bool starting=s.moveBlend==0;
+	float target=heading;
+	if (!control(s,in,dt*30.f,target)) return false;
+	if (starting) heading=target;
+	else turn(heading,target,dt,false);
+	return true;
+}
+
 void suspend(State& s) {
 	s.phase = PH_IDLE;
 	for (float& w : s.w) w = 0.0f;

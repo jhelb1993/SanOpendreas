@@ -16,7 +16,7 @@ shaderProgram_s program;
 C3D_RenderTarget *target;
 C3D_Mtx cameraMatrix;
 int mvp, fade;
-float halfHeight;
+float halfHeight,rollDeg;
 } // namespace
 bool init() {
     if (!C3D_Init(1024 * 1024))
@@ -50,7 +50,7 @@ void shutdown() {
     DVLB_Free(shader);
     C3D_Fini();
 }
-void begin(const vita::Camera &camera, const pc_environment *env, bool fixed) {
+void begin(const vita::Camera &camera, const pc_environment *env, float scriptedHeight,float roll) {
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     u32 clear = 0x80b6dcff;
     if (env)
@@ -59,10 +59,12 @@ void begin(const vita::Camera &camera, const pc_environment *env, bool fixed) {
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, clear, 0);
     C3D_FrameDrawOn(target);
     C3D_Mtx projection, view;
-    halfHeight = fixed ? MP_FIXED_HALF_HEIGHT : mp_ctr_half_height(pc_weapon_zoom());
-    frustum.begin(camera,halfHeight);
+    rollDeg=roll;
+    halfHeight = scriptedHeight ? scriptedHeight : pc_game_half_height(pc_weapon_zoom());
+    frustum.begin(camera,halfHeight,roll);
     Mtx_PerspTilt(&projection, 2.f*atanf(halfHeight), C3D_AspectRatioTop, .15f, 300.f, false);
     Mtx_Identity(&view);
+    if (roll) Mtx_RotateZ(&view,roll*.01745329252f,true);
     Mtx_RotateX(&view, -camera.pitch, true);
     Mtx_RotateY(&view, camera.yaw, true);
     Mtx_Translate(&view, -camera.x, -camera.y, -camera.z, true);
@@ -88,21 +90,23 @@ void sky(const vita::Camera &camera, const pc_environment &env) {
     glPushMatrix();
     glLoadIdentity();
     glColor3ubv(env.top);
-    float h = fmaxf(-2.f, -tanf(camera.pitch) / halfHeight);
+    const float extent=rollDeg ? 2.f : 1.f;
+    if (rollDeg) {
+        glScalef(240.f/400,1,1);
+        glRotatef(rollDeg,0,0,1);
+    }
+    float h = fmaxf(-extent-1, -tanf(camera.pitch) / halfHeight);
     glBegin(GL_QUADS);
-    auto row = [](float y, float v) {
+    auto row = [extent](float y, float v) {
         glTexCoord2d(0, v);
-        glVertex2f(-1, y);
-        glVertex2f(1, y);
+        glVertex2f(-extent, y);
+        glVertex2f(extent, y);
         glTexCoord2d(0, 0);
-        glVertex2f(1, y + 1);
-        glVertex2f(-1, y + 1);
+        glVertex2f(extent, y + 1);
+        glVertex2f(-extent, y + 1);
     };
     row(h, 1);
-    if (h < 0)
-        row(h + 1, 0);
-    if (h < -1)
-        row(h + 2, 0);
+    for (float y=h+1;y<extent;y+=1) row(y,0);
     glEnd();
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
@@ -110,7 +114,7 @@ void sky(const vita::Camera &camera, const pc_environment &env) {
     glMatrixMode(GL_MODELVIEW);
     glPopAttrib();
     C3D_TexEnvInit(stage);
-    pc_sky_draw(camera.yaw, -camera.pitch, halfHeight, 400.f/240, 1);
+    pc_sky_draw(camera.yaw, -camera.pitch, halfHeight, 400.f/240, 1,rollDeg);
     C3D_TexEnvColor(stage, IVec_Pack(env.horizon[0], env.horizon[1], env.horizon[2], 255));
     C3D_TexEnvSrc(stage, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_PRIMARY_COLOR);
     C3D_TexEnvFunc(stage, C3D_RGB, GPU_INTERPOLATE);

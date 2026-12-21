@@ -100,7 +100,7 @@ void damage(const Projectile& b,int wreck=0) {
         } else if (r>=radius) return 0.f;
         col::Hit wall;
         if (cast(b.pos,pos,wall) && wall.t<.98f) return 0.f;
-        return flame ? 12.f : 140.f*(1-r/radius);
+        return flame ? 12.f : vehicle_action::blastPower(r,radius);
     };
     actors([&](int h,Vec pos) {
         if ((flame && h==b.owner) || (mp_playing() && h!=1 && b.owner!=1)) return;
@@ -110,7 +110,7 @@ void damage(const Projectile& b,int wreck=0) {
             // Each client resolves only its own received damage.
             if (h!=1) return;
             if (pc_car::cars[wreck-1].occupied) {
-                mp_game::heavyImpact(0,1,scm::Blast,200);
+                mp_game::heavyImpact(0,1,scm::Blast,vehicle_action::occupantDamage(0,0,true));
                 return;
             }
         } else if (wreck) {
@@ -120,7 +120,7 @@ void damage(const Projectile& b,int wreck=0) {
                         patrol ? patrol->unit==wreck : s && s->car==wreck;
             if (inside) {
                 int lethal=h==1 ? int(ceilf(player::g.health+player::g.armour)) :
-                                  s->health+s->armour;
+                                  vehicle_action::occupantDamage(s->health,s->armour);
                 pc_ped::scriptHit(h,lethal,false,scm::Blast,b.owner);
                 return;
             }
@@ -135,8 +135,8 @@ void damage(const Projectile& b,int wreck=0) {
         if (!c.exists || !c.health || !pc_scm::rules().allowsCar({c.rules},scm::EntityRules::proofFor(b.type),b.owner==1)) continue;
         if (wreck && mp_playing()) {
             if (!c.occupied || mp_game::passenger()) continue;
-            int loss=int(power(center(c))*9);
-            if (loss>0) c.health=c.health>loss ? c.health-loss : 1;
+            int loss=vehicle_action::blastDamage(power(center(c)));
+            c.health=vehicle_action::afterHit(c.health,loss);
             continue;
         }
         float strength=power(center(c));
@@ -147,7 +147,7 @@ void damage(const Projectile& b,int wreck=0) {
                 strength=power(center(c)+rotate({v.x,v.y,v.z},c.heading));
             }
         }
-        int hp=int(strength*(flame ? 3 : 9));
+        int hp=flame ? int(strength*3) : vehicle_action::blastDamage(strength);
         if (!hp) continue;
         if (mp_playing()) { mp_game::heavyCar(i,hp,b.owner); continue; }
         // Fire and secondary vehicle blasts ignite nearby engines.
@@ -247,7 +247,7 @@ void vehicleBlast(int car) {
     const auto& c=pc_car::cars[car-1];
     Projectile event{};
     event.pos=center(c);
-    event.radius=9; // CExplosion::AddExplosion, EXPLOSION_CAR (4)
+    event.radius=vehicle_action::BlastRadius; // CExplosion::AddExplosion, EXPLOSION_CAR (4)
     event.owner=!mp_playing() && c.playerDamage ? 1 : 0;
     event.type=scm::Blast;
     event.life=18;

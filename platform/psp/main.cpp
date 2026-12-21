@@ -405,6 +405,7 @@ int main() {
             input.jump=!car && (pressed&PSP_CTRL_SQUARE);
             input.cycle=cycle;
             input.aim=!car && r && !l;
+            input.duck=!car && !r && !l && (pressed&PSP_CTRL_DOWN);
             input.freeAim=input.aim && (pressed&PSP_CTRL_DOWN);
             input.attack=held(PSP_CTRL_CIRCLE);
             if (car && !l) {

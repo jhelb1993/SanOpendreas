@@ -5,6 +5,14 @@
 
 namespace veh {
 
+// Local lane coordinates in metres, desired speed in m/s. A vehicle on a
+// bridge or in the next lane must not stop traffic on the current road.
+inline float yieldSpeed(float desired,float ahead,float across,float height,float gap,float width) {
+    if (ahead<=0 || fabsf(across)>=width || fabsf(height)>=2) return desired;
+    return fminf(desired,fmaxf(0,(ahead-gap)*1.2f));
+}
+
+
 // CTrafficLights. 8 s green, 2 s amber and 1 s clearance per direction.
 enum class Light : uint8_t { Green, Amber, Red };
 inline Light trafficPhase(uint32_t ticks,bool eastWest) {

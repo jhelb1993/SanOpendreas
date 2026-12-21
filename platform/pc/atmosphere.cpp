@@ -139,9 +139,10 @@ void pc_sky_close() {
     }
 }
 
-void pc_sky_draw(float yaw,float pitch,float halfHeight,float aspect,int low) {
+void pc_sky_draw(float yaw,float pitch,float halfHeight,float aspect,int low,float roll) {
     if (!timecycle::loaded()) return;
     Screen screen(aspect);
+    if (roll) glRotatef(roll,0,0,1);
     for (Sprite* s:sprites) if (s->pixels) {
         glGenTextures(1,&s->id);
         glBindTexture(GL_TEXTURE_2D,s->id);

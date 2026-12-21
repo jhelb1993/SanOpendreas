@@ -1,3 +1,4 @@
+#include "game/pedmove_core.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/fight.h"
 #include "src/multiplayer/hit.h"
@@ -149,7 +150,7 @@ static int job,block=-1,current=-1;
 static float lift,ticks;
 static anim::Player playback,previous;
 static float blendTime,blendDuration,swimLift;
-constexpr float Transition=.14f;
+
 static animstore::Clip* clips[PC_MOTION_COUNT];
 static animstore::Clip* strikes[6][4];
 static int lengths[6][4];
@@ -706,9 +707,7 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     if (movement==PC_LAUNCH) {
         bool right=current==PC_LAUNCH && gaitId==1198;
         if (current>=PC_WALK && current<=PC_SPRINT && blendTime<.7f*blendDuration) {
-            float phase=pc_actor_phase()+.367f;
-            if (phase>1.f) phase-=1.f;
-            right=phase>=.5f;
+            right=pedmove::launchRight(pc_actor_phase());
         }
         nextId=1197;
         if (right && rightLaunch) {
@@ -750,8 +749,8 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     if (movement!=current || playback.clip.data!=clip.data) {
         const float phase=gait && isGait(current) ? pc_ped::stridePhase(playback,ticks) : 0;
 		previous=playback;
-		blendTime=current<0 || current>=PC_SEATED || movement>=PC_SEATED ? 0.f : Transition;
-		if (current==PC_IDLE && (movement==PC_RUN || movement==PC_SPRINT)) blendTime=.05f;
+		blendTime=current<0 || current>=PC_SEATED || movement>=PC_SEATED ? 0.f :
+            pedmove::transitionTime(current==PC_IDLE,movement==PC_RUN || movement==PC_SPRINT);
 		if (current>=0 && (movement!=PC_DOWN && current!=PC_DOWN) &&
             (movement<PC_SEATED || (movement>=PC_FIGHT && movement<=PC_KNIFE_DOWN)) &&
             (current<PC_SEATED || (current>=PC_FIGHT && current<=PC_KNIFE_DOWN)) &&
@@ -807,10 +806,8 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
     ticks-=int(ticks);
     if (!gait) return 0;
     // CPed::PlayFootSteps, measured after any transition remapped the cursor.
-    const int end=playback.time;
-    auto crossed=[&](int mark) { return start<=end ? start<mark && mark<=end : start<mark || mark<=end; };
-    return unsigned(crossed((playback.duration+14)/15)) |
-           (unsigned(crossed((17*playback.duration+29)/30))<<1);
+    const bool duck=movement==PC_DUCK_FWD || movement==PC_DUCK_BACK || movement==PC_SNEAK;
+    return pedmove::contacts<int>(start,playback.time,playback.duration,duck ? int(pedmove::DuckStepDelay*60) : 0);
 }
 
 // The climb controller already moves the feet to the ledge in world space.
@@ -919,9 +916,13 @@ static void rotateJoint(const anim::Skeleton& rig,s32* world,int joint,const flo
 
 // Apply the impulse to a single HAnim subtree, leaving locomotion running.
 static void bulletReaction(const pc_ped::State* state,const anim::Skeleton& rig,s32* world) {
-    if (!mp_playing()) return;
     float weight=0;
-    unsigned part=mp_game::hitReaction(state,weight);
+    unsigned part=0;
+    if (mp_playing()) part=mp_game::hitReaction(state,weight);
+    else if (state && state->upperHit && state->health) {
+        weight=state->upperHit/12.f;
+        part=3;
+    }
     if (!part) return;
     constexpr int tags[]={2,1,32,22,41,51,4};
     int tag=tags[part-3];

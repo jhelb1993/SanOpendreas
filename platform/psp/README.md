@@ -5,7 +5,7 @@ left and an NRG-500 behind on the left. Walk up to a car and press
 Triangle to approach the door, open it and get in. Press Triangle again to get out.
 At low speed the vehicle brakes before the player exits. Press Triangle
 again while braking to cancel. Jumping out requires about 57 to 127 km/h
-in a car or at least 48 km/h on a bike. A fast exit costs health. Approach the driver side of a stopped civilian traffic car to
+in a car or at least 48 km/h on a bike. A clean rollout costs no health. Crashes can still injure the rider. Approach the driver side of a stopped civilian traffic car to
 pull its driver out. Drivers may flee or fight back. If a wall blocks the driver door, the player
 tries the other side. Up to six pedestrians
 and four civilian cars share the streets. The player, controlled vehicle and camera
@@ -18,8 +18,8 @@ radio, speech, the SCM VM and multiplayer are still pending.
 | System | Shared data or behaviour | PSP limitations |
 |---|---|---|
 | Movement | Player animation clips and terrain collision | Baked poses, no interiors or swimming |
-| Vehicles | Model-specific handling parameters and wheel pivots | Planar chassis, six vehicle models |
-| Bike stunts | BMX and NRG-500 angle and stability data from handling.cfg | Approximate pitch dynamics, no rider skill progression |
+| Vehicles | PC gear ratios, steering response, brake bias and wheel pivots | Planar chassis, six vehicle models |
+| Bike stunts | PC balance and recovery with BMX and NRG-500 handling data | Approximate pitch dynamics, no rider skill progression |
 | Combat | Weapon magazine sizes, damage and firing intervals | 13 m trace limit and two drive-by weapons |
 | Police | CWanted star thresholds and second car eligibility | Two patrols at most and one officer per car |
 | World | Exterior map, roads and pedestrian paths | Fixed daylight, limited traffic and pedestrian pools |
@@ -58,6 +58,7 @@ with `PPSSPP=/path/to/ppsspp`.
 | Square + stick up | Stoppie on the BMX or NRG-500 |
 | Circle | Punch or fire on foot, fire during a drive-by, bunny hop on the BMX |
 | Cross + stick down | Wheelie on the BMX or NRG-500 |
+| D-pad down on foot | Toggle crouch. Aiming, attacking, reloading, sprinting or jumping returns to standing |
 | R + D-pad down | Tap down while holding R for free aim with the stick. Release R to exit |
 | R | Lock onto a nearby pedestrian on foot or apply the handbrake or rear brake |
 | D-pad left / right | Cycle weapons on foot, aim left or right while driving |
@@ -98,7 +99,11 @@ meshes. Aim the reticle directly at a tyre and press Circle to puncture it.
 A flat tyre reduces grip and pulls the car toward the damaged side.
 Suspension and continuous body deformation are pending.
 
-Start with fists selected. The weapon cycle includes the Colt 45, silenced
+Start with fists selected. Hold Circle to chain three punches. The third
+knocks an opponent down. Press Circle near a downed opponent to kick
+before they stand up. Release sprint to fire while moving the stick.
+
+The weapon cycle includes the Colt 45, silenced
 pistol, Desert Eagle, Micro Uzi, Tec-9, pump shotgun, sawn-off,
 SPAS-12, AK-47, M4 and five grenades. Hold R to aim a throw at a visible
 pedestrian or release R to throw forward. Grenades bounce and detonate
@@ -124,10 +129,11 @@ shows your heading. The clock starts at noon and advances one minute per
 second. The weapon icon shows the current selection, with reserve rounds
 on the left and magazine rounds on the right. Hits on pedestrians raise
 the wanted meter. Stars fade outside police observation and clear on death.
-At one star, a patrol responds after four seconds if a suitable road is
-available. Officers pursue on foot and can arrest you near a stopped car
-or on foot. At two stars officers can use pistols and a second
-patrol can respond. The PSP supports two cars with one officer each.
+At one star, a patrol responds after six seconds if a suitable road is
+available. At two stars officers can use pistols and a second patrol
+can respond after nine seconds. An officer must stay within reach for
+0.75 seconds on foot or two seconds at the stopped vehicle’s driver door.
+Moving away or breaking line of sight resets the attempt. The PSP supports two cars with one officer each.
 Officers appear beside a free door without an exit animation.
 
 Stay out of reach for the full arrest attempt to escape. BUSTED returns
@@ -143,7 +149,8 @@ use the stick to move, face buttons to look and L / R to change altitude.
 and converts the exterior geometry and textures. The host converter also reads the
 original player and GTA3 archives, pedestrian animations and shared
 vehicle textures, anim/anim.img, pedstats.dat, handling.cfg, surface.dat, surfinfo.dat, hud.txd and fonts.txd.
-The SPAL version of `actors.spa` also needs `audio/CONFIG/BankLkup.dat`,
+Copy the new `actors.spa` together with `EBOOT.PBP` when upgrading from revision N.
+Revision O of `actors.spa` also needs `audio/CONFIG/BankLkup.dat`,
 `audio/sfx/FEET` and `audio/sfx/GENRL` during conversion. Only 34 selected
 effects go into the pack. The player engine, nearest moving car and nearest
 active siren share the stereo mix with footsteps, gunfire, punches, skids,

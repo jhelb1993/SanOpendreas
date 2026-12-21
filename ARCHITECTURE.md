@@ -57,7 +57,7 @@ The runtime requests 333 MHz CPU and 166 MHz bus clocks. Vehicle batches
 share a draw when they use the same texture and component pivot.
 
 platform/psp/actors_convert.cpp uses the portable IMG, DFF, TXD, IFP and
-path parsers to build SPAL (actors.spa). It bakes the player outfit and
+path parsers to build SPA revision O (actors.spa). It bakes the player outfit and
 three pedestrian skins, applies the shared shoulder correction, and
 stores indexed vehicle meshes with baked vertex lighting. Road and foot
 links are one-based within each graph. actors.cpp validates the packet
@@ -65,29 +65,43 @@ and keeps it in a 22 MiB buffer. Player input shares pedmove_core with Linux. Th
 twelve samples per idle, walk, run and sprint cycle using PED clip durations,
 preserving phase across gait changes. The foot camera casts from a 1.15 m
 pivot to a 4.3 m boom and hides the player below 0.65 m clearance. Six civilian walkers and four civilian
-cars use bounded pools and steer between path nodes. SPAL stores eight
-samples per non-looping CAR and JUMP clip and six per NPC action. CAR clips retain translation
+cars use bounded pools and steer between path nodes. The converter reuses 21 redundant frames from three static mounted poses for
+a right-foot launch, standing landing and stationary and moving crouch.
+Use samples() and actionStart() for the variable clip layout. Deploy actors.spa
+and EBOOT.PBP together. The world packs are unchanged. CAR clips retain translation
 relative to the door. Seat, hinge and wheel pivots come from DFF frames.
 The door state machine checks both exits against terrain and nearby cars.
 Each civilian traffic slot has a seated driver and a separate pedestrian slot
 for a displaced driver. CAR_pullout_LHS and CAR_jackedLHS share the door
-timer. A moving exit rolls the player along the street while the unoccupied
+timer. PC and PSP use vehicle_interaction.h to advance the manual door
+tasks. They check the driver again before taking the seat. The PSP reserves
+the seat through Leave even after control transfers to the door animation.
+A moving exit rolls the player along the street while the unoccupied
 vehicle coasts. The converter centres rollout poses to avoid duplicating travel.
 The displaced driver follows the original door-relative root track,
 then blends into getup at the landing point. Manual exits use the
 CVehicle::CanPedJumpOutCar squared horizontal speed limits converted
-from 50 Hz units. Slower vehicles brake before the door opens. Normal and damaged DFF parts share hinges. On foot, R plus D-pad down
+from 50 Hz units. The car keeps moving through tick 5, or tick 22 for a
+bike, with landing clearance checked again at release. Clean rollouts have
+no flat health penalty. Slower vehicles brake before the door opens. Normal and damaged DFF parts share hinges. On foot, R plus D-pad down
 latches free aim until R is released. Each shot follows the camera ray
 and checks the path from the player for cover. Tyre hits use wheel pivots.
 The upper body and wrist pitch together when aiming manually. Flat tyres
 reduce grip and create asymmetric drag.
+Revision N adds the gear speed ceiling, handling flags and axle biases.
+The PSP builds one gear table per rig at load time and uses the selected
+gear for engine audio. PC and PSP share vehicle_handling.h for the 50 Hz
+unit conversion, cTransmission ratios, shifting, steering, brake distribution
+and bike balance. DS converts the same gear constants to Q8.24 and keeps
+its ARM9 shift routine. PSP approximates locked tyres by axle and caps yaw
+using lateral grip and front tyre scrub on dry tarmac.
 The PSP converter reads the rubber-to-tarmac adhesion value from
 surface.dat and surfinfo.dat. Automobile steering applies the signed
 square stick response and the speed limit from CAutomobile::ProcessControl.
 Reverse, countersteering during a slide and handbrake turns retain full
 lock. The planar solver caps yaw by combined tyre grip. Bikes retain
 their separate steering limit. Driving uses handling.cfg via vehparse and
-substeps up to 1/60 s. SPAL adds mass, traction loss and damage multiplier
+substeps up to 1/60 s. SPA adds mass, traction loss and damage multiplier
 to the six vehicle rigs. Two additional parked slots hold a BMX and
 NRG-500 near the start. They share the vehicle controller with narrower
 collision probes, separate wheel radii and speed-dependent lean. Forks,
@@ -117,10 +131,13 @@ for 0.65 seconds before returning to its path. Wall push normals distinguish
 crashes from terrain stalls. Impacts and bullets deplete 1000 condition
 points per car. Low condition reduces acceleration and zero disables power.
 Smoke starts below 600 health. Below 250 a five-second countdown
-leads to a single car explosion. SPAL stores the GENRL fire loop and
+leads to a single car explosion. SPA stores the GENRL fire loop and
 two explosion layers from bank 52. The PSP uses the PC nine-metre
 radius, distance falloff and collision ray to evaluate blast damage.
-Secondary fires age on subsequent simulation steps. The driver dies
+Both offline solvers advance fires before applying new blasts, so secondary
+fires age on subsequent simulation steps. The shared damage helpers gate
+tyre events on new punctures and keep the final engine health point until
+detonation. DS uses the same tyre mask and five-second threshold in ms. The driver dies
 if still seated. Wrecks keep collision for 20 seconds, with a longer
 lifetime for patrols whose deployed officer is still nearby. The PSP
 draws a darkened shell with the front doors removed and depth-tested
@@ -135,8 +152,20 @@ clips. The D-pad selects a side or the NRG forward view. Circle fires
 from the seat and the trace excludes the occupied vehicle. Cancelling
 restores the previous weapon. The BMX keeps its hop.
 
-On foot, Circle attacks and R selects visible pedestrians. SPAL includes
-two punch clips, Colt fire and reload over the idle base, and pedestrian
+Revision O reallocates twelve player frames from the left and right door
+open and close clips to FightA_3 and FightA_G. Each door clip retains five
+interpolated samples. The player and PC clients use melee.h hit and chain
+ticks. A surviving finisher victim falls, stays down for one second and
+recovers using reversed fall poses. A ground kick rechecks the target
+and extends the hold. The PSP keeps the same 22 MiB actor allocation.
+
+src/game/combat_rules.h defines standard stats for weapon IDs 22 through
+40, magazine refill, reload ticks and pellet damage. DS uses four weighted
+rays for shotgun hits on pedestrians. The PC clients and PSP share fire
+restrictions and ground attack reach. Online aim always bypasses lock-on.
+
+On foot, Circle attacks and R selects visible pedestrians. SPA includes
+three punch clips, a ground kick, Colt fire and reload over the idle base, and pedestrian
 hit and fall poses. The converter stores one static mesh per gun,
 muzzle offsets from the gunflash frames and the right wrist (bone 24)
 for each player and armed NPC pose. The runtime interpolates the wrist
@@ -153,19 +182,25 @@ flashes follow the transformed barrel except on the silenced pistol. Shots use t
 boxes within 13 m. Melee contacts resolve during the swing. Dead peds
 stop blocking movement and release their pool slot after eight seconds.
 The GU overlay displays health, cash, magazine, reserve and lock or hit feedback.
-SPAL includes a linear 768 by 768 radar atlas from the 144 exterior tiles,
+SPA includes a linear 768 by 768 radar atlas from the 144 exterior tiles,
 swizzled weapon icons and a font1 digit sheet. The HUD inverse-rotates
 a 64 by 64 circular sample around the player or driver each frame.
-One simulated second advances the clock by one minute and removes one
-chaos point outside police observation. Pedestrian hits use pc_street points and the PC wanted
-thresholds. SPAL adds lapd1, copcarla, an independent police wrist track and
+One simulated second advances the clock by one minute. PSP uses the shared
+wanted rules below and looks up the region at the suspect’s position. SPA adds lapd1, copcarla, an independent police wrist track and
 a BUSTED glyph sheet. Two extra car and pedestrian slots serve dispatch.
 CWanted permits the second patrol from two stars. Higher levels still
-share this two-car PSP pool.
-A bounded search visits up to 64 linked road nodes around the suspect,
-then the patrol switches to local steering and ground probes near the
-target. Officers appear at a checked door point and share pedestrian
-movement, cover checks and firing. Arrest requires 1.1 seconds in range.
+share this two-car PSP pool. veh::Dispatch schedules the first car after
+six seconds and backup after nine seconds of eligible pursuit. A failed
+road search retries after a second. Stolen vehicles retain their slot.
+A bounded search visits up to 64 linked road nodes around the projected
+intercept. Local steering and ground probes take over within 14 m.
+traffic_route.h checks lane clearance and ignores cars on other decks.
+A blocked patrol can retire behind the camera after eight seconds beyond
+30 m. Active cars retire behind the camera beyond 72 m or beyond 90 m in
+any direction, unless occupied or still supporting a nearby officer.
+Officers dismount within the local terrain window. arrest::Hold requires
+45 uninterrupted ticks on foot or 120 ticks at the driver door. Switching
+modes, moving away or breaking sight interrupts the attempt.
 A 2.8 second freeze precedes the Grove Street reset. No lighting cycle yet.
 The PSP converter bakes fear, temper and fighting rates from pedstats.dat
 for the four resident profiles. Each pedestrian can flee, approach, swing
@@ -174,7 +209,7 @@ hold rotating cash and Colt meshes for 30 seconds independently of corpse
 lifetime. Death resets the street after three seconds and preserves cash
 and ammunition. The PSP free-roam loop runs without an SCM host.
 
-The SPAL converter reads BankLkup.dat and extracts 34 mono PCM16 samples
+The SPA converter reads BankLkup.dat and extracts 34 mono PCM16 samples
 from FEET and GENRL into the existing checksummed blob. actors.cpp checks
 rates and offsets before handing the resident table to platform/psp/sound.cpp.
 Gameplay sends sample triggers, pitch and stereo gains through a fixed
@@ -1388,7 +1423,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Bikes use wheel_front and wheel_rear transformed through the fork hierarchy
   for axle spacing and rotating wheels. The centre rises around the supporting
   axle during wheelies and stoppies. Front lift limits steering authority.
-  Braking while leaning forward feathers the front brake above 3 m/s.
+  Braking while leaning forward progressively feathers the front brake
+  between 2 and 6 m/s. Sustained lift beyond the handling angle queues
+  the local rider release unless SCM 08C6 protects the rider.
   The contact mask feeds SCM 04FC, 07F1, 07F2 and 09D0. A leading wheel
   segment checks walls and COL spheres feed the vehicle impulse solver.
   CBike::DamageKnockOffRider weights the impulse by mass, direction, model
@@ -2170,15 +2207,23 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Before the AI step, the player vehicle sweeps its body spheres against
   standing or crouched actors, including stationary shooters. Collision
   proofs and the 0851 damage path apply to hit-and-run injuries.
+- `src/game/wanted_rules.h` owns CCrime scoring, CWanted thresholds, caps,
+  presets, detection floors, decay and the report queue for the PC family,
+  PSP and DS/DSi. Each backend owns its clock, entity keys, police queries
+  and script state. DS uses 60 Hz ticks and the other clients use milliseconds.
+  Each queue holds 16 reports (192 bytes on ARM9) without heap allocations.
+  The PSP uses the six-star cap and default multiplier. On PC-family clients
+  multiplayer bypasses local reports, decay and star writes.
 - PCDRIVE sets the six-star cap via 01F0. The host keeps 16 CWanted
   reports keyed by crime type and victim. Unwitnessed reports mature
-  after 500 ms. Suppress repeats for ten seconds. Police within 14 m
+  after 500 ms. Theft and weapon discharge require witnesses. Suppress
+  repeats for ten seconds. Police within 14 m
   react immediately, extending to 30 m for wrecks and 60 m for explosions.
   An assault adds 5 points, a gunshot injury 30 and an officer assault 45.
-  Gang victims count at one third before rounding. 03C7 scales new reports.
+  Gang victims count at one third before truncation. 03C7 scales new reports.
   Stars start at 50, 180, 550, 1200, 2400 and 4600 points. Outside an
   18 m police radius, one point fades per second. Default and desert
-  weather regions double this rate, except above one star in a cruiser
+  weather regions and interiors double this rate, except above one star in a cruiser
   or aircraft. 010D and 0110 reset pending reports. 010E only raises
   the level. 01C0 reads the live level and 010F gates patrol dispatch.
 - 099E controls a single ambient officer on the pedestrian graph.
@@ -2226,8 +2271,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Scripted roadblock lines (04C0/04C1) are a separate system.
   Placement and dispatch timing are local approximations. The reference
   CCarCtrl::GenerateOneRandomCar delegates to the original executable.
-  police_chase.h adapts CCarAI mission weights, cruise speeds and
-  MellowOutChaseSpeed to the shared Unix, Vita and 3DS traffic loop.
+  src/game/pursuit.h shares CCarAI mission weights, cruise speeds,
+  MellowOutChaseSpeed, intercept lead and approach braking between the
+  PC backend and PSP. DS converts 50 Hz velocity units for the same
+  intercept and confirmed-stop decisions while retaining local steering.
+  The PC police_chase.h exposes the original mission names to SCM 00AF.
   Change from road links to a clear intercept at 20 m (40 m head-on)
   and back at 50 m (60 m on foot) or when obstructed. A clear approach
   to a stationary vehicle or pedestrian straight ahead can start at 50 m.
@@ -2731,6 +2779,119 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   traced hit per shot. Close combat and arrests still run at short range.
   Linux regression coverage uses PC_TEST_DRIVE with PC_TEST_WEAPONS
   for gameplay and PC_TEST_RULES for script round trips.
+- `src/game/scm_player_rules.h` shares ADD_SCORE saturation, integer health
+  and armour reads, limit changes, the no-drop wanted check and inventory
+  selection between DsHost and VehicleHost. DS player selection, presentation,
+  parked weapons and crime reporting stay with their respective hosts.
+  The VM rejects malformed operands before calling either host for
+  0109, 010B, 010D, 010E, 0110, 01B2 and 01B9.
+- `node tools/scm_partial_list.mjs --audit` compares the stock dispatch
+  with the Host contract and both sets of overrides. The static reuse
+  estimates in TODO_OPCODES.md are independent of manual platform reviews.
+  PSP still needs a VM integration. Use `--write` after dispatch changes
+  and `--check` to detect stale inventory or handler links.
+- `make -j4 scm-verify` runs synthetic bytecode through the shared VM with
+  no Host or game assets. `tools/tests/scm_core.cpp` checks values, branch
+  targets, timing and local/global storage. The stock ID list must match
+  the reviewed ranges in `tools/scm_partial_list.mjs`. After review,
+  `make -j4 scm-review-core` promotes only unverified PC entries with
+  dedicated handlers and no detected host dependency. DS ratings stay
+  independent. Both targets require a native C++17 compiler and Node.
+  Timed float commands 0078–0083 use the same 50 Hz step as object movement,
+  capped at 100 ms per update. Integer arithmetic wraps at 32 bits.
+- `make -j4 scm-verify-host` runs PC_TEST_HOST_PORT against the Linux
+  gameplay host with SDL and the local game files. The coverage tool
+  checks its trace against `tools/scm_host_review.mjs`. VehicleHost owns
+  343 integer and 256 float session stats, cleared on script startup.
+  Body and fitness stats use live player fields. Jump counters use the
+  stunt state. MissionHud presents non-silent changes. Vehicle queries
+  read the IDE class and explicit paint indices. CREATE_CHAR_AS_PASSENGER
+  requires a valid vehicle position before allocating an actor.
+  PC buffer scripts can use archive indices when data/script/script.img
+  exists under the game root. Converted packages can omit the archive.
+  The same fixture covers location and area predicates with on-foot
+  actors, passengers, vehicles and objects. Seated NPCs read the car
+  position immediately. Stopped checks use the DS threshold of 0.2 m/s
+  on three velocity components. Player jumps, landings and climbing
+  prevent a stopped result. This approximates CTheScripts::IsPedStopped
+  and IsVehicleStopped, which use animation state and frame displacement.
+- Offline script objects use 16 slots in the shared gameplay host.
+  `platform/pc/scm_vehicle.cpp` sends positive model IDs to the placement
+  renderer and samples loaded animation clips. Visibility and solidity
+  are independent. 0107 lifts the origin by the model's lower bound when
+  collision data is resident. 029B preserves the supplied origin.
+  PC and 3DS collision grids include static and frozen props through
+  `pc_scm::objectSectors`. Moving objects use swept probes in steps of up
+  to 20 ms, capped at 100 ms per update. Moving body contacts and damage
+  effects remain approximate. Breaking removes both mesh and collision.
+  Offline pickups accrue revenue by elapsed game minutes before 094A
+  reads the balance. Collection requires leaving and re-entering the pickup.
+- `node tools/scm_partial_list.mjs --adapters` groups unverified PC
+  adapter candidates by service. The last two TSV columns identify
+  inherited virtuals and all detected host calls. Inspect the active
+  branch before treating inherited methods as missing behaviour.
+- `make -j4 scm-verify-gameplay` checks the 7.3b review against the
+  instrumented VM and the fixtures in `tools/tests/scm_vm_test.cpp`.
+  It requires game data in `game/`. Only this test build defines
+  SCM_TEST_COVERAGE. Execution alone cannot promote a command. The PC
+  gameplay decisions and remaining limitations live in
+  `tools/scm_gameplay.mjs`. 08AB requires a resident script slot even
+  when the script archive is missing. 0926 counts active instances.
+- PC traffic and pedestrians query `scm::PathSwitches` against original graph
+  flags when selecting nodes. Vehicle recovery follows road links and requires
+  a supported landing point. Script roadblocks use vehicle slots tagged with
+  the line, side and generation, releasing ownership on entry. Set pieces
+  share the police pool and run through the VM event tick when registered.
+- PC pedestrian orders retain the originating opcode until the waypoint
+  completes. The VM owns route snapshots and weighted decision tables.
+  Ambient crime uses a separate timer from scripted warrants. Foot patrols
+  can pursue suspects while the player is not wanted. Linux regression
+  coverage uses PC_TEST_DRIVE, PC_TEST_RULES and PC_TEST_SCM_PORT together.
+- The PC pedestrian pool reads membership and orders from `scm::Groups`.
+  Y calls followers and recruits a visible friendly Grove member within
+  10 metres in front of the camera. N orders a wait. Press N again while
+  facing a recruit to dismiss them. SDL controllers use D-pad right/left.
+  Vita and 3DS use aim plus D-pad up/down. Online play ignores these orders.
+  Stat 64 and mission respect determine the recruitment limit. YOLO defaults
+  to 1000 respect until a script sets the stat. Formation movement uses
+  local collision checks and the existing passenger tasks. 0940 controls
+  boarding as on DS. Long-range pathfinding and interior warps are separate.
+  Run PC_TEST_GROUPS with PC_TEST_DRIVE and PC_TEST_RULES on Linux.
+- Offline SCM model requests (0247–0249) share the VM's 16 owner-tracked
+  slots. `platform/pc/script_stream.h` exposes accepted IDs to the pedestrian
+  and vehicle caches and the original and packed world renderers. 038B
+  yields its caller until the queue drains. Failed requests and the VM's
+  180-poll timeout leave 0248 false. 03AF pauses new ambient map mesh
+  reads, street population and patrol spawns while script requests and
+  collision continue. Online streaming uses the server's entity set.
+  06D0 controls police response without clearing wanted stars. Automatic
+  ambulance and fire dispatch remain DS-specific. Run PC_TEST_STREAM_PORT
+  with PC_TEST_DRIVE and PC_TEST_RULES on Linux.
+- The offline HUD in `platform/pc/hud.cpp` reads per-frame text and both
+  panels from the shared SCM VM. Script text uses a centred 640x480 canvas
+  and full glyph heights. SA:MP TextDraws retain their 640x448 canvas.
+  Panels share the DS layout, resolve GXT keys at draw time and read the
+  same carcols palette as the vehicle renderer. The top interactive panel
+  uses VM pad edges while gameplay receives neutral controls. Use the
+  movement keys or arrows and Enter on SDL, the stick or D-pad and Cross
+  on Vita, or the Circle Pad or D-pad and A on 3DS. Scripts handle back.
+  The offline HUD draws the live mission timer, four counter slots,
+  percentage bars and GXT help messages. Full-screen fades cover the
+  viewport before script text and panels. Test with PC_TEST_SCM_MENU,
+  PC_TEST_DRIVE and PC_TEST_RULES on Linux. Add PC_TEST_800 for 800x600.
+  Police release consults the VM restart pool including overrides and
+  extra station radii before using the nearest stock station. The Linux
+  PC_TEST_STREAM_PORT fixture checks both ordinary and extra points.
+  PC_TEST_800 selects the 800x600 framebuffer for the same pixel checks.
+- `mp_render_view` in `platform/pc/multiplayer.cpp` samples the active
+  SCM camera for the shared GL and 3DS renderers. The host converts normal
+  gameplay zoom to horizontal FOV at 4:3. The renderer converts the sampled
+  angle back to vertical half-height, preserving vertical framing on wide
+  screens. Roll affects the sky, modelview and visibility tests. Camera
+  shake and bump use the script clock and affect only the render angles.
+  `mp_fixed_view` keeps unperturbed coordinates for queries and networking.
+  Online fixed views retain the SA:MP projection. Run PC_TEST_CAMERA with
+  PC_TEST_DRIVE and PC_TEST_RULES for the Linux camera regression.
 - `platform/pc/scm_vehicle.cpp` connects a desktop `scm::Host` to the same
   `src/game/scm_vm.cpp` interpreter as ARM9. The resident PCDRIVE thread
   starts from a small in-memory SCM buffer. It creates and orients model
@@ -2767,8 +2928,13 @@ rules with GX or converted DS formats and need extraction before reuse on
 PC. `engine/types.h` isolates common integer types; `src/platform/input.h`
 defines logical buttons shared by game code and backends. `src/game/pad.cpp`
 and `src/game/pedmove_core.cpp` are compiled on PC and NDS: both targets use
-the same input mapping and stick-to-heading/turn/blend calculations. The PC
-backend still lacks the full shared player/world update loop. `game/trig.h` and
+the same input mapping and stick-to-heading/turn/blend calculations. PSP also uses pedmove_core. PC and PSP share gait speeds, blend times and
+steering. DS keeps root motion and stamina. CPed::PlayFootSteps contact marks
+use IFP ticks on PC and normalized phases on PSP and DS, with a 0.2 s crouch
+offset. CTaskSimpleJump selects the launch foot by stride phase. The launch
+clip precedes flight with a vertical impulse of 8.5 / 70 game units at 50 Hz.
+PC and DS check collisions during flight. PSP samples the arc above terrain.
+The world update loops remain separate. `game/trig.h` and
 `game/fx.h` delegate inline operations to `platform/{nds,pc}/backend/math.h`,
 keeping hardware-accelerated math calls outside `src/`. `engine/clock.h` is
 linked into the DS game and PC explorer. `engine/original_world.c` uses the
@@ -2864,7 +3030,7 @@ not the shared world contract; world loading/rendering still need separation.
 | `game/player.*` | player state snapshot + CClock + controls glue, chase camera, weapon cycling, jump/fight/crouch/combat-roll/swim/underwater-dive/wall-climb/parachute/moving-vehicle-bailout, auto-lock-on + sniper zoom, `CWanted` + `BUSTED`/`WASTED` nearest hospital & police station respawns (`CRestart`) |
 | `game/weaponmodel.*` | streamed 3D equipped weapon model (`gta3.dspk`) attached to CJ's `BONE_R_HAND`, visible 3D bullet tracer ribbons, muzzle flashes, physical projectiles (grenade/molotov/RPG rocket + explosions & fire pools), spray/flame cones, lock-on 3D diamond reticle and 3D parachute canopy |
 | `game/pedmove.*` | locomotion (PlayerControlZelda, SetRealMoveAnim-style blends), reusable for AI |
-| `game/pedmove_core.*` | hardware-independent heading, movement blend and turn shared by PC/NDS |
+| `game/pedmove_core.*` | shared gait, heading, crouch, jump, landing and foot contacts for PC, PSP and DS |
 | `game/pad.*` | CPad-lite (PC keyboard mode mapping) |
 | `game/cj.*` | CJ assembly (CClothesBuilder), GX skinning, anim slots, ped light tint |
 | `game/anim.*`, `game/animstore.*` | skeleton sampling/blending; target-provided clip streaming and shared LRU |
@@ -4683,7 +4849,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   vehicles, police and emergency models are refused. Repair uses veh::repair.
   Paint comes from DVEH colour pairs unless locked. CWanted::Suspend makes
   the old stars flash for 20 seconds. Another offence restores the old chaos
-  before adding the new offence. The first 0A15 read consumes the event
+  as a lower bound on the new total. The first 0A15 read consumes the event
   before the next vehicle update.
   Hideouts open within 15 m, subject to script locks and nearby unsold
   properties. CJ's home (cjsafe) needs no purchase. One parked player-owned
@@ -4732,8 +4898,9 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   Colour overrides and lock/alarm chances apply per spawn. An armed alarm
   pulses the horn for 15 seconds when the player takes the driver's seat.
 - 0A17 updates generator ownership for current and future cars. The
-  first manual entry into an unowned generated car reports 70 chaos
-  points if a live cop is within 18 m and police attention is enabled.
+  first manual entry into an unowned generated car reports 15 base points
+  if a live cop is within 14 m and police attention is enabled. Immediate
+  detection raises a clean player to the one-star preset of 70.
   This flag is independent of the player-owned streaming exemption.
   09D4 suspends chaos for an estimated 20 seconds. A new crime restores
   it during this window. Explicit wanted changes cancel the suspension.
@@ -6670,7 +6837,7 @@ CPopulation / CPopCycle / the ped part of CStreaming / CPed + street tasks, redu
   `peds::bulletHit` before `veh::bulletHit` (headshots x3), `peds::gunShot`, `peds::pushPlayer` in collide();
   `veh::pushPed(.., skip, &hit)` per ped (CPed::KillPedWithCar by speed), `peds::explosion` from BlowUpCar. CJ takes ped
   damage through `player::takeDamage` (armour first); CWanted chaos (`player::registerCrime`, ReportCrimeNow multipliers,
-  stars at 50/180/550/1200/2400/4600, -1/s without a cop within 18 m, cleared on WASTED). CPed::CreateDeadPedMoney
+  shared thresholds and regional decay, cleared on WASTED). CPed::CreateDeadPedMoney
   and CreateDeadPedWeaponPickups use separate Item records in the existing
   CPickups pool once a body lands. Green cash bundles and gold equipment icons
   use up to four camera-facing quads each. Walk within 1 m to collect on foot

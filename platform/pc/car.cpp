@@ -257,7 +257,7 @@ void explode(Car& c) {
     pc_audio::event(c,aeveh::EV_EXPLOSION);
     c.health=0;
     c.burnTicks=0;
-    c.wreckTicks=20*60;
+    c.wreckTicks=vehicle_action::WreckSeconds*60;
     c.power=0;
     c.boosting=false;
     if (!(c.rules&scm::EntityRules::HideDamage)) c.damaged|=Hood|Front|Glass;
@@ -284,9 +284,8 @@ void removePart(Car& c,unsigned bit,bool debris) {
 static void hitHinge(Car& c,int i,bool severe) {
     const unsigned part=Doors[i];
     if (c.missing&part) return;
-    if (!(c.damaged&part)) {
+    if (vehicle_action::mark(c.damaged,part)) {
         setDoor(c,i,0);
-        c.damaged|=part;
     } else if (severe) {
         if (!(c.freeDoors&(1u<<i))) {
             c.freeDoors|=1u<<i;
@@ -335,10 +334,12 @@ void stepDamage() {
             continue;
         }
         if (!burning(c)) { c.burnTicks=0; continue; }
-        if (++c.burnTicks>=5*60) {
-            if (c.playerDamage) pc_street::report(pc_street::Crime::Wreck,-1-int(&c-cars));
-            explode(c);
-        }
+        vehicle_action::advanceFire(c.burnTicks,1u,vehicle_action::FuseSeconds*60u);
+    }
+    // Age all fuses before a blast can ignite a later pool slot.
+    for (auto& c:cars) if (c.exists && !c.wreckTicks && c.burnTicks>=vehicle_action::FuseSeconds*60u) {
+        if (c.playerDamage) pc_street::report(pc_street::Crime::Wreck,-1-int(&c-cars));
+        explode(c);
     }
 }
 
@@ -387,14 +388,14 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
     const float threshold=h.mass/60;
     if (!c.health || intensity<=threshold || !(h.damage_mult>0)) return;
     const bool player=source && source->occupied;
-    const float damage=(intensity-threshold)*h.damage_mult*.6f;
+    const float damage=(intensity-threshold)*h.damage_mult*.6f*scm::EntityRules{owner.rules}.collisionScale();
     const int loss=int(fminf(1000,damage/(c.occupied ? 2.f : player ? 1.5f : 4.f)));
     bool visual=false;
     if (!loss || !reportImpact(owner,source,visual)) return;
     pc_audio::event(owner,aeveh::EV_CRASH,intensity);
     c.playerDamage=player;
     // Let the existing engine fire timer handle a fatal collision.
-    c.health=loss>=c.health ? 1 : c.health-loss;
+    c.health=vehicle_action::afterHit(c.health,loss);
     if (modelFor(c.type).bike()) return; // no car panels or doors
     if (!visual) return;
     const Frame frame(c);
@@ -419,7 +420,7 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
         if (intensity>h.mass*.35f && (c.damaged&bumper) && !(c.missing&bumper)) {
             removePart(c,bumper,true);
         }
-        c.damaged|=bumper;
+        vehicle_action::mark(c.damaged,bumper);
         dent(bumper,14);
         if (intensity>h.mass*.2f) {
             c.brokenLights|=front>0 ? (local.dot(frame.right)<0 ? 1 : 4) : 64;
@@ -432,8 +433,9 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
         }
     } else {
         bool forward=local.dot(frame.forward)>=0 || modelFor(c.type).ide.id==401;
-        if (intensity>h.mass*.35f && !(c.rules&scm::EntityRules::ProtectTyres))
-            c.burst|=1u<<((side<0 ? 0 : 2)+(forward ? 0 : 1));
+        if (intensity>h.mass*.35f)
+            vehicle_action::puncture(c.burst,1u<<((side<0 ? 0 : 2)+(forward ? 0 : 1)),
+                                     c.rules&scm::EntityRules::ProtectTyres);
         if (!c.access.canDamageDoors()) return;
         const int index=(forward ? 2 : 4)+(side>=0);
         hitHinge(c,index,intensity>h.mass*.35f);
@@ -499,6 +501,7 @@ bool contact(const Car& next,Car& c) {
 WaterState waterState(const Car& c) {
     float level;
     if (!water::levelAt(c.x,c.y,level)) return WaterState::Dry;
+    if (c.rules&scm::EntityRules::Watertight) return WaterState::Dry;
     const auto& m=modelFor(c.type);
     const auto& body=m.body;
     Vec lo{body.lower[0],body.lower[1],body.lower[2]};
@@ -663,8 +666,7 @@ float driveAcceleration(Car& c,const Model& model,int gas,float v) {
     if (v<h.max_reverse*50 || v>h.max_vel*50) return 0;
     if (c.gear>h.gears) c.gear=h.gears;
     const int old=c.gear;
-    while (c.gear<h.gears && v>model.gears[c.gear].up && (c.gear || gas>0)) ++c.gear;
-    while (c.gear>0 && v<model.gears[c.gear].down && (c.gear>1 || gas<0)) --c.gear;
+    c.gear=handling::shift(model.gears,h.gears,c.gear,gas,v);
     const auto& g=model.gears[c.gear];
     // A shift clears the handling cheat and skips inertia for this tick.
     const bool nitro=c.boosting && old==c.gear;
@@ -907,21 +909,17 @@ void drive(uint32_t held) {
     const int pedal=!!(held&SA_INPUT_UP)-!!(held&SA_INPUT_DOWN);
     const bool burnout=!scripted && !hand && running && fabsf(forward)<.5f &&
                        (held&SA_INPUT_UP) && (held&SA_INPUT_DOWN);
-    const bool braking=scripted || burnout || pedal*forward<=-.5f;
+    const bool braking=scripted || burnout || handling::braking(pedal,forward);
     c.brakeLights=braking || hand;
     const int gas=burnout ? 1 : braking || !running ? 0 : pedal;
-    c.rawSteer+=(steer-c.rawSteer)*(50*Step/5);
-    if (!steer && fabsf(c.rawSteer)<.005f) c.rawSteer=0;
+    c.rawSteer=handling::steer(c.rawSteer,steer,Step);
     float lock=h.steering_lock*.017453293f;
     c.steerRear(h.handling_flags,hand,lock*c.rawSteer*fabsf(c.rawSteer),50*Step);
-    const bool counter=c.rawSteer*right<0 && fabsf(right)>2.5f;
-    if (forward>.5f && (c.contacts&5) && !hand && !counter)
-        lock=fminf(lock,asinf(fminf(1,tyreGrip(1,0)*h.traction_mult*40/(forward*forward))));
-    c.steer=lock*c.rawSteer*fabsf(c.rawSteer);
+    c.steer=handling::wheelAngle(c.rawSteer,lock,forward,right,tyreGrip(1,0)*h.traction_mult,hand,c.contacts&5);
     c.boosting=gas>0 && (held&SA_INPUT_PRIMARY) && !(held&SA_INPUT_DOWN) &&
                c.mods.fitted[8] && c.mods.boost(false);
     const float thrust=running ? driveAcceleration(c,model,gas,forward) : 0;
-    const float brake=braking ? h.brake_decel*2500*Step : 0;
+    const float brake=braking ? handling::acceleration(h.brake_decel)*Step : 0;
     Vec delta{},turn{};
     const Vec rightAxis{cosf(c.heading),sinf(c.heading),0};
     const Vec forwardAxis{-rightAxis.y,rightAxis.x,0};
@@ -960,7 +958,7 @@ void drive(uint32_t held) {
         const Vec velocity=velocityAt(c,wheel.arm,frame.heading);
         const float along=velocity.dot(alongAxis),across=velocity.dot(acrossAxis);
         const float bias=front ? h.traction_bias : 1-h.traction_bias;
-        float grip=tyreGrip(c.surface[i],weather::g.wetRoads,h.handling_flags)*h.traction_mult*2.5f*Step*
+        float grip=tyreGrip(c.surface[i],weather::g.wetRoads,h.handling_flags)*h.traction_mult*handling::ContactGrip*Step*
                    (2*bias)*wheel.load*(flat ? .5f : 1.f);
         if (!front && driven && !lockRear) {
             if (burnout) grip=0;
@@ -969,7 +967,7 @@ void drive(uint32_t held) {
         const bool wasSkidding=(c.sliding|c.locked)&bit;
         if (wasSkidding) grip*=h.traction_loss;
         if ((c.spinning&bit) && gas) grip*=.8f;
-        float stop=brake*2*(front ? h.brake_bias : 1-h.brake_bias);
+        float stop=handling::axleForce(brake,h.brake_bias,front);
         if (!front && lockRear) stop=100;
         if (!front && driven && burnout) stop=0;
         const bool wheelBraking=stop!=0;
@@ -1066,23 +1064,36 @@ void specialStep(Car& c,uint32_t held) {
     float pitch=0,roll=0,yaw=0,gravity=-9.81f;
     float waterZ=0;
     const bool wet=m.boat() && water::levelAt(c.x,c.y,waterZ);
+    const float priorPitch=c.pitch;
+    const bool balancing=m.bike() && c.contacts && c.occupied;
     if (m.bike()) {
         if (c.contacts) {
             float grip=c.flatCount() ? .55f : 1.f;
             float accel=limit(m.gears[1].accel,4,14);
-            const bool stoppie=tilt<0 && (brake || throttle<0) && c.speed>0;
-            float push=brake || stoppie ? 0 : gas*(gas*c.speed<0 ? 12 : accel);
-            c.brakeLights=brake || throttle*c.speed<0;
-            c.speed=towards(c.speed+Step*push,0,Step*((stoppie ? 7 : brake ? 14 : .45f)+accel*speed*speed/(top*top)));
+            const float decel=handling::acceleration(m.handling.brake_decel);
+            handling::Balance state{1,0,false};
+            if (balancing) {
+                const handling::Bike bike{limit(h[10],15,55)*handling::Rad,limit(-h[11],15,50)*handling::Rad,
+                    limit(h[13],0,2),limit(h[14],0,2),handling::speed(m.handling.max_flat)};
+                state=handling::balance(bike,c.pitch,c.pitchRate,c.speed,throttle<0 ? -1.f : gas,
+                                        tilt,turn,brake,decel,Step);
+                if (state.fell) {
+                    if (!pc_scm::rules().stayOnBike) c.knockOffSpeed=fmaxf(4,speed);
+                    c.pitch=limit(c.pitch,-bike.stoppie,bike.wheelie);
+                    c.pitchRate=0;
+                }
+            }
+            const bool stop=brake || state.brake || handling::braking(throttle,c.speed);
+            c.brakeLights=stop;
+            const float drag=state.brake ? state.brake : stop ? decel : .45f;
+            c.speed=towards(c.speed+Step*(stop ? 0 : gas*accel),0,Step*(drag+accel*speed*speed/(top*top)));
             c.speed=fmaxf(-4,c.speed);
-            yaw=c.steer*c.speed*grip/(m.wheelbase+speed*speed*.075f);
+            yaw=state.steering*c.steer*c.speed*grip/(m.wheelbase+speed*speed*.075f);
             float lean=limit(h[4],25,65)*.017453293f;
             // Positive yaw turns left, but positive roll tilts the up
             // vector to the right. A raised front wheel cannot steer.
             if (!(c.contacts&1)) yaw*=.2f;
             roll=limit(-atanf(c.speed*yaw/9.81f),-lean,lean);
-            if (c.speed>3 && tilt>0 && gas>0 && !brake) pitch=limit(h[10],15,55)*.017453293f;
-            if (c.speed>3 && stoppie) pitch=limit(h[11],-50,-15)*.017453293f;
             follow(c.lateral,0,grip*(brake ? 3 : 14));
         } else pitch=c.pitch+tilt*.18f;
         if (!c.occupied && c.coast) {
@@ -1172,11 +1183,10 @@ void specialStep(Car& c,uint32_t held) {
         gravity+=lift*(9.81f*cosf(c.roll)+limit((sinf(c.pitch)*c.speed-c.vertical)*2,-12,20));
         follow(c.lateral,0,3);
     }
-    follow(c.pitchRate,(pitch-c.pitch)*5,10);
+    if (!balancing) follow(c.pitchRate,(pitch-c.pitch)*5,10);
     follow(c.rollRate,(roll-c.roll)*6,12);
     follow(c.yawRate,yaw,7);
-    const float priorPitch=c.pitch;
-    c.pitch+=Step*c.pitchRate;
+    if (!balancing) c.pitch+=Step*c.pitchRate;
     c.roll+=Step*c.rollRate;
     c.heading=remainderf(c.heading+Step*c.yawRate,6.2831853f);
     applyAirResistance(c);
@@ -1739,9 +1749,9 @@ bool leave(bool immediate,bool manual=false,bool forced=false) {
     const float speed2=c.speed*c.speed+c.lateral*c.lateral;
     if (manual && c.stage==Stage::Free && !c.shuffleTicks &&
         (!aircraft.specialized() || aircraft.bike()) &&
-        (aircraft.bike() ? speed2>=175.f : speed2>=250.f && speed2<=1250.f)) {
+        vehicle_action::canRoll(c.speed,c.lateral,aircraft.bike(),aircraft.bike() && mp_playing() &&
+            !mp_game::seat() && mp_game::occupant(selected+1,0))) {
         const int seat=mp_playing() ? mp_game::seat() : c.doorSeat;
-        if (aircraft.bike() && !seat && mp_playing() && mp_game::occupant(selected+1,0)) return false;
         const int preferred=aircraft.doorSide(seat);
         for (int side:{preferred,-preferred}) {
             if (side!=preferred && seat && aircraft.bus()) break;
@@ -1777,11 +1787,6 @@ bool leave(bool immediate,bool manual=false,bool forced=false) {
     return false;
 }
 
-float smooth(float phase,float start,float end) {
-    float t=fminf(1,fmaxf(0,(phase-start)/(end-start)));
-    return t*t*(3-2*t);
-}
-
 void boardStep() {
     auto& c=current();
     auto& p=player::g;
@@ -1802,7 +1807,7 @@ void boardStep() {
         if (mp_playing()) mp_game::drive(vx(c),vy(c),0,0);
         pc_actor_tick(action,Step);
         const float elapsed=++exitTicks*Step;
-        const float release=saddle ? .35f : .07f;
+        const float release=vehicle_action::releaseTime(saddle);
         if (!saddle) c.entryDoor()=fmaxf(c.entryDoor(),fminf(1,(elapsed-.01f)/.09f));
         // Recheck the door at the moving vehicle, not at the input position.
         if (!clearDoor(c,c.side,landing,c.doorSeat)) { cancelBoard(); return; }
@@ -1814,8 +1819,8 @@ void boardStep() {
         p.y=sy+(landing.y-sy)*t;
         p.z=landing.z;
         p.heading=c.heading;
-        if (exitTicks<=(saddle ? 21 : 4)) return;
-        c.stage=Stage::Free;
+        if (exitTicks<vehicle_action::releaseTicks(saddle)) return;
+        c.stage=vehicle_action::finish(c.stage,false,saddle,false).next;
         c.occupied=false;
         if (!c.doorSeat) c.coast=70;
         if (!saddle) c.entryDoor()=1;
@@ -1839,34 +1844,35 @@ void boardStep() {
         if (++route.index<route.count) return;
         p.speed=0; p.heading=c.heading;
         const auto& m=modelFor(c.type);
-        if (m.specialized() && !m.rotor()) begin(Stage::Enter,left ? PC_ENTER_L : PC_ENTER_R);
-        else begin(Stage::Open,left ? PC_OPEN_L : PC_OPEN_R);
+        const auto next=vehicle_action::finish(c.stage,false,m.specialized() && !m.rotor(),false).next;
+        if (next==Stage::Enter) begin(next,left ? PC_ENTER_L : PC_ENTER_R);
+        else begin(next,left ? PC_OPEN_L : PC_OPEN_R);
         return;
     }
     pc_actor_tick(action,Step);
     float t=pc_actor_phase();
-    // The hinge windows match the hand contacts in the DS vehicle tasks.
-    if (c.stage==Stage::Open) c.entryDoor()=smooth(t,.2f,.65f);
-    if (c.stage==Stage::Shut) c.entryDoor()=1-smooth(t,.15f,.6f);
     const auto& model=modelFor(c.type);
     const bool direct=model.specialized() && !model.rotor();
-    if (model.plane() && c.stage==Stage::Enter) c.entryDoor()=smooth(t,0,.22f)-smooth(t,.76f,1);
-    if (c.stage==Stage::Leave && !model.bike() && !model.boat()) c.entryDoor()=smooth(t,0,.3f);
-    if (c.stage==Stage::Close) c.entryDoor()=1-smooth(t,.25f,.65f);
+    if (!model.bike() && !model.boat()) c.entryDoor()=vehicle_action::hinge(c.stage,t,c.entryDoor());
+    if (model.plane() && c.stage==Stage::Enter) c.entryDoor()=vehicle_action::smooth(t,0,.22f)-vehicle_action::smooth(t,.76f,1);
     if (t<1) return;
-    switch (c.stage) {
-    case Stage::Open:
+    const bool claimed=!c.doorSeat && (mp_playing() ? c.remoteDriver :
+        c.traffic || pc_ped::occupant(selected+1,-1));
+    const auto transition=vehicle_action::finish(c.stage,claimed,direct,!left && !c.doorSeat);
+    if (transition.seat==vehicle_action::Seat::Reject) { cancelBoard(); return; }
+    switch (transition.next) {
+    case Stage::Pull:
         if (mp_playing() && !c.doorSeat && c.remoteDriver) {
             if (!left || magnitude(c)>1.5f) cancelBoard();
             else begin(Stage::Pull,PC_PULL);
-            break;
+            return;
         }
-        if (!mp_playing() && !c.doorSeat && (c.traffic || pc_ped::occupant(selected+1,-1))) {
+        if (!mp_playing()) {
             // Recheck the seat after opening. A mission may have changed
             // the driver's protection during the approach.
             if (!pc_ped::pullDriver(selected,landing.x,landing.y,landing.z,c.heading)) {
                 cancelBoard();
-                break;
+                return;
             }
             c.traffic=false;
             pc_street::report(pc_street::Crime::Theft,-1-selected);
@@ -1876,50 +1882,42 @@ void boardStep() {
                 if (passenger && !(passenger->rules&(scm::EntityRules::StayWhenJacked|scm::EntityRules::NeverLeave)))
                     pc_ped::leaveSeat(actor);
             }
-            begin(Stage::Pull,PC_PULL);
-            break;
         }
-        begin(Stage::Enter,left ? PC_ENTER_L : PC_ENTER_R);
-        break;
-    case Stage::Pull:
-        if (mp_playing() && c.remoteDriver) cancelBoard();
-        else begin(Stage::Enter,PC_ENTER_L);
-        break;
+        begin(Stage::Pull,PC_PULL);
+        return;
     case Stage::Enter:
-        if (!mp_playing() && !c.doorSeat && pc_ped::occupant(selected+1,-1)) {
-            cancelBoard();
-            break;
-        }
-        if (!direct) { begin(Stage::Shut,left ? PC_SHUT_L : PC_SHUT_R); break; }
-        c.entryDoor()=0;
-        [[fallthrough]];
+        begin(Stage::Enter,left ? PC_ENTER_L : PC_ENTER_R);
+        return;
     case Stage::Shut:
-        if (!direct && !left && !c.doorSeat) { begin(Stage::Shuffle,PC_SHUFFLE); break; }
-        [[fallthrough]];
+        begin(Stage::Shut,left ? PC_SHUT_L : PC_SHUT_R);
+        return;
     case Stage::Shuffle:
+        begin(Stage::Shuffle,PC_SHUFFLE);
+        return;
+    default: break;
+    }
+    if (transition.seat==vehicle_action::Seat::Take) {
+        if (direct) c.entryDoor()=0;
         if (mp_playing() && !mp_game::finishBoard()) {
             c.stage=Stage::Free;
             pc_walk_resume(landing.x,landing.y,landing.z);
-            break;
+            return;
         }
         c.entryTimeout=-1;
         c.occupied=true;
         if (model.boat()) pc_walk_resume(c.x,c.y,c.z);
         begin(Stage::Free,PC_SEATED);
-        break;
-    case Stage::Leave:
+        return;
+    }
+    if (transition.seat==vehicle_action::Seat::Release) {
         if (mp_playing()) mp_game::leaveCar();
         c.occupied=false;
         p.x=landing.x; p.y=landing.y; p.z=landing.z;
-        if (!direct) { begin(Stage::Close,left ? PC_CLOSE_L : PC_CLOSE_R); break; }
+        if (transition.next==Stage::Close) { begin(Stage::Close,left ? PC_CLOSE_L : PC_CLOSE_R); return; }
         c.entryDoor()=0;
-        [[fallthrough]];
-    case Stage::Close:
-        c.stage=Stage::Free;
-        pc_walk_resume(landing.x,landing.y,landing.z);
-        break;
-    default: break;
     }
+    c.stage=Stage::Free;
+    pc_walk_resume(landing.x,landing.y,landing.z);
 }
 }
 
@@ -2189,7 +2187,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         return;
     }
     pc_actions filtered{};
-    if (mp_playing() && !mp_game::controllable()) {
+    if (mp_playing() ? !mp_game::controllable() : pc_scm::runtime().activePanel()!=nullptr) {
         turn=look=0;
         input=&filtered;
         held=0;

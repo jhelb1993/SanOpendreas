@@ -48,7 +48,7 @@ begin pedBlendLocal
 .irp k,0,4,8,12
     ldr     ip, [r8,#\k]
     ldr     lr, [r5,#\k]
-    mul     ip, ip, r9
+    mul     ip, r9, ip
     add     lr, lr, ip, asr #12
     str     lr, [r5,#\k]
 .endr

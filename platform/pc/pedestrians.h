@@ -8,7 +8,7 @@ extern "C" {
 }
 
 namespace mp { struct HitPose; }
-namespace scm { struct Combat; struct AimOrder; }
+namespace scm { enum class Reaction : uint8_t; struct Combat; struct AimOrder; }
 namespace pc_ped {
 constexpr int Civilians=32, GangCount=8, GangSkins=3;
 constexpr int Models=Civilians+GangCount*GangSkins+1, Capacity=15;
@@ -39,6 +39,7 @@ struct State {
     int area=0;
     bool frozen=false,skipCollision=false;
     bool stayOnBike=false,bikeFall=false;
+    int upperHit=0;
     int groundTicks=0;
     float footPitch=0,footRoll=0;
     bool prone() const { return motion>=FallBack && motion<=FloorFace; }
@@ -58,6 +59,9 @@ int actorType(int handle);
 void forget(int handle);
 scm::Combat* combatRules(int actor);
 void duck(int actor,bool on);
+void walkOrder(int h,int op,float x,float y,float z,int mode,int ms);
+void setDecision(int h,int decision,scm::Reaction profile);
+int decisionTask(int h,int source,int event);
 void order(int actor,int op,const scm::AimOrder& aim);
 bool ordered(int actor,int op);
 void cancel(int actor);

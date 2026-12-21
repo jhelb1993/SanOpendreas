@@ -67,7 +67,13 @@ void releaseWeather();                    // back to the region's list
 void setToAppropriateTypeNow(float x, float y);
 bool isRainy();                           // Rain >= 0.2
 bool isExtraSunny(Type t);
-Region findRegion(float x, float y);
+inline Region findRegion(float x, float y) {
+	if (x > 1000.0f && y > 910.0f) return REGION_LV;
+	if (x > -850.0f && x < 1000.0f && y > 1280.0f) return REGION_DESERT;
+	if (x < -1430.0f && y > -580.0f && y < 1430.0f) return REGION_SF;
+	if (x > 250.0f && x < 3000.0f && y > -3000.0f && y < -850.0f) return REGION_LA;
+	return REGION_DEFAULT;
+}
 const char* name(Type t);                 // short debug names
 const char* regionName(Region r);
 // LightningFlash forced on for a few frames (debug UI test button).

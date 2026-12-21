@@ -21,6 +21,7 @@ extern "C" {
 #endif
 void pc_sample_pad(unsigned held,unsigned extra,float x,float y,float rx,float ry);
 int pc_pad_value(int pad,int button);
+int pc_script_panel(void);
 #ifdef __cplusplus
 }
 #endif

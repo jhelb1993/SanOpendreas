@@ -1,3 +1,4 @@
+#include "platform/pc/script_stream.h"
 #include "platform/pc/online_world.h"
 #include "platform/pc/world_view.h"
 #include "platform/pc/game_state_bridge.h"
@@ -624,7 +625,8 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
 #ifndef _WIN32
     mp_camera saved;
     connecting=mp_connect_view(view,&saved);
-    const int fixed=!connecting && mp_fixed_view(view,&saved);
+    mp_lens lens={view->yaw,view->pitch,0,0};
+    const int fixed=!connecting && mp_render_view(view,&saved,&lens);
 #endif
     pc_environment env;
     pc_environment_update(&view->clock, view->clock_fraction, view->x, view->y, view->z,
@@ -638,26 +640,28 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     glLoadIdentity();
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
-    float halfHeight=.7f;
+    float halfHeight=.7f,roll=0,yaw=view->yaw,pitch=view->pitch;
 #ifndef _WIN32
-    if (fixed) halfHeight=MP_FIXED_HALF_HEIGHT;
-    else halfHeight/=pc_weapon_zoom();
+    halfHeight=fixed ? lens.halfHeight : pc_game_half_height(pc_weapon_zoom());
+    roll=lens.roll; yaw=lens.yaw; pitch=lens.pitch;
 #endif
-    float yaw=view->yaw,pitch=view->pitch;
-#ifndef _WIN32
-    if (!fixed) mp_camera_sway(&yaw,&pitch);
-#endif
-    const float horizon = fmaxf(-2.f, tanf(pitch) / halfHeight);
+    const float screenAspect=(float)width/height;
+    const float extent=roll ? hypotf(1,screenAspect) : 1;
+    if (roll) {
+        glScalef(1/screenAspect,1,1);
+        glRotatef(roll,0,0,1);
+    }
+    const float horizon=fmaxf(-extent-1,tanf(pitch)/halfHeight);
     glBegin(GL_QUADS);
     glColor3ubv(env.horizon);
-    glVertex2f(-1,horizon); glVertex2f(1,horizon);
+    glVertex2f(-extent,horizon); glVertex2f(extent,horizon);
     glColor3ubv(env.top);
-    glVertex2f(1,horizon+1); glVertex2f(-1,horizon+1);
-    glVertex2f(-1,horizon+1); glVertex2f(1,horizon+1);
-    glVertex2f(1,horizon+3); glVertex2f(-1,horizon+3);
+    glVertex2f(extent,horizon+1); glVertex2f(-extent,horizon+1);
+    glVertex2f(-extent,horizon+1); glVertex2f(extent,horizon+1);
+    glVertex2f(extent,horizon+1+2*extent); glVertex2f(-extent,horizon+1+2*extent);
     glEnd();
 #ifndef _WIN32
-    pc_sky_draw(yaw,pitch,halfHeight,(float)width/height,view->low_end);
+    pc_sky_draw(yaw,pitch,halfHeight,screenAspect,view->low_end,roll);
 #endif
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_FOG);
@@ -673,6 +677,7 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     glFrustum(-top * aspect, top * aspect, -top, top, 0.1, view->view_range + 50.0);
     glMatrixMode(GL_MODELVIEW);
     glLoadIdentity();
+    if (roll) glRotatef(roll,0,0,1);
     glRotatef(pitch * (180.0f / PC_PI), 1, 0, 0);
     glRotatef(yaw * (180.0f / PC_PI), 0, 1, 0);
     glTranslatef(-view->x, -view->z, view->y);
@@ -680,11 +685,26 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     view->mesh_reads = 0;
 #ifndef _WIN32
     pc_entity_view(view->x,view->y,view->z,yaw,pitch,halfHeight,view->aspect,
-                       view->view_range+50.f,view->low_end);
+                       view->view_range+50.f,view->low_end,roll);
 #endif
     if (view->draw_map) view->draw_map(env.light);
 #ifndef __vita__
-    else draw_map(view,env.light);
+    else {
+        unsigned limit=view->read_limit;
+#ifndef _WIN32
+        int ids[PC_SCRIPT_MODELS];
+        unsigned count=pc_script_models(ids);
+        for (unsigned i=0;i<count;++i) {
+            int id=ids[i];
+            if (id<300 || (id>=400 && id<=611)) continue;
+            const ide_object* object=original_world_model(&view->world,id);
+            if (object) mesh_for(view,object);
+        }
+        if (!pc_ambient_streaming()) view->read_limit=0;
+#endif
+        draw_map(view,env.light);
+        view->read_limit=limit;
+    }
 #endif
     if (!connecting) {
         if (view->draw_vehicle) view->draw_vehicle(env.light);

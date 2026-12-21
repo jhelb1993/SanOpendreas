@@ -135,14 +135,6 @@ static bool randomBool(float pct) { return (float)(rand() % 10000) < pct * 100.0
 
 // ---- API ----------------------------------------------------------------------
 
-Region findRegion(float x, float y) {
-	if (x > 1000.0f && y > 910.0f) return REGION_LV;
-	if (x > -850.0f && x < 1000.0f && y > 1280.0f) return REGION_DESERT;
-	if (x < -1430.0f && y > -580.0f && y < 1430.0f) return REGION_SF;
-	if (x > 250.0f && x < 3000.0f && y > -3000.0f && y < -850.0f) return REGION_LA;
-	return REGION_DEFAULT;
-}
-
 void init() {
 	g = {};
 	g.newType = g.oldType = EXTRASUNNY_LA;

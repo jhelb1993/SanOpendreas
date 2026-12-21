@@ -1,3 +1,4 @@
+#include "platform/pc/script_stream.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/preview_assets.h"
 #include "platform/pc/audio.h"
@@ -36,8 +37,8 @@ extern "C" {
 #include <strings.h>
 
 void pc_entity_view(float x,float y,float z,float yaw,float pitch,float halfHeight,
-                    float aspect,float farDistance,int lowEnd) {
-    pc_visibility::camera.begin(x,y,z,yaw,pitch,halfHeight,aspect,farDistance,lowEnd!=0);
+                    float aspect,float farDistance,int lowEnd,float roll) {
+    pc_visibility::camera.begin(x,y,z,yaw,pitch,halfHeight,aspect,farDistance,lowEnd!=0,roll);
 }
 
 int pc_map_visible(float east,float north,float up,float radius) {
@@ -433,18 +434,9 @@ bool readDefinitions(original_world& world,int id) {
     // cTransmission::InitGearRatios. The parser stores speed per 50 Hz tick
     // and acceleration per driven wheel. Convert once to metres and seconds.
     int n=h.gears=h.gears<1 ? 1 : h.gears>6 ? 6 : h.gears;
-    const float top=h.max_vel*50,half=top/(2*n);
-    const float factor=h.handling_flags&1 ? 5 : h.handling_flags&2 ? 4 : 3;
-    const float base=h.engine_accel*2500*.4;
-    model.gears[0]={float(h.max_reverse*50),-.5f,base*(n>1 ? 4.5f : 1.f)};
-    float prev=0,down=-.5f;
-    for (int i=1;i<=n;i++) {
-        float end=half+(top-half)*i/n;
-        float ratio=n>1 ? float(n-i)/(n-1) : 0;
-        model.gears[i]={down,i==n ? top : prev+.6667f*(end-prev),base*(1+factor*ratio*ratio)};
-        down=prev+.42f*(end-prev);
-        prev=end;
-    }
+    const float top=handling::speed(h.max_vel);
+    handling::transmission(model.gears,n,top,handling::speed(h.max_reverse),
+                           handling::acceleration(h.engine_accel),h.handling_flags);
     road=h.mass>0 && h.turn_mass>0 && top>0 && h.max_flat>0 && h.engine_accel>0 && h.brake_decel>0 &&
            h.steering_lock>0 && model.ide.wheel_front>.1;
     return true;
@@ -1594,8 +1586,32 @@ int trafficModelType(int id) {
 
 void streamTraffic(original_world& world,bool lowEnd) {
     const auto& policy=pc_scm::rules();
-    const int limit=policy.carRate && policy.carDensity>0 ? (lowEnd ? 3 : StreetCount) : 0;
+    // Explicit SCM requests reuse the dynamic vehicle slots offline. Keep
+    // live cars and detached panels pinned after their script releases them.
+    int ids[PC_SCRIPT_MODELS];
+    unsigned count=pc_script_models(ids);
+    int models[Capacity]{},n=0;
+    auto pin=[&](int type) {
+        if (type<ModelCount || type>=ModelCount+Capacity) return;
+        int id=assets[type].model.ide.id;
+        for (int j=0;j<n;++j) if (models[j]==id) return;
+        if (n<Capacity) models[n++]=id;
+    };
     bool busy[StreetCount]{};
+    if (count) {
+        for (const auto& c:cars) if (c.exists) pin(c.type);
+        for (const auto& p:pieces) if (p.bit) pin(p.source.type);
+        for (unsigned i=0;i<count;++i) {
+            int id=ids[i];
+            if (id<400 || id>611) continue;
+            int type=trafficModelType(id);
+            if (type>=StreetBase) busy[type-StreetBase]=true;
+            else if (n<Capacity) models[n++]=id;
+        }
+        if (n) streamOnline(world,models,-1);
+    }
+    if (!policy.streaming) return;
+    const int limit=policy.carRate && policy.carDensity>0 ? (lowEnd ? 3 : StreetCount) : 0;
     for (const auto& c:cars) if (c.exists && c.type>=StreetBase) busy[c.type-StreetBase]=true;
     for (const auto& p:pieces) if (p.bit && p.source.type>=StreetBase) busy[p.source.type-StreetBase]=true;
     for (int i=0;i<StreetCount;++i) {
@@ -1811,6 +1827,7 @@ bool available(int type) {
 // any spawned, parked or stolen vehicle still references that slot.
 void stream(original_world& world) {
     using namespace pc_car;
+    if (!pc_scm::rules().streaming) return;
     int stars=wanted() ? player::g.wantedLevel : 0;
     bool loaded=false;
     for (int type=Bike;type<End;++type) {

@@ -3649,7 +3649,13 @@ static void testDeckAndCheckpointCommands() {
 	assert(tick());
 	assert(tick());
 	assert(!tick());
-	for (int i=0;i<5;++i) assert(tick());
+	assert(tick()); // 040C
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__OpenBSD__) || defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__)
+	assert(!tick()); // NOT IS_PC_VERSION
+#else
+	assert(tick());
+#endif
+	for (int i=0;i<3;++i) assert(tick());
 	tick();
 	assert(!vm.stats().stubbedOpcodes && !vm.stats().unknownOpcodes);
 	printf("  [PASS] card multiplicity, refill, checkpoint updates and platform conditions\n");
@@ -10528,7 +10534,16 @@ static void testPassenger() {
 			warped = true;
 			car = vehicle;
 		}
-		int createChar(int, int, float, float, float) override { return 100; }
+		bool getCarPos(int h, float& x, float& y, float& z) override {
+			x = 5; y = 6; z = 7;
+			return h == 3;
+		}
+		int created = 0;
+		int createChar(int, int, float x, float y, float z) override {
+			assert(x == 6.2f && y == 6 && z == 7);
+			++created;
+			return 100;
+		}
 		int car = 0;
 		void taskEnterPassenger(int actor, int vehicle, int timeout, int seat) override {
 			assert(actor == 100 && vehicle == 3 && timeout == -1 && seat == 0);
@@ -10559,6 +10574,7 @@ static void testPassenger() {
 	b.op(0x05CD); b.pI8(100); b.pI8(3);
 	check(100, 3, 28, true);
 	b.op(0x03C0); b.pI8(100); b.pGlobal(32);
+	b.op(0x01C8); b.pI8(9); b.pI8(4); b.pI8(7); b.pI8(0); b.pGlobal(44);
 	b.op(0x01C8); b.pI8(3); b.pI8(4); b.pI8(7); b.pI8(0); b.pGlobal(36);
 	check(100, 3, 40);
 	b.op(0x05CD); b.pI8(100); b.pI8(3);
@@ -10572,6 +10588,7 @@ static void testPassenger() {
 	assert(vm.globalInt(0) == 0 && vm.globalInt(4) == 1 && vm.globalInt(8) == 0 && vm.globalInt(12) == 0);
 	assert(vm.globalInt(16) == 1 && vm.globalInt(20) == 0 && vm.globalInt(24) == 3);
 	assert(vm.globalInt(28) == 1 && vm.globalInt(32) == 0 && host.car == 0);
+	assert(host.created == 1 && vm.globalInt(44) == 0);
 	assert(host.warped && vm.globalInt(36) == 100 && vm.globalInt(40) == 1);
 	puts("  [PASS] scripted passenger creation, entry, car checks and exit");
 }
@@ -11301,7 +11318,106 @@ static void testJumpAndTextDraw() {
     assert(host.clicked==2050 && host.tuned && host.sent==1);
 }
 
+static void testReviewQueries() {
+    Builder b;
+    b.op(0x03e5); b.pShortStr("GAN");
+    b.op(0x0707); b.pI32(0);
+    b.op(0x0701);
+    b.op(0x004e);
+    scm::Vm vm;
+    assert(vm.openBuffer(b.buf.data(),b.pos(),128));
+    int t=vm.startThread(0);
+    assert(t>=0);
+    vm.update(0,2);
+    assert(vm.thread(t)->skipArmed && !strcmp(vm.missionHud().help.key,"GAN"));
+    vm.update(3999,1);
+    assert(!vm.thread(t)->skipArmed && vm.missionHud().help.active());
+    vm.update(1);
+    assert(!vm.missionHud().help.active() && !vm.thread(t)->faulted);
+
+    Builder q;
+    for (int i=0;i<3;++i) {
+        q.op(0x08ab); q.pI8(0);
+        q.op(0x0926); q.pI8(0); q.pGlobal(0);
+    }
+    assert(vm.openBuffer(q.buf.data(),q.pos(),128));
+    t=vm.startThread(0);
+    assert(t>=0);
+    auto check=[&](bool loaded,int instances) {
+        vm.update(0,2);
+        assert(!vm.thread(t)->faulted && vm.thread(t)->condResult==loaded);
+        assert(vm.globalInt(0)==instances && !vm.stats().stubbedOpcodes);
+    };
+    check(false,0);
+    assert(vm.openScriptImg("game/data/script/script.img"));
+    assert(vm.loadStreamedScript(0));
+    check(true,0);
+    assert(vm.startStreamedScript(0)>=0 && vm.startStreamedScript(0)>=0);
+    check(true,2);
+}
+
+#ifdef SCM_TEST_COVERAGE
+namespace scm { extern bool observed[0xA4F]; }
+static void testGameplayReview() {
+    testRecordsClockAndHealthCare();
+    testDeathArrest();
+    testScriptMathAndClock();
+    testPadSaveAndDebugView();
+    testActorMovementAndGroup();
+    testStreetVisits();
+    testConversation();
+    testRemoteAndFireOpcodes();
+    testAimOrders();
+    testCombatOpcodes();
+    testPresentation();
+    testTripSkip();
+    testShopPrices();
+    testFrenzyAndPopulation();
+    testInventoryCommands();
+    testSinglePlayerCommands();
+    testSystemCommands();
+    testPlacementCommands();
+    testDeckAndCheckpointCommands();
+    testWorldTrafficCommands();
+    testTrafficAndUpgrades();
+    testPathRequestsAndVehicles();
+    testMissionActorAndCarCommands();
+    testFireAndParticles();
+    testMissionHud();
+    testDeferredSequence();
+    testNpcMovementCommands();
+    testRoadRoutes();
+    testCreditsAndWorldPresentation();
+    testScriptEffects();
+    testSequences();
+    testFacingSequence();
+    testNestedSequences();
+    testGroups();
+    testTraffic();
+    testLoadedCarSelection();
+    testTextCommands();
+    testDamageCauses();
+    testRestarts();
+    testMinigameAndVehicles();
+    testPlayerControls();
+    testRecoveryTasks();
+    testActorActions();
+    testLookTasks();
+    testSocialTasks();
+    testTrafficTasks();
+    testDriver();
+    testSeatCommands();
+    testVerticalMission();
+    testReviewQueries();
+    for (unsigned i=0;i<0xA4F;++i) if (scm::observed[i]) printf("EXEC %04X\n",i);
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef SCM_TEST_COVERAGE
+    if (argc==2 && !strcmp(argv[1],"--review")) { testGameplayReview(); return 0; }
+#endif
+    testReviewQueries();
     testJumpAndTextDraw();
 	if (argc == 2 && !strcmp(argv[1], "--audit")) return auditScripts();
 	if (argc == 2 && !strcmp(argv[1], "--trace")) {

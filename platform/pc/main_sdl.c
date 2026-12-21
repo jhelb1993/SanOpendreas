@@ -1,3 +1,4 @@
+#include "platform/pc/group_commands.h"
 #include "platform/pc/pad_state.h"
 #include "platform/pc/hud.h"
 #include "platform/pc/frontend.h"
@@ -257,7 +258,7 @@ int main(int argc, char **argv) {
                     }
                     pc_mp_text_focus();
                 }
-                else if (stage==READY && walking && !mp_visible() && !mp_typing()) {
+                else if (stage==READY && walking && !mp_visible() && !mp_typing() && !pc_script_panel()) {
                     if (button==SDL_CONTROLLER_BUTTON_LEFTSHOULDER) pc_weapon_cycle(-1);
                     if (button==SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) pc_weapon_cycle(1);
                     if (button==SDL_CONTROLLER_BUTTON_B) pc_weapon_reload();
@@ -367,9 +368,9 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (mp_visible() && event.type==SDL_TEXTINPUT) mp_text(event.text.text);
-            if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE)
+            if (event.type == SDL_KEYDOWN && event.key.keysym.sym == SDLK_ESCAPE && !pc_script_panel())
                 running = 0;
-            if (stage==READY && walking && !mp_visible() && !mp_typing()) {
+            if (stage==READY && walking && !mp_visible() && !mp_typing() && !pc_script_panel()) {
                 if (event.type==SDL_MOUSEWHEEL) pc_weapon_cycle(event.wheel.y);
                 if (event.type==SDL_KEYDOWN && !event.key.repeat) {
                     switch (event.key.keysym.sym) {
@@ -582,6 +583,17 @@ int main(int argc, char **argv) {
                 if (SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_DPAD_DOWN)) extra|=PAD_BACK;
             }
         }
+        if (walking && pc_script_panel()) {
+            if (keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_KP_ENTER] ||
+                (active && SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_A))) buttons|=SA_INPUT_PRIMARY;
+            if (keys[SDL_SCANCODE_ESCAPE] || (active && SDL_GameControllerGetButton(active,SDL_CONTROLLER_BUTTON_B)))
+                buttons|=SA_INPUT_SECONDARY;
+            if (keys[SDL_SCANCODE_LEFT] || (extra&PAD_NO)) buttons|=SA_INPUT_LEFT;
+            if (keys[SDL_SCANCODE_RIGHT] || (extra&PAD_YES)) buttons|=SA_INPUT_RIGHT;
+            if (keys[SDL_SCANCODE_UP] || (extra&PAD_ACTION)) buttons|=SA_INPUT_UP;
+            if (keys[SDL_SCANCODE_DOWN] || (extra&PAD_BACK)) buttons|=SA_INPUT_DOWN;
+        }
+        pc_group_input(walking && focused && (extra&PAD_YES),walking && focused && (extra&PAD_NO),view.yaw);
         pc_sample_pad(focused ? buttons : 0,focused ? extra : 0,
             !focused ? 0 : x || !active ? x : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTX),
             !focused ? 0 : y || !active ? y : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTY),

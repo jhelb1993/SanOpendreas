@@ -658,6 +658,11 @@ bool clipEnded(const char* name) {
 	return !p.loop && p.time >= p.duration;
 }
 
+int clipDuration(const char* name) {
+	const int s = findSlot(name);
+	return s < 0 ? 0 : (int)s_slots[s].anim.duration;
+}
+
 int clipTime(const char* name) {
 	const int s = findSlot(name);
 	return s < 0 ? -1 : (int)s_slots[s].anim.time;

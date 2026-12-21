@@ -1581,6 +1581,14 @@ public:
 		return (idx >= 0 && idx < MAX_THREADS) ? &m_threads[idx] : nullptr;
 	}
 
+	// Backends pin only requests accepted by the host. Ownership stays in the VM.
+	static constexpr unsigned ModelCapacity = 16;
+	unsigned requestedModels(int* ids) const {
+		unsigned count=0;
+		for (const auto& r:m_models)
+			if (r.owners && r.handle>=0) ids[count++]=r.id;
+		return count;
+	}
 private:
 	struct Page {
 		uint32_t block;
@@ -1627,7 +1635,7 @@ private:
 	uint32_t nextRand();
 	int findStreamSlot(int id) const;
 
-	static constexpr unsigned ModelCapacity = 16;
+
 	static_assert(MAX_THREADS <= 32);
 	struct ModelRequest { uint32_t owners; int id, handle; uint8_t wait; bool ready; };
 	ModelRequest m_models[ModelCapacity]{};

@@ -182,6 +182,7 @@ int sectors(SectorView* out,int capacity) {
 }
 int sectorsAt(SectorView* out,int capacity,float focusX,float focusY) {
     int n = mp_game::objectSector(out,capacity);
+    if (n<capacity) n+=pc_scm::objectSectors(out+n,capacity-n);
     const int side = header.sectorSize;
     const int cx = int(floorf((focusX - header.originX) / side));
     const int cy = int(floorf((focusY - header.originY) / side));
@@ -225,12 +226,6 @@ bool uproot(const col::Near &n, roadprops::Impact &hit, int dx, int dy, int dz) 
     return false;
 }
 } // namespace world
-namespace scm_host {
-bool objectSolid(int) { return false; }
-bool objectContact(int, int, float, int, int) { return false; }
-bool objectIgnoresVehicle(int, int) { return false; }
-} // namespace scm_host
-
 namespace pc_car {
 void stepProps() { roadside::step(player::g.x, player::g.y); }
 } // namespace pc_car

@@ -122,7 +122,7 @@ struct Car {
 	uint32_t trafficBorn;
 	uint16_t trafficOffscreen;
 	bool trafficSeen, roadPose;
-	uint8_t escapeTicks, pieceTicks, pieceType;
+	uint8_t escapeTicks, pieceTicks, pieceType, suspectSlowTicks;
 	float rideHeight;
 	// state
 	bool placed;

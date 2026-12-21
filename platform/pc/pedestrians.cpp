@@ -1,3 +1,6 @@
+#include "platform/pc/script_stream.h"
+#include "platform/pc/group_commands.h"
+#include "game/combat_rules.h"
 #include "platform/pc/fight.h"
 #include "src/multiplayer/hit.h"
 #include "game/world.h"
@@ -38,6 +41,7 @@ namespace {
 struct Node {
     float x,y,z;
     unsigned first,count,area;
+    bool closed;
 };
 struct Area {
     Node* nodes;
@@ -48,6 +52,9 @@ struct Area {
 struct Ped {
     State state;
     int scriptType=-1;
+    int decision=0,crimeTicks=0,detentionTicks=0;
+    scm::Reaction profile=scm::Reaction::Normal;
+    bool walking=false,recruited=false,groupRide=false;
     Node *from,*to;
     int type,partner,timer,cooldown,response,combatTicks,swingDelay;
     bool fightsBack,wave=false;
@@ -147,11 +154,12 @@ int job,types[Models],loaded;
 int temper[Models],fightRate[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
 unsigned lastUse[Models],serial,groupSeed;
 uint32_t memberships[Models];
+unsigned nextAssault;
 unsigned ticks,seed=7,temperSeed=17,fightSeed=31;
 bool fightsBack(int type) {
     // Keep combat traits independent of path choice and ambient spawn order.
     temperSeed=1664525*temperSeed+1013904223;
-    return int((temperSeed>>8)%100)<temper[type];
+    return peds::fightsBack(temper[type],temperSeed>>8);
 }
 unsigned pick(unsigned n) {
     seed=1664525*seed+1013904223;
@@ -268,7 +276,7 @@ void definitions(original_world& world,bool lowEnd) {
         for (int i=0;i<Models;i++) for (size_t j=0;j<count;j++) {
             if (strcmp(defs[i].stat,stats[j].name)) continue;
             fightRate[i]=int(fmax(0,fmin(100,stats[j].values[8])));
-            temper[i]=int(fmax(0,fmin(100,50+stats[j].values[3]-stats[j].values[2])));
+            temper[i]=peds::temperament(stats[j].values[3],stats[j].values[2]);
             break;
         }
         free(stats);
@@ -300,7 +308,7 @@ void paths(original_world& world,int index) {
     for (unsigned i=0;i<count;i++) {
         auto& n=nodes[i];
         auto& p=a.nodes[i];
-        p={n.x*.125f,n.y*.125f,n.z*.125f,offset,n.link_count,unsigned(index)};
+        p={n.x*.125f,n.y*.125f,n.z*.125f,offset,n.link_count,unsigned(index),bool(n.flags&32)};
         for (unsigned k=0;k<n.link_count;k++) a.links[offset++]=n.links[k];
         a.left=fminf(a.left,p.x); a.right=fmaxf(a.right,p.x);
         a.bottom=fminf(a.bottom,p.y); a.top=fmaxf(a.top,p.y);
@@ -308,8 +316,16 @@ void paths(original_world& world,int index) {
     free(nodes);
 }
 
+bool openPath(const Node& node) {
+    peddata::PathNode n{};
+    n.x=int(node.x*8); n.y=int(node.y*8); n.z=int(node.z*8);
+    n.pad=node.closed ? peddata::PATHNODE_SWITCHED_OFF : 0;
+    pc_scm::rules().traffic.paths.apply(n,false);
+    return !(n.flags&peddata::PATHNODE_SWITCHED_OFF);
+}
+
 Node* nextNode(Node& node,Node* previous) {
-    if (!node.count) return nullptr;
+    if (!node.count || !openPath(node)) return nullptr;
     unsigned first=pick(node.count);
     for (unsigned k=0;k<node.count;k++) {
         auto link=areas[node.area].links[node.first+(first+k)%node.count];
@@ -318,9 +334,9 @@ Node* nextNode(Node& node,Node* previous) {
         unsigned i=link.node-a.base;
         if (i>=a.count) continue;
         auto* target=a.nodes+i;
-        if (target!=previous && hypotf(target->x-node.x,target->y-node.y)>.55f) return target;
+        if (target!=previous && openPath(*target) && hypotf(target->x-node.x,target->y-node.y)>.55f) return target;
     }
-    return previous;
+    return previous && openPath(*previous) ? previous : nullptr;
 }
 
 float squared(float dx,float dy) { return dx*dx+dy*dy; }
@@ -592,12 +608,12 @@ void wallCover(Ped& p,float x,float y,float z) {
         }
     }
 }
-bool moveTo(State& s,float x,float y) {
+bool moveTo(State& s,float x,float y,float speed=4.25f) {
     float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
     if (d<.18f) return true;
     s.heading=atan2f(-dx,dy);
     s.motion=Run;
-    s.speed=4.25f;
+    s.speed=speed;
     x=s.x+dx*s.speed/(60*d); y=s.y+dy*s.speed/(60*d);
     pc_car::separate(x,y,s.z);
     col::pushSphere(x,y,s.z+.75f,col::PED_RADIUS);
@@ -834,6 +850,13 @@ bool runOrder(Ped& p) {
     if (!p.remaining || (q.fire && !s.weapons.ammo(s.weapons.selected))) return false;
     if (p.remaining>0) --p.remaining;
     float x=q.point[0],y=q.point[1],z=q.point[2];
+    if (p.walking) {
+        const Motion before=s.motion;
+        if (s.car || moveTo(s,x,y,q.mode<=4 ? 1.3f : 4.25f)) return false;
+        s.motion=q.mode<=4 ? Walk : Run;
+        animate(p.type,s.motion,p.player,before!=s.motion);
+        return true;
+    }
     int target=q.actor,car=q.car;
     int occupied=target ? targetCar(target) : 0;
     if (target && !car && !s.car) car=occupied;
@@ -944,6 +967,83 @@ bool recoverCar(Ped& p) {
     animate(p.type,s.motion,p.player,before!=s.motion);
     return true;
 }
+// CPedGroupMembership uses stable pool handles, even while actors are in cars.
+scm::Groups::Group* membership(int actor) {
+    for (auto& group:pc_scm::runtime().groups().entries)
+        if (group.used && group.slot(actor)>=0) return &group;
+    return nullptr;
+}
+bool grouped(const Ped& p) {
+    const int h=int(&p-people)+2;
+    for (const auto& g:pc_scm::runtime().groups().entries)
+        if (g.used && (g.leader==h || g.slot(h)>=0)) return true;
+    return false;
+}
+
+struct Follow {
+    const scm::Groups::Group* group=nullptr;
+    float x=0,y=0,heading=0;
+    int car=0;
+    bool wait=false;
+};
+Follow followTarget(Ped& p) {
+    auto& s=p.state;
+    const int h=int(&p-people)+2;
+    auto& roster=pc_scm::runtime().groups();
+    auto* group=membership(h);
+    if (!group || !s.health || mp_playing() || mp_connecting()) return {};
+    Follow target;
+    target.group=group;
+    float z;
+    if (group->leader==1) {
+        const auto& cj=player::g;
+        target.x=cj.x; target.y=cj.y; z=cj.z; target.heading=cj.heading;
+        target.wait=roster.shouldWait(s.rules & scm::EntityRules::IgnoreOrders);
+        if (pc_car::current().occupied && !pc_car::current().doorSeat) target.car=pc_car::selected+1;
+    } else {
+        const auto* leader=lookup(group->leader);
+        if (!leader || !leader->health) return {};
+        target.x=leader->x; target.y=leader->y; z=leader->z;
+        target.heading=leader->heading; target.car=leader->car;
+    }
+    if (group->separation>0 && !(s.rules & scm::EntityRules::NeverLeave) &&
+        squared(target.x-s.x,target.y-s.y)+(z-s.z)*(z-s.z)>group->separation*group->separation) {
+        roster.detach(h);
+        p.recruited=false;
+        return {};
+    }
+    if (target.wait || group->noBoarding) target.car=0;
+    return target;
+}
+
+void followLeader(Ped& p,const Follow& target) {
+    auto& s=p.state;
+    const int h=int(&p-people)+2;
+    const Motion before=s.motion;
+    stopPair(p);
+    s.speed=0;
+    s.motion=Idle;
+    if (target.car && squared(s.x-target.x,s.y-target.y)<100 &&
+        pc_car::cars[target.car-1].access.canEnter(false)) {
+        enterPassenger(h,target.car,5000,-1);
+        if (p.command==0x05CA) p.groupRide=true;
+    }
+    if (!p.command && !target.wait) {
+        const int slot=target.group->slot(h);
+        const bool line=target.group->allocator==1;
+        const float back=line ? 1.6f*(slot+1) : 1.8f*(slot/2+1);
+        const float side=line ? 0.f : (slot%2 ? 1.2f : -1.2f);
+        const float si=sinf(target.heading),co=cosf(target.heading);
+        const float x=target.x+back*si+side*co,y=target.y-back*co+side*si;
+        const float d2=squared(x-s.x,y-s.y);
+        if (d2>.36f) {
+            moveTo(s,x,y,d2>9 ? 4.25f : 1.65f);
+            if (d2<=9) s.motion=Walk;
+        }
+    }
+    animate(p.type,s.motion,p.player,before!=s.motion);
+}
+
 void advance(Ped& p) {
     auto& s=p.state;
     s.aiming=s.fired=false;
@@ -1019,6 +1119,13 @@ void advance(Ped& p) {
         animate(p.type,s.motion,p.player,true);
         return;
     }
+    const auto target=followTarget(p);
+    if (p.groupRide && (!target.car || target.car!=(s.car ? s.car : p.entry.car))) {
+        const int h=int(&p-people)+2;
+        if (p.command==0x05CA) cancel(h);
+        if (s.car && !p.command) leaveSeat(h);
+        p.groupRide=false;
+    }
     if (p.riding && !p.command && s.weapons.ammo(s.weapons.selected)) scan(p);
     if (p.command) {
         if (runOrder(p)) return;
@@ -1033,6 +1140,7 @@ void advance(Ped& p) {
     if (s.car) { animate(p.type,Seated,p.player,false); return; }
     if (!p.response && !p.wave) scan(p);
     if (p.response<0 && fight(p)) return;
+    if (target.group && !s.duck && !p.response) { followLeader(p,target); return; }
     Motion before=s.motion;
     if (s.duck) {
         s.speed=0; s.motion=Crouch;
@@ -1065,6 +1173,11 @@ void advance(Ped& p) {
         bool first=&p<&people[p.partner];
         s.motion=first==(p.timer>150) ? Chat : Idle;
     }
+    if (p.to && s.motion!=Run && !openPath(*p.to)) {
+        s.motion=Idle; s.speed=0;
+        animate(p.type,Idle,p.player,before!=Idle);
+        return;
+    }
     if (!p.to && s.motion!=Run) {
         s.motion=Idle; s.speed=0;
         animate(p.type,Idle,p.player,before!=Idle);
@@ -1073,6 +1186,7 @@ void advance(Ped& p) {
     float dx=p.to ? p.to->x-s.x : 0,dy=p.to ? p.to->y-s.y : 0;
     if (s.motion==Walk && squared(dx,dy)<.32f*.32f) {
         auto* next=nextNode(*p.to,p.from);
+        if (!next) { s.speed=0; return; }
         p.from=p.to; p.to=next;
         dx=p.to->x-s.x; dy=p.to->y-s.y;
         if (pick(10)==0) { s.motion=Idle; p.timer=45+pick(100); }
@@ -1107,10 +1221,10 @@ void advance(Ped& p) {
 void meet() {
     for (int i=0;i<Capacity;i++) {
         auto& a=people[i];
-        if (!a.state.model || a.cooldown || a.state.motion!=Walk) continue;
+        if (!a.state.model || grouped(a) || a.cooldown || a.state.motion!=Walk) continue;
         for (int j=i+1;j<Capacity;j++) {
             auto& b=people[j];
-            if (a.gang!=b.gang || !b.state.model || b.cooldown || b.state.motion!=Walk) continue;
+            if (a.gang!=b.gang || !b.state.model || grouped(b) || b.cooldown || b.state.motion!=Walk) continue;
             if (a.to!=b.from || a.from!=b.to || fabsf(a.state.z-b.state.z)>.4f) continue;
             float dx=b.state.x-a.state.x,dy=b.state.y-a.state.y;
             float d=hypotf(dx,dy);
@@ -1416,12 +1530,38 @@ void cancel(int h) {
         p->stolenCar=p->atDoor=0;
         p->resumeTraffic=p->forcedExit=false;
         p->aim={};
+        p->walking=false;
         p->command=p->remaining=p->enemy=p->response=p->combatTicks=0;
         p->state.aiming=false;
         p->state.duck=p->duck;
         p->cover={};
     }
 }
+void walkOrder(int h,int op,float x,float y,float z,int mode,int ms) {
+    auto* p=resident(h);
+    if (!p || !p->state.health || p->state.car || !isfinite(x+y+z)) return;
+    stopPair(*p);
+    cancel(h);
+    p->command=op;
+    p->walking=true;
+    p->aim.point[0]=x; p->aim.point[1]=y; p->aim.point[2]=z;
+    p->aim.mode=mode;
+    p->remaining=ms<0 ? -1 : int((int64_t(ms)*60+999)/1000);
+}
+
+void setDecision(int h,int decision,scm::Reaction profile) {
+    if (auto* p=resident(h)) { p->decision=decision; p->profile=profile; }
+}
+
+int decisionTask(int h,int source,int event) {
+    auto* p=resident(h);
+    if (!p || !p->decision) return -1;
+    const int value=attitude(*p,actorType(source));
+    const int relation=value==scm::Attitudes::Respect ? 0 : value==scm::Attitudes::Hate ? 1 :
+                       value==scm::Attitudes::Like ? 2 : 3;
+    return pc_scm::runtime().pedEventTask(p->decision,p->profile,event,relation,p->state.car!=0,pick(32768));
+}
+
 void order(int h,int op,const scm::AimOrder& q) {
     auto* p=resident(h);
     if (!p || !p->state.health || q.actor==h || (op==0x0713)!=(p->state.car!=0)) return;
@@ -1568,7 +1708,51 @@ void drawPassengers(int car,const unsigned char light[3]) {
         glPopMatrix();
     }
 }
+bool canDismiss(int h) {
+    auto* p=resident(h);
+    return p && p->recruited && !(p->state.rules & scm::EntityRules::NeverLeave) &&
+           pc_scm::runtime().groups().entries[0].slot(h)>=0;
+}
+
+static unsigned groupKeys;
+extern "C" void pc_group_input(int call,int wait,float yaw) {
+    const unsigned keys=unsigned(!!call) | (unsigned(!!wait)<<1);
+    const unsigned pressed=keys & ~groupKeys;
+    groupKeys=keys;
+    const auto& cj=player::g;
+    if (!pressed || keys==3 || !loaded || mp_playing() || mp_connecting() ||
+        !pc_scm::controlEnabled() || pc_scm::runtime().activePanel() || cj.health<=0 || pc_car::current().occupied) return;
+    auto& roster=pc_scm::runtime().groups();
+    auto& group=roster.entries[0];
+    const bool dismiss=wait && roster.order==scm::Groups::Manual && roster.waiting;
+    if (roster.order==scm::Groups::Manual) roster.waiting=wait && group.size();
+    if (!dismiss && (!call || !roster.recruitment || group.size()>=recruitLimit())) return;
+    Ped* best=nullptr;
+    float range=10;
+    for (auto& p:people) {
+        const auto& s=p.state;
+        if (!s.model || !s.health || s.car || s.frozen || s.recovering() || s.area!=world::area() ||
+            p.command || p.wave || p.response || p.combat.detained || p.stolenCar) continue;
+        const int h=int(&p-people)+2;
+        if (dismiss ? !canDismiss(h) : grouped(p) || actorType(h)!=8 || attitude(p,0)>scm::Attitudes::Like) continue;
+        const float dx=s.x-cj.x,dy=s.y-cj.y,d=hypotf(dx,dy);
+        if (d>=range || dx*sinf(yaw)+dy*cosf(yaw)<.85f*d || !visible(s,cj.x,cj.y,cj.z)) continue;
+        best=&p;
+        range=d;
+    }
+    if (!best) return;
+    const int actor=int(best-people)+2;
+    if (dismiss) {
+        roster.detach(actor);
+        best->recruited=false;
+    } else if (roster.assign(0,actor,false)) {
+        stopPair(*best);
+        best->recruited=true;
+    }
+}
+
 void forget(int h) {
+    pc_scm::runtime().groups().detach(h);
     mp_game::stopScriptPose(h);
     pc_scm::releaseActor(h);
     cancel(h);
@@ -1623,7 +1807,7 @@ bool pullDriver(int id,float x,float y,float z,float heading) {
     float far=-1;
     for (auto& p:people) {
         if (!p.state.model) { slot=&p; break; }
-        if (p.scriptType>=0 || p.state.frozen || p.state.car || p.command || p.stolenCar) continue;
+        if (p.scriptType>=0 || grouped(p) || p.state.frozen || p.state.car || p.command || p.stolenCar) continue;
         float d=distance(p.state.x,p.state.y);
         if (d>far && p.state.motion!=Pulled && p.state.motion!=Rise) { slot=&p; far=d; }
     }
@@ -1665,7 +1849,7 @@ int createScript(int type,int model,float x,float y,float z) {
     Ped* slot=nullptr;
     for (auto& p:people) {
         if (!p.state.model) { slot=&p; break; }
-        if (p.scriptType<0 && !p.state.frozen && !p.state.car && !p.command &&
+        if (p.scriptType<0 && !grouped(p) && !p.state.frozen && !p.state.car && !p.command &&
             (!slot || distance(p.state.x,p.state.y)>distance(slot->state.x,slot->state.y))) slot=&p;
     }
     if (!slot) return 0;
@@ -1681,7 +1865,11 @@ int createScript(int type,int model,float x,float y,float z) {
     return h;
 }
 void streamScripts(original_world& world) {
-    unsigned ids[Capacity+pc_police::Capacity],n=0;
+    unsigned ids[Capacity+pc_police::Capacity+PC_SCRIPT_MODELS],n=0;
+    int models[PC_SCRIPT_MODELS];
+    unsigned count=pc_script_models(models);
+    for (unsigned i=0;i<count;++i)
+        if (models[i]>0 && models[i]<300) ids[n++]=models[i];
     for (auto& patrol:pc_police::patrols)
         if (patrol.cop.model && patrol.cop.model!=pc_police::Model) ids[n++]=patrol.cop.model;
     for (auto& p:people) if (p.scriptType>=0) ids[n++]=p.state.model;
@@ -1703,6 +1891,7 @@ void removeScript(int h,bool release) {
     }
     auto& p=people[h-2];
     if (release) {
+        p.recruited=false;
         p.scriptType=-1;
         p.state.frozen=p.state.skipCollision=false;
         if (p.type>=Models) {
@@ -1772,16 +1961,24 @@ void alertGang(int h,int enemy) {
     if (h<2 || h>Capacity+1) return;
     auto& victim=people[h-2];
     float x,y,z;
-    if (victim.gang<0 || actorType(enemy)==7+victim.gang) return;
+    if (victim.gang>=0 && actorType(enemy)==7+victim.gang) return;
     if (int car=targetCar(enemy)) {
         const auto& c=pc_car::cars[car-1];
         x=c.x; y=c.y; z=c.z;
     } else if (!opponent(enemy,x,y,z)) return;
+    const auto& policy=victim.combat;
+    int remaining=policy.informCustom ? policy.informCount : Capacity;
+    const float radius=policy.informCustom ? policy.informRadius : 12.f;
     for (auto& ally:people) {
-        if (&ally==&victim || ally.gang!=victim.gang || !ally.state.health || ally.response || ally.command) continue;
+        if (!remaining) break;
+        if (&ally==&victim || !ally.state.model || !ally.state.health || ally.response || ally.command ||
+            ally.state.area!=victim.state.area || &ally-people+2==enemy) continue;
+        if ((victim.gang<0 || ally.gang!=victim.gang) &&
+            attitude(victim,actorType(int(&ally-people)+2))!=scm::Attitudes::Respect) continue;
         auto& s=ally.state;
-        if (hypotf(s.x-victim.state.x,s.y-victim.state.y)>12 || !visible(s,x,y,z)) continue;
+        if (hypotf(s.x-victim.state.x,s.y-victim.state.y)>radius || !visible(s,x,y,z)) continue;
         attack(int(&ally-people)+2,enemy);
+        --remaining;
     }
 }
 
@@ -1824,8 +2021,7 @@ int floorTarget(float heading) {
         if (!s.model || !s.health || !s.prone() || (s.rules&scm::EntityRules::NoTarget) ||
             !world::visibleInArea(s.area,world::area())) continue;
         float x=s.x-player::g.x,y=s.y-player::g.y,along=x*fx+y*fy;
-        if ((along<0 && x*x+y*y>.35f*.35f) || fabsf(along)>range ||
-            fabsf(x*fy-y*fx)>.9f || !clearPath(s)) continue;
+        if (!combat_rules::floorReach(along,x*fy-y*fx,range) || !clearPath(s)) continue;
         best=i+2;
         range=fabsf(along);
     }
@@ -1901,7 +2097,7 @@ void setHealth(int h,int hp) {
         } else {
             state->health=hp;
             state->motion=(state->motion==FallFace || state->motion==FloorFace) ? FloorFace : FloorHit;
-            if (state->groundTicks>=0) state->groundTicks=60;
+            if (state->groundTicks>=0) state->groundTicks=combat_rules::floorTicks;
             animate(cop ? cop->skin() : p->type,state->motion,cop ? cop->pose : p->player,true);
         }
         return;
@@ -1921,6 +2117,7 @@ void setHealth(int h,int hp) {
         s.health=hp;
         return;
     }
+    if (hp>0 && p.combat.upperOnly && !s.recovering()) { s.health=hp; s.upperHit=12; return; }
     stopPair(p);
     s.health=hp>0 ? hp : 0;
     if (!s.health) s.cash=0;
@@ -1965,6 +2162,57 @@ struct Beat {
     Node *from,*to;
     unsigned retry;
 } beat{};
+// Keep scripted warrants separate from the temporary ambient crime timer.
+static bool chaseSuspect(pc_police::Patrol& unit) {
+    auto& cop=unit.cop;
+    Ped* suspect=nullptr;
+    float best=25;
+    for (auto& p:people) {
+        auto& s=p.state;
+        if (!s.model || !s.health || s.car || s.area!=cop.area || p.combat.detained ||
+            !(p.combat.wanted || (p.crimeTicks && pc_scm::rules().ambientCrime))) continue;
+        const float d=hypotf(s.x-cop.x,s.y-cop.y);
+        if (d<best && fabsf(cop.z-s.z)<3 && visible(cop,s.x,s.y,s.z)) { best=d; suspect=&p; }
+    }
+    if (!suspect) return false;
+    auto& s=suspect->state;
+    if (best>1.4f) {
+        moveTo(cop,s.x,s.y);
+        unit.motion(Run);
+    } else {
+        stopPair(*suspect);
+        cancel(int(suspect-people)+2);
+        suspect->combat.detained=true;
+        suspect->detentionTicks=600;
+        suspect->combat.wanted=false;
+        suspect->crimeTicks=0;
+        cop.speed=s.speed=0;
+        unit.motion(Idle);
+    }
+    return true;
+}
+
+static void ambientAssault() {
+    if (!pc_scm::rules().ambientCrime || ticks<nextAssault || ticks%60 || !pc_scm::controlEnabled()) return;
+    auto freeWalker=[](const Ped& p) {
+        const auto& s=p.state;
+        return s.model && s.health && !s.car && !s.frozen && !s.area && s.motion==Walk &&
+               p.scriptType<0 && !grouped(p) && !p.wave && !p.command && !p.response && !p.combat.detained;
+    };
+    for (auto& a:people) {
+        if (a.gang<0 || !freeWalker(a) || a.state.weapons.selected || a.crimeTicks) continue;
+        for (auto& b:people) {
+            if (b.gang>=0 || !freeWalker(b) || fabsf(a.state.z-b.state.z)>1 ||
+                hypotf(a.state.x-b.state.x,a.state.y-b.state.y)>5 ||
+                !visible(a.state,b.state.x,b.state.y,b.state.z)) continue;
+            attack(int(&a-people)+2,int(&b-people)+2);
+            a.crimeTicks=900;
+            nextAssault=ticks+1200+pick(1200);
+            return;
+        }
+    }
+}
+
 static void patrolStreet() {
     using namespace pc_police;
     auto& rules=pc_scm::rules();
@@ -1986,10 +2234,13 @@ static void patrolStreet() {
             beat={};
             return;
         }
+        if (chaseSuspect(unit)) return;
         auto* n=beat.to;
+        if (!openPath(*n)) { s.speed=0; return; }
         float dx=n->x-s.x,dy=n->y-s.y,d=hypotf(dx,dy);
         if (d<.25f) {
-            beat.to=nextNode(*n,beat.from);
+            if (auto* next=nextNode(*n,beat.from)) beat.to=next;
+            else { s.speed=0; return; }
             beat.from=n;
             return;
         }
@@ -2007,7 +2258,7 @@ static void patrolStreet() {
         beat.retry=ticks+600;
         return;
     }
-    if (ticks<600 || ticks<beat.retry || !ready ||
+    if (!rules.streaming || ticks<600 || ticks<beat.retry || !ready ||
         !rules.randomCops || rules.war.gangsOnly() || !rules.pedDensity ||
         pc_pop::noCops(player::g.x,player::g.y)) return;
     beat.retry=ticks+180;
@@ -2050,7 +2301,7 @@ bool gangOpposition(int gang) {
         if (!s.model) { slot=i; continue; }
         if (p.wave!=(pass==0)) continue;
         const float d=playerDistance2(s.x,s.y);
-        if (p.scriptType>=0 || s.car || s.area || s.frozen || p.entry.car || p.stolenCar || p.riding) continue;
+        if (p.scriptType>=0 || grouped(p) || s.car || s.area || s.frozen || p.entry.car || p.stolenCar || p.riding) continue;
         if (!p.wave && !p.command && !p.response && d>farthest && pc_police::offCamera(s.x,s.y,s.z+1,2)) {
             farthest=d;
             retire=i;
@@ -2088,7 +2339,7 @@ bool gangOpposition(int gang) {
 }
 
 void tick(bool lowEnd) {
-    if (!world::area()) patrolStreet();
+    if (!world::area() && !mp_playing()) { ambientAssault(); patrolStreet(); }
     pc_street::vehicleContacts();
     if (ticks%8==0 && !pc_scm::rules().ignoresPlayer(false) && pc_weapons::aiming())
         pc_street::aimAt(pc_weapons::target());
@@ -2101,7 +2352,23 @@ void tick(bool lowEnd) {
                 p.wave=false;
                 if (p.state.health && (p.enemy==1 || p.command)) cancel(i+2);
             }
+            auto& roster=pc_scm::runtime().groups();
+            if (!p.state.health) roster.detach(i+2);
+            if (p.recruited && roster.entries[0].slot(i+2)<0) p.recruited=false;
             if (!world::visibleInArea(p.state.area,world::area())) continue;
+            if (p.state.upperHit) --p.state.upperHit;
+            if (p.crimeTicks) p.crimeTicks=pc_scm::rules().ambientCrime ? p.crimeTicks-1 : 0;
+            if (p.detentionTicks && (p.combat.wanted || !--p.detentionTicks)) {
+                p.combat.detained=false;
+                p.detentionTicks=0;
+            }
+            if (p.combat.detained && p.state.health) {
+                p.state.speed=0;
+                animate(p.type,Idle,p.player,p.state.motion!=Idle);
+                p.state.motion=Idle;
+                ++count;
+                continue;
+            }
             if (p.state.frozen && p.state.health) {
                 p.state.speed=0;
                 animate(p.type,Idle,p.player,p.state.motion!=Idle);
@@ -2110,7 +2377,7 @@ void tick(bool lowEnd) {
                 continue;
             }
             const float d2=playerDistance2(p.state.x,p.state.y);
-            if (!p.wave && p.scriptType<0 && ((!p.state.health && p.timer>=600) || d2>90*90 || (count>=limit && d2>16*16))) {
+            if (!p.wave && p.scriptType<0 && !grouped(p) && ((!p.state.health && p.timer>=600) || d2>90*90 || (count>=limit && d2>16*16))) {
                 forget(i+2);
                 stopPair(p);
                 p={};
@@ -2124,7 +2391,7 @@ void tick(bool lowEnd) {
     }
     if (world::area()) { ++ticks; return; }
     if (ticks%15==0) meet();
-    if (ticks%12==0 && first>=0 && count<limit) {
+    if (pc_scm::rules().streaming && ticks%12==0 && first>=0 && count<limit) {
         int mate=count+1<limit ? second : -1;
         int gang=gangForSpawn(limit,count,mate);
         if (gang>=0) spawn(first,mate,gang);
@@ -2169,6 +2436,7 @@ extern "C" int pc_peds_step(pc_world_view* view) {
 
 extern "C" void pc_peds_close(pc_world_view* view) {
     using namespace pc_ped;
+    groupKeys=0;
     view->draw_peds=nullptr;
     for (auto& body:bodies) body.mask=0;
     for (auto& p:people) p={};
@@ -2185,6 +2453,7 @@ extern "C" void pc_peds_close(pc_world_view* view) {
     for (auto& mask:memberships) mask=0;
     pc_pop::close();
     serial=0;
+    nextAssault=1200;
     job=loaded=ticks=0;
     seed=7; temperSeed=17; fightSeed=31;
 }
@@ -2204,12 +2473,19 @@ static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
     if (p.command || p.entry.car || p.response<0 || p.duck || p.combat.jetpack ||
         s.recovering() || s.motion==Down || s.motion==Hurt || s.motion==Counter || s.motion==Pulled || s.motion==Rise ||
         pc_scm::mountedCar(h)) return;
-    if (p.gang>=0) {
+    const int task=decisionTask(h,shooter,direct ? 15 : 11);
+    if (task==1200 || task==1502 || task==1700) {
+        attack(h,shooter);
+        if (task==1700) alertGang(h,shooter);
+        return;
+    }
+    if (task>=0 && task!=726 && task!=927 && task!=427 && task!=603) return;
+    if (task<0 && p.gang>=0) {
         if (actorType(shooter)==7+p.gang) return;
         if (direct || attitude(p,actorType(shooter))==scm::Attitudes::Hate) attack(h,shooter);
         return;
     }
-    if (direct && s.weapons.ammo(s.weapons.selected) && p.fightsBack) {
+    if (task<0 && direct && s.weapons.ammo(s.weapons.selected) && p.fightsBack) {
         attack(h,shooter);
         return;
     }

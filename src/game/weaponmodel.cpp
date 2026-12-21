@@ -466,7 +466,7 @@ void spawnExplosion(float x, float y, float z, float radius, float damage, bool 
 	if (d < radius && player::g.health > 0.0f && scm_host::rules().player.allows(scm::EntityRules::Explosion, byPlayer)) {
 		player::takeDamage(damage * 0.55f * (1.0f - d / radius), -1, scm::Blast);
 	}
-	if (byPlayer) player::registerCrime(player::CRIME_DAMAGED_PED);
+	if (byPlayer) player::registerCrime(player::Crime::Explosion,1);
 }
 
 void spawnProjectile(ProjKind kind, const float pos[3], const float vel[3], int type) {

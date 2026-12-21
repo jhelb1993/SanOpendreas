@@ -1,3 +1,4 @@
+#include "game/pursuit.h"
 #include "game/contact_log.h"
 #include "game/dispatch.h"
 #include "game/contact_geometry.h"
@@ -309,6 +310,7 @@ void linkCarriage(int id,int engine,int number) {
 
 void remove(int id) {
 	if (!get(id)) return;
+	player::forgetCrimeVictim(-1-id);
 	for (auto& other:g_cars) if (other.passTarget==id+1) other.passTarget=0;
 	if (response.incident == id+1) response.ready(0);
 	if (workshop().car==id) closeWorkshop();
@@ -377,7 +379,7 @@ void ejectDriver(int id, bool byPlayer) {
 	if (m) {
 		peds::carjackEject(*v, m->info.modelFlags & 4, cop, byPlayer);
 	}
-	if (byPlayer) player::registerCrime(cop ? player::CRIME_DAMAGED_COP : player::CRIME_DAMAGED_PED);
+	if (byPlayer) player::registerCrime(cop ? player::Crime::AssaultCop : player::Crime::Assault,-1-id);
 }
 
 void holdPosition(int id) {
@@ -686,9 +688,8 @@ void setDriver(int id, bool isPlayer, bool scripted) {
 	v->scriptDriver = false;
 	v->status = isPlayer ? STATUS_PLAYER : STATUS_PHYSICS;
 	v->npcDriver = v->policePursuit = false;
-	if (isPlayer && !scripted && v->generatedUnowned && !v->playerOwned &&
-	    !scm_host::rules().ignoresPlayer(true) && peds::copNear(v->pos[0], v->pos[1], 18.f))
-		player::registerCrime(player::CRIME_STOLEN_CAR);
+	if (isPlayer && !scripted && v->generatedUnowned && !v->playerOwned)
+		player::registerCrime(player::Crime::Theft,-1-id);
 	if (isPlayer && g_cars[id].alarmTicks < 0) g_cars[id].alarmTicks = 15 * 60;
 	if (isPlayer) g_cars[id].ambientTrain = false;
 	if (isPlayer) v->playerOwned = true;
@@ -1031,9 +1032,7 @@ void setTyresBurst(int id, uint8_t bits, bool burst) {
 		v->burst &= ~bits;
 		return;
 	}
-	if (v->rules.flags & scm::EntityRules::ProtectTyres) return;
-	if ((v->burst & bits) == bits) return;
-	v->burst |= bits;
+	if (!vehicle_action::puncture(v->burst,bits,v->rules.flags & scm::EntityRules::ProtectTyres)) return;
 	v->asleep = false;
 	g_cars[id].fakePhysics = 0;
 	aeveh::event(v->audio, aeveh::EV_TYRE_BURST, v->pos[0], v->pos[1], v->pos[2]);
@@ -1995,7 +1994,7 @@ static void driveTraffic(Car& c, bool physics) {
 	c.junctionWait=false;
 	Vehicle& v = c.v;
 	if (c.responseTicks && respond(c,physics)) return;
-	if (!pursuing(v)) c.pieceTicks=0;
+	if (!pursuing(v)) c.pieceTicks=c.suspectSlowTicks=0;
 	else {
 		// CSetPiece::Update. Use the scripted approach before handing the
 		// patrol back to pursuit. Keep normal lane braking in the approach.
@@ -2025,40 +2024,44 @@ static void driveTraffic(Car& c, bool physics) {
 		// Police pursuit AI: chase CJ aggressively with siren/lights, deploy foot cop when close
 		const float tx = player::g.x - v.pos[0], ty = player::g.y - v.pos[1];
 		const float dist = sqrtf(tx * tx + ty * ty);
-		if (v.modelId==523 && dist>5.5f) {
-			// HPV1000 aims just ahead of a moving target and eases off in tight turns.
-			const auto* car=get(player::vehicleId());
-			const float lead=car ? fminf(18.f,dist*.8f) : 0.f;
-			const float ax=tx+(car ? car->moveSpeed[0]*lead : 0.f);
-			const float ay=ty+(car ? car->moveSpeed[1]*lead : 0.f);
+		const auto* suspect=get(player::vehicleId());
+		const float speed=suspect ? 50.f*sqrtf(suspect->moveSpeed[0]*suspect->moveSpeed[0]+suspect->moveSpeed[1]*suspect->moveSpeed[1]) : 0;
+		c.suspectSlowTicks=pursuit::confirm(c.suspectSlowTicks,1,suspect!=nullptr,speed);
+		const bool moving=speed>=2;
+		const float pursuitSpd = 0.14f + (float)player::g.wantedLevel * 0.015f;
+		const float lead=moving ? 50.f*pursuit::intercept(dist,pursuitSpd*50.f,speed,v.modelId==523) : 0;
+		const float ax=tx+(suspect ? suspect->moveSpeed[0]*lead : 0.f);
+		const float ay=ty+(suspect ? suspect->moveSpeed[1]*lead : 0.f);
+		if (v.modelId==523 && dist>5.5f && (moving || dist>8.5f)) {
 			const float bend=fabsf(ax*v.right[0]+ay*v.right[1])/dist;
 			c.goalSpeed=clampf(dist*.014f,.065f,.18f)/(1.f+bend);
 			steerTo(c,physics,ax,ay,bend);
 			return;
 		}
-		const float wantH = atan2f(-tx, ty);
+		const float wantH = atan2f(-ax, ay);
 		float angle = wantH - heading(v);
 		while (angle > 3.14159265f) angle -= 6.2831853f;
 		while (angle < -3.14159265f) angle += 6.2831853f;
-		const float pursuitSpd = 0.14f + (float)player::g.wantedLevel * 0.015f;
+		const bool approach=moving || dist>8.5f;
 		c.pad = {};
 		c.pad.steer = trafficSteer(-angle * 1.4f, 1.0f);
-		if (dist > 8.5f) {
+		if (approach) {
 			c.pad.accel = 1.0f;
 		} else {
 			c.pad.brake = 0.8f;
-			if (fabsf(v.speedFwd) < 0.04f && !peds::copNear(v.pos[0], v.pos[1], 10.0f)) {
+			if (pursuit::dismount(v.mods.engineBroken,suspect!=nullptr,suspect && suspect->up[2]<0,
+			        c.suspectSlowTicks,0,dist,v.pos[2]-player::g.z,50.f*fabsf(v.speedFwd)) && !peds::copNear(v.pos[0], v.pos[1], 10.0f)) {
 				const float x = v.pos[0] + v.right[0] * 2.f, y = v.pos[1] + v.right[1] * 2.f;
 				const auto* zone = peddata::zoneAt(x, y);
 				if (!zone || !zone->noCops) peds::deployOfficer(x, y, v.pos[2]);
 			}
 		}
 		if (!physics) {
-			const float sp = dist > 8.5f && !v.mods.engineBroken ? pursuitSpd : 0.0f;
+			const float sp = approach && !v.mods.engineBroken ? pursuitSpd : 0.0f;
 			const float h = heading(v) + trafficSteer(angle, 0.04f);
 			const float sn = sinf(h), cs = cosf(h);
 			v.fwd[0] = -sn; v.fwd[1] = cs; v.right[0] = cs; v.right[1] = sn;
-			v.pos[0] += v.fwd[0] * sp; v.pos[1] += v.fwd[1] * sp;
+			v.pos[0] += v.fwd[0] * sp*(50.f/60.f); v.pos[1] += v.fwd[1] * sp*(50.f/60.f);
 			v.moveSpeed[0] = v.fwd[0] * sp; v.moveSpeed[1] = v.fwd[1] * sp;
 			v.speedFwd = sp;
 			pull(c);
@@ -3634,7 +3637,7 @@ void update() {
 				v.engineOn=v.siren=false;
 				v.handbrake=c.pad.handbrake=true;
 			}
-			if (v.burnTimer > 5000.0f) {
+			if (v.burnTimer >= vehicle_action::FuseSeconds*1000.f) {
 				blowUp(i);
 				continue;
 			}

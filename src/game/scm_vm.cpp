@@ -14,6 +14,9 @@
 #include <string.h>
 
 namespace scm {
+#ifdef SCM_TEST_COVERAGE
+bool observed[0xA4F]{};
+#endif
 
 #include "game/scm_opcodes_table.inc"
 
@@ -4937,6 +4940,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	if (t.faulted) { t.active = false; return 2; }
 	const uint16_t op = raw & 0x7FFFu;
 	t.notFlag = (raw & 0x8000u) != 0;
+#ifdef SCM_TEST_COVERAGE
+	if (op<0xA4F) observed[op]=true;
+#endif
 	m_stats.commandsExecuted++;
 	if (t.debugEnabled && !traced && m_host) {
 		m_host->debugStep(t.name,opIp,raw);
@@ -5392,33 +5398,33 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0058: case 0x005A: case 0x005C: case 0x005E: { // ADD_INT_*_TO_INT_*
 		Param* dst = varPtr(t, 4);
 		collectParams(t, 1);
-		if (dst) dst->i += m_params[0].i;
+		if (dst) dst->u += m_params[0].u;
 		return 0;
 	}
 	case 0x000C: case 0x000E: // SUB_VAL_FROM_INT_VAR / LVAR
 	case 0x0060: case 0x0062: case 0x0064: case 0x0066: { // SUB_INT_*_FROM_INT_*
 		Param* dst = varPtr(t, 4);
 		collectParams(t, 1);
-		if (dst) dst->i -= m_params[0].i;
+		if (dst) dst->u -= m_params[0].u;
 		return 0;
 	}
 	case 0x0010: case 0x0012: // MULT_INT_*_BY_VAL
 	case 0x0068: case 0x006A: case 0x006C: case 0x006E: { // MULT_INT_*_BY_INT_*
 		Param* dst = varPtr(t, 4);
 		collectParams(t, 1);
-		if (dst) dst->i *= m_params[0].i;
+		if (dst) dst->u *= m_params[0].u;
 		return 0;
 	}
 	case 0x0014: case 0x0016: // DIV_INT_*_BY_VAL
 	case 0x0070: case 0x0072: case 0x0074: case 0x0076: { // DIV_INT_*_BY_INT_*
 		Param* dst = varPtr(t, 4);
 		collectParams(t, 1);
-		if (dst && m_params[0].i != 0) dst->i /= m_params[0].i;
+		if (dst && m_params[0].i && !(dst->i == INT32_MIN && m_params[0].i == -1)) dst->i /= m_params[0].i;
 		return 0;
 	}
 	case 0x0094: case 0x0095: { // ABS_VAR_INT / ABS_LVAR_INT
 		Param* dst = varPtr(t, 4);
-		if (dst && dst->i < 0) dst->i = -dst->i;
+		if (dst && dst->i < 0) dst->u = 0u - dst->u;
 		return 0;
 	}
 
@@ -5454,13 +5460,13 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0078: case 0x0079: case 0x007A: case 0x007B: case 0x007C: case 0x007D: { // ADD_TIMED_FLOAT
 		Param* dst = varPtr(t, 4);
 		collectParams(t, 1);
-		if (dst) dst->f += m_params[0].f * (50.0f / 60.0f);
+		if (dst) dst->f += m_params[0].f * m_objectStep;
 		return 0;
 	}
 	case 0x007E: case 0x007F: case 0x0080: case 0x0081: case 0x0082: case 0x0083: { // SUB_TIMED_FLOAT
 		Param* dst = varPtr(t, 4);
 		collectParams(t, 1);
-		if (dst) dst->f -= m_params[0].f * (50.0f / 60.0f);
+		if (dst) dst->f -= m_params[0].f * m_objectStep;
 		return 0;
 	}
 	case 0x0096: case 0x0097: { // ABS_VAR_FLOAT / ABS_LVAR_FLOAT
@@ -5614,8 +5620,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0209: { // GENERATE_RANDOM_INT_IN_RANGE lo hi -> var
 		collectParams(t, 2);
 		const int32_t lo = m_params[0].i, hi = m_params[1].i;
-		const int32_t span = hi - lo;
-		const int32_t val = span > 0 ? lo + (int32_t)(nextRand() % (uint32_t)span) : lo;
+		const uint32_t span = uint32_t(hi) - uint32_t(lo);
+		const int32_t val = hi > lo ? lo + (int32_t)(nextRand() % span) : lo;
 		storeGlobalOrLocalInt(val);
 		return 0;
 	}
@@ -7367,6 +7373,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 #endif
 	case 0x0109: // ADD_SCORE player delta
 		collectParams(t, 2);
+		if (t.faulted) return 2;
 		if (m_host) m_host->addMoney(m_params[1].i);
 		return 0;
 	case 0x010A: // IS_SCORE_GREATER
@@ -7391,14 +7398,17 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x010B: // STORE_SCORE player -> money
 		collectParams(t, 1);
+		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(m_host ? m_host->getMoney() : 0);
 		return 0;
 	case 0x010D: // ALTER_WANTED_LEVEL player level
 		collectParams(t, 2);
+		if (t.faulted) return 2;
 		if (m_host) m_host->setWanted(m_params[1].i, false);
 		return 0;
 	case 0x010E: // ALTER_WANTED_LEVEL_NO_DROP player level
 		collectParams(t, 2);
+		if (t.faulted) return 2;
 		if (m_host) m_host->setWanted(m_params[1].i, true);
 		return 0;
 	case 0x09D4: // CLEAR_WANTED_LEVEL_IN_GARAGE
@@ -7406,6 +7416,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	case 0x0110: // CLEAR_WANTED_LEVEL player
 		collectParams(t, 1);
+		if (t.faulted) return 2;
 		if (m_host) m_host->setWanted(0, false);
 		return 0;
 	case 0x01F0: { // SET_MAX_WANTED_LEVEL
@@ -7512,10 +7523,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x01B2: // GIVE_WEAPON_TO_CHAR char wep ammo
 		collectParams(t, 3);
+		if (t.faulted) return 2;
 		if (m_host) m_host->giveCharWeapon(m_params[0].i, m_params[1].i, m_params[2].i);
 		return 0;
 	case 0x01B9: // SET_CURRENT_CHAR_WEAPON char wep
 		collectParams(t, 2);
+		if (t.faulted) return 2;
 		if (m_host) m_host->setCharWeapon(m_params[0].i, m_params[1].i);
 		return 0;
 	case 0x0491: // HAS_CHAR_GOT_WEAPON
@@ -7540,10 +7553,16 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		updateCompareFlag(t,m_host && m_host->language()==2);
 		return 0;
 	case 0x0485: // IS_PC_VERSION
+#if (defined(__linux__) && !defined(__ANDROID__)) || defined(__OpenBSD__) || defined(_WIN32) || defined(__APPLE__) || defined(__FreeBSD__)
+		updateCompareFlag(t,true);
+		return 0;
+#else
+		[[fallthrough]];
+#endif
 	case 0x0A49: // IS_XBOX_VERSION
 	case 0x059A: // IS_AUSTRALIAN_GAME
 	case 0x0A4D: // IS_JAPANESE_VERSION
-		// The DS build is a separate platform with no regional release flags.
+		// No Xbox or region-specific builds.
 		updateCompareFlag(t,false);
 		return 0;
 	case 0x0867: // IS_PROCEDURAL_INTERIOR_ACTIVE
@@ -7924,8 +7943,9 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x01C8: { // CREATE_CHAR_AS_PASSENGER car pedType modelId seat -> handle
 		collectParams(t, 4);
 		float x = 0, y = 0, z = 0;
-		if (m_host) m_host->getCarPos(m_params[0].i, x, y, z);
-		const int h = m_host ? m_host->createChar(m_params[1].i, m_params[2].i, x + 1.2f, y, z) : 0;
+		if (t.faulted) return 2;
+		const bool valid = m_host && m_host->getCarPos(m_params[0].i, x, y, z);
+		const int h = valid ? m_host->createChar(m_params[1].i, m_params[2].i, x + 1.2f, y, z) : 0;
 		// Creation has no timeout. The vehicle may still be streaming its seat layout.
 		if (h) m_host->warpPassenger(h, m_params[0].i, m_params[3].i);
 		storeGlobalOrLocalInt(h);
@@ -10041,10 +10061,26 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0107: // CREATE_OBJECT model x y z -> handle
 	case 0x029B: { // CREATE_OBJECT_NO_OFFSET model x y z -> handle
 		collectParams(t, 4);
+		if (t.faulted) return 2;
 		const int h = m_host ? m_host->createObject(m_params[0].i, m_params[1].f, m_params[2].f, m_params[3].f) : 0;
 		if (h) {
 			entityRemoved(Parent::Object, h); // A released slot can be reused without DELETE_OBJECT.
 			auto& object = *m_host->objects.get(h);
+			// CRunningScript::CreateObject places the model base at the given
+			// height. CREATE_OBJECT_NO_OFFSET uses the model origin instead.
+			if (op==0x0107) {
+				float bounds[6]{};
+				m_host->objectBounds(object,bounds);
+				auto& pos=object.pos;
+				if (pos[2] <= -100.f) {
+					// The DS ground probe only spans the area near the player.
+					float x, y, z;
+					m_host->getPlayerPos(x, y, z);
+					pos[2] = m_host->getGroundZ(pos[0], pos[1], z + 1.f);
+				}
+				pos[2]-=bounds[2];
+				object.spawn[2]=pos[2];
+			}
 			object.mission = t.isMission;
 			const uint32_t index = 0u - uint32_t(object.model);
 			if (index < sizeof objectMassIndex && m_hdr.numUsedObjects == sizeof objectMassIndex &&
@@ -11720,7 +11756,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	case 0x08AB: // HAS_STREAMED_SCRIPT_LOADED id
 		collectParams(t, 1);
-		updateCompareFlag(t, isStreamedScriptLoaded(m_params[0].i) || !m_imgFile);
+		updateCompareFlag(t, isStreamedScriptLoaded(m_params[0].i));
 		return 0;
 	case 0x074F: // IS_CHAR_RESPONDING_TO_EVENT
 	case 0x080E: { // GET_CHAR_HIGHEST_PRIORITY_EVENT
@@ -12153,7 +12189,6 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x016A: // DO_FADE ms dir
 		collectParams(t, 2);
-		if (t.faulted) return 2;
 		if (t.faulted) return 2;
 		if (tripBusy() || m_trip.phase==TripSkip::Revealing) m_trip={};
 		m_fade.begin(m_params[0].i>0 && m_params[1].i!=2 ? (uint32_t)m_params[0].i : 0,

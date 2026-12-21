@@ -1,3 +1,4 @@
+#include "game/combat_rules.h"
 #include "platform/pc/audio.h"
 #include "platform/pc/street.h"
 #include "src/multiplayer/hit.h"
@@ -34,30 +35,29 @@
 namespace pc_weapons {
 namespace {
 // CWeaponInfo standard skill. Times are 60 Hz steps, totals include the magazine.
-struct Gun {
-    int type,capacity,damage,range,interval,load;
+struct Gun : combat_rules::Stats {
     const char *label,*model,*block,*fire,*reload;
 };
 constexpr Gun guns[]={
-    {22,17,25,35,18,70,"PISTOL","colt45","colt45.ifp","colt45_fire","colt45_reload"},
-    {23,17,40,35,24,70,"SILENCED","silenced","silenced.ifp","Silence_fire","Silence_reload"},
-    {24,7,140,35,48,78,"DEAGLE","desert_eagle","python.ifp","python_fire","python_reload"},
-    {25,1,10,40,14,54,"SHOTGUN","chromegun","shotgun.ifp","shotgun_fire",nullptr},
-    {26,2,10,35,18,84,"SAWNOFF","sawnoff","colt45.ifp","colt45_fire","sawnoff_reload"},
-    {27,7,15,40,20,88,"SPAS-12","shotgspa","buddy.ifp","buddy_fire","buddy_reload"},
-    {28,50,20,35,6,76,"UZI","micro_uzi","colt45.ifp","colt45_fire","colt45_reload"},
-    {29,30,25,45,6,76,"MP5","mp5lng","uzi.ifp","UZI_fire","UZI_reload"},
-    {32,50,20,35,8,76,"TEC-9","tec9","colt45.ifp","colt45_fire","colt45_reload"},
-    {30,30,30,70,7,90,"AK-47","ak47","rifle.ifp","RIFLE_fire","RIFLE_load"},
-    {31,50,30,90,6,90,"M4","m4","rifle.ifp","RIFLE_fire","RIFLE_load"},
-    {33,1,75,100,22,50,"RIFLE","cuntgun","sniper.ifp","WEAPON_sniper",nullptr},
-    {34,1,125,100,22,65,"SNIPER","sniper","sniper.ifp","WEAPON_sniper",nullptr},
-    {38,500,140,75,2,90,"MINIGUN","minigun","flame.ifp","FLAME_fire",nullptr},
-    {35,1,75,55,30,54,"RPG","rocketla","rocket.ifp","RocketFire",nullptr},
-    {36,1,75,55,30,54,"HEATSEEKER","heatseek","rocket.ifp","RocketFire",nullptr},
-    {37,500,25,6,6,60,"FLAMETHROWER","flame","flame.ifp","FLAME_fire",nullptr},
-    {39,1,75,30,36,25,"SATCHEL","satchel","grenade.ifp","WEAPON_throw",nullptr},
-    {40,1,0,1,30,20,"DETONATOR","bomb",nullptr,nullptr,nullptr}
+    {combat_rules::stats(22),"PISTOL","colt45","colt45.ifp","colt45_fire","colt45_reload"},
+    {combat_rules::stats(23),"SILENCED","silenced","silenced.ifp","Silence_fire","Silence_reload"},
+    {combat_rules::stats(24),"DEAGLE","desert_eagle","python.ifp","python_fire","python_reload"},
+    {combat_rules::stats(25),"SHOTGUN","chromegun","shotgun.ifp","shotgun_fire",nullptr},
+    {combat_rules::stats(26),"SAWNOFF","sawnoff","colt45.ifp","colt45_fire","sawnoff_reload"},
+    {combat_rules::stats(27),"SPAS-12","shotgspa","buddy.ifp","buddy_fire","buddy_reload"},
+    {combat_rules::stats(28),"UZI","micro_uzi","colt45.ifp","colt45_fire","colt45_reload"},
+    {combat_rules::stats(29),"MP5","mp5lng","uzi.ifp","UZI_fire","UZI_reload"},
+    {combat_rules::stats(32),"TEC-9","tec9","colt45.ifp","colt45_fire","colt45_reload"},
+    {combat_rules::stats(30),"AK-47","ak47","rifle.ifp","RIFLE_fire","RIFLE_load"},
+    {combat_rules::stats(31),"M4","m4","rifle.ifp","RIFLE_fire","RIFLE_load"},
+    {combat_rules::stats(33),"RIFLE","cuntgun","sniper.ifp","WEAPON_sniper",nullptr},
+    {combat_rules::stats(34),"SNIPER","sniper","sniper.ifp","WEAPON_sniper",nullptr},
+    {combat_rules::stats(38),"MINIGUN","minigun","flame.ifp","FLAME_fire",nullptr},
+    {combat_rules::stats(35),"RPG","rocketla","rocket.ifp","RocketFire",nullptr},
+    {combat_rules::stats(36),"HEATSEEKER","heatseek","rocket.ifp","RocketFire",nullptr},
+    {combat_rules::stats(37),"FLAMETHROWER","flame","flame.ifp","FLAME_fire",nullptr},
+    {combat_rules::stats(39),"SATCHEL","satchel","grenade.ifp","WEAPON_throw",nullptr},
+    {combat_rules::stats(40),"DETONATOR","bomb",nullptr,nullptr,nullptr}
 };
 constexpr int Count=sizeof guns/sizeof *guns;
 // CTaskSimpleHoldEntity uses the hand bone, independent of the weapon slot.
@@ -223,7 +223,7 @@ void reload() {
     int i=selected();
     if (i<0 || loading || active.rounds[i]>=clipSize(i) ||
         active.rounds[i]>=active.inv.ammo(guns[i].type)) return;
-    duration=loading=guns[i].load/(pc_scm::rules().playerCombat.fastReload ? 2 : 1);
+    duration=loading=combat_rules::reloadTicks(guns[i],pc_scm::rules().playerCombat.fastReload);
     auto& p=player::g;
     if (audio::enabled()) aeweapon::reload(guns[i].type,false,p.x,p.y,p.z+1);
 }
@@ -391,8 +391,7 @@ bool criticalHit(int h,int weapon,unsigned part,bool manual) {
     return (seed>>29)==0;
 }
 void puncture(pc_car::Car& car,unsigned mask) {
-    if ((car.rules&scm::EntityRules::ProtectTyres) || !(mask&~car.burst)) return;
-    car.burst|=mask;
+    if (!vehicle_action::puncture(car.burst,mask,car.rules&scm::EntityRules::ProtectTyres)) return;
     pc_audio::event(car,aeveh::EV_TYRE_BURST);
 }
 void fire(const Gun& g,float yaw,float pitch) {
@@ -435,7 +434,7 @@ void fire(const Gun& g,float yaw,float pitch) {
     // CWeapon::FireInstantHit pellet counts. Trace before applying damage
     // so a kill never lets the rest of the blast pass through the victim.
     unsigned parts[15]{};
-    int hits[15]={},n=g.type==27 ? 4 : (g.type==25 || g.type==26) ? 15 : 1;
+    int hits[15]={},n=combat_rules::pellets(g.type);
     for (int k=0;k<n;k++) {
         float angle=k*2.4f,r=.05f*sqrtf(float(k)/n);
         float y=yaw+r*cosf(angle),p=pitch+r*sinf(angle),depth=0;
@@ -445,13 +444,14 @@ void fire(const Gun& g,float yaw,float pitch) {
         markVehicle(hits[k],parts[k],muzzle,y,p,depth,true);
     }
     for (int k=0;k<n;k++) {
-        int h=hits[k],damage=g.damage;
+        int h=hits[k],count=1;
         if (!h) continue;
         bool critical=criticalHit(h,g.type,parts[k],freeAim);
         for (int j=k+1;j<n;j++) if (hits[j]==h && (h>0 || parts[j]==parts[k])) {
-            hits[j]=0; damage+=g.damage;
+            hits[j]=0; ++count;
             critical|=criticalHit(h,g.type,parts[j],freeAim);
         }
+        const int damage=combat_rules::damage(g,count);
         if (h>0) pc_ped::scriptHit(h,damage,pc_ped::actorType(h)>=7,g.type,1,false,critical);
         else {
             auto& car=pc_car::cars[-h-1];
@@ -922,7 +922,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     }
     int i=selected();
     if (i<0) {
-        if (!mp_playing() && input.aim && !input.free_aim) meleeTarget=pc_ped::target(-yaw,5.f);
+        if (input.aim && combat_rules::assisted(mp_playing(),input.free_aim)) meleeTarget=pc_ped::target(-yaw,5.f);
         return;
     }
     auto& g=guns[i];
@@ -933,7 +933,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     if (sprinting || rolling()) hold=0;
     sight=input.aim && !sprinting && !rolling();
     // Online aim is manual on every input device, including drive-bys.
-    freeAim=mp_playing() || input.free_aim;
+    freeAim=!combat_rules::assisted(mp_playing(),input.free_aim);
     // Without a lock (e.g. an aircraft), use the same centre ray as
     // the mouse so the displaced drive-by camera cannot bias the shot.
     if (sight && !freeAim) freeAim=!lock(yaw,pitch,g.range);
@@ -945,7 +945,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     raise=advanceAim(raise,1.f/60,aiming(),false);
     if (loading) {
         if (!--loading) {
-            active.rounds[i]=clipSize(i);
+            active.rounds[i]=combat_rules::magazine(active.inv.ammo(g.type),clipSize(i));
             sync();
             if (audio::enabled()) aeweapon::reload(g.type,true,p.x,p.y,p.z+1);
         }
@@ -953,7 +953,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     }
     if (cooldown || !active.inv.ammo(g.type)) return;
     if (!active.rounds[i]) { reload(); return; }
-    if (rolling() || sprinting || !input.attack || (vehicleAim && !input.aim) || !pc_scm::rules().controls.fire) return;
+    if (!combat_rules::trigger(input.attack,rolling(),sprinting,vehicleAim,input.aim,pc_scm::rules().controls.fire)) return;
     cooldown=g.interval;
     fireAge=0;
     fireDuration=vehicleAim ? HoldTicks : shotTicks(g.type,localTier(i),player::isCrouching());

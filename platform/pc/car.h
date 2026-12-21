@@ -1,4 +1,6 @@
 #pragma once
+#include "game/vehicle_handling.h"
+#include "game/vehicle_interaction.h"
 #include "game/entity_limits.h"
 #include <math.h>
 #include "game/scm_rules.h"
@@ -17,7 +19,7 @@ constexpr bool emergencyVehicle(unsigned model) {
 }
 constexpr int Greenwood=492;
 constexpr int Capacity=entity_limits::Vehicles,ModelCount=4;
-enum class Stage { Free, Approach, Open, Pull, Enter, Shut, Shuffle, Leave, Close, JumpOut };
+using Stage=vehicle_action::Stage;
 enum Damage : unsigned {
     Front=1,Rear=2,Hood=4,Trunk=8,Glass=16,LeftFront=32,LeftRear=64,RightFront=128,RightRear=256,
     WingLF=512,WingRF=1024,WingLR=2048,WingRR=4096
@@ -34,6 +36,8 @@ struct Car {
     } scars;
     bool exists,occupied,traffic;
     bool heavy,noCollision;
+    uint8_t scriptBlock;
+    uint16_t blockGeneration;
     scm::CarAccess access{};
     scm::CarLights lightControl{};
     bool siren{},alarm{},remoteDriver{},hornHeld{},brakeLights{};
@@ -43,7 +47,7 @@ struct Car {
     bool alarmHorn() const { return alarm && health && alarmTime>=.375f; }
     bool signal() const;
     bool headlights() const;
-    float collisionScale() const { return heavy ? .5f : 1.f; }
+    float collisionScale() const { return heavy ? .5f : scm::EntityRules{rules}.collisionScale(); }
     // Permanent inward displacement in centimetres, indexed by Damage bit.
     uint8_t dents[13]{};
     uint8_t& dent(unsigned bit) { return dents[__builtin_ctz(bit)]; }
@@ -125,7 +129,7 @@ struct Car {
     uint16_t rules;
     float x,y,z,heading,speed,steer,spin,pitch,roll;
 };
-struct Gear { float down,up,accel; };
+using Gear=handling::Gear;
 int skidSurface(uint8_t surface);
 float tyreGrip(uint8_t surface,float wet,unsigned flags=0);
 bool sandSurface(uint8_t surface);
@@ -178,6 +182,7 @@ VehicleTextureStats vehicleTextureStats();
 bool loadRoads(original_world& world);
 void clearRoads();
 void trafficStep(bool lowEnd);
+bool recoverOnRoad(int slot,int nodes);
 bool contact(const Car& candidate,Car& moving);
 void repair(Car& car);
 void setDoor(Car& car,int index,float ratio);

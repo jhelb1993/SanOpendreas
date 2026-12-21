@@ -5,6 +5,8 @@
 // Ambient CTaskSimpleArrestPed. Scripted arrests have their own SCM rules.
 namespace arrest {
 
+constexpr bool stationary(bool driving,float speed) { return speed<(driving ? .35f : .5f); }
+
 // Vehicle velocity is stored in metres per 1/50 s simulation step.
 inline bool stopped(const float velocity[3]) {
 	constexpr float limit = 0.35f / 50.f;

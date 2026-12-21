@@ -6,6 +6,7 @@
 // becomes `kTurn` = m / turnMass on a per-mass impulse). Floats only at the
 // edges: spawn, publish() for the rest of the game, damage bookkeeping.
 #include "game/contact_log.h"
+#include "game/vehicle_handling.h"
 #include <stddef.h>
 #include <initializer_list>
 #include <math.h>
@@ -177,19 +178,19 @@ static void initGears(Car& c) {
 		const q diff = g.maxVel - c.gears[i - 1].maxVel;
 		if (i >= n) g.up = maxV;
 		else {
-			c.gears[i + 1].down = mul(F(0.42), diff) + c.gears[i - 1].maxVel;
-			g.up = mul(F(0.6667), diff) + c.gears[i - 1].maxVel;
+			c.gears[i + 1].down = mul(F(handling::Down), diff) + c.gears[i - 1].maxVel;
+			g.up = mul(F(handling::Up), diff) + c.gears[i - 1].maxVel;
 		}
 	}
 	c.gears[0].maxVel = c.k.maxRev;
-	c.gears[0].up = -F(0.01);
+	c.gears[0].up = -F(handling::ReverseGate);
 	c.gears[0].down = c.k.maxRev;
-	c.gears[1].down = -F(0.01);
+	c.gears[1].down = -F(handling::ReverseGate);
 
 	// The multiplier is constant for each gear. Keep both Q24 rounding
 	// steps here so the hot path only needs gas and the inertia filter.
 	c.maxChange = maxV / (3 * n);
-	const int factor = c.k.hflags & 1 ? 5 : c.k.hflags & 2 ? 4 : 3;
+	const int factor = handling::gearFactor(c.k.hflags);
 	for (int i = 0; i <= n; ++i) {
 		q mult = ONE;
 		if (n > 1 && i == 0) mult = F(4.5);
@@ -197,7 +198,7 @@ static void initGears(Car& c) {
 			const q gn = ONE - (i - 1) * ONE / (n - 1);
 			mult += mul(gn, gn) * factor;
 		}
-		c.gears[i].acceleration = mul(mul(mult, c.k.engineAccel), F(.4));
+		c.gears[i].acceleration = mul(mul(mult, c.k.engineAccel), F(handling::DriveScale));
 	}
 }
 

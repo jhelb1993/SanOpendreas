@@ -56,8 +56,14 @@ template<class T> inline bool groundElapsed(T& ticks, int dt) {
 
 // Reduced CEventDamage decision for ordinary pedestrians. Keep the response
 // to a combo stable while the same attacker is still the target.
+constexpr int temperament(int temper,int fear) {
+    const int chance=50+temper-fear;
+    return chance<0 ? 0 : chance>100 ? 100 : chance;
+}
+constexpr bool fightsBack(int chance,unsigned roll) { return int(roll%100)<chance; }
+
 constexpr int fightChance(int temper, int fear, bool hurt, bool cornered) {
-	const int chance = 50 + temper - fear - (hurt ? 30 : 0) + (cornered ? 20 : 0);
+	const int chance = temperament(temper,fear) - (hurt ? 30 : 0) + (cornered ? 20 : 0);
 	return chance < 5 ? 5 : chance > 95 ? 95 : chance;
 }
 

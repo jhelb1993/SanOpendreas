@@ -1,3 +1,4 @@
+#include "platform/pc/group_commands.h"
 #include "platform/pc/pad_state.h"
 #include "src/multiplayer/codepage.h"
 #include "runtime.h"
@@ -191,8 +192,8 @@ void closeGame() {
 }
 
 void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) {
-    const auto held = controls.held;
-    const auto pressed = held & ~previous;
+    auto held = controls.held;
+    auto pressed = held & ~previous;
     previous = held;
     if (stage < Ready) {
         loading();
@@ -286,7 +287,15 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
     }
     if (pressed & SA_INPUT_PAUSE)
         paused = !paused;
-    if (!freeCamera && !pc_vehicle_state().occupied_handle) {
+    const bool panel=!freeCamera && !paused && pc_script_panel();
+    const bool orders=!panel && !paused && !freeCamera && (held & SA_INPUT_AIM) &&
+                      !pc_vehicle_state().occupied_handle && !mp_playing() && !mp_connecting();
+    pc_group_input(orders && (held & SA_INPUT_NOSE_DOWN),orders && (held & SA_INPUT_NOSE_UP),view.yaw);
+    if (orders) {
+        held &= ~(SA_INPUT_NOSE_UP|SA_INPUT_NOSE_DOWN);
+        pressed &= ~(SA_INPUT_NOSE_UP|SA_INPUT_NOSE_DOWN);
+    }
+    if (!panel && !freeCamera && !pc_vehicle_state().occupied_handle) {
         if (paused) {
             if (pressed & SA_INPUT_PRIMARY) pc_weapon_toggle();
         } else {
@@ -328,7 +337,14 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         render(camera, fps);
         return;
     }
-    if (!paused) {
+    if (panel) {
+        pc_actions idle{};
+        float x=int(!!(held&SA_INPUT_WALK))-int(!!(held&SA_INPUT_HORN));
+        float y=int(!!(held&SA_INPUT_NOSE_UP))-int(!!(held&SA_INPUT_NOSE_DOWN));
+        pc_sample_pad(held&SA_INPUT_SECONDARY ? SA_INPUT_PRIMARY : held&SA_INPUT_PRIMARY ? SA_INPUT_SECONDARY : 0,
+                      0,x ? x : controls.strafe,y ? y : -controls.forward,0,0);
+        pc_play_move(&view,&idle,0,0,0,dt);
+    } else if (!paused) {
         unsigned buttons = held;
         if (pc_vehicle_state().occupied_handle) {
             if (held & SA_INPUT_SECONDARY)

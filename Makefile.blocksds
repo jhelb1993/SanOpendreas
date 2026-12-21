@@ -32,7 +32,8 @@ ifeq ($(CUTSKIPTEST),1)
 FLAGS += -DSANOPENDREAS_CUTSKIPTEST
 endif
 rwildcard = $(foreach d,$(wildcard $(1:=/*)),$(call rwildcard,$d,$2) $(filter $(subst *,%,$2),$d))
-SOURCES := $(call rwildcard,src,*.cpp) $(call rwildcard,platform/nds,*.cpp)
+# BlocksDS has no socket backend for the desktop multiplayer client.
+SOURCES := $(filter-out src/multiplayer/%, $(call rwildcard,src,*.cpp)) $(call rwildcard,platform/nds,*.cpp)
 OBJECTS := $(patsubst %.cpp,$(OUT)/%.o,$(SOURCES))
 OBJECTS += $(patsubst %.S,$(OUT)/%.o,$(wildcard platform/nds/backend/*.S))
 NITRO_FILES := $(if $(filter rom,$(STORAGE)),$(call rwildcard,nitrofs,*))

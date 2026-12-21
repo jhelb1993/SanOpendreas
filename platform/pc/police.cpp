@@ -100,6 +100,7 @@ static void airSupport(bool pursue) {
         if (!c) {
             if (f.handle) { f={}; f.cooldown=60*15; }
             if (!required) { f.age=0; continue; }
+            if (!pc_scm::rules().streaming) continue;
             if (f.cooldown) { --f.cooldown; continue; }
             if (++f.age<int(veh::Dispatch::Air)+i*360 || !available(Heli)) continue;
             f.age-=60;
@@ -229,17 +230,21 @@ void draw(const unsigned char light[3]) {
 
 void release() {
     auto& p=player::g;
-    const auto* station=scm::k_police;
-    for (const auto& s:scm::k_police)
-        if (s.distance2(p.x,p.y)<station->distance2(p.x,p.y)) station=&s;
+    scm::RestartPoint destination{};
+    auto& restarts=pc_scm::runtime().restarts();
+    if (!restarts.choose(true,p.x,p.y,p.heading,3,destination)) {
+        destination=scm::k_police[0];
+        for (const auto& s:scm::k_police)
+            if (s.distance2(p.x,p.y)<destination.distance2(p.x,p.y)) destination=s;
+    }
     auto& c=pc_car::current();
     if (c.occupied) { c.occupied=false; c.speed=c.lateral=c.yawRate=c.power=0; }
     standDown();
-    p.heading=station->heading;
+    p.heading=destination.heading;
     if (pc_scm::runtime().restarts().arrestPenalties) pc_weapons::reset(false);
     p.health=p.maxHealth;
     col::resetScene();
-    pc_walk_resume(station->x,station->y,station->z);
+    pc_walk_resume(destination.x,destination.y,destination.z);
 }
 
 void tick() {
@@ -300,7 +305,7 @@ void tick() {
     }
     if (retry && --retry) return;
     const auto limit=limits[p.wantedLevel>6 ? 6 : p.wantedLevel];
-    if (world::area() || active>=limit.officers || delay.ground<veh::Dispatch::Police || pc_pop::noCops(p.x,p.y)) return;
+    if (!pc_scm::rules().streaming || world::area() || active>=limit.officers || !delay.patrol(0) || pc_pop::noCops(p.x,p.y)) return;
     // Keep dismounted cruisers in the local budget. An officer getting
     // out shouldn't immediately summon another vehicle to the same street.
     for (int i=0;i<pc_car::Capacity;i++) {
@@ -349,7 +354,9 @@ void Patrol::advance() {
     if (unit) {
         auto& c=cars[unit-1];
         cop.x=c.x; cop.y=c.y; cop.z=c.z;
-        if (!c.exists || (distance()>145 && (distance()>200 || offCamera(c.x,c.y,c.z,5)))) {
+        const float range=distance();
+        if (!c.exists || pursuit::retire({145,200},range,passenger ? 0 : stuck,
+                (range>145 || (stuck>480 && range>30)) && offCamera(c.x,c.y,c.z,5))) {
             dismiss();
             return;
         }
@@ -364,13 +371,9 @@ void Patrol::advance() {
         else stuck=0;
         // CCarAI::UpdateCarAI. A momentary brake tap must not empty a cruiser.
         const auto& target=current();
-        const bool slow=target.occupied && magnitude(target)<(c.mission==RamClose ? 2.5f : 2.f);
-        constexpr int confirmStop=12; // 200 ms, counted during approach
-        slowTicks=slow ? (slowTicks<confirmStop ? slowTicks+1 : confirmStop) : 0;
-        if (stuck>60*8 && distance()>30 && offCamera(c.x,c.y,c.z,5)) { dismiss(); return; }
-        const bool stop=!c.health || !target.occupied || target.upZ()<0 || slowTicks>=confirmStop;
-        if (stop && (distance()<=10 || (stuck>=24 && distance()<25)) &&
-            fabsf(c.z-p.z)<3 && magnitude(c)<2 && !wait) {
+        slowTicks=pursuit::confirm(slowTicks,1,target.occupied,magnitude(target),c.mission==RamClose);
+        if (!wait && pursuit::dismount(!c.health,target.occupied,target.upZ()<0,
+                                       slowTicks,stuck,range,c.z-p.z,magnitude(c))) {
             dismount(actor(),unit);
             wait=15;
         }
@@ -383,7 +386,24 @@ void Patrol::advance() {
         return;
     }
     if (distance()>65) { dismiss(); return; }
-    if (!chasing) return;
+    if (!chasing) { approachTicks=0; return; }
+    // CSetPiece::Update gives a foot officer an initial approach target.
+    if (approachTicks>0 && distance()>3) {
+        --approachTicks;
+        const float dx=approachX-cop.x,dy=approachY-cop.y,d=hypotf(dx,dy);
+        if (d>.5f) {
+            float x=cop.x+dx/d*.075f,y=cop.y+dy/d*.075f,z=cop.z;
+            separate(x,y,z);
+            col::pushSphere(x,y,z+.8f,col::PED_RADIUS);
+            if (floorAt(x,y,z)) {
+                cop.x=x; cop.y=y; cop.z=z;
+                cop.heading=atan2f(-dx,dy); cop.speed=4.5f;
+                motion(pc_ped::Run);
+                return;
+            }
+        }
+    }
+    approachTicks=0;
     const auto& car=current();
     float x=p.x,y=p.y,z=p.z;
     bool driving=car.occupied;
@@ -398,7 +418,7 @@ void Patrol::advance() {
     cop.heading=atan2f(-dx,dy);
     // CTaskSimpleArrestPed. A moving target can break the hold.
     if (!pc_vehicle_busy() && !player::isSwimming() &&
-        (driving ? magnitude(car)<.35f : p.speed<.5f) &&
+        arrest::stationary(driving,driving ? magnitude(car) : p.speed) &&
         hold.inReach(driving,dx,dy,z-cop.z) && clear(x,y,z)) {
         cop.speed=0;
         motion(pc_ped::Idle);

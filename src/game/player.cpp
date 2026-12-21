@@ -1,3 +1,4 @@
+#include "game/combat_rules.h"
 #include "game/police_stations.h"
 #include "game/hospitals.h"
 #include "game/contact_log.h"
@@ -5,6 +6,7 @@
 #include "game/sfx.h"
 #include "game/player.h"
 #include "game/arrest.h"
+#include "game/weather.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -75,6 +77,10 @@ struct WepDef {
 	const char* icon;
 };
 
+static constexpr WepDef gun(int type,int slot,bool automatic,const char* txd,const char* icon) {
+	return {type,slot,combat_rules::stats(type).capacity,false,automatic,txd,icon};
+}
+
 static const WepDef k_weps[] = {
 	{ WEAPON_UNARMED,         0,   1, true,  false, nullptr,            nullptr },
 	{ WEAPON_BRASSKNUCKLE,    0,   1, true,  false, "brassknuckle.txd", "brassknuckleicon" },
@@ -95,25 +101,25 @@ static const WepDef k_weps[] = {
 	{ WEAPON_GRENADE,         8,   1, false, false, "grenade.txd",      "grenadeicon" },
 	{ WEAPON_TEARGAS,         8,   1, false, false, "teargas.txd",      "teargasicon" },
 	{ WEAPON_MOLOTOV,         8,   1, false, false, "molotov.txd",      "molotovicon" },
-	{ WEAPON_PISTOL,          2,  17, false, false, "colt45.txd",       "colt45icon" },
-	{ WEAPON_PISTOL_SILENCED, 2,  17, false, false, "silenced.txd",     "silencedicon" },
-	{ WEAPON_DESERT_EAGLE,    2,   7, false, false, "desert_eagle.txd", "desert_eagleicon" },
-	{ WEAPON_SHOTGUN,         3,   1, false, false, "chromegun.txd",    "chromegunicon" },
-	{ WEAPON_SAWNOFF,         3,   2, false, false, "sawnoff.txd",      "sawnofficon" },
-	{ WEAPON_SPAS12,          3,   7, false, false, "shotgspa.txd",     "shotgspaicon" },
-	{ WEAPON_MICRO_UZI,       4,  50, false, true,  "micro_uzi.txd",    "micro_uziicon" },
-	{ WEAPON_MP5,             4,  30, false, true,  "mp5lng.txd",       "mp5lngicon" },
-	{ WEAPON_AK47,            5,  30, false, true,  "ak47.txd",         "ak47icon" },
-	{ WEAPON_M4,              5,  50, false, true,  "m4.txd",           "m4icon" },
-	{ WEAPON_TEC9,            4,  50, false, true,  "tec9.txd",         "tec9icon" },
-	{ WEAPON_COUNTRYRIFLE,    6,   1, false, false, "cuntgun.txd",      "cuntgunicon" },
-	{ WEAPON_SNIPERRIFLE,     6,   1, false, false, "sniper.txd",       "snipericon" },
-	{ WEAPON_RLAUNCHER,       7,   1, false, false, "rocketla.txd",     "rocketlaicon" },
-	{ WEAPON_RLAUNCHER_HS,    7,   1, false, false, "rocketla.txd",     "rocketlaicon" },
-	{ WEAPON_FLAMETHROWER,    7, 500, false, true,  "flame.txd",        "flameicon" },
-	{ WEAPON_MINIGUN,         7, 500, false, true,  "minigun.txd",      "minigunicon" },
-	{ WEAPON_SATCHEL,         8,   1, false, false, "satchel.txd",      "satchelicon" },
-	{ WEAPON_DETONATOR,      12,   1, false, false, "bomb.txd",         "bombicon" },
+	gun(WEAPON_PISTOL, 2, false, "colt45.txd",       "colt45icon"),
+	gun(WEAPON_PISTOL_SILENCED, 2, false, "silenced.txd",     "silencedicon"),
+	gun(WEAPON_DESERT_EAGLE, 2, false, "desert_eagle.txd", "desert_eagleicon"),
+	gun(WEAPON_SHOTGUN, 3, false, "chromegun.txd",    "chromegunicon"),
+	gun(WEAPON_SAWNOFF, 3, false, "sawnoff.txd",      "sawnofficon"),
+	gun(WEAPON_SPAS12, 3, false, "shotgspa.txd",     "shotgspaicon"),
+	gun(WEAPON_MICRO_UZI, 4, true, "micro_uzi.txd",    "micro_uziicon"),
+	gun(WEAPON_MP5, 4, true, "mp5lng.txd",       "mp5lngicon"),
+	gun(WEAPON_AK47, 5, true, "ak47.txd",         "ak47icon"),
+	gun(WEAPON_M4, 5, true, "m4.txd",           "m4icon"),
+	gun(WEAPON_TEC9, 4, true, "tec9.txd",         "tec9icon"),
+	gun(WEAPON_COUNTRYRIFLE, 6, false, "cuntgun.txd",      "cuntgunicon"),
+	gun(WEAPON_SNIPERRIFLE, 6, false, "sniper.txd",       "snipericon"),
+	gun(WEAPON_RLAUNCHER, 7, false, "rocketla.txd",     "rocketlaicon"),
+	gun(WEAPON_RLAUNCHER_HS, 7, false, "rocketla.txd",     "rocketlaicon"),
+	gun(WEAPON_FLAMETHROWER, 7, true, "flame.txd",        "flameicon"),
+	gun(WEAPON_MINIGUN, 7, true, "minigun.txd",      "minigunicon"),
+	gun(WEAPON_SATCHEL, 8, false, "satchel.txd",      "satchelicon"),
+	gun(WEAPON_DETONATOR, 12, false, "bomb.txd",         "bombicon"),
 	{ WEAPON_SPRAYCAN,        9, 500, false, true,  "spraycan.txd",     "spraycanicon" },
 	{ WEAPON_EXTINGUISHER,    9, 500, false, true,  "fire_ex.txd",      "fire_exicon" },
 	{ WEAPON_CAMERA,          9,  36, false, false, "camera.txd",       "cameraicon" },
@@ -198,8 +204,6 @@ static constexpr uint32_t MAX_STEPS = 4;    // simulation catch-up cap per frame
 //  - gravity GAME_GRAVITY 0.008/step^2; peds keep a little air drag
 //  - JUMP_land only when landing at move blend > 1.5 with the stick held,
 //    FALL_land otherwise; x2 speed when landing a held sprint
-static constexpr float JUMP_UP_SPEED = 8.5f / 70.0f * 50.0f;     // 6.07 u/s
-static constexpr float JUMP_GRAVITY = 0.008f * 50.0f * 50.0f;    // 20 u/s^2
 static constexpr float JUMP_H_STAND = 0.10f * 50.0f;             // 5 u/s
 static constexpr float JUMP_H_RUN = 0.17f * 50.0f;               // 8.5 u/s
 static constexpr float JUMP_H_SPRINT = 0.22f * 50.0f;            // 11 u/s
@@ -366,7 +370,7 @@ void setAmmo(int type,int amount) {
 	auto& s=s_slots[d->slot];
 	s.total=scm::Inventory::amount(0,amount);
 	if (s.clip>s.total || (!s.clip && (s_slot!=d->slot || !s_reload)))
-		s.clip=s.total<s.clipSize ? s.total : s.clipSize;
+		s.clip=combat_rules::magazine(s.total,s.clipSize);
 	if (s_slot==d->slot) {
 		if (!s.total) s_reload=0;
 		syncWeapon();
@@ -392,12 +396,12 @@ static void storeWeapon(const WepDef* d, int ammo) {
 	Slot& s = s_slots[d->slot];
 	if (s.type == type && !d->melee) {
 		s.total=scm::Inventory::amount(s.total,ammo);
-		if (!s.clip) s.clip=s.total<s.clipSize ? s.total : s.clipSize;
+		if (!s.clip) s.clip=combat_rules::magazine(s.total,s.clipSize);
 	} else {
 		s.type = type;
 		s.total = d->melee ? 1 : ammo;
 		s.clipSize = d->clip > 0 ? d->clip : 1;
-		s.clip = d->melee ? 1 : (ammo < s.clipSize ? ammo : s.clipSize);
+		s.clip = d->melee ? 1 : combat_rules::magazine(ammo,s.clipSize);
 		s.melee = d->melee;
 		s.automatic = d->automatic;
 		s.txd = d->txd;
@@ -679,7 +683,7 @@ static void nextWeapon() { cycleWeapon(1); }
 static void refillClip() {
 	Slot& s = s_slots[s_slot];
 	if (s.melee || s.clipSize <= 0) return;
-	int n = s.total < s.clipSize ? s.total : s.clipSize;
+	int n = combat_rules::magazine(s.total,s.clipSize);
 	s.clip = n;
 }
 
@@ -693,7 +697,8 @@ static bool fireOne() {
 	s.clip--;
 	s.total--;
 	if (s.clip == 0 && s.total > 0) {
-		s_reload = 54; // ~0.9s, then the clip fills
+		const auto gun=combat_rules::stats(s.type);
+		s_reload = gun.load ? combat_rules::reloadTicks(gun,scm_host::rules().playerCombat.fastReload) : 54;
 		const aeped::Pos p = pedPos();
 		aeweapon::reload(s.type, false, p.x, p.y, p.z);
 	}
@@ -853,7 +858,7 @@ static void poseOne(const char* name, bool loop, bool extract, bool restart) {
 
 static void advanceFireTimers() {
 	if (s_reload > 0) {
-		s_reload-=scm_host::rules().playerCombat.fastReload ? 4 : 1;
+		--s_reload;
 		if (s_reload<=0) {
 			s_reload=0;
 			refillClip();
@@ -946,7 +951,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 			return;
 		}
 		// CTaskSimpleJump::Launch
-		s_jumpVZ = JUMP_UP_SPEED;
+		s_jumpVZ = pedmove::JumpSpeed;
 		s_jumpVX = -sinf(g.heading) * s_jumpH;
 		s_jumpVY = cosf(g.heading) * s_jumpH;
 		s_action = ACT_GLIDE;
@@ -980,8 +985,8 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		g.x += s_jumpVX * DT;
 		g.y += s_jumpVY * DT;
 		const float zPrev = g.z;
-		g.z += s_jumpVZ * DT;
-		s_jumpVZ -= JUMP_GRAVITY * DT;
+		g.z += (s_jumpVZ - (s_scriptLaunch ? 0.f : .5f * pedmove::Gravity * DT)) * DT;
+		s_jumpVZ -= pedmove::Gravity * DT;
 		s_jumpVX *= JUMP_AIR_DRAG;
 		s_jumpVY *= JUMP_AIR_DRAG;
 		// the feet crossed a floor on the way down (probe from where they were)
@@ -996,9 +1001,9 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 			// CTaskComplexInAirAndLand: a running landing with the stick held
 			// rolls on with JUMP_land (its root motion is the follow-through);
 			// anything else plants with FALL_land, a long fall collapses
-			const bool runLand = s_move.moveBlend > 1.5f && moveHeld;
+			const bool runLand = pedmove::runningLanding(s_move.moveBlend,moveHeld);
 			s_landClip = vz < COLLAPSE_VZ ? "FALL_collapse" : runLand ? "JUMP_land" : "FALL_land";
-			s_landSpeed = runLand && sprintHeld && vz >= COLLAPSE_VZ ? 2 : 1;
+			s_landSpeed = pedmove::landingRate(runLand && vz>=COLLAPSE_VZ,sprintHeld);
 			s_action = ACT_LAND;
 			s_saidFall = false;
 			// AE_PED_COLLAPSE_AFTER_FALL / AE_PED_LAND_ON_FEET_AFTER_FALL
@@ -1031,9 +1036,7 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 		const pedmove::Cycle c = pedmove::dominantCycle(s_move);
 		const char* cyc = c == pedmove::CYCLE_SPRINT ? mo.sprint : c == pedmove::CYCLE_RUN ? mo.run : mo.walk;
 		float ph = pedmove::cycleWeight(s_move, c) > 0.3f ? cj::clipPhase(cyc) : -1.0f;
-		ph = ph < 0.0f ? 0.0f : ph + 0.367f;
-		if (ph > 1.0f) ph -= 1.0f;
-		s_launchClip = ph >= 0.5f ? "JUMP_launch_R" : "JUMP_launch";
+		s_launchClip = pedmove::launchRight(ph) ? "JUMP_launch_R" : "JUMP_launch";
 		const float wSprint = pedmove::cycleWeight(s_move, pedmove::CYCLE_SPRINT);
 		const float wRun = pedmove::cycleWeight(s_move, pedmove::CYCLE_RUN);
 		if (wSprint > 0.0f) s_jumpH = JUMP_H_RUN + (JUMP_H_SPRINT - JUMP_H_RUN) * wSprint;
@@ -1057,20 +1060,23 @@ static void updateAction(bool jumpDown, bool attackDown, bool aiming, bool melee
 // CPed::PlayFootSteps: a step when the leading walk / run / sprint cycle
 // passes 1/15 of its length (one foot) and 1/2 + 1/15 (the other), once the
 // cycles carry more than half the blend. Volume / pitch by the move state.
-static void playFootSteps() {
+static void playFootSteps(const char* duckClip) {
 	const float w = pedmove::cycleWeight(s_move, pedmove::CYCLE_WALK) + pedmove::cycleWeight(s_move, pedmove::CYCLE_RUN) +
 	                pedmove::cycleWeight(s_move, pedmove::CYCLE_SPRINT);
 	const cj::Motion mo = cj::motion();
-	const pedmove::Cycle c = pedmove::dominantCycle(s_move);
-	const char* cyc = c == pedmove::CYCLE_SPRINT ? mo.sprint : c == pedmove::CYCLE_RUN ? mo.run : mo.walk;
-	const float ph = w > 0.5f ? cj::clipPhase(cyc) : -1.0f;
+	const pedmove::Cycle c = duckClip ? pedmove::CYCLE_WALK : pedmove::dominantCycle(s_move);
+	const char* cyc = duckClip ? duckClip : c == pedmove::CYCLE_SPRINT ? mo.sprint : c == pedmove::CYCLE_RUN ? mo.run : mo.walk;
+	const float ph = duckClip || w > 0.5f ? cj::clipPhase(cyc) : -1.0f;
+	static const char* previousDuck;
+	if (duckClip!=previousDuck) s_footPhase=-1.f;
+	previousDuck=duckClip;
+	const int duration=duckClip ? cj::clipDuration(duckClip) : 0;
 	const float prev = s_footPhase;
 	s_footPhase = ph;
-	if (ph < 0.0f || prev < 0.0f) return;
-	auto crossed = [&](float t) { return prev <= ph ? prev < t && ph >= t : prev < t || ph >= t; };
+	const unsigned contacts=pedmove::contacts(prev,ph,1.f,duration>0 ? pedmove::DuckStepDelay*60/duration : 0.f);
 	const float vol = c == pedmove::CYCLE_SPRINT ? 0.0f : c == pedmove::CYCLE_RUN ? -6.0f : -12.0f;
 	const float speed = c == pedmove::CYCLE_SPRINT ? 1.2f : c == pedmove::CYCLE_RUN ? 1.1f : 0.9f;
-	const bool left=crossed(1.0f / 15.0f), right=crossed(0.5f + 1.0f / 15.0f);
+	const bool left=contacts&1, right=contacts&2;
 	if (left || right) peds::hearFootstep(c==pedmove::CYCLE_WALK ? 3.f : c==pedmove::CYCLE_RUN ? 7.f : 10.f);
 	if (left) aeped::footstep(true, vol, speed, s_surface, pedPos());
 	if (right) aeped::footstep(false, vol, speed, s_surface, pedPos());
@@ -1352,7 +1358,9 @@ static void updateMove(const input::State& in) {
 	if (g.sprint > 100.0f) g.sprint = 100.0f;
 
 	// Aiming + Jump: combat roll left/right or toggle crouch!
-	if (controls.duck && !scm_host::rules().playerCombat.noDuck && g.aiming && !inAction && pd.jumpJustDown) {
+	const bool canDuck=!scm_host::rules().playerCombat.noDuck;
+	const bool toggleDuck=controls.duck && canDuck && g.aiming && !inAction && pd.jumpJustDown;
+	if (toggleDuck) {
 		if (pd.walkLR != 0) {
 			clearAimLock();
 			s_action = ACT_ROLL;
@@ -1362,8 +1370,8 @@ static void updateMove(const input::State& in) {
 			poseOne(pd.walkLR > 0 ? "Crouch_Roll_R" : "Crouch_Roll_L", false, false, true);
 			return;
 		}
-		s_crouching = !s_crouching;
 	}
+	s_crouching=pedmove::crouch(s_crouching,toggleDuck,canDuck,wantSprint,false);
 
 	// Keep the unarmed target through CTaskSimpleFight, including chained punches.
 	const int previousPed = fistAim ? s_lock.ped : -1;
@@ -1390,8 +1398,10 @@ static void updateMove(const input::State& in) {
 
 	if (controls.fire && !melee && !inAction && wep.type != WEAPON_CAMERA) {
 		const bool trigger = wep.automatic ? pd.attack : pd.attackJustDown;
-		const int gap = wep.type == WEAPON_FLAMETHROWER || wep.type == WEAPON_SPRAYCAN || wep.type == WEAPON_EXTINGUISHER ? 3
-		              : wep.type == WEAPON_GRENADE || wep.type == WEAPON_MOLOTOV || wep.type == WEAPON_RLAUNCHER || wep.type == WEAPON_RLAUNCHER_HS ? 32
+		const auto stats=combat_rules::stats(wep.type);
+		const int gap = stats.interval ? stats.interval
+		              : wep.type == WEAPON_SPRAYCAN || wep.type == WEAPON_EXTINGUISHER ? 3
+		              : wep.type == WEAPON_GRENADE || wep.type == WEAPON_MOLOTOV ? 32
 		              : wep.automatic ? 5 : 16;
 		if (trigger && !s_fireCd && wep.type==WEAPON_DETONATOR) {
 			scm_host::vm().useDetonator();
@@ -1437,7 +1447,7 @@ static void updateMove(const input::State& in) {
 				static const float k_sp[4][2] = { { 0.0f, 0.0f }, { 0.045f, 0.02f }, { -0.045f, 0.015f }, { 0.0f, -0.035f } };
 				for (int pi = 0; pi < pellets; pi++) {
 					float ddx = dir[0] + cs * k_sp[pi][0], ddy = dir[1] + sn * k_sp[pi][0], ddz = dir[2] + k_sp[pi][1];
-					const float range = wep.type == WEAPON_SNIPERRIFLE ? 95.0f : 45.0f;
+					const float range = stats.range ? float(stats.range) : 45.f;
 					float b[3] = { a[0] + ddx * range, a[1] + ddy * range, a[2] + ddz * range };
 					col::Hit h;
 					bool hitWall = false;
@@ -1501,9 +1511,11 @@ static void updateMove(const input::State& in) {
 
 	// Free fire uses the aim clips without enabling lock-on or changing camera controls.
 	const bool gunPose = g.aiming || (s_firePoseTicks && !melee);
+	const char* duckClip=nullptr;
 	if (s_crouching) {
 		pedmove::suspend(s_move);
 		const char* pose = hasMoveInput ? (pd.walkUD < 0 ? "GunCrouchBwd" : "GunCrouchFwd") : "WEAPON_crouch";
+		if (hasMoveInput) duckClip=pose;
 		poseOne(pose, true, hasMoveInput, false);
 	} else if (!gunPose) {
 		pedmove::setRealMoveAnim(s_move, cj::motion(), sprinting, s_spent, DT, k_cjPose);
@@ -1544,7 +1556,7 @@ static void updateMove(const input::State& in) {
 	}
 
 	cj::advance(1);
-	if (!gunPose) playFootSteps();
+	if (duckClip || !gunPose) playFootSteps(duckClip);
 	else s_footPhase = -1.0f;
 	float mx, my;
 	cj::rootDelta(mx, my);
@@ -2494,26 +2506,21 @@ void meleeHitBy(float fx, float fy, int move, float damage, int attacker, int ca
 	poseOne(s_hitClip, false, false, true);
 }
 
-static int starsForChaos(uint32_t chaos) {
-	static const uint32_t k_stars[6] = { 50, 180, 550, 1200, 2400, 4600 };
-	int w = 0;
-	while (w < 6 && chaos >= k_stars[w]) w++;
-	return w;
-}
+static wanted_rules::Queue<60> s_reports;
+static uint32_t s_crimeTicks;
 
 int suspendedStars() {
-	const int stars=s_paroleTicks ? starsForChaos(s_paroleChaos) : 0;
+	const int stars=s_paroleTicks ? wanted_rules::stars(s_paroleChaos) : 0;
 	return stars>scm_host::rules().maxWanted ? scm_host::rules().maxWanted : stars;
 }
 
 // CWanted::UpdateWantedLevel
 static void updateWanted() {
 	// Cap chaos too, so raising the limit cannot resurrect blocked stars.
-	static const uint32_t limit[] = {0, 179, 549, 1199, 2399, 4599, 4600};
-	const uint32_t maximum = limit[scm_host::rules().maxWanted];
+	const uint32_t maximum = wanted_rules::limit(scm_host::rules().maxWanted);
 	if (s_chaos > maximum) s_chaos = maximum;
 	if (s_paroleChaos > maximum) s_paroleChaos = maximum;
-	g.wantedLevel = starsForChaos(s_chaos);
+	g.wantedLevel = wanted_rules::stars(s_chaos);
 }
 
 // CWanted::Suspend: a new offence during parole restores the previous chaos.
@@ -2525,23 +2532,33 @@ void suspendWanted() {
 	updateWanted();
 }
 
-void registerCrime(Crime c) {
-	static const uint8_t k_mult[] = { 5, 45, 35, 100, 18, 25, 2, 70 };   // ReportCrimeNow, m_Multiplier 1
-	const int points = (int)(k_mult[c] * scm_host::rules().wanted + 0.5f);
-	if (points <= 0) return;
+static void applyCrime(const wanted_rules::Report& event) {
+	const auto& rules=scm_host::rules();
+	if (!rules.maxWanted || rules.wanted<=0 || rules.war.local.phase==scm::GangWar::Fighting) return;
+	s_chaos=wanted_rules::score(s_chaos,event.type,rules.wanted,event.reduced,rules.maxWanted);
 	if (s_paroleTicks) {
-		s_chaos = s_paroleChaos;
-		s_paroleTicks = 0;
+		if (s_chaos<s_paroleChaos) s_chaos=s_paroleChaos;
+		s_paroleTicks=0;
 	}
-	s_chaos += points;
+	updateWanted();
+}
+
+void forgetCrimeVictim(int victim) { s_reports.forget(victim); }
+
+void registerCrime(Crime crime,int victim,bool reduced) {
+	const auto& rules=scm_host::rules();
+	if (!rules.maxWanted || rules.wanted<=0 || rules.ignoresPlayer(true) ||
+	    rules.war.local.phase==scm::GangWar::Fighting || g.health<=0) return;
+	const bool seen=peds::copNear(g.x,g.y,wanted_rules::radius(crime));
+	s_reports.add(s_crimeTicks,crime,victim,reduced,seen,applyCrime);
+	s_chaos=wanted_rules::detect(s_chaos,crime,seen,rules.maxWanted);
 	updateWanted();
 }
 
 void setWantedLevel(int level) {
-	s_paroleTicks = 0;
-	static const uint32_t k_chaos[7] = { 0, 70, 200, 570, 1220, 2420, 4620 };
-	const int cap = scm_host::rules().maxWanted;
-	s_chaos = k_chaos[level < 0 ? 0 : level > cap ? cap : level];
+	s_reports={};
+	s_paroleTicks=s_wantedMs=0;
+	s_chaos=wanted_rules::preset(level,scm_host::rules().maxWanted);
 	updateWanted();
 }
 
@@ -2623,6 +2640,7 @@ void init() {
 	g.breath = g.maxBreath;              // on land the breath bar stays hidden
 	g.money = 0;
 	g.wantedLevel = 0;
+	s_reports={};
 	s_chaos = s_wantedMs = s_paroleTicks = 0;
 	g.fat = 0.0f;
 	g.muscle = 0.0f;
@@ -2797,14 +2815,23 @@ void update(bool control) {
 	}
 	if (g.health>0 && g.wantedLevel<4 && g.wantedLevel<scm_host::rules().maxWanted && !world::area() &&
 	    scm_host::rules().militaryZone(g.x,g.y,g.z)) setWantedLevel(4);
-	// CWanted::Update: a chaos point goes every second nobody from the police is near
+	// CWanted::Update
 	if (s_chaos && (s_wantedMs += dv) >= 60) {
-		s_wantedMs = 0;
+		const unsigned seconds=s_wantedMs/60;
+		s_wantedMs%=60;
 		if (scm_host::rules().ignoresPlayer(true) || !peds::copNear(g.x, g.y, 18.0f)) {
-			s_chaos--;
+			const bool remote=world::area() || weather::g.region==weather::REGION_DEFAULT ||
+			                  weather::g.region==weather::REGION_DESERT;
+			const auto* v=driving() ? veh::get(s_car) : nullptr;
+			const bool exposed=v && (v->cls==veh::CLS_HELI || v->cls==veh::CLS_PLANE ||
+			                         scm::TrafficRules::policeModel(v->modelId));
+			s_chaos=wanted_rules::decay(s_chaos,seconds,remote,exposed);
 			updateWanted();
 		}
 	}
+
+	s_crimeTicks+=dv;
+	s_reports.update(s_crimeTicks,applyCrime);
 
 	if (!frozen && g.health > 0 && !scm_host::rules().playerCombat.jetpack) {
 		const auto* bike = s_carTask == CT_DRIVE && s_pedalBike ? veh::get(s_car) : nullptr;

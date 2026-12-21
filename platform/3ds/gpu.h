@@ -10,7 +10,7 @@ bool initEntities();
 void closeEntities();
 void resetEntities(const C3D_Mtx &, const C3D_Mtx &, int);
 void shutdown();
-void begin(const vita::Camera &camera, const pc_environment *env, bool fixed=false);
+void begin(const vita::Camera &camera, const pc_environment *env, float scriptedHeight=0,float roll=0);
 void sky(const vita::Camera &camera, const pc_environment &env);
 void endFog();
 bool upload(C3D_Tex &texture, unsigned w, unsigned h, const unsigned char *pixels);

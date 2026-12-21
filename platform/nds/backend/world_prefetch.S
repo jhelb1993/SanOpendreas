@@ -35,13 +35,13 @@ end worldFutureD2
 
 // Preserve the 40 m turn-around margin, shrinking it behind a moving car.
 begin worldRetain, itcm.text
-    add     ip, r3, #640
-    mul     ip, ip, ip
+    add     r3, r3, #640
+    mul     ip, r3, r3
     cmp     r2, ip
     movge   r0, #0
     bxge    lr
-    add     ip, r3, #384
-    mul     ip, ip, ip
+    sub     r3, r3, #256
+    mul     ip, r3, r3
     cmp     r2, ip
     movlt   r0, #1
     bxlt    lr

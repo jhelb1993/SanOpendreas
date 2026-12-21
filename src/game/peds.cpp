@@ -1,3 +1,4 @@
+#include "game/combat_rules.h"
 #include "game/contact_log.h"
 #include "game/peds.h"
 #include "game/arrest.h"
@@ -288,18 +289,14 @@ static float weaponDamage(int type) {
 	case player::WEAPON_CHAINSAW: return 60.0f;
 	case player::WEAPON_DILDO1: case player::WEAPON_DILDO2: case player::WEAPON_VIBE1: case player::WEAPON_VIBE2:
 	case player::WEAPON_FLOWERS: return 4.0f;
-	case player::WEAPON_PISTOL: return 25.0f;
-	case player::WEAPON_PISTOL_SILENCED: return 40.0f;
-	case player::WEAPON_DESERT_EAGLE: return 70.0f;
-	case player::WEAPON_SHOTGUN: case player::WEAPON_SAWNOFF: return 45.0f;
-	case player::WEAPON_SPAS12: return 40.0f;
-	case player::WEAPON_MICRO_UZI: case player::WEAPON_TEC9: return 20.0f;
-	case player::WEAPON_MP5: return 25.0f;
-	case player::WEAPON_AK47: case player::WEAPON_M4: return 30.0f;
-	case player::WEAPON_COUNTRYRIFLE: return 75.0f;
-	case player::WEAPON_SNIPERRIFLE: return 125.0f;
-	case player::WEAPON_MINIGUN: return 140.0f;
-	default: return type <= player::WEAPON_CANE ? 20.0f : 25.0f;
+	default:
+		if ((type>=22 && type<=34) || type==38) {
+			// ARM9 traces at most four rays. Preserve the full blast at point blank.
+			const auto gun=combat_rules::stats(type);
+			const int pellets=combat_rules::pellets(type);
+			return float(combat_rules::damage(gun,pellets))/(pellets>4 ? 4 : pellets);
+		}
+		return type <= player::WEAPON_CANE ? 20.0f : 25.0f;
 	}
 }
 
@@ -1004,10 +1001,9 @@ static bool damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 	const aeped::Pos vp = voicePos(p);
 	if (kind == DMG_BULLET) aeped::bulletHitPed(vp);
 	else if (kind == DMG_MELEE || kind == DMG_CAR) aeped::pedHit(vp);
-	if (attacker == TARGET_PLAYER && kind < DMG_CAR) {
-		const bool blade = weapon == player::WEAPON_KNIFE || weapon == player::WEAPON_KATANA;
-		player::registerCrime(isCop(p) ? (blade ? player::CRIME_STAB_COP : player::CRIME_DAMAGED_COP)
-		                               : (blade ? player::CRIME_STAB_PED : player::CRIME_DAMAGED_PED));
+	if (attacker==TARGET_PLAYER && dmg>0 && (kind<=DMG_CAR || kind==DMG_FIRE)) {
+		const int cause=kind==DMG_FIRE ? int(player::WEAPON_FLAMETHROWER) : weapon;
+		player::registerCrime(wanted_rules::damage(isCop(p),cause,kind==DMG_CAR),2+indexOf(p),p.gang!=0xff);
 	}
 	p.vx = vx;
 	p.vy = vy;
@@ -1037,7 +1033,6 @@ static bool damage(Ped& p, float dmg, float fx, float fy, DamageKind kind, int w
 		p.deathFrame = s_frame;
 		p.target = TARGET_NONE;
 		setTask(p, TASK_FALL);
-		if (attacker == TARGET_PLAYER && kind == DMG_CAR) player::registerCrime(player::CRIME_KILL_PED_WITH_CAR);
 		float ax = fx, ay = fy;
 		attackerPos(attacker, ax, ay);
 		alarmOthers(p, attacker, ax, ay, true);
@@ -2088,7 +2083,7 @@ static void scan(Ped& p, int i) {
 	if (!ignoresPlayer(p) && aimedAt(p) && calm(p)) {
 		if (respondToEvent(p, 31, TARGET_PLAYER, g.x, g.y)) return;
 		if (isCop(p)) {
-			player::registerCrime(player::CRIME_AIM_GUN);
+			player::registerCrime(player::Crime::Aim,2+indexOf(p));
 			startAttack(p, TARGET_PLAYER);
 		} else if (hatesPlayer(p)) {
 			// CEventGunAimedAt (seen) -> the group: kill or flee, even odds
@@ -2418,6 +2413,7 @@ static void footsteps(Ped& p) {
 // CPopulation: add / remove
 // ----------------------------------------------------------------------------
 static void removePed(Ped& p) {
+	player::forgetCrimeVictim(2+indexOf(p));
 	if (s_encounter.involves(p)) s_encounter.stop();
 	const int i = indexOf(p);
 	veh::cancelMedicalCall(i);

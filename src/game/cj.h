@@ -69,6 +69,7 @@ float clipPhase(const char* name);
 bool clipEnded(const char* name);
 // Play head of a playing clip in 1/60 s ticks, -1 when not in the pose.
 int clipTime(const char* name);
+int clipDuration(const char* name);
 
 // Advances every playing clip by dt60 ticks (1/60 s) and accumulates the
 // extracted root motion, weighted by each clip's blend.

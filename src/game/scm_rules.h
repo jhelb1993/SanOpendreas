@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include "game/scm_traffic.h"
+#include "game/vehicle_interaction.h"
 #include "game/scm_inventory.h"
 
 namespace scm {
@@ -601,7 +602,7 @@ struct WorldRules {
 	}
 
 	bool carBurning(const EntityRules& car, float health, bool byPlayer=false) const {
-		return health < 250.f && allowsCar(car, EntityRules::Fire, byPlayer);
+		return health < vehicle_action::FireThreshold && allowsCar(car, EntityRules::Fire, byPlayer);
 	}
 	bool allowsCar(const EntityRules& car, uint16_t kind, bool byPlayer = false) const {
 		return carsCanBeDamaged && car.allows(kind, byPlayer);
