@@ -40,7 +40,15 @@ def archive(src, dest, wanted, dependency=Path(__file__)):
 def stage_cameras(root, dest):
     src = root / 'anim/cuts.img'
     if src.is_file():
-        archive(src, dest / 'anim/cuts.img', lambda key: key.endswith(('.cut', '.dat')))
+        archive(src, dest / 'anim/cuts.img', lambda key: key.endswith(('.cut', '.dat')) or key in ('prolog1.ifp', 'prolog3.ifp', 'intro1a.ifp', 'intro1b.ifp'))
+    models = root / 'models/cutscene.img'
+    if models.is_file():
+        archive(models, dest / 'models/cutscene.img', {
+            name + ext for name in ('cssuitcase', 'csstew', 'cstaxi92', 'csbogman', 'cs9mm',
+                                    'cscopcarla92', 'csgizmo', 'cshandcuff', 'cshernandez',
+                                    'csmoneystck', 'cspulaski', 'cstenpenny', 'csbat', 'csframe',
+                                    'csmomchair', 'cssmoke', 'csflower', 'cskendl', 'csryder', 'cssweet') for ext in ('.dff', '.txd')
+        })
 
 
 if __name__ == '__main__':

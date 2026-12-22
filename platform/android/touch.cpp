@@ -1,4 +1,6 @@
 #include "touch.h"
+#include "platform/pc/checkpoints.h"
+#include "platform/pc/frontend.h"
 #include "engine/input_bits.h"
 #include "platform/pc/gameplay.h"
 #include "platform/pc/multiplayer.h"
@@ -41,6 +43,16 @@ void touch_reset() {
 void touch_event(const SDL_TouchFingerEvent* e,int width,int height,int* mx,int* my) {
     if (!height || !width) return;
     const float w=540.f*width/height,x=w*e->x,y=540*e->y;
+    if (checkpoints::active()) {
+        touch_reset();
+        if (e->type!=SDL_FINGERDOWN) return;
+        if (fabsf(x-w/2)>250 || y<94 || y>=406) checkpoints::input(FRONT_BACK);
+        else {
+            checkpoints::touch(1+unsigned((y-94)/39));
+            checkpoints::input(FRONT_OK);
+        }
+        return;
+    }
     for (auto& f:fingers) if (f.active && f.id==e->fingerId) {
         if (e->type==SDL_FINGERUP) f.active=false;
         else if (f.control==Look || f.control==Fire || f.control==Aim) {
@@ -56,7 +68,11 @@ void touch_event(const SDL_TouchFingerEvent* e,int width,int height,int* mx,int*
         for (int i=0;i<int(sizeof buttons/sizeof *buttons);++i) {
             const auto& b=buttons[i];
             if (fabsf(w-x-b.right)>47 || fabsf(y-b.y)>42) continue;
-            if (i==Chat && !mp_playing()) continue;
+            if (i==Chat && !mp_playing()) {
+                if (!pc_weapon_yolo()) pc_request_save();
+                touch_reset();
+                return;
+            }
             f.control=i;
             taps|=b.bit;
             if (i==Next) pc_weapon_cycle(1);
@@ -67,11 +83,15 @@ void touch_event(const SDL_TouchFingerEvent* e,int width,int height,int* mx,int*
         return;
     }
 }
-unsigned touch_buttons(int driving) {
+unsigned touch_buttons(int driving,float* steeringX) {
     unsigned bits=taps;
     taps=0;
     for (const auto& f:fingers) if (f.active) {
         if (f.control==Stick) {
+            if (driving) {
+                const float x=f.x-stickX;
+                *steeringX=copysignf(fminf(1.f,fmaxf(0.f,(fabsf(x)-25.f)/(54.f-25.f))),x);
+            }
             if (f.x<stickX-25) bits|=SA_INPUT_LEFT;
             if (f.x>stickX+25) bits|=SA_INPUT_RIGHT;
             if (f.y<stickY-25) bits|=SA_INPUT_UP;
@@ -85,6 +105,7 @@ unsigned touch_buttons(int driving) {
     return bits;
 }
 void touch_draw(int width,int height,int driving) {
+    if (checkpoints::active()) return;
     if (!width || !height) return;
     float w=540.f*width/height;
     glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT|GL_TEXTURE_BIT|GL_TRANSFORM_BIT);
@@ -107,12 +128,12 @@ void touch_draw(int width,int height,int driving) {
     }
     box(stickX+dx,stickY+dy,46,46,true);
     for (int i=0;i<int(sizeof buttons/sizeof *buttons);++i) {
-        if (i==Chat && !mp_playing()) continue;
+        if (i==Chat && !mp_playing() && (pc_weapon_yolo() || driving)) continue;
         const auto& b=buttons[i];
         bool down=false;
         for (const auto& f:fingers) if (f.active && f.control==i) down=true;
         box(w-b.right,b.y,88,66,down);
-        const char* label=driving ? b.car : b.label;
+        const char* label=i==Chat && !mp_playing() ? "SAVE" : driving ? b.car : b.label;
         pc_menu_text(label,w-b.right-pc_text_width(label,13,~0u)/2,b.y-9,13,0xffffff);
     }
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glPopAttrib();

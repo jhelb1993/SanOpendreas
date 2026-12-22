@@ -221,17 +221,19 @@ archives are optional for mapped speech contexts. The handheld staging
 scripts omit these large speech archives. Use left and right to choose
 a conversation response.
 
-Prepare the optional 16 kHz music packs and beat markers before staging
+Prepare the optional cutscene audio, 16 kHz music packs and beat markers before staging
 the handheld data.
 
 ```sh
 make -j4 -f tools/portable/Makefile build/asset_build
 build/asset_build --source game --output build/mission-audio --section audio_streams
 streams=build/mission-audio/audio/streams
-cp "$streams/ambience.dsst" "$streams/aa.dsst" "$streams/beats.dsst" "$streams"/*.dbet game/audio/streams/
+cp "$streams/ambience.dsst" "$streams/aa.dsst" "$streams/beats.dsst" "$streams/cutscene.dsst" "$streams"/*.dbet game/audio/streams/
 ```
 
-The same files from an existing 16 kHz `nitrofs/audio/streams/` also work.
+The same files from an existing `nitrofs/audio/streams/` also work.
+The 11.025 kHz cutscene pack provides the dialogue and phone ring as part
+of the original mix. Missing tracks leave the scene silent.
 AA supplies the mission success tunes. BEATS uses markers 175 through 184.
 The external MP3 stream has a separate playback channel.
 
@@ -429,13 +431,64 @@ from both a fall outside the map and the open sea boundary. Its optional second 
 
 Enter or Space skips the current logo or title and confirms a choice.
 Use Up/Down, W/S or the mouse wheel to navigate. Escape goes back or
-highlights Quit Game. Start Game offers Story Mode (regular free roam)
-and YOLO Mode (armed free roam). The campaign is still pending.
+highlights Quit Game. Start Game offers Story Mode and YOLO Mode (armed free roam).
+A new Story game starts the original 1.0 MAIN script and its introductory
+mission. This is experimental. Later missions and campaign resume are
+still in development. If MAIN cannot be opened the host logs a warning
+and falls back to free roam. YOLO, multiplayer and Load Game skip MAIN.
+
+Run the Linux startup check with
+`PC_TEST_DRIVE=1 PC_TEST_MAIN=1 build/linux/pc_walk_test game /tmp/story-test`.
+It selects Story Mode and captures the airport and police scenes in INTRO.
+Add `PC_TEST_INTRO_BMX=1` to skip the scripted drive, check the bicycle
+height in Jefferson, walk to the bicycle and test mounting through
+the normal interaction input.
+Use `PC_TEST_INTRO_RIDE=1` instead to play the entire drive. The test
+checks the rollout, scripted walk and handover position before mounting.
+Add `PC_TEST_BIG_SMOKE=1` to either run to enter the Johnson House marker
+and check the ride, cemetery and next bicycle prompt. The test skips the
+middle of the trip to Ganton, walks into the marker and advances dialogue
+by decoded sample duration. The BMX variant skips both INTRO1 cutscenes.
+Add `PC_TEST_ESCAPE=1` to follow the mission riders through the return to
+Grove Street and check the mission completion flag. The test positions
+the player's bicycle automatically, disables its collisions and restores
+player health during the ride. It skips speech to accelerate the simulation.
+Use `PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_BIKE=1` separately to
+test rider impacts, wheelies and stoppies.
+Set `PC_TEST_MISSION_STREAMS=1` with audio enabled to check both track
+selections and the voice and ringtone windows. The prologue reads camera
+and animation data from `anim/cuts.img` and models from `models/cutscene.img`.
+Refresh existing handheld data packs after updating the client.
+
 The logo plays from `movies/Logo.mpg` with its embedded audio. The
 title and menu use `models/txd/LOADSCS.txd` and `models/fronten2.txd`.
 Missing art or video is skipped. Without the HUD font, normal play
 starts automatically. Set `PC_TEST_FRONTEND=1` on the Linux walk test
 to exercise the boot sequence and both start choices.
+
+### Offline checkpoints
+
+Choose **Load Game** in the main menu for the autosave and eight manual
+slots. Save on foot in Story Mode. Press F5 on a keyboard, left shoulder
+and Start on a controller, L and Start on Vita or 3DS, or Save on Android.
+Select an occupied slot twice to replace it. Back cancels the confirmation.
+Autosave waits until you are on foot without a wanted level, after five
+minutes of play or an increase in the mission counter. YOLO and multiplayer
+do not write checkpoints.
+
+On Linux the default directory is `$XDG_DATA_HOME/sanopendreas`, normally
+`~/.local/share/sanopendreas`. Other SDL targets use SDL's preference
+directory. Vita uses `ux0:data/sanopendreas`, 3DS uses
+`sdmc:/3ds/sanopendreas`, and Switch uses `sdmc:/switch/sanopendreas`.
+The files are `sanopendreas_missions.dat` and `sanopendreas_slot1.dat`
+through `sanopendreas_slot8.dat`.
+
+Checkpoints restore free roam. They preserve stats, gear, outfit keys,
+stored garage vehicles, collectible flags and completed stunt jumps.
+Active missions, vehicles in traffic and running script threads are not
+restored. The PC character renderer does not display every saved outfit.
+Older DS builds support GMIS through v13. Extended v14 saves require
+the updated reader.
 
 ### Gameplay status
 
@@ -491,8 +544,8 @@ to take the car back. Use `PC_TEST_RULES=1 PC_TEST_JACK=1` with the driving
 test to check scripted driver protection and passenger retention.
 Distant drivers use simple silhouettes. The full player
 state machine, diving, automatic doorway transitions,
-vehicle recovery, zone-specific population, original campaign scripts, missions,
-in-game script menus, mission markers, subtitles, streamed music, dialogue and saves remain pending. The window title uses the
+vehicle recovery, zone-specific population, full campaign progression,
+mission markers, subtitles, streamed music and dialogue still need work. The window title uses the
 shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
 
 ### Multiplayer

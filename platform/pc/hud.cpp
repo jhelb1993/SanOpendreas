@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "platform/pc/script_hud.h"
 #include "platform/pc/preview.h"
 #include "platform/pc/script_world.h"
@@ -9,6 +10,7 @@
 #include "platform/pc/scm.h"
 #include "platform/pc/weapons.h"
 #include "platform/pc/police.h"
+#include "platform/pc/car.h"
 #include "platform/pc/online_world.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/radar.h"
@@ -544,6 +546,7 @@ extern "C" int pc_hud_step(pc_world_view* view) {
     else return 1;
     ++job;
     if (job==Side*Side+1) fprintf(stderr,"HUD: %d radar tiles loaded\n",Side*Side-missing);
+    if (job==Side*Side+1) checkpoints::startup();
     return job>Side*Side;
 }
 
@@ -555,8 +558,8 @@ extern "C" int pc_process_world(void) {
 extern "C" void pc_draw_world_blips(const pc_world_view* view) {
     const auto& radar=pc_radar::traces();
     bool drawing=false;
-    for (const auto& m:radar.slots) {
-        if (!radar.worldMarker(m,radar.area)) continue;
+    for (auto m:radar.slots) {
+        if (!pc_scm::markerPosition(m,m.x,m.y,&m.z)) continue;
         float dx=m.x-view->x,dy=m.y-view->y;
         if (dx*dx+dy*dy>view->view_range*view->view_range) continue;
         if (!drawing) {
@@ -569,12 +572,45 @@ extern "C" void pc_draw_world_blips(const pc_world_view* view) {
             drawing=true;
         }
         auto c=m.tint();
-        glColor4ub(c.r,c.g,c.b,c.a*17/31);
+        // CRadar::Draw3dMarkers. Keep the pointer above the tracked entity.
+        using Radar=scm::ScriptRadar;
+        const unsigned ms=pc_scm::markerTimeMs();
+        if (m.target==Radar::Car || m.target==Radar::Char ||
+            m.target==Radar::Object || m.target==Radar::Pickup) {
+            float height=radar.area ? 1.6f : 1.8f, size=.8f;
+            if (m.target==Radar::Car) {
+                if (!m.handle || m.handle>pc_car::Capacity) continue;
+                const auto& car=pc_car::cars[m.handle-1];
+                if (!car.exists) continue;
+                const auto& model=pc_car::modelFor(car.type);
+                height=2.f+model.roofZ*(model.ide.id==553 ? 5.f/3.f : 1.2f);
+                size=2.f;
+            } else if (m.target==Radar::Char) {
+                height=2.7f;
+                size=1.2f;
+            } else if (m.target==Radar::Pickup) height+=2.f;
+            const float phase=(ms%1024)*Tau/1024.f;
+            const float top=m.z+height+.2f*sinf(phase);
+            glBegin(GL_TRIANGLES);
+            for (int i=0;i<8;i++) {
+                const float light=.78f+.22f*cosf(i*Tau/8+phase);
+                glColor4ub(c.r*light,c.g*light,c.b*light,255);
+                glVertex3f(m.x,top-.55f*size,-m.y);
+                for (int k=i;k<=i+1;k++)
+                    glVertex3f(m.x+.23f*size*cosf(k*Tau/8),top,-m.y+.23f*size*sinf(k*Tau/8));
+            }
+            glEnd();
+            continue;
+        }
+        const bool contact=m.target==Radar::Contact;
+        const float radius=contact ? 2.f : .8f;
+        if (contact) glColor4ub(255,0,0,130+40*sinf((ms%2048)*Tau/2048.f));
+        else glColor4ub(c.r,c.g,c.b,c.a*17/31);
         glBegin(GL_QUAD_STRIP);
-        for (int i=0;i<=8;i++) {
-            float x=m.x+.8f*cosf(i*Tau/8),z=-m.y+.8f*sinf(i*Tau/8);
+        for (int i=0;i<=16;i++) {
+            float x=m.x+radius*cosf(i*Tau/16),z=-m.y+radius*sinf(i*Tau/16);
             glVertex3f(x,m.z,z);
-            glVertex3f(x,m.z+1.2f,z);
+            glVertex3f(x,m.z+(contact ? 2.f : 1.2f),z);
         }
         glEnd();
     }
@@ -665,7 +701,10 @@ extern "C" void pc_hud_draw(pc_world_view* view,int width,int height,float dt) {
         if (!rules.processWorld || rules.presentation.vision==scm::Presentation::Night)
             glRectf(0,0,width/scale,height/scale);
     }
-    if (mp_game::widescreen()) {
+    if (pc_scm::startingStory()) {
+        glColor3ub(0,0,0);
+        glRectf(0,0,width/scale,height/scale);
+    } else if (mp_game::widescreen() || pc_scm::cutscenePlaying()) {
         // Draw before server TextDraws, chat and dialogs so they remain usable.
         const float h=height/scale, bar=h/8;
         glColor3ub(0,0,0);
@@ -716,7 +755,12 @@ extern "C" void pc_hud_draw(pc_world_view* view,int width,int height,float dt) {
         if (mp_dead() || pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
         else if (pc_police::banner()) digits("BUSTED",width/scale*.5f+132,height/scale*.43f,44,77,121,175,226);
     }
-    if (!mp_playing() && !mp_visible() && !mp_connecting()) scriptHud(view->world,width/scale,height/scale);
+    if (!pc_scm::startingStory() && !mp_playing() && !mp_visible() && !mp_connecting()) scriptHud(view->world,width/scale,height/scale);
+    if (checkpoints::active()) {
+        glLoadIdentity();
+        glScalef(height/(540*scale),height/(540*scale),1);
+        checkpoints::draw(width*540.f/height);
+    }
     mp_draw(width/scale,height/scale);
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
@@ -1049,17 +1093,63 @@ void missionValues(const scm::MissionHud& hud) {
     const auto* source=pc_scm::messageText(hud.help.key);
     if (!source) return;
     mp::Session::Label l{};
-    hud.help.format(source,nullptr,l.text,sizeof l.text);
+    // CMessages::InsertPlayerControlKeysInString. Resolve before layout
+    // so wrapping uses the actual prompt width.
+    struct Key { const char *action,*keyboard,*portable; };
+    static const Key keys[]={
+        {"GO_FORWARD","W","Stick up"},{"GO_BACK","S","Stick down"},
+        {"GO_LEFT","A","Stick left"},{"GO_RIGHT","D","Stick right"},
+        {"PED_SPRINT","Shift","Sprint"},{"PED_JUMPING","Space","Jump"},
+        {"PED_DUCK","C","Duck"},{"VEHICLE_ENTER_EXIT","E","Enter"},
+        {"VEHICLE_ACCELERATE","W","Accelerate"},{"VEHICLE_BRAKE","S","Brake"},
+        {"VEHICLE_STEERLEFT","A","Stick left"},{"VEHICLE_STEERRIGHT","D","Stick right"},
+        {"VEHICLE_HANDBRAKE","Space","Handbrake"},{"VEHICLE_HORN","H","Horn"},
+        {"PED_FIREWEAPON","Mouse 1","Fire"},{"PED_LOCK_TARGET","Mouse 2","Aim"}
+    };
+    char formatted[sizeof l.text];
+    hud.help.format(source,nullptr,formatted,sizeof formatted);
+    size_t used=0;
+    for (const char* p=formatted;*p && used+1<sizeof l.text;) {
+        if (!strncasecmp(p,"~k~~",4)) {
+            const char* end=strchr(p+4,'~');
+            if (end) {
+                const char* label=nullptr;
+                for (const auto& key:keys) if (strlen(key.action)==size_t(end-p-4) &&
+                                               !strncasecmp(p+4,key.action,end-p-4)) {
+#if defined(__3DS__) || defined(__vita__) || defined(__SWITCH__) || defined(__ANDROID__)
+                    label=key.portable;
+#else
+                    label=key.keyboard;
+#endif
+                    break;
+                }
+                if (label) while (*label && used+1<sizeof l.text) l.text[used++]=*label++;
+                else for (auto* q=p+4;q<end && used+1<sizeof l.text;q++) l.text[used++]=*q=='_' ? ' ' : *q;
+                p=end+1;
+                continue;
+            }
+        }
+        l.text[used++]=*p++;
+    }
+    l.text[used]=0;
     l.x=20; l.y=22; l.right=300;
     l.w=.4f; l.h=.85f; l.style=1; l.flags=1|16;
     l.colour=0xffffffff; l.background=0xff000000; l.box=0xb0000000; l.shadow=1;
     layoutLabel(l,640,480,true,false,0,true);
 }
 
+// GXT subtitle positioning is handled by the HUD. Keep these control
+// sequences out of the TextDraw glyph parser for all three dialogue paths.
+const char* subtitleText(const char* key) {
+    const char* line=pc_scm::messageText(key);
+    if (line) while (!strncasecmp(line,"~z~",3) || !strncasecmp(line,"[z[",3)) line+=3;
+    return line;
+}
+
 void missionPrint(const scm::MissionHud& hud,bool big) {
     const auto& msg=big ? hud.big : hud.small;
     if (!msg.active()) return;
-    const char* source=pc_scm::messageText(msg.key);
+    const char* source=subtitleText(msg.key);
     if (!source) return;
     mp::Session::Label l{};
     msg.format(source,*msg.replacement ? pc_scm::messageText(msg.replacement) : nullptr,l.text,sizeof l.text);
@@ -1082,7 +1172,7 @@ void conversationHud(const scm::Conversation& chat) {
     l.w=.46f; l.h=.95f; l.style=1; l.flags=8|16;
     l.colour=0xffffffff; l.background=0xff000000; l.outline=1;
     if (chat.captions && pc_game_subtitles()) {
-        if (const char* text=pc_scm::messageText(chat.key())) {
+        if (const char* text=subtitleText(chat.key())) {
             snprintf(l.text,sizeof l.text,"%s",text);
             l.y=365;
             layoutLabel(l,640,480,true,false,0,true);
@@ -1186,7 +1276,7 @@ void scriptHud(original_world& world,float width,float height) {
     }
     scriptQuads(sprites,textures,false);
     if (caption && !fade.alpha) {
-        if (const char* line=pc_scm::messageText(caption)) {
+        if (const char* line=subtitleText(caption)) {
             mp::Session::Label l{};
             l.x=320; l.y=390; l.bottom=560; l.right=600;
             l.w=.46f; l.h=.95f; l.style=1; l.flags=8|16;

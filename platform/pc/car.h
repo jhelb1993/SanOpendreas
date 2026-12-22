@@ -1,4 +1,5 @@
 #pragma once
+#include "engine/input_bits.h"
 #include "game/vehicle_handling.h"
 #include "game/vehicle_interaction.h"
 #include "game/entity_limits.h"
@@ -148,7 +149,7 @@ float tyreGrip(uint8_t surface,float wet,unsigned flags=0);
 bool sandSurface(uint8_t surface);
 float sandSink(uint8_t surface,float radius,float speed,float wet,unsigned flags);
 void softGroundResistance(Car& car,float wet);
-void updateBalance(Car& car,int steer);
+void updateBalance(Car& car,float steer);
 struct Model {
     dff_body body;
     Gear gears[7];
@@ -175,7 +176,10 @@ struct Model {
     float lamps[2][3]{};
     bool hasRearSeat;
 };
-void specialStep(Car&,uint32_t held);
+void specialStep(Car&,uint32_t held,float steer);
+inline void specialStep(Car& car,uint32_t held) {
+    specialStep(car,held,!!(held&SA_INPUT_LEFT)-!!(held&SA_INPUT_RIGHT));
+}
 void passengerImpact(Car&,const float* delta);
 extern Car cars[Capacity];
 extern int selected;
@@ -196,6 +200,7 @@ VehicleTextureStats vehicleTextureStats();
 bool loadRoads(original_world& world);
 void clearRoads();
 void trafficStep(bool lowEnd);
+bool closestRoad(float x,float y,float z,int rank,float* out);
 bool recoverOnRoad(int slot,int nodes);
 bool contact(const Car& candidate,Car& moving);
 void repair(Car& car);
@@ -227,7 +232,7 @@ bool trafficSuspension(Car& next,const Car& previous);
 int load(original_world& world);
 void unload();
 void draw(const unsigned char light[3]);
-bool loadScriptVehicles(gamefiles& files);
+bool loadScriptVehicles(original_world& map);
 bool startScript(pc_world_view& view,float x,float y,float z);
 void updateScript(unsigned ms);
 bool wasted();
@@ -249,6 +254,8 @@ bool traceBody(const Car& car,const float* from,const float* direction,float& ra
 void deckPoint(const Car& car,const float (&local)[3],float& x,float& y,float& z);
 bool deckPoint(int handle,const float (&local)[3],float& x,float& y,float& z);
 bool exitCar();
+bool scriptBailout();
+bool scriptWalk(pc_actions& input,float dt);
 bool dragDriver(float x,float y,float z);
 float effectTime();
 void bulletMark(Car& c,const float* origin,const float* hit);

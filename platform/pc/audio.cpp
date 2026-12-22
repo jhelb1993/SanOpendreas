@@ -358,10 +358,11 @@ void crimeReport(unsigned crime,unsigned model,unsigned colour,float x,float y,f
 // and stream ownership changes stay on the main thread.
 static struct {
     struct Row { int32_t ms,type; } rows[1000];
+    RideClock clock;
     int track,count,next;
     bool playing,paused;
 } beat;
-static int background;
+static int background,sceneTrack;
 static bool tune;
 static void selectStream(int id,const char* pack=nullptr,bool paused=false) {
     if (!device) return;
@@ -374,7 +375,7 @@ static void selectStream(int id,const char* pack=nullptr,bool paused=false) {
 static void music(int command) {
     if (command<0 && -command!=background) return;
     background=command>0 ? command : 0;
-    if (!beat.playing && !tune) selectStream(background);
+    if (!beat.playing && !tune && !sceneTrack) selectStream(background);
 }
 void missionAmbience(int track) {
     if (!track) {
@@ -390,6 +391,11 @@ void missionPassed(int id) {
     selectStream(id==2 ? 2 : 1,"game:/audio/streams/aa.dsst");
 }
 int missionTrack() { return mission.track(); }
+unsigned rideStep(unsigned ms) {
+    // PRELOAD_BEAT_TRACK 10 is the dialogue mix for the recorded police ride.
+    if (!beat.playing || beat.track!=184 || mission.track()!=beat.track || mission.isPaused()) return ms;
+    return beat.clock.step(ms,mission.elapsedMs());
+}
 bool beatPaused() { return beat.playing && mission.isPaused(); }
 int beatStatus() { return beat.playing ? 3 : beat.track ? 2 : 0; }
 void stopBeat() {
@@ -414,6 +420,7 @@ void preloadBeat(int id) {
 void playBeat() {
     if (!beat.track || beat.playing) return;
     tune=false;
+    beat.clock={};
     beat.playing=true;
     selectStream(beat.track,"game:/audio/streams/beats.dsst",beat.paused);
 }
@@ -607,6 +614,7 @@ void close() {
 #endif
     }
     aebank::releaseSamples();
+    sceneTrack=0;
     initialized=false;
     counters={};
 }
@@ -618,6 +626,15 @@ void event(const Car& c,aeveh::Event kind,float strength) {
 
 void update(const pc_world_view& view,unsigned held) {
     if (!device) return;
+    const int requested=pc_scm::cutsceneTrack();
+    if (requested!=sceneTrack) {
+        sceneTrack=requested;
+        if (requested) {
+            stopBeat();
+            tune=false;
+            selectStream(requested,"game:/audio/streams/cutscene.dsst");
+        } else selectStream(background);
+    }
     // Let network streams keep ownership while connected.
     if (!mp_playing() && !mp_connecting()) {
         const auto& p=player::g;

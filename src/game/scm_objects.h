@@ -100,6 +100,7 @@ struct Object : ObjectPose {
 		bool hold, loop;
 	} anim;
 	uint8_t detail, lod; // handles of the paired script objects
+	uint8_t holdNode, holdFlags; // CTaskSimpleHoldEntity ped node and bone flags
 	int model, area, health;
 	float mass, turnMass, scale;
 	int ignoredCar;

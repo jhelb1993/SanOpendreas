@@ -7,6 +7,7 @@ namespace pc_pickup {
 // Weapon DFFs live in the equipment pool. Other pickups use the same
 // streaming path as map objects, without adding collision or material IDs.
 bool weapon(int model);
+bool weaponResident(int model);
 void drawWeapon(int model,float x,float y,float z,uint32_t time);
 inline float lift(uint32_t time) {
     return .08f*sinf(float(time%2000)*.00314159265f);

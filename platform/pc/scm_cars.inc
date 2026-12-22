@@ -11,13 +11,13 @@
         unsigned wait{};
     } generators[32]{};
     unsigned generatorCount{};
-    struct Paint { char name[24]; uint8_t type; int count, first; } paints[212]{};
+    struct Paint { char name[24]; uint8_t type, second; int count, first; } paints[212]{};
     int values[212]{};
     FILE* mapList{};
     bool metadataReady{};
     void resetVehicles() {
         rails.clear();
-        entrancesUsed=playerEntry=0;
+        entrancesUsed=playerEntry=outsideDoor=0; doorLatch=false;
         zoneCount=parkSequence=0; entriesDisabled=false;
         playerLook={};
         for (auto& train:trains) train={};
@@ -34,7 +34,8 @@
         bays={};
         for (auto& c:cars) c.playback=false;
     }
-    void loadCarMetadata(gamefiles& files) {
+    void loadCarMetadata(original_world& map) {
+        auto& files=map.files;
         // CVehicleModelInfo::LoadVehicleColours and handling prices also
         // apply to models outside the current mesh cache.
         memset(paints,0,sizeof paints);
@@ -82,6 +83,7 @@
                     while (auto* token=strtok(nullptr," ,\t\r\n")) {
                         if (*token<'0' || *token>'9') break;
                         if (!colors) row.first=atoi(token);
+                        if (colors==1) row.second=uint8_t(atoi(token));
                         ++colors;
                     }
                     row.count=colors/width;
@@ -93,7 +95,7 @@
         mapList=open("data/gta.dat");
         if (!mapList) {
             if (auto* f=open("data/script_placements.ipl")) {
-                readPlacements(f);
+                readPlacements(f,map);
                 fclose(f);
                 linkEntranceAreas();
                 bays.reset();
@@ -115,11 +117,11 @@
             }
         }
     }
-    void readPlacements(FILE* f) {
+    void readPlacements(FILE* f,const original_world& map) {
         char line[512];
         while (fgets(line,sizeof line,f)) {
             if (!strncmp(line,"enex",4)) {
-                while (fgets(line,sizeof line,f) && strncmp(line,"end",3)) readEntrance(line);
+                while (fgets(line,sizeof line,f) && strncmp(line,"end",3)) readEntrance(line,map);
                 continue;
             }
             if (strncmp(line,"grge",4)) continue;
@@ -136,9 +138,10 @@
     }
     // Run as part of the vehicle loading job. Scan at most one IPL per
     // step, retaining only compact garage and entrance records.
-    bool loadVehicleData(gamefiles& files) {
+    bool loadVehicleData(original_world& map) {
+        auto& files=map.files;
         if (!metadataReady) {
-            loadCarMetadata(files);
+            loadCarMetadata(map);
             metadataReady=true;
             return false;
         }
@@ -153,7 +156,7 @@
                 if (!gamefiles_resolve(&files,file,path)) return false;
                 auto* f=fopen(path,"rb");
                 if (!f) continue;
-                readPlacements(f);
+                readPlacements(f,map);
                 fclose(f);
                 return false;
             }
@@ -310,7 +313,7 @@
     }
     void driveTo(int actor,int h,float x,float y,float,float speed,scm::DriveMode mode,int model,int style) override {
         h=driveVehicle(actor,h,model);
-        if (!h || actor<=1) return;
+        if (!h || actor<=0 || (actor==1 && playerControlOn())) return;
         auto& c=cars[h-1];
         float rolling=c.speed;
         c.stopOrder();

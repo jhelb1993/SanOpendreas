@@ -30,6 +30,7 @@ extern "C" void pc_actions_update(uint32_t held, uint32_t pressed, float camera_
 	const float blend = pedmove::stickScale(p.pedWalk);
 	actions->world_x = moving ? -sine * blend : 0.0f;
 	actions->world_y = moving ? cosine * blend : 0.0f;
+	actions->steering_x = !!(held & SA_INPUT_RIGHT) - !!(held & SA_INPUT_LEFT);
 	actions->walk = p.pedWalk;
 	actions->sprint = p.sprint;
 	actions->jump = p.jumpJustDown;

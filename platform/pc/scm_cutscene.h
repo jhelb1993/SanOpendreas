@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/pc/scm.h"
 
 #include "game/scm_camera.h"
 #include "mem/mem.h"
@@ -13,7 +14,7 @@ namespace pc_scm {
 // CCutsceneMgr and CCamera::LoadPathSplines. Only one archive member is
 // decoded at a time. Keep frame times in seconds until sampling the tracks.
 struct Cutscene {
-    enum Phase { Idle, Directory, Description, Camera, Ready, Playing, Finished, Missing };
+    enum Phase { Idle, Directory, Description, Camera, Cast, Ready, Playing, Finished, Missing };
     Phase phase=Idle;
     struct Member { unsigned offset,bytes; } cut{},dat{};
     FILE* file{};
@@ -45,7 +46,15 @@ struct Cutscene {
         if (file) fclose(file);
         file=nullptr;
     }
+    struct Actor { char model[24],clip[24]; } cast[16]{};
+    unsigned count{},loaded{};
+    bool inModels{};
+    bool hasCast() const {
+        return !strcasecmp(label,"prolog1") || !strcasecmp(label,"prolog3") ||
+               !strcasecmp(label,"intro1a") || !strcasecmp(label,"intro1b");
+    }
     void clear() {
+        if (hasCast()) closeCast();
         closeFile();
         for (auto& track:tracks) mem::free(track.keys);
         *this={};
@@ -110,6 +119,10 @@ struct Cutscene {
             }
             if (sscanf(buf,"offset %f %f %f",offset,offset+1,offset+2)==3)
                 offsetFound=isfinite(offset[0]+offset[1]+offset[2]);
+            if (!strcmp(buf,"model")) inModels=hasCast();
+            else if (!strcmp(buf,"end")) inModels=false;
+            else if (inModels && count<16 && sscanf(buf,"1, %23[A-Za-z0-9_-], %23[A-Za-z0-9_-]",
+                                                     cast[count].model,cast[count].clip)==2) ++count;
             if (!strcmp(buf,"text")) text=true;
             else if (!strcmp(buf,"end")) text=false;
             else if (text && captionCount<64) {
@@ -143,7 +156,7 @@ struct Cutscene {
                     duration=unsigned(eye.keys[eye.count-1].time*1000+.5f);
                     if (!duration) return false;
                     closeFile();
-                    phase=queued ? Playing : Ready;
+                    phase=count ? Cast : (queued ? Playing : Ready);
                     return true;
                 }
             } else {
@@ -171,13 +184,17 @@ struct Cutscene {
         }
         return true;
     }
-    bool loading() const { return phase>=Directory && phase<=Camera; }
+    bool loading() const { return phase>=Directory && phase<=Cast; }
     void start() {
         if (loading()) queued=true;
         else if (phase==Ready) phase=Playing;
     }
     void step(unsigned ms,bool skip) {
-        if (loading()) {
+        if (phase==Cast) {
+            const auto& member=cast[loaded++];
+            loadCastMember(label,member.model,member.clip);
+            if (loaded==count) phase=queued ? Playing : Ready;
+        } else if (loading()) {
             if (!(phase==Directory ? directory() : phase==Description ? description() : camera())) {
                 clear();
                 phase=Missing; // let scripts leave their wait loop on incomplete installations

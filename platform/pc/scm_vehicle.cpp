@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "game/sprint_energy.h"
 #include "platform/collision_source.h"
 #include "platform/pc/script_audio.h"
@@ -57,12 +58,14 @@ extern "C" {
 #include "mem/mem.h"
 #include <platform/files.h>
 #include <math.h>
+#include <algorithm>
 #include <GL/gl.h>
 #include "platform/pc/checkpoint_render.h"
 #include <stddef.h>
 
 namespace pc_car {
 namespace {
+#include "platform/pc/scm_model_ids.inc"
 constexpr float Deg=57.2957795f;
 static_assert(Capacity==scm::Host::CarSlots);
 static_assert(pc_ped::Capacity+pc_police::Capacity==scm::DamageHistory::StreetActors);
@@ -82,6 +85,7 @@ struct VehicleHost final : scm::Host {
 #include "scm_trains.inc"
 #include "scm_flight.inc"
     entity_limits::VehicleMask syncedTrailers{};
+    entity_limits::VehicleMask pendingBikeGround{};
     void placeLinked(int h,const scm::ObjectPose& pose,int parent) override {
         // Keep SCM towing queries intact while packet 210 owns the transform.
         if (links[h-1].trailer && (syncedTrailers&entity_limits::vehicleBit(h-1))) return;
@@ -101,6 +105,9 @@ struct VehicleHost final : scm::Host {
         return selected+1;
     }
     uint32_t pickupMinutes() override { return scene ? scene->clock.minutes_passed : 0; }
+    bool heldBone(int h,int node,scm::ObjectPose& out) override {
+        return mp_game::scriptBone(h,node,out);
+    }
     bool objectInWater(const scm::Object& o) override {
         float level;
         return !world::area() && (!o.area || o.area==13) &&
@@ -451,10 +458,21 @@ struct VehicleHost final : scm::Host {
         return type>=ModelCount ? type : trafficModelType(id);
     }
 #include "platform/pc/scm_scene.inc"
+    // CTheScripts::UpdateObjectIndices. Packed worlds retain IDE IDs only.
+    static int modelId(int id) {
+        if (id>=0) return id;
+        const auto& h=pc_scm::runtime().header();
+        constexpr unsigned count=sizeof scriptModelIds/sizeof *scriptModelIds;
+        const unsigned index=0u-unsigned(id);
+        return h.seg1UsedObjects==scriptModelSegment && h.numUsedObjects==count &&
+               index<count && scriptModelIds[index] ? scriptModelIds[index] : -1;
+    }
     bool modelDefined(int id) override {
+        id=modelId(id);
         if (id<0 || !scene) return false;
         if (!id) return true;
         if (id<300) return pc_ped::definedPed(id);
+        if (pc_pickup::weapon(id)) return true;
         if (id>=400 && id<=611) return paints[id-400].name[0]!=0;
 #if defined(__vita__) || defined(__3DS__)
         return pc_packed_mesh_state(id)>=0;
@@ -470,9 +488,11 @@ struct VehicleHost final : scm::Host {
     bool specialLoaded(int slot) override { return pc_ped::specialLoaded(slot); }
     void unloadSpecialCharacter(int slot) override { pc_ped::specialName(slot,""); }
     ModelState modelState(int id,int) override {
+        id=modelId(id);
         if (!id) return Ready;
         if (id<0 || !scene) return Failed;
         if (id<300) return pc_ped::cachedSkin(id)>=0 ? Ready : Pending;
+        if (pc_pickup::weapon(id)) return pc_pickup::weaponResident(id) ? Ready : Failed;
         if (id>=400 && id<=611) return typeFor(id)>=0 ? Ready : Pending;
 #if defined(__vita__) || defined(__3DS__)
         int state=pc_packed_mesh_state(id);
@@ -486,9 +506,12 @@ struct VehicleHost final : scm::Host {
         return Pending;
 #endif
     }
+    bool closestRoad(float x,float y,float z,int rank,float* out) override {
+        return pc_car::closestRoad(x,y,z,rank,out);
+    }
     bool modelResident(int id) override { return modelState(id,0)==Ready; }
     int requestModel(int id) override {
-        return modelState(id,0)==Failed ? ModelMissing : id;
+        return modelState(id,0)==Failed ? ModelMissing : modelId(id);
     }
     int createCar(int id,float x,float y,float z) override {
         int type=typeFor(id);
@@ -499,6 +522,9 @@ struct VehicleHost final : scm::Host {
             cars[i].exists=true;
             cars[i].rules|=scm::EntityRules::ProvidesCover;
             cars[i].type=type;
+            // Fixed liveries (including police cars) use the sole carcols pair.
+            if (id>=400 && id<=611 && paints[id-400].count==1 && !mp_playing() && !mp_connecting())
+                changeCarColour(i+1,paints[id-400].first,paints[id-400].second);
             cars[i].extras=pc_scm::runtime().extras().take(id);
             cars[i].plate=pc_scm::runtime().takePlate(id);
             setCarPos(i+1,x,y,z);
@@ -652,6 +678,7 @@ struct VehicleHost final : scm::Host {
     void deleteCar(int h) override {
         if (h && h==rc.handle) { rc.created=false; endRemote(); }
         if (doesCarExist(h) && (!cars[h-1].occupied || exitCar())) {
+            pendingBikeGround&=~entity_limits::vehicleBit(h-1);
             forgetVehicle(h);
             releaseMounts(scm::Parent::Car,h);
             clearSurf(h);
@@ -670,6 +697,37 @@ struct VehicleHost final : scm::Host {
     void setCarPos(int h,float x,float y,float z) override {
         if (!doesCarExist(h) || !isfinite(x+y+z)) return;
         auto& car=cars[h-1];
+        placeCarOrigin(car,x,y,z);
+        if (modelFor(car.type).bike() && !mp_playing() && !mp_connecting() && !groundBike(car))
+            pendingBikeGround|=entity_limits::vehicleBit(h-1);
+    }
+    // CREATE_CAR / SET_CAR_COORDINATES can supply a road surface before
+    // collision streams in. Parked bikes have no suspension tick until mounted.
+    static bool groundBike(Car& car) {
+        const float height=modelFor(car.type).rideHeight;
+        col::Hit ground{};
+        if (!col::groundAt(car.x,car.y,car.z+.25f,car.z-height,ground)) return false;
+        if (ground.nz>=.68f) {
+            car.z=ground.z+height;
+            car.groundZ=ground.z;
+            settle(car);
+        }
+        return true;
+    }
+    void retryBikeGround() {
+        for (auto bits=pendingBikeGround;bits;bits&=bits-1) {
+            int i=entity_limits::firstVehicle(bits);
+            auto& c=cars[i];
+            if (c.exists && !c.occupied && !c.traffic && !c.speed && !c.vertical && !c.lateral &&
+                modelFor(c.type).bike()) {
+                if (fabsf(c.x-player::g.x)>40 || fabsf(c.y-player::g.y)>40) continue;
+                if (!groundBike(c)) continue;
+            }
+            pendingBikeGround&=~entity_limits::vehicleBit(i);
+        }
+    }
+    void placeCarOrigin(Car& car,float x,float y,float z) {
+        pendingBikeGround&=~entity_limits::vehicleBit(&car-cars);
         car.x=x; car.y=y; car.z=z;
         car.vertical=car.pitchRate=car.rollRate=0;
         car.contacts=0;
@@ -679,8 +737,8 @@ struct VehicleHost final : scm::Host {
     }
     void setCarExact(int h,float x,float y,float z) override {
         if (!doesCarExist(h) || !isfinite(x+y+z)) return;
-        setCarPos(h,x,y,z);
         auto& car=cars[h-1];
+        placeCarOrigin(car,x,y,z);
         car.speed=car.lateral=car.yawRate=0;
         if (car.occupied && h==selected+1 && scene)
             pc_walk_restart(scene,x,y,z,car.heading);
@@ -897,6 +955,7 @@ struct VehicleHost final : scm::Host {
     bool isPlayerInCar(int h) override { return h>0 && getPlayerCarHandle()==h; }
     pc_world_view* scene=nullptr;
     pc_scm::Cutscene cut{};
+    unsigned introWait{};
     bool skipDown{},skipEdge{};
     bool skipPressed() override { return skipEdge; }
     void loadCutscene(const char* name) override {
@@ -1103,13 +1162,17 @@ struct VehicleHost final : scm::Host {
         return pc_ped::ordered(h,0x05CA) || pc_ped::ordered(h,0x05CB) || pc_ped::ordered(h,0x05CD);
     }
     void taskEnterPassenger(int h,int car,int timeout,int seat) override { passengerTask(h,car,seat,timeout,false); }
-    void taskClear(int h) override {
+    int firstScriptPed() const override { return 2; }
+    void taskClear(int h) override { clearTasks(h,false); }
+    void taskClearSmooth(int h) override { clearTasks(h,true); }
+    void clearTasks(int h,bool smooth) {
+        if (h<=0) return;
         if (h>1) for (auto& c:cars) {
             if (c.order.driver==h) c.stopOrder();
             if (c.temporary.ticks && driverOf(int(&c-cars)+1)==h) c.temporary={};
         }
-        if (!mp_playing()) mp_game::stopScriptPose(h);
-        if (h==1) { cancelBoard(); pc_fight::cancelFall(); }
+        if (!mp_playing()) mp_game::stopScriptPose(h,smooth);
+        if (h==1) { goal={}; cancelBoard(); pc_fight::cancelFall(); }
         else { pc_ped::endRecovery(h); pc_ped::cancel(h); }
     }
     void taskRecover(int h,int op,bool front,float x,float y,int ms) override {
@@ -1120,6 +1183,8 @@ struct VehicleHost final : scm::Host {
     }
     int recoveryTask(int h) override {
         if (pc_ped::diving(h)) return 0x0673;
+        if (h==1 && (current().stage==Stage::JumpOut || (player::isDown() &&
+            (pc_actor_motion()==PC_ROLLOUT_L || pc_actor_motion()==PC_ROLLOUT_R)))) return 0x0622;
         if (h==1) return pc_fight::recovering() ? 0x05BB : 0;
         const auto* actor=pc_ped::lookup(h);
         return actor && actor->recovering() ? 0x05BB : 0;
@@ -1136,14 +1201,29 @@ struct VehicleHost final : scm::Host {
         q.ms=ms; q.fire=true;
         pc_ped::order(h,0x0668,q);
     }
+    struct PlayerGoal {
+        float x,y,lastX,lastY;
+        int mode,ms,stalled;
+        bool active;
+    } goal{};
+    void taskBailout(int h,int car) override {
+        if (h==1 && !mp_playing() && charInCar(h,car) && scriptBailout()) return;
+        taskLeaveNow(h,car);
+    }
     void taskWalk(int h,float x,float y,float z,int mode,int op,int ms) override {
-        if (!mp_playing()) pc_ped::walkOrder(h,op,x,y,z,mode,ms);
+        if (mp_playing()) return;
+        if (h==1 && op==0x05D3) {
+            if (!current().occupied && !isPlayerDead() && isfinite(x+y+z)) goal={x,y,player::g.x,player::g.y,mode,ms,0,true};
+            return;
+        }
+        pc_ped::walkOrder(h,op,x,y,z,mode,ms);
     }
     void setCharReaction(int h,int id,scm::Reaction profile) override {
         if (!mp_playing()) pc_ped::setDecision(h,id,profile);
     }
-    bool walkingToGoal(int h) override { return pc_ped::walkingToGoal(h); }
+    bool walkingToGoal(int h) override { return h==1 ? goal.active : pc_ped::walkingToGoal(h); }
     bool walkActive(int h,int op) override {
+        if (h==1 && op==0x05D3) return goal.active;
         if (h>1) for (const auto& c:cars) {
             if (op==0x06C7 && c.temporary.ticks && driverOf(int(&c-cars)+1)==h) return true;
             if (c.order.driver!=h) continue;
@@ -1485,7 +1565,8 @@ struct VehicleHost final : scm::Host {
         const auto rules=h==1 ? pc_scm::rules().player : scm::EntityRules{actor->rules};
         // scriptHit already checked the weapon's proof mask. The last
         // parameter of 0851 controls armour absorption, not damage type.
-        if (!rules.allows(0,localEvents)) return;
+        const bool playerEvent=localEvents || pc_scm::runtime().inEvent();
+        if (!rules.allows(0,playerEvent)) return;
         int before=getCharHealth(h);
         const int model=actor ? actor->model : -1;
         Host::damageChar(h,amount,armour);
@@ -1493,7 +1574,7 @@ struct VehicleHost final : scm::Host {
             pc_ped::alertGang(h);
             // CDarkel::RegisterKillByPlayer. Count the live-to-dead transition,
             // not each hit queued before the next VM update.
-            if (localEvents && !actor->health && !mp_playing()) {
+            if (playerEvent && !actor->health && !mp_playing()) {
                 auto& game=pc_scm::runtime();
                 game.modelKills.add(model);
                 game.frenzyEvent(model,int(game.damage.cause[game.damage.key(scm::Parent::Char,h)])-1);
@@ -1529,6 +1610,7 @@ struct VehicleHost final : scm::Host {
     }
     void setPlayerPos(float x,float y,float z) override {
         if (!isfinite(x+y+z)) return;
+        goal={};
         if (current().occupied) return setCarPos(selected+1,x,y,z);
         if (scene) pc_walk_restart(scene,x,y,z,player::g.heading);
         else pc_walk_resume(x,y,z);
@@ -1569,14 +1651,17 @@ struct VehicleHost final : scm::Host {
     void requestAnimation(const char* name) override { animstore::requestScriptBlock(name); }
     bool animationLoaded(const char* name) override { return animstore::scriptBlock(name)!=animstore::NO_BLOCK; }
     void removeAnimation(const char* name) override { animstore::removeScriptBlock(name); }
+    bool animationBlocked(int h) override {
+        return !mp_playing() && mp_game::animationCommand(h,0x062e,nullptr,0x0812)==1;
+    }
+    bool deferAnimation(int h,const scm::Animation& request) override {
+        return animationBlocked(h) || (!mp_playing() && animstore::scriptBlockPending(request.block));
+    }
     void playAnimation(int actor,const scm::Animation& anim) override {
-        if (doesCharExist(actor)) mp_game::playAnimation(actor,anim);
+        if (doesCharExist(actor) && !animationBlocked(actor)) mp_game::playAnimation(actor,anim);
     }
     float animationCommand(int actor,int op,const char* name,float value) override {
-        if (op==0x062e || mp_playing() || mp_game::animationCommand(actor,0x062e,nullptr,0x0605)==1)
-            return mp_game::animationCommand(actor,op,name,value);
-        if (actor==1 && pc_actor_query(0x0611,name)) return pc_ped::nativeAnimation(op,name,value);
-        return Host::animationCommand(actor,op,name,value);
+        return mp_game::animationCommand(actor,op,name,value);
     }
     int charModel(int h) override {
         if (mp_playing() && h==1) return mp_game::localSkin();
@@ -1605,16 +1690,23 @@ scm::Vm vm;
 constexpr uint8_t patrolGlobal(int i) { return uint8_t(72+4*i); }
 constexpr uint8_t Objective=patrolGlobal(pc_police::Capacity);
 
+bool wantCampaign=false;
+scm::Param driveWords[Objective/4+1]{};
+bool driveActive();
+int driveInt(unsigned off);
+void setDriveInt(unsigned off,int n);
+
 // Script handles are slot indices. Clear references before a slot can be reused.
 void VehicleHost::removeBlip(int h) {
     if (!radar.get(h)) return;
     radar.remove(h);
-    for (int g=72;g<=Objective;g+=4) if (vm.globalInt(g)==h) vm.setGlobalInt(g,0);
+    if (!driveActive()) return;
+    for (int g=72;g<=Objective;g+=4) if (driveInt(g)==h) setDriveInt(g,0);
 }
 void VehicleHost::detach(Radar::Target kind,int h) {
     radar.detach(kind,h);
-    if (scene) for (int g=72;g<Objective;g+=4)
-        if (!radar.get(vm.globalInt(g))) vm.setGlobalInt(g,0);
+    if (scene && driveActive()) for (int g=72;g<Objective;g+=4)
+        if (!radar.get(driveInt(g))) setDriveInt(g,0);
 }
 
 // CWanted::ReportCrimeNow and UpdateWantedLevel. Direct SCM overrides
@@ -1782,14 +1874,27 @@ constexpr Program program={{
     0x4e,0
 }};
 
+int driveInt(unsigned off) { return vm.hasEvents(&program) ? driveWords[off/4].i : vm.globalInt(off); }
+float driveFloat(unsigned off) { return vm.hasEvents(&program) ? driveWords[off/4].f : vm.globalFloat(off); }
+void setDriveInt(unsigned off,int n) {
+    if (!vm.hasEvents(&program)) vm.setGlobalInt(off,n);
+    else driveWords[off/4].i=n;
+}
+void setDriveFloat(unsigned off,float n) {
+    if (!vm.hasEvents(&program)) vm.setGlobalFloat(off,n);
+    else driveWords[off/4].f=n;
+}
+
+bool driveActive() { return vm.usesBuffer(&program) || vm.hasEvents(&program); }
 // Each event owns its arguments, including simultaneous pedestrian spawns.
 scm::Param* event(unsigned ip,const char* name) {
-    if (!host.scene || !host.scene->draw_vehicle || !vm.usesBuffer(&program)) return nullptr;
-    int id=vm.startThread(ip,ip,name);
+    if (!host.scene || !host.scene->draw_vehicle || !driveActive()) return nullptr;
+    int id=vm.hasEvents(&program) ? vm.startEvent(ip,name) : vm.startThread(ip,ip,name);
     return id<0 ? nullptr : vm.thread(id)->locals;
 }
 }
 void resetDamage(int slot) {
+    host.pendingBikeGround&=~entity_limits::vehicleBit(slot);
     host.forgetVehicle(slot+1);
     for (auto& c:cars) if (c.order.target==slot+1) c.stopOrder();
     pc_ped::clearPassengers(slot+1);
@@ -1884,14 +1989,19 @@ static void updateJump(unsigned ms) {
     snprintf(s.text,sizeof s.text,"%s   $%d",all ? "All unique stunts completed!" : "Unique stunt bonus!",prize);
 }
 
-bool loadScriptVehicles(gamefiles& files) {
-    return host.loadVehicleData(files) && host.rails.loadStep(files);
+bool loadScriptVehicles(original_world& map) {
+    return host.loadVehicleData(map) && host.rails.loadStep(map.files);
 }
 
 bool startScript(pc_world_view& view,float x,float y,float z) {
     world::setArea(0);
     host.turfMs=0;
+    host.pendingBikeGround=0;
+    host.goal={};
     host.scene=&view;
+    host.playerEntry=host.outsideDoor=0;
+    host.doorLatch=false;
+    checkpoints::reset();
     host.bulletHundredths=0;
     host.controlEnabled=true;
     memset(host.intStats,0,sizeof host.intStats);
@@ -1913,17 +2023,34 @@ bool startScript(pc_world_view& view,float x,float y,float z) {
     host.clearSpheres();
     for (auto& m:host.gates) m={};
     vm.setHost(&host);
-    if (!vm.openBuffer(reinterpret_cast<const uint8_t*>(&program),sizeof program,Objective+4,false)) return false;
-    char archive[1024];
-    const int length=snprintf(archive,sizeof archive,"%s/data/script/script.img",view.world.files.root);
-    if (length>0 && size_t(length)<sizeof archive) vm.openScriptImg(archive);
-    loadJumps(vm.events);
-    vm.setGlobalInt(0,Greenwood);
-    vm.setGlobalFloat(4,x); vm.setGlobalFloat(8,y); vm.setGlobalFloat(12,z);
-    vm.setGlobalFloat(16,90);
-    if (vm.startThread(0,0,"PCDRIVE")<0) return false;
+    char archive[PATH_MAX];
+    bool campaign=wantCampaign;
+    wantCampaign=false;
+    auto* code=reinterpret_cast<const uint8_t*>(&program);
+    if (campaign) {
+        campaign=gamefiles_resolve(&view.world.files,"data/script/main.scm",archive) &&
+                 vm.openFile(archive) && vm.header().fileSize==SA10_MAIN_BYTES &&
+                 vm.header().numMissions>2;
+        if (campaign) {
+            memset(driveWords,0,sizeof driveWords);
+            vm.attachEvents(code,sizeof program,driveWords,sizeof driveWords/sizeof *driveWords);
+        } else fprintf(stderr,"Story MAIN unavailable, starting free roam.\n");
+    }
+    if (!campaign && !vm.openBuffer(code,sizeof program,Objective+4,false)) return false;
+    if (gamefiles_resolve(&view.world.files,"data/script/script.img",archive))
+        vm.openScriptImg(archive);
+    host.introWait=campaign ? 30000 : 0;
+    if (campaign) jump={}; // INITIAL registers jumps via 0814.
+    else loadJumps(vm.events);
+    setDriveInt(0,Greenwood);
+    setDriveFloat(4,x); setDriveFloat(8,y); setDriveFloat(12,z);
+    setDriveFloat(16,90);
+    if ((campaign ? vm.startEvent(0,"PCDRIVE") : vm.startThread(0,0,"PCDRIVE"))<0) return false;
     vm.update(0);
-    return vm.globalInt(20)==1 && vm.globalInt(24)==Greenwood;
+    // CTheScripts::StartNewScript. The first normal game tick services
+    // LOAD_SCENE after the remaining player, pedestrian and HUD jobs.
+    if (campaign && vm.startThread(vm.header().mainEntry,0,"main")<0) return false;
+    return driveInt(20)==1 && driveInt(24)==Greenwood;
 }
 bool wasted() { return host.deathMs!=0; }
 bool deathBanner() {
@@ -2127,13 +2254,48 @@ static void stepObjects(unsigned ms) {
     if (changed) col::invalidateObjects();
 }
 
+// CTaskSimpleGoToPoint uses the normal on-foot solver even with input disabled.
+bool scriptWalk(pc_actions& input,float dt) {
+    auto& g=host.goal;
+    if (!g.active) return false;
+    const auto& p=player::g;
+    float x=g.x-p.x,y=g.y-p.y,d=hypotf(x,y);
+    if (current().occupied || p.health<=0 || vm.rules().playerRemoved || d<=.4f || !g.ms) {
+        g={};
+        return false;
+    }
+    input={};
+    if (vm.rules().playerFrozen || col::nearPending()) return true;
+    const int ms=int(dt*1000+.5f);
+    if (g.ms>0) g.ms=std::max(0,g.ms-ms);
+    else if (hypotf(p.x-g.lastX,p.y-g.lastY)>.5f) {
+        g.lastX=p.x;
+        g.lastY=p.y;
+        g.stalled=0;
+    } else if ((g.stalled+=ms)>=4000) {
+        // Match the DS host's guard against an untimed task walking into a wall.
+        g={};
+        return true;
+    }
+    input.walk=g.mode<6;
+    input.sprint=g.mode>=7;
+    float scale=(input.walk ? .5f : 1.f)/d;
+    input.world_x=x*scale;
+    input.world_y=y*scale;
+    return true;
+}
+
 void updateScript(unsigned ms) {
+    if (!mp_playing() && !mp_connecting()) ms=pc_audio::rideStep(ms);
     if (!mp_playing() && !mp_connecting() && (!vm.rules().processWorld || vm.tripBusy())) {
         host.serviceScene();
         vm.update(ms);
         return;
     }
-    if (!mp_playing() && !mp_connecting()) scriptBlocks();
+    if (!mp_playing() && !mp_connecting()) {
+        if (host.pendingBikeGround) host.retryBikeGround();
+        scriptBlocks();
+    }
     host.cornerCount=host.locationCount=0;
     host.turfMs=host.turfMs>ms ? host.turfMs-ms : 0;
     host.clockMs+=ms;
@@ -2194,14 +2356,14 @@ void updateScript(unsigned ms) {
             }
         }
     }
-    vm.setGlobalInt(20,selected+1);
+    if (driveActive()) setDriveInt(20,selected+1);
     if (!wasted() && host.isPlayerDead() && event(offsetof(Program,death),"PCDEATH"))
         beginDeath();
     const bool pursuing=pc_police::wanted();
     for (int i=0;i<pc_police::Capacity;i++) {
         auto& patrol=pc_police::patrols[i];
         const auto base=offsetof(Program,traces)+sizeof(TraceProgram)*i;
-        auto* trace=host.radar.get(vm.globalInt(patrolGlobal(i)));
+        auto* trace=host.radar.get(driveInt(patrolGlobal(i)));
         if (!pursuing || patrol.passenger || !patrol.cop.model || !patrol.cop.health) {
             if (trace) event(base+offsetof(TraceProgram,remove),"PCUNMARK");
             continue;
@@ -2219,8 +2381,14 @@ void updateScript(unsigned ms) {
         if (!host.playerRemote() || host.isCarDead(host.rc.handle)) host.endRemote();
     }
     host.cut.step(ms,host.skipEdge);
+    if (host.introWait) {
+        if (host.cut.phase==host.cut.Playing || host.cut.phase==host.cut.Missing || ms>=host.introWait)
+            host.introWait=0;
+        else host.introWait-=ms;
+    }
     host.serviceScene();
     vm.update(ms);
+    if (ms && !mp_playing() && !mp_connecting()) host.walkDoors();
     host.skipEdge=false;
     host.localEvents=false;
     if (!mp_playing() && !mp_connecting()) {
@@ -2268,9 +2436,9 @@ extern "C" pc_vehicle_status pc_vehicle_state() {
     using namespace pc_car;
     if (!current().exists) return {};
     if (mp_playing()) return pc_vehicle_by_handle(selected+1);
-    return {vm.globalInt(20),vm.globalInt(24),vm.globalInt(48),vm.globalFloat(28),
-            vm.globalFloat(32),vm.globalFloat(36),vm.globalFloat(40),vm.globalFloat(44),
-            vm.globalInt(52),{vm.globalFloat(56),vm.globalFloat(60),vm.globalFloat(64)}};
+    return {driveInt(20),driveInt(24),driveInt(48),driveFloat(28),
+            driveFloat(32),driveFloat(36),driveFloat(40),driveFloat(44),
+            driveInt(52),{driveFloat(56),driveFloat(60),driveFloat(64)}};
 }
 
 extern "C" pc_vehicle_status pc_vehicle_by_handle(int h) {
@@ -2438,6 +2606,39 @@ void pc_ped::drawCash() {
         glPopAttrib();
     }
     if (mp_playing() || mp_visible()) return;
+    // Draw the same active triggers used by walkDoors, including a
+    // temporary way back from an unpaired interior.
+    if (host.playerControlOn() && !host.entriesDisabled) {
+        const auto& car=current();
+        using Host=decltype(host);
+        const unsigned vehicle=!car.occupied ? 0u : modelFor(car.type).bike() ? Host::AllowBike : Host::AllowCar;
+        bool drawing=false;
+        auto arrow=[&](const auto& e,bool direct) {
+            if (e.source!=world::area() || fabsf(e.pos[2]-player::g.z)>8) return;
+            float dx=e.pos[0]-player::g.x,dy=e.pos[1]-player::g.y;
+            if (dx*dx+dy*dy>35*35) return;
+            if (!direct && (!host.openDoor(e,vehicle) ||
+                (&host.entryDestination(e)==&e && e.area==e.source))) return;
+            if (!drawing) {
+                glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT);
+                glDisable(GL_TEXTURE_2D);
+                glDisable(GL_CULL_FACE);
+                glBegin(GL_TRIANGLES);
+                drawing=true;
+            }
+            const float z=e.pos[2]+1.45f+.12f*sinf(host.clockMs*.005f);
+            for (int j=0;j<8;j++) {
+                float a=j*.78539816f,b=a+.78539816f;
+                glColor3ub(255,185+8*j,30);
+                glVertex3f(e.pos[0],z-.65f,-e.pos[1]);
+                glVertex3f(e.pos[0]+.3f*cosf(a),z,-e.pos[1]+.3f*sinf(a));
+                glVertex3f(e.pos[0]+.3f*cosf(b),z,-e.pos[1]+.3f*sinf(b));
+            }
+        };
+        for (unsigned i=0;i<host.entrancesUsed;i++) arrow(host.entrances[i],false);
+        if (const auto* exit=host.activeExit()) arrow(*exit,true);
+        if (drawing) { glEnd(); glPopAttrib(); }
+    }
     pc_checkpoint::Vec pos{player::g.x,player::g.y,player::g.z};
     for (int i=0;i<32;i++) if (host.gates[i].id>=0 && host.gateArea[i]==host.objectArea())
         pc_checkpoint::draw(host.gates[i],host.clockMs,pos,host.scene->yaw);
@@ -2605,20 +2806,26 @@ const char* messageText(const char* key) {
     const auto* value=reinterpret_cast<const char*>(TheText.get(key));
     return value && *value && strcmp(value,"MISSING") ? value : nullptr;
 }
-bool markerPosition(const scm::ScriptRadar::Marker& m,float& x,float& y) {
+bool markerPosition(const scm::ScriptRadar::Marker& m,float& x,float& y,float* worldZ) {
     using Radar=scm::ScriptRadar;
     const auto& host=pc_car::host;
     const auto& radar=host.radar;
     x=m.x; y=m.y;
-    if (m.entry<0 || unsigned(m.entry)>=host.entrancesUsed || m.area==13) return radar.visible(m);
-    if (m.target==Radar::Free || (radar.onMission && m.target==Radar::Contact) || !(m.display&2)) return false;
+    if (worldZ) *worldZ=m.z;
+    if (m.entry<0 || unsigned(m.entry)>=host.entrancesUsed)
+        return worldZ ? radar.worldMarker(m,radar.area) : radar.visible(m);
+    if (m.target==Radar::Free || (radar.onMission && m.target==Radar::Contact) ||
+        !(m.display&(worldZ ? 1 : 2))) return false;
     const auto& door=host.entrances[m.entry];
     if (radar.area==door.source) {
         x=door.pos[0]; y=door.pos[1];
+        if (worldZ) *worldZ=door.pos[2];
         return true;
     }
-    return radar.allLevels || (radar.area==host.entryDestination(door).area &&
-        (!radar.area || !host.playerEntry || host.playerEntry==m.entry+1));
+    const auto* back=host.returnDoor(door);
+    const auto& destination=back ? *back : host.entryDestination(door);
+    return (!worldZ && radar.allLevels) || (radar.area==destination.area &&
+        (!radar.area || !host.outsideDoor || host.outsideDoor==m.entry+1));
 }
 bool jumpActive() { return !mp_playing() && pc_car::jump.index>=0; }
 const char* hudNotice() {
@@ -2774,11 +2981,16 @@ extern "C" unsigned pc_scene_models(int* ids) {
 }
 extern "C" unsigned pc_script_models(int* ids) {
     static_assert(scm::Vm::ModelCapacity==PC_SCRIPT_MODELS);
-    return mp_playing() || mp_connecting() ? 0 : pc_car::vm.requestedModels(ids);
+    if (mp_playing() || mp_connecting()) return 0;
+    unsigned count=pc_car::vm.requestedModels(ids);
+    for (unsigned i=0;i<count;++i) ids[i]=pc_car::host.modelId(ids[i]);
+    return count;
 }
 extern "C" int pc_ambient_streaming() {
     return mp_playing() || mp_connecting() || pc_car::vm.rules().streaming;
 }
+void requestCampaign(bool enabled) { pc_car::wantCampaign=enabled; }
+unsigned markerTimeMs() { return pc_car::host.clockMs; }
 scm::Vm& runtime() { return pc_car::vm; }
 int suspendedStars(bool blink) {
     auto& h=pc_car::host;
@@ -2790,7 +3002,7 @@ bool entranceEnabled(float x,float y) {
     auto& h=pc_car::host;
     if (h.entriesDisabled) return false;
     int i=h.closestDoor(x,y,.25f);
-    return i<0 || !h.entrances[i].locked;
+    return i<0 || h.openDoor(h.entrances[i]);
 }
 int audioZone(float x,float y,float z) { return pc_car::host.zoneAt(x,y,z); }
 const scm::WorldRules& rules() { return runtime().rules(); }
@@ -2846,6 +3058,27 @@ bool cutsceneInput(bool down) {
     host.skipEdge=down && !host.skipDown && !mp_playing() && !mp_connecting();
     host.skipDown=down;
     return host.cut.phase==host.cut.Playing;
+}
+bool cutscenePlaying() { return !mp_playing() && !mp_connecting() && pc_car::host.cut.phase==Cutscene::Playing; }
+int cutsceneTrack() {
+    if (!cutscenePlaying()) return 0;
+    const char* name=pc_car::host.cut.label;
+    if (!strcasecmp(name,"prolog1")) return 706;
+    if (!strcasecmp(name,"prolog3")) return 708;
+    if (!strcasecmp(name,"intro1a")) return 703;
+    if (!strcasecmp(name,"intro1b")) return 704;
+    if (!strcasecmp(name,"intro2a")) return 705;
+    return 0;
+}
+bool startingStory() { return !mp_playing() && !mp_connecting() && pc_car::host.introWait; }
+bool prologuePose(float* origin,int& time,int* fraction) {
+    const auto& cut=pc_car::host.cut;
+    if (!cutscenePlaying() || !cut.hasCast()) return false;
+    memcpy(origin,cut.offset,sizeof cut.offset);
+    origin[2]+=1.f; // CCutsceneMgr::SetupCutsceneToStart
+    time=int(cut.elapsed*60/1000);
+    if (fraction) *fraction=int((cut.elapsed*60%1000)*4096/1000);
+    return true;
 }
 const char* cutsceneCaption() { return pc_car::host.cut.caption(); }
 bool controlEnabled() {
@@ -2950,3 +3183,5 @@ const aesound::Sound* scriptVoice(int slot) {
     return unsigned(slot)<7 && host.voicePlaying(slot) ? host.voices[slot] : nullptr;
 }
 }
+
+#include "platform/pc/checkpoints.inc"

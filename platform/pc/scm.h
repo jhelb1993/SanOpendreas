@@ -5,6 +5,7 @@ namespace scm { class Vm; struct WorldRules; }
 
 namespace scm { struct Inventory; struct CameraView; }
 namespace pc_scm {
+void requestCampaign(bool enabled);
 void playerLook(float& yaw,float& pitch);
 bool jumpActive();
 int remoteCar();
@@ -12,6 +13,12 @@ void remoteWreck(int handle);
 bool targetPoint(int h,float* xyz);
 bool cutsceneInput(bool down);
 const char* cutsceneCaption();
+bool cutscenePlaying();
+int cutsceneTrack();
+bool startingStory();
+bool prologuePose(float* origin,int& time,int* fraction=nullptr);
+void loadCastMember(const char* scene,const char* model,const char* clip);
+void closeCast();
 const char* hudNotice();
 void sampleStunt(bool driver);
 float bikeSkill();
@@ -26,6 +33,7 @@ void applyHit(int& hp,int& armour,int damage);
 void setPlayerArmour(int value);
 void placePlayer(float x,float y,float z,float degrees,int health);
 scm::Vm& runtime();
+unsigned markerTimeMs();
 const scm::WorldRules& rules();
 bool controlEnabled();
 bool cameraView(scm::CameraView& view);

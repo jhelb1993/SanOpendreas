@@ -126,8 +126,7 @@ struct Thread {
 	bool inMain;
 	int8_t codeSlot() const { return inMain ? -1 : streamSlot; }
 	int32_t switchVal, switchRemaining, switchDefault;
-	bool switchHasDefault;
-	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, CarPark=70, Barber=62, Gym=255 } mapScript;
+	enum MapScript : uint8_t { None, Vending=8, FoodVendor=9, Gates=10, CarPark=70, Barber=62, Embedded=254, Gym=255 } mapScript;
 	int8_t streamSlot;        // -1 = main.scm / memBuf, 0..3 = loaded script.img slot
 	Param inlineLocals[MAX_LOCAL_VARS + MAX_TIMERS];
 	Param* locals; // inline or mission bank, timers at slots 32 and 33
@@ -728,6 +727,8 @@ struct Host {
 	virtual void taskGoToCoord(int handle, float x, float y, float z, int mode) { (void)handle; (void)x; (void)y; (void)z; (void)mode; }
 	virtual void taskKillChar(int handle, int targetHandle) { (void)handle; (void)targetHandle; }
 	virtual void taskClear(int handle) { (void)handle; }
+	virtual int firstScriptPed() const { return 100; }
+	virtual void taskClearSmooth(int handle) { taskClear(handle); }
 	virtual int addBlipForChar(int charHandle) { (void)charHandle; return 0; }
 	virtual int addBlipForObject(int objHandle) { (void)objHandle; return 0; }
 
@@ -936,6 +937,8 @@ struct Host {
 	bool areaOccupied(const AreaBox& box,int mask,const Object* skip=nullptr);
 	virtual bool editBuilding(float,float,float,float,int,int,bool) { return false; }
 	bool touchesObject(Parent kind, int h, const Object& o, int object=0);
+	virtual bool heldBone(int, int, ObjectPose&) { return false; }
+	void composeHeld(Object& object,const ObjectPose& actor);
 	void dropHeld(int actor, int hand, bool throwing);
 	virtual bool objectBlocked(int, const ObjectPose&) { return false; }
 	bool parentPose(Parent kind, int h, ObjectPose& pose);
@@ -1270,6 +1273,19 @@ public:
 	void shutdown();
 
 	bool ready() const { return m_ready; }
+	// Optional host event bytecode alongside file-backed MAIN. The caller owns
+	// both buffers for the session. Only scalar globals are supported here.
+#ifndef ARM9
+	void attachEvents(const uint8_t* code, uint32_t bytes, Param* words, unsigned count) {
+		m_embedded = {code,bytes,words,count};
+	}
+	int startEvent(uint32_t ip,const char* name);
+	bool hasEvents(const void* code) const { return code && m_embedded.code==code; }
+	bool inEvent() const { return m_inEvent; }
+#endif
+	bool campaignBusy() const {
+		return m_missionRunning || (m_hasMissionFlag && globalInt(m_missionFlagOff));
+	}
 	bool usesBuffer(const void* data) const { return m_ready && data && m_memBuf==data; }
 	const Header& header() const { return m_hdr; }
 	// Returns -1 for the native response and 200 for an explicitly empty rule.
@@ -1363,7 +1379,13 @@ public:
 	};
 	Descent descents[4]{};
 	void updateDescents(uint32_t ms);
-	bool saveMenuRequested() const { return m_saveMenuRequested; }
+	const Clothes& outfit() { initClothes(); return m_clothes; }
+    void restoreOutfit(const Clothes& clothes) {
+        m_clothes=clothes;
+        m_dressed=true;
+        if (m_host) m_host->buildClothes(clothes);
+    }
+    bool saveMenuRequested() const { return m_saveMenuRequested; }
 	void saveMenuShown() { m_saveMenuRequested = false; }
 	const WorldRules& rules() const { return m_rules; }
 	enum class GymSet : uint8_t { Weights, Treadmill, Bench, Bike, Lesson };
@@ -1671,6 +1693,16 @@ private:
 	Host* m_host = nullptr;
 	FILE* m_file = nullptr;
 	FILE* m_imgFile = nullptr;
+	#ifndef ARM9
+	static constexpr int8_t EventSlot = -2;
+	struct EmbeddedProgram {
+		const uint8_t* code;
+		uint32_t size;
+		Param* words;
+		unsigned count;
+	} m_embedded{};
+	bool m_inEvent = false;
+#endif
 	const uint8_t* m_memBuf = nullptr;
 	uint32_t m_memSize = 0;
 	bool m_ready = false;
@@ -1845,7 +1877,10 @@ private:
 		int duration;
 	} m_direct[17]{};
 	DirectTask* directTask(int actor) {
-		return actor==1 ? m_direct : actor>=100 && actor<116 ? &m_direct[actor-99] : nullptr;
+		if (actor==1) return m_direct;
+		if (actor<=0 || !m_host) return nullptr;
+		const int index=actor-m_host->firstScriptPed();
+		return index>=0 && index<16 ? &m_direct[index+1] : nullptr;
 	}
 	bool gangZoneAllowed(const char* key) const;
 	void advanceGangWar();
@@ -1883,7 +1918,7 @@ private:
 	int openSequence(Thread& t);
 	Run* running(int actor);
 	void cancelRun(int actor);
-	void clearActorTasks(int actor);
+	void clearActorTasks(int actor,bool immediate=true);
 	void submit(Thread& t, int actor, const Task& task);
 	void startTask(int actor, const Task& task);
 	void perform(Thread& thread, int actor, Sequence* s, int first, int last, TaskStage stage=Performing);

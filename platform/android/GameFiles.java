@@ -44,7 +44,7 @@ final class GameFiles {
                         visit(resolver, tree, child, root, path + "/", progress, buffer);
                     continue;
                 }
-                if (!lower.matches("data/.*|anim/(anim.img|ped.ifp)|models/(gta3.img|gta_int.img|player.img|particle.txd|fonts.txd|hud.txd|fronten2.txd|generic/vehicle.txd|txd/(loadscs|ld_.*).txd)|audio/(config/(eventvol.dat|banklkup.dat|pakfiles.dat)|sfx/(genrl|feet|pain_a|script)|streams/((ambience|aa|beats)\\.dsst|1(7[5-9]|8[0-4])\\.dbet))|samp/samp.img|movies/logo.mpg|text/american.gxt")) continue;
+                if (!lower.matches("data/.*|anim/(anim.img|cuts.img|ped.ifp)|models/(cutscene.img|gta3.img|gta_int.img|player.img|particle.txd|fonts.txd|hud.txd|fronten2.txd|generic/vehicle.txd|txd/(loadscs|ld_.*).txd)|audio/(config/(eventvol.dat|banklkup.dat|pakfiles.dat)|sfx/(genrl|feet|pain_a|script)|streams/((ambience|aa|beats|cutscene)\\.dsst|1(7[5-9]|8[0-4])\\.dbet))|samp/samp.img|movies/logo.mpg|text/american.gxt")) continue;
                 progress.accept(path);
                 File out = new File(root, path);
                 out.getParentFile().mkdirs();

@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "platform/pc/population.h"
 #include "platform/pc/pad_state.h"
 #include "src/multiplayer/nickname.h"
@@ -36,6 +37,7 @@
 #include "platform/pc/scm.h"
 #include "platform/pc/textdraw.h"
 #include "platform/pc/car.h"
+#include "platform/pc/bike_steering.h"
 #include "platform/pc/audio.h"
 #include "platform/pc/vehicle_velocity.h"
 #include "engine/input_bits.h"
@@ -463,7 +465,9 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             const float axis=previousTick-v.updated<350 ? fmaxf(-1,fminf(1,-v.steering/128.f)) : 0;
             c.rawSteer+=(axis-c.rawSteer)*(1-expf(-10*dt));
             const auto& handling=modelFor(c.type).handling;
-            c.steer=handling.steering_lock*.01745329252f*c.rawSteer*fabsf(c.rawSteer);
+            const float forward=motion[1]*cosf(c.heading)-motion[0]*sinf(c.heading);
+            c.steer=model.bike() ? bikeWheelAngle(model,c.rawSteer,forward,c.roll,true,c.surface[0]) :
+                handling.steering_lock*.01745329252f*c.rawSteer*fabsf(c.rawSteer);
             c.steerRear(handling.handling_flags,previousTick-v.updated<350 && v.remoteHandbrake,c.steer,50*dt);
         }
         if (moving && previousTick-v.updated<=150 && !v.correction) {
@@ -2791,23 +2795,33 @@ static struct ScriptPose {
     int task;
 } scripts[ScriptSlots];
 static uint32_t scriptClock;
-void stopScriptPose(int handle) {
+void stopScriptPose(int handle,bool smooth) {
     for (int i=1;i<ScriptSlots;i++) if (!handle || i==handle) {
-        scripts[i].avatar.clear();
-        scripts[i].action={};
+        auto& s=scripts[i];
+        s.action={};
+        s.task=0;
+        // Drop ownership now. Avatar::update snapshots the outgoing pose
+        // before releasing its IFP on the next locomotion frame.
+        if (!smooth || !s.avatar.clip) s.avatar.clear();
     }
 }
 bool drawScriptPose(int handle,const unsigned char* light) {
-    if (unsigned(handle)>=ScriptSlots || !scripts[handle].avatar.clip) return false;
+    if (unsigned(handle)>=ScriptSlots || (!scripts[handle].avatar.clip && !scripts[handle].avatar.blendMs)) return false;
     scripts[handle].avatar.draw(light);
     return true;
+}
+bool scriptBone(int handle,int node,scm::ObjectPose& out) {
+    if (handle<1 || handle>=ScriptSlots || mp_playing()) return false;
+    auto& a=scripts[handle].avatar;
+    if (a.clip || a.blendMs) return pc_ped::sampleBone(a.slot,a.pose,&a.state,node,out);
+    return handle==1 ? pc_ped::playerBone(node,out) : pc_ped::actorBone(handle,node,out);
 }
 void stepScripts(float dt) {
     scriptClock+=unsigned(lroundf(fminf(.25f,fmaxf(0,dt))*1000));
     openedBlock=false;
     for (int h=1;h<ScriptSlots;h++) {
         auto& s=scripts[h];
-        if (!*s.action.name) continue;
+        if (!*s.action.name && !s.avatar.clip && !s.avatar.blendMs) continue;
         const auto* npc=pc_ped::lookup(h);
         const auto& p=player::g;
         if (h==1 ? p.health<=0 || pc_car::current().occupied : !npc || !npc->health || npc->car) {
@@ -2816,8 +2830,16 @@ void stepScripts(float dt) {
         }
         mp::Spawn pos=h==1 ? mp::Spawn{p.x,p.y,p.z+.9f,p.heading*57.29578f,0} :
             mp::Spawn{npc->x,npc->y,npc->z+.9f,npc->heading*57.29578f,unsigned(npc->model)};
-        s.avatar.update(s.action,5000+h,pos,0,100,scriptClock);
-        if (!*s.action.name) stopScriptPose(h);
+        s.avatar.update(s.action,5000+h,pos,*s.action.name ? 0 : npc ? npc->speed : p.speed,100,scriptClock);
+        // A held final frame is still visible, but its non-looping task
+        // has completed and must let the next sequence clip take over.
+        if (s.action.freeze && !s.action.loop && s.avatar.clip &&
+            s.avatar.pose.duration>0 && s.avatar.pose.time>=s.avatar.pose.duration)
+            s.action={};
+        // A failed dictionary lookup must not lock an offline actor in 0812.
+        // A clip waiting for another actor's I/O budget has no retry deadline.
+        if (!s.avatar.clip && s.avatar.retry) s.action={};
+        if (!*s.action.name && !s.avatar.clip && !s.avatar.blendMs) stopScriptPose(h);
     }
 }
 void playAnimation(int actor,const scm::Animation& anim) {
@@ -2844,7 +2866,9 @@ float animationCommand(int actor,int op,const char* name,float value) {
         auto& s=scripts[actor];
         a=&s.avatar;
         task=s.task;
-        if (op==0x062e) return *s.action.name && value==task ? 1 : 7;
+        if (op==0x062e) return task && *s.action.name && value==task ? 1 : 7;
+        if (actor>1 && !a->clip && (op==0x0611 || op==0x0613 || op==0x061a))
+            return pc_ped::actorAnimation(actor,op,name);
     }
     if (op==0x062e) return a && a->clip && value==task ? 1 : 7;
     if (actor==1 && (!a->clip || mp_playing()) && !*game().action.name && (!game().action.special || game().action.special==1)
@@ -3420,7 +3444,7 @@ static void reportTuning() {
 }
 static int padValues[20];
 int pc_script_panel(void) {
-    return !mp_playing() && !mp_connecting() && pc_scm::runtime().activePanel();
+    return !mp_playing() && !mp_connecting() && (checkpoints::active() || pc_scm::runtime().activePanel());
 }
 
 int pc_pad_value(int pad,int button) {

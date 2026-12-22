@@ -201,8 +201,10 @@ static bool loadIndex(const char* archive,img_entry*& index,size_t& count) {
 
 Reader* openArchive(const char* name, Directory& out) {
 	if (!s_rootReady || !name) return nullptr;
+	const bool cut=same(name,"prolog1.ifp") || same(name,"prolog3.ifp") ||
+	               same(name,"intro1a.ifp") || same(name,"intro1b.ifp");
 	const bool samp=same(name,"samp.ifp");
-	const char* archive=samp ? "SAMP/SAMP.img" : "anim/anim.img";
+	const char* archive=cut ? "anim/cuts.img" : samp ? "SAMP/SAMP.img" : "anim/anim.img";
 	// Keep only the animation entry from the much larger multiplayer index.
 	if (samp && !s_sampChecked) {
 		s_sampChecked=true;
@@ -216,9 +218,18 @@ Reader* openArchive(const char* name, Directory& out) {
 			img_free(entries);
 		}
 	}
-	if (!samp && !s_index && !loadIndex(archive,s_index,s_indexCount)) return nullptr;
+	if (!cut && !samp && !s_index && !loadIndex(archive,s_index,s_indexCount)) return nullptr;
 	const img_entry* entry=samp ? &s_samp : nullptr;
-	if (!samp) for (size_t i=0;i<s_indexCount;i++)
+	img_entry scene{};
+	if (cut) {
+		img_entry* entries=nullptr;
+		size_t count=0;
+		if (!loadIndex(archive,entries,count)) return nullptr;
+		for (size_t i=0;i<count;i++) if (same(entries[i].name,name)) { scene=entries[i]; break; }
+		img_free(entries);
+		entry=&scene;
+	}
+	if (!cut && !samp) for (size_t i=0;i<s_indexCount;i++)
 		if (same(s_index[i].name,name)) { entry=&s_index[i]; break; }
 	if (!entry || !entry->size || entry->offset>LONG_MAX) return nullptr;
 	char path[PATH_MAX];
@@ -283,6 +294,12 @@ bool read(Reader* reader, uint32_t index, void* dst, uint32_t bytes) {
 	for (size_t i = 0; i < count; i++) {
 		ifp_sequence_info seq;
 		if (!ifp_sequence_view(pkg, index, i, &seq)) return false;
+		if (seq.bone<0 && (same(ifp_block_name(pkg),"prolog1") || same(ifp_block_name(pkg),"prolog3") ||
+		                   same(ifp_block_name(pkg),"intro1a") || same(ifp_block_name(pkg),"intro1b"))) {
+			const char* model=ifp_animation_name(pkg,index);
+			if (same(model,"cstaxi92") || same(model,"cscopcarla92")) seq.bone=pc_frame_tag(seq.name);
+			else if (!i) seq.bone=0;
+		}
 		if (seq.bone < INT16_MIN || seq.bone > INT16_MAX) return false;
 		const int shift = seq.translated ? shiftFor(pkg, index, i, seq.frames) : 0;
 		if (shift < 0) return false;

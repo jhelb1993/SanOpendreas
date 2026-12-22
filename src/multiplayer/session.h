@@ -243,6 +243,7 @@ class Session {
     scm::Inventory classGear{}, sentGear{};
     uint32_t aimSent{}, gearSent{}, died{}, downAt{};
     uint32_t statsTime{};
+    void retireTarget(unsigned kind,unsigned number);
     uint16_t targetPlayer=65535,targetActor=65535;
     bool trigger{}, sight{};
     uint8_t repeatWeapon{},releaseAim[32]{};

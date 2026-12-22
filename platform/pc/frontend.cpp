@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 // Boot sequence shared by SDL, vitaGL and the 3DS immediate-mode renderer.
 #include "platform/pc/frontend.h"
 #include "platform/pc/multiplayer.h"
@@ -26,7 +27,7 @@ float pc_text_width(const char*,float,unsigned limit=~0u);
 void pc_menu_text(const char*,float,float,float,unsigned);
 
 namespace {
-enum Screen { Movie, Title, Main, Modes, Servers };
+enum Screen { Movie, Title, Main, Modes, Servers, Load };
 Screen screen;
 unsigned cursor;
 // The boot script borrows the gameplay VM until PCDRIVE opens its buffer.
@@ -56,7 +57,7 @@ struct MenuProgram {
     uint8_t column[7]={0xdb,8,G,0,0,I,0};
     Label labels[1+scm::ScriptMenu::Rows];
     uint8_t first[9]={0x0e,9,G,0,0,I,0,0x4e,0};
-    uint8_t quit[9]={0x0e,9,G,0,0,I,2,0x4e,0};
+    uint8_t quit[9]={0x0e,9,G,0,0,I,3,0x4e,0};
     uint8_t query[18]={0xd7,8,G,0,0,G,4,0,0xd8,8,G,0,0,G,8,0,0x4e,0};
     uint8_t remove[7]={0xda,8,G,0,0,0x4e,0};
 };
@@ -64,7 +65,8 @@ constexpr MenuProgram mainPage=[] {
     MenuProgram page{};
     page.labels[1]="START";
     page.labels[2]="SAMP";
-    page.labels[3]="QUIT";
+    page.labels[3]="LOAD";
+    page.labels[4]="QUIT";
     return page;
 }();
 constexpr MenuProgram modePage=[] {
@@ -72,6 +74,7 @@ constexpr MenuProgram modePage=[] {
     page.labels[1]="STORY";
     page.labels[2]="YOLO";
     page.labels[3]="BACK";
+    page.labels[4]="";
     return page;
 }();
 bool menuActive;
@@ -111,6 +114,7 @@ bool openMenu(Screen next) {
 const char* caption(const char* key) {
     if (!strcmp(key,"START")) return "START GAME";
     if (!strcmp(key,"SAMP")) return "SA:MP";
+    if (!strcmp(key,"LOAD")) return "LOAD GAME";
     if (!strcmp(key,"QUIT")) return "QUIT GAME";
     if (!strcmp(key,"STORY")) return "STORY MODE";
     if (!strcmp(key,"YOLO")) return "YOLO MODE";
@@ -293,6 +297,8 @@ void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
         picture((width-w)/2,270-w*.375f,w,w*.75f);
     } else if (screen==Servers) {
         mp_draw(width,540);
+    } else if (screen==Load) {
+        checkpoints::draw(width);
     } else {
         const auto& column=pc_scm::runtime().activePanel()->columns[0];
         float w=fminf(width,1080);
@@ -300,7 +306,7 @@ void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
         float x=width*.5f-170;
         for (unsigned i=0;i<scm::ScriptMenu::Rows && *column.cells[i].key;++i) {
             const char* row=caption(column.cells[i].key);
-            float y=312+i*54;
+            float y=(screen==Main ? 258 : 312)+i*54;
             bool selected=cursor==i;
             if (selected) {
                 rectangle(x,y,340,48,0x182531);
@@ -332,12 +338,18 @@ void draw(float width,const char* loading=nullptr,int stage=0,int stages=1) {
 #ifdef __ANDROID__
 extern "C" unsigned touch_front(float x,float y) {
     if (screen==Movie || screen==Title) return FRONT_OK;
-    if (!menuActive || screen==Servers || fabsf(x)>170 || y<312 || y>=474) return 0;
-    const unsigned target=unsigned((y-312)/54);
-    if (target!=cursor) {
+    if (screen==Load) {
+        if (fabsf(x)>250 || y<94 || y>=445) return FRONT_BACK;
+        checkpoints::touch(unsigned((y-94)/39));
+        return FRONT_OK;
+    }
+    const int top=screen==Main ? 258 : 312;
+    if (!menuActive || screen==Servers || fabsf(x)>170 || y<top || y>=474) return 0;
+    const unsigned target=unsigned((y-top)/54);
+    for (int n=0;target!=cursor && n<4;n++) {
         auto& vm=pc_scm::runtime();
         vm.update(0);
-        if (!command(offsetof(MenuProgram,query),(cursor+1)%3==target ? FRONT_DOWN : FRONT_UP)
+        if (!command(offsetof(MenuProgram,query),FRONT_DOWN)
             || !command(offsetof(MenuProgram,query))) return 0;
         cursor=vm.globalInt(4);
     }
@@ -346,6 +358,18 @@ extern "C" unsigned touch_front(float x,float y) {
 #endif
 
 extern "C" void pc_front_open(const char* root) {
+    pc_scm::requestCampaign(false);
+#ifdef __3DS__
+    checkpoints::directory("sdmc:/3ds/sanopendreas");
+#elif defined(__vita__)
+    checkpoints::directory("ux0:data/sanopendreas");
+#elif defined(__SWITCH__)
+    checkpoints::directory("sdmc:/switch/sanopendreas");
+#else
+    char* folder=SDL_GetPrefPath(nullptr,"sanopendreas");
+    checkpoints::directory(folder);
+    SDL_free(folder);
+#endif
     if (!gamefiles_init(&files,root)) { screen=Main; return; }
     char path[PATH_MAX];
     if (gamefiles_resolve(&files,"movies/Logo.mpg",path))
@@ -369,6 +393,12 @@ extern "C" void pc_front_open(const char* root) {
 
 extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
     if (screen>=Main && !menuActive) return FRONT_GAME;
+    if (screen==Load) {
+        if (keys&FRONT_BACK) screen=Main;
+        else if (checkpoints::input(keys)) return FRONT_GAME;
+        if (width>0 && height>0) draw(540.f*width/height);
+        return FRONT_WAIT;
+    }
     dt=fminf(.12f,fmaxf(0,dt));
     elapsed+=dt;
     if (screen==Movie) {
@@ -399,7 +429,12 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
             if (!command(offsetof(MenuProgram,query),keys)) return FRONT_QUIT;
             const int row=vm.globalInt(8);
             if (row>=0) {
-                if (screen==Main && row==2) return FRONT_QUIT;
+                if (screen==Main && row==3) return FRONT_QUIT;
+                if (screen==Main && row==2) {
+                    checkpoints::browse(false);
+                    screen=Load;
+                    return FRONT_WAIT;
+                }
                 if (screen==Main && row==1) {
 #ifdef __3DS__
                     mp_boot_open("sdmc:/3ds/sanopendreas/multiplayer.cfg");
@@ -416,7 +451,10 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
 #endif
                     screen=Servers;
                 } else {
-                    if (screen==Modes && row!=2) return row ? FRONT_YOLO : FRONT_GAME;
+                    if (screen==Modes && row!=2) {
+                        pc_scm::requestCampaign(row==0);
+                        return row ? FRONT_YOLO : FRONT_GAME;
+                    }
                     if (!openMenu(screen==Main ? Modes : Main)) return FRONT_QUIT;
                 }
             }
@@ -430,11 +468,9 @@ extern "C" int pc_front_frame(unsigned keys,float dt,int width,int height) {
     if (width>0 && height>0) draw(540.f*width/height);
     return FRONT_WAIT;
 }
-#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
 extern "C" void pc_front_loading(int w,int h,const char* label,int stage,int stages) {
     if (w>0 && h>0) draw(540.f*w/h,label,stage,stages);
 }
-#endif
 extern "C" void pc_front_close() {
     closeMenu();
     stopMovie();

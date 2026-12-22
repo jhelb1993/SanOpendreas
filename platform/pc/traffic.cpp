@@ -1,3 +1,4 @@
+#include "game/vehicle_types.h"
 #include "platform/pc/script_world.h"
 #include "game/world.h"
 #include "platform/pc/police.h"
@@ -39,6 +40,7 @@ struct Driver {
     int stars,reverse,barrierTicks;
     unsigned responseTicks;
     float incidentX,incidentY;
+    float shuffleX,shuffleY;
     bool direct;
     Junction junction;
     Passing pass;
@@ -135,7 +137,7 @@ Node* onward(Node& a,Node& b,bool chase=false,Car* car=nullptr) {
         float u=n->p.x-b.p.x,v=n->p.y-b.p.y;
         float len=hypotf(u,v);
         if (len<8) continue;
-        if (car && car->avoidTransitions && fabsf(n->p.z-b.p.z)>len*.3f) continue;
+        if (car && car->avoidTransitions && fabsf(float(n->p.z)-b.p.z)>len*.3f) continue;
         float dot=(x*u+y*v)/(length*len);
         if (!chase && dot<-.65f) continue;
         float value=chase ? dot*.25f+(u*(player::g.x-b.p.x*.125f)+v*(player::g.y-b.p.y*.125f))/len
@@ -402,12 +404,17 @@ void advanceOrder(int i) {
     const auto& o=c.order;
     auto& d=drivers[i];
     const auto* driver=pc_ped::lookup(o.driver);
-    if (!c.exists || !c.health || !driver || !driver->health || driver->car!=i+1 ||
-        driver->seat!=-1 || driver->area!=world::area() || (c.occupied && !c.doorSeat)) {
+    // TASK_CAR_DRIVE_TO_COORD can direct the player while a script owns control.
+    const bool playerDriver=o.driver==1;
+    const bool seated=playerDriver
+        ? c.occupied && !c.doorSeat && !pc_scm::controlEnabled() && scm::coordinateMission(c.mission)
+        : driver && driver->health && driver->car==i+1 && driver->seat==-1 &&
+          driver->area==world::area() && (!c.occupied || c.doorSeat);
+    if (!c.exists || !c.health || !seated) {
         c.stopOrder();
         return;
     }
-    if (c.stage!=Stage::Free || driver->frozen || !c.cruise) { c.speed=0; return; }
+    if (c.stage!=Stage::Free || (!playerDriver && driver->frozen) || !c.cruise) { c.speed=0; return; }
     const float s=sinf(c.heading),co=cosf(c.heading);
     if (c.mission==1) {
         if (!d.from && !roadLeg(d,c,-s,co,true)) { c.stopOrder(); return; }
@@ -462,14 +469,61 @@ void advanceOrder(int i) {
             else d.legTicks=0;
         }
     } else d.legTicks=0;
+    const bool cyclist=coords && modelFor(c.type).ide.type==vehdata::VEH_BMX;
+    if (cyclist && !playerDriver && goal.speed>0 && c.engineOn()) {
+        // A stopped rider can put a foot down and shuffle sideways. Choose
+        // the less crowded side once and keep it until clear of the queue.
+        if (fabsf(c.speed)>.45f) d.stopped=0;
+        else if (++d.stopped>60) {
+            if (d.stopped==61) {
+                float best=-100;
+                d.shuffleX=d.shuffleY=0;
+                for (int k=0;k<12;k++) {
+                    float angle=k*.52359878f;
+                    float dx=cosf(angle),dy=sinf(angle);
+                    float score=dy*co-dx*s;
+                    Car probe=c;
+                    for (int j=1;j<=6;j++) {
+                        probe.x+=dx*.5f; probe.y+=dy*.5f;
+                        if (overlaps(probe,c) || !settle(probe)) break;
+                        score+=1;
+                    }
+                    if (score<=best) continue;
+                    best=score;
+                    d.shuffleX=dx*.033f; d.shuffleY=dy*.033f;
+                }
+            }
+            if (d.stopped>=150) { d.stopped=0; d.legTicks=0; }
+            Car step=c;
+            step.speed=0;
+            step.x+=d.shuffleX;
+            step.y+=d.shuffleY;
+            if (!overlaps(step,c) && settle(step)) c=step;
+            return;
+        }
+    }
+    float obstacle=12,avoid=0;
     for (const auto& b:cars) {
         if (&b==&c || !b.exists || b.noCollision || fabsf(b.z-c.z)>2 || (&b==lead && !formation)) continue;
         float dx=b.x-c.x,dy=b.y-c.y,ahead=dy*co-dx*s;
-        if (ahead>0 && fabsf(dx*co+dy*s)<2.25f)
-            goal.speed=fminf(goal.speed,50*scm::followingSpeed(goal.speed/50,ahead,5,c.speed/50,
+        // Two cyclists can pass side by side on the same lane.
+        const bool bikes=modelFor(c.type).bike() && modelFor(b.type).bike();
+        const float side=dx*co+dy*s;
+        if (cyclist && ahead>0 && ahead<obstacle && fabsf(side)<(bikes ? 1.f : 2.f) &&
+            fabsf(b.speed)<1 && ahead<hypotf(x,y)) {
+            // Steer past slow traffic before the following controller stops the
+            // bike. Keep contact resolution active throughout the manoeuvre.
+            obstacle=ahead;
+            avoid=copysignf(atan2f((bikes ? 1.4f : 3.f)-fabsf(side),ahead),side);
+            goal.speed=fminf(goal.speed,4.f);
+            continue;
+        }
+        if (ahead>0 && fabsf(side)<(bikes ? .85f : 2.25f))
+            goal.speed=fminf(goal.speed,50*scm::followingSpeed(goal.speed/50,ahead,bikes ? 2.f : 5.f,c.speed/50,
                 (vy(b)*co-vx(b)*s)/50,c.style,false));
     }
     float turn=goal.speed>0 ? remainderf(atan2f(-x,y)-c.heading,6.2831853f) : 0;
+    if (avoid && goal.speed>0 && fabsf(turn)<fabsf(avoid)) turn=avoid;
     if (fabsf(turn)>1.1f) goal.speed=fminf(goal.speed,5);
     Car next=c;
     next.brakeLights=c.speed>goal.speed+.5f;
@@ -485,6 +539,41 @@ void advanceOrder(int i) {
         c=next;
     }
 }
+}
+
+// CPathFind::FindNodeClosestToCoors. Keep only the requested nearest
+// open road nodes, including elevation to distinguish stacked roads.
+bool closestRoad(float x,float y,float z,int rank,float* out) {
+    if (rank<1 || rank>16 || world::area()) return false;
+    Node* nodes[16]{};
+    float distances[16]{};
+    int count=0;
+    for (const auto& area:areas) {
+        if (!area.count || area.left>x+160 || area.right<x-160 ||
+            area.bottom>y+160 || area.top<y-160) continue;
+        for (unsigned i=0;i<area.count;i++) {
+            auto& a=area.nodes[i];
+            float dx=a.p.x*.125f-x,dy=a.p.y*.125f-y,dz=a.p.z*.125f-z;
+            float d=dx*dx+dy*dy+dz*dz;
+            if (d>160*160 || (count==rank && d>=distances[rank-1]) || closed(a)) continue;
+            int k=count<rank ? count++ : rank-1;
+            while (k && d<distances[k-1]) {
+                nodes[k]=nodes[k-1]; distances[k]=distances[k-1]; --k;
+            }
+            nodes[k]=&a; distances[k]=d;
+        }
+    }
+    if (count<rank) return false;
+    const auto& a=*nodes[rank-1];
+    out[0]=a.p.x*.125f; out[1]=a.p.y*.125f; out[2]=a.p.z*.125f; out[3]=0;
+    for (int j=0;j<a.p.numLinks;j++) if (auto* b=link(a,j)) {
+        float dx=b->p.x-a.p.x,dy=b->p.y-a.p.y;
+        if (!dx && !dy) continue;
+        out[3]=atan2f(-dx,dy)*57.2957795f;
+        if (out[3]<0) out[3]+=360;
+        break;
+    }
+    return true;
 }
 
 // CStuckCarCheck. Search a real road leg before changing the vehicle.

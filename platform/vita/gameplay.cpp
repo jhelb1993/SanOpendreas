@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "platform/pc/group_commands.h"
 #include "platform/pc/pad_state.h"
 #include "src/multiplayer/codepage.h"
@@ -285,7 +286,9 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         pc_hud_draw(&view,Width,Height,0);
         return;
     }
-    if (pressed & SA_INPUT_PAUSE)
+    if (!paused && !mp_playing() && (held&SA_INPUT_AIM) && (pressed&SA_INPUT_PAUSE))
+        pc_request_save();
+    else if (pressed & SA_INPUT_PAUSE)
         paused = !paused;
     const bool panel=!freeCamera && !paused && pc_script_panel();
     const bool orders=!panel && !paused && !freeCamera && (held & SA_INPUT_AIM) &&
@@ -359,8 +362,9 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
         unsigned padButtons=buttons;
         if (!pc_vehicle_state().occupied_handle && (held&SA_INPUT_NOSE_UP))
             padButtons=(buttons&~SA_INPUT_NOSE_UP)|SA_INPUT_DUCK;
+        actions.steering_x=axis(controls.strafe);
         pc_sample_pad(padButtons,
-                      extra,axis(controls.strafe),-axis(controls.forward),axis(controls.turn),-axis(controls.look));
+                      extra,actions.steering_x,-axis(controls.forward),axis(controls.turn),-axis(controls.look));
         pc_play_move(&view, &actions, buttons, axis(controls.turn) * 2.3f, axis(controls.look) * 1.7f, dt);
     }
     pc_world_draw(&view, Width, Height);

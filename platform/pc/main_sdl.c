@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "platform/pc/group_commands.h"
 #include "platform/pc/pad_state.h"
 #include "platform/pc/hud.h"
@@ -233,6 +234,9 @@ int main(int argc, char **argv) {
                 event.cbutton.which==SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
                 int button=event.cbutton.button;
                 if (choice==FRONT_WAIT) front_keys|=pc_pad_menu(button);
+                else if (stage==READY && walking && !mp_playing() && button==SDL_CONTROLLER_BUTTON_START &&
+                         SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_LEFTSHOULDER))
+                    pc_request_save();
                 else if (stage==READY && mp_playing() && button==SDL_CONTROLLER_BUTTON_BACK)
                 {
                     if (mp_map_open() || SDL_GameControllerGetButton(pad,SDL_CONTROLLER_BUTTON_DPAD_DOWN)) mp_map_toggle();
@@ -378,6 +382,7 @@ int main(int argc, char **argv) {
                     case SDLK_n: taps|=PAD_NO; break;
                     case SDLK_BACKSPACE: taps|=PAD_BACK; break;
                     case SDLK_LCTRL: taps|=PAD_ACTION; break;
+                    case SDLK_F5: pc_request_save(); break;
                     case SDLK_F6: pc_weapon_toggle(); break;
                     case SDLK_q: pc_weapon_cycle(1); break;
                     case SDLK_r: pc_weapon_reload(); break;
@@ -464,7 +469,6 @@ int main(int argc, char **argv) {
             capture = 1;
         }
         if (stage < READY) {
-#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
             static const char* const labels[]={"Loading collisions","Loading player","Finding ground",
                                                "Loading vehicles","Loading pedestrians","Loading radar"};
             static int shown=-1;
@@ -476,9 +480,7 @@ int main(int argc, char **argv) {
                 pc_front_loading(w,h,labels[stage],stage,READY);
                 SDL_GL_SwapWindow(window);
             }
-#endif
-            // Bound archive work between event polls. Models can stream into
-            // the explorer while the collision index is being populated.
+            // Keep the loading screen up until the requested mode owns the camera.
             Uint32 start = SDL_GetTicks();
             do {
                 int result = stage == COLLISION ? pc_collision_step(&view.world) :
@@ -499,14 +501,10 @@ int main(int argc, char **argv) {
                     walking = 1;
                     break;
                 }
-#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
                 if (stage!=shown) break;
-#endif
             } while (SDL_GetTicks() - start < 8);
             previous = SDL_GetPerformanceCounter();
-#if defined(__SWITCH__) || defined(PC_PORTMASTER) || defined(__ANDROID__)
             if (stage<READY) continue;
-#endif
         }
         if (stage == READY) {
             mp_tick(SDL_GetTicks(),&view);
@@ -555,9 +553,13 @@ int main(int argc, char **argv) {
         SDL_GameController *active=focused && walking ? pad : NULL;
         uint32_t padButtons=active ? pc_pad_buttons(active,pc_vehicle_state().occupied_handle!=0) : 0;
 #ifdef __ANDROID__
-        if (focused && walking) buttons|=touch_buttons(pc_vehicle_state().occupied_handle!=0);
+        float touchX=0;
+        if (focused && walking) buttons|=touch_buttons(pc_vehicle_state().occupied_handle!=0,&touchX);
 #endif
-        const float x=!!(buttons&SA_INPUT_RIGHT)-!!(buttons&SA_INPUT_LEFT);
+        float x=!!(buttons&SA_INPUT_RIGHT)-!!(buttons&SA_INPUT_LEFT);
+#ifdef __ANDROID__
+        if (touchX) x=touchX;
+#endif
         const float y=!!(buttons&SA_INPUT_DOWN)-!!(buttons&SA_INPUT_UP);
         buttons|=padButtons;
         unsigned extra=taps;
@@ -594,8 +596,9 @@ int main(int argc, char **argv) {
             if (keys[SDL_SCANCODE_DOWN] || (extra&PAD_BACK)) buttons|=SA_INPUT_DOWN;
         }
         pc_group_input(walking && focused && (extra&PAD_YES),walking && focused && (extra&PAD_NO),view.yaw);
+        const float steeringX = !focused ? 0 : x || !active ? x : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTX);
         pc_sample_pad(focused ? buttons : 0,focused ? extra : 0,
-            !focused ? 0 : x || !active ? x : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTX),
+            steeringX,
             !focused ? 0 : y || !active ? y : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTY),
             active ? pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTX) : 0,
             active ? pc_pad_axis(active,SDL_CONTROLLER_AXIS_RIGHTY) : 0);
@@ -604,6 +607,7 @@ int main(int argc, char **argv) {
         const float mouse_turn = mx * .003f;
         pc_actions actions;
         pc_actions_update(buttons, buttons & ~previous_buttons, -view.yaw - mouse_turn - stickTurn*dt, dt, &actions);
+        actions.steering_x=steeringX;
         pc_pad_aim(&actions,padButtons,aim);
         previous_buttons = buttons;
         float speed = actions.sprint ? 55.0f : actions.walk ? 8.0f : 16.0f;

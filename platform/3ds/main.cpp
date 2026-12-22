@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "platform/pc/mp_projection.h"
 #include "src/multiplayer/codepage.h"
 #include "gpu.h"
@@ -326,7 +327,10 @@ int main() {
             chatTouch(down);
             down=held=0;
         }
-        if (down & KEY_START) {
+        if (ready && !paused && !mp_playing() && (held&KEY_L) && (down&KEY_START)) {
+            pc_request_save();
+            held=down=0;
+        } else if (down & KEY_START) {
             if (!ready || mp_visible() || mp_playing())
                 break;
             paused = !paused;

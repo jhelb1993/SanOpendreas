@@ -227,17 +227,6 @@ static void lerpTrans(Sequence s, const int16_t* ka, const int16_t* kb, int32_t 
 #endif
 }
 
-static void seqTrans(Sequence s, uint8_t cursor, int32_t t, s32* out) {
-	const int stride = anim_backend::keyStride(s);
-	const uint8_t* k = anim_backend::keys(s);
-	const int frames = usableFrames(s);
-	const int i = cursor < frames ? cursor : frames - 1;
-	const int16_t* ka = (const int16_t*)(k + i * stride);
-	const int16_t* kb = (const int16_t*)(k + (i + 1 < frames ? i + 1 : i) * stride);
-	lerpTrans(s, ka, kb, t, out);
-}
-
-// Same interpolation as seqTrans, scanning keys itself (does not touch cursors).
 static bool sampleTrans(Sequence s, int32_t t, s32* out) {
 	const int frames = usableFrames(s);
 	if (!anim_backend::hasTranslation(s) || frames < 1) return false;
@@ -385,9 +374,9 @@ void sampleLocal(const Skeleton* m, Player& p, Local* out) {
 		if (sq) {
 			const Keys keys = seqRot(sq, p.cursor[n], p.time, L.q);
 			if (anim_backend::hasTranslation(sq)) {
-				// Keep the original byte-cursor behaviour for unusually long tracks.
-				if (anim_backend::frames(sq) > 256) seqTrans(sq, p.cursor[n], p.time, L.t);
-				else lerpTrans(sq, keys.a, keys.b, p.time, L.t);
+				// The byte cursor is only a seek hint. Long cutscene tracks
+				// must use the full key pair selected for this frame.
+				lerpTrans(sq, keys.a, keys.b, p.time, L.t);
 				// Locomotion lives on the root bone (boneId 0): walk/run/sprint
 				// translate it by the whole stride. Same rule as
 				// FrameUpdateCallBackSkinnedWithVelocityExtraction: the XY

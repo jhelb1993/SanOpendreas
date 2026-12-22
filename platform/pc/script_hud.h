@@ -4,6 +4,6 @@
 
 namespace pc_scm {
 scm::SpriteCommands& scriptSprites();
-bool markerPosition(const scm::ScriptRadar::Marker& marker,float& x,float& y);
+bool markerPosition(const scm::ScriptRadar::Marker& marker,float& x,float& y,float* worldZ=nullptr);
 const char* messageText(const char* key);
 }

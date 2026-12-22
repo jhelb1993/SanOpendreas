@@ -102,6 +102,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
   - **Partial** — The local collision solver chooses the exit and falls back to the roof if both doors are blocked. Vehicle velocity stays driver-owned. The client bounds velocity components and ignores player impulses while frozen. The reference uses GTA's physics and native task timing.
 
 - [x] **16. Weapons, ammo and aiming** — Compared `CLocalPlayer::UpdateWeapons`, `CLocalPlayer::Process`, `CPed::GiveWeapon` and the weapon RPC handlers. Existing SCM paths include `048F`, `0555`, `01B2`, `017B` and `01B9`. No new VM handlers.
+  - The session clears camera and manual aim reports independently on stream-out, player quit and replacement. Tests cover ID reuse, identical IDs across pools, rejected replacements and duplicate removals.
   - Weapon grants select melee weapons too. Packet 204 sends slot changes and independent manual aim targets. Packet 205 repeats the current balance and drunk level after more than one second.
   - Linux packet tests passed with both pool sizes. Two-client open.mp tests confirmed that looking alone leaves the weapon target empty, then checked actor, player and cleared targets with camera reporting disabled. Vehicle hits passed in lag modes 0, 1 and 2. All eight targets built. Runtime tests were Linux-only.
   - **Partial** — Target selection uses our collision and aim ray. The local open.mp player camera getter reads the weapon target. RPC 168 still carries the camera player separately.

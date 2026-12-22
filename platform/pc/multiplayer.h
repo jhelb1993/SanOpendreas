@@ -2,7 +2,7 @@
 #include <stdint.h>
 #ifdef __cplusplus
 namespace pc_ped { struct State; }
-namespace scm { union Param; struct Animation; }
+namespace scm { struct ObjectPose; union Param; struct Animation; }
 namespace anim { struct Skeleton; }
 namespace mp { class Session; struct MapIcon; }
 namespace mp_game {
@@ -14,8 +14,9 @@ void streamError();
 unsigned hitReaction(const pc_ped::State* actor,float& weight);
 void captureBones(const pc_ped::State* actor,const anim::Skeleton& rig,const int32_t* matrices,float lift);
 int capacity();
+bool scriptBone(int handle,int node,scm::ObjectPose& out);
 void stepScripts(float dt);
-void stopScriptPose(int handle);
+void stopScriptPose(int handle,bool smooth=false);
 bool drawScriptPose(int handle,const unsigned char* light);
 float gravityScale();
 bool ghostCars();

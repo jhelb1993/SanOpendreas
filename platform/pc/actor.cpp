@@ -1,3 +1,7 @@
+#include "game/vehicle_types.h"
+#include "vehicle_light.h"
+#include <new>
+#include "platform/pc/assets/anim_source.h"
 #include "game/pedmove_core.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/fight.h"
@@ -14,6 +18,7 @@
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/scm.h"
 #include "game/scm_rules.h"
+#include "game/scm_objects.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
 #include "tools/portable/txd.h"
@@ -454,7 +459,7 @@ struct RideGroup {
 };
 RideGroup rides[]={
     {"bikes.ifp",{"BIKEs_jumponL","BIKEs_jumponR","BIKEs_getoffLHS","BIKEs_getoffRHS","BIKEs_Ride","BIKEs_passenger"}},
-    {"bmx.ifp",{"BMX_jumponL","BMX_jumponR","BMX_getoffLHS","BMX_getoffRHS","BMX_Ride"}},
+    {"bmx.ifp",{"BMX_jumponL","BMX_jumponR","BMX_getoffLHS","BMX_getoffRHS","BMX_Ride",nullptr,"BMX_pedal","BMX_still"}},
     {"vortex.ifp",{"CAR_jumpin_LHS","CAR_jumpin_RHS","VORTEX_getout_LHS","VORTEX_getout_RHS"}},
     {"rustler.ifp",{"Plane_getin","Plane_getin","Plane_getout","Plane_getout"}},
     {"shamal.ifp",{"SHAMAL_getin_LHS","SHAMAL_getin_LHS","SHAMAL_getout_LHS","SHAMAL_getout_LHS"}},
@@ -480,7 +485,7 @@ anim::Clip pc_car::vehicleClip(const Model& m,int motion,unsigned seat) {
         if (index>=0 && group.clip[index]) return animstore::entry(group.clip[index]);
     }
     if (index>=0 && m.specialized()) {
-        int group=m.bike() ? (m.ide.type==10 ? 1 : 0) : m.boat() ? (index>=4 ? 6 : 2) :
+        int group=m.bike() ? (m.ide.type==vehdata::VEH_BMX ? 1 : 0) : m.boat() ? (index>=4 ? 6 : 2) :
             m.rotor() ? -1 : !strcasecmp(m.ide.anims,"shamal") ? 4 : !strcasecmp(m.ide.anims,"nevada") ? 5 : 3;
         if (group>=0 && rides[group].clip[index]) return animstore::entry(rides[group].clip[index]);
     }
@@ -739,10 +744,20 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
             }
         }
     }
+    float pedalRate=0;
     if (movement>=PC_SEATED && movement<=PC_CLOSE_R && (mp_playing() || pc_car::current().exists)) {
         const auto& c=pc_car::current();
         clip=pc_car::vehicleClip(pc_car::modelFor(c.type),movement,
             movement==PC_SEATED && mp_playing() ? mp_game::seat() : c.doorSeat);
+        if (movement==PC_SEATED && pc_car::modelFor(c.type).ide.type==vehdata::VEH_BMX &&
+            !(mp_playing() ? mp_game::seat() : c.doorSeat)) {
+            const int pose=c.power>0 ? 6 : fabsf(c.speed)<.25f ? 7 : 4;
+            if (rides[1].clip[pose]) {
+                clip=animstore::entry(rides[1].clip[pose]);
+                name=rides[1].names[pose];
+                if (pose==6) pedalRate=fminf(1.8f,.65f+fabsf(c.speed)*.085f);
+            }
+        }
     }
     static float stride=0;
     const bool gait=isGait(movement);
@@ -778,7 +793,8 @@ extern "C" unsigned pc_actor_tick(int movement,float seconds) {
 	const float target=movement==PC_CRAWL || movement==PC_BREAST ? .22f : 0.f;
 	swimLift+=(target-swimLift)*fminf(1.f,seconds*16.f);
 	const float maxRate=movement==PC_DUCK_FWD || movement==PC_DUCK_BACK ? 1.f : 1.6f;
-    if (!nativePaused) ticks+=60*seconds*nativeRate*(gait && stride>0 ? fminf(maxRate,player::g.speed*stride) : 1.f);
+    if (pedalRate) playback.loop=true;
+    if (!nativePaused) ticks+=60*seconds*(pedalRate ? pedalRate : nativeRate)*(gait && stride>0 ? fminf(maxRate,player::g.speed*stride) : 1.f);
     const int start=playback.time;
     if (ticks>=1) anim::advance(playback,int(ticks));
 	if (blendTime>0) {
@@ -1272,7 +1288,10 @@ void pc_chute::draw(float x,float y,float z,float heading,unsigned id,float phas
     glPopAttrib();
 }
 
+#include "prologue.inc"
+
 extern "C" void pc_actor_draw(const unsigned char light[3]) {
+    if (drawPrologue(light)) return;
     if (mp_spectating()) return;
     if (!mp_playing() && mp_game::drawScriptPose(1,light)) return;
     // Door clips are relative to the vehicle. Bind the same root motion
@@ -1365,6 +1384,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
 }
 
 extern "C" void pc_actor_close() {
+    pc_scm::closeCast();
     alternateSlot=-1;
 	if (archive) fclose(archive);
 	img_free(entries);
@@ -1621,7 +1641,7 @@ static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* cu
         const float kick=pc_weapons::recoil(weapon,s.shotAge,s.duck);
         if (s.motion==Seated && pc_weapons::driveClipReady(s.seatYaw,s.driveRight))
             aimSeat(rig,world,s.aimPitch-3.f*kick,s.seatYaw,weight);
-        else if (mp_playing())
+        else if (mp_playing() || (!localPlayer && s.motion!=Seated))
             aimArms(rig,world,weapon,s.aimPitch,kick,s.motion!=Seated && pc_weapons::twin(weapon,&s),weight,s.seatYaw);
     }
     if (localPlayer && !mp_playing()) playerGaze(rig,world);
@@ -1630,6 +1650,36 @@ static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* cu
 }
 // Sample independently of visibility. Off-screen actors may never have
 // rendered, and the 3DS renderer can skip poses at long distances.
+bool sampleBone(int slot,anim::Player& pose,const State* state,int node,scm::ObjectPose& out) {
+    // ePedNode -> HAnim bone tag. Some scripts already pass a hand tag.
+    static constexpr int tags[]={0,3,5,32,22,34,24,41,51,43,53,52,42,33,23,31,21,4,8};
+    if (slot<0 || slot>PlayerSkin || !pose.clip.data) return false;
+    const int tag=unsigned(node)<sizeof tags/sizeof *tags ? tags[node] : node;
+    auto& rig=slot==PlayerSkin ? skeleton : civilians[slot].rig;
+    for (int i=0;i<rig.numBones;i++) if (rig.nodes[i].boneId==tag) {
+        anim::Local locals[N];
+        s32 world[N*12];
+        snapshot(slot,pose,locals);
+        if (state) composePose(*state,rig,locals,world);
+        else {
+            const anim::Local* layer=locals;
+            const s32 weight=4096;
+            anim::blendWorld(&rig,&layer,&weight,1,world);
+        }
+        const auto* m=world+i*12;
+        for (int k=0;k<3;k++) {
+            out.pos[k]=m[9+k]/4096.f;
+            for (int j=0;j<3;j++) out.basis[k][j]=m[k*3+j]/4096.f;
+        }
+        out.pos[2]+=slot==PlayerSkin ? lift : civilians[slot].height;
+        out.updateHeading();
+        return true;
+    }
+    return false;
+}
+bool playerBone(int node,scm::ObjectPose& out) {
+    return sampleBone(PlayerSkin,playback,nullptr,node,out);
+}
 bool sampleHitPose(int slot,const State& state,anim::Player& playback,mp::HitPose& body) {
     if (slot<0 || slot>=PlayerSkin || !playback.clip.data) return false;
     auto& m=civilians[slot];

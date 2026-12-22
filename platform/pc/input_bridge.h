@@ -5,6 +5,7 @@
 
 typedef struct {
 	float world_x, world_y;
+	float steering_x; // Left negative, right positive, after stick dead zone.
 	int walk, sprint, jump, attack, aim, interact;
 	int duck;
 	int free_aim; // Mouse sight line, independent of the controller lock.

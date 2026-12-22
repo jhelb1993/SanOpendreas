@@ -400,6 +400,13 @@ void Session::weaponTarget(unsigned player,unsigned actor) {
     targetActor=actor;
     sendGear(true);
 }
+// A stream ID can be reused before the next local raycast. Camera and
+// weapon reports have independent targets, even for the same numeric ID.
+void Session::retireTarget(unsigned kind,unsigned number) {
+    if (kind>=4 || number>=65535) return;
+    if (visibility.sent && visibility.last[kind]==number) cameraTarget(4,65535);
+    if ((kind==2 && targetPlayer==number) || (kind==3 && targetActor==number)) weaponTarget();
+}
 void Session::requestScores() {
     if (phase!=Phase::Playing || (requestedScores && now-lastScores<2000)) return;
     requestedScores=true;
@@ -1797,10 +1804,11 @@ void Session::actorRpc(unsigned code,const uint8_t* p,unsigned n) {
         float hp=real(p+22);
         if (!validSkin(pos.skin,&downloads) || !inWorld(pos.x,pos.y,pos.z) ||
             !std::isfinite(pos.angle) || !std::isfinite(hp)) return;
+        if (a) retireTarget(3,number);
         if (!a) for (auto& slot:actors) if (slot.id<0) { a=&slot; break; }
         if (a) *a={number,pos,fmaxf(0,hp),p[26]!=0,{},++actorRevision};
     } else if (a) {
-        if (code==172) *a={};
+        if (code==172) { retireTarget(3,number); *a={}; }
         else if (code==175 && n>=6 && std::isfinite(real(p+2))) a->pos.angle=real(p+2);
         else if (code==176 && n>=14 && inWorld(real(p+2),real(p+6),real(p+10))) {
             a->pos.x=real(p+2); a->pos.y=real(p+6); a->pos.z=real(p+10);
@@ -2580,6 +2588,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     if (scene.rpc(code,p,n,motionTime,config.dl ? &downloads : nullptr)) {
         if (n>=2 && (code==47 || (code==44 && priorGeneration!=scene.generation))) {
             unsigned object=integer(p,2);
+            retireTarget(0,object);
             // CObjectPool::Create deletes an existing ID first. Only
             // invalidate bindings after a replacement passed validation.
             if (preview.object==int(object)) {
@@ -2712,6 +2721,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             if (model<400 || model>611 || !inWorld(pos.x,pos.y,pos.z) || !std::isfinite(pos.angle+hp)) return;
             if (lastDriven==number) lastDriven=0;
             if (damageVehicle==number) damageVehicle=0;
+            if (v) retireTarget(1,number);
             if (!v) for (auto& candidate:cars) if (!candidate.id) {
                 v=&candidate;
                 carSlot[number]=uint8_t(v-cars+1);
@@ -2990,6 +3000,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         Spawn data{real(p+7),real(p+11),real(p+15),real(p+19),integer(p+3,4)};
         if (!validSkin(data.skin,&downloads) || who==id || who>=1000 || !inWorld(data.x,data.y,data.z) || !std::isfinite(data.angle)) return;
         auto* r=incomingPeer(who);
+        if (r) retireTarget(2,who);
         if (!r) for (auto& peer:peers) if (peer.id<0) {
             r=&peer;
             peerSlot[who]=uint8_t(r-peers+1);
@@ -3043,6 +3054,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if ((code==163 || code==138 || code==166) && n>=2) {
         if (auto* r=incomingPeer(integer(p,2))) {
+            if (code!=166) retireTarget(2,r->id);
             if (code==166) markDead(*r);
             else if (!waitingPeers.erase(r)) {
                 peerSlot[r->id]=0;
@@ -3771,6 +3783,7 @@ bool Session::protectedVehicle(unsigned number,unsigned attacker) const {
 void Session::removeVehicle(Vehicle& item) {
     auto* v=&item;
     const unsigned number=v->id;
+    retireTarget(1,number);
     carSlot[number]=0;
     for (auto& cab:cars) if (cab.trailer==number) cab.trailer=0;
     for (unsigned i=0;i<waitingCars.count;i++) {

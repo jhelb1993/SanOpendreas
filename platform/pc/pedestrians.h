@@ -9,7 +9,7 @@ extern "C" {
 }
 
 namespace mp { struct HitPose; }
-namespace scm { enum class Reaction : uint8_t; struct Combat; struct AimOrder; }
+namespace scm { struct ObjectPose; enum class Reaction : uint8_t; struct Combat; struct AimOrder; }
 namespace pc_ped {
 constexpr int Civilians=32, GangCount=8, GangSkins=3;
 constexpr int Models=Civilians+GangCount*GangSkins+1, Capacity=15;
@@ -126,6 +126,10 @@ unsigned activeGaitId();
 int cachedSkin(unsigned model);
 int networkSkin(unsigned model,unsigned id);
 void releaseModel(int slot);
+bool sampleBone(int slot,anim::Player& pose,const State* state,int node,scm::ObjectPose& out);
+bool playerBone(int node,scm::ObjectPose& out);
+float actorAnimation(int handle,int op,const char* name);
+bool actorBone(int handle,int node,scm::ObjectPose& out);
 void snapshot(int slot,anim::Player& pose,anim::Local* out,anim::Player* legs=nullptr);
 bool bindAnimation(int slot,anim::Player& pose,anim::Clip clip);
 bool drawDriver(int id,const unsigned char light[3]);

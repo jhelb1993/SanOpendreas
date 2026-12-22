@@ -265,6 +265,10 @@ void Vm::shutdown() {
 	}
 	m_memBuf = nullptr;
 	m_memSize = 0;
+#ifndef ARM9
+	m_embedded = {};
+	m_inEvent = false;
+#endif
 	m_globalBytes = 0;
 	m_ready = false;
 	m_hdr = {};
@@ -296,6 +300,13 @@ bool Vm::ensureStorage() {
 
 bool Vm::readBytes(uint32_t off, void* dst, uint32_t len, int8_t streamSlot) {
 	if (len == 0) return true;
+#ifndef ARM9
+	if (streamSlot == EventSlot) {
+		if (!m_embedded.code || off > m_embedded.size || len > m_embedded.size-off) return false;
+		memcpy(dst,m_embedded.code+off,len);
+		return true;
+	}
+#endif
 	if (streamSlot >= 0 && streamSlot < MAX_STREAM_SLOTS) {
 		const StreamSlot& s = m_streamSlots[streamSlot];
 		if (!s.data || off > s.size || len > s.size - off) return false;
@@ -795,6 +806,13 @@ void Vm::readArrayInfo(Thread& t, bool advanceIp, uint16_t& base, int32_t& idx) 
 // Private scratch words avoid allocating or overwriting MAIN's globals.
 // Outdoor scripts use locals 0..9 followed by the mapped scalars below.
 Param* Vm::mapGlobal(Thread& t, uint16_t off) {
+	#ifndef ARM9
+	if (t.mapScript==Thread::Embedded) {
+		if (!(off&3) && off/4u<m_embedded.count) return &m_embedded.words[off/4];
+		t.faulted=true;
+		return nullptr;
+	}
+#endif
 	if (t.mapScript==Thread::Gym) return gymGlobal(t,off);
 	if (t.mapScript==Thread::Barber) {
 		// BARB setup uses no local variables. Keep its camera and position
@@ -1102,6 +1120,16 @@ bool Vm::skipOneParam(Thread& t, bool zeroIfVar) {
 }
 
 // --- Thread Lifecycle -------------------------------------------------------
+
+#ifndef ARM9
+int Vm::startEvent(uint32_t ip,const char* name) {
+	if (!m_ready || !m_file || !m_embedded.code || !m_embedded.words ||
+	    ip>=m_embedded.size || !ensureStorage()) return -1;
+	const int id=allocateThread(ip,ip,name,false,EventSlot);
+	if (id>=0) m_threads[id].mapScript=Thread::Embedded;
+	return id;
+}
+#endif
 
 int Vm::startThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool isMission, int8_t streamSlot) {
 	const uint32_t limit = (streamSlot >= 0 && streamSlot < MAX_STREAM_SLOTS)
@@ -1530,13 +1558,16 @@ Vm::Run* Vm::running(int actor) {
 	return nullptr;
 }
 
-void Vm::clearActorTasks(int actor) {
+void Vm::clearActorTasks(int actor,bool immediate) {
+	if (actor<=0) return;
 	if (const int slot=speechSlot(actor); slot>=0 && m_voices[slot].speechOp==0x05C1)
 		clearVoice(slot);
 	cancelRun(actor);
 	leaveAttractor(actor);
 	clearLook(actor);
-	if (m_host) m_host->taskClear(actor);
+	if (!m_host) return;
+	if (immediate) m_host->taskClear(actor);
+	else m_host->taskClearSmooth(actor);
 }
 
 void Vm::cancelRun(int actor) {
@@ -1800,6 +1831,7 @@ void Vm::advancePendingAnim(uint32_t ms) {
 		if (!m_host->doesCharExist(actor) || m_host->isCharDead(actor)) { p = {}; continue; }
 		if (s.clip.task == 0x0605 || s.clip.task == 0x0812) {
 			if (!m_host->deferAnimation(actor,s.clip)) m_host->playAnimation(actor,s.clip);
+			else if (m_host->animationBlocked(actor)) continue;
 			else if (ms < 2000-p.elapsed) { p.elapsed+=ms; continue; }
 			p={};
 			continue;
@@ -2155,6 +2187,7 @@ void Vm::startTask(int actor, const Task& task) {
 	case 0x05C4:
 		m_host->playAnimation(actor, {"handsup", "ped", task.op, a[0].i, 8, false, true, true, false, false, false});
 		break;
+	case 0x0647: clearLook(actor); break;
 	case 0x05BF: case 0x05C0: case 0x0655: case 0x06A9: {
 		clearLook(actor);
 		const Parent kind = task.op == 0x05BF ? Parent::Char : task.op == 0x05C0 ? Parent::Car :
@@ -2249,15 +2282,15 @@ void Vm::startTask(int actor, const Task& task) {
 		if (o->hand && (o->parentHandle != actor || o->hand != hand)) break;
 		auto* old = m_host->objects.held(actor,hand);
 		for (float v : c.offset) if (!isfinite(v)) return;
-		// Approximate the hand in the upright actor frame.
 		ObjectPose local{};
-		local.pos[0] = c.offset[0] + (c.bone == 34 ? -.3f : .3f);
-		local.pos[1] = c.offset[1] + .35f;
-		local.pos[2] = c.offset[2] + .9f;
-		local.rotate(0,0,90.f*(c.orientation & 3));
+		memcpy(local.pos,c.offset,sizeof local.pos);
+		local.rotate(0,0,0);
 		if (!m_host->attachObject(c.object,Parent::Char,actor,local)) break;
 		if (old && old != o) m_host->dropHeld(actor,hand,false);
 		o->hand = hand;
+		o->holdNode = uint8_t(c.bone);
+		o->holdFlags = uint8_t(c.orientation);
+		m_host->updateAttachments();
 		if (c.name[0] && strcmp(c.name,"NULL")) {
 			Animation anim{};
 			memcpy(anim.name,c.name,sizeof c.name);
@@ -4176,6 +4209,21 @@ bool Host::touchesObject(Parent kind, int h, const Object& o, int object) {
 	return contacts::boxes(p.pos,p.basis,half,o.pos,o.basis,box);
 }
 
+// CTaskSimpleHoldEntity::SetPedPosition. A ped node is not a HAnim tag.
+// Flag 0x10 transforms both the offset and the object axes by the bone.
+void Host::composeHeld(Object& o,const ObjectPose& actor) {
+	ObjectPose bone{},local{};
+	if (!heldBone(o.parentHandle,o.holdNode,bone)) {
+		bone.pos[0]=(o.holdNode==5 || o.holdNode==34) ? -.3f : .3f;
+		bone.pos[1]=.35f;
+		bone.pos[2]=.9f;
+		bone.rotate(0,0,0);
+	}
+	if (!(o.holdFlags&0x10)) bone.rotate(0,0,0);
+	local.compose(bone,o.local);
+	o.compose(actor,local);
+}
+
 void Host::dropHeld(int actor, int hand, bool throwing) {
 	auto* o = objects.held(actor,hand);
 	if (!o) return;
@@ -4316,7 +4364,8 @@ void Host::updateAttachments() {
 			if (o.parent == Parent::Object && (pending & (1u << (o.parentHandle-1)))) continue;
 			ObjectPose pose;
 			if (parentPose(o.parent, o.parentHandle, pose)) {
-				o.compose(pose, o.local);
+				if (o.hand && o.parent==Parent::Char) composeHeld(o,pose);
+				else o.compose(pose, o.local);
 				o.dirty = true;
 			} else o.detach();
 			pending &= ~(1u << i);
@@ -4897,6 +4946,9 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			t.sceneTicket = 0;
 			uint32_t ops = 0;
 			bool traced=false;
+#ifndef ARM9
+			m_inEvent = t.streamSlot==EventSlot;
+#endif
 			while (t.active && !t.faulted && ops < maxOpsPerThread) {
 #if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_RYDERTEST)
 				const uint32_t before = t.ip - t.baseIp;
@@ -4914,6 +4966,9 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 				ops++;
 				if (r != 0) break;
 			}
+#ifndef ARM9
+			m_inEvent = false;
+#endif
 		}
 		if (t.mapScript==Thread::Barber && (!t.active || t.faulted || (int32_t)(m_timeMs-m_barberDeadline)>=0)) {
 			t.active=false;
@@ -5353,7 +5408,6 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			collectParams(t, 4);
 			t.switchVal = m_params[0].i;
 			t.switchRemaining = m_params[1].i;
-			t.switchHasDefault = m_params[2].i != 0;
 			t.switchDefault = m_params[3].i;
 		}
 		// Both forms occupy 18 parameters, even for a single case.
@@ -5372,7 +5426,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 			}
 		}
 		if (matched) updatePc(t, target);
-		else if (!t.switchRemaining && t.switchHasDefault) updatePc(t, t.switchDefault);
+		// Without a default case the compiler supplies the end label here.
+		else if (!t.switchRemaining) updatePc(t, t.switchDefault);
 		return 0;
 	}
 
@@ -8466,7 +8521,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	}
 	case 0x0647: // CLEAR_LOOK_AT
 		collectParams(t, 1);
-		if (!t.faulted) clearLook(m_params[0].i);
+		if (t.faulted) return 2;
+		if (m_params[0].i==-1) {
+			Task task{};
+			task.op=op;
+			submit(t,-1,task);
+		} else clearLook(m_params[0].i);
 		return 0;
 	case 0x05BF: case 0x05C0: case 0x0655: case 0x06A9: // TASK_LOOK_AT_*
 	case 0x0677: // TASK_CHAT_WITH_CHAR
@@ -8634,7 +8694,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0792: // CLEAR_CHAR_TASKS_IMMEDIATELY char
 		collectParams(t, 1);
 		if (t.faulted) return 2;
-		clearActorTasks(m_params[0].i);
+		clearActorTasks(m_params[0].i,op==0x0792);
 		return 0;
 	case 0x0449: // IS_CHAR_SITTING_IN_ANY_CAR
 	case 0x00DF: // IS_CHAR_IN_ANY_CAR char
@@ -10451,6 +10511,8 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x069A: // ATTACH_OBJECT_TO_OBJECT
 	case 0x069B: { // ATTACH_OBJECT_TO_CHAR
 		collectParams(t, 8);
+		if (t.faulted) return 2;
+		for (int i=2;i<8;i++) if (!isfinite(m_params[i].f)) return 0;
 		if (m_host) {
 			const Parent kind = op == 0x0681 ? Parent::Car : op == 0x069A ? Parent::Object : Parent::Char;
 			ObjectPose local;

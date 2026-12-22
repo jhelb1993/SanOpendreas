@@ -43,6 +43,7 @@ void release(Clip* c);
 // Loads and keeps one permanent reference (resident set).
 bool pin(int block, const char* name);
 anim::Clip entry(const Clip* c);
+bool matches(anim::Clip clip,const char* name);
 
 // Drops unreferenced clips until the cache fits `budget` bytes.
 void trim(uint32_t budget);

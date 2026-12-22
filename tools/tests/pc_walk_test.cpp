@@ -1,3 +1,4 @@
+#include "platform/pc/checkpoints.h"
 #include "platform/pc/script_audio.h"
 #include "platform/pc/script_hud.h"
 #include "platform/pc/preview.h"
@@ -38,11 +39,13 @@ extern "C" {
 #include "platform/pc/climb.h"
 #include "platform/pc/multiplayer.h"
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/resource.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include "mp_short_rpc.h"
 #include "platform/pc/car.h"
+#include "platform/pc/bike_steering.h"
 #include "platform/pc/tyre_effects.h"
 #include "game/skidmarks.h"
 #include "audio/aebankloader.h"
@@ -510,6 +513,16 @@ static void testScmPlayerCommands() {
     check({0xb9,1,I,2,I});
 }
 
+// Measure the path in the starting frame. A correct steering sign alone
+// does not guarantee that the vehicle actually moves to the intended side.
+static void checkTurn(const pc_car::Car& start,const pc_car::Car& end,int sign,int model) {
+    const float left=-(end.x-start.x)*cosf(start.heading)-(end.y-start.y)*sinf(start.heading);
+    const float yaw=remainderf(end.heading-start.heading,6.2831853f);
+    fprintf(stderr,"Steering %d %s: heading %.2f deg, left %.3f m after 20 ticks at initial 7 m/s\n",
+            model,sign>0 ? "left" : "right",yaw*57.29578f,left);
+    assert(sign*yaw>0 && sign*left>0 && sign*end.yawRate>0);
+}
+
 static void rulesTest() {
     testScmPlayerCommands();
     {
@@ -680,6 +693,40 @@ static void rulesTest() {
             return result;
         };
         auto out=[&]{return vm.globalInt(0);};
+        {
+            vm.setGlobalFloat(32,p.x);
+            vm.setGlobalFloat(36,p.y);
+            vm.setGlobalFloat(40,p.z);
+            auto distance=[&] { return hypotf(hypotf(vm.globalFloat(0)-p.x,vm.globalFloat(4)-p.y),
+                                             vm.globalFloat(8)-p.z); };
+            assert(exec({0xc1,2,G,32,0,G,36,0,G,40,0,G,0,0,G,4,0,G,8,0}));
+            const float first=distance();
+            assert(first<160);
+            assert(exec({0xd3,3,G,32,0,G,36,0,G,40,0,G,0,0,G,4,0,G,8,0,G,12,0}));
+            assert(distance()==first && vm.globalFloat(12)>=0 && vm.globalFloat(12)<360);
+            assert(exec({0xd3,4,G,32,0,G,36,0,G,40,0,I,2,G,0,0,G,4,0,G,8,0}));
+            const float second=distance();
+            assert(second>=first && second<160);
+            assert(exec({0xf8,6,G,32,0,G,36,0,G,40,0,I,2,G,0,0,G,4,0,G,8,0,G,12,0}));
+            assert(distance()==second && vm.globalFloat(12)>=0 && vm.globalFloat(12)<360);
+            vm.setGlobalFloat(32,10000);
+            assert(!exec({0xc1,2,G,32,0,G,36,0,G,40,0,G,0,0,G,4,0,G,8,0}));
+            assert(!out() && !vm.globalInt(4) && !vm.globalInt(8));
+        }
+        {
+            while (!pc_hud_step(&view)) {}
+            run({0xd8,3});
+            assert(vm.saveMenuRequested() && !run({0xd9,3}));
+            pc_actions idle{};
+            pc_play_move(&view,&idle,0,0,0,.016f);
+            assert(checkpoints::active() && vm.saveMenuRequested());
+            pc_hud_draw(&view,640,360,0);
+            assert(!vm.saveMenuRequested() && run({0xd9,3}));
+            pc_sample_pad(SA_INPUT_SECONDARY,0,0,0,0,0);
+            pc_play_move(&view,&idle,0,0,0,.016f);
+            pc_sample_pad(0,0,0,0,0,0);
+            assert(!checkpoints::active() && run({0xfa,9}) && !run({0xfa,9}));
+        }
         {
             // 0330 bypasses exhaustion without refilling the normal reserve.
             const auto saved=p;
@@ -1670,7 +1717,7 @@ static void rulesTest() {
             run({0x15,6,G,24,0,0xba,5,I,255,I,100,0x16,6,G,24,0});
             exec({0x18,6,G,28,0,G,24,0});
             auto sequenceStatus=[&] {
-                run({0x2e,6,G,28,0,S,0x18,6,G,0,0});
+                exec({0x2e,6,G,28,0,S,0x18,6,G,0,0});
                 return out();
             };
             assert(sequenceStatus()==1 && pc_ped::ordered(actor,0x05BA));
@@ -1702,6 +1749,68 @@ static void rulesTest() {
             run({0x23,2,G,28,0,I,80});
             exec({0x0e,8,G,28,0,G,0,0});
             assert(out()==9 && exec({0x4f,7,G,28,0,I,9}));
+            // INTRO2 controls individual branches. Walk through the real IPL
+            // boxes and return from a shared interior to the original store.
+            {
+                const auto before=p;
+                const auto car=current();
+                current().occupied=false;
+                current().stage=Stage::Free;
+                auto walk=[&](float x,float y,float z) {
+                    pc_walk_resume(x,y,z);
+                    updateScript(16);
+                };
+                point(2070.86f,-1793.84f,12.661f);
+                vm.setGlobalFloat(44,2.f);
+                auto shop=[&](uint8_t on) { exec({0xfb,7,T,'B','A','R','B','E','R','S',0,I,on}); };
+                auto barber=[&] { walk(2070.86f,-1793.84f,12.661f); };
+                vm.setGlobalFloat(48,411.5f);
+                vm.setGlobalFloat(52,-15.f);
+                vm.setGlobalFloat(56,1001.f);
+                run({0x8a,1,G,48,0,G,52,0,G,56,0,G,60,0,0x8b,1,G,60,0,I,3});
+                assert(vm.globalInt(60)>0);
+                exec({0xdc,8,G,60,0,G,32,0,G,36,0,G,44,0});
+                const auto& icon=radar.slots[vm.globalInt(60)-1];
+                float mx,my,mz;
+                assert(pc_scm::markerPosition(icon,mx,my,&mz));
+                assert(hypotf(mx-2070.86f,my+1793.84f)<.01f && fabsf(mz-12.661f)<.01f);
+                shop(0);
+                barber();
+                assert(!world::area());
+                shop(1);
+                exec({0xe7,8,I,1});
+                barber();
+                assert(!world::area());
+                exec({0xe7,8,I,0});
+                exec({0xb4,9,G,32,0,G,36,0,G,44,0,S,128,0,I,1});
+                barber();
+                assert(!world::area());
+                exec({0xb4,9,G,32,0,G,36,0,G,44,0,S,128,0,I,0});
+                walk(2071.9f,-1793.84f,12.661f);
+                assert(!world::area());
+                barber();
+                assert(world::area()==2 && hypotf(p.x-411.626f,p.y+21.4333f)<.01f);
+                assert(pc_scm::markerPosition(icon,mx,my,&mz) && mx==411.5f && my==-15 && mz==1001);
+                assert(pc_scm::markerPosition(icon,mx,my) && mx==411.5f && my==-15);
+                updateScript(16);
+                shop(0);
+                walk(411.626f,-23.3333f,1000.8f);
+                assert(!world::area() && hypotf(p.x-2074,p.y+1793.94f)<.01f);
+                assert(pc_scm::markerPosition(icon,mx,my) && fabsf(mx-2070.86f)<.01f);
+                shop(1);
+                updateScript(16);
+                walk(2105.32f,-1806.49f,12.6941f);
+                assert(world::area()==5 && hypotf(p.x-372.352f,p.y+131.651f)<.01f);
+                updateScript(16);
+                assert(!pc_scm::markerPosition(icon,mx,my,&mz));
+                run({0x64,1,G,60,0});
+                walk(372.352f,-133.551f,1000.45f);
+                assert(!world::area() && hypotf(p.x-2103.46f,p.y+1806.59f)<.01f);
+                pc_walk_restart(&view,before.x,before.y,before.z,before.heading);
+                updateScript(16);
+                current()=car;
+                p=before;
+            }
             point(2309.62f,-1643.63f,13.8385f);
             exec({0xad,8,G,28,0,G,32,0,G,36,0,G,44,0});
             exec({0x4c,9,G,28,0,G,0,0,G,4,0,G,8,0,G,12,0});
@@ -1755,6 +1864,140 @@ static void rulesTest() {
             exec({0xba,6,G,28,0,G,32,0,G,36,0,G,40,0});
             assert(sinf(a->heading)<-.99f);
             exec({0xb9,5,G,28,0,I,100});
+            auto taskStatus=[&](int op) {
+                exec({0x2e,6,G,28,0,S,uint8_t(op),uint8_t(op>>8),G,0,0});
+                return out();
+            };
+            assert(taskStatus(0x05B9)==1 && taskStatus(-1)==1);
+            vm.update(101);
+            assert(taskStatus(0x05B9)==7 && taskStatus(-1)==7);
+            // INTRO2 watches SMOKE_RYD at .785 and EAT_VOMIT_P at .463.
+            // Use real clips and a two-object chain on the smoking hand.
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,20,0,
+                 0x9b,2,S,0xc9,4,G,32,0,G,36,0,G,40,0,G,24,0});
+            assert(vm.globalInt(20)>0 && vm.globalInt(24)>0);
+            vm.setGlobalFloat(52,.04f);
+            vm.setGlobalFloat(56,.1f);
+            vm.setGlobalFloat(60,-.02f);
+            exec({0x0a,7,G,28,0,G,20,0,G,52,0,G,56,0,G,60,0,I,5,I,16,
+                  14,4,'N','U','L','L',14,4,'N','U','L','L',I,255});
+            assert(run({0x37,7,G,28,0,G,20,0}));
+            run({5,6,G,28,0,14,9,'S','M','O','K','E','_','R','Y','D',
+                 14,4,'S','H','O','P',G,44,0,I,1,I,0,I,0,I,0,I,255});
+            auto stepPose=[&]() {
+                pc_ped::streamScripts(view.world);
+                mp_game::stepScripts(.05f);
+                vm.update(50);
+            };
+            auto hand=[&](uint8_t object,float (&v)[3]) {
+                run({0xbb,1,G,object,0,G,0,0,G,4,0,G,8,0});
+                for (int k=0;k<3;k++) v[k]=vm.globalFloat(k*4);
+            };
+            stepPose();
+            assert(exec({0x11,6,G,28,0,14,9,'s','m','o','k','e','_','r','y','d'}));
+            float firstHand[3],parentPos[3],childPos[3];
+            hand(20,firstHand);
+            for (int i=0;i<400;i++) {
+                exec({0x13,6,G,28,0,14,9,'S','M','O','K','E','_','R','Y','D',G,0,0});
+                if (vm.globalFloat(0)>=.785f) break;
+                stepPose();
+            }
+            assert(vm.globalFloat(0)>=.785f && vm.globalFloat(0)<=1);
+            exec({0x9a,6,G,24,0,G,20,0,I,0,I,0,I,0,I,0,I,0,I,0});
+            // A reverse edge would create a cycle and must leave the hand intact.
+            exec({0x9a,6,G,20,0,G,24,0,I,0,I,0,I,0,I,0,I,0,I,0});
+            assert(run({0x37,7,G,28,0,G,20,0}));
+            float travel=0;
+            for (int i=0;i<140;i++) {
+                stepPose();
+                hand(20,parentPos);
+                hand(24,childPos);
+                for (int k=0;k<3;k++) {
+                    assert(fabsf(parentPos[k]-childPos[k])<.001f);
+                    travel=fmaxf(travel,fabsf(parentPos[k]-firstHand[k]));
+                }
+            }
+            assert(travel>.03f);
+            exec({0x0b,7,G,28,0,I,1});
+            assert(!run({0x37,7,G,28,0,G,20,0}));
+            a->x+=3;
+            hand(20,childPos);
+            assert(fabsf(childPos[0]-parentPos[0])<.001f);
+            run({8,1,G,24,0,8,1,G,20,0});
+            clearTask();
+            exec({0x12,8,I,1,14,11,'E','A','T','_','V','O','M','I','T','_','P',
+                  14,4,'F','O','O','D',G,44,0,I,0,I,0,I,0,I,0,I,255});
+            stepPose();
+            assert(exec({0x11,6,I,1,14,11,'E','A','T','_','V','O','M','I','T','_','P'}));
+            run({5,6,I,1,14,9,'W','A','L','K','_','C','I','V','I',
+                 14,3,'P','E','D',G,44,0,I,1,I,1,I,1,I,0,I,255});
+            exec({0x2e,6,I,1,S,5,6,G,0,0});
+            assert(out()==2);
+            bool crossed=false;
+            for (int i=0;i<400;i++) {
+                stepPose();
+                exec({0x13,6,I,1,14,11,'E','A','T','_','V','O','M','I','T','_','P',G,0,0});
+                crossed|=vm.globalFloat(0)>=.463f;
+                if (mp_game::animationCommand(1,0x0611,"walk_civi",0)) break;
+            }
+            assert(crossed && mp_game::animationCommand(1,0x0611,"walk_civi",0));
+            exec({0x92,7,I,1});
+            // Ryder shopkeeper. Finish a walk, fire uphill, then stop and
+            // release both sequence handles while the child is running.
+            auto savedWeapons=a->weapons;
+            a->weapons.give(25,8);
+            vm.setGlobalFloat(52,z+4);
+            run({0x15,6,G,20,0,0xd3,5,I,255,G,32,0,G,36,0,G,40,0,I,6,I,100,
+                 0x68,6,I,255,G,32,0,G,36,0,G,52,0,S,232,3,0x16,6,G,20,0,
+                 0x15,6,G,24,0,0x18,6,I,255,G,20,0,0xba,5,I,255,I,100,0x16,6,G,24,0});
+            exec({0x18,6,G,28,0,G,24,0});
+            run({0x1b,6,G,20,0,0x1b,6,G,24,0});
+            assert(taskStatus(0x05D3)==1 && taskStatus(0x0668)==7);
+            vm.update(101);
+            assert(taskStatus(0x0668)==1 && taskStatus(0x0618)==1);
+            for (int i=0;i<60;i++) pc_ped::tick(false);
+            assert(a->aiming && a->aimPitch<0 && a->aimBlend>0 && a->weapons.ammo(25)<8);
+            pc_ped::tick(false);
+            vm.update(16);
+            assert(taskStatus(0x0668)==7 && taskStatus(0x05BA)==1);
+            vm.update(101);
+            assert(taskStatus(0x0618)==7);
+            exec({0x68,6,G,28,0,G,32,0,G,36,0,G,52,0,I,255});
+            assert(taskStatus(-1)==1);
+            exec({0x92,7,G,28,0});
+            assert(taskStatus(-1)==7 && !a->aiming && !a->aimBlend);
+            a->weapons=savedWeapons;
+            clearTask();
+            // 0687 releases the task first and blends the outgoing pose.
+            // 0792 also discards the rendered clip before the next frame.
+            for (bool immediate : {false,true}) {
+                run({5,6,G,28,0,14,9,'W','A','L','K','_','C','I','V','I',
+                     14,3,'P','E','D',G,44,0,I,1,I,1,I,1,I,0,I,255});
+                for (int i=0;i<12;i++) {
+                    pc_ped::streamScripts(view.world);
+                    mp_game::stepScripts(.05f);
+                }
+                auto visible=[&]{ return mp_game::animationCommand(h,0x0611,"walk_civi",0)!=0; };
+                assert(visible() && taskStatus(0x0605)==1);
+                if (immediate) exec({0x92,7,G,28,0});
+                else exec({0x87,6,G,28,0});
+                assert(taskStatus(0x0605)==7 && visible()==!immediate);
+                mp_game::stepScripts(.05f);
+                assert(!visible());
+                mp_game::stepScripts(.2f);
+            }
+            // A frozen final frame must not block the following task.
+            run({0x15,6,G,24,0,5,6,I,255,14,9,'W','A','L','K','_','C','I','V','I',
+                 14,3,'P','E','D',G,44,0,I,0,I,1,I,1,I,1,I,255,
+                 0xba,5,I,255,I,100,0x16,6,G,24,0,0x18,6,G,28,0,G,24,0});
+            for (int i=0;i<120 && !pc_ped::ordered(h,0x05BA);i++) {
+                pc_ped::streamScripts(view.world);
+                mp_game::stepScripts(.05f);
+                vm.update(50);
+            }
+            assert(pc_ped::ordered(h,0x05BA));
+            run({0x1b,6,G,24,0});
+            clearTask();
             run({0x15,6,G,24,0,0xb9,5,I,255,I,100,0xba,5,I,255,I,100,0x16,6,G,24,0,
                  0x18,6,G,28,0,G,24,0});
             vm.update(50);
@@ -1766,10 +2009,19 @@ static void rulesTest() {
             exec({0xba,5,G,28,0,I,100});
             pc_ped::tick(false);
             assert(pc_ped::ordered(h,0x05BA) && !a->speed);
+            assert(exec({0x11,6,G,28,0,14,11,'I','D','L','E','_','s','t','a','n','c','e'}));
+            exec({0x13,6,G,28,0,14,11,'I','D','L','E','_','s','t','a','n','c','e',G,0,0});
+            assert(vm.globalFloat(0)>=0 && vm.globalFloat(0)<=1);
             clearTask();
             a->heading=0;
             exec({0xbf,5,G,28,0,G,16,0,I,100});
             assert(a->look.yaw!=0);
+            run({0x15,6,G,24,0,0x47,6,I,255,0x16,6,G,24,0});
+            assert(a->look.yaw!=0);
+            exec({0x18,6,G,28,0,G,24,0});
+            assert(!a->look.yaw);
+            run({0x1b,6,G,24,0});
+            exec({0xbf,5,G,28,0,G,16,0,I,100});
             vm.update(101);
             assert(!a->look.yaw);
             vm.update(16);
@@ -2471,7 +2723,13 @@ static void rulesTest() {
                 assert(index==0 && ms>=0);
                 // Consume real converted streams faster than wall time.
                 for (int track:{1,2,180}) {
-                    pc_audio::MissionStream pcm;
+                    pc_audio::RideClock clock{};
+            for (unsigned n=1;n<=200;n++) clock.step(40,n*45);
+            assert(abs(int(clock.elapsed)-9000)<=24);
+            for (unsigned n=1;n<=200;n++) clock.step(50,9000+n*45);
+            assert(abs(int(clock.elapsed)-18000)<=24);
+            assert(clock.step(50,0)==50);
+            pc_audio::MissionStream pcm;
                     pcm.command(track,track==180 ? "game:/audio/streams/beats.dsst" : "game:/audio/streams/aa.dsst");
                     pcm.service();
                     assert(pcm.track()==track);
@@ -3516,6 +3774,18 @@ static void rulesTest() {
             rider.type=onlineType(model);
             auto& m=modelFor(rider.type);
             assert(m.ide.id==model && m.bike());
+            // GTA SA 1.0 dry tarmac, front wheel down. Check the original
+            // 50 Hz form independently of the solver's m/s conversion.
+            const float lock=35.f*handling::Rad;
+            const float v=16.f/50;
+            const float traction=(model==481 ? 1.6f : 1.8f)*.004f*.25f;
+            const float cap=asinf(4.5f*.6f*traction*4/(v*v));
+            for (int sign:{-1,1}) {
+                assert(fabsf(bikeWheelAngle(m,sign,16,0,true,1)-sign*cap)<.00001f);
+                assert(fabsf(bikeWheelAngle(m,sign,16,sign*.2f,true,1)-sign*2*cap)<.00001f);
+                assert(fabsf(bikeWheelAngle(m,sign,16,0,false,1)-sign*lock)<.00001f);
+                assert(fabsf(bikeWheelAngle(m,sign,-4,0,true,1)-sign*lock)<.00001f);
+            }
             rider.occupied=true;
             rider.z=initial.groundZ+m.rideHeight;
             assert(settle(rider) && rider.contacts==5);
@@ -3527,11 +3797,67 @@ static void rulesTest() {
                 }
             };
             for (int sign:{-1,1}) {
+                for (float speed:{7.f,14.f,20.f}) {
+                    rider=base;
+                    rider.speed=speed;
+                    const unsigned key=sign>0 ? SA_INPUT_LEFT : SA_INPUT_RIGHT;
+                    steer(key,12);
+                    const float early=sign*remainderf(rider.heading-base.heading,6.2831853f);
+                    steer(key,8);
+                    const float angle=sign*remainderf(rider.heading-base.heading,6.2831853f);
+                    assert(rider.contacts==5 && rider.speed>speed*.7f);
+                    assert(early>.09f && angle>.24f && angle<.75f);
+                    const auto corner=rider;
+                    steer(0,40);
+                    const float residual=fabsf(rider.yawRate);
+                    rider=corner;
+                    int reverse=0;
+                    while (rider.yawRate*sign>=0 && reverse<30) {
+                        steer(sign>0 ? SA_INPUT_RIGHT : SA_INPUT_LEFT,1);
+                        ++reverse;
+                    }
+                    assert(residual<.01f && reverse>0 && reverse<=12);
+                    fprintf(stderr,"Corner %d %d %.0f m/s: %.2f / %.2f deg, speed %.2f, residual %.4f, reversal %d ticks\n",
+                            model,sign,speed,early*57.29578f,angle*57.29578f,corner.speed,residual,reverse);
+                }
                 rider=base;
                 rider.speed=7;
                 steer(sign>0 ? SA_INPUT_LEFT : SA_INPUT_RIGHT,20);
-                assert(rider.roll*sign<-.1f && rider.yawRate*sign>0);
+                checkTurn(base,rider,sign,model);
+                assert(rider.roll*sign<-.1f);
+                const float full=sign*rider.steer;
+                for (float axis:{.25f,.5f}) {
+                    rider=base;
+                    rider.speed=7;
+                    for (int i=0;i<20;i++) specialStep(rider,0,sign*axis);
+                    checkTurn(base,rider,sign,model);
+                    assert(fabsf(sign*rider.steer/full-axis*axis)<.01f);
+                }
+                rider=base;
+                rider.speed=16;
+                steer(sign>0 ? SA_INPUT_LEFT : SA_INPUT_RIGHT,20);
+                assert(sign*rider.steer>0 && sign*rider.steer<full*.5f);
+                steer(0,40);
+                assert(rider.steer==0);
             }
+            // Reuse the same road patch to exclude walls, traffic and ledges
+            // from a sustained turn. Keep all velocity and tyre state intact.
+            for (bool brake:{false,true}) {
+                rider=base;
+                rider.speed=20;
+                for (int tick=0;tick<180;tick++) {
+                    rider.x=base.x; rider.y=base.y; rider.heading=base.heading;
+                    specialStep(rider,SA_INPUT_LEFT|(brake ? SA_INPUT_JUMP : SA_INPUT_UP));
+                    assert(fabsf(rider.yawRate)<5 && fabsf(rider.lateral)<5);
+                }
+                if (brake) assert(fabsf(rider.speed)+fabsf(rider.lateral)+fabsf(rider.yawRate)<.01f);
+                else assert(rider.speed>15 && rider.yawRate>0 && rider.roll<0);
+            }
+            rider=base;
+            rider.contacts=4;
+            rider.speed=7;
+            specialStep(rider,SA_INPUT_LEFT);
+            assert(rider.yawRate==0 && rider.lateral==0);
             rider=base;
             rider.speed=6;
             steer(SA_INPUT_UP|SA_INPUT_NOSE_UP,38);
@@ -3543,6 +3869,14 @@ static void rulesTest() {
             steer(SA_INPUT_DOWN|SA_INPUT_NOSE_DOWN,32);
             fprintf(stderr,"Stoppie %.3f mask %d\n",rider.pitch,rider.contacts);
             assert(rider.contacts==1 && run({0xf2,7,I,0}));
+            if (model==481) {
+                rider=base;
+                const float slow[]={0,0,-4.9f},fast[]={0,0,-12.f};
+                passengerImpact(rider,slow);
+                assert(!rider.knockOffSpeed);
+                passengerImpact(rider,fast);
+                assert(rider.knockOffSpeed);
+            }
             // Hold the speed and ground patch constant to isolate axle balance.
             for (bool front:{false,true}) {
                 rider=base;
@@ -5338,6 +5672,370 @@ static void driveTest() {
     int result;
     do result=pc_vehicle_step(&view); while (!result);
     assert(result==1);
+    if (getenv("PC_TEST_MAIN")) {
+        while (!pc_peds_step(&view)) {}
+        while (!pc_hud_step(&view)) {}
+        auto& vm=pc_scm::runtime();
+        assert(vm.header().fileSize==3079599 && vm.header().scriptImgEntries);
+        assert(vm.thread(1)->ip==vm.header().mainEntry);
+        assert(pc_vehicle_state().model==492);
+        // A local objective and the Greenwood query must never overwrite MAIN.
+        int saved=vm.globalInt(20);
+        assert(pc_radar::objective(2495,-1664,13));
+        pc_actions idle{};
+        bool initial=false,second=false,intro=false,stadium=false,advanced=false;
+        assert(pc_scm::startingStory());
+        const bool sound=getenv("PC_TEST_MISSION_STREAMS");
+        if (sound) {
+            pc_audio::MissionStream pcm;
+            pcm.command(706,"game:/audio/streams/cutscene.dsst");
+            float voice=0,ring=0;
+            for (int n=0;n<900;n++) {
+                pcm.service();
+                float samples[960]{};
+                pcm.mix(samples,480);
+                for (float v:samples) {
+                    if (n>=160 && n<566) voice=fmaxf(voice,fabsf(v));
+                    if (n>=722 && n<861) ring=fmaxf(ring,fabsf(v));
+                }
+            }
+            fprintf(stderr,"PROLOG1 voice %.3f ring %.3f time %d ms\n",voice,ring,int(pcm.elapsedMs()));
+            assert(voice>.01f && ring>.01f && pcm.elapsedMs()>=8999 && pcm.elapsedMs()<=9000);
+            pcm.command(184,"game:/audio/streams/beats.dsst");
+            unsigned audible=0;
+            for (int n=0;n<7700;n++) {
+                pcm.service();
+                float samples[960]{};
+                pcm.mix(samples,480);
+                for (float v:samples) if (fabsf(v)>.01f) { ++audible; break; }
+            }
+            fprintf(stderr,"INTRO ride audio %u ms, %u audible blocks\n",pcm.elapsedMs(),audible);
+            assert(pcm.elapsedMs()>76000 && pcm.elapsedMs()<77000 && audible>1000);
+            pcm.close();
+        }
+        const int times[]={125,445,810,1120,125,445,765};
+        unsigned shot=0;
+        const bool fullRide=getenv("PC_TEST_INTRO_RIDE");
+        const bool checkBike=fullRide || getenv("PC_TEST_INTRO_BMX");
+        bool ejected=false,walked=false;
+        bool firstLine=false,lastLine=false;
+        float eyeX=0,eyeY=0;
+        int cuts=0;
+        const auto startupLandings=audio::stats().landings;
+        bool mounted=false;
+        for (int i=0;i<(fullRide ? 4800 : checkBike ? 3200 : 1600) && (shot<7 || checkBike);i++) {
+            // Skip the scripted drive after both camera scenes have played.
+            const bool waitingForIntro=pc_scm::startingStory();
+            pc_play_move(&view,&idle,checkBike && !fullRide && i==2340 ? SA_INPUT_JUMP : 0,0,0,.05f);
+            if (sound && fullRide && pc_audio::missionTrack()==184) {
+                assert(pc_audio::beatStatus()==3);
+                const char* key=vm.missionHud().small.key;
+                firstLine|=!strcmp(key,"PRO@24");
+                lastLine|=!strcmp(key,"PRO@46");
+                scm::CameraView cam{};
+                if (pc_scm::cameraView(cam)) {
+                    if (hypotf(cam.eye[0]-eyeX,cam.eye[1]-eyeY)>10.f) ++cuts;
+                    eyeX=cam.eye[0];
+                    eyeY=cam.eye[1];
+                }
+            }
+            if (waitingForIntro) assert(audio::stats().landings==startupLandings);
+            if (fullRide && !pc_car::current().occupied && !pc_scm::controlEnabled()) {
+                if (!ejected && (pc_actor_motion()==PC_ROLLOUT_L || pc_actor_motion()==PC_ROLLOUT_R)) {
+                    const auto& cruiser=pc_car::current();
+                    assert(pc_car::modelFor(cruiser.type).ide.id==596);
+                    assert(cruiser.primaryColor==0 && cruiser.secondaryColor==1);
+                    ejected=true;
+                    capture("intro-eject",true);
+                }
+                if (ejected && !walked && pc_actor_motion()==PC_WALK) {
+                    walked=true;
+                    capture("intro-walk",true);
+                }
+            }
+            if (checkBike && pc_scm::controlEnabled() && vm.missionHud().help.active() &&
+                !strcmp(vm.missionHud().help.key,"HELPMO")) {
+                for (auto& bike:pc_car::cars) {
+                    if (!bike.exists || pc_car::modelFor(bike.type).ide.id!=481 ||
+                        hypotf(bike.x-player::g.x,bike.y-player::g.y)>10) continue;
+                    col::Hit floor{};
+                    assert(col::groundAt(bike.x,bike.y,bike.z+1,bike.z-2,floor));
+                    const float height=pc_car::modelFor(bike.type).rideHeight;
+                    assert(fabsf(bike.z-floor.z-height)<.08f);
+                    if (fullRide) {
+                        assert(ejected && walked);
+                        assert(hypotf(player::g.x-2239.33f,player::g.y+1261.94f)<.6f);
+                    }
+                    if (sound && fullRide) assert(firstLine && lastLine && cuts>=6);
+                    assert(pc_audio::missionTrack()!=184);
+                    capture("intro-bike",true);
+                    for (int j=0;j<80;j++) {
+                        float dx=bike.x-cosf(bike.heading)-player::g.x;
+                        float dy=bike.y-sinf(bike.heading)-player::g.y;
+                        float distance=hypotf(dx,dy);
+                        if (distance<.25f) break;
+                        pc_actions run{};
+                        run.world_x=dx/distance;
+                        run.world_y=dy/distance;
+                        pc_play_move(&view,&run,0,0,0,.05f);
+                    }
+                    for (int j=0;j<10;j++) pc_play_move(&view,&idle,0,0,0,.05f);
+                    assert(pc_vehicle_near());
+                    pc_actions use{};
+                    use.interact=1;
+                    pc_play_move(&view,&use,0,0,0,.05f);
+                    for (int j=0;j<75;j++) pc_play_move(&view,&idle,0,0,0,.05f);
+                    // INTRO can still display the previous prompt during the mount.
+                    auto pedalHint=[&] {
+                        const auto& help=vm.missionHud().help;
+                        return help.active() && !strcmp(help.key,"INTRO2F");
+                    };
+                    for (int j=0;j<180 && !pedalHint();j++) pc_play_move(&view,&idle,0,0,0,.05f);
+                    assert(bike.occupied && &pc_car::current()==&bike && pedalHint());
+                    capture("intro-mounted",true);
+                    float phase=0;
+                    const float startX=bike.x,startY=bike.y;
+                    bool hint=false;
+                    for (int j=0;j<140;j++) {
+                        pc_play_move(&view,&idle,j<80 ? SA_INPUT_UP : 0,0,0,.05f);
+                        if (j==20 || j==25) {
+                            assert(pc_actor_query(0x0611,"BMX_pedal"));
+                            const float t=pc_actor_query(0x0613,"BMX_pedal");
+                            if (j==25) assert(t!=phase);
+                            phase=t;
+                            capture(j==20 ? "pedal1" : "pedal2",true);
+                        }
+                        hint|=!strcmp(vm.missionHud().help.key,"HELP42");
+                    }
+                    assert(hint && hypotf(bike.x-startX,bike.y-startY)>15);
+                    const auto& map=pc_radar::traces();
+                    bool home=false;
+                    for (const auto& m:map.slots) {
+                        if (m.target==scm::ScriptRadar::Contact && m.handle==15 &&
+                            hypotf(m.x-2495.2f,m.y+1687.f)<1)
+                            home=map.visible(m) && map.worldMarker(m,map.area);
+                        assert(m.target!=scm::ScriptRadar::Car || m.handle!=&bike-pc_car::cars+1);
+                    }
+                    // MAIN's unmatched arcade SWITCH must not start mission 3.
+                    assert(home && !map.onMission && !vm.globalInt(1636));
+                    capture("intro-route",true);
+                    for (int j=0;j<260;j++) pc_play_move(&view,&idle,0,0,0,.05f);
+                    assert(pc_car::exitCar());
+                    for (int j=0;j<80;j++) pc_play_move(&view,&idle,0,0,0,.05f);
+                    assert(!bike.occupied);
+                    // Jump the long middle leg in the test only. INTROST owns the arrival.
+                    pc_walk_restart(&view,2495.2f,-1678.f,13.5f,3.14159f);
+                    bool grove=false;
+                    for (int j=0;j<240;j++) {
+                        pc_play_move(&view,&idle,0,0,0,.05f);
+                        grove|=!strcmp(vm.missionHud().small.key,"VO_AF");
+                    }
+                    fprintf(stderr,"INTRO shots %d, Grove %d flag %d\n",cuts,grove,vm.globalInt(216));
+                    assert(grove);
+                    capture("intro-grove",true);
+                    if (getenv("PC_TEST_BIG_SMOKE")) {
+                        bool house=false,funeral=false,drove=false,restored=false;
+                        unsigned voiceTime[4]{};
+                        for (int tick=0;tick<6400 && !restored;tick++) {
+                            pc_actions go{};
+                            if (tick<70 && player::g.y>-1686.8f) go.world_y=-1;
+                            const int track=pc_scm::cutsceneTrack();
+                            int frame=0;
+                            float anchor[3];
+                            bool skip=false;
+                            if ((track==703 || track==704) && pc_scm::prologuePose(anchor,frame)) {
+                                assert(!pc_scm::controlEnabled());
+                                assert(world::area()==(track==703 ? 3 : 0));
+                                bool& seen=track==703 ? house : funeral;
+                                if (!seen && frame>=(fullRide ? 1800 : 60)) {
+                                    if (sound) assert(pc_audio::missionTrack()==track);
+                                    if (track==704) assert(house && drove);
+                                    capture(track==703 ? "intro-house" : "intro-funeral",true);
+                                    seen=true;
+                                    skip=!fullRide;
+                                }
+                            }
+                            pc_play_move(&view,&go,skip ? SA_INPUT_JUMP : 0,0,0,.05f);
+                            // The dummy sound device runs in wall time. End speech after
+                            // its decoded duration in the accelerated simulation.
+                            for (int k=0;k<4;k++) {
+                                auto* voice=pc_audio::scriptVoice(k+1);
+                                if (!voice) voiceTime[k]=0;
+                                else if ((voiceTime[k]+=50)>=voice->lengthMs) {
+                                    const_cast<aesound::Sound*>(voice)->stop();
+                                    voiceTime[k]=0;
+                                }
+                            }
+                            const auto& car=pc_car::current();
+                            if (house && !funeral && car.occupied && car.x<2490 && car.x>2300 &&
+                                pc_car::modelFor(car.type).ide.id==404) drove=true;
+                            if (funeral && pc_scm::controlEnabled() &&
+                                !strcmp(vm.missionHud().small.key,"INTRO2E")) {
+                                for (auto& b:pc_car::cars)
+                                    if (b.exists && pc_car::modelFor(b.type).ide.id==481 &&
+                                        hypotf(b.x-player::g.x,b.y-player::g.y)<4) restored=true;
+                            }
+                        }
+                        fprintf(stderr,"INTRO1 house=%d drive=%d funeral=%d bikes=%d\n",
+                                house,drove,funeral,restored);
+                        assert(house && drove && funeral && restored && !world::area());
+                        capture("intro-return",true);
+                        if (getenv("PC_TEST_ESCAPE")) {
+                            const scm::Thread* intro=nullptr;
+                            for (int k=0;k<scm::MAX_THREADS;k++) {
+                                const auto* t=vm.thread(k);
+                                if (t->active && !strcmp(t->name,"intro1")) intro=t;
+                            }
+                            assert(intro && pc_car::scriptBoard(intro->locals[37].i,0,-1,true));
+                            // Stock INTRO1 switches leaders after the first stop.
+                            // Follow the live rider in the test, leaving NPC orders and
+                            // all mission flags, triggers and cutscenes to the script.
+                            bool homeward=false;
+                            for (int n=0;n<10500 && intro->active;n++) {
+                                auto& b=pc_car::current();
+                                if (pc_scm::controlEnabled() && b.occupied && n>100 && intro->ip<470000) {
+                                    // A teleported follower must not pin another rider or
+                                    // die from repeated hits while the test supplies no input.
+                                    b.noCollision=true;
+                                    player::g.health=player::g.maxHealth;
+                                    homeward=intro->ip>466400;
+                                    const int handle=intro->locals[homeward ? 77 : 78].i;
+                                    assert(handle>0 && handle<=pc_car::Capacity);
+                                    const auto& lead=pc_car::cars[handle-1];
+                                    assert(lead.exists);
+                                    b.x=lead.x+7*sinf(lead.heading);
+                                    b.y=lead.y-7*cosf(lead.heading);
+                                    b.z=lead.z;
+                                    if (homeward && lead.x>2475) {
+                                        b.x=2493.82f;
+                                        b.y=-1669.91f;
+                                        b.z=13;
+                                    }
+                                }
+                                pc_play_move(&view,&idle,0,0,0,.05f);
+                                if (!(n%50)) aesound::cancelOwner(aesound::OWNER_SPEECH);
+                            }
+                            assert(homeward && !intro->active && vm.globalInt(1792));
+                            fprintf(stderr,"INTRO1 bike escape and mission completion OK\n");
+                        }
+                    }
+                    mounted=true;
+                    break;
+                }
+                if (mounted) break;
+            }
+            int tick;
+            float anchor[3];
+            if (shot<7 && pc_scm::prologuePose(anchor,tick) && tick>=times[shot] &&
+                pc_scm::cutsceneTrack()==(shot<4 ? 706 : 708)) {
+                assert(!pc_scm::startingStory());
+                if (sound) assert(pc_audio::missionTrack()==pc_scm::cutsceneTrack());
+                char file[24];
+                snprintf(file,sizeof file,"prologue%u",++shot);
+                capture(file,true);
+            }
+            if (!i) {
+                assert(vm.globalInt(20)==saved && pc_radar::clearObjective());
+                assert(vm.thread(1)->sceneTicket);
+            }
+            int ids[PC_SCRIPT_MODELS];
+            unsigned count=pc_script_models(ids);
+            float sx,sy;
+            bool draw=pc_scene_scan(&sx,&sy);
+            for (unsigned k=0;k<count;k++) {
+                if (ids[k]==17511) stadium=true;
+                if (ids[k]>=300 && (ids[k]<400 || ids[k]>611)) draw=true;
+            }
+            if (draw && (!stadium || i%4==0)) pc_world_draw(&view,640,360);
+            for (int n=0;n<scm::MAX_THREADS;n++) {
+                auto& t=*vm.thread(n);
+                assert(!t.faulted);
+                if (!t.active || !t.isMission) continue;
+                if (!strcmp(t.name,"initial")) initial=true;
+                if (!strcmp(t.name,"initil2")) second=true;
+                if (!strcmp(t.name,"intro")) {
+                    assert(t.baseIp==vm.missionOffset(2));
+                    intro=true;
+                    // Stock 1.0 INTRO advances past HAS_MODEL_LOADED -99.
+                    advanced=advanced || (stadium && t.ip>275768);
+                }
+            }
+        }
+        fprintf(stderr,"MAIN ops=%u INITIAL=%d INITIL2=%d INTRO=%d stadium=%d advanced=%d jumps=%d unknown=%u\n",
+                vm.stats().commandsExecuted,initial,second,intro,stadium,advanced,vm.events.jumpCount,vm.stats().unknownOpcodes);
+        assert(!checkBike || mounted);
+        assert(shot==7 && initial && second && intro && advanced && vm.events.jumpCount==70);
+        assert(!vm.stats().unknownOpcodes && vm.stats().commandsExecuted>5000);
+        assert(vm.thread(0)->active && vm.thread(1)->active);
+        return;
+    }
+    if (getenv("PC_TEST_SAVE") || getenv("PC_TEST_RESTORE")) {
+        while (!pc_peds_step(&view)) {}
+        while (!pc_hud_step(&view)) {}
+        auto& p=player::g;
+        auto& vm=pc_scm::runtime();
+        if (const char* dir=getenv("PC_TEST_SAVE")) {
+            char scratch[900];
+            int length=snprintf(scratch,sizeof scratch,"%s/checkpoints",dir);
+            if (length<=0 || size_t(length)>=sizeof scratch) abort();
+            if (mkdir(scratch,0700)!=0) abort();
+            checkpoints::directory(scratch);
+            assert(checkpoints::write(7));
+            assert(checkpoints::load(7));
+            p.money=12345; p.health=78; p.armour=34; p.fitness.stamina=412;
+            p.heading=1.23f;
+            view.clock.hour=18; view.clock.minute=42;
+            vm.events.done[0]=5;
+            auto clothes=vm.outfit();
+            clothes.parts[2].texture=scm::Clothes::key("TEST");
+            vm.restoreOutfit(clothes);
+            scm::Inventory gear{};
+            gear.give(22,123); gear.give(30,50000);
+            pc_scm::applyGear(gear,true);
+            assert(!checkpoints::write(-1) && !checkpoints::write(9));
+            assert(!checkpoints::step(300000));
+            assert(checkpoints::load(0));
+            pc_request_save();
+            assert(checkpoints::step(1) && pc_script_panel());
+            capture("save-slots",true);
+            assert(checkpoints::input(FRONT_OK) && !pc_script_panel());
+            for (int i=2;i<=8;i++) assert(checkpoints::write(i));
+            checkpoints::browse(true);
+            assert(!checkpoints::input(FRONT_OK) && checkpoints::active());
+            checkpoints::input(FRONT_BACK);
+            assert(checkpoints::active());
+            checkpoints::input(FRONT_BACK);
+            assert(!checkpoints::active());
+            char bad[1024];
+            snprintf(bad,sizeof bad,"%s/sanopendreas_slot8.dat",scratch);
+            FILE* f=fopen(bad,"r+b");
+            assert(f && !fseek(f,25,SEEK_SET));
+            int byte=fgetc(f);
+            assert(byte>=0 && !fseek(f,25,SEEK_SET) && fputc(byte^1,f)!=EOF && !fclose(f));
+            assert(!checkpoints::load(8));
+            // A real VM buffer has script variables, unlike PCDRIVE.
+            uint8_t script[128]={0x4e,0};
+            assert(vm.openBuffer(script,sizeof script,64));
+            vm.setGlobalInt(12,7654);
+            assert(checkpoints::write(6));
+            vm.setGlobalInt(12,0);
+            vm.setGlobalInt(20,31);
+            assert(checkpoints::load(6));
+            checkpoints::startup();
+            assert(vm.globalInt(12)==7654 && vm.globalInt(20)==0);
+            vm.shutdown();
+            puts("Save slots, overwrite cancellation, autosave and CRC rejection OK");
+        } else {
+            assert(p.money==12345 && p.health==78 && p.armour==34 && p.fitness.stamina==412);
+            assert(fabsf(p.heading-1.23f)<.001f && view.clock.hour==18 && view.clock.minute==42);
+            assert(vm.events.done[0]==5 && vm.outfit().parts[2].texture==scm::Clothes::key("TEST"));
+            auto& gear=*pc_weapons::inventory(1);
+            assert(gear.ammo(22)==123 && gear.ammo(30)==50000 && gear.selected==30);
+            assert(vm.globalInt(20)==1 && pc_car::current().exists);
+            puts("Load Game restored the checkpoint and preserved PCDRIVE handles");
+        }
+        return;
+    }
     auto rollout=[&](unsigned* clock) {
         auto& car=pc_car::current();
         auto& p=player::g;
@@ -10162,6 +10860,29 @@ static void driveTest() {
     if (getenv("PC_TEST_STEER")) {
         auto& vehicle=pc_car::current();
         const auto initial=vehicle;
+        for (int sign:{-1,1}) {
+            vehicle=initial;
+            vehicle.occupied=true;
+            vehicle.speed=7;
+            const unsigned key=sign>0 ? SA_INPUT_LEFT : SA_INPUT_RIGHT;
+            step(key,key,20);
+            checkTurn(initial,vehicle,sign,492);
+            // CAutomobile::ProcessControlInputs at 60 Hz, full digital input.
+            const float raw=1.f-powf(1.f-50.f/(60.f*5.f),20);
+            assert(fabsf(sign*vehicle.rawSteer-raw)<.0001f);
+            const float full=sign*vehicle.steer;
+            assert(fabsf(full-30.f*handling::Rad*raw*raw)<.001f);
+            for (float axis:{.25f,.5f}) {
+                vehicle=initial;
+                vehicle.occupied=true;
+                vehicle.speed=7;
+                pc_actions pad{};
+                pad.steering_x=-sign*axis;
+                for (int i=0;i<20;i++) pc_play_move(&view,&pad,0,0,0,1.f/60);
+                checkTurn(initial,vehicle,sign,492);
+                assert(fabsf(sign*vehicle.steer/full-axis*axis)<.001f);
+            }
+        }
         float straight=0;
         for (int mask:{0,1,4,15}) {
             vehicle=initial;
@@ -11781,6 +12502,28 @@ int main(int argc,char** argv) {
     auto context=window ? SDL_GL_CreateContext(window) : nullptr;
     if (!context) return 3;
     if (getenv("PC_TEST_FRONTEND")) frontendTest(root);
+    if (getenv("PC_TEST_MAIN")) {
+        pc_front_open(root);
+        auto ok=[] { return pc_front_frame(FRONT_OK,.1f,640,360); };
+        assert(ok()==FRONT_WAIT && ok()==FRONT_WAIT && ok()==FRONT_WAIT);
+        assert(ok()==FRONT_GAME);
+        pc_front_close();
+    }
+    if (const char* dir=getenv("PC_TEST_RESTORE")) {
+        pc_front_open(root);
+        char scratch[900];
+        int length=snprintf(scratch,sizeof scratch,"%s/checkpoints",dir);
+        if (length<=0 || size_t(length)>=sizeof scratch) abort();
+        checkpoints::directory(scratch);
+        auto key=[](unsigned k) { return pc_front_frame(k,.1f,640,360); };
+        assert(key(FRONT_OK)==FRONT_WAIT && key(FRONT_OK)==FRONT_WAIT);
+        assert(key(FRONT_DOWN)==FRONT_WAIT && key(FRONT_DOWN)==FRONT_WAIT);
+        assert(key(FRONT_OK)==FRONT_WAIT);
+        assert(key(FRONT_DOWN)==FRONT_WAIT);
+        readFrame("load-slots");
+        assert(key(FRONT_OK)==FRONT_GAME);
+        pc_front_close();
+    }
     int status;
     if (getenv("PC_TEST_CRATE")) {
         for (size_t i=0;i<view.world.instance_count;i++) {

@@ -1,6 +1,7 @@
 // CEntryExitManager. Keep only the entrance fields used by the SCM queries.
     struct Entrance {
-        float pos[4];
+        float pos[4],width,depth,exit[4];
+        int on,off;
         char name[8];
         int area;
         uint16_t flags, source, initialFlags;
@@ -8,9 +9,18 @@
     } entrances[512]{};
     unsigned entrancesUsed{};
     bool entriesDisabled{};
-    uint16_t playerEntry{};
+    uint16_t playerEntry{},outsideDoor{};
+    bool doorLatch{};
+    Entrance virtualExit{};
+    // Direct ENEX records have no separate reverse trigger. Only expose
+    // the temporary exit while inside the corresponding destination.
+    const Entrance* activeExit() const {
+        if (!outsideDoor || outsideDoor>entrancesUsed || !world::area()) return nullptr;
+        const auto& e=entrances[outsideDoor-1];
+        return e.area==world::area() && &entryDestination(e)==&e ? &virtualExit : nullptr;
+    }
     pc_ped::State::Look playerLook{};
-    void readEntrance(const char* line) {
+    void readEntrance(const char* line,const original_world& map) {
         if (entrancesUsed>=sizeof entrances/sizeof *entrances) return;
         char row[520]="enex\n";
         size_t len=strlen(line);
@@ -18,9 +28,14 @@
         memcpy(row+5,line,len+1);
         enex_entry* parsed=nullptr;
         size_t n=0;
-        if (enex_parse(row,len+5,nullptr,0,&parsed,&n) && n && world::validArea(parsed->area)) {
+        if (enex_parse(row,len+5,map.instances,map.instance_count,&parsed,&n) && n && world::validArea(parsed->area)) {
             auto& e=entrances[entrancesUsed++];
             for (int i=0;i<4;i++) e.pos[i]=float(parsed->values[i]);
+            e.width=float(parsed->values[4]);
+            e.depth=float(parsed->values[5]);
+            for (int i=0;i<4;i++) e.exit[i]=float(parsed->values[7+i]);
+            e.on=parsed->on;
+            e.off=parsed->off;
             memcpy(e.name,parsed->name,8);
             e.area=parsed->area;
             e.source=parsed->source_area;
@@ -93,16 +108,106 @@
         }
         return e;
     }
+    // CEntryExitManager::Update. The exterior slot identifies the correct
+    // return point when several stores share one interior.
+    const Entrance* returnDoor(const Entrance& e) const {
+        if (!outsideDoor || outsideDoor>entrancesUsed || !e.source) return nullptr;
+        const auto& outer=entrances[outsideDoor-1];
+        return &entryDestination(outer)==&e ? &outer : nullptr;
+    }
+    enum DoorFlag : unsigned {
+        AllowCar=32, AllowBike=64, DisableFoot=128, DisableExit=2048,
+        Burglary=4096, Enabled=16384, Deleted=32768
+    };
+    bool openDoor(const Entrance& e,unsigned vehicle=0) const {
+        if (entriesDisabled || e.source!=world::area() || (e.flags&(Deleted|DisableExit))) return false;
+        if (vehicle ? !(e.flags&vehicle) : (e.flags&DisableFoot)) return false;
+        if (returnDoor(e)) return true;
+        if (e.locked) return false;
+        if (!e.source && scene && e.on!=e.off) {
+            const int h=scene->clock.hour;
+            if (e.on<e.off ? h<e.on || h>=e.off : h<e.on && h>=e.off) return false;
+        }
+        return e.source || !(e.flags&Burglary) || (e.flags&Enabled) || pc_scm::rules().burglary;
+    }
+    void walkDoors() {
+        const auto& p=player::g;
+        const auto& car=current();
+        if (!scene || entriesDisabled || !playerControlOn() || car.stage!=Stage::Free ||
+            !p.health || player::isDown() || (car.occupied ? car.doorSeat!=0 :
+            player::inAir() || player::isSwimming() || player::isClimbing())) return;
+        const unsigned vehicle=!car.occupied ? 0u : modelFor(car.type).bike() ? AllowBike : AllowCar;
+        int chosen=-1;
+        float best=1e9f;
+        for (unsigned i=0;i<entrancesUsed;i++) {
+            const auto& e=entrances[i];
+            if (e.source!=world::area() || fabsf(p.z-e.pos[2])>=1.f) continue;
+            float dx=p.x-e.pos[0],dy=p.y-e.pos[1],d=dx*dx+dy*dy;
+            if (d>25 || d>=best || !openDoor(e,vehicle)) continue;
+            float c=cosf(e.pos[3]),s=sinf(e.pos[3]);
+            if (fabsf(dx*c+dy*s)>.5f*e.width || fabsf(dy*c-dx*s)>.5f*e.depth) continue;
+            const auto& target=entryDestination(e);
+            if (&target==&e && target.area==e.source) continue;
+            chosen=int(i);
+            best=d;
+        }
+        if (chosen<0) {
+            const auto* exit=activeExit();
+            if (exit && fabsf(p.z-exit->pos[2])<1 && fabsf(p.x-exit->pos[0])<1 &&
+                fabsf(p.y-exit->pos[1])<1) {
+                if (!doorLatch) {
+                    doorLatch=true;
+                    transferEntry(1,outsideDoor-1,*exit,true);
+                }
+                return;
+            }
+            doorLatch=false;
+            return;
+        }
+        if (doorLatch) return;
+        const auto& e=entrances[chosen];
+        const auto* back=returnDoor(e);
+        const auto& target=back ? *back : entryDestination(e);
+        doorLatch=true;
+        transferEntry(1,chosen,target,true);
+    }
     void useEntry(int h,float x,float y,float radius) override {
         auto* index=lastEntry(h);
         int found=closestDoor(x,y,radius);
         // 08AD records a scripted transition, even through a locked entrance.
         if (!index || found<0) return;
+        const auto& e=entrances[found];
+        const auto* back=h==1 ? returnDoor(e) : nullptr;
+        transferEntry(h,found,back ? *back : entryDestination(e),false);
+    }
+    void transferEntry(int h,int found,const Entrance& target,bool walk) {
+        auto* index=lastEntry(h);
+        if (!index) return;
         *index=found+1;
         const auto& e=entrances[found];
         const int source=getArea();
-        const auto& target=entryDestination(e);
+        if (h==1) {
+            if (!target.area) outsideDoor=0;
+            else if (!source) {
+                outsideDoor=*index;
+                if (&e==&target) {
+                    virtualExit={};
+                    virtualExit.source=target.area;
+                    memcpy(virtualExit.pos,target.exit,sizeof target.exit);
+                    memcpy(virtualExit.exit,e.pos,3*sizeof(float));
+                    virtualExit.exit[3]=e.pos[3]*Deg+180.f;
+                }
+            }
+        }
         setCharArea(h,target.area);
+        if (walk) {
+            setPlayerHeading(target.exit[3]);
+            if (current().occupied) {
+                carArea(selected+1,target.area);
+                setCarExact(selected+1,target.exit[0],target.exit[1],
+                            target.exit[2]+modelFor(current().type).rideHeight);
+            } else setPlayerPos(target.exit[0],target.exit[1],target.exit[2]);
+        }
         if (h!=1 || source==target.area) return;
         if (target.area && ((e.flags&0x200) || !((e.flags|target.flags)&0x100))) return;
         // CPedGroupMembership. Transfer only live followers from the source area.

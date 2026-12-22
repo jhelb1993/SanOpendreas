@@ -43,7 +43,7 @@ def stage(root, dest):
             raise SystemExit(f'Expected GTA San Andreas PC 1.0 file {script} ({size} bytes)')
     stage_placements(root, dest)
     sprites = sorted(str(f.relative_to(root)) for f in (root/'models/txd').glob('[Ll][Dd]_*.txd'))
-    tracks = ['audio/streams/aa.dsst', 'audio/streams/beats.dsst', 'audio/streams/ambience.dsst']
+    tracks = ['audio/streams/cutscene.dsst', 'audio/streams/aa.dsst', 'audio/streams/beats.dsst', 'audio/streams/ambience.dsst']
     tracks.extend(f'audio/streams/{i}.dbet' for i in range(175, 185))
     for name in (*sprites, *tracks, 'audio/sfx/SCRIPT', 'data/mpfonts.bin','data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
         source=root/name
@@ -53,7 +53,7 @@ def stage(root, dest):
                  'audio/CONFIG/BankLkup.dat', 'audio/CONFIG/EventVol.dat',
                  'audio/sfx/GENRL', 'audio/sfx/PAIN_A', 'audio/sfx/FEET', 'data/vehicles.ide', 'data/carcols.dat', 'data/handling.cfg', 'data/surface.dat', 'data/surfinfo.dat',
                  'data/popcycle.dat', 'data/peds.ide', 'data/animgrp.dat', 'data/pedgrp.dat', 'data/pedstats.dat',
-                 'data/script/main.scm', 'data/map.zon', 'data/info.zon', 'data/timecyc.dat',
+                 'data/script/main.scm', 'data/script/script.img', 'data/map.zon', 'data/info.zon', 'data/timecyc.dat',
                  'anim/ped.ifp', 'models/generic/vehicle.txd'):
         copy_changed(root/name, dest/name)
     copy_changed(root/'data/Paths', dest/'data/Paths')

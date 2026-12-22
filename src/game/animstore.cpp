@@ -318,6 +318,15 @@ bool pin(int block, const char* name) {
 	return true;
 }
 
+bool matches(anim::Clip clip,const char* name) {
+	if (!clip || !name || !*name || !s_clips) return false;
+	for (int i=0;i<mem::budget::MAX_ANIM_CLIPS;i++) {
+		const auto& c=s_clips[i];
+		if (c.used && c.data==clip.data) return c.hash==sa_hash::fnv1a(name);
+	}
+	return false;
+}
+
 anim::Clip entry(const Clip* c) { return { c ? c->data : nullptr }; }
 uint32_t residentBytes() { return s_bytes; }
 int residentClips() { return s_numClips; }

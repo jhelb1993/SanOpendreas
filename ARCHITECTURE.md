@@ -11,7 +11,7 @@ installation in game/. Source validation checks the stock sizes of
 data/script/main.scm (3,079,599 bytes) and script.img (581,632 bytes).
 This detects incompatible layouts without requiring a Windows executable.
 It does not authenticate file contents. Standalone section tools allow
-absent scripts for partial inputs. A staged 3DS folder only needs main.scm.
+absent scripts for partial inputs. New 3DS folders stage both scripts. Older folders may lack script.img.
 The root Makefile includes tools/targets.mk for one-command platform builds.
 Unix install and uninstall use PREFIX, BINDIR and a staging-only DESTDIR.
 They manage just the executable. The SDL client resolves the game directory
@@ -90,7 +90,25 @@ The upper body and wrist pitch together when aiming manually. Flat tyres
 reduce grip and create asymmetric drag.
 Revision N adds the gear speed ceiling, handling flags and axle biases.
 The PSP builds one gear table per rig at load time and uses the selected
-gear for engine audio. PC and PSP share vehicle_handling.h for the 50 Hz
+gear for engine audio. The SDL, Android touch, Vita and 3DS frontends pass the horizontal
+stick through pc_actions::steering_x after dead-zone adjustment. Positive
+X means right on the pad and in SA:MP. The driver negates X for the
+left-positive physics frame. Keyboard steering uses the full range.
+For BMX and motorcycles, bike_steering.h applies the signed square from
+CBike::ProcessControlInputs (SA 1.0, 0x6BE310). CBike::ProcessControl
+(0x6BAA88) caps lock using tarmac adhesion, traction multiplier, speed
+steer and squared forward speed. Loose and sandy surfaces use slip steer.
+Countersteering doubles the cap up to the model lock. The shared bikeContacts
+solver combines each pair of DS suspension lines into a single contact at
+the front or rear hub. Lateral slip includes the angular velocity at the hub.
+Surface grip, wetness, flats and previous sliding limit the impulse. A locked
+rear brake reduces lateral grip. The impulses update yaw directly and the
+velocity rotates into the new body frame to preserve world momentum.
+Maximum lean limits the filtered rider pose independently of yaw.
+Remote bikes use the reported axis and speed with an assumed road contact.
+Forks, handlebars and front wheels inherit steering once per frame chain.
+PC_TEST_BIKE and PC_TEST_STEER measure left and right displacement at
+quarter, half and full input. PC and PSP share vehicle_handling.h for the 50 Hz
 unit conversion, cTransmission ratios, shifting, steering, brake distribution
 and bike balance. DS converts the same gear constants to Q8.24 and keeps
 its ARM9 shift routine. PSP approximates locked tyres by axle and caps yaw
@@ -1009,6 +1027,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   from the weapon trace. Releasing aim clears both IDs to 65535. The
   local open.mp checkout reads GetPlayerCameraTargetPlayer from the
   weapon field, so verify camera-only player targets on RPC 168.
+  Session::retireTarget clears matching reports on stream-out, quit or
+  validated ID replacement. Moving an entity between resident and deferred
+  pools preserves its identity. Camera and weapon targets clear independently.
   CLocalPlayer::UpdateWeapons checks 13 inventory slots after 100 ms
   since the last send or on a selection or target change. Only changed
   slots are sent, including emptied slots. A target change alone sends
@@ -2606,6 +2627,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   retires the individual COL placement. Up to 64 loose or toppled props
   animate in the original and packed render paths. Their motion is cosmetic
   and the original placement returns after 20 s once over 110 m away.
+- The PC host shares the GMIS codec with ARM9. The boot frontend reads
+  slot summaries on entry to Load Game. A selected snapshot survives
+  PCMENU teardown. The final HUD loading step applies it after PCDRIVE,
+  the actor, pickups and garage pools are ready. PCDRIVE keeps its own
+  transient handles. Imported campaign globals survive a resave but
+  require the matching MAIN script to resume campaign progression.
+- `platform/pc/checkpoints.inc` owns the offline save menu. 03D8 opens
+  it and the first draw acknowledges 03D9. Closing queues 09FA once.
+  Manual saves require a living player on foot. Autosave checks for a
+  mission count increase or five minutes of play and waits for a quiet
+  moment on foot. A temporary file must pass readback before rename.
+  The VM stores outfit keys independently of visible actor meshes.
 - Linux, Vita and 3DS share `platform/pc/frontend.cpp`. At boot the
   bundled PL_MPEG decoder streams movies/Logo.mpg into a reusable RGBA
   texture and queues its sound on SDL or NDSP. Skip and natural EOF close
@@ -2692,8 +2725,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   inputs. Failed joins return to the server editor with the network error.
   Only these boot pages have a renderer. Arbitrary in-game script panels
   still need display and input integration. Closing the menu releases
-  its host before PCDRIVE opens the gameplay buffer. Story Mode enters
-  the existing free roam. YOLO applies the weapon loadout after spawn.
+  its host before gameplay starts. Only a new Story Mode selection requests
+  MAIN. Load Game restores a free-roam checkpoint. YOLO applies the weapon
+  loadout after spawn.
   The 3DS benchmark bypasses the menu.
 - `platform/pc/controller_sdl.h` maps one SDL gamepad to the shared input
   bits. Offline play defaults to lock-on for Vita and 3DS.
@@ -2955,7 +2989,18 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   that thread cancels its request. Independent XY collision requests run
   without suspending the script or replacing the local physics window.
 - PC scripted entrances resolve matching IPL names across source areas with
-  opposite flag 4, following `enex_pack`. Group warps check both ends of
+  opposite flag 4, following `enex_pack`. The map loading job passes resident
+  IPL placements to `enex_parse` for source areas. The offline host checks
+  the rotated trigger rectangle, height, hours and runtime flags after VM
+  updates. 07FB, 08E7 and 09B4 gate automatic transfers and yellow door
+  markers. 08AD still records scripted transfers independently. Walking
+  through a door restarts the walker and collision window at the paired
+  exit without a fade. A latch prevents repeated entry until the trigger
+  is clear. Shared interiors remember the actual exterior branch and direct
+  destinations get a temporary exit at the arrival point. 08DC projects
+  both map and world markers onto the source door without changing the
+  original target. PC_TEST_HOST_PORT exercises both Idlewood shops and
+  display filtering across area changes. Group warps check both ends of
   the link. Returning to the exterior brings indoor followers back.
   Mission cleanup restores original flags and releases named skin requests.
 - Garage service and SCM 09D4 suspend pursuit for 20 seconds. The HUD flashes
@@ -3122,7 +3167,98 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The window title and vehicle tests consume these SCM results.
   Handles 1 through Host::CarSlots address the shared vehicle pool.
   Hoist masks cover every handle, including slots above 16 on Vita and PC. Taking a traffic car stops
-  its AI and redirects the SCM queries without changing its handle. Original MAIN and script.img threads remain disabled.
+  its AI and redirects the SCM queries without changing its handle.
+- SCM sequence and task status (0618, 062E) use the same VM on ARM9 and the
+  shared desktop/handheld host. Direct task slot zero belongs to the player.
+  Host::firstScriptPed maps the remaining slots from handle 100 on DS and 2
+  on the desktop host. CLEAR_LOOK_AT (-1) is recorded in sequence order.
+  ScriptPose releases task ownership when a held, non-looping clip reaches
+  its last frame. Normal clearing (0687) retains the outgoing pose for the
+  Avatar transition. Immediate clearing (0792) discards it synchronously.
+  On-foot residents use the 0668 point for the weapon ray and arm pitch.
+  PC_TEST_HOST_PORT covers a nested walk/shoot/stand sequence and both clears.
+- For 070A and 09A0, Object stores the ped node and flags alongside its hand
+  slot. Host::composeHeld maps the local offset through the animated bone
+  when bit 0x10 is set. Otherwise the bone supplies the origin and the actor
+  supplies the axes. The PC host samples the active script or native rig
+  independently of rendering. Hosts without a rig use a fixed hand offset.
+  The attachment pass resolves 069A children after the held object, and 070B
+  samples one last time before releasing the prop to physics.
+- PC script animation queries (0611, 0613) follow the actual clip cursor
+  regardless of the originating task. Native NPC queries match the live
+  clip against animstore by name. During 0812, competing body clips remain
+  dormant without spending the dictionary loading timeout. Explicit clears
+  release the lock. PC_TEST_HOST_PORT checks the INTRO2 thresholds for
+  SMOKE_RYD and EAT_VOMIT_P using the original SHOP and FOOD blocks.
+- New Story Mode runs stock 1.0 MAIN from the paged file after PCDRIVE's
+  setup tick. INITIAL and INITIL2 run as mission threads. INITIAL's 0814
+  calls replace the free-roam jump scan. LOAD_SCENE yields to rendering
+  and collision streaming. INTRO starts through 0417. The VM opens
+  script.img when available. Background behaviour and mission completion
+  still need independent verification.
+- In this mode the VM borrows the resident PCDRIVE bytecode and a private
+  scalar bank from the PC host. Slot -2 is reserved for these events.
+  Their IPs and blips never index MAIN's globals or use script.img slots.
+  The VM marks the current event for local damage attribution.
+  tools/scm_world_data.py generates the negative SCM index to IDE ID
+  mapping for 0247/0248. It leaves ambiguous names unresolved.
+  PC_TEST_MAIN in the Linux walk test checks the menu through INTRO's
+  stadium request with real rendering, model streaming and player ticks.
+- Offline bike placement through 00A5 and 00AB checks the road surface
+  and applies the model ride height before the first mount. A slot mask
+  retries parked bikes near the player as collision streams in. Exact
+  placement through 088C cancels the retry. A blocked mounting point
+  allows a second approach with the same clearance checks on the other side.
+- The shared host keeps Story startup covered until the first camera starts
+  (with a timeout for missing data). During this wait the script and audio
+  advance without simulating falls or landing sounds at the hidden spawn.
+  PROLOG1 and PROLOG3 parse the .cut
+  model list and load one cast member per tick before playback. prologue.inc
+  drives CJ, skinned actors and rigid DFF hierarchies from the same 60 Hz
+  timeline as the camera. Untagged vehicle tracks match DFF frames by name.
+  The renderer blends adjacent 60 Hz poses at fractional camera times.
+  Script vehicles with one carcols livery use both specified colours.
+  Vehicle paint uses the original cutscene material RGB and the same
+  sky reflections as gameplay (vehicle_light.h). Animated frame transforms
+  position the reflections and the glass pass follows opaque passengers.
+  The taxi takes its missing textures from the normal taxi and shared TXDs.
+  Long IFP sequences interpolate translation using the same key pair as
+  rotation even when the byte-sized seek hint wraps. Cast resources are
+  released on clear. The mission stream plays the converted cutscene mix
+  at its declared sample rate and returns to ambience on stop or skip.
+  tools/stage_archive.py trims both IMG archives for the handheld targets.
+- In the recorded INTRO drive, 0622 starts a moving seat exit and hands
+  the player to the on-foot rollout. The car stays on its recording.
+  05D3 drives the player's normal movement solver while manual controls
+  are locked. Untimed orders release after four seconds without progress,
+  as in the DS host. During beat track 184 the shared PC host compares
+  elapsed PCM samples with script time and bounds drift correction to 25%
+  per tick. A missing stream leaves the simulation clock alone.
+- 0871/0872 branch to the supplied end label on an unmatched switch without
+  a default. MAIN uses this to bypass the arcade missions after INTRO,
+  allowing the CJ contact to appear on the radar. The shared renderer draws
+  a cone over the BMX and a red cylinder at the house. PC_TEST_INTRO_RIDE
+  and PC_TEST_INTRO_BMX exercise the full and skipped ride paths, pedalling
+  hints and the house marker. The test moves the player to Ganton for INTROST.
+- The original INTRO1 mission controls Johnson House (INTRO1A, area 3,
+  stream 703) and the cemetery (INTRO1B, exterior, stream 704). Both use
+  the same staged cast loader as the prologue. 05D1 can direct the player
+  as driver while controls are locked. The traffic solver owns steering
+  until the order ends or control returns. 0248 checks the equipment pool
+  for weapon meshes, including models 346 and 352 after the cemetery.
+  PC_TEST_BIG_SMOKE checks the transition through the next BMX prompt.
+  PC_TEST_ESCAPE follows the mission cyclists in an accelerated test.
+  The road host ranks open nodes by 3D distance for 02C1, 03D3, 04D3
+  and 06F8 and derives headings from connected roads. Script cyclists
+  mount from either side and use bike wheel contact for road height.
+  Nonlethal hits keep seated mission actors on their current driving task.
+- Pedal cycles skip the ignition event. PC_SEATED selects BMX_still,
+  BMX_Ride or BMX_pedal from bmx.ifp according to motion and pedal input.
+  The crank follows the player's 0613 animation phase and the pedal frames
+  compensate for crank pitch. Rider impacts below 5 m/s are ignored on
+  bicycles. A moving vehicle can still dislodge a stationary cyclist.
+  PC_TEST_RULES with PC_TEST_BIKE covers the impact threshold, wheelies,
+  stoppies and script protection. PC_TEST_INTRO_BMX checks pedal playback.
 - `build/harness export-web` generates `web/profiles.json` from the same
   profiles for the browser target selector. The installer retains its DS/DSi
   conversion + SD ZIP path and adds original-only PC ZIP64 exports
@@ -3221,7 +3357,7 @@ not the shared world contract; world loading/rendering still need separation.
 | `platform/nds/platform/video.*` | screen/VRAM setup, projection constants (`FOV_Y`, `NEAR_PLANE`, `FAR_PLANE`, `TAN_HALF_FOV_*`), per-frame render environment (fog, clear colour, manual translucent sort) applied in vblank, `depth15()` z-buffer helpers, DEBUG `requestCapture()` screenshots |
 | `src/platform/input.h`, `platform/nds/platform/input.cpp` | shared logical buttons and DS key/touch polling/edges (`consumeEdges`) |
 | `platform/pc/platform/input.cpp` | PC logical button/edge adapter fed by the window loop |
-| `src/platform/save.h`, `platform/nds/platform/save.cpp` | neutral mission progress contract; DS-only SD path and versioned binary codec |
+| `src/platform/save.h`, `platform/nds/platform/save.cpp` | neutral mission progress contract and DS-only SD paths. `src/platform/save_codec.h` handles the shared binary records |
 | `src/platform/scripts.h`, `platform/nds/platform/scripts.cpp` | prologue availability query; SCM binary validation outside shared missions |
 | `src/platform/files.h`, `platform/{nds,pc}/platform/files.cpp` | logical game resource open; DS device or PC original directory |
 | `platform/nds/platform/fs.*` | Native `device_io_t` registered as `game:`; forwards reads to NitroFS or SD/DLDI, debug `fsok` marker |
@@ -5514,11 +5650,16 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   STORE_CLOCK and RESTORE_CLOCK preserve the calendar, weekday and seconds
   without rewinding the elapsed game minutes used for pickup timers.
 - `sd:/sanopendreas_missions.dat` (autosave slot 0) and `sd:/sanopendreas_slot1.dat`..`sanopendreas_slot8.dat`
-  (pause-menu slots 1..8) store a CRC32-checksummed version-7 snapshot (mission progress, haircut,
+  (pause-menu slots 1..8) store a CRC32-checksummed version-13 snapshot (mission progress, haircut,
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
   slots + equipped slot, up to 256 non-zero SCM global words, 182 pickup flags and 70 stunt jump flags) with
-  backwards-compatible v2 through v6 reading. Older slots default missing flags to zero. The haircut uses a reserved v4 byte. The wire layout, CRC32 and SD/FAT access belong
-  to `platform/nds/platform/save.cpp`; pause-menu Save and Load screens call
+  backwards-compatible v2 through v12 reading. Later records include fitness,
+  territory, parked vehicles and tuning. PC writes v14 for custom outfits,
+  debt or ammunition over 32767. The extended record contains a v13-shaped
+  prefix with version 14, 18 pairs of clothing keys, 13 unsigned ammo
+  counters, a presence flag and a final CRC. ARM9 reads the common fields
+  and continues to write v13. The DS backend owns SD/FAT paths.
+  Pause-menu Save and Load screens call
   `missions::saveSlot(slot)` / `missions::loadSlot(slot)` directly.
   Saving during Ryder records a restart point near the marker with pre-mission
   door flags. No active actors or threads are serialized. Outside Ryder the

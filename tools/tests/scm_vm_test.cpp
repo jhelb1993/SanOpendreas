@@ -6865,8 +6865,8 @@ static void testSwitchContinuation() {
 		b.op(0x0872); b.pI8(7);
 		const auto match = b.pos() + 1; b.pI32(0);
 		for (int k = 0; k < 8; ++k) { b.pI8(-1); b.pI32(0); }
-		for (int result : {3, 2, 1}) {
-			if (result == 2) b.patchI32(def, b.pos());
+		for (int result : {4, 3, 2, 1}) {
+			if (result == (i == 2 ? 3 : 2)) b.patchI32(def, b.pos());
 			if (result == 1) b.patchI32(match, b.pos());
 			b.op(0x0004); b.pGlobal(4 * i); b.pI8(result);
 			b.op(0x004E);

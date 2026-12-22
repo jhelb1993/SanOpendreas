@@ -13,6 +13,10 @@ typedef int16_t fx16;
 
 #define DS_FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
 
+// GMIS v14 extends the checksummed v13 record with 18 texture/model key
+// pairs (u32), 13 ammo counts (u16), an outfit flag (u16) and a new CRC.
+constexpr uint16_t GMIS_VERSION_WITH_OUTFIT = 14;
+
 // GMIS v13. Zero denotes an empty slot or the original paint.
 struct GarageTuning {
 	uint16_t charge;

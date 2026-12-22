@@ -67,7 +67,7 @@ int gamefiles_check_sa10(const gamefiles *files, enum sa10_source source) {
     for (int i = 0; i < 2; ++i) {
         char path[PATH_MAX];
         int found = gamefiles_resolve(files, paths[i], path);
-        // Standalone conversion jobs can operate on a subset. CTR omits script.img.
+        // Standalone conversion jobs can operate on a subset. Older CTR packs omit script.img.
         if (!found && (source == SA10_SECTION || (source == SA10_CTR && i == 1))) continue;
         FILE *stream = found ? fopen(path, "rb") : NULL;
         long size = stream && !fseek(stream, 0, SEEK_END) ? ftell(stream) : -1;

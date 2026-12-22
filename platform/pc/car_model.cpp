@@ -1,3 +1,5 @@
+#include "game/vehicle_types.h"
+#include "vehicle_light.h"
 #include "game/world.h"
 #include "platform/pc/script_stream.h"
 #include "platform/pc/entity_view.h"
@@ -8,6 +10,7 @@
 #include "platform/pc/police.h"
 #include "platform/pc/scm.h"
 #include "platform/pc/car.h"
+#include "platform/pc/bike_steering.h"
 #include "platform/pc/ground_light.h"
 #include "game/weather.h"
 #include "platform/pc/multiplayer.h"
@@ -52,7 +55,7 @@ struct Part {
     unsigned bit;
     int hinge;
     bool intact,damaged,lod;
-    bool bikeWheel{};
+    bool bikeWheel{},bikeSteer{};
     uint8_t extra{};
 };
 struct Fragment {
@@ -65,60 +68,6 @@ unsigned nextPiece;
 uint8_t palette[256][3];
 int colorCount;
 
-// Approximate the vehicle environment map with the sky and horizon.
-// All directions are in eye space, including for moving door atomics.
-struct FinishLight {
-    float up[3],sun[3],sky[3],day;
-    void begin() {
-        GLfloat view[16];
-        glGetFloatv(GL_MODELVIEW_MATRIX,view);
-        const auto* s=timecycle::vectorToSun();
-        const auto& c=timecycle::current();
-        day=timecycle::loaded() ? 1.f-timecycle::dayNightBalance() : 1.f;
-        const unsigned char horizon[]={c.skyBotR,c.skyBotG,c.skyBotB};
-        for (int i=0;i<3;i++) {
-            up[i]=view[4+i];
-            sun[i]=view[i]*s[0]+view[4+i]*s[2]-view[8+i]*s[1];
-            sky[i]=.12f+day*.58f+horizon[i]*(.30f/255);
-        }
-    }
-} finish;
-
-struct SurfaceLight {
-    float up[3],sun[3],eye[3],eyeHeight;
-    void transform() {
-        GLfloat m[16];
-        glGetFloatv(GL_MODELVIEW_MATRIX,m);
-        float inv=-1.f/sqrtf(.0001f+m[12]*m[12]+m[13]*m[13]+m[14]*m[14]);
-        float v[]={m[12]*inv,m[13]*inv,m[14]*inv};
-        eyeHeight=0;
-        for (int i=0;i<3;i++) {
-            eyeHeight+=v[i]*finish.up[i];
-            const float* a=m+4*i;
-            up[i]=a[0]*finish.up[0]+a[1]*finish.up[1]+a[2]*finish.up[2];
-            sun[i]=a[0]*finish.sun[0]+a[1]*finish.sun[1]+a[2]*finish.sun[2];
-            eye[i]=a[0]*v[0]+a[1]*v[1]+a[2]*v[2];
-        }
-    }
-    struct Shading { float diffuse,shine; };
-    Shading sample(const double* n) const {
-        const float x=n[0],y=n[1],z=n[2];
-        auto dot=[&](const float* a) { return x*a[0]+y*a[1]+z*a[2]; };
-        float vertical=dot(up);
-        float reflected=2*dot(eye)*vertical-eyeHeight;
-        float band=fmaxf(0.f,1.f-fabsf(reflected-.48f)*2.15f);
-        return {.70f+.16f*vertical+.18f*finish.day*fmaxf(0,dot(sun)),
-                .034f+.28f*band*band+.07f*fmaxf(0,reflected)};
-    }
-    static void color(Shading shade,const unsigned char* rgb,const unsigned char* light,float alpha,bool pane,pc_mesh::Triangles* target=nullptr) {
-        auto channel=[&](int i) {
-            if (pane) return (.09f+shade.shine*.85f)*finish.sky[i];
-            return rgb[i]*light[i]*(shade.diffuse/65025.f)+shade.shine*finish.sky[i];
-        };
-        if (target) target->color(channel(0),channel(1),channel(2),alpha);
-        else glColor4f(channel(0),channel(1),channel(2),alpha);
-    }
-};
 // A component is shared by all cars. Only fitted or recently requested parts
 // retain their DFFs. Zero is the empty SCM slot.
 struct UpgradeMesh {
@@ -570,6 +519,8 @@ bool readModel(original_world& world) {
         // Wheel dummies are relative to the fork, not the chassis.
         for (unsigned i=0;i<mesh.frame_count;i++) {
             const auto& f=mesh.frames[i];
+            parts[i].bikeSteer=!strcmp(f.name,"forks_front") || !strcmp(f.name,"handlebars") ||
+                               !strcmp(f.name,"wheel_front");
             int axle=!strcmp(f.name,"wheel_front") ? 0 : !strcmp(f.name,"wheel_rear") ? 2 : -1;
             if (axle<0) continue;
             parts[i].bikeWheel=true;
@@ -763,6 +714,7 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
     int n=frameChain(index,car,chain,offset,isolated,low,glass);
     if (!n) return false;
     if (offset[0] || offset[1] || offset[2]) glTranslatef(offset[0],offset[1],offset[2]);
+    bool steered=false;
     while (n) {
         int frame=chain[--n];
         const auto& f=mesh.frames[frame];
@@ -781,6 +733,20 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
         }
         if (model.plane() && (!strncmp(f.name,"static_prop",11) || !strncmp(f.name,"moving_prop",11)))
             glRotatef(car.spin*57.29578f,0,1,0);
+        // BMX_pedal starts with the right foot at the top. Both pedal
+        // frames are children of chainset, so undo its pitch at each spindle.
+        if (model.ide.type==vehdata::VEH_BMX && car.occupied && !car.doorSeat) {
+            if (!strcmp(f.name,"chainset"))
+                glRotatef(-360.f*pc_actor_query(0x0613,"BMX_pedal"),1,0,0);
+            else if (!strcmp(f.name,"pedal_l") || !strcmp(f.name,"pedal_r"))
+                glRotatef(360.f*pc_actor_query(0x0613,"BMX_pedal"),1,0,0);
+        }
+        // CBike::SetupModelNodes. A wheel under forks_front inherits
+        // steering from its parent, while a standalone wheel needs its own.
+        if (!steered && parts[frame].bikeSteer) {
+            glRotatef(car.steer*57.29578f,0,0,1);
+            steered=true;
+        }
         if (parts[frame].bikeWheel) glRotatef(-car.spin*57.29578f,1,0,0);
         int hinge=parts[frame].hinge;
         if (hinge>=0 && car.doors[hinge]>0) {
@@ -1566,6 +1532,10 @@ void streamTuning(original_world& world) {
     }
 }
 int skidSurface(uint8_t surface) { return surfaces[surface].skid; }
+bool looseBikeSurface(uint8_t surface) {
+    const int group=surfaces[surface].group;
+    return group==3 || group==4;
+}
 bool sandSurface(uint8_t surface) { return surfaces[surface].group==4; }
 
 float tyreGrip(uint8_t surface,float wet,unsigned flags) {

@@ -870,19 +870,9 @@ static void deferredChecks() {
     queue.reset();
     assert(!queue.find(39) && mem::tagBytes(mem::TAG_WORLD)==initial);
 }
-static void physicsChecks() {
 #ifdef MP_LEGACY
-    Fake io;
-    io.game=true;
-    Session g(io);
-    g.join({},0);
-    g.phase=Phase::Playing;
-    auto send=shortRpc(g);
-    g.id=0;
-    // Populate from the far end of each server ID space. The extra
-    // stream-in must not displace a live entity or corrupt its handle.
-    auto setId=[](uint8_t* bytes,unsigned id) { bytes[0]=uint8_t(id); bytes[1]=uint8_t(id>>8); };
-    auto sendLong=[&](unsigned code,const uint8_t* data,unsigned n) {
+static auto longRpc(Session& g) {
+    return [&g](unsigned code,const uint8_t* data,unsigned n) {
         assert(n>=32 && n<=65);
         uint8_t packet[80]={};
         unsigned bit=0;
@@ -900,6 +890,84 @@ static void physicsChecks() {
         for (unsigned i=0;i<n;i++) bits(data[i],8);
         g.datagram(packet,(bit+7)/8);
     };
+}
+
+static void targetLifetimeChecks() {
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    g.id=0;
+    auto send=shortRpc(g);
+    auto sendLong=longRpc(g);
+    uint8_t enabled=128;
+    send(170,&enabled,1);
+
+    uint8_t car[28]={188,2,155,1};
+    send(164,car,sizeof car);
+    g.cameraTarget(1,700);
+    assert(g.visibility.last[1]==700);
+    send(165,car,2);
+    assert(g.visibility.last[1]==65535);
+
+    uint8_t player[27]={7};
+    send(32,player,sizeof player);
+    g.cameraTarget(2,7);
+    g.weaponTarget(7);
+    unsigned before=io.sends;
+    send(163,player,2);
+    assert(io.sends==before+2 && g.visibility.last[2]==65535);
+    send(163,player,2);
+    g.cameraTarget(4,65535);
+    g.weaponTarget();
+    assert(io.sends==before+2);
+    send(32,player,sizeof player);
+    g.cameraTarget(2,7);
+    assert(io.sends==before+3);
+    send(138,player,2);
+    assert(io.sends==before+4 && g.visibility.last[2]==65535);
+
+    uint8_t crate[40]={9,0,200,4};
+    memset(crate+35,255,4);
+    sendLong(44,crate,sizeof crate);
+    g.cameraTarget(0,9);
+    sendLong(44,crate,39);
+    assert(g.visibility.last[0]==9);
+    sendLong(44,crate,sizeof crate);
+    assert(g.visibility.last[0]==65535);
+
+    // The object and actor share a number but have independent lifetimes.
+    uint8_t actor[27]={9,0,25};
+    send(171,actor,sizeof actor);
+    g.cameraTarget(0,9);
+    g.weaponTarget(65535,9);
+    before=io.sends;
+    send(172,actor,2);
+    assert(io.sends==before+1 && g.visibility.last[0]==9);
+    send(171,actor,sizeof actor);
+    g.cameraTarget(3,9);
+    g.weaponTarget(65535,9);
+    send(171,actor,26);
+    assert(io.sends==before+3 && g.visibility.last[3]==9);
+    send(171,actor,sizeof actor);
+    assert(io.sends==before+5 && g.visibility.last[3]==65535);
+    puts("Camera and weapon target lifetime checks OK");
+}
+#endif
+static void physicsChecks() {
+#ifdef MP_LEGACY
+    Fake io;
+    io.game=true;
+    Session g(io);
+    g.join({},0);
+    g.phase=Phase::Playing;
+    auto send=shortRpc(g);
+    g.id=0;
+    // Populate from the far end of each server ID space. The extra
+    // stream-in must not displace a live entity or corrupt its handle.
+    auto setId=[](uint8_t* bytes,unsigned id) { bytes[0]=uint8_t(id); bytes[1]=uint8_t(id>>8); };
+    auto sendLong=longRpc(g);
     uint8_t ent[28]={};
     for (unsigned i=0;i<=Session::MaxRemote;i++) {
         setId(ent,999-i);
@@ -5074,6 +5142,9 @@ int main(int argc, char **argv) {
     downloadChecks();
     reportChecks();
     deferredChecks();
+#ifdef MP_LEGACY
+    targetLifetimeChecks();
+#endif
     physicsChecks();
     audioStreamChecks();
     serverHudChecks();

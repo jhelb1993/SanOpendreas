@@ -829,14 +829,17 @@ bool approachDoor(Ped& p) {
     seatPosition(c,e.seat,x,y,z);
     const auto& model=pc_car::modelFor(c.type);
     float side=model.doorSide(e.seat+1);
-    float door[3]={side*1.65f,y,z};
+    // Motorcycles and bicycles can be mounted from either side.
+    if (model.bike() && !leaving)
+        side=copysignf(1.f,(s.x-c.x)*cosf(c.heading)+(s.y-c.y)*sinf(c.heading));
+    float door[3]={side*(model.bike() ? .9f : 1.65f),y,z};
     if (model.bus() || model.vanRear(e.seat+1))
         pc_car::entryPoint(model,e.seat+1,int(side),door);
     float dx=c.x+door[0]*cosf(c.heading)-door[1]*sinf(c.heading);
     float dy=c.y+door[0]*sinf(c.heading)+door[1]*cosf(c.heading);
     Motion before=s.motion;
     // Route around the collision rectangle before approaching the opposite door.
-    if (!leaving && !e.frame) {
+    if (!leaving && !e.frame && !model.bike()) {
         float sn=sinf(c.heading),cs=cosf(c.heading);
         float lateral=(s.x-c.x)*cs+(s.y-c.y)*sn;
         float front=(s.y-c.y)*cs-(s.x-c.x)*sn;
@@ -973,7 +976,7 @@ bool runOrder(Ped& p) {
                 }
             }
         }
-        if (s.car) s.aimBlend=pc_weapons::advanceAim(s.aimBlend,1.f/60,s.aiming,s.fired);
+        if (s.car || p.command==0x0668) s.aimBlend=pc_weapons::advanceAim(s.aimBlend,1.f/60,s.aiming,s.fired);
     }
     animate(p.type,s.motion,p.player,before!=s.motion);
     return true;
@@ -1111,7 +1114,7 @@ void advance(Ped& p) {
         const unsigned ticks=s.car ? 27 : pc_weapons::shotTicks(s.gunType,tier,s.duck);
         if (s.gunType!=s.weapons.selected || unsigned(++s.shotAge)>=ticks) s.shotAge=-1;
     }
-    if (p.command!=0x0713) s.aimBlend=s.seatYaw=0;
+    if (p.command!=0x0713 && p.command!=0x0668) s.aimBlend=s.seatYaw=0;
     if (p.swingDelay && s.motion!=Hurt) --p.swingDelay;
     if (p.combat.jetpack) { stopPair(p); p.duck=false; }
     if (jetStep(s,p.combat,p.type,p.player)) return;
@@ -1600,6 +1603,20 @@ bool drawDriver(int id,const unsigned char light[3]) {
 static Ped* resident(int h) {
     return h>=2 && h<=Capacity+1 && people[h-2].state.model ? &people[h-2] : nullptr;
 }
+float actorAnimation(int h,int op,const char* name) {
+    auto* p=resident(h);
+    auto* cop=pc_police::officer(h);
+    const auto* pose=p ? &p->player : cop && cop->cop.model ? &cop->pose : nullptr;
+    if (!pose || !animstore::matches(pose->clip,name)) return 0;
+    if (op==0x0611) return 1;
+    if (op==0x061a) return pose->duration*1000.f/60;
+    return op==0x0613 && pose->duration ? float(pose->time)/pose->duration : 0;
+}
+bool actorBone(int h,int node,scm::ObjectPose& out) {
+    if (auto* p=resident(h)) return sampleBone(p->type,p->player,&p->state,node,out);
+    if (auto* c=pc_police::officer(h)) return sampleBone(c->skin(),c->pose,&c->cop,node,out);
+    return false;
+}
 static mp::HitPose bodies[Capacity+pc_police::Capacity];
 const mp::HitPose* shotPose(int h) {
     // Cache local-space joints across the camera, muzzle and pellet rays.
@@ -1653,6 +1670,7 @@ void cancel(int h) {
         p->escapeAfterExit=p->diveActive=false;
         p->command=p->remaining=p->enemy=p->response=p->combatTicks=0;
         p->state.aiming=false;
+        p->state.aimBlend=p->state.aimPitch=0;
         p->state.duck=p->duck;
         p->cover={};
     }
@@ -1732,6 +1750,8 @@ void order(int h,int op,const scm::AimOrder& q) {
         op!=0x0634 && op!=0x07A5 && op!=0x0672 && op!=0x0667) return;
     stopPair(*p);
     cancel(h);
+    if (op==0x0668 && (!q.ms || !pc_weapons::magazine(p->state.weapons.selected) ||
+        !p->state.weapons.ammo(p->state.weapons.selected))) return;
     p->command=op;
     p->aim=q;
     if (op==0x0713) p->aim.mode=q.mode<0 ? 0 : q.mode>100 ? 100 : q.mode;
@@ -2278,6 +2298,13 @@ void setHealth(int h,int hp) {
         return;
     }
     if (hp<state->health) state->event.begin(9);
+    // Nonfatal gunfire does not eject mission passengers or cancel their
+    // driving orders. Collision knock-offs are handled by riderHit.
+    if (hp>0 && hp<state->health && state->car && !pc_police::officer(h) && people[h-2].scriptType>=0) {
+        state->health=hp;
+        state->upperHit=12;
+        return;
+    }
     if (hp<state->health && state->car) dismount(h);
     if (hp<=0 && state->health>0) pc_weapons::drop(*state);
     if (state->maxHealth && hp>state->maxHealth) hp=state->maxHealth;
@@ -2300,7 +2327,9 @@ void setHealth(int h,int hp) {
     s.heading=atan2f(s.x-player::g.x,player::g.y-s.y);
     s.speed=0;
     p.cover={}; s.duck=s.aiming=false;
-    if (!s.health || p.entry.car || p.stolenCar) cancel(h);
+    if (s.health && p.scriptType>=0 && p.entry.car && p.command==0x05CB && p.remaining<0)
+        p.entry.frame=0; // Resume an untimed scripted mount after the hit reaction.
+    else if (!s.health || p.entry.car || p.stolenCar) cancel(h);
     s.motion=s.health ? Hurt : Down;
     p.response=0;
     animate(p.type,s.motion,p.player,true);

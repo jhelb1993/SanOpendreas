@@ -9,10 +9,11 @@
 #endif
 
 namespace pc_audio {
-// Mission tracks use the portable converter's mono 16 kHz DSST pack.
+// Mission tracks use the portable converter's mono 11.025 or 16 kHz DSST pack.
 // Only service() reads files. SDL consumes a ring, NDSP owns queued buffers.
 class MissionStream {
     FILE* file=nullptr;
+    unsigned rate=16000;
     unsigned offset=0,length=0,position=0;
     int wanted=0,current=0,predictor=0,index=0;
     uint8_t data[1024]{};
@@ -49,9 +50,9 @@ class MissionStream {
             if (entry[0]!=unsigned(wanted)) continue;
             if (entry[1]>0x7fffffe0 || entry[2]<28 || fseek(file,entry[1],SEEK_SET) ||
                 fread(sound,1,24,file)!=24 || memcmp(sound,"DSND",4) ||
-                sound[1]!=(16000u<<16|2u) || sound[5]<4 || sound[5]>entry[2]-24 ||
+                (sound[1]!=(16000u<<16|2u) && sound[1]!=(11025u<<16|2u)) || sound[5]<4 || sound[5]>entry[2]-24 ||
                 !sound[2] || (sound[2]+1ull)/2>sound[5]-4) return false;
-            length=sound[2]; offset=entry[1]+24;
+            rate=sound[1]>>16; length=sound[2]; offset=entry[1]+24;
             return rewindTrack();
         }
         return false;
@@ -105,9 +106,9 @@ public:
         unsigned queued=0;
         for (const auto& w:waves)
             if (w.status==NDSP_WBUF_QUEUED || w.status==NDSP_WBUF_PLAYING) queued+=w.nsamples;
-        return (position-queued+ndspChnGetSamplePos(Channel))/16;
+        return unsigned(uint64_t(position-queued+ndspChnGetSamplePos(Channel))*1000/rate);
 #else
-        return tail.load(std::memory_order_acquire)/16;
+        return unsigned(uint64_t(tail.load(std::memory_order_acquire))*1000/rate);
 #endif
     }
     bool finished() const {
@@ -165,7 +166,7 @@ public:
 #ifdef __3DS__
             if (!samples) samples=static_cast<int16_t*>(linearAlloc(4*Block*sizeof(int16_t)));
             if (!samples) { current=wanted=0; return; }
-            ndspChnSetRate(Channel,16000);
+            ndspChnSetRate(Channel,rate);
             ndspChnSetFormat(Channel,NDSP_FORMAT_MONO_PCM16);
             volume(int(gain*128));
 #endif
@@ -199,9 +200,10 @@ public:
         unsigned at=tail.load(std::memory_order_relaxed),end=head.load(std::memory_order_acquire);
         for (int i=0;i<frames && end-at>1;i++) {
             float a=samples[at%Capacity],b=samples[(at+1)%Capacity];
-            float v=(a+(b-a)*(fraction/3.f))*(gain/32768.f);
+            float v=(a+(b-a)*(fraction/48000.f))*(gain/32768.f);
             stereo[2*i]+=v; stereo[2*i+1]+=v;
-            if (++fraction==3) { fraction=0; ++at; }
+            fraction+=rate;
+            if (fraction>=48000) { fraction-=48000; ++at; }
         }
         tail.store(at,std::memory_order_release);
     }

@@ -662,7 +662,10 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
         const auto aim=seatAim(carFrame(c),pc_car::modelFor(c.type).seatYaw(s.seat+1),-yaw,pitch);
         s.seatYaw=aim.yaw;
         s.aimPitch=aim.pitch;
-    } else s.heading=-yaw;
+    } else {
+        s.heading=-yaw;
+        s.aimPitch=pitch;
+    }
     unsigned part=0;
     float depth=0;
     int hit=trace(a,yaw,pitch,gun.range,&depth,h,s.car,&part);
@@ -1480,6 +1483,10 @@ void drawDrops() {
 }
 } // namespace pc_weapons
 
+bool pc_pickup::weaponResident(int model) {
+    int index=pc_weapons::pickupIndex(model);
+    return index>=0 && pc_weapons::assets[index].body;
+}
 bool pc_pickup::weapon(int model) {
     return pc_weapons::pickupIndex(model)>=0;
 }
