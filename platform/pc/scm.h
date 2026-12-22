@@ -5,7 +5,13 @@ namespace scm { class Vm; struct WorldRules; }
 
 namespace scm { struct Inventory; struct CameraView; }
 namespace pc_scm {
+void playerLook(float& yaw,float& pitch);
 bool jumpActive();
+int remoteCar();
+void remoteWreck(int handle);
+bool targetPoint(int h,float* xyz);
+bool cutsceneInput(bool down);
+const char* cutsceneCaption();
 const char* hudNotice();
 void sampleStunt(bool driver);
 float bikeSkill();

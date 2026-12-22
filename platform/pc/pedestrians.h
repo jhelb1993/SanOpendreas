@@ -1,5 +1,6 @@
 #pragma once
 #include "game/entity_limits.h"
+#include "game/ped_reaction.h"
 #include "game/scm_inventory.h"
 #include "game/anim.h"
 extern "C" {
@@ -39,6 +40,10 @@ struct State {
     int area=0;
     bool frozen=false,skipCollision=false;
     bool stayOnBike=false,bikeFall=false;
+    bool holdPosition=false;
+    uint16_t entrance=0;
+    peds::PedEvent event{};
+    struct Look { float yaw{},pitch{}; } look{};
     int upperHit=0;
     int groundTicks=0;
     float footPitch=0,footRoll=0;
@@ -49,6 +54,7 @@ struct State {
     float aimBlend=0; // Visual only, independent of the network firing flags.
 };
 const State* lookup(int handle);
+unsigned defencePercent(unsigned model);
 State* scriptActor(int handle);
 int createScript(int type,int model,float x,float y,float z);
 void removeScript(int handle,bool release);
@@ -64,6 +70,7 @@ void setDecision(int h,int decision,scm::Reaction profile);
 int decisionTask(int h,int source,int event);
 void order(int actor,int op,const scm::AimOrder& aim);
 bool ordered(int actor,int op);
+int entryVehicle(int actor);
 void cancel(int actor);
 bool reserved(int car,int seat,int except=0);
 void leaveSeat(int actor);

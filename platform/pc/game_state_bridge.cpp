@@ -12,10 +12,52 @@
 #include "game/world.h"
 #endif
 #include <math.h>
+#include <platform/files.h>
+#include <stdio.h>
 
+namespace {
+constexpr const char* texts[]={"game:/text/american.gxt","game:/text/french.gxt",
+    "game:/text/german.gxt","game:/text/italian.gxt","game:/text/spanish.gxt"};
+int currentLanguage=-1;
+bool captions=true;
+bool wide=true,invertMouse=false;
+}
+int pc_game_language() { return currentLanguage<0 ? 0 : currentLanguage; }
+const char* pc_game_text_path() { return texts[pc_game_language()]; }
+int pc_game_subtitles() { return captions; }
+int pc_mouse_inverted() { return invertMouse; }
+int pc_game_widescreen() { return wide; }
+void pc_game_viewport(int w,int h) {
+    if (w>0 && h>0) wide=3LL*w>4LL*h;
+}
+void pc_game_set_text_options(int lang,int subtitles) {
+    captions=subtitles!=0;
+    if (unsigned(lang)>=sizeof texts/sizeof *texts) lang=0;
+    if (currentLanguage==lang) return;
+    if (!TheText.load(texts[lang])) {
+        if (lang) TheText.load(texts[0]);
+        lang=0;
+    }
+    currentLanguage=lang;
+}
 extern "C" void pc_game_load_text(void) {
-	TheText.load("game:/text/american.gxt");
-	zones::preload();
+    int lang=0,subtitles=1;
+    invertMouse=false;
+    if (FILE* f=files::open("game:/display.cfg","rb")) {
+        char line[96];
+        while (fgets(line,sizeof line,f)) {
+            int value;
+#if !defined(__3DS__) && !defined(__vita__) && !defined(__SWITCH__) && !defined(__ANDROID__)
+            if (sscanf(line,"invert_mouse_y=%d",&value)==1) invertMouse=value!=0;
+#endif
+            if (sscanf(line,"language=%d",&value)==1) lang=value;
+            if (sscanf(line,"subtitles=%d",&value)==1) subtitles=value;
+        }
+        fclose(f);
+    }
+    currentLanguage=-1;
+    pc_game_set_text_options(lang,subtitles);
+    zones::preload();
 }
 
 extern "C" const char* pc_game_zone(float x, float y) {

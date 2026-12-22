@@ -1004,6 +1004,27 @@ static void solveLimb(const anim::Skeleton& rig,s32* world,int end,const float* 
 // CPedIK::PointGunInDirection. Keep the IFP torso, with elbows below and outside the grip.
 // Align the weapon's local X axis with the shot and keep the support hand
 // on the fore-end of two-handed weapons.
+// CTaskSimpleLookAt. Rotate the skull around its animated pivot without
+// replacing the body animation or steering the actor.
+static void scriptGaze(const anim::Skeleton& rig,s32* world,float yaw,float pitch) {
+    if ((!yaw && !pitch) || !rig.invBone) return;
+    for (int i=0;i<rig.numBones;i++) if (rig.nodes[i].boneId==5) {
+        const auto* forward=rig.invBone+i*12;
+        const auto* basis=world+i*12;
+        float face[3]{};
+        for (int j=0;j<3;j++) for (int k=0;k<3;k++)
+            face[j]+=forward[k]*(basis[3*k+j]/4096.f);
+        const float gaze[]={-sinf(yaw)*cosf(pitch),cosf(yaw)*cosf(pitch),sinf(pitch)};
+        rotateJoint(rig,world,i,face,gaze);
+        break;
+    }
+}
+static void playerGaze(const anim::Skeleton& rig,s32* world) {
+    float yaw,pitch;
+    pc_scm::playerLook(yaw,pitch);
+    scriptGaze(rig,world,yaw,pitch);
+}
+
 static void aimArms(const anim::Skeleton& rig,s32* world,int weapon,float pitch,float kick,bool twin,float weight,float seatYaw=0) {
     if (weight<=0 || !pc_weapons::magazine(weapon)) return;
     int right=-1,left=-1,chest=-1,neck=-1,head=-1,spine=-1;
@@ -1323,6 +1344,7 @@ extern "C" void pc_actor_draw(const unsigned char light[3]) {
         else aimArms(skeleton,world,weapon,aim.pitch,kick,
                 current!=PC_SEATED && pc_weapons::twin(weapon),weight,aim.yaw);
     }
+    if (!mp_playing()) playerGaze(skeleton,world);
     anim::shoulderBoneRotation(world,shoulders);
     bulletReaction(nullptr,skeleton,world);
     if (mp_playing()) mp_game::captureBones(nullptr,skeleton,world,lift+swimLift);
@@ -1602,6 +1624,8 @@ static void composePose(const State& s,const anim::Skeleton& rig,anim::Local* cu
         else if (mp_playing())
             aimArms(rig,world,weapon,s.aimPitch,kick,s.motion!=Seated && pc_weapons::twin(weapon,&s),weight,s.seatYaw);
     }
+    if (localPlayer && !mp_playing()) playerGaze(rig,world);
+    else scriptGaze(rig,world,s.look.yaw,s.look.pitch);
     if (s.special==24) cuffPose(rig,world,weights[0]/4096.f);
 }
 // Sample independently of visibility. Off-screen actors may never have

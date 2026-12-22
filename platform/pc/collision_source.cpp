@@ -1,3 +1,5 @@
+#include "platform/pc/placement_query.h"
+#include "platform/pc/script_world.h"
 #include "platform/pc/online_world.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
@@ -183,6 +185,22 @@ bool model(const col::ModelIndex& info,col::Model* out) {
 	memcpy(out,r.data,info.size);
 	return true;
 }
+}
+
+int pc_scm::placementState(int model,float x,float y,float z,float best,bool smashedOnly,int state) {
+    if (!source || !placements) return state;
+    roadside::Query query{x,y,z,best,smashedOnly,state};
+    const float extent=sqrtf(best);
+    auto bound=[](float v) { return v<=-4096 ? 0 : v>=4096 ? Grid-1 : cell(v); };
+    int left=bound(x-extent),right=bound(x+extent),bottom=bound(y-extent),top=bound(y+extent);
+    for (int row=bottom;row<=top;row++) for (int col=left;col<=right;col++) {
+        const auto& b=buckets[row*Grid+col];
+        for (int i=0;i<b.count;i++) {
+            const auto& in=placements[b.start+i];
+            if (source->models[in.model].id==model && query.visit(in)) return query.state;
+        }
+    }
+    return query.state;
 }
 
 namespace world {

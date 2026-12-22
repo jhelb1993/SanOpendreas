@@ -1,3 +1,4 @@
+#include "platform/pc/script_world.h"
 #include "platform/pc/street.h"
 #include "platform/pc/heavy.h"
 #include "platform/pc/ground_light.h"
@@ -325,6 +326,11 @@ void clear(int actor) {
     }
     for (auto& b:shots) if (!actor || b.owner==actor) b={};
 }
+bool projectileIn(const scm::FireRegion& box) {
+    for (const auto& b:shots)
+        if (b.life>0 && box.contains(b.pos.x,b.pos.y,b.pos.z)) return true;
+    return false;
+}
 bool sample(int actor,float* xyz,int& type,int& life) {
     for (const auto& b:shots) if (b.life && b.owner==actor) {
         xyz[0]=b.pos.x; xyz[1]=b.pos.y; xyz[2]=b.pos.z;
@@ -407,12 +413,21 @@ static void burst(Vec p,float size,bool hot) {
         }
     }
 }
+// Script FX use VM slots directly. KILL_FX_SYSTEM_NOW therefore leaves
+// no cached sprite behind if the same slot is reused in the next frame.
+static bool scriptFx(const scm::WorldEffects::Slot& s) {
+    return s.kind!=scm::WorldEffects::Free && (s.playing || s.remaining) &&
+           (s.area==13 || s.area==world::area());
+}
 static void drawRounds() {
     if (!particles::enabled) return;
     const auto& effects=pc_scm::runtime().effects;
     bool visible=false;
     for (const auto& r:rounds) if (r.active) { visible=true; break; }
     if (!visible) for (const auto& p:effects.puffs) if (p.life) { visible=true; break; }
+    const bool offline=!mp_playing() && !mp_connecting();
+    if (offline && !visible) for (const auto& s:effects.slots)
+        if (s.kind>=scm::WorldEffects::Smoke && scriptFx(s)) { visible=true; break; }
     if (!visible) return;
     glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT|GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
     glDisable(GL_TEXTURE_2D);
@@ -461,6 +476,35 @@ static void drawRounds() {
             streak(p,p+v*.052f,(r.kind==5 ? .09f : .045f)*fade);
         }
     }
+    using Fx=scm::WorldEffects;
+    if (offline) for (const auto& s:effects.slots) {
+        if (s.kind<Fx::Smoke || !scriptFx(s)) continue;
+        const Vec center{s.x,s.y,s.z};
+        const float fade=s.remaining && s.remaining<300 ? s.remaining/300.f : 1.f;
+        if (s.kind==Fx::Oil) {
+            glColor4f(.08f,.08f,.1f,.8f*fade);
+            const Vec p=center+Vec{0,0,.02f},a{.45f,0,0},b{0,.45f,0};
+            vertex(p-a); vertex(p+b); vertex(p+a);
+            vertex(p-a); vertex(p-b); vertex(p+a);
+            continue;
+        }
+        for (int n=0;n<4;n++) {
+            float t=((effects.clock/32+(&s-effects.slots)*9+n*8)&31)/32.f;
+            float alpha=fade*(1-t);
+            const Vec dir{cosf(n*2.4f),sinf(n*2.4f),0};
+            if (s.kind==Fx::Water || s.kind==Fx::Spark) {
+                if (s.kind==Fx::Water) glColor4f(.45f,.8f,1,alpha);
+                else glColor4f(1,.9f,.35f,alpha);
+                Vec p=center+dir*t+Vec{0,0,4*t*(1-t)};
+                streak(p,p+dir*.1f+Vec{0,0,.2f-.4f*t},.045f);
+            } else {
+                if (s.kind==Fx::Smoke) glColor4f(.4f,.4f,.45f,.55f*alpha);
+                else glColor4f(.75f,.66f,.5f,.55f*alpha);
+                Vec p=center+dir*(.3f*t)+Vec{0,0,t};
+                streak(p,p+Vec{0,0,.6f+t},.3f+.5f*t);
+            }
+        }
+    }
     // 058A uses the VM's two short-lived world-space flash sprites.
     for (const auto& p:effects.puffs) {
         if (!p.life || p.area!=world::area() || !p.duration) continue;
@@ -489,6 +533,23 @@ void draw() {
                          c.r/255.f,c.g/255.f,c.b/255.f,sh.alpha/255.f);
     }
     drawRounds();
+    if (particles::flames && !mp_playing() && !mp_connecting()) {
+        for (const auto& s:fx.slots) {
+            if ((s.kind!=scm::WorldEffects::Fire && s.kind!=scm::WorldEffects::Flame) || !scriptFx(s)) continue;
+            if (s.kind==scm::WorldEffects::Fire && !s.playing) continue;
+            const float scale=.24f+.12f*s.size;
+            const float phase=(fx.clock/48+(&s-fx.slots)*7)%16;
+            const Vec center{s.x,s.y,s.z+scale};
+            glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT);
+            glDisable(GL_TEXTURE_2D);
+            glDisable(GL_CULL_FACE);
+            glBegin(GL_TRIANGLES);
+            burst(center,scale,false);
+            burst(center+Vec{.08f*sinf(phase),0,scale*(.7f+.04f*phase)},scale*.63f,true);
+            glEnd();
+            glPopAttrib();
+        }
+    }
     for (auto& b:shots) if (b.life) {
         if (b.type==39) {
             glPushMatrix();

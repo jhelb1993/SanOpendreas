@@ -318,6 +318,11 @@ struct Host {
 	virtual void takeRemote(int, bool) {}
 	virtual void endRemote() {}
 	virtual void fireDamage(int) {}
+	virtual void extinguishFires(const FireRegion&) {}
+	virtual void playerFireExposure(WorldEffects&) {}
+	virtual bool stepFire(WorldEffects::Slot&, uint32_t) { return false; }
+	virtual bool advanceGroundFires(WorldEffects&,uint32_t) { return false; }
+	virtual bool carFirePoint(int h,float& x,float& y,float& z) { return getCarPos(h,x,y,z); }
 	virtual int extraFires(const FireRegion&, WorldEffects&) { return 0; }
 	virtual bool playerRemote() { return false; }
 	virtual bool playerClimbing() { return false; }
@@ -1265,6 +1270,7 @@ public:
 	void shutdown();
 
 	bool ready() const { return m_ready; }
+	bool usesBuffer(const void* data) const { return m_ready && data && m_memBuf==data; }
 	const Header& header() const { return m_hdr; }
 	// Returns -1 for the native response and 200 for an explicitly empty rule.
 	bool groupReaction(int handle, Reaction& out) const { return decisionReaction(handle,out,true); }
@@ -1299,8 +1305,10 @@ public:
 	}
 	bool standingStill(int actor);
 	void endJetpack() { m_rules.playerCombat.jetpack=false; }
-	// Small per-model ledger for the current script counting interval.
+	// CDarkel::RegisteredKills. 0806 sums the same model counters as 0298,
+	// including vehicles destroyed by the player.
 	struct ModelKills {
+#if defined(ARM9) || defined(__PSP__)
 		struct Entry { uint16_t model, count; } entries[16]{};
 		int total = 0;
 		int count(int model) const {
@@ -1317,6 +1325,23 @@ public:
 				return;
 			}
 		}
+#else
+		static constexpr unsigned Capacity=800;
+		uint16_t entries[Capacity]{};
+		int total=0;
+		int count(int model) const {
+			if (unsigned(model)>=Capacity) return 0;
+			const int n=entries[model];
+			return n<32768 ? n : n-65536;
+		}
+		void add(int model) {
+			if (unsigned(model)>=Capacity) return;
+			// Maintain the signed 16-bit sum without rescanning all 800 slots.
+			total-=count(model);
+			++entries[model];
+			total+=count(model);
+		}
+#endif
 	} modelKills;
 	// CDarkel::eDarkelStatus. The temporary loadout occupies one inventory slot.
 	struct Frenzy {
@@ -1927,7 +1952,11 @@ private:
 	Conversation m_chat{};
 	static constexpr int VoiceCount = 7; // dialogue, four mission slots, two events
 	MissionVoice m_voices[VoiceCount]{};
+	#ifdef ARM9
 	uint8_t m_mutes[17]{};
+#else
+	uint8_t m_mutes[17+25]{}; // Separate desktop pedestrian and patrol handles 2..26.
+#endif
 	bool m_silence = false;
 	void clearVoice(int slot);
 	int speechSlot(int actor) const;

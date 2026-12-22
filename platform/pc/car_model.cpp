@@ -1,3 +1,4 @@
+#include "game/world.h"
 #include "platform/pc/script_stream.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/preview_assets.h"
@@ -713,6 +714,12 @@ void geometry(const dff_geometry& g,const unsigned char* light,bool glass,[[mayb
     }
 }
 
+static bool gearFrame(const char* name) {
+    return !strcmp(name,"gear_l") || !strcmp(name,"gear_r") ||
+           !strcmp(name,"wheel_l") || !strcmp(name,"wheel_r") ||
+           !strcmp(name,"wheel_lm_dummy") || !strcmp(name,"wheel_rm_dummy");
+}
+
 // Rendering and bullet tests must agree on the active atomic and its
 // body-space offset, including parts bent by earlier collisions.
 int frameChain(int index,const Car& car,int (&chain)[32],float (&offset)[3],
@@ -724,6 +731,7 @@ int frameChain(int index,const Car& car,int (&chain)[32],float (&offset)[3],
         const auto& part=parts[i];
         if (model.rotor() || model.plane()) {
             const char* name=mesh.frames[i].name;
+            if (model.plane() && car.gearTravel==90 && gearFrame(name)) return 0;
             if (car.rotorRPM>.6f ? !strncmp(name,"static_rotor",12) || !strncmp(name,"static_prop",11)
                                 : !strncmp(name,"moving_rotor",12) || !strncmp(name,"moving_prop",11)) return 0;
         }
@@ -762,6 +770,9 @@ bool applyFrame(int index,const Car& car,unsigned isolated=0,bool low=false,bool
         const GLdouble m[]={r[0],r[1],r[2],0,r[3],r[4],r[5],0,r[6],r[7],r[8],0,
                             f.pos[0],f.pos[1],f.pos[2],1};
         glMultMatrixd(m);
+        // CPlane uses separate struts and wheel dummies on fixed-wing models.
+        if (model.plane() && car.gearTravel && gearFrame(f.name))
+            glTranslatef(0,0,car.gearTravel/90.f);
         if (model.rotor() && car.spin) {
             if (!strcmp(f.name,"moving_rotor") || !strcmp(f.name,"static_rotor"))
                 glRotatef(car.spin*57.29578f,0,0,1);
@@ -1153,7 +1164,7 @@ void draw(const Car& car,const unsigned char light[3]) {
             if (!low && online) {
                 if (seated || car.occupied) mp_game::seats(int(slot),model.seat,light);
             }
-            else if (!low && !local && car.stage!=Stage::JumpOut && car.occupied && model.visibleSeat(car.doorSeat)) {
+            else if (!low && !local && car.stage!=Stage::JumpOut && car.occupied && !pc_scm::remoteCar() && model.visibleSeat(car.doorSeat)) {
                 float at[3];
                 seatPoint(model,car.doorSeat,at);
                 if (car.shuffleTicks) at[0]*=car.shuffleTicks/18.f-1;
@@ -1575,7 +1586,7 @@ const uint8_t* previewPaint(int index) {
 }
 
 const Model& modelFor(int type) {
-    return (assets[type].road || assets[type].model.specialized()) ? assets[type].model : assets[0].model;
+    return (assets[type].road || assets[type].model.specialized() || assets[type].model.train()) ? assets[type].model : assets[0].model;
 }
 
 int trafficModelType(int id) {
@@ -1797,7 +1808,7 @@ void stepDebris() {
 void draw(const unsigned char light[3]) {
     pc_visibility::vehicles={};
     finish.begin();
-    for (const auto& car:cars) if (car.exists) assets[car.type].draw(car,light);
+    for (const auto& car:cars) if (car.exists && car.inArea(world::area())) assets[car.type].draw(car,light);
     for (const auto& piece:pieces) if (piece.bit) assets[piece.source.type].fragment(piece,light);
     tyres::draw();
 }

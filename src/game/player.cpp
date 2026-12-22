@@ -5,6 +5,7 @@
 #include "game/scm_host.h"
 #include "game/sfx.h"
 #include "game/player.h"
+#include "game/sprint_energy.h"
 #include "game/arrest.h"
 #include "game/weather.h"
 
@@ -142,12 +143,6 @@ struct Slot {
 static Slot s_slots[NUM_SLOTS];
 static int s_slot;
 
-// CPlayerPedData::m_fTimeCanRun. GetFatAndMuscleModifier(STAT_MOD_TIME_CAN_RUN)
-// is still an unreversed call. A new game has STAT_STAMINA 100 (CStats::Init,
-// not 0). The bar used here is 5s at stamina 0 plus 0.9 per point, drained at
-// one CTimer step per frame (timestep 1 at 30 fps). 100 stamina lasts ~8s.
-static float s_timeCanRun;
-static bool s_spent;             // hit empty -> no sprint until 40% is back
 static float s_moveSpeed;        // ControlButtonSprint's m_fMoveSpeed, 0..10
 
 // PLAYER_SPRINT_SET[SPRINT_GROUND] at 0x8D2460.
@@ -323,7 +318,6 @@ static const WepDef* defFor(int type) {
 	return nullptr;
 }
 
-static float energyMax() { return 150.0f + g.fitness.stamina * 0.9f; }
 
 static void syncWeapon() {
 	const Slot& s = s_slots[s_slot];
@@ -468,9 +462,7 @@ void setBodyStats(float fat, float muscle) {
 }
 
 void refillSprint() {
-	s_spent = false;
-	s_timeCanRun = energyMax();
-	g.sprint = 100.0f;
+	sprintEnergy.refill();
 }
 
 // CRestart: authentic GTA SA hospital and police station respawn coordinates
@@ -721,10 +713,6 @@ static float sprintResults() {
 // and that extra bleeds off — so tapping outruns holding.
 static float controlSprint(bool held, bool justDown) {
 	const auto& controls = scm_host::rules().controls;
-	if (controls.neverTired) {
-		s_timeCanRun = energyMax();
-		s_spent = false;
-	}
 	if (!controls.sprint) { s_moveSpeed = 0; return 0; }
 	const float ts = CAM_TIMESTEP;
 	if (justDown) {
@@ -738,36 +726,11 @@ static float controlSprint(bool held, bool justDown) {
 	s_moveSpeed -= SP_DECAY * ts;
 	if (s_moveSpeed < 0.0f) s_moveSpeed = 0.0f;
 
-	if (s_spent || s_timeCanRun <= 0.0f) {
+	if (sprintEnergy.spent && !controls.neverTired) {
 		if (held) s_moveSpeed = 0.0f;
 		return 0.0f;
 	}
-	if (!(held && s_moveSpeed > 0.0f)) return sprintResults();
-
-	// HandleSprintEnergy(true, 1): one timestep per call, floor at 0.
-	if (!controls.neverTired) s_timeCanRun -= ts;
-	if (s_timeCanRun <= 0.0f) {
-		s_timeCanRun = 0.0f;
-		s_spent = true;
-		s_moveSpeed = 0.0f;
-		return 0.0f;
-	}
 	return sprintResults();
-}
-
-static void recoverEnergy(bool running, bool sprinting) {
-	if (sprinting) return;
-	const float maxE = energyMax();
-	if (s_timeCanRun >= maxE) {
-		s_timeCanRun = maxE;
-		s_spent = false;
-		return;
-	}
-	// Not sprinting: HandleSprintEnergy adds timestep * rate / 2 (rate 1).
-	// A run refills slower, CPlayerPed::ProcessControl's 0.15 branch.
-	s_timeCanRun += running ? CAM_TIMESTEP * 0.15f : CAM_TIMESTEP * 0.5f;
-	if (s_timeCanRun > maxE) s_timeCanRun = maxE;
-	if (s_spent && s_timeCanRun > maxE * 0.4f) s_spent = false;
 }
 
 // CStats::UpdateStatsWhenSprinting / WhenRunning. The reaction table is
@@ -1353,9 +1316,9 @@ static void updateMove(const input::State& in) {
 	const float sprintR = controlSprint(wantSprint, tapSprint);
 	const bool sprinting = sprintR >= 1.0f;
 
-	recoverEnergy(moving && !sprinting && s_move.moveBlend > 1.0f, sprinting);
-	g.sprint = s_timeCanRun <= 0.0f ? 0.0f : s_timeCanRun * 100.0f / energyMax();
-	if (g.sprint > 100.0f) g.sprint = 100.0f;
+	const bool unlimited=scm_host::rules().controls.neverTired;
+	sprintEnergy.tick(sprinting && wantSprint, moving && !sprinting && s_move.moveBlend > 1.0f, unlimited);
+	if (sprintEnergy.spent && !unlimited) s_moveSpeed=0;
 
 	// Aiming + Jump: combat roll left/right or toggle crouch!
 	const bool canDuck=!scm_host::rules().playerCombat.noDuck;
@@ -1518,7 +1481,7 @@ static void updateMove(const input::State& in) {
 		if (hasMoveInput) duckClip=pose;
 		poseOne(pose, true, hasMoveInput, false);
 	} else if (!gunPose) {
-		pedmove::setRealMoveAnim(s_move, cj::motion(), sprinting, s_spent, DT, k_cjPose);
+		pedmove::setRealMoveAnim(s_move, cj::motion(), sprinting, sprintEnergy.spent && !unlimited, DT, k_cjPose);
 	} else {
 		pedmove::suspend(s_move);
 		g.blocking = fists && pd.sprint && controls.fire;
@@ -2659,15 +2622,13 @@ void init() {
 	s_preserveHeight=false;
 	s_camDrag = false;
 	pedmove::reset(s_move);
-	s_spent = false;
 	s_action = ACT_NONE;
 	s_combo = 0;
 	s_jumpVX = s_jumpVY = s_jumpVZ = 0.0f;
 	s_reload = 0;
 	s_fireCd = s_firePoseTicks = 0;
-	s_timeCanRun = energyMax();
+	sprintEnergy.refill();
 	s_moveSpeed = 0;
-	g.sprint = 100.0f;
 	g.fitness.hoursHungry = 0;
 	s_clockAcc = 0;
 	s_gameMinutes = 0;

@@ -286,6 +286,19 @@ bool lock(float& yaw,float& pitch,float range) {
         yaw=atan2f(x,y);
         pitch=atan2f(-z,hypotf(x,y));
     }
+    if (!found) for (int h=1;h<=scm::ObjectPool::Capacity;h++) {
+        float b[3];
+        if (!pc_scm::targetPoint(h,b)) continue;
+        float x=b[0]-a[0],y=b[1]-a[1],z=b[2]-a[2],d=sqrtf(x*x+y*y+z*z);
+        if (d<.1f || d>range || d>25) continue;
+        float score=((x*sy+y*cy)*cp-z*sp)/d;
+        col::Hit wall;
+        if (score<=best || (col::castSegment(a,b,wall) && wall.object!=h)) continue;
+        best=score;
+        yaw=atan2f(x,y);
+        pitch=atan2f(-z,hypotf(x,y));
+        found=true;
+    }
     return found;
 }
 // Ray against the same car body spheres used for road collisions.
@@ -300,16 +313,14 @@ void markVehicle(int target,unsigned part,const float* from,float yaw,float pitc
     pc_car::bulletMark(c,from,hit);
 }
 
-int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullptr,int shooter=1,int ownCar=0,unsigned* part=nullptr,unsigned* object=nullptr) {
+int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullptr,int shooter=1,int ownCar=0,unsigned* part=nullptr,unsigned* object=nullptr,bool playerShot=false) {
     unsigned piece=0;
     if (!ownCar && shooter) ownCar=pc_scm::mountedCar(shooter);
     float dx=sinf(yaw)*cosf(pitch),dy=cosf(yaw)*cosf(pitch),dz=-sinf(pitch);
     const float b[]={a[0]+dx*range,a[1]+dy*range,a[2]+dz*range};
     col::Hit wall;
-    if (col::castSegment(a,b,wall)) {
-        range*=wall.t;
-        if (object) *object=wall.object;
-    }
+    const bool blocked=col::castSegment(a,b,wall);
+    if (blocked) range*=wall.t;
     int victim=0;
     const float direction[]={dx,dy,dz};
     auto sphere=[&](float x,float y,float z,float r,int id) {
@@ -375,6 +386,8 @@ int trace(const float a[3],float yaw,float pitch,float range,float* depth=nullpt
         }
         if (traceVehicle(c,a,direction,occupant,range,piece)) victim=-i-1;
     }
+    if (object) *object=blocked && !victim ? wall.object : 0;
+    if (playerShot && blocked && !victim && !wall.object) pc_scm::runtime().buildingHit(wall.model);
     if (part) *part=victim!=1 ? piece : 0;
     if (depth) *depth=range;
     return victim;
@@ -438,7 +451,7 @@ void fire(const Gun& g,float yaw,float pitch) {
     for (int k=0;k<n;k++) {
         float angle=k*2.4f,r=.05f*sqrtf(float(k)/n);
         float y=yaw+r*cosf(angle),p=pitch+r*sinf(angle),depth=0;
-        hits[k]=trace(muzzle,y,p,g.range,&depth,1,0,&parts[k]);
+        hits[k]=trace(muzzle,y,p,g.range,&depth,1,0,&parts[k],nullptr,true);
         const float end[]={muzzle[0]+depth*sinf(y)*cosf(p),muzzle[1]+depth*cosf(y)*cosf(p),muzzle[2]-depth*sinf(p)};
         pc_heavy::shot(g.type,muzzle,end,hits[k]<0 ? 2 : hits[k]>0 ? 1 : 0,k==0);
         markVehicle(hits[k],parts[k],muzzle,y,p,depth,true);
@@ -720,7 +733,8 @@ int networkTarget() {
     const float boom=pc_weapon_zoom()==1.f ? (vehicleAim ? 8.f : 3.f) : 0.f;
     return trace(eye,aimYaw,aimPitch,guns[selected()].range+boom);
 }
-int target() {
+int target(unsigned* object) {
+    if (object) *object=0;
     if (mp_playing() || !available()) return 0;
     if (meleeTarget && selected()<0) {
         const auto* actor=pc_ped::lookup(meleeTarget);
@@ -730,7 +744,7 @@ int target() {
     auto& p=player::g;
     float origin[]={p.x,p.y,p.z+muzzleHeight()};
     if (freeAim) aimEye(aimYaw,aimPitch,origin);
-    int hit=trace(origin,aimYaw,aimPitch,guns[selected()].range+(freeAim && pc_weapon_zoom()==1.f ? (vehicleAim ? 8.f : 3.f) : 0.f));
+    int hit=trace(origin,aimYaw,aimPitch,guns[selected()].range+(freeAim && pc_weapon_zoom()==1.f ? (vehicleAim ? 8.f : 3.f) : 0.f),nullptr,1,0,nullptr,object);
     if (hit>0 && (pc_ped::lookup(hit)->rules&scm::EntityRules::NoTarget)) return 0;
     return hit;
 }

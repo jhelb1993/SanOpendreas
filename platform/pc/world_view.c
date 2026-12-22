@@ -623,6 +623,11 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     glViewport(0, 0, width, height);
     int connecting=0;
 #ifndef _WIN32
+    if (view->draw_vehicle && !pc_process_world()) {
+        glClearColor(0,0,0,1);
+        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        return;
+    }
     mp_camera saved;
     connecting=mp_connect_view(view,&saved);
     mp_lens lens={view->yaw,view->pitch,0,0};
@@ -692,8 +697,19 @@ void pc_world_draw(pc_world_view *view, int width, int height) {
     else {
         unsigned limit=view->read_limit;
 #ifndef _WIN32
-        int ids[PC_SCRIPT_MODELS];
+        float sx,sy;
+        if (pc_scene_scan(&sx,&sy)) {
+            for (int y=map_cell(sy-80);y<=map_cell(sy+80);y++)
+                for (int x=map_cell(sx-80);x<=map_cell(sx+80);x++)
+                    for (uint32_t n=view->grid->cells[y*GridSide+x];n;n=view->grid->items[n-1].cell_next) {
+                        const ipl_instance* p=&view->world.instances[n-1];
+                        if (view->grid->items[n-1].object)
+                            pc_scene_offer(p->model,p->area,p->transform[0],p->transform[1],p->transform[2]);
+                    }
+        }
+        int ids[PC_SCRIPT_MODELS+PC_SCENE_MODELS];
         unsigned count=pc_script_models(ids);
+        count+=pc_scene_models(ids+count);
         for (unsigned i=0;i<count;++i) {
             int id=ids[i];
             if (id<300 || (id>=400 && id<=611)) continue;

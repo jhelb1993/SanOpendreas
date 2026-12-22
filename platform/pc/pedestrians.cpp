@@ -1,3 +1,6 @@
+#include "platform/pc/script_world.h"
+#include "platform/pc/script_tasks.h"
+#include "game/scm_follow.h"
 #include "platform/pc/script_stream.h"
 #include "platform/pc/group_commands.h"
 #include "game/combat_rules.h"
@@ -67,6 +70,15 @@ struct Ped {
     scm::Combat combat{};
     int combo=-1,contact=10,damage=8;
     scm::AimOrder aim{};
+    struct Goal {
+        scm::FootFollow follow{};
+        float radius=.18f,angle{};
+        Node *node{},*previous{};
+        bool planned{};
+    } goal{};
+    unsigned blockedScans{};
+    bool stay{},escapeAfterExit{},diveActive{};
+    float exitGoal[3]{};
     int command=0,remaining=0;
     bool duck=false;
     struct Cover {
@@ -80,7 +92,7 @@ struct Ped {
 } people[Capacity];
 pedparse_ide_entry defs[Models];
 // Only retain the IDE fields needed for a later network stream-in.
-struct SkinDef { char model[32],txd[32],type[32]; unsigned char group; } skins[312];
+struct SkinDef { char model[32],txd[32],type[32]; unsigned char group; uint16_t weakness; } skins[312];
 
 // CAnimManager walkcycle order is walk, run, sprint, idle, road crossing,
 // walk start. The first four are the looping on-foot states.
@@ -146,6 +158,8 @@ void loadCycleClip(unsigned index) {
 static_assert(ExtraSkins==1+mp::Session::MaxRemote+mp::Session::MaxActors);
 #endif
 unsigned onlineModels[ExtraSkins];
+bool pedDefinitions[300];
+char specialNames[10][9];
 // A failed GPU allocation or an interrupted read must not blacklist a skin
 // for the rest of the session. Back off while other IDs continue streaming.
 constexpr unsigned SkinKeys=312+mp::Downloads::Capacity;
@@ -175,9 +189,11 @@ void definitions(original_world& world,bool lowEnd) {
     pedparse_ide((char*)data,bytes,&entries,&n);
     readGroups(world);
     memset(skins,0,sizeof skins);
+    memset(pedDefinitions,0,sizeof pedDefinitions);
     memset(retrySkin,0,sizeof retrySkin);
     skinFrame=0;
     for (size_t i=0;i<n;i++) if (unsigned(entries[i].id)<312) {
+        if (entries[i].id<300) pedDefinitions[entries[i].id]=true;
         auto& s=skins[entries[i].id];
         memcpy(s.model,entries[i].model,31);
         memcpy(s.txd,entries[i].txd,31);
@@ -264,7 +280,7 @@ void definitions(original_world& world,bool lowEnd) {
         free(data);
     }
     for (size_t i=0;i<n;i++) if (entries[i].id==pc_police::Model) defs[pc_police::Skin]=entries[i];
-    free(entries);
+    for (auto& skin:skins) skin.weakness=100;
     // Use the original fear and temper scores. Missing profiles are neutral.
     for (auto& chance:temper) chance=50;
     for (auto& rate:fightRate) rate=40;
@@ -279,8 +295,18 @@ void definitions(original_world& world,bool lowEnd) {
             temper[i]=peds::temperament(stats[j].values[3],stats[j].values[2]);
             break;
         }
+        // CPedStats::m_fDefendWeakness belongs to the IDE model, including
+        // script-created skins that never enter the ambient model pool.
+        for (size_t i=0;i<n;i++) if (unsigned(entries[i].id)<312) {
+            for (size_t j=0;j<count;j++) if (!strcmp(entries[i].stat,stats[j].name)) {
+                double value=stats[j].values[7];
+                if (value>=0 && value<=655.35) skins[entries[i].id].weakness=uint16_t(value*100+.5);
+                break;
+            }
+        }
         free(stats);
     }
+    free(entries);
 }
 
 void paths(original_world& world,int index) {
@@ -324,8 +350,28 @@ bool openPath(const Node& node) {
     return !(n.flags&peddata::PATHNODE_SWITCHED_OFF);
 }
 
+// CPathFind::MarkRoadNodeAsDontWander affects ambient pedestrians only.
+int wanderNode(float x,float y,float z) {
+    int key=-1;
+    float best=40*40;
+    for (auto& a:areas) {
+        if (!a.count || x+40<a.left || x-40>a.right || y+40<a.bottom || y-40>a.top) continue;
+        for (unsigned i=0;i<a.count;i++) {
+            const auto& n=a.nodes[i];
+            float dx=n.x-x,dy=n.y-y,dz=z<=-100 ? 0 : 3*(n.z-z);
+            float d=dx*dx+dy*dy+dz*dz;
+            if (d<best) { best=d; key=int((n.area<<16)|i); }
+        }
+    }
+    return key;
+}
+bool mayWander(const Node& n) {
+    int key=int((n.area<<16)|unsigned(&n-areas[n.area].nodes));
+    return openPath(n) && !pc_scm::runtime().wanderMarks.blocked(key);
+}
+
 Node* nextNode(Node& node,Node* previous) {
-    if (!node.count || !openPath(node)) return nullptr;
+    if (!node.count || !mayWander(node)) return nullptr;
     unsigned first=pick(node.count);
     for (unsigned k=0;k<node.count;k++) {
         auto link=areas[node.area].links[node.first+(first+k)%node.count];
@@ -334,9 +380,9 @@ Node* nextNode(Node& node,Node* previous) {
         unsigned i=link.node-a.base;
         if (i>=a.count) continue;
         auto* target=a.nodes+i;
-        if (target!=previous && openPath(*target) && hypotf(target->x-node.x,target->y-node.y)>.55f) return target;
+        if (target!=previous && mayWander(*target) && hypotf(target->x-node.x,target->y-node.y)>.55f) return target;
     }
-    return previous && openPath(*previous) ? previous : nullptr;
+    return previous && mayWander(*previous) ? previous : nullptr;
 }
 
 float squared(float dx,float dy) { return dx*dx+dy*dy; }
@@ -526,7 +572,13 @@ bool visible(const State& s,float x,float y,float z) {
 
 // CEventAcquaintancePedHate. Stagger scans across the pool. Dislike
 // alone never starts combat, even in territory owned by a rival gang.
+bool canScan(const Ped& p) {
+    const bool scripted=p.scriptType>=0 && (p.command || p.stay || p.entry.car ||
+        p.state.recovering() || p.state.holdPosition || p.enemy || p.recruited);
+    return peds::scannerEnabled(p.blockedScans,p.state.car!=0,scripted);
+}
 void scan(Ped& p) {
+    if (!canScan(p)) return;
     int h=int(&p-people)+2;
     if (p.scanDelay) { --p.scanDelay; return; }
     if ((ticks+unsigned(h-2))%30) return;
@@ -608,9 +660,9 @@ void wallCover(Ped& p,float x,float y,float z) {
         }
     }
 }
-bool moveTo(State& s,float x,float y,float speed=4.25f) {
+bool moveTo(State& s,float x,float y,float speed=4.25f,float radius=.18f) {
     float dx=x-s.x,dy=y-s.y,d=hypotf(dx,dy);
-    if (d<.18f) return true;
+    if (d<radius) return true;
     s.heading=atan2f(-dx,dy);
     s.motion=Run;
     s.speed=speed;
@@ -812,7 +864,12 @@ bool approachDoor(Ped& p) {
     animate(p.type,s.motion,p.player,before!=s.motion);
     pc_car::setDoor(c,entryDoor(e.car,e.seat),fminf(1.f,fminf(e.frame,60-e.frame)/12.f));
     if (e.frame>=60) {
-        if (leaving) dismount(actor);
+        if (leaving) {
+            const bool flee=p.escapeAfterExit;
+            const float x=p.exitGoal[0],y=p.exitGoal[1],z=p.exitGoal[2];
+            dismount(actor);
+            if (flee) moveOrder(actor,0x05CF,0,x,y,z,7,-1,.4f);
+        }
         else if (p.resumeTraffic && e.seat<0) {
             // Hand the same skin back to the still-resident lane controller.
             c.driverSkin=p.type;
@@ -842,6 +899,8 @@ bool firingArc(Ped& p,float x,float y,float z) {
         default: return true;
     }
 }
+#include "ped_tasks.inc"
+
 bool runOrder(Ped& p) {
     if (p.entry.car) return approachDoor(p);
     auto& s=p.state;
@@ -849,14 +908,14 @@ bool runOrder(Ped& p) {
     int h=int(&p-people)+2;
     if (!p.remaining || (q.fire && !s.weapons.ammo(s.weapons.selected))) return false;
     if (p.remaining>0) --p.remaining;
-    float x=q.point[0],y=q.point[1],z=q.point[2];
-    if (p.walking) {
-        const Motion before=s.motion;
-        if (s.car || moveTo(s,x,y,q.mode<=4 ? 1.3f : 4.25f)) return false;
-        s.motion=q.mode<=4 ? Walk : Run;
-        animate(p.type,s.motion,p.player,before!=s.motion);
+    if (p.command==0x05BA) {
+        s.speed=0;
+        animate(p.type,Idle,p.player,s.motion!=Idle);
+        s.motion=Idle;
         return true;
     }
+    float x=q.point[0],y=q.point[1],z=q.point[2];
+    if (p.walking) return stepFootGoal(p);
     int target=q.actor,car=q.car;
     int occupied=target ? targetCar(target) : 0;
     if (target && !car && !s.car) car=occupied;
@@ -1129,6 +1188,12 @@ void advance(Ped& p) {
     if (p.riding && !p.command && s.weapons.ammo(s.weapons.selected)) scan(p);
     if (p.command) {
         if (runOrder(p)) return;
+        if (p.walking) {
+            s.speed=0;
+            animate(p.type,Idle,p.player,s.motion!=Idle);
+            s.motion=Idle;
+            p.timer=30;
+        }
         cancel(int(&p-people)+2);
     }
     if (pc_scm::mountedCar(int(&p-people)+2)) {
@@ -1138,6 +1203,12 @@ void advance(Ped& p) {
         return;
     }
     if (s.car) { animate(p.type,Seated,p.player,false); return; }
+    if (p.stay || s.holdPosition) {
+        s.speed=0;
+        animate(p.type,Idle,p.player,s.motion!=Idle);
+        s.motion=Idle;
+        return;
+    }
     if (!p.response && !p.wave) scan(p);
     if (p.response<0 && fight(p)) return;
     if (target.group && !s.duck && !p.response) { followLeader(p,target); return; }
@@ -1173,7 +1244,8 @@ void advance(Ped& p) {
         bool first=&p<&people[p.partner];
         s.motion=first==(p.timer>150) ? Chat : Idle;
     }
-    if (p.to && s.motion!=Run && !openPath(*p.to)) {
+    if (p.to && s.motion!=Run && !mayWander(*p.to)) {
+        p.to=p.from ? nextNode(*p.from,p.to) : nullptr;
         s.motion=Idle; s.speed=0;
         animate(p.type,Idle,p.player,before!=Idle);
         return;
@@ -1316,7 +1388,39 @@ int loadedSkin(unsigned model) {
     if (pc_police::ready && model==pc_police::Model) return pc_police::Skin;
     return -1;
 }
+bool definedPed(int id) { return unsigned(id)<300 && pedDefinitions[id]; }
+bool specialLoaded(int slot) {
+    return slot>=1 && slot<=10 && specialNames[slot-1][0] && cachedSkin(289+slot)>=Models;
+}
+// CStreaming::RequestSpecialModel. Detach the old cache key on replacement.
+// Existing actors continue to hold their mesh until they leave the pool.
+static constexpr unsigned retiredSpecial=30001;
+void specialName(int slot,const char* name) {
+    if (slot<1 || slot>10) return;
+    char key[9]{};
+    for (int i=0;i<8 && name[i];i++) {
+        char c=name[i];
+        if (c>='A' && c<='Z') c+='a'-'A';
+        if (!(c>='a' && c<='z') && !(c>='0' && c<='9') && c!='_') { key[0]=0; break; }
+        key[i]=c;
+    }
+    auto& current=specialNames[slot-1];
+    if (!strcmp(current,key)) return;
+    const unsigned id=289+slot;
+    if (*current || !mp_playing()) for (int i=0;i<ExtraSkins;i++) if (onlineModels[i]==id) {
+        bool live=false;
+        for (auto& p:people) if (p.state.model && p.type==Models+i) live=true;
+        if (!live) releaseModel(Models+i);
+        onlineModels[i]=live ? retiredSpecial : 0;
+    }
+    memcpy(current,key,sizeof key);
+    retrySkin[id]=0;
+}
+void resetSpecials() {
+    for (int i=1;i<=10;i++) specialName(i,"");
+}
 void clearSkins() {
+    memset(specialNames,0,sizeof specialNames);
     memset(retrySkin+312,0,sizeof retrySkin-sizeof(*retrySkin)*312);
     for (int i=0;i<ExtraSkins;i++) if (onlineModels[i]) {
         releaseModel(Models+i);
@@ -1352,7 +1456,8 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
         if (!id || requested[id] || (id<312 && !*skins[id].model)) continue;
         if (retrySkin[id] && int32_t(skinFrame-retrySkin[id])<0) continue;
         if (id>=300 && id<312 && !pc_weapons::multiplayerAssets().archives[0]) continue;
-        if (loadedSkin(id)>=0) continue;
+        // A resident ambient skin cannot satisfy a named script request.
+        if (loadedSkin(id)>=0 && !(id>=290 && id<=299 && *specialNames[id-290] && !mp_playing())) continue;
         unsigned at=n;
         while (at && uses[wanted[at-1]]<uses[id]) --at;
         if (at==budget) continue;
@@ -1365,6 +1470,15 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
     int free=-1;
     for (unsigned i=0;i<budget;i++) {
         if (!onlineModels[i]) { free=i; continue; }
+        if (onlineModels[i]==retiredSpecial) {
+            bool live=false;
+            for (auto& p:people) if (p.state.model && p.type==Models+int(i)) live=true;
+            if (live) continue;
+            releaseModel(Models+i);
+            onlineModels[i]=0;
+            free=i;
+            continue;
+        }
         auto k=key(onlineModels[i]);
         if (requested[k]) requested[k]=false;
         else if (free<0) free=i;
@@ -1379,6 +1493,10 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
         memcpy(entry.model,skins[base].model,32);
         memcpy(entry.txd,skins[base].txd,32);
         memcpy(entry.type,skins[base].type,32);
+        if (id>=290 && id<=299 && !mp_playing() && *specialNames[id-290]) {
+            strcpy(entry.model,specialNames[id-290]);
+            strcpy(entry.txd,specialNames[id-290]);
+        }
         if (loadModel(world,slot,entry)) {
             onlineModels[free]=entry.id;
             retrySkin[id]=0;
@@ -1531,6 +1649,8 @@ void cancel(int h) {
         p->resumeTraffic=p->forcedExit=false;
         p->aim={};
         p->walking=false;
+        p->goal={};
+        p->escapeAfterExit=p->diveActive=false;
         p->command=p->remaining=p->enemy=p->response=p->combatTicks=0;
         p->state.aiming=false;
         p->state.duck=p->duck;
@@ -1547,6 +1667,49 @@ void walkOrder(int h,int op,float x,float y,float z,int mode,int ms) {
     p->aim.point[0]=x; p->aim.point[1]=y; p->aim.point[2]=z;
     p->aim.mode=mode;
     p->remaining=ms<0 ? -1 : int((int64_t(ms)*60+999)/1000);
+}
+
+void moveOrder(int h,int op,int target,float x,float y,float z,int mode,int ms,float radius,float angle) {
+    auto* p=resident(h);
+    if (!p || !p->state.health || p->state.car || !isfinite(x+y+z+radius+angle)) return;
+    if (op!=0x0772 && target && (target==h || (target!=1 && !lookup(target)))) return;
+    walkOrder(h,op,x,y,z,mode,ms);
+    if (op==0x0772) p->aim.car=target;
+    else p->aim.actor=target;
+    if (op==0x05DE) p->stay=false;
+    p->goal.radius=op==0x06A8 ? radius : fmaxf(.08f,radius);
+    p->goal.angle=angle;
+}
+void leaveFlee(int h,float x,float y,float z) {
+    leaveSeat(h);
+    auto* p=resident(h);
+    if (!p || p->command!=0x05CD) return;
+    p->escapeAfterExit=true;
+    p->exitGoal[0]=x; p->exitGoal[1]=y; p->exitGoal[2]=z;
+}
+void scanner(int h,unsigned mask) {
+    if (auto* p=resident(h)) p->blockedScans=mask;
+}
+void stay(int h,bool on) {
+    if (auto* p=resident(h)) {
+        if (on && p->walking) cancel(h);
+        p->stay=on;
+    }
+}
+void dive(int h,float x,float y,int ms) {
+    if (auto* p=resident(h)) {
+        if (x || y) p->state.heading=atan2f(-x,y);
+        fall(h,true,ms);
+        p->diveActive=true;
+    }
+}
+bool walkingToGoal(int h) {
+    auto* p=resident(h);
+    return p && p->walking && p->command!=0x05BA;
+}
+bool diving(int h) {
+    auto* p=resident(h);
+    return p && p->diveActive && p->state.recovering();
 }
 
 void setDecision(int h,int decision,scm::Reaction profile) {
@@ -1578,9 +1741,13 @@ void order(int h,int op,const scm::AimOrder& q) {
     p->state.driveRight=q.rightSeat;
     p->remaining=q.ms<0 ? -1 : int((int64_t(q.ms)*60+999)/1000);
 }
+int entryVehicle(int h) {
+    auto* p=resident(h);
+    return p && (p->command==0x05CA || p->command==0x05CB) ? p->entry.car : 0;
+}
 bool ordered(int h,int op) {
     auto* p=resident(h);
-    return p && p->command==op;
+    return p && (p->command==op || (op==0x05CF && p->escapeAfterExit));
 }
 int occupant(int car,int seat) {
     if (car<=0) return 0;
@@ -1840,6 +2007,7 @@ static State* findState(int h) {
 }
 
 const State* lookup(int h) { return findState(h); }
+unsigned defencePercent(unsigned model) { return model<312 ? skins[model].weakness : 100; }
 State* scriptActor(int h) { return findState(h); }
 
 int createScript(int type,int model,float x,float y,float z) {
@@ -1865,17 +2033,23 @@ int createScript(int type,int model,float x,float y,float z) {
     return h;
 }
 void streamScripts(original_world& world) {
-    unsigned ids[Capacity+pc_police::Capacity+PC_SCRIPT_MODELS],n=0;
+    unsigned ids[Capacity+pc_police::Capacity+PC_SCRIPT_MODELS+10],n=0;
+    for (unsigned i=0;i<10;i++) if (*specialNames[i]) ids[n++]=290+i;
+    const unsigned pinned=n;
     int models[PC_SCRIPT_MODELS];
     unsigned count=pc_script_models(models);
     for (unsigned i=0;i<count;++i)
         if (models[i]>0 && models[i]<300) ids[n++]=models[i];
     for (auto& patrol:pc_police::patrols)
         if (patrol.cop.model && patrol.cop.model!=pc_police::Model) ids[n++]=patrol.cop.model;
-    for (auto& p:people) if (p.scriptType>=0) ids[n++]=p.state.model;
-    if (!n) return;
-    requestSkins(world,ids,n);
     for (auto& p:people) if (p.scriptType>=0) {
+        if (p.type>=Models && p.type<Models+ExtraSkins && onlineModels[p.type-Models]==retiredSpecial) continue;
+        ids[n++]=p.state.model;
+    }
+    if (!n) return;
+    requestSkins(world,ids,n,pinned ? pinned : 1);
+    for (auto& p:people) if (p.scriptType>=0) {
+        if (p.type>=Models && p.type<Models+ExtraSkins && onlineModels[p.type-Models]==retiredSpecial) continue;
         int slot=networkSkin(p.state.model,unsigned(&p-people)+2);
         if (slot!=p.type || !p.player.clip) {
             p.type=slot;
@@ -1893,7 +2067,8 @@ void removeScript(int h,bool release) {
     if (release) {
         p.recruited=false;
         p.scriptType=-1;
-        p.state.frozen=p.state.skipCollision=false;
+        p.stay=false; p.blockedScans=0;
+        p.state.frozen=p.state.skipCollision=p.state.holdPosition=false;
         if (p.type>=Models) {
             p.type=chooseSkin();
             p.state.model=defs[p.type].id;
@@ -2102,6 +2277,7 @@ void setHealth(int h,int hp) {
         }
         return;
     }
+    if (hp<state->health) state->event.begin(9);
     if (hp<state->health && state->car) dismount(h);
     if (hp<=0 && state->health>0) pc_weapons::drop(*state);
     if (state->maxHealth && hp>state->maxHealth) hp=state->maxHealth;
@@ -2338,7 +2514,23 @@ bool gangOpposition(int gang) {
     return true;
 }
 
+bool wanderBlocked(float x,float y,float z) {
+    return pc_scm::runtime().wanderMarks.blocked(wanderNode(x,y,z));
+}
+void clearAmbient(const scm::FireRegion& region) {
+    for (auto& p:people) {
+        auto& s=p.state;
+        if (!s.model || p.scriptType>=0 || grouped(p) || p.wave || s.car || p.command ||
+            !world::visibleInArea(s.area,world::area()) || !region.contains(s.x,s.y,s.z)) continue;
+        stopPair(p);
+        forget(int(&p-people)+2);
+        p={};
+    }
+}
+
 void tick(bool lowEnd) {
+    if (!world::area() && !mp_playing())
+        pc_scm::runtime().wanderMarks.resolve(player::g.x,player::g.y,wanderNode);
     if (!world::area() && !mp_playing()) { ambientAssault(); patrolStreet(); }
     pc_street::vehicleContacts();
     if (ticks%8==0 && !pc_scm::rules().ignoresPlayer(false) && pc_weapons::aiming())
@@ -2369,6 +2561,7 @@ void tick(bool lowEnd) {
                 ++count;
                 continue;
             }
+            p.state.event.advance(1);
             if (p.state.frozen && p.state.health) {
                 p.state.speed=0;
                 animate(p.type,Idle,p.player,p.state.motion!=Idle);
@@ -2469,11 +2662,14 @@ static bool seesThreat(const pc_ped::State& s,float x,float y,float z) {
 static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
     using namespace pc_ped;
     auto& p=people[h-2];
+    if (!canScan(p)) return;
     auto& s=p.state;
     if (p.command || p.entry.car || p.response<0 || p.duck || p.combat.jetpack ||
         s.recovering() || s.motion==Down || s.motion==Hurt || s.motion==Counter || s.motion==Pulled || s.motion==Rise ||
         pc_scm::mountedCar(h)) return;
-    const int task=decisionTask(h,shooter,direct ? 15 : 11);
+    const int event=direct ? 15 : 11;
+    if (!s.event.blocks(event)) s.event.begin(event);
+    const int task=decisionTask(h,shooter,event);
     if (task==1200 || task==1502 || task==1700) {
         attack(h,shooter);
         if (task==1700) alertGang(h,shooter);

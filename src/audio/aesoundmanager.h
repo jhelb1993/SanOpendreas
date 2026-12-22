@@ -71,6 +71,7 @@ void init();
 // CAESoundManager::PlaySound. nullptr when the sample is not resident (its load
 // is queued: the owner retries) or every virtual sound is busy.
 Sound* play(const Params& p);
+bool usesSample(int handle);
 int playing(int16_t event, uint8_t owner);     // AreSoundsOfThisEventPlayingForThisEntity (count)
 void cancelEvent(int16_t event, uint8_t owner);
 void cancelOwner(uint8_t owner);

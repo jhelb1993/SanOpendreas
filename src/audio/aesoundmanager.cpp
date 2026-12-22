@@ -38,6 +38,12 @@ static constexpr uint32_t LIMIT_SUM = 2047 * 3 / 2;
 static uint32_t s_limitGain = 4096;   // 1/4096
 
 static Sound s_sounds[AUDIO_SOUNDS];
+
+// Virtual voices also need their sample when they regain a mixer channel.
+bool usesSample(int handle) {
+    for (const auto& s:s_sounds) if (s.active && s.entry==handle) return true;
+    return false;
+}
 static int8_t s_chanSound[aehw::SFX_CHANNELS];   // sound index per hardware channel, -1 free
 static float s_eye[3], s_right[3] = { 1, 0, 0 }, s_fwd[3] = { 0, 1, 0 }, s_up[3] = { 0, 0, 1 };
 static bool s_paused;

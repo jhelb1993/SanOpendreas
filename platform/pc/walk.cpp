@@ -1,3 +1,4 @@
+#include "game/sprint_energy.h"
 #include "game/combat_rules.h"
 #include "game/pedmove_core.h"
 #include "platform/pc/fight.h"
@@ -365,8 +366,11 @@ void advance(const pc_actions& controls,float& yaw,float& pitch) {
 	const auto& rules=pc_scm::rules();
     if (p.health<=0) move={};
     if (recovering()) return;
-    const pc_actions neutral{};
-    const auto& input=move.rollout ? neutral : controls;
+    pc_actions input=move.rollout ? pc_actions{} : controls;
+    // Filter before fight() so weapon suppression, gait and speed agree.
+    const bool offline=!mp_playing() && !mp_connecting();
+    if (offline && (!rules.controls.sprint ||
+        (player::sprintEnergy.spent && !rules.controls.neverTired))) input.sprint=0;
     if (move.rollout) jump=move.duckEdge=move.diveEdge=false;
     const bool flying=pc_jetpack::active();
     auto& gear=*pc_weapons::inventory(1);
@@ -667,6 +671,18 @@ void advance(const pc_actions& controls,float& yaw,float& pitch) {
         : move.roll ? move.roll : move.duck ? duck : action==PC_FIGHT && !p.speed && !pc_weapons::armed() ? PC_FIGHT
 	                          : move.takeoff && grounded ? PC_LAUNCH : !grounded ? (move.falling ? PC_FALL : PC_JUMP) : land>=0 ? land : p.speed<.1f ? PC_IDLE :
 	                            gunMove ? strafe : int(pedmove::gait(true,input.walk,input.sprint));
+    if (offline && p.health>0 && !flying && !move.skydive) {
+        const bool sprint=motion==PC_SPRINT || motion==PC_CRAWL;
+        player::sprintEnergy.tick(sprint,motion==PC_RUN,rules.controls.neverTired);
+        if (motion==PC_RUN || motion==PC_SPRINT || (swimming && p.speed>.1f)) {
+            const auto activity=swimming ? player::Fitness::Swim :
+                sprint ? player::Fitness::Sprint : player::Fitness::Run;
+            if (p.fitness.train(activity,1,p.maxHealth,p.health)) {
+                p.fat=fmaxf(0,p.fat-15);
+                p.muscle=fminf(1000,p.muscle+10);
+            }
+        }
+    }
     const unsigned contacts=pc_actor_tick(motion,Step*pedmove::landingRate(motion==PC_LAND,input.sprint));
     if (contacts && grounded && !impact && !swimming && !flying && p.speed>.2f && audio::enabled()) {
         const aeped::Pos at{p.x,p.y,p.z+1};
@@ -882,6 +898,8 @@ bool scriptClimb() {
 }
 }
 
+void player::refillSprint() { sprintEnergy.refill(); }
+
 extern "C" int pc_walk_spawn(pc_world_view* view) {
 	auto& p=player::g;
 	p.x=2495; p.y=-1664; p.z=13; p.heading=0; p.speed=0;
@@ -891,6 +909,8 @@ extern "C" int pc_walk_spawn(pc_world_view* view) {
 	p.z=hit.z;
 	pc_weapons::reset(true);
 	p.health=p.maxHealth=100; p.money=0;
+    p.fitness={};
+    player::refillSprint();
 	p.armour=0; p.maxArmour=100;
 	combat={};
 	vertical=accumulator=0;

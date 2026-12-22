@@ -428,7 +428,7 @@ int main(int argc, char **argv) {
             }
             if (event.type == SDL_MOUSEMOTION) {
                 mx += event.motion.xrel;
-                my += event.motion.yrel;
+                my += pc_mouse_inverted() ? -event.motion.yrel : event.motion.yrel;
             }
         }
         if (!running) break;

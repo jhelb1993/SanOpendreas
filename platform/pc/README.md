@@ -216,16 +216,23 @@ wheels can emit smoke and squeal. Opcode 07EE forces tracks alone.
 
 The SDL targets read the original game directory's audio/CONFIG and
 audio/sfx files, including in Low-End mode. Keep audio/sfx/SCRIPT for
-mission samples. For optional streamed mission music, prepare the local
-16 kHz ambience pack before staging the handheld data.
+mission samples. Original SPC_EA, SPC_FA, SPC_GA, SPC_NA and SPC_PA
+archives are optional for mapped speech contexts. The handheld staging
+scripts omit these large speech archives. Use left and right to choose
+a conversation response.
+
+Prepare the optional 16 kHz music packs and beat markers before staging
+the handheld data.
 
 ```sh
 make -j4 -f tools/portable/Makefile build/asset_build
 build/asset_build --source game --output build/mission-audio --section audio_streams
-cp build/mission-audio/audio/streams/ambience.dsst game/audio/streams/
+streams=build/mission-audio/audio/streams
+cp "$streams/ambience.dsst" "$streams/aa.dsst" "$streams/beats.dsst" "$streams"/*.dbet game/audio/streams/
 ```
 
-An existing 16 kHz `nitrofs/audio/streams/ambience.dsst` also works.
+The same files from an existing 16 kHz `nitrofs/audio/streams/` also work.
+AA supplies the mission success tunes. BEATS uses markers 175 through 184.
 The external MP3 stream has a separate playback channel.
 
 The stereo mix includes player and traffic engines, horns, police sirens,
@@ -678,3 +685,24 @@ For a live join and return test on the local server, build
 `make -j4 -f platform/pc/Makefile build/linux/pc_walk_test` and run
 `SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy PC_TEST_DRIVE=1 PC_TEST_JOIN=1 build/linux/pc_walk_test game /tmp/join`.
 This logs in as Player and leaves after spawning.
+
+
+### Script language and subtitles
+
+Place an optional `display.cfg` in the game data root alongside the `text`
+directory. The defaults are English and visible dialogue subtitles.
+
+```ini
+language=0
+subtitles=1
+invert_mouse_y=0
+```
+
+Set `invert_mouse_y=1` to reverse vertical mouse movement on desktop.
+Controller sticks and touch controls retain their usual direction.
+
+Language IDs 0 through 4 select American English, French, German, Italian
+and Spanish respectively. A missing language file falls back to
+`text/american.gxt`. On devices with staged data, copy the matching GXT
+from your game into `text/` to use another language. Set `subtitles=0`
+to hide conversation captions. Answer choices remain visible.

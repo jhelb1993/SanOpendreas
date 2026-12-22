@@ -112,11 +112,13 @@ function checkReview(name, groups, binary, args, prefix, env = {}) {
     const executed = check ? new Set(execFileSync(binary, args, {
         encoding: 'utf8', env: { ...process.env, ...env }
     }).split('\n').filter(line => line.startsWith(prefix)).map(line => line.slice(prefix.length))) : null;
-    for (const [status, ids] of groups) {
+    for (const [status, ids, , expectedKind = 'dedicated'] of groups) {
+        if (expectedKind !== 'dedicated' && !(name === 'host' && expectedKind === 'known-partial'))
+            throw Error('Invalid review kind ' + expectedKind);
         for (const id of ids.split(' ')) {
             const k = key(stock.name, id);
             const entry = reviews.get(k);
-            if (reviewed.has(id) || !entry || audit.get(k)?.kind !== 'dedicated' ||
+            if (reviewed.has(id) || !entry || audit.get(k)?.kind !== expectedKind ||
                 !['Done', 'Partial'].includes(status)) throw Error('Invalid ' + name + ' review ' + id);
             reviewed.add(id);
             if (executed && !executed.has(id)) throw Error('No fixture executed ' + id);
@@ -131,13 +133,54 @@ const reviewed = checkReview('gameplay', gameplay, 'build/scm-gameplay-test', ['
 const hostIds = checkReview('host', hostReview, 'build/linux/pc_walk_test', ['game'], 'HOST ', {
     SDL_AUDIODRIVER: 'dummy', PC_TEST_DRIVE: '1', PC_TEST_RULES: '1', PC_TEST_HOST_PORT: '1'
 });
+// These VM-only commands depend on live movement, damage events or fire
+// propagation exercised by the PC host fixture.
+const hostState = new Set(['0297', '0298', '0330', '055D', '0806', '0828', '0986']);
 for (const id of hostIds) {
-    if (reviewed.has(id) || !cases.get(id)?.host) throw Error('Invalid host review ' + id);
+    const handler = cases.get(id);
+    if (reviewed.has(id) || !handler || (!handler.host && !hostState.has(id)))
+        throw Error('Invalid host review ' + id);
 }
 
 const tracked = new Set();
 const functional = [];
 const remaining = { vm: 0, host: 0, adapter: 0, partial: 0, missing: 0 };
+// Prioritize observable gameplay dependencies, independently of dispatch
+// coverage. Narrow command families take precedence over the class default.
+const priorities = [
+    ['P1', 'Combat, damage and deaths', 'KillFrenzy Weapon ScriptFire'],
+    ['P1', 'Player input and recovery', 'Player Pad Mouse Restart'],
+    ['P1', 'Pedestrians and AI tasks', 'Char Task Group Attractor DecisionMaker DecisionMakerChar DecisionMakerGroup Gang'],
+    ['P1', 'Vehicles and traffic', 'Car CarGenerator Garage'],
+    ['P1', 'Mission flow and streaming', 'Mission Script StreamedScript Streaming Skip'],
+    ['P2', 'World, paths and objects', 'World Path Zone Object Clock Weather'],
+    ['P2', 'Pickups, shops and progression', 'Pickup Shopping Stat Game'],
+    ['P2', 'Special vehicles', 'Plane Heli Rc Crane Train Boat Trailer'],
+    ['P2', 'Camera, prompts and navigation', 'Camera Text Hud User3DMarker Blip Sphere Checkpoint'],
+    ['P3', 'Audio and cutscenes', 'Audio Conversation Cutscene'],
+    ['P3', 'Visual effects and textures', 'Fx Particle Searchlight Txd'],
+    ['P3', 'Utilities and credits', 'Debugger Credits Math'],
+].map(([rank, title, types]) => ({rank, title, types: types.split(' '), rows: []}));
+function prioritize(id, name, needs) {
+    // Sanny Builder puts several unrelated gameplay services under Game.
+    let cls = commands.get(id).class;
+    if (name.includes('FX_SYSTEM')) cls = 'Fx';
+    else if (name.includes('CUTSCENE') && !cls) cls = 'Skip';
+    else if (cls === 'Game') {
+        if (/RESURRECTION|ARREST|JOYPAD|PLAYER_PLAYER/.test(name)) cls = 'Player';
+        else if (/POPULATION|INTERIOR_PEDS|RIOTS/.test(name)) cls = 'Char';
+        else if (/RANDOM_CAR|TAXIS/.test(name)) cls = 'Car';
+        else if (/TRAIN|PLANE|SAM_SITE/.test(name)) cls = 'Plane';
+        else if (/MARKERS|BLIPS|VISION|WIDESCREEN/.test(name)) cls = 'Hud';
+        else if (/OBJECT_BRAINS|INTERIOR_ACTIVE/.test(name)) cls = 'World';
+        else if (/FIRE_GENERATIONS/.test(name)) cls = 'ScriptFire';
+    }
+    const combat = /(?:^|_)(?:DAMAGED|DAMAGE|DEAD|DIE|DEATH|KILLED|SHOT|SHOOTING|GUNSHOT|BULLETPROOF|PROOFS|WEAPON|WEAPONS|KILL|EXPLODE)(?:_|$)/;
+    const match = !['Fx','Blip','Cutscene','Restart'].includes(cls) && !name.includes('CUTSCENE') && combat.test(name)
+        ? priorities[0] : priorities.find(g => g.types.includes(cls));
+    if (!match) throw Error('Missing gameplay priority for ' + id);
+    match.rows.push({id, name, needs});
+}
 function row(entry) {
     const { id, name, kind, library } = entry;
     const k = key(library, id);
@@ -159,6 +202,7 @@ function row(entry) {
         }
         const needs = handler?.host ? 'VM + host' : 'VM';
         suffix = ` ${category} | ${needs} |`;
+        if (review.pc === 'Unverified' && category === 'PARTIAL') prioritize(id, name, needs);
         const calls = handler?.calls ?? [];
         const missing = side => calls.filter(name => contract.has(name) && !overrides[side].has(name)).join(',');
         if (review.pc === 'Unverified' && category === 'ADAPTER') {
@@ -191,6 +235,9 @@ for (const [k, entry] of audit) {
 if (tracked.size !== extensions.reduce((sum, e) => sum + e.commands.length, 0))
     throw Error('Incomplete library inventory');
 
+for (const group of priorities) group.rows.sort((a,b) => a.id.localeCompare(b.id));
+if (priorities.reduce((sum, g) => sum + g.rows.length, 0) !== remaining.partial)
+    throw Error('Incomplete PC gameplay priorities');
 const count = (platform, value) => functional.filter(item => item[platform] === value).length;
 const unique = new Set([...audit.values()].map(item => item.id)).size;
 const output = [`# SCM opcode status by platform
@@ -255,6 +302,14 @@ ${hostReview.map(([status, ids, note]) => `| ${status} | ${ids} | ${note} |`).jo
 
 These categories follow the [reuse rules](#reusing-stock-commands). Run \`node tools/scm_partial_list.mjs --audit\` for individual IDs and host calls.
 
+### PC gameplay priorities
+
+These ${remaining.partial} unverified commands have a known limitation on at least one platform. P1 covers direct player interaction and mission flow, P2 covers world systems and progression, and P3 covers presentation and utilities. This is a suggested review order based on behaviour, not measured usage. Run \`node tools/scm_partial_list.mjs --priorities\` for the command names and dependencies.
+
+| Priority | Gameplay area | Remaining | Stock IDs |
+|---|---|---:|---|
+${priorities.filter(g => g.rows.length).map(g => `| ${g.rank} | ${g.title} | ${g.rows.length} | ${g.rows.map(r => r.id).join(' ')} |`).join('\n')}
+
 ### PC adapter review by service
 
 Run \`node tools/scm_partial_list.mjs --adapters\` for a TSV grouped by Sanny Builder class. The inherited column counts commands that may reach a virtual method without a PC override. Other cases include shared helpers, direct field access and DS-only differences. A shared dispatch branch can mention methods that only some commands use.
@@ -264,7 +319,7 @@ Run \`node tools/scm_partial_list.mjs --adapters\` for a TSV grouped by Sanny Bu
 ${[...adapters].filter(([, rows]) => rows.length).map(([title, rows]) => {
     const inherited = rows.filter(row => row.inherited).length;
     return `| ${title} | ${inherited} | ${rows.length - inherited} | ${rows.length} |`;
-}).join('\n')}
+}).join('\n') || '| No remaining candidates | 0 | 0 | 0 |'}
 
 ## Reusing stock commands
 
@@ -310,7 +365,11 @@ for (const [name, items] of extras)
     table(`<a id="extension-${++index}"></a>\n### ${name} (${items.length})`, items, extensionHeader);
 
 const result = output.join('\n\n') + '\n';
-if (mode === '--adapters') {
+if (mode === '--priorities') {
+    console.log('Priority\tGameplay area\tOpcode\tCommand\tPSP needs');
+    for (const {rank, title, rows} of priorities)
+        for (const {id, name, needs} of rows) console.log([rank, title, id, name, needs].join('\t'));
+} else if (mode === '--adapters') {
     console.log('Service\tOpcode\tCommand\tPC inherited\tHost calls');
     for (const [service, rows] of adapters) {
         for (const { id, name, inherited, calls } of rows)

@@ -4,6 +4,7 @@
 #include "game/entity_limits.h"
 #include <math.h>
 #include "game/scm_rules.h"
+#include "game/scm_traffic.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
 #include "tools/portable/vehparse.h"
@@ -118,6 +119,18 @@ struct Car {
     unsigned coast;
     float riderDelay{}; // Send the impact to a network passenger before leaving.
     float knockOffSpeed{}; // Deferred until the vehicle contact solver finishes.
+    // Lifetime follows the pool slot, including traffic and network reuse.
+    bool frozen{}, playback{}, scriptedLift{}, released{}, noRespray{}, resprayed{};
+    bool ignoreEntry{}, avoidTransitions{}, convoy{}, skipStreaming{};
+    int area=-1, directDistance=24;
+    float component{};
+    scm::LanePolicy lane{};
+    scm::TempDrive temporary{};
+    scm::RouteRandom routeRandom{};
+    bool scriptMotion{};
+    uint8_t gearTravel{}; // CPlane, 90 simulation ticks from extended to retracted.
+    bool held() const { return frozen || playback || scriptMotion; }
+    bool inArea(int active) const { return area<0 || area==active; }
     struct ScriptDrive {
         int driver,target,opcode;
         float gap,x,y;
@@ -152,6 +165,7 @@ struct Model {
     int doorSide(unsigned place) const { return (bus() && place) || (place&1) ? 1 : -1; }
     int doorIndex(unsigned place,int side) const { return (place>=2 && !bus() ? 4 : 2)+(side>0); }
     bool bike() const { return ide.type==9 || ide.type==10; }
+    bool train() const { return ide.type==6; }
     bool boat() const { return ide.type==5; }
     bool rotor() const { return ide.type==3 || ide.type==7; }
     bool plane() const { return ide.type==4 || ide.type==8; }
@@ -204,6 +218,7 @@ void stepProps();
 inline float vx(const Car& c) { return c.lateral*cosf(c.heading)-c.speed*sinf(c.heading); }
 inline float vy(const Car& c) { return c.lateral*sinf(c.heading)+c.speed*cosf(c.heading); }
 inline float magnitude(const Car& c) { return hypotf(c.speed,c.lateral); }
+bool touching(const Car&,const Car&);
 bool overlaps(const Car& candidate,const Car& ignore);
 enum class WaterState { Dry, Touching, Drowning };
 WaterState waterState(const Car& car);
@@ -212,6 +227,7 @@ bool trafficSuspension(Car& next,const Car& previous);
 int load(original_world& world);
 void unload();
 void draw(const unsigned char light[3]);
+bool loadScriptVehicles(gamefiles& files);
 bool startScript(pc_world_view& view,float x,float y,float z);
 void updateScript(unsigned ms);
 bool wasted();

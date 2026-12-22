@@ -1,3 +1,6 @@
+#include "platform/pc/script_audio.h"
+#include "platform/pc/script_world.h"
+#include "audio/zone_track.h"
 #include "game/zones.h"
 #include <string.h>
 #include "platform/pc/audio.h"
@@ -19,6 +22,7 @@
 #include "engine/input_bits.h"
 #include "game/player.h"
 #include "game/scm_dialogue.h"
+#include "game/scm_vm.h"
 #ifdef __3DS__
 #include <3ds.h>
 #else
@@ -30,6 +34,7 @@
 namespace {
 float height;
 pc_audio::MissionStream mission;
+int musicLevel=51, appliedMusicLevel=51;
 audio::Stats counters;
 #ifdef __3DS__
 bool device;
@@ -113,6 +118,8 @@ extern "C" void pc_sound_level(int level) {
     Lock guard;
     muted=level==0;
 #endif
+    musicLevel=level;
+    appliedMusicLevel=level;
     mission.volume(level);
     pc_stream::volume(level);
     aesound::setEffectsVolume(level);
@@ -226,7 +233,7 @@ struct PendingCue { aesound::Params params; int event; };
 static PendingCue pending[48];
 static bool crane,muteHelicopters;
 static bool muteInterior,ambientPaused;
-static int ambientTrack;
+static int ambientTrack,zoneTrack;
 // RPC 16 owns a single replaceable mission voice (SCM slot 1).
 static constexpr int NetworkVoice=32002;
 static unsigned variation;
@@ -347,13 +354,91 @@ void crimeReport(unsigned crime,unsigned model,unsigned colour,float x,float y,f
     }
     queue.add(59,24);
 }
-static void music(int command) {
+// CAECutsceneTrackManager. The callback consumes PCM only. All file access
+// and stream ownership changes stay on the main thread.
+static struct {
+    struct Row { int32_t ms,type; } rows[1000];
+    int track,count,next;
+    bool playing,paused;
+} beat;
+static int background;
+static bool tune;
+static void selectStream(int id,const char* pack=nullptr,bool paused=false) {
+    if (!device) return;
 #ifndef __3DS__
     Lock guard;
 #endif
-    mission.command(command);
+    mission.command(id,pack);
+    if (paused) mission.pause(true);
+}
+static void music(int command) {
+    if (command<0 && -command!=background) return;
+    background=command>0 ? command : 0;
+    if (!beat.playing && !tune) selectStream(background);
+}
+void missionAmbience(int track) {
+    if (!track) {
+        stopBeat();
+        tune=false;
+    }
+    music(track);
+}
+void missionPassed(int id) {
+    if (!device) return;
+    stopBeat();
+    tune=true;
+    selectStream(id==2 ? 2 : 1,"game:/audio/streams/aa.dsst");
+}
+int missionTrack() { return mission.track(); }
+bool beatPaused() { return beat.playing && mission.isPaused(); }
+int beatStatus() { return beat.playing ? 3 : beat.track ? 2 : 0; }
+void stopBeat() {
+    if (beat.playing) selectStream(background);
+    beat.track=beat.count=beat.next=0;
+    beat.playing=beat.paused=false;
+}
+void preloadBeat(int id) {
+    static constexpr int tracks[]={180,175,178,179,177,175,175,175,175,176,184,183,182,181};
+    stopBeat();
+    if (!device || unsigned(id)>=sizeof tracks/sizeof *tracks) return;
+    beat.track=tracks[id];
+    char path[48];
+    snprintf(path,sizeof path,"game:/audio/streams/%d.dbet",beat.track);
+    if (FILE* f=files::open(path,"rb")) {
+        uint16_t h[4];
+        if (fread(h,1,8,f)==8 && !memcmp(h,"DBET",4) && h[2]==1 && h[3]<=1000 &&
+            fread(beat.rows,sizeof beat.rows[0],h[3],f)==h[3]) beat.count=h[3];
+        fclose(f);
+    }
+}
+void playBeat() {
+    if (!beat.track || beat.playing) return;
+    tune=false;
+    beat.playing=true;
+    selectStream(beat.track,"game:/audio/streams/beats.dsst",beat.paused);
+}
+void pauseBeat(bool pause) {
+    beat.paused=pause;
+    if (!beat.playing) return;
+#ifndef __3DS__
+    Lock guard;
+#endif
+    mission.pause(pause);
+}
+void beatProximity(int offset,int& time,int& type,int& index) {
+    time=type=0;
+    index=-1;
+    if (!beat.playing || offset < -10 || offset>=10) return;
+    const int ms=mission.elapsedMs();
+    while (beat.next<beat.count && beat.rows[beat.next].ms<ms) ++beat.next;
+    const int i=beat.next+offset;
+    if (i<0 || i>=beat.count) return;
+    index=i;
+    time=beat.rows[i].ms-ms;
+    type=beat.rows[i].type;
 }
 void stopScriptSounds() {
+    zoneTrack=0;
     scanner::queue={};
     muteHelicopters=muteInterior=ambientPaused=false;
     ambientTrack=0;
@@ -361,7 +446,7 @@ void stopScriptSounds() {
     variation=0;
     for (auto& cue:pending) cue={};
     if (device) {
-        music(0);
+        missionAmbience(0);
         aesound::cancelOwner(aesound::OWNER_SCRIPT);
     }
 }
@@ -533,12 +618,42 @@ void event(const Car& c,aeveh::Event kind,float strength) {
 
 void update(const pc_world_view& view,unsigned held) {
     if (!device) return;
+    // Let network streams keep ownership while connected.
+    if (!mp_playing() && !mp_connecting()) {
+        const auto& p=player::g;
+        const int track=audiozones::track(pc_scm::audioZone(p.x,p.y,p.z));
+        if (track!=zoneTrack) {
+            if (zoneTrack>0) music(-zoneTrack);
+            if (track>0) music(track);
+            zoneTrack=track;
+        }
+    } else if (zoneTrack) {
+        if (zoneTrack>0 && !ambientTrack) music(-zoneTrack);
+        zoneTrack=0;
+    }
     if (muteInterior && ambientTrack && mp_playing()) {
         bool inside=mp_game::radarSession().world.interior!=0;
         if (inside!=ambientPaused) music(inside ? -ambientTrack : ambientTrack);
         ambientPaused=inside;
     }
+    // SET_MUSIC_DOES_FADE affects the local music channel only.
+    int volume=musicLevel;
+    if (!mp_playing() && !mp_connecting())
+        volume=pc_scm::rules().presentation.musicVolume(volume,pc_scm::runtime().fade().alpha);
+    if (volume!=appliedMusicLevel) {
+#ifndef __3DS__
+        Lock guard;
+#endif
+        mission.volume(volume);
+        appliedMusicLevel=volume;
+    }
     mission.service();
+    if ((beat.playing || tune) && mission.finished()) {
+        tune=false;
+        beat.playing=false;
+        stopBeat();
+        selectStream(background);
+    }
     aebank::service(800);
     scanner::queue.step();
     for (auto& cue:pending) if (cue.event) {

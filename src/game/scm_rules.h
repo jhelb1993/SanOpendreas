@@ -171,6 +171,9 @@ struct CarGenerator {
 	uint16_t minDelay, maxDelay;
 	uint8_t alarmChance, lockChance;
 	bool forceSpawn, owned, parkingLot;
+#ifndef ARM9
+	char plate[9]{};
+#endif
 };
 
 #ifndef ARM9

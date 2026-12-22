@@ -1,3 +1,7 @@
+#include "platform/pc/script_audio.h"
+#include "platform/pc/script_hud.h"
+#include "platform/pc/preview.h"
+#include "platform/pc/script_world.h"
 #include "platform/pc/script_stream.h"
 #include "platform/pc/mp_projection.h"
 #include "platform/pc/group_commands.h"
@@ -645,11 +649,13 @@ static void rulesTest() {
     uint8_t code[512]{};
     assert(vm.openBuffer(code,sizeof code,128));
     constexpr uint8_t I=scm::PARAM_INT8,S=scm::PARAM_INT16,G=scm::PARAM_GLOBAL_VAR,F=scm::PARAM_FLOAT;
-    auto run=[&](std::initializer_list<uint8_t> commands) {
-        assert(commands.size()+2<=sizeof code);
-        memcpy(code,commands.begin(),commands.size());
-        code[commands.size()]=0x4e;
-        code[commands.size()+1]=0;
+    auto run=[&](std::initializer_list<uint8_t> commands,std::initializer_list<uint8_t> prefix={}) {
+        const auto size=prefix.size()+commands.size();
+        assert(size+2<=sizeof code);
+        if (prefix.size()) memcpy(code,prefix.begin(),prefix.size());
+        memcpy(code+prefix.size(),commands.begin(),commands.size());
+        code[size]=0x4e;
+        code[size+1]=0;
         int id=vm.startThread(0,0,"PCRULES");
         assert(id>=0);
         vm.update(0);
@@ -666,14 +672,93 @@ static void rulesTest() {
     }
     if (getenv("PC_TEST_HOST_PORT")) {
         while (!pc_peds_step(&view)) {}
-        auto exec=[&](std::initializer_list<uint8_t> op) {
+        auto exec=[&](std::initializer_list<uint8_t> op,std::initializer_list<uint8_t> prefix={}) {
             const auto before=vm.stats().stubbedOpcodes;
-            const bool result=run(op);
+            const bool result=run(op,prefix);
             assert(vm.stats().stubbedOpcodes==before);
             printf("HOST %04X\n",op.begin()[0]+256*op.begin()[1]);
             return result;
         };
         auto out=[&]{return vm.globalInt(0);};
+        {
+            // 0330 bypasses exhaustion without refilling the normal reserve.
+            const auto saved=p;
+            const float yaw=view.yaw,pitch=view.pitch;
+            auto stamina=[&](float value) {
+                vm.setGlobalFloat(48,value);
+                run({0x2a,6,I,22,G,48,0});
+                player::refillSprint();
+                assert(p.fitness.stamina==value && p.sprint==100);
+            };
+            auto unlimited=[&](bool on) { exec({0x30,3,I,0,I,uint8_t(on)}); };
+            auto step=[&](int frames,bool moving=true,bool sprint=true) {
+                pc_actions keys{};
+                keys.sprint=sprint;
+                while (frames--) {
+                    // Alternate around the spawn so we stay on the same road.
+                    keys.world_y=moving ? (p.y>saved.y ? -1.f : 1.f) : 0.f;
+                    pc_walk_move(&view,&keys,0,0,1.f/60);
+                }
+            };
+            pc_walk_resume(saved.x,saved.y,saved.z);
+            stamina(100);
+            exec({0x30,3,I,1,I,1});
+            assert(!vm.rules().controls.neverTired);
+            step(240);
+            assert(fabsf(p.sprint-50)<.01f && pc_actor_motion()==PC_SPRINT);
+            unlimited(true);
+            step(500);
+            assert(fabsf(p.sprint-50)<.01f && pc_actor_motion()==PC_SPRINT);
+            unlimited(false);
+            step(240);
+            assert(p.sprint==0 && p.fitness.ticks[player::Fitness::Sprint]==980);
+            step(1);
+            assert(pc_actor_motion()==PC_RUN && p.sprint>0 && p.sprint<.04f);
+            const float reserve=p.sprint;
+            unlimited(true);
+            step(2);
+            assert(pc_actor_motion()==PC_SPRINT && p.sprint==reserve);
+            run({0xaf,6,I,0,I,1});
+            step(1);
+            assert(pc_actor_motion()==PC_RUN && p.sprint>reserve);
+            run({0xaf,6,I,0,I,0});
+            unlimited(false);
+            step(380,false);
+            assert(p.sprint<40 && pc_actor_motion()==PC_IDLE);
+            step(1);
+            assert(pc_actor_motion()==PC_RUN);
+            step(5,false);
+            assert(p.sprint>40);
+            step(1);
+            assert(pc_actor_motion()==PC_SPRINT);
+            stamina(0);
+            step(300);
+            assert(p.sprint==0);
+            step(1);
+            assert(pc_actor_motion()==PC_RUN);
+            pc_walk_resume(saved.x,saved.y,saved.z);
+            view.yaw=yaw;
+            view.pitch=pitch;
+            p=saved;
+            player::refillSprint();
+        }
+        {
+            const int lang=pc_game_language(),captions=pc_game_subtitles();
+            pc_game_set_text_options(0,1);
+            exec({0xfb,9,G,0,0});
+            assert(!out() && !exec({0x0c,4}) && exec({0xc8,9}));
+            pc_game_set_text_options(2,0);
+            assert(exec({0x0f,10}) && !exec({0x0f,10}));
+            assert(exec({0x0c,4}) && !exec({0xc8,9}));
+            exec({0xfb,9,G,0,0});
+            assert(out()==2);
+            pc_game_set_text_options(lang,captions);
+            exec({0xfb,9,G,0,0});
+            pc_game_viewport(800,600);
+            assert(!exec({0x2b,10}));
+            pc_game_viewport(1280,720);
+            assert(exec({0x2b,10}));
+        }
         auto stat=[&](uint8_t id) {
             run({0x52,6,S,id,0,G,0,0});
             return out();
@@ -1093,14 +1178,1725 @@ static void rulesTest() {
         updateScript(1);
         assert(p.money==cash+350);
         p.x-=4;
+        // VehicleHost. Exercise the live car pool through SCM bytecode.
+        assert(exec({0x37,1,G,12,0,S,0xec,1}));
+        exec({0x41,4,G,12,0,G,0,0});
+        assert(out()==492);
+        exec({0xe1,9,S,0xec,1,G,0,0});
+        assert(out()>0 && out()==model.handling.value);
+        exec({0x7d,9,G,12,0,G,0,0});
+        assert(out()==8);
+        exec({0x84,4,I,0,G,0,0});
+        assert(!out());
+        {
+            const int previous=selected;
+            const auto home=p;
+            const auto parked=car;
+            assert(!exec({0x41,2,I,0}) && !exec({0x22,1,I,0}));
+            run({0x15,7,I,0,G,12,0});
+            assert(exec({0x41,2,I,0}) && car.occupied);
+            exec({0x84,4,I,0,G,0,0});
+            assert(out()==handle);
+            pc_actions buttons{};
+            pc_play_move(&view,&buttons,SA_INPUT_HORN,0,0,0);
+            assert(exec({0x22,1,I,0}));
+            pc_play_move(&view,&buttons,0,0,0,0);
+            assert(!exec({0x22,1,I,0}));
+            run({0xdb,4});
+            assert(!exec({0x41,2,I,0}) && !car.occupied && car.exists);
+            assert(fabsf(p.x-home.x)<.01f && fabsf(p.y-home.y)<.01f);
+            selected=previous;
+            car=parked;
+            p=home;
+        }
+        car.speed=10;
+        exec({0x74,5,G,12,0,I,1});
+        assert(car.frozen && car.skipStreaming && !car.speed && !exec({0xf1,4,G,12,0}));
+        exec({0x87,5,G,12,0,I,1});
+        assert(!car.skipStreaming && car.frozen);
+        exec({0x19,5,G,12,0,I,0});
+        assert(!car.frozen);
+        exec({0x40,8,G,12,0,I,1});
+        assert(car.area==1);
+        exec({0x40,8,G,12,0,I,0});
+        exec({0xb0,9,G,12,0,I,0});
+        assert(car.ignoreEntry);
+        exec({0xb0,9,G,12,0,I,1});
+        assert(!car.ignoreEntry);
+        exec({0x66,4,G,12,0,I,1});
+        assert(car.lane.mode==scm::LanePolicy::Fast);
+        exec({0x14,7,G,12,0,I,1});
+        exec({0x3b,7,G,12,0,I,1});
+        assert(car.lane.mode==scm::LanePolicy::Slow && car.lane.scale(true)<0);
+        exec({0x28,4,G,12,0,I,1});
+        exec({0xbd,4,G,12,0,I,1});
+        exec({0xe0,4,G,12,0,I,15});
+        exec({0x8b,4,G,12,0,I,42});
+        assert(car.convoy && car.avoidTransitions && car.directDistance==15);
+        assert(car.routeRandom.seeded && car.routeRandom.state==42);
+        vm.setGlobalFloat(32,p.x);
+        vm.setGlobalFloat(36,p.y+40);
+        vm.setGlobalFloat(40,p.z);
+        vm.setGlobalFloat(44,1);
+        vm.setGlobalFloat(48,30);
+        vm.setGlobalFloat(52,.5f);
+        car.x=p.x; car.y=p.y; car.z=p.z;
+        exec({0x9f,3,G,12,0,G,32,0,G,36,0});
+        assert(fabsf(car.heading)<.001f);
+        exec({7,4,G,12,0,I,0,G,44,0,I,0,G,0,0,G,4,0,G,8,0});
+        assert(fabsf(vm.globalFloat(4)-car.y-1)<.001f);
+        exec({0x31,7,G,12,0,G,48,0});
+        exec({0xbe,6,G,12,0,G,0,0});
+        assert(fabsf(vm.globalFloat(0)-30)<.001f);
+        exec({0xc5,7,G,12,0,G,0,0,G,4,0,G,8,0,G,24,0});
+        exec({0xc6,7,G,12,0,G,4,0,G,0,0,G,8,0,G,24,0});
+        exec({0x7d,7,G,12,0,G,0,0});
+        assert(fabsf(vm.globalFloat(0)-30)<.001f);
+        exec({0x3f,8,G,12,0,G,0,0});
+        assert(fabsf(vm.globalFloat(0)-.8660254f)<.001f);
+        exec({0xc6,7,G,12,0,I,0,I,0,I,0,G,44,0});
+        exec({0xff,7,G,12,0,I,1});
+        assert(exec({3,8,G,12,0}));
+        exec({0xf5,7,G,12,0,G,44,0,I,0,G,52,0,I,0});
+        assert(car.mods.lift[0]==255 && car.mods.lift[2]==128);
+        exec({0xfe,9,G,12,0});
+        assert(!car.mods.lift[0] && !car.mods.lift[2]);
+        exec({0xa4,8,G,12,0,G,52,0});
+        exec({0x8d,9,G,12,0,G,0,0});
+        assert(vm.globalFloat(0)==.5f);
+        run({0x29,1,G,12,0,I,8,I,255,G,20,0});
+        assert(vm.globalInt(20)>1);
+        exec({0xa7,0,G,12,0,G,32,0,G,36,0,G,40,0});
+        assert(car.order.driver==vm.globalInt(20) && car.order.opcode==0xa7);
+        exec({0xc2,2,G,12,0,G,32,0,G,36,0,G,40,0});
+        assert(car.order.opcode==0x2c2);
+        exec({4,7,G,12,0,G,32,0,G,36,0,G,40,0});
+        assert(car.order.opcode==0x704 && car.style==2);
+        exec({0x77,4,G,12,0,I,1,S,0xe8,3});
+        assert(car.temporary.ticks==60);
+        exec({0x77,4,G,12,0,I,0,I,0});
+        exec({0x8b,6,G,12,0});
+        assert(pc_ped::ordered(vm.globalInt(20),0x05cd));
+        run({0x9b,0,G,20,0});
+        car.stopOrder();
+        car.coast=0;
+        exec({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,72,0});
+        assert(vm.globalInt(72)>0);
+        auto& other=cars[vm.globalInt(72)-1];
+        assert(!exec({0xcb,9,G,12,0,G,72,0}));
+        other.x=car.x=p.x+20;
+        other.y=car.y+.5f;
+        assert(exec({0xcb,9,G,12,0,G,72,0}));
+        other.y=car.y+5;
+        exec({0x87,9,G,12,0,G,0,0});
+        assert(out()==vm.globalInt(72));
+        exec({0x83,6,G,72,0,G,12,0,I,0,I,0,G,44,0,I,0,I,0,I,0});
+        assert(exec({0x86,6,G,72,0}) && fabsf(other.z-car.z-1)<.001f);
+        exec({0x84,6,G,72,0,I,0,I,0,G,44,0,I,0});
+        assert(!exec({0x86,6,G,72,0}) && fabsf(other.speed-1)<.001f);
+        exec({0xc3,1,G,72,0});
+        assert(other.released && other.exists);
+        exec({0xa6,0,G,72,0});
+        exec({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,28,0});
+        assert(!exec({0x97,8,G,12,0,G,28,0}));
+        car.x=p.x; car.y=p.y+40;
+        assert(exec({0x97,8,G,12,0,G,28,0}));
+        exec({8,1,G,28,0});
+        car.y=p.y+5;
+        car.z=p.z+2;
+        run({0x9d,7});
+        exec({0x98,8,I,1,I,0,I,1});
+        exec({0xa5,8,G,12,0,I,1});
+        vm.update(50);
+        assert(exec({0x86,6,G,12,0}));
+        exec({0x9f,7});
+        assert(!exec({0x86,6,G,12,0}));
+        exec({0xa5,8,G,12,0,I,0});
+        // Asynchronous requests and playback against the stock carrec.img.
+        exec({0xc0,7,I,1});
+        for (int i=0;i<100 && !run({0xc1,7,I,1});i++) updateScript(1);
+        assert(exec({0xc1,7,I,1}));
+        exec({0xeb,5,G,12,0,I,1});
+        assert(exec({0x0e,6,G,12,0}) && car.playback);
+        exec({0xed,5,G,12,0});
+        float startX=car.x,startY=car.y;
+        updateScript(300);
+        assert(car.x==startX && car.y==startY && car.speed==0);
+        exec({0xee,5,G,12,0});
+        updateScript(1500);
+        assert(hypotf(car.x-startX,car.y-startY)>.1f);
+        exec({0xec,5,G,12,0});
+        assert(!exec({0x0e,6,G,12,0}));
+        exec({0xeb,5,G,12,0,I,1});
+        exec({0xc5,6,G,12,0});
+        assert(!car.playback && hypotf(car.x-startX,car.y-startY)>.1f);
+        exec({0x73,8,I,1});
+        assert(!exec({0xc1,7,I,1}));
+        // CGarage uses the name in the original IPL. Check travel time,
+        // service eligibility, target ownership and one-shot notification.
+        constexpr uint8_t T=scm::PARAM_SHORT_STR;
+        exec({0xb9,2,T,'c','j','s','a','f','e',0,0});
+        exec({0x60,3,T,'c','j','s','a','f','e',0,0});
+        updateScript(900);
+        assert(exec({0xb1,3,T,'c','j','s','a','f','e',0,0}));
+        exec({0x99,2,T,'c','j','s','a','f','e',0,0});
+        updateScript(400);
+        assert(!exec({0xb0,3,T,'c','j','s','a','f','e',0,0}));
+        updateScript(500);
+        assert(exec({0xb0,3,T,'c','j','s','a','f','e',0,0}));
+        exec({0x61,3,T,'c','j','s','a','f','e',0,0});
+        updateScript(900);
+        assert(exec({0xb1,3,T,'c','j','s','a','f','e',0,0}));
+        exec({0xfa,2,T,'c','j','s','a','f','e',0,0,I,5});
+        exec({0x3a,9,T,'c','j','s','a','f','e',0,0,I,0});
+        exec({0x1b,2,T,'c','j','s','a','f','e',0,0,G,12,0});
+        const int oldSelected=selected,oldMoney=p.money;
+        selected=handle-1;
+        car.occupied=true;
+        car.x=2505; car.y=-1696; car.z=13;
+        car.speed=car.vertical=car.lateral=0;
+        car.health=600;
+        exec({0x94,2,G,12,0,I,0});
+        updateScript(1600);
+        assert(car.health==600);
+        exec({0x94,2,G,12,0,I,1});
+        exec({0x14,10,I,1});
+        updateScript(1600);
+        assert(car.health==600);
+        exec({0x14,10,I,0});
+        exec({0x35,3,I,1});
+        run({0x0d,1,I,0,I,3});
+        updateScript(1600);
+        assert(!p.wantedLevel && pc_scm::suspendedStars()==3);
+        exec({0x35,3,I,0});
+        assert(car.health==1000 && p.money==oldMoney && exec({0x15,10,G,12,0}));
+        assert(!exec({0x15,10,G,12,0}));
+        car.occupied=false;
+        selected=oldSelected;
+        run({0x0d,1,I,0,I,3});
+        exec({0xd4,9});
+        assert(!p.wantedLevel && pc_scm::suspendedStars()==3);
+        pc_street::report(pc_street::Crime::Wreck,-900);
+        updateScript(2000);
+        assert(p.wantedLevel>=3 && !pc_scm::suspendedStars());
+        exec({0xd4,9});
+        updateScript(19999);
+        assert(pc_scm::suspendedStars());
+        updateScript(1);
+        assert(!pc_scm::suspendedStars() && !p.wantedLevel);
+        exec({0x4b,1,G,32,0,G,36,0,G,40,0,I,0,S,0xec,1,I,7,I,8,I,1,I,0,I,0,I,0,I,0,G,72,0});
+        exec({0xe2,9,G,32,0,G,36,0,G,40,0,I,0,S,0xec,1,I,7,I,8,I,1,I,0,I,0,I,0,I,0,
+              T,'T','E','S','T',0,0,0,0,G,76,0});
+        assert(vm.globalInt(72)>0 && vm.globalInt(76)!=vm.globalInt(72));
+        exec({0x4c,1,G,76,0,I,1});
+        updateScript(600);
+        bool parked=false;
+        for (auto& c:cars) if (c.exists && c.primaryColor==7 && c.secondaryColor==8 && c.y==p.y+40)
+            parked=!strcmp(c.plate.text,"TEST");
+        assert(parked);
         exec({0xa6,0,G,12,0});
         assert(!exec({0x6e,5,G,12,0}));
+        {
+            int models[Capacity]={538,570,487,520,473};
+            for (int n=0;n<400;n++) {
+                bool ready=true;
+                for (int id:models) if (id && !onlineType(id)) ready=false;
+                if (ready) break;
+                streamOnline(view.world,models,0);
+            }
+            for (int id:models) assert(!id || onlineType(id));
+            auto point=[&](float x,float y,float z) {
+                vm.setGlobalFloat(32,x);
+                vm.setGlobalFloat(36,y);
+                vm.setGlobalFloat(40,z);
+            };
+            auto spawn=[&](int id)->Car& {
+                exec({0xa5,0,S,uint8_t(id),uint8_t(id>>8),G,32,0,G,36,0,G,40,0,G,12,0});
+                assert(vm.globalInt(12)>0);
+                return cars[vm.globalInt(12)-1];
+            };
+            point(2555.46f,2292.25f,2.27664f);
+            auto train=[&] {
+                exec({0xd8,6,I,1,G,32,0,G,36,0,G,40,0,I,1,G,12,0});
+                assert(vm.globalInt(12)>0);
+            };
+            train();
+            auto& engine=cars[vm.globalInt(12)-1];
+            exec({0x8a,7,G,12,0,I,1,G,16,0});
+            exec({0xde,6,G,12,0,G,28,0});
+            assert(vm.globalInt(16)>0 && vm.globalInt(28)>0 && vm.globalInt(16)!=vm.globalInt(28));
+            vm.setGlobalFloat(44,-5);
+            exec({0xdc,6,G,12,0,G,44,0});
+            assert(!exec({0xe3,9,G,12,0}));
+            vm.setGlobalFloat(44,8);
+            exec({0xdd,6,G,12,0,G,44,0});
+            float x=engine.x,y=engine.y;
+            updateScript(200);
+            assert(hypotf(engine.x-x,engine.y-y)>.1f);
+            exec({0xc7,7,G,12,0,G,32,0,G,36,0,G,40,0});
+            assert(hypotf(engine.x-x,engine.y-y)<.1f);
+            exec({0xdc,6,G,12,0,G,44,0});
+            assert(exec({0xe3,9,G,12,0}));
+            exec({0xcf,9,G,12,0,I,1});
+            exec({6,10,G,12,0});
+            exec({7,10,G,12,0});
+            assert(hypotf(engine.x-x,engine.y-y)>10 && !engine.speed);
+            exec({0xcf,9,G,12,0,I,0});
+            assert(!exec({0x81,9,G,12,0}));
+            vm.setGlobalFloat(44,50);
+            exec({0xdc,6,G,12,0,G,44,0});
+            exec({0xdd,6,G,12,0,G,44,0});
+            for (int i=0;i<500 && !run({0x81,9,G,12,0});i++) updateScript(250);
+            assert(exec({0x81,9,G,12,0}));
+            exec({0xbd,7,G,12,0});
+            assert(!engine.exists && !run({0x6e,5,G,16,0}) && !run({0x6e,5,G,28,0}));
+            train();
+            exec({0xbe,7,G,12,0});
+            updateScript(100);
+            assert(!run({0x6e,5,G,12,0}));
+
+            point(p.x,p.y,p.z+50);
+            auto& plane=spawn(520);
+            exec({0x45,7,G,12,0});
+            auto gear=[&] {
+                exec({0x1f,9,G,12,0,G,0,0});
+                return vm.globalFloat(0);
+            };
+            assert(plane.speed>=25 && gear()==1);
+            exec({0xe6,8,G,12,0,I,0});
+            point(p.x,p.y+200,p.z+60);
+            vm.setGlobalFloat(44,40);
+            vm.setGlobalFloat(48,80);
+            vm.setGlobalFloat(52,90);
+            y=plane.y;
+            exec({0xd2,4,G,12,0,G,32,0,G,36,0,G,40,0,G,44,0,G,48,0});
+            updateScript(100);
+            assert(gear()>0 && gear()<1 && plane.y>y);
+            exec({0x0f,7,G,12,0,G,52,0,G,44,0,G,48,0});
+            for (int i=0;i<16;i++) updateScript(100);
+            assert(gear()==0);
+            exec({0x10,7,G,12,0,I,1,I,0,G,44,0});
+            updateScript(100);
+            assert(plane.scriptMotion);
+            exec({0xa6,0,G,12,0});
+
+            point(p.x+10,p.y,p.z+20);
+            auto& heli=spawn(487);
+            exec({0xd0,4,G,12,0,G,52,0});
+            assert(fabsf(heli.heading)>1);
+            exec({0xd1,4,G,12,0});
+            exec({0xdf,4,G,12,0,I,1});
+            exec({0x53,8,G,12,0,I,2});
+            exec({0xbb,7,G,12,0,I,100});
+            exec({0x88,7,G,12,0,I,1});
+            exec({0x8b,7,G,12,0,G,0,0,G,4,0,G,8,0});
+            assert(out()==-1 && vm.globalInt(4)==-1 && vm.globalInt(8)==-1);
+            const int source=vm.globalInt(12);
+            point(heli.x,heli.y,heli.z-6);
+            spawn(492);
+            const int cargo=vm.globalInt(12);
+            exec({0xa5,8,G,12,0,I,1});
+            vm.setGlobalInt(12,source);
+            vm.update(50);
+            exec({0x8b,7,G,12,0,G,0,0,G,4,0,G,8,0});
+            assert(vm.globalInt(4)==cargo);
+            exec({0x89,7,G,12,0});
+            exec({0x8b,7,G,12,0,G,0,0,G,4,0,G,8,0});
+            assert(vm.globalInt(4)==-1);
+            vm.setGlobalInt(16,cargo);
+            exec({0xa6,0,G,16,0});
+            exec({0x88,7,G,12,0,I,0});
+            point(p.x+30,p.y+60,p.z+40);
+            y=heli.y;
+            exec({0xa2,4,G,12,0,G,32,0,G,36,0,G,40,0,G,44,0,G,48,0});
+            updateScript(200);
+            assert(heli.y>y);
+            for (uint8_t op:{0x26,0x27}) {
+                exec({op,7,G,12,0,I,1,I,0,G,44,0});
+                updateScript(100);
+                assert(heli.scriptMotion);
+            }
+            exec({0x80,7,G,12,0,I,1,I,0,G,44,0,G,48,0});
+            updateScript(100);
+            point(heli.x,heli.y,p.z);
+            exec({0x43,7,G,12,0,G,32,0,G,36,0,G,40,0,I,0,I,0});
+            updateScript(200);
+            exec({0x64,5,G,12,0});
+            for (int i=0;i<60 && heli.health>0;i++) updateScript(100);
+            assert(heli.health<=0);
+            exec({0xa6,0,G,12,0});
+
+            point(780,-2220,0);
+            auto& boat=spawn(473);
+            point(780,-2200,0);
+            vm.setGlobalFloat(44,10);
+            exec({0xdb,2,G,12,0,G,44,0});
+            exec({0xd3,2,G,12,0,G,32,0,G,36,0,G,40,0});
+            y=boat.y;
+            exec({0x23,3,G,12,0,I,1});
+            updateScript(200);
+            assert(boat.y==y && !boat.speed);
+            exec({0x23,3,G,12,0,I,0});
+            updateScript(200);
+            assert(boat.y>y);
+            exec({0xd4,2,G,12,0});
+            assert(!boat.speed && !boat.scriptMotion);
+            exec({0xa6,0,G,12,0});
+        }
+        {
+            // Exercise character queries against the resident pedestrian and vehicle pools.
+            auto point=[&](float x,float y,float z) {
+                vm.setGlobalFloat(32,x);
+                vm.setGlobalFloat(36,y);
+                vm.setGlobalFloat(40,z);
+            };
+            point(p.x+5,p.y+5,p.z+20);
+            run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,12,0});
+            const int vehicle=vm.globalInt(12);
+            assert(vehicle>0);
+            exec({0x60,5,G,12,0,G,28,0});
+            const int actor=vm.globalInt(28);
+            auto* npc=pc_ped::scriptActor(actor);
+            assert(npc && npc->car==vehicle && npc->seat==-1);
+            {
+                // Vehicle impact and drive-by shots have distinct damage sources.
+                run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,16,0});
+                const int victim=vm.globalInt(16);
+                auto* target=pc_ped::scriptActor(victim);
+                assert(target && !target->car);
+                const int initial=target->health;
+                for (int cause:{int(scm::Rammed),int(scm::RunOver)}) {
+                    pc_ped::scriptHit(victim,1,false,cause,actor);
+                    assert(exec({0x1b,5,G,16,0,G,12,0}));
+                    assert(!exec({0x1b,5,G,16,0,I,0}));
+                    assert(run({0x1a,5,G,16,0,G,28,0}));
+                    run({0x4e,5,G,16,0});
+                    assert(!exec({0x1b,5,G,16,0,G,12,0}));
+                }
+                assert(target->health==initial-2);
+                pc_ped::board(victim,vehicle,-1);
+                assert(target->car==vehicle);
+                exec({0x4a,5,G,16,0,I,0});
+                pc_ped::scriptHit(victim,5,false,22,actor);
+                assert(target->health==initial-2 && !run({0x1a,5,G,16,0,G,28,0}));
+                pc_ped::scriptHit(victim,1,false,scm::Blast,actor);
+                assert(target->health==initial-3);
+                exec({0x4a,5,G,16,0,I,1});
+                pc_ped::scriptHit(victim,5,false,22,actor);
+                assert(target->health==initial-8 && run({0x1a,5,G,16,0,G,28,0}));
+                assert(!exec({0x1b,5,G,16,0,G,12,0}));
+                exec({0x4a,5,G,16,0,I,0});
+                run({0xc9,9,G,16,0,G,12,0});
+                assert(!target->car);
+                pc_ped::scriptHit(victim,1,false,22,actor);
+                assert(target->health==initial-9);
+                run({0x9b,0,G,16,0});
+            }
+            vm.setGlobalInt(44,npc->model);
+            assert(exec({0xf2,2,G,28,0,G,44,0}));
+            assert(exec({0xdd,0,G,28,0,S,0xec,1}));
+            assert(exec({0xdf,0,G,28,0}) && exec({0x49,4,G,28,0}));
+            assert(exec({0x48,4,G,28,0,G,12,0}) && !exec({0x4b,4,G,28,0}));
+            exec({0x11,8,G,28,0,G,0,0});
+            assert(out()==vehicle);
+            const float x=npc->x,y=npc->y,z=npc->z;
+            exec({0xc9,9,G,28,0,G,12,0});
+            assert(npc->x==x && npc->y==y && npc->z==z && !npc->car);
+            assert(exec({0x4b,4,G,28,0}) && !exec({0xdf,0,G,28,0}));
+            auto& body=cars[vehicle-1];
+            npc->x=body.x; npc->y=body.y; npc->z=body.z-.5f;
+            assert(exec({0x47,5,G,28,0,G,12,0}) && exec({0x5d,9,G,28,0}));
+            body.noCollision=true;
+            assert(!exec({0x47,5,G,28,0,G,12,0}));
+            body.noCollision=false;
+            npc->x+=5;
+            run({0xcb,5,G,28,0,G,12,0,I,255});
+            assert(exec({0xde,9,G,28,0}) && !exec({0x49,4,G,28,0}));
+            exec({0x11,8,G,28,0,G,0,0});
+            assert(out()==vehicle);
+            exec({0x92,7,G,28,0});
+            assert(!exec({0xde,9,G,28,0}));
+            int fleet[Capacity]={522,473,487,520,596,420,538};
+            for (int i=0;i<400;i++) {
+                bool ready=true;
+                for (int model:fleet) if (model && !onlineType(model)) ready=false;
+                if (ready) break;
+                streamOnline(view.world,fleet,0);
+            }
+            const int queries[]={0x047a,0x04a7,0x04a9,0x04ab,0x056c,0x0602,0x09ae};
+            for (int i=0;i<7;i++) {
+                assert(onlineType(fleet[i]));
+                body.type=onlineType(fleet[i]);
+                pc_ped::board(actor,vehicle,-2);
+                assert(exec({uint8_t(queries[i]),uint8_t(queries[i]>>8),G,28,0}));
+                assert(exec({0xc8,4,G,28,0})==(i==2 || i==3));
+                exec({0x62,3,G,28,0,G,32,0,G,36,0,G,40,0});
+                assert(!npc->car && npc->x==vm.globalFloat(32) && npc->z==vm.globalFloat(40));
+            }
+            run({0xa6,0,G,12,0});
+            exec({0x88,5,G,28,0,I,0});
+            assert(npc->skipCollision && !exec({0xf0,4,G,28,0}));
+            exec({0x88,5,G,28,0,I,1});
+            assert(!npc->skipCollision && exec({0xf0,4,G,28,0})==col::nearPending());
+            exec({0x50,3,G,28,0,I,1});
+            assert(npc->holdPosition);
+            exec({0x50,3,G,28,0,I,0});
+            assert(!npc->holdPosition);
+            npc->heading=0;
+            vm.setGlobalFloat(44,2);
+            exec({0xc4,4,G,28,0,I,0,G,44,0,I,0,G,0,0,G,4,0,G,8,0});
+            assert(fabsf(vm.globalFloat(4)-npc->y-2)<.01f);
+            run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,16,0});
+            auto* other=pc_ped::scriptActor(vm.globalInt(16));
+            assert(other && other!=npc && exec({0x1b,10,G,28,0,G,16,0}));
+            other->y+=3;
+            assert(!exec({0x1b,10,G,28,0,G,16,0}));
+            assert(exec({0x64,3,G,28,0,G,16,0}) && exec({0xed,9,G,28,0,G,16,0}));
+            other->y-=6;
+            assert(!exec({0xed,9,G,28,0,G,16,0}));
+            run({0xbf,5,G,28,0,G,16,0,I,255});
+            vm.update(16);
+            assert(npc->look.yaw!=0);
+            exec({0x47,6,G,28,0});
+            assert(!npc->look.yaw && !npc->look.pitch);
+            exec({9,10,G,28,0,I,1});
+            assert(vm.ambientSpeechMuted(actor));
+            exec({9,10,G,28,0,I,0});
+            assert(!vm.ambientSpeechMuted(actor));
+            exec({0x67,9,G,28,0,I,100});
+            assert(mp_game::animationCommand(actor,0x062e,nullptr,0x0967)==1);
+            exec({0x68,9,G,28,0});
+            assert(mp_game::animationCommand(actor,0x062e,nullptr,0x0967)!=1);
+            run({0x15,6,G,24,0,0xba,5,I,255,I,100,0x16,6,G,24,0});
+            exec({0x18,6,G,28,0,G,24,0});
+            auto sequenceStatus=[&] {
+                run({0x2e,6,G,28,0,S,0x18,6,G,0,0});
+                return out();
+            };
+            assert(sequenceStatus()==1 && pc_ped::ordered(actor,0x05BA));
+            exec({0x87,6,G,28,0});
+            assert(sequenceStatus()==7 && !pc_ped::ordered(actor,0x05BA));
+            run({0x1b,6,G,24,0});
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,12,0});
+            assert(exec({0x79,1,G,28,0,G,12,0}) && exec({0x3b,2,G,28,0,G,12,0}));
+            run({0xc9,7,G,28,0,G,12,0});
+            vm.update(50);
+            assert(exec({0x37,7,G,28,0,G,12,0}));
+            run({0x0b,7,G,28,0,I,1});
+            assert(!exec({0x37,7,G,28,0,G,12,0}));
+            run({8,1,G,12,0});
+            run({0x1d,6,G,32,0,G,36,0,G,40,0,I,0,G,44,0,I,0,G,24,0});
+            assert(vm.globalInt(24)>0);
+            run({0x4c,7,G,28,0,G,24,0});
+            assert(exec({0x42,6,G,28,0,G,24,0}));
+            run({0x1e,6,G,24,0});
+            assert(!exec({0x42,6,G,28,0,G,24,0}));
+            assert(!exec({0xc5,9,G,28,0}));
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,12,0});
+            run({0xa0,8,G,28,0,G,44,0,S,0xc8,4,G,32,0,G,36,0,G,40,0,T,'S','H','O','P',0,0,0,0});
+            vm.update(16);
+            assert(exec({0xc5,9,G,28,0}));
+            run({8,1,G,12,0});
+            assert(!exec({0xc5,9,G,28,0}));
+            assert(!exec({0x4f,7,G,28,0,I,255}));
+            run({0x23,2,G,28,0,I,80});
+            exec({0x0e,8,G,28,0,G,0,0});
+            assert(out()==9 && exec({0x4f,7,G,28,0,I,9}));
+            point(2309.62f,-1643.63f,13.8385f);
+            exec({0xad,8,G,28,0,G,32,0,G,36,0,G,44,0});
+            exec({0x4c,9,G,28,0,G,0,0,G,4,0,G,8,0,G,12,0});
+            assert(fabsf(vm.globalFloat(0)-2309.62f)<.01f);
+            exec({0x4b,9,G,28,0,G,0,0});
+            assert(out()==0x32726162); // bar2
+            assert(npc->area==11);
+            point(501.981f,-67.7502f,997.835f);
+            run({0xad,8,G,28,0,G,32,0,G,36,0,G,44,0});
+            assert(!npc->area);
+            exec({0xc2,1,G,16,0});
+            exec({0x4f,3,G,28,0});
+            assert(pc_ped::lookup(actor) && !npc->holdPosition);
+            run({0x9b,0,G,28,0,0x9b,0,G,16,0});
+        }
+        {
+            // Exercise task dispatch with real script residents and a driver.
+            vm.setGlobalFloat(32,p.x); vm.setGlobalFloat(36,p.y); vm.setGlobalFloat(40,p.z);
+            vm.setGlobalFloat(44,2); vm.setGlobalFloat(48,8);
+            run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,28,0});
+            run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,16,0});
+            const int h=vm.globalInt(28);
+            auto* a=pc_ped::scriptActor(h);
+            auto* b=pc_ped::scriptActor(vm.globalInt(16));
+            assert(a && b && a!=b);
+            const float x=a->x,y=a->y,z=a->z;
+            b->x=x+4; b->y=y;
+            vm.setGlobalFloat(32,x+6);
+            auto clearTask=[&]() {
+                run({0x92,7,G,28,0});
+                a->x=x; a->y=y; a->z=z;
+            };
+            for (uint8_t low:{0xd3,0xf5}) {
+                exec({low,5,G,28,0,G,32,0,G,36,0,G,40,0,I,4,I,100});
+                pc_ped::tick(false);
+                assert(pc_ped::ordered(h,0x500+low) && (x!=a->x || y!=a->y));
+                for (int i=0;i<6;i++) pc_ped::tick(false);
+                assert(!pc_ped::ordered(h,0x500+low));
+                clearTask();
+            }
+            exec({0x2e,10,G,28,0,G,32,0,G,36,0,G,40,0,I,4,I,255,G,44,0});
+            assert(pc_ped::ordered(h,0x0A2E));
+            a->x=x+5;
+            pc_ped::tick(false);
+            assert(!pc_ped::ordered(h,0x0A2E));
+            clearTask();
+            exec({0xd4,5,G,28,0,I,0});
+            assert(fabsf(a->heading)<.01f);
+            exec({0x39,6,G,28,0,G,16,0});
+            assert(sinf(a->heading)<-.99f);
+            exec({0xba,6,G,28,0,G,32,0,G,36,0,G,40,0});
+            assert(sinf(a->heading)<-.99f);
+            exec({0xb9,5,G,28,0,I,100});
+            run({0x15,6,G,24,0,0xb9,5,I,255,I,100,0xba,5,I,255,I,100,0x16,6,G,24,0,
+                 0x18,6,G,28,0,G,24,0});
+            vm.update(50);
+            assert(!pc_ped::ordered(h,0x05BA));
+            vm.update(51);
+            assert(pc_ped::ordered(h,0x05BA));
+            clearTask();
+            run({0x1b,6,G,24,0});
+            exec({0xba,5,G,28,0,I,100});
+            pc_ped::tick(false);
+            assert(pc_ped::ordered(h,0x05BA) && !a->speed);
+            clearTask();
+            a->heading=0;
+            exec({0xbf,5,G,28,0,G,16,0,I,100});
+            assert(a->look.yaw!=0);
+            vm.update(101);
+            assert(!a->look.yaw);
+            vm.update(16);
+            clearTask();
+            exec({0x88,6,G,28,0,I,0,I,0,I,0});
+            exec({0xde,5,G,28,0});
+            assert(pc_ped::ordered(h,0x05DE));
+            exec({0x38,6,G,28,0,I,1});
+            assert(!pc_ped::ordered(h,0x05DE));
+            exec({0x38,6,G,28,0,I,0});
+            for (uint8_t low:{0xda,0xdc}) {
+                exec({low,5,G,28,0,G,32,0,G,36,0,G,40,0,G,48,0,I,255});
+                pc_ped::tick(false);
+                assert(pc_ped::ordered(h,0x500+low) && a->x<x);
+                clearTask();
+            }
+            exec({0xdb,5,G,28,0,G,16,0,G,48,0,I,255});
+            pc_ped::tick(false);
+            assert(a->x<x);
+            clearTask();
+            exec({0x51,7,G,28,0,G,16,0,G,48,0,I,255,I,0,I,0,I,0,G,44,0});
+            assert(pc_ped::ordered(h,0x0751));
+            clearTask();
+            exec({0xd9,5,G,28,0,G,16,0,I,255,G,44,0});
+            pc_ped::tick(false);
+            assert(a->x>x);
+            clearTask();
+            exec({0xa8,6,G,28,0,G,16,0,I,255,G,44,0,I,0});
+            assert(pc_ped::ordered(h,0x06A8));
+            clearTask();
+            for (uint8_t low:{0x50,0x59}) {
+                exec({low,8,G,28,0,G,16,0});
+                pc_ped::tick(false);
+                assert(pc_ped::ordered(h,0x800+low) && a->x>x);
+                clearTask();
+            }
+            exec({0x73,6,G,28,0,G,44,0,I,0,I,100});
+            assert(a->recovering());
+            clearTask();
+            for (int i=0;i<240 && a->recovering();i++) pc_ped::tick(false);
+            assert(!a->recovering());
+            auto playing=[&](int actor,int task) {
+                return mp_game::animationCommand(actor,0x062e,nullptr,task)==1;
+            };
+            b->x=x+1; b->y=y; b->z=z;
+            exec({0x77,6,G,28,0,G,16,0,I,1,I,0});
+            vm.update(16);
+            assert(playing(h,0x0677) && playing(vm.globalInt(16),0x0677));
+            clearTask();
+            exec({0x23,8,G,28,0,G,16,0,G,44,0,I,0});
+            animstore::serviceScriptBlocks();
+            vm.update(16);
+            assert(playing(h,0x0823) && playing(vm.globalInt(16),0x0823));
+            clearTask();
+            for (uint8_t low:{0xc3,0xc7,0xc8}) {
+                exec({low,5,G,28,0});
+                vm.update(16);
+                assert(playing(h,low==0xb0 ? 0x06B0 : 0x0500+low));
+                clearTask();
+            }
+            for (uint8_t low:{0xbd,0xc4,0xc5,0xb0}) {
+                exec({low,uint8_t(low==0xb0 ? 6 : 5),G,28,0,I,100});
+                vm.update(16);
+                assert(playing(h,low==0xb0 ? 0x06B0 : 0x0500+low));
+                clearTask();
+            }
+            a->x=780; a->y=-2220; a->z=-.5f;
+            vm.setGlobalFloat(52,783); vm.setGlobalFloat(56,-2220);
+            exec({0xe1,7,G,28,0,G,52,0,G,56,0,I,0});
+            vm.update(16);
+            assert(a->x>780);
+            clearTask();
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,12,0});
+            exec({0xe2,6,G,28,0,G,12,0,I,255,G,44,0});
+            assert(pc_ped::ordered(h,0x06E2));
+            clearTask();
+            run({8,1,G,12,0});
+            run({0x1d,6,G,32,0,G,36,0,G,40,0,I,0,G,44,0,I,0,G,24,0});
+            exec({0x4c,7,G,28,0,G,24,0});
+            assert(pc_ped::ordered(h,0x074C));
+            a->x=x+6;
+            vm.update(16);
+            assert(run({0x42,6,G,28,0,G,24,0}));
+            run({0x1e,6,G,24,0});
+            clearTask();
+            run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,12,0});
+            const int car=vm.globalInt(12);
+            assert(car>0);
+            auto& vehicle=cars[car-1];
+            exec({0x72,7,G,28,0,G,12,0,I,255,G,44,0});
+            pc_ped::tick(false);
+            assert(pc_ped::ordered(h,0x0772) && a->x>x);
+            clearTask();
+            pc_ped::board(h,car,-2);
+            assert(a->car==car && a->seat==-1);
+            vm.setGlobalFloat(32,x+25);
+            exec({0xd1,5,G,28,0,G,12,0,G,32,0,G,36,0,G,40,0,G,48,0,I,0,I,255,I,2});
+            assert(vehicle.order.driver==h && vehicle.order.x==x+25 && vehicle.style==2);
+            exec({0xc7,6,G,28,0,G,12,0,I,1,I,100});
+            assert(vehicle.temporary.ticks);
+            run({0x92,7,G,28,0});
+            assert(!vehicle.temporary.ticks && !vehicle.order.driver);
+            exec({0xd2,5,G,28,0,G,12,0,G,48,0,I,1});
+            assert(vehicle.order.driver==h && vehicle.mission==1 && vehicle.style==1);
+            const std::initializer_list<uint8_t> route={0xd6,5,0xd7,5,G,32,0,G,36,0,G,40,0};
+            exec({0xbb,6,G,28,0,G,12,0,G,48,0},route);
+            assert(vehicle.order.driver==h && vehicle.order.x==x+25);
+            vm.setGlobalFloat(32,x+30);
+            exec({0xe7,7,G,28,0,G,12,0,G,48,0,I,1,S,0xec,1,I,3},route);
+            assert(vehicle.order.driver==h && vehicle.order.x==x+30 && vehicle.style==3);
+            run({0x92,7,G,28,0});
+            exec({0x33,6,G,28,0});
+            assert(pc_ped::ordered(h,0x05CD));
+            for (int i=0;i<65;i++) pc_ped::tick(false);
+            assert(!a->car);
+            pc_ped::board(h,car,-2);
+            exec({0x22,6,G,28,0,G,12,0});
+            assert(!a->car);
+            pc_ped::board(h,car,-2);
+            exec({0xcf,5,G,28,0,G,12,0,G,32,0,G,36,0,G,40,0});
+            assert(pc_ped::ordered(h,0x05CF));
+            for (int i=0;i<65;i++) pc_ped::tick(false);
+            assert(!a->car && pc_ped::ordered(h,0x05CF));
+            run({0xa6,0,G,12,0});
+            run({0x9b,0,G,28,0,0x9b,0,G,16,0});
+        }
+        {
+            auto point=[&](float x,float y,float z) {
+                vm.setGlobalFloat(32,x); vm.setGlobalFloat(36,y); vm.setGlobalFloat(40,z);
+            };
+            // CTrain::RemoveMissionTrains must not collect a released consist.
+            point(2555.46f,2292.25f,2.27664f);
+            auto train=[&]() -> Car& {
+                run({0xd8,6,I,1,G,32,0,G,36,0,G,40,0,I,1,G,12,0});
+                assert(vm.globalInt(12)>0);
+                return cars[vm.globalInt(12)-1];
+            };
+            auto& released=train();
+            exec({0xda,6});
+            exec({0xd9,6});
+            assert(released.exists);
+            exec({0xdb,6});
+            assert(!released.exists);
+            auto& mission=train();
+            exec({0xd9,6});
+            assert(!mission.exists);
+
+            point(2309.62f,-1643.63f,13.8385f);
+            vm.setGlobalFloat(44,2);
+            run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,28,0});
+            auto* a=pc_ped::scriptActor(vm.globalInt(28));
+            assert(a && !a->entrance);
+            auto enabled=[&]() { return pc_scm::entranceEnabled(vm.globalFloat(32),vm.globalFloat(36)); };
+            assert(enabled());
+            exec({0xe7,8,I,1});
+            assert(!enabled());
+            exec({0xe7,8,I,0});
+            exec({0x8e,9,T,'b','A','r','2',0,0,0,0,S,0,64,I,0});
+            assert(!enabled());
+            exec({0x8e,9,T,'B','A','R','2',0,0,0,0,S,0,64,I,1});
+            assert(enabled());
+            exec({0xfb,7,9,'B','A','R','2',0,0,0,0,I,0});
+            assert(!enabled());
+            exec({0xb4,9,G,32,0,G,36,0,G,44,0,S,0,64,I,1});
+            assert(enabled());
+            exec({0xe7,8,I,1});
+            run({0xad,8,G,28,0,G,32,0,G,36,0,G,44,0});
+            assert(a->entrance);
+            int targetArea=a->area;
+            assert(targetArea==11 && !world::area());
+            a->area=0; a->entrance=0;
+            run({0x31,6,I,0,G,28,0});
+            exec({0x64,8,G,32,0,G,36,0,G,44,0,I,0});
+            run({0xad,8,I,1,G,32,0,G,36,0,G,44,0});
+            assert(world::area()==targetArea && !a->area);
+            world::setArea(0);
+            exec({0x64,8,G,32,0,G,36,0,G,44,0,I,1});
+            run({0xad,8,I,1,G,32,0,G,36,0,G,44,0});
+            assert(a->area==targetArea && a->entrance && a->z==p.z);
+            exec({0x64,8,G,32,0,G,36,0,G,44,0,I,0});
+            point(501.981f,-67.7502f,997.835f);
+            run({0xad,8,I,1,G,32,0,G,36,0,G,44,0});
+            assert(!world::area() && !a->area && !a->entrance);
+            exec({0xe7,8,I,0});
+            run({0x9b,0,G,28,0});
+            assert(pc_scm::audioZone(823,3,1004)==24);
+            exec({0x17,9,9,'o','t','b',0,0,0,0,0,I,0});
+            assert(pc_scm::audioZone(823,3,1004)!=24);
+            exec({0x17,9,9,'O','T','B',0,0,0,0,0,I,1});
+            assert(pc_scm::audioZone(823,3,1004)==24);
+
+            point(p.x,p.y,p.z);
+            exec({0x94,9,G,32,0,G,36,0,G,40,0});
+            pc_ped::tick(false);
+            assert(pc_ped::wanderBlocked(p.x,p.y,p.z));
+            run({0x95,9});
+            run({6,6,G,32,0,G,36,0,G,32,0,G,36,0});
+            assert(vm.rules().pathRequest.contains(p.x,p.y));
+            run({7,6});
+            assert(!vm.rules().pathRequest.active);
+            assert(!pc_ped::wanderBlocked(p.x,p.y,p.z));
+            point(p.x+8,p.y+8,p.z);
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,12,0});
+            auto smashed=[&]() { return exec({0xf0,7,G,32,0,G,36,0,G,40,0,G,44,0,S,0xc8,4}); };
+            auto damaged=[&]() { return exec({0x16,7,G,32,0,G,36,0,G,40,0,G,44,0,S,0xc8,4,I,1,I,1}); };
+            assert(!smashed() && !damaged());
+            run({0x1f,7,G,12,0,I,0});
+            assert(smashed() && damaged());
+            run({8,1,G,12,0});
+
+            float origin[]={p.x,p.y,p.z+6};
+            point(p.x-3,p.y-3,p.z+3);
+            vm.setGlobalFloat(48,p.x+3); vm.setGlobalFloat(52,p.y+3); vm.setGlobalFloat(56,p.z+9);
+            auto projectile=[&]() { return exec({0xee,2,G,32,0,G,36,0,G,40,0,G,48,0,G,52,0,G,56,0}); };
+            assert(!projectile());
+            pc_heavy::fire(1,35,origin,0,0);
+            assert(projectile());
+            pc_heavy::clear();
+            assert(!projectile());
+
+            point(p.x,p.y,p.z+6);
+            run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,12,0});
+            assert(vm.globalInt(12)>0);
+            auto& c=cars[vm.globalInt(12)-1];
+            vm.setGlobalFloat(44,4);
+            vm.setGlobalFloat(48,p.x-4); vm.setGlobalFloat(52,p.y-4); vm.setGlobalFloat(56,p.z+2);
+            auto fires=[&]() {
+                exec({0xc3,6,G,32,0,G,36,0,G,40,0,G,44,0,G,0,0});
+                int n=out();
+                vm.setGlobalFloat(64,p.x+4); vm.setGlobalFloat(68,p.y+4); vm.setGlobalFloat(72,p.z+10);
+                exec({0x86,7,G,48,0,G,52,0,G,56,0,G,64,0,G,68,0,G,72,0,G,0,0});
+                assert(n==out());
+                return n;
+            };
+            assert(fires()==0);
+            c.health=100;
+            assert(fires()==1);
+            exec({0x25,3,G,12,0,G,24,0});
+            assert(fires()==1);
+            auto extinguish=[&]() { exec({0x80,9,G,32,0,G,36,0,G,40,0,G,44,0}); };
+            c.burnTicks=55;
+            extinguish();
+            assert(!fires() && c.health==250 && !c.burnTicks && run({0xd0,2,G,24,0}));
+            run({0xd1,2,G,24,0});
+            {
+                auto ignite=[&](int n) {
+                    vm.setGlobalInt(60,n);
+                    exec({0xcf,2,G,32,0,G,36,0,G,40,0,G,60,0,I,1,G,24,0});
+                    assert(run({0x73,9,G,24,0}));
+                };
+                exec({0x28,8,I,0});
+                ignite(3);
+                exec({0x28,8,I,3});
+                vm.update(1500);
+                assert(fires()==1);
+                extinguish();
+                run({0xd1,2,G,24,0});
+                // A failed spread probe must not leave a child in mid-air.
+                point(p.x,p.y,p.z+40);
+                ignite(1);
+                vm.update(30000);
+                for (const auto& child:vm.effects.slots)
+                    assert(child.kind!=scm::WorldEffects::Fire || !child.depth);
+                run({0xd1,2,G,24,0});
+                for (int n=0;n<12;n++) col::update(p.x,p.y,p.z);
+                col::Hit floor;
+                assert(col::groundAt(p.x,p.y,p.z+3,p.z-3,floor));
+                point(p.x,p.y,floor.z+.25f);
+                exec({0x5d,5,I,0,I,1});
+                const scm::FireRegion box{p.x,p.y,floor.z,5,0,0,true};
+                float firstX=0,firstY=0;
+                int firstTime=0;
+                bool variedTime=false,variedPosition=false;
+                auto countFires=[&]() { return vm.effects.count(box,world::area()); };
+                for (int attempt=0;attempt<4;++attempt) {
+                    ignite(1);
+                    int elapsed=0;
+                    while (countFires()==1 && elapsed<60000) {
+                        vm.update(20);
+                        elapsed+=20;
+                    }
+                    assert(countFires()==2);
+                    for (const auto& child:vm.effects.slots) {
+                        if (!child.playing || child.kind!=scm::WorldEffects::Fire || !child.depth) continue;
+                        assert(child.depth==1 && !child.spread && child.scriptedFire() && !child.handle);
+                        assert(child.remaining>=19980 && child.remaining<26000);
+                        assert(fabsf(child.x-p.x)<=3 && fabsf(child.y-p.y)<=3);
+                        col::Hit surface;
+                        assert(col::groundAt(child.x,child.y,floor.z+1.25f,floor.z-9.75f,surface));
+                        assert(fabsf(child.z-surface.z)<.01f);
+                        if (!attempt) { firstX=child.x; firstY=child.y; firstTime=elapsed; }
+                        variedTime|=elapsed!=firstTime;
+                        variedPosition|=child.x!=firstX && child.y!=firstY;
+                    }
+                    if (attempt<3) { run({0x1a,3}); assert(!countFires()); }
+                }
+                assert(variedPosition && variedTime);
+                // The parent can start multiple fires without consuming a generation.
+                for (int n=0;n<60 && countFires()<3;n++) vm.update(500);
+                assert(countFires()>=3);
+                run({0xd1,2,G,24,0});
+                int children=countFires();
+                exec({0x86,9});
+                run({0x1a,3});
+                assert(children>=2 && countFires()==children);
+                vm.update(26000);
+                assert(!countFires());
+
+                // Fill the last five slots explicitly after the spread reserve kicks in.
+                ignite(1);
+                int parent=vm.globalInt(24);
+                for (int n=0;n<9;n++) ignite(0);
+                for (int n=0;n<60 && countFires()==10;n++) vm.update(500);
+                assert(countFires()==11);
+                for (int n=0;n<10;n++) vm.update(1000);
+                assert(countFires()==11);
+                for (int n=0;n<5;n++) ignite(0);
+                vm.update(1000);
+                assert(countFires()==16 && vm.effects.find(parent,true)->playing);
+                assert(!vm.effects.start(p.x,p.y,p.z,world::area(),1,1));
+                run({0x1a,3});
+                assert(!countFires());
+
+                // A script parent can absorb nearby ordinary flames, never another
+                // script handle. Test the seven-second strength steps after release.
+                for (int n=0;n<10;n++) ignite(0);
+                exec({0x86,9});
+                ignite(1);
+                auto* survivor=vm.effects.find(vm.globalInt(24),true);
+                ignite(0);
+                for (int n=0;n<149 && survivor->size<3;n++) vm.update(20);
+                assert(survivor->size==3 && survivor->remaining>=6980);
+                assert(run({0x73,9,G,24,0}));
+                // Isolate the merged flame for an exact lifetime check.
+                for (auto& f:vm.effects.slots)
+                    if (f.kind==scm::WorldEffects::Fire && &f!=survivor) f={};
+                survivor->spread=0;
+                exec({0x86,9});
+                assert(!survivor->handle && survivor->remaining);
+                vm.update(survivor->remaining);
+                assert(survivor->size==2 && survivor->remaining==7000);
+                vm.update(13999);
+                assert(survivor->size==1 && survivor->remaining==1);
+                vm.update(1);
+                assert(!countFires());
+
+                // 0828 limits depth independently for every branch, including
+                // when a new limit is selected after the parent was created.
+                exec({0x28,8,I,2});
+                ignite(3);
+                exec({0x28,8,I,3});
+                for (int n=0;n<45;n++) vm.update(1000);
+                int grandchildren=0;
+                for (const auto& f:vm.effects.slots) if (f.scriptChild) {
+                    assert(f.generations==2 && f.depth<=2);
+                    if (f.depth==2) { assert(!f.spread); ++grandchildren; }
+                }
+                assert(grandchildren>0);
+                run({0x1a,3});
+                for (const auto& f:vm.effects.slots) assert(!f.scriptedFire());
+                point(p.x,p.y,p.z+6);
+
+                run({0x9a,0,I,4,S,255,0,G,32,0,G,36,0,G,40,0,G,28,0});
+                int actor=vm.globalInt(28);
+                auto* npc=pc_ped::scriptActor(actor);
+                assert(npc && npc->model==255);
+                int hp=npc->health;
+                assert(pc_ped::defencePercent(255)==150 && pc_ped::defencePercent(7)==110);
+                npc->armour=20;
+                exec({0x26,3,G,28,0,G,24,0});
+                npc->x+=10;
+                vm.update(499);
+                extinguish();
+                assert(npc->health==hp && npc->armour==2 && vm.effects.attached(actor)->x==npc->x);
+                vm.update(501);
+                assert(npc->health==hp-17 && !npc->armour);
+                npc->rules|=scm::EntityRules::Fire;
+                vm.update(500);
+                assert(npc->health==hp-17);
+                run({0x9b,0,G,28,0});
+                assert(run({0xd0,2,G,24,0}));
+                run({0xd1,2,G,24,0});
+
+                run({0x9a,0,I,4,I,7,G,32,0,G,36,0,G,40,0,G,28,0});
+                npc=pc_ped::scriptActor(vm.globalInt(28));
+                assert(npc && npc->model==7);
+                hp=npc->health;
+                exec({0x26,3,G,28,0,G,24,0});
+                vm.update(2000);
+                assert(npc->health==hp-55);
+                run({0x9b,0,G,28,0});
+                run({0xd1,2,G,24,0});
+
+                point(p.x,p.y,p.z);
+                const float initial=p.health,armour=p.armour;
+                p.armour=0;
+                ignite(0);
+                ignite(0);
+                pc_ped::scriptHit(1,10,false,18,0);
+                pc_ped::scriptHit(1,10,false,37,0);
+                vm.update(500);
+                assert(p.health==initial && !vm.effects.attached(1));
+                exec({0x5d,5,I,0,I,0});
+                vm.update(500);
+                assert(p.health==initial-4 && vm.effects.attached(1));
+                run({0x1a,3});
+                vm.update(3500);
+                assert(p.health==initial-33);
+                exec({0x5d,5,I,0,I,1});
+                vm.update(100);
+                assert(!vm.effects.attached(1) && p.health==initial-33);
+                exec({0x5d,5,I,0,I,0});
+                pc_ped::scriptHit(1,1,false,37,0);
+                pc_ped::scriptHit(1,1,false,18,0);
+                assert(p.health==initial-35);
+                p.health=initial;
+                p.armour=100;
+                ignite(0);
+                vm.update(1);
+                run({0x1a,3});
+                vm.update(6998);
+                assert(vm.effects.attached(1) && vm.effects.attached(1)->remaining==1);
+                vm.update(1);
+                assert(!vm.effects.attached(1) && p.armour==43 && p.health==initial);
+                exec({0x26,3,I,1,G,24,0});
+                exec({0x5d,5,I,0,I,1});
+                vm.update(1000);
+                assert(p.armour==43 && vm.effects.attached(1));
+                extinguish();
+                assert(!vm.effects.attached(1));
+                exec({0x5d,5,I,0,I,0});
+                run({0x1a,3});
+                p.armour=armour;
+                point(p.x+60,p.y,p.z+6);
+                run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,28,0});
+                int car=vm.globalInt(28);
+                assert(car>0);
+                exec({0x25,3,G,28,0,G,24,0});
+                auto& body=cars[car-1];
+                body.x+=3;
+                body.heading=1.1f;
+                vm.update(4999);
+                const auto& lamp=modelFor(body.type).lamps[0];
+                assert(lamp[1]>0);
+                float lx,ly,lz;
+                deckPoint(body,lamp,lx,ly,lz);
+                auto* flame=vm.effects.attached(-car);
+                assert(flame && fabsf(flame->x-lx)<.001f && fabsf(flame->y-ly)<.001f &&
+                       fabsf(flame->z-lz-.15f)<.001f);
+                run({0xf5,6,G,24,0,G,64,0,G,68,0,G,72,0});
+                assert(vm.globalFloat(64)==flame->x && vm.globalFloat(68)==flame->y && vm.globalFloat(72)==flame->z);
+                vm.update(1);
+                assert(body.health==1000 && vm.effects.attached(-car));
+                exec({0x86,9});
+                vm.update(1000);
+                assert(body.health==940);
+                vm.update(2500);
+                assert(body.health==820 && !vm.effects.attached(-car));
+                run({0xa6,0,G,28,0});
+                run({0x1a,3});
+                pc_heavy::clear();
+                vm.setGlobalFloat(44,2);
+                point(p.x,p.y,p.z+6);
+            }
+            c.health=1000;
+            auto clear=[&]() { exec({0x95,3,G,32,0,G,36,0,G,40,0,G,44,0,I,1}); };
+            clear();
+            assert(c.exists);
+            run({0xa6,0,G,12,0});
+            auto parked=[&]() {
+                int count=0;
+                for (auto& car:cars) if (car.exists && car.released && hypotf(car.x-p.x,car.y-p.y)<2) ++count;
+                return count;
+            };
+            assert(!parked());
+            for (int i=0;i<2;i++) exec({0xc5,3,G,32,0,G,36,0,G,40,0,I,0});
+            assert(parked()==1);
+            clear();
+            assert(!parked());
+            point(p.x,p.y,p.z);
+            assert(!exec({0x5a,8,S,0xec,1,G,32,0,G,36,0,G,40,0}));
+            assert(exec({0x5a,8,S,0x54,2,G,32,0,G,36,0,G,40,0}));
+            vm.setGlobalFloat(44,110);
+            clear();
+        }
+        {
+            using R=scm::ScriptRadar;
+            vm.setGlobalFloat(32,2309.62f);
+            vm.setGlobalFloat(36,-1643.63f);
+            vm.setGlobalFloat(40,13.8385f);
+            vm.setGlobalFloat(44,2.f);
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,12,0});
+            exec({0x88,1,G,12,0,G,16,0});
+            assert(vm.globalInt(16)>0);
+            const auto& m=radar.slots[vm.globalInt(16)-1];
+            assert(m.target==R::Object && m.handle==vm.globalInt(12));
+            run({0xbc,1,G,12,0,G,44,0,G,44,0,G,40,0});
+            updateScript(1);
+            assert(m.x==2 && m.y==2);
+            exec({0xdc,8,G,16,0,G,32,0,G,36,0,G,44,0});
+            float x,y;
+            assert(m.entry>=0 && pc_scm::markerPosition(m,x,y));
+            assert(fabsf(x-2309.62f)<.01f && fabsf(y+1643.63f)<.01f);
+            exec({0xdc,8,G,16,0,I,0,I,0,G,44,0});
+            assert(m.entry==-1 && pc_scm::markerPosition(m,x,y) && x==2 && y==2);
+            run({8,1,G,12,0});
+            assert(m.target==R::Free);
+            exec({0x88,1,I,0,G,16,0});
+            assert(!vm.globalInt(16));
+
+            run({0xb1,6,G,32,0,G,36,0,G,40,0,I,0,I,0,I,0,G,44,0,G,44,0,G,12,0});
+            exec({0xc4,6,G,12,0,G,16,0});
+            assert(vm.globalInt(16)>0);
+            const auto& light=radar.slots[vm.globalInt(16)-1];
+            assert(light.target==R::Searchlight && light.x==vm.globalFloat(32));
+            run({0xb2,6,G,12,0});
+            vm.update(16);
+            assert(light.target==R::Free);
+
+            const auto& h=vm.missionHud();
+            exec({0x4c,5,T,'A','M','B','U','L','A','E',0});
+            assert(pc_scm::messageText("ALEVEL"));
+            exec({0xba,0,T,'G','A','N',0,0,0,0,0,I,100,I,1});
+            assert(h.big.active() && h.big.style==1);
+            exec({0xbb,0,T,'G','A','N',0,0,0,0,0,I,100,I,1});
+            exec({0xbb,0,T,'S','T','A','R',0,0,0,0,I,100,I,1});
+            assert(!strcmp(h.small.key,"GAN"));
+            exec({0xd5,3,T,'G','A','N',0,0,0,0,0});
+            assert(!strcmp(h.small.key,"STAR") && h.big.active());
+            exec({0xbc,0,T,'G','A','N',0,0,0,0,0,I,100,I,1});
+            assert(!strcmp(h.small.key,"GAN"));
+            exec({0xeb,3});
+            assert(!h.small.active() && h.big.active());
+            exec({0xd6,3,T,'G','A','N',0,0,0,0,0});
+            assert(!h.big.active());
+            exec({0xe3,1,T,'A','L','E','V','E','L',0,0,I,42,I,100,I,2});
+            assert(h.big.count==1 && h.big.numbers[0]==42);
+            exec({0x0e,10,I,1});
+            assert(h.big.active());
+            exec({0x0e,10,I,2});
+            assert(!h.big.active());
+            exec({0xe5,1,T,'A','L','E','V','E','L',0,0,I,23,I,100,I,1});
+            assert(h.small.count==1 && h.small.numbers[0]==23);
+            exec({0xbe,0},{0xba,0,T,'G','A','N',0,0,0,0,0,I,100,I,3});
+            assert(!h.small.active() && !h.big.active());
+            assert(exec({0x2a,10,T,'g','a','n',0,0,0,0,0},{0xe5,3,T,'G','A','N',0,0,0,0,0}));
+            assert(!exec({0x2a,10,T,'G','A','N',0,0,0,0,0},{0xe6,3}));
+            exec({0x4c,5,T,0,0,0,0,0,0,0,0});
+            assert(!pc_scm::messageText("ALEVEL"));
+
+            vm.setGlobalFloat(40,64);
+            auto& q=pc_scm::scriptSprites();
+            unsigned textures[scm::SpriteCommands::Slots+1]{};
+            auto upload=[&] { preview::scriptTextures(view.world,q,textures); };
+            exec({0x8f,3,I,1,T,'c','h','i','t',0,0,0,0},
+                 {0x90,3,T,'L','D','_','B','E','A','T',0});
+            assert(q.dirty && !q.count && q.bindings[0].preload);
+            upload();
+            const unsigned original=textures[1];
+            assert(glIsTexture(original) && !q.dirty);
+            exec({0x8f,3,I,65,T,'C','H','I','T',0,0,0,0});
+            upload();
+            assert(textures[65]==original);
+            exec({0x8d,3,I,1,G,32,0,G,36,0,G,40,0,G,40,0,I,50,I,100,I,80,I,40});
+            assert(q.count==1 && q.draws[0].slot==1 && q.draws[0].width==64 && q.draws[0].colour.a==40);
+            assert(!strcmp(q.bindings[0].dictionary,"ld_beat") && !strcmp(q.bindings[0].name,"CHIT"));
+            exec({0x8f,3,I,1,T,'U','P',0,0,0,0,0,0});
+            exec({0x8f,3,I,2,T,'M','I','S','S','I','N','G',0});
+            upload();
+            const unsigned other=textures[1];
+            assert(q.dirty && other!=original && glIsTexture(other) && textures[65]==original);
+            upload();
+            assert(!q.dirty && !textures[2]);
+            exec({0x91,3});
+            assert(!q.count && !q.bindings[0].name[0] && !q.current[0]);
+            upload();
+            assert(!textures[1] && !textures[65] && !glIsTexture(original) && !glIsTexture(other));
+        }
+        {
+            auto request=[&] { exec({0xed,4,T,'D','A','N','C','I','N','G',0}); };
+            auto loaded=[&] { return exec({0xee,4,T,'d','a','n','c','i','n','g',0}); };
+            auto remove=[&] { exec({0xef,4,T,'D','a','n','c','i','n','g',0}); };
+            assert(!loaded());
+            request();
+            assert(!loaded() && animstore::scriptBlockPending("dancing"));
+            remove();
+            assert(!loaded() && !animstore::scriptBlockPending("dancing"));
+            request();
+            request();
+            for (int i=0;i<16 && !loaded();i++) updateScript(16);
+            assert(loaded());
+            auto* clip=animstore::acquire(animstore::scriptBlock("dancing"),"bd_clap");
+            assert(clip);
+            remove();
+            assert(!loaded());
+            animstore::release(clip);
+            exec({0xed,4,T,'M','I','S','S','I','N','G',0});
+            for (int i=0;i<16 && animstore::scriptBlockPending("missing");i++) updateScript(16);
+            assert(!animstore::scriptBlockPending("missing"));
+            assert(!exec({0xee,4,T,'M','I','S','S','I','N','G',0}));
+        }
+        {
+            using pc_audio::scriptVoice;
+            assert(audio::enabled() && aebank::available());
+            auto drain=[&] {
+                while (!aebank::idle()) aebank::service(2000);
+                vm.update(16);
+            };
+            exec({0xcf,3,I,1,S,0xd1,7}); // SCRIPT 2001
+            drain();
+            assert(exec({0xd0,3,I,1}) && !exec({0xd2,3,I,1}));
+            exec({0xd1,3,I,1});
+            assert(scriptVoice(1) && !scriptVoice(1)->loop && scriptVoice(1)->p.bank==147);
+            vm.setGlobalFloat(32,p.x+1); vm.setGlobalFloat(36,p.y); vm.setGlobalFloat(40,p.z);
+            exec({0xd7,3,I,1,G,32,0,G,36,0,G,40,0});
+            assert(scriptVoice(1)->p.x==p.x+1 && !(scriptVoice(1)->p.flags&aesound::SOUND_FRONT_END));
+            exec({0x49,9,I,1,I,1});
+            assert(scriptVoice(1)->p.x==p.x);
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,12,0});
+            exec({0x7c,9,I,1,G,12,0});
+            assert(scriptVoice(1)->p.x==vm.globalFloat(32));
+            vm.setGlobalFloat(32,p.x+3);
+            run({0xbc,1,G,12,0,G,32,0,G,36,0,G,40,0});
+            vm.update(16);
+            assert(scriptVoice(1)->p.x==p.x+3);
+            run({8,1,G,12,0});
+            vm.setGlobalFloat(32,p.x+7);
+            run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,16,0});
+            exec({0x16,10,I,1,G,16,0});
+            run({0xaa,0,G,16,0,G,48,0,G,52,0,G,56,0});
+            assert(vm.globalInt(16)>0 && scriptVoice(1)->p.x==vm.globalFloat(48));
+            run({0xa6,0,G,16,0});
+            exec({0x0d,4,I,1});
+            assert(!scriptVoice(1) && exec({0xd2,3,I,1}));
+            exec({0xcf,3,I,2,S,0x1f,7}); // Whole bank 1823
+            drain();
+            assert(exec({0xd0,3,I,2}) && aebank::bankReady(345));
+            exec({0x0d,4,I,2});
+            assert(!exec({0xd0,3,I,5}) && exec({0xd2,3,I,5}));
+
+            vm.setGlobalFloat(32,p.x+1);
+            run({0x9a,0,I,8,I,255,G,32,0,G,36,0,G,40,0,G,28,0});
+            const auto& chat=vm.conversation();
+            exec({0x17,7,G,28,0});
+            assert(chat.building && chat.actor==vm.globalInt(28) && chat.actor>0);
+            run({0x18,10,T,'G','A','N',0,0,0,0,0,T,'Y','E','S',0,0,0,0,0,T,'N','O',0,0,0,0,0,0,
+                 S,0xd1,7,S,0xd1,7,S,0xd1,7,0x19,7});
+            vm.update(16);
+            assert(chat.choosing() && chat.captions && scriptVoice(0));
+            assert(run({0x1a,7,G,28,0,T,'G','A','N',0,0,0,0,0}));
+            exec({0x9c,8,G,28,0,I,0});
+            assert(!chat.enabled && !scriptVoice(0));
+            exec({0x9c,8,G,28,0,I,1});
+            vm.update(16);
+            assert(chat.choosing() && scriptVoice(0));
+            pc_sample_pad(SA_INPUT_RIGHT,0,0,0,0,0);
+            vm.update(16);
+            pc_sample_pad(0,0,0,0,0,0);
+            assert(chat.stage==scm::Conversation::Reply && !strcmp(chat.key(),"NO"));
+            exec({0xed,8,I,1});
+            assert(chat.actor==vm.globalInt(28));
+            exec({0xed,8,G,28,0});
+            assert(!chat.actor && !scriptVoice(0));
+            run({0x17,7,G,28,0,0x18,10,T,'G','A','N',0,0,0,0,0,T,'Y','E','S',0,0,0,0,0,T,'N','O',0,0,0,0,0,0,
+                 S,0xd1,7,S,0xd1,7,S,0xd1,7,0x47,10});
+            vm.update(16);
+            assert(chat.choosing() && !chat.captions && scriptVoice(0));
+            run({0xed,8,G,28,0});
+            run({0x9b,0,G,28,0});
+
+            // Cache turnover must preserve a sample held by another slot.
+            exec({0xcf,3,I,3,S,0xd1,7});
+            drain();
+            const int resident=aebank::find(147,1,false);
+            const unsigned evictions=aebank::stats().evictions;
+            for (int id=2;id<74;id++) {
+                aebank::missionSample(147,id);
+                drain();
+            }
+            assert(aebank::stats().evictions>evictions && aebank::sample(resident));
+            exec({0xd1,3,I,3});
+            assert(scriptVoice(3) && scriptVoice(3)->entry==resident);
+            exec({0x0d,4,I,3});
+
+            exec({0x94,3,I,2});
+            pc_audio::update(view,0);
+            const bool checkMusic=getenv("PC_TEST_MISSION_STREAMS");
+            if (checkMusic) assert(pc_audio::missionTrack()==2);
+            run({0x52,9,I,0,0x53,9,G,0,0});
+            assert(out()==2);
+            run({0x54,9});
+            exec({0x91,9,I,1});
+            assert(pc_audio::beatPaused());
+            pc_audio::update(view,0);
+            if (checkMusic) {
+                assert(pc_audio::missionTrack()==180 && pc_audio::beatStatus()==3);
+                int ms,type,index;
+                pc_audio::beatProximity(0,ms,type,index);
+                assert(index==0 && ms>=0);
+                // Consume real converted streams faster than wall time.
+                for (int track:{1,2,180}) {
+                    pc_audio::MissionStream pcm;
+                    pcm.command(track,track==180 ? "game:/audio/streams/beats.dsst" : "game:/audio/streams/aa.dsst");
+                    pcm.service();
+                    assert(pcm.track()==track);
+                    pcm.pause(true);
+                    float silent[256]{};
+                    pcm.mix(silent,128);
+                    for (float v:silent) assert(!v);
+                    assert(!pcm.elapsedMs());
+                    pcm.pause(false);
+                    float peak=0;
+                    for (int n=0;n<15000 && !pcm.finished();n++) {
+                        pcm.service();
+                        float samples[4096]{};
+                        pcm.mix(samples,2048);
+                        for (float v:samples) peak=fmaxf(peak,fabsf(v));
+                    }
+                    assert(pcm.finished() && pcm.elapsedMs()>100 && peak>.001f && peak<=1);
+                    fprintf(stderr,"SCM stream %d ended at %u ms, peak %.4f\n",track,pcm.elapsedMs(),peak);
+                    pcm.close();
+                }
+            }
+            exec({0x91,9,I,0});
+            assert(!pc_audio::beatPaused());
+            exec({0x55,9});
+            assert(!pc_audio::beatStatus() && pc_audio::missionTrack()!=180);
+        }
+        auto matchesModel=[&](int op,int model) {
+            return exec({uint8_t(op),uint8_t(op>>8),S,uint8_t(model),uint8_t(model>>8)});
+        };
+        for (int id:{0,7,411,1224}) assert(matchesModel(0x0488,id));
+        assert(!matchesModel(0x0488,-1));
+        assert(matchesModel(0x081e,430) && !matchesModel(0x081e,411));
+        assert(matchesModel(0x081f,520) && !matchesModel(0x081f,425));
+        assert(matchesModel(0x0820,425) && !matchesModel(0x0820,520));
+        assert(matchesModel(0x0a01,411) && !matchesModel(0x0a01,481));
+        exec({0x3c,2,I,1,T,'S','W','E','E','T',0,0,0});
+        assert(!exec({0x3d,2,I,1}));
+        for (int i=0;i<16 && !pc_ped::specialLoaded(1);i++) pc_ped::streamScripts(view.world);
+        assert(exec({0x3d,2,I,1}));
+        vm.setGlobalFloat(32,2495.f); vm.setGlobalFloat(36,-1664.f); vm.setGlobalFloat(40,13.34f);
+        run({0x9a,0,I,4,S,34,1,G,32,0,G,36,0,G,40,0,G,28,0});
+        int specialActor=vm.globalInt(28);
+        assert(pc_ped::lookup(specialActor));
+        int oldSkin=pc_ped::cachedSkin(290);
+        exec({0x3c,2,I,1,T,'R','Y','D','E','R',0,0,0});
+        assert(!exec({0x3d,2,I,1}));
+        for (int i=0;i<16 && !pc_ped::specialLoaded(1);i++) pc_ped::streamScripts(view.world);
+        assert(exec({0x3d,2,I,1}) && oldSkin!=pc_ped::cachedSkin(290));
+        assert(pc_ped::lookup(specialActor));
+        run({0x9b,0,G,28,0});
+        exec({0x96,2,I,1});
+        assert(!exec({0x3d,2,I,1}));
+        vm.setGlobalFloat(32,2309.62f); vm.setGlobalFloat(36,-1643.63f);
+        vm.setGlobalFloat(40,13.83f); vm.setGlobalFloat(44,90.f);
+        auto loads=col::stats().loads;
+        exec({0xe4,4,G,32,0,G,36,0});
+        updateScript(16);
+        assert(col::stats().loads>loads);
+        auto loadDestination=[&](int op,bool cancel) {
+            uint8_t bytes[]={uint8_t(op),uint8_t(op>>8),G,32,0,G,36,0,G,40,0,G,44,0,0x4e,0};
+            if (op==0x03cb) { bytes[11]=0x4e; bytes[12]=0; }
+            memcpy(code+160,bytes,sizeof bytes);
+            auto before=vm.stats().stubbedOpcodes;
+            int t=vm.startThread(160,0,"KSCENE");
+            vm.update(0);
+            assert(t>=0 && vm.thread(t)->active && vm.thread(t)->sceneTicket);
+            float x,y;
+            assert(pc_scene_scan(&x,&y) && x==vm.globalFloat(32) && y==vm.globalFloat(36));
+            if (cancel) {
+                vm.terminateByName("KSCENE");
+                assert(!pc_scene_scan(&x,&y));
+                return;
+            }
+            pc_world_draw(&view,640,360);
+            int ids[PC_SCENE_MODELS];
+            assert(pc_scene_models(ids)>0);
+            for (int i=0;i<40 && vm.thread(t)->active;i++) {
+                updateScript(16);
+                pc_world_draw(&view,640,360);
+            }
+            assert(!vm.thread(t)->active && !vm.thread(t)->faulted && before==vm.stats().stubbedOpcodes);
+            printf("HOST %04X\n",op);
+        };
+        loadDestination(0x03cb,true);
+        loadDestination(0x03cb,false);
+        loadDestination(0x0a0b,false);
+        {
+            pc_scm::cutsceneInput(false);
+            pc_scm::cutsceneInput(true);
+            assert(run({0xd0,8}));
+            pc_scm::cutsceneInput(true);
+            assert(!run({0xd0,8}));
+            pc_scm::cutsceneInput(false);
+            const auto originalYaw=view.yaw,originalPitch=view.pitch;
+            exec({0x73,3});
+            assert(cosf(view.yaw+p.heading)>.999f);
+            exec({0xc8,3});
+            assert(cosf(view.yaw+p.heading)<-.999f);
+            view.yaw=originalYaw;
+            view.pitch=originalPitch;
+            pc_walk_camera(&view,0,0,0);
+            auto requestShot=[&]() {
+                exec({0xe4,2,T,'P','R','O','L','O','G','1',0});
+                assert(!exec({0xb9,6}) && !exec({0x6a,5}));
+                for (int i=0;i<20 && !run({0xb9,6});i++) updateScript(16);
+                assert(exec({0xb9,6}));
+            };
+            requestShot();
+            run({0xd1,8,G,32,0,G,36,0,G,40,0});
+            assert(fabsf(vm.globalFloat(32)+1833.64f)<.001f);
+            exec({0xe7,2});
+            assert(!exec({0xe7,9,I,0}));
+            assert(!exec({0xe9,2}) && !pc_scm::controlEnabled());
+            scm::CameraView shot{};
+            assert(pc_scm::cameraView(shot) && fabsf(shot.eye[0]+1832.268f)<.01f);
+            assert(fabsf(shot.fov-51.774f)<.001f && fabsf(shot.eye[2]-1060.518f)<.01f);
+            updateScript(400);
+            exec({0xe8,2,G,0,0});
+            assert(out()==400 && !exec({0x6a,5}));
+            pc_actions controls{};
+            pc_play_move(&view,&controls,SA_INPUT_JUMP,0,0,.016f);
+            assert(exec({0xe9,2}) && exec({0x6a,5}));
+            exec({0xea,2});
+            assert(!exec({0xb9,6}) && !exec({0x6a,5}));
+            pc_scm::cutsceneInput(false);
+            requestShot();
+            exec({0xe7,2});
+            updateScript(22332);
+            assert(!exec({0xe9,2}));
+            updateScript(16);
+            exec({0xe8,2,G,0,0});
+            assert(out()==22333 && exec({0xe9,2}) && !exec({0x6a,5}));
+            exec({0xea,2});
+            exec({0xe4,2,T,'M','I','S','S','I','N','G',0});
+            exec({0xe7,2});
+            for (int i=0;i<8;i++) updateScript(16);
+            assert(exec({0xb9,6}) && exec({0xe9,2}) && !exec({0x6a,5}));
+            exec({0xea,2});
+        }
+        {
+            run({0xb4,1,I,0,I,0});
+            assert(!exec({0xe7,9,I,0}));
+            run({0xb4,1,I,0,I,1});
+            assert(exec({0xe7,9,I,0}));
+            assert(exec({0x4c,10})==bool(pc_mouse_inverted()));
+            assert(exec({0,5,I,0,I,0,T,'V','e','s','t',0,0,0,0}));
+            run({0x93,7});
+            run({0x7b,8,I,0,T,'b','l','u','e',0,0,0,0,T,'s','h','i','r','t',0,0,0,I,0});
+            assert(exec({0,5,I,0,I,0,T,'S','H','I','R','T',0,0,0}));
+            assert(!exec({0,5,I,0,I,0,T,'b','l','u','e',0,0,0,0}));
+            run({0x94,7});
+            assert(exec({0,5,I,0,I,0,T,'v','e','s','t',0,0,0,0}));
+            // The earlier vehicle fixtures park cars across both sight lines.
+            bool disabled[pc_car::Capacity];
+            for (int i=0;i<pc_car::Capacity;i++) {
+                disabled[i]=cars[i].noCollision;
+                cars[i].noCollision=true;
+            }
+            auto saved=*pc_weapons::inventory(1);
+            run({0xb2,1,I,1,I,22,I,60,0xb9,1,I,1,I,22});
+            pc_actions aim{};
+            aim.aim=aim.free_aim=1;
+            float yaw=0,pitch=0,eye[3];
+            pc_weapons::beginFrame(aim,1.f/60);
+            for (int n=0;n<30;n++) pc_weapons::tick(aim,yaw,pitch);
+            pc_weapons::aimEye(yaw,pitch,eye);
+            vm.setGlobalFloat(32,eye[0]);
+            vm.setGlobalFloat(36,eye[1]+7);
+            vm.setGlobalFloat(40,eye[2]);
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,28,0});
+            run({0x5d,3,G,28,0,I,1});
+            for (int n=0;n<10;n++) col::update(p.x,p.y,p.z);
+            assert(exec({0x58,4,I,0,G,28,0}));
+            vm.setGlobalFloat(36,eye[1]+4);
+            run({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,40,0,G,16,0});
+            for (int n=0;n<10;n++) col::update(p.x,p.y,p.z);
+            assert(!exec({0x58,4,I,0,G,28,0}));
+            run({8,1,G,16,0});
+            col::update(p.x,p.y,p.z);
+            assert(exec({0x58,4,I,0,G,28,0}));
+            run({0x5d,3,G,28,0,I,0});
+            assert(!exec({0x58,4,I,0,G,28,0}));
+            run({8,1,G,28,0});
+            col::update(p.x,p.y,p.z);
+            exec({0x3b,10,I,0});
+            pitch=1.f;
+            aim.attack=1;
+            pc_weapons::beginFrame(aim,1.f/60);
+            for (int n=0;n<30;n++) pc_weapons::tick(aim,yaw,pitch);
+            assert(vm.rules().lastBuilding>=0);
+            int building=view.world.models[vm.rules().lastBuilding].id;
+            exec({0x3b,10,I,1});
+            assert(exec({0x3a,10,I,0,S,uint8_t(building),uint8_t(building>>8)}));
+            assert(!exec({0x3a,10,I,1,S,uint8_t(building),uint8_t(building>>8)}));
+            exec({0x3b,10,I,0});
+            assert(vm.rules().lastBuilding==-1);
+            assert(!exec({0x3a,10,I,0,S,uint8_t(building),uint8_t(building>>8)}));
+            for (int i=0;i<pc_car::Capacity;i++) cars[i].noCollision=disabled[i];
+            *pc_weapons::inventory(1)=saved;
+            pc_weapons::tick({},yaw,pitch);
+        }
+        {
+            // A full script sphere pool must not claim a racing checkpoint slot.
+            vm.setGlobalFloat(32,p.x);
+            vm.setGlobalFloat(36,p.y);
+            vm.setGlobalFloat(40,p.z);
+            vm.setGlobalFloat(44,2.f);
+            auto add=[&] {
+                exec({0xbc,3,G,32,0,G,36,0,G,40,0,G,44,0,G,0,0});
+                return out();
+            };
+            auto remove=[&](int h) {
+                vm.setGlobalInt(4,h);
+                exec({0xbd,3,G,4,0});
+            };
+            int ids[16];
+            for (int& h:ids) { h=add(); assert(h>0); }
+            assert(!add());
+            run({0xd5,6,I,1,G,32,0,G,36,0,G,40,0,G,32,0,G,36,0,G,40,0,G,44,0,G,8,0});
+            assert(vm.globalInt(8)>0);
+            remove(vm.globalInt(8));
+            assert(!add());
+            run({0xd6,6,G,8,0});
+            const int stale=ids[5];
+            remove(stale);
+            ids[5]=add();
+            assert(ids[5]>0 && ids[5]!=stale);
+            remove(stale);
+            assert(!add());
+            for (int h:ids) remove(h);
+            vm.setGlobalFloat(44,-1.f);
+            assert(!add());
+        }
+        {
+            constexpr uint8_t label=scm::PARAM_GLOBAL_SHORT_STR;
+            run({0x5e,7,T,'F','D','p','i','z','a',0,0,0x60,7,I,0,G,4,0});
+            exec({0x61,7,G,4,0,G,0,0});
+            assert(out()==2);
+            exec({0x8c,7,G,4,0,label,8,0});
+            const int32_t name[]={vm.globalInt(8),vm.globalInt(12)};
+            assert(!memcmp(name,"PIZLOW",7));
+            run({0xc8,8,G,4,0,I,37});
+            exec({0x61,7,G,4,0,G,0,0});
+            assert(out()==37);
+            run({0xc9,8,G,4,0,0x7c,8});
+            exec({0x8c,7,G,4,0,label,8,0});
+            assert(!vm.globalInt(8) && !vm.globalInt(12));
+            run({0x5d,7,T,'c','l','o','t','h','e','s',0});
+            vm.setGlobalInt(4,scm::Clothes::key("tshirtilovels"));
+            exec({0x83,7,G,4,0,I,0,G,0,0});
+            assert(uint32_t(out())==scm::Clothes::key("tshirt"));
+            exec({0x83,7,G,4,0,I,1,G,0,0});
+            assert(!out());
+            run({0x5d,7,T,0,0,0,0,0,0,0,0});
+        }
+        {
+            // Keep the children asleep while the parent test replaces its own bytecode.
+            const uint8_t child[]={0xa4,3,T,'P','o','r','t',0,0,0,0,1,0,S,0,64,0x4e,0};
+            memcpy(code+384,child,sizeof child);
+            vm.setGlobalInt(8,12345);
+            exec({0x4f,0,S,128,1,I,42,G,8,0,0});
+            exec({0xd7,0,S,128,1});
+            int children=0;
+            for (int i=0;i<scm::MAX_THREADS;i++) {
+                const auto& thread=*vm.thread(i);
+                if (!thread.active || strcmp(thread.name,"port")) continue;
+                assert(!thread.isMission && !thread.faulted);
+                assert(thread.locals[0].i==(children ? 0 : 42));
+                assert(thread.locals[1].i==(children ? 0 : 12345));
+                children++;
+            }
+            assert(children==2);
+            exec({0x59,4,T,'P','O','R','T',0,0,0,0});
+            for (int i=0;i<scm::MAX_THREADS;i++)
+                assert(!vm.thread(i)->active || strcmp(vm.thread(i)->name,"port"));
+        }
+        {
+            auto total=[&] {
+                exec({0x06,8,I,0,G,0,0});
+                return out();
+            };
+            auto count=[&](int modelId) {
+                vm.setGlobalInt(4,modelId);
+                exec({0x98,2,I,0,G,4,0,G,0,0});
+                return out();
+            };
+            exec({0x97,2,I,0});
+            assert(!total());
+            vm.setGlobalFloat(32,p.x+60);
+            vm.setGlobalFloat(36,p.y);
+            vm.setGlobalFloat(40,p.z);
+            auto spawnVictim=[&] {
+                run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,28,0});
+                int h=vm.globalInt(28);
+                auto* victim=pc_ped::scriptActor(h);
+                assert(victim && victim->health>0);
+                return h;
+            };
+            auto status=[&]{run({0xfa,1,G,0,0});return out();};
+            run({0xf9,1,9,0,0,0,0,0,0,0,0,I,22,I,255,I,1,I,255,I,255,I,255,I,255,I,0});
+            assert(status()==1);
+            const int victim=spawnVictim();
+            const int skin=pc_ped::scriptActor(victim)->model;
+            pc_ped::scriptHit(victim,1,false,22);
+            assert(!total());
+            pc_ped::scriptHit(victim,500,false,22);
+            pc_ped::scriptHit(victim,500,false,22);
+            assert(count(skin)==1 && total()==1 && status()==2);
+            run({0x9b,0,G,28,0});
+            const int rival=spawnVictim();
+            run({0x9a,0,I,4,I,255,G,32,0,G,36,0,G,40,0,G,16,0});
+            const int bystander=vm.globalInt(16);
+            assert(bystander && bystander!=rival);
+            pc_ped::scriptHit(bystander,500,false,22,rival);
+            assert(!pc_ped::scriptActor(bystander)->health && total()==1);
+            run({0x51,8,G,28,0,S,244,1,I,0});
+            assert(!pc_ped::scriptActor(rival)->health && total()==1);
+            run({0x9b,0,G,28,0,0x9b,0,G,16,0});
+            // CDarkel shares the same 800 model counters for cars and peds.
+            run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,12,0});
+            const int id=vm.globalInt(12);
+            assert(id>0);
+            auto& wreck=cars[id-1];
+            run({0xf9,1,9,0,0,0,0,0,0,0,0,I,255,I,255,I,2,I,254,I,255,I,255,I,255,I,0});
+            wreck.playerDamage=true;
+            pc_car::explode(wreck);
+            pc_car::explode(wreck);
+            assert(status()==1 && vm.frenzy.remaining==1);
+            vm.finishFrenzy(scm::Vm::Frenzy::Failed);
+            assert(total()==2 && count(492)==1 && count(skin)==1);
+            run({0xa6,0,G,12,0});
+            exec({0x97,2,I,1});
+            assert(total()==2 && !count(-1) && !count(800));
+            exec({0x97,2,I,0});
+            assert(!total() && !count(492) && !count(skin));
+        }
         assert(vm.openScriptImg("game/data/script/script.img"));
         for (uint8_t cmd:{15,16}) {
             exec({0xa9,8,I,0});
             assert(vm.isStreamedScriptLoaded(0));
             exec({cmd,9,I,0});
             assert(!vm.isStreamedScriptLoaded(0));
+        }
+        exec({0x13,9,I,2,I,37,0});
+        bool started=false;
+        for (int i=0;i<scm::MAX_THREADS;i++) {
+            const auto* th=vm.thread(i);
+            if (!th->active || th->streamSlot<0) continue;
+            assert(th->locals[0].i==37);
+            started=true;
+            vm.terminateByName(th->name);
+        }
+        assert(started);
+        vm.unloadStreamedScript(2);
+        exec({0x13,9,S,255,127,I,37,0,4,0,G,0,0,I,42});
+        assert(vm.globalInt(0)==42);
+        // Minimal SA header with one mission at 256. A WAIT keeps the child
+        // observable before it finishes and restores mission-scoped settings.
+        memset(code,0,sizeof code);
+        auto segment=[&](int off,int next,int type) {
+            code[off]=2; code[off+2]=1; code[off+3]=uint8_t(next);
+            code[off+7]=uint8_t(type);
+        };
+        segment(0,128,'s'); segment(128,140,0); segment(140,168,1);
+        code[149]=1; code[152]=32; code[156]=1; code[160]=16; code[165]=1;
+        segment(168,184,2); segment(184,196,3); segment(196,212,4);
+        const uint8_t mission[]={1,0,I,5,4,0,G,64,0,I,42,0xd8,0,0x4e,0};
+        memcpy(code+256,mission,sizeof mission);
+        assert(vm.openBuffer(code,sizeof code,0,true));
+        exec({0xe7,8,I,1});
+        assert(!pc_scm::entranceEnabled(2309.62f,-1643.63f));
+        exec({0x17,4,I,0});
+        vm.update(0);
+        assert(!vm.globalInt(64));
+        vm.update(6);
+        assert(vm.globalInt(64)==42 && pc_scm::entranceEnabled(2309.62f,-1643.63f));
+        exec({0xe7,8,I,1});
+        exec({0xd8,0});
+        assert(pc_scm::entranceEnabled(2309.62f,-1643.63f));
+        assert(vm.openBuffer(code,sizeof code,128));
+        {
+            mp_open(nullptr);
+            assert(mp_visible());
+            mp_close();
+            assert(run({0xfa,9}) && !run({0xfa,9}));
+            run({0xb7,3,I,0});
+            assert(!pc_process_world());
+            pc_actions move{};
+            move.world_x=1;
+            float x=p.x;
+            pc_play_move(&view,&move,SA_INPUT_RIGHT,0,0,.05f);
+            assert(p.x==x);
+            run({0xb7,3,I,1});
+            assert(pc_process_world());
+            run({0x34,4});
+            assert(!run({0x36,4}));
+            run({0x35,4});
+            assert(run({0x36,4}));
+            assert(run({0xb1,8,I,1,0x9d,9}));
+            assert(!run({0xb1,8,I,0,0x9d,9}));
+            run({0x4b,6,9,'S','M','O','K','E',0,0,0,I,0,I,0,I,0,I,0,G,0,0,0x4c,6,G,0,0});
+            int old=out();
+            assert(old && vm.effects.find(old,false)->playing);
+            run({0x76,9,G,0,0});
+            assert(!vm.effects.find(old,false));
+            vm.setGlobalFloat(32,2495); vm.setGlobalFloat(36,-1659.5f); vm.setGlobalFloat(40,13.13f);
+            run({0xa5,0,S,0xec,1,G,32,0,G,36,0,G,40,0,G,12,0,0x6a,3,I,1,G,12,0});
+            assert(current().occupied);
+            run({0xad,9,I,3,0x39,10,G,0,0});
+            assert(out()==3);
+            vm.setGlobalFloat(44,15);
+            run({0xef,9,S,0xec,1,G,44,0,G,44,0,G,44,0});
+            orbitCamera(view);
+            assert(fabsf(view.pitch-.2618f)<.001f);
+            run({0xf0,9});
+            assert(!vm.rules().presentation.tweak.model);
+            vm.setGlobalFloat(32,2455);
+            run({0x35,10,G,32,0,G,36,0,G,40,0,I,0,G,12,0});
+            pc_sample_pad(SA_INPUT_AIM|SA_INPUT_RIGHT,0,0,0,0,0);
+            vm.update(16);
+            pc_sample_pad(0,0,0,0,0,0);
+            assert(vm.tripBusy());
+            for (int i=0;i<600 && vm.tripBusy();++i) updateScript(17);
+            assert(run({0x36,10}) && !run({0x36,10}));
+            assert(current().x==2455 && current().speed==0);
         }
         puts("PC host review OK");
         return;
@@ -1287,6 +3083,26 @@ static void rulesTest() {
         capture("scm-fade",true);
         assert(pixel(1,1)==0x325171 && pixel(620,460)==0x325171);
         run({0x6a,1,I,0,I,1});
+        vm.setGlobalFloat(32,160); vm.setGlobalFloat(36,240); vm.setGlobalFloat(40,80);
+        run({0x90,3,T,'L','D','_','B','E','A','T',0,0x8f,3,I,1,T,'C','H','I','T',0,0,0,0,
+             0x8d,3,I,1,G,32,0,G,36,0,G,40,0,G,40,0,S,255,0,I,0,I,0,S,255,0,
+             0xba,0,T,'G','A','N',0,0,0,0,0,I,100,I,2,
+             0xbc,0,T,'G','A','N',0,0,0,0,0,I,100,I,1});
+        capture("scm-prints",true);
+        assert(!pc_scm::scriptSprites().draws[0].pending);
+        int glyphs=0;
+        for (int y=410;y<444;y+=2) for (int x=265;x<375;x+=2)
+            glyphs+=pixel(x,y)==0xdddddd; // Tinted font atlas
+        assert(glyphs>5);
+        int red=0,gold=0;
+        for (int x=125;x<195;x+=2) for (int y=205;y<275;y+=2) {
+            const int rgb=pixel(x,y);
+            red+=(rgb>>16)>100 && !(rgb&65535);
+            gold+=pixel(x+160,y)==0xeebf66;
+        }
+        assert(red>5 && gold>5);
+        vm.update(101);
+        assert(!vm.missionHud().small.active() && !vm.missionHud().big.active());
         pc_hud_close();
         pc_vehicle_close(&view);
         puts("SCM text, menu columns, pad, stacked panels and vehicle paint grid OK");
@@ -9364,10 +11180,13 @@ static void driveTest() {
         fixture.x=cj.x+.9f; fixture.y=cj.y+.3f; fixture.z=cj.z;
         scriptHit(2,100,true);
         scriptHit(2,100,true); // Queued in the same VM pass.
+        const int skinBeforeDeath=a->model;
+        const int killsBefore=pc_scm::runtime().modelKills.count(skinBeforeDeath);
         step(0,0,1);
         assert(!a->cash);
         assert(!cj.wantedLevel && !cj.money);
         scriptHit(2,100,true); // A corpse cannot pay twice.
+        assert(pc_scm::runtime().modelKills.count(skinBeforeDeath)==killsBefore+1);
         step(0,0,35);
         assert(!cj.money);
         while (!pc_hud_step(&view)) {}

@@ -1,41 +1,39 @@
 """Select local assets needed by the shared free-roam jobs."""
 from pathlib import Path
 import re
-import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from stage_files import copy_changed
+from stage_archive import archive, stage_cameras
 
 
-def archive(src, dest, wanted, dependency=Path(__file__)):
-    if dest.exists() and dest.stat().st_mtime >= max(src.stat().st_mtime, Path(__file__).stat().st_mtime, dependency.stat().st_mtime):
-        return
-    with src.open('rb') as f:
-        magic, count = struct.unpack('<4sI', f.read(8))
-        if magic != b'VER2':
-            raise ValueError(src)
-        entries = []
-        for _ in range(count):
-            offset, size, packed, name = struct.unpack('<IHH24s', f.read(32))
-            if name.split(b'\0')[0].decode('latin1').lower() in wanted:
-                entries.append((offset, size, packed, name))
-        tmp = dest.with_suffix('.tmp')
-        with tmp.open('wb') as out:
-            out.write(struct.pack('<4sI', magic, len(entries)))
-            block = (8 + 32*len(entries) + 2047)//2048
-            for _, size, packed, name in entries:
-                out.write(struct.pack('<IHH24s', block, size, packed, name))
-                block += packed or size
-            out.seek((out.tell()+2047)//2048*2048)
-            for offset, size, packed, _ in entries:
-                f.seek(offset*2048)
-                length = (packed or size)*2048
-                data = f.read(length)
-                if len(data) != length:
-                    raise ValueError(name)
-                out.write(data)
-        tmp.replace(dest)
+def stage_placements(root, dest):
+    # The compact package has no GTA.DAT or full map IPLs. Preserve file order.
+    files = {f.relative_to(root).as_posix().lower(): f
+             for f in (root/'data/maps').rglob('*') if f.suffix.lower() == '.ipl'}
+    audio = files.get('data/maps/audiozon.ipl')
+    if audio:
+        copy_changed(audio, dest/'data/maps/audiozon.ipl')
+    sections = []
+    for row in (root/'data/gta.dat').read_text(encoding='latin1').splitlines():
+        parts = row.split()
+        if len(parts) < 2 or parts[0] != 'IPL':
+            continue
+        path = files.get(parts[1].replace('\\', '/').lower())
+        if not path:
+            continue
+        active = False
+        for line in path.read_bytes().splitlines():
+            if line.strip() in (b'enex', b'grge'):
+                active = True
+            if active:
+                sections.append(line)
+                if line.strip() == b'end':
+                    active = False
+    output = dest/'data/script_placements.ipl'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b'\n'.join(sections) + b'\n')
 
 
 def stage(root, dest):
@@ -43,8 +41,11 @@ def stage(root, dest):
         script = root/'data/script'/name
         if not script.is_file() or script.stat().st_size != size:
             raise SystemExit(f'Expected GTA San Andreas PC 1.0 file {script} ({size} bytes)')
+    stage_placements(root, dest)
     sprites = sorted(str(f.relative_to(root)) for f in (root/'models/txd').glob('[Ll][Dd]_*.txd'))
-    for name in (*sprites, 'audio/sfx/SCRIPT', 'audio/streams/ambience.dsst', 'data/mpfonts.bin','data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
+    tracks = ['audio/streams/aa.dsst', 'audio/streams/beats.dsst', 'audio/streams/ambience.dsst']
+    tracks.extend(f'audio/streams/{i}.dbet' for i in range(175, 185))
+    for name in (*sprites, *tracks, 'audio/sfx/SCRIPT', 'data/mpfonts.bin','data/default.ide','models/particle.txd','movies/Logo.mpg','models/txd/LOADSCS.txd','models/fronten2.txd'):
         source=root/name
         if source.is_file():
             copy_changed(source, dest/name)
@@ -91,6 +92,7 @@ def stage(root, dest):
     archive(root/'models/gta3.img', dest/'models/gta3.img', models, max(deps, key=lambda p:p.stat().st_mtime))
     archive(root/'models/player.img', dest/'models/player.img',
             set('vest.dff head.dff hands.dff jeans.dff sneaker.dff player_torso.txd player_face.txd vest.txd jeansdenim.txd sneakerbincblk.txd'.split()))
+    stage_cameras(root, dest)
     # Server animations may come from any original IFP library.
     copy_changed(root/'anim/anim.img', dest/'anim/anim.img')
 

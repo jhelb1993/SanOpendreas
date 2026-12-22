@@ -1,3 +1,5 @@
+#include "game/sprint_energy.h"
+#include "game/world.h"
 #include "game/scm_vm.h"
 #include "platform/pc/fight.h"
 #include "src/multiplayer/session.h"
@@ -163,12 +165,12 @@ struct BodyHit {
 };
 // Weight overlapping sphere pairs by squared penetration. Average equivalent
 // bumper contacts so a square hit doesn't spin around the first corner.
-Car* collider(const Car& c,const Car& ignore,BodyHit* hit) {
+Car* collider(const Car& c,const Car& ignore,BodyHit* hit,const Car* only=nullptr) {
     if (c.noCollision) return nullptr;
     Car* target=nullptr;
     const auto& a=modelFor(c.type).body;
     for (auto& b:cars) {
-        if (!b.exists || b.noCollision || &b==&ignore) continue;
+        if ((only && &b!=only) || !b.exists || !b.inArea(world::area()) || b.noCollision || &b==&ignore) continue;
         const auto& other=modelFor(b.type).body;
         const float reach=a.bound_radius+other.bound_radius;
         const Vec separation=origin(b)-origin(c);
@@ -222,6 +224,10 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit) {
 }
 }
 
+bool touching(const Car& a,const Car& b) {
+    return collider(a,a,nullptr,&b)!=nullptr;
+}
+
 bool overlaps(const Car& c,const Car& ignore) {
     return collider(c,ignore,nullptr)!=nullptr;
 }
@@ -264,7 +270,19 @@ void explode(Car& c) {
     if (magnitude(c)>.1f) c.coast=60;
     // Mark the source wreck before applying area damage. Online the
     // server owns explosion events and occupant health.
-    if (!mp_playing()) pc_heavy::vehicleBlast(int(&c-cars)+1);
+    if (!mp_playing()) {
+        int h=int(&c-cars)+1;
+        // CDarkel::RegisterCarBlownUpByPlayer. The wreck guard above
+        // ensures repeat explosions cannot credit the same vehicle twice.
+        if (c.playerDamage) {
+            auto& game=pc_scm::runtime();
+            const auto& m=modelFor(c.type);
+            game.modelKills.add(m.ide.id);
+            game.frenzyEvent(m.ide.id,int(game.damage.cause[game.damage.key(scm::Parent::Car,h)])-1,true,m.bike());
+        }
+        pc_scm::remoteWreck(h);
+        pc_heavy::vehicleBlast(h);
+    }
 }
 
 // Snapshot the still-attached mesh once, including its current hinge angle.
@@ -459,7 +477,7 @@ static void friction(Car& a,Vec aArm,Vec normal,float push,Car* b=nullptr,Vec bA
     if (b) inverse+=inverseMass(*b,bArm,tangent)*b->collisionScale();
     const Vec impulse=tangent*fminf(.25f*push,speed/inverse);
     applyImpulse(a,aArm,impulse*(-aScale));
-    if (b) applyImpulse(*b,bArm,impulse*b->collisionScale());
+    if (b && !b->held()) applyImpulse(*b,bArm,impulse*b->collisionScale());
 }
 
 // CPhysical::ApplyCollision. The proposed transform is rolled back on
@@ -475,7 +493,7 @@ bool contact(const Car& next,Car& c) {
     // CAutomobile sets elasticity to 0.05. SET_CAR_HEAVY doubles
     // both effective collision masses without changing handling.cfg.
     const float restitution=.05f*fminf(1,closing/3);
-    const float aScale=c.collisionScale(),bScale=b->collisionScale();
+    const float aScale=c.collisionScale(),bScale=b->held() ? 0.f : b->collisionScale();
     const float push=(1+restitution)*closing/
         (inverseMass(c,aArm,n)*aScale+inverseMass(*b,bArm,n)*bScale);
     if (closing>3) {
@@ -489,7 +507,7 @@ bool contact(const Car& next,Car& c) {
     applyImpulse(*b,bArm,n*(push*bScale));
     friction(c,aArm,n,push,b,bArm);
     if (!c.occupied) c.coast=70;
-    if (!b->occupied) b->coast=70;
+    if (!b->occupied && !b->held()) b->coast=70;
     if (n.z<-.35f) c.supported=true;
     if (n.z>.35f) b->supported=true;
     return true;
@@ -882,7 +900,8 @@ void drive(uint32_t held) {
         if (horn && !c.hydraulicHeld) c.hydraulicHigh=!c.hydraulicHigh;
         c.hydraulicHeld=horn;
         const int tilt=!!(held&SA_INPUT_NOSE_UP)-!!(held&SA_INPUT_NOSE_DOWN);
-        for (int i=0;i<4;i++) {
+        if (horn || tilt) c.scriptedLift=false;
+        for (int i=0;i<4 && !c.scriptedLift;i++) {
             auto& level=c.mods.lift[i];
             const int target=(tilt ? (i%2 ? tilt<0 : tilt>0) : c.hydraulicHigh) ? 240 : 0;
             level+=int(fmaxf(-12,fminf(18,target-level)));
@@ -1227,7 +1246,7 @@ void specialStep(Car& c,uint32_t held) {
     c.supported=wet && fabsf(b[2]-waterZ)<.7f;
     // Lift the chassis about the supporting wheel during a stunt.
     const float lift=m.bike() ? -m.wheel[c.pitch>0 ? 2 : 0][1]*sinf(c.pitch) : 0;
-    const float clearance=m.boat() ? .32f : m.rideHeight+lift;
+    const float clearance=m.boat() ? .32f : m.rideHeight+lift-(m.plane() ? .45f*c.gearTravel/90.f : 0);
     // An idle rotor holds altitude even when the streamed spawn is a
     // few centimetres above the skids. Settle onto the pad at rest only.
     // Lowering a raised axle also lowers the model origin. Keep the
@@ -1396,9 +1415,16 @@ void camera(pc_world_view& view,float turn,float look,float dt,bool aiming) {
     // Keep the full combination in view, including a box trailer's roof.
     float tow=mp_playing() ? mp_game::towLength() : 0;
     if (tow && !aiming) view.pitch=fmaxf(view.pitch,.32f);
-    const float pivot[]={car.x,car.y,car.z+(tow ? 1.75f : .85f)};
     const auto& m=modelFor(car.type);
-    float distance=m.plane() || m.rotor() ? 16.f : m.boat() ? 11.f : 7.8f;
+    const auto& rules=pc_scm::rules();
+    const auto& tweak=rules.presentation.tweak;
+    const bool offline=!mp_playing() && !mp_connecting();
+    const bool custom=offline && tweak.model && tweak.model==m.ide.id;
+    const int mode=offline ? rules.carCamera : 2;
+    const float zoom=mode==0 ? .55f : mode==1 ? .78f : mode==3 ? 1.35f : 1.f;
+    const float pivot[]={car.x,car.y,car.z+(custom ? tweak.altitude : tow ? 1.75f : .85f)};
+    float distance=custom ? tweak.distance : zoom*(m.plane() || m.rotor() ? 16.f : m.boat() ? 11.f : 7.8f);
+    if (custom && !look && !aiming) view.pitch=tweak.angle;
     if (tow) distance=fmaxf(distance,10.f+tow);
     float back=distance*cosf(view.pitch);
     // Keep the eye above the road. Rotating the full chase boom below
@@ -1948,6 +1974,7 @@ extern "C" int pc_vehicle_step(pc_world_view* view) {
     using namespace pc_car;
     if (!pc_audio::loadStep()) return 0;
     if (!pc_weapons::loadStep(view->world)) return 0;
+    if (!loadScriptVehicles(view->world.files)) return 0;
     int result=load(view->world);
     if (!result) return 0;
     auto& p=player::g;
@@ -2136,7 +2163,7 @@ static int nearDoor(pc_car::Approach& chosen,int* passengerSeat=nullptr) {
     float best=passengerSeat ? 8.f : 2.2f;
     for (int i=0;i<Capacity;i++) {
         const auto& car=cars[i];
-        if (!car.exists || !car.health || !car.access.canEnter(true) || magnitude(car)>1.5f || fabsf(p.z-car.z)>1.6f) continue;
+        if (car.ignoreEntry || (car.exists && modelFor(car.type).train()) || !car.inArea(world::area()) || !car.exists || !car.health || !car.access.canEnter(true) || magnitude(car)>1.5f || fabsf(p.z-car.z)>1.6f) continue;
         if (!mp_playing() && !pc_ped::canTakeDriverSeat(i+1)) continue;
         float lateral=(p.x-car.x)*cosf(car.heading)+(p.y-car.y)*sinf(car.heading);
         int side=lateral<0 ? -1 : 1;
@@ -2187,6 +2214,17 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         return;
     }
     pc_actions filtered{};
+    // SWITCH_WORLD_PROCESSING suspends actors, not the script that resumes them.
+    if (!mp_playing() && !mp_connecting() && (!pc_scm::rules().processWorld || pc_scm::runtime().tripBusy())) {
+        pc_car::updateScript(unsigned(fminf(.1f,fmaxf(0,dt))*1000+.5f));
+        return;
+    }
+    const bool playingCut=pc_scm::cutsceneInput(held&(SA_INPUT_PAUSE|SA_INPUT_JUMP|SA_INPUT_PRIMARY));
+    if (playingCut) {
+        pc_car::updateScript(unsigned(fminf(.1f,fmaxf(0,dt))*1000+.5f));
+        pc_audio::update(*view,0);
+        return;
+    }
     if (mp_playing() ? !mp_game::controllable() : pc_scm::runtime().activePanel()!=nullptr) {
         turn=look=0;
         input=&filtered;
@@ -2367,7 +2405,17 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         if (!controls.sprint) allowed.sprint=0;
         if (!controls.fire) allowed.attack=0;
     }
+    if (pc_scm::remoteCar()) {
+        allowed.interact=allowed.attack=allowed.aim=0;
+        if ((held&SA_INPUT_JUMP) && pc_scm::rules().controls.rcDetonate) {
+            current().playerDamage=true;
+            explode(current());
+            updateScript(unsigned(dt*1000+.5f));
+            return;
+        }
+    }
     input=&allowed;
+    current().hornHeld=current().occupied && !current().doorSeat && (held&SA_INPUT_HORN);
     if (input->interact && !player::isDown() && !player::inAir() && !player::isClimbing() && current().stage==Stage::Free) {
         if (current().occupied) {
             if (leave(false,true)) { view->yaw=-current().heading; view->pitch=.18f; }
@@ -2400,6 +2448,9 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         accumulator+=dt;
         while (accumulator>=Step) {
             ++steps;
+            // CPlayerPed::ProcessControl restores sprint energy in non-BMX vehicles.
+            if (car.occupied && modelFor(car.type).ide.type!=10)
+                player::sprintEnergy.tick(false,false,false);
             if (car.stage!=Stage::Free) {
                 const bool jumping=car.stage==Stage::JumpOut;
                 boardStep();
@@ -2410,6 +2461,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             else if (car.occupied && car.doorSeat) {
                 if (!car.traffic && car.coast) coastStep(car);
             }
+            else if (car.occupied && car.held()) { /* SCM owns motion. */ }
             else if (car.occupied && car.noCollision) freeMotion(car);
             else if (car.occupied && !col::nearPending()) {
                 if (modelFor(car.type).specialized()) specialStep(car,held);

@@ -1477,6 +1477,10 @@ static void testPlayerAndMotionQueries() {
 	const int tid=vm.startThread(0);
 	vm.modelKills.add(25); vm.modelKills.add(25);
 	for (int i=1; i<=17; ++i) vm.modelKills.add(i);
+	assert(vm.modelKills.count(17)==1);
+	vm.modelKills.add(-1);
+	vm.modelKills.add(800);
+	assert(!vm.modelKills.count(-1) && !vm.modelKills.count(800));
 	auto tick=[&] {
 		vm.update(16);
 		assert(!vm.thread(tid)->faulted);
@@ -1535,7 +1539,7 @@ static void testMissionSwitches() {
 	vm.modelKills.add(25); vm.modelKills.add(25);
 	const int tid=vm.startThread(0);
 	vm.update(16);
-	assert(!vm.thread(tid)->faulted && vm.modelKills.entries[0].count==2);
+	assert(!vm.thread(tid)->faulted && vm.modelKills.count(25)==2);
 	const auto& r=vm.rules();
 	assert(h.actor.bleeding && h.actor.dropWeapon && h.actor.upperOnly && h.actor.signalAfterKill);
 	assert(r.playerCombat.jetpack && h.actor.jetpack && !h.dead && h.objects.slots[0].targetable);
@@ -1543,7 +1547,7 @@ static void testMissionSwitches() {
 	assert(!r.pursuitHeli(6));
 	assert(h.car.flags==(scm::EntityRules::Fire|scm::EntityRules::ProvidesCover|scm::EntityRules::PetrolWeakpoint));
 	vm.update(16);
-	assert(!vm.thread(tid)->faulted && !vm.modelKills.entries[0].count);
+	assert(!vm.thread(tid)->faulted && !vm.modelKills.count(25));
 	assert(!h.actor.bleeding && !h.actor.dropWeapon && !h.actor.upperOnly && !h.actor.signalAfterKill);
 	assert(!r.playerCombat.jetpack && !h.actor.jetpack && h.dead && !h.objects.slots[0].targetable);
 	assert(!vm.canStartGangWar() && !r.missionGangWars && r.policeHelis && !r.burglary);
@@ -1615,7 +1619,8 @@ static void testRemoteAndFireOpcodes() {
 	assert(!vm.thread(tid)->faulted && vm.globalInt(0)==2);
 	assert(vm.rules().controls.rcDetonate && vm.rules().controls.rcContact);
 	assert(!vm.rules().player.allows(scm::EntityRules::Fire));
-	assert(vm.globalInt(4)>0 && vm.globalInt(4)==vm.globalInt(12) && vm.globalInt(8)>0);
+	assert(vm.globalInt(4)>0 && vm.globalInt(4)!=vm.globalInt(12) && vm.globalInt(8)>0);
+	assert(!vm.effects.find(vm.globalInt(4),true) && vm.effects.find(vm.globalInt(12),true));
 	assert(vm.globalInt(16)==2 && vm.effects.coronaCount==1);
 	const auto& c=vm.effects.coronas[0];
 	assert(c.r==255 && c.g==34 && c.b==0);

@@ -5,6 +5,7 @@
 // the original lose their m; ApplyTurnForce divides by m_fTurnMass, which
 // becomes `kTurn` = m / turnMass on a per-mass impulse). Floats only at the
 // edges: spawn, publish() for the rest of the game, damage bookkeeping.
+#include "game/train_stations.h"
 #include "game/contact_log.h"
 #include "game/vehicle_handling.h"
 #include <stddef.h>
@@ -450,23 +451,12 @@ void trainStops(int id,bool on) {
 // CTrain::FindNextStation. Zero-based flagged nodes in stock tracks.dat.
 // The packed track retains node order but omits station flags.
 static float nextStation(float from,bool forward,int cities,bool skip,bool& allowed) {
-	struct Stop { uint16_t node; uint8_t cities; };
-	static constexpr Stop stops[]={{58,2},{106,2},{330,0},{370,0},{596,1},{822,2}};
 	allowed=false;
 	if (!s_numTracks || s_tracks[0].count!=926) return -1;
 	const auto& t=s_tracks[0];
 	if (t.length<=0) return -1;
-	float best=t.length+1, result=-1;
-	from=wrapRail(from,t.length);
-	for (auto s : stops) {
-		const bool open=cities>=s.cities;
-		if (skip && !open) continue;
-		const float d=s_nodes[t.first+s.node].dist*.5f;
-		float delta=forward ? d-from : from-d;
-		if (delta<=.01f) delta+=t.length;
-		if (delta<best) { best=delta; result=d; allowed=open; }
-	}
-	return result;
+	return scm::nextTrainStation(wrapRail(from,t.length),t.length,forward,cities,skip,allowed,
+		[&](unsigned node) { return s_nodes[t.first+node].dist*.5f; });
 }
 
 static void moveTrain(int id,int track,float d,bool stop) {

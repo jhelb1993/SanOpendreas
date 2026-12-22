@@ -1,3 +1,4 @@
+#include "platform/pc/script_world.h"
 #include "game/world.h"
 #include "platform/pc/police.h"
 #include "platform/pc/police_chase.h"
@@ -36,6 +37,8 @@ struct Driver {
     veh::TrafficRoute route;
     unsigned stopped,legTicks;
     int stars,reverse,barrierTicks;
+    unsigned responseTicks;
+    float incidentX,incidentY;
     bool direct;
     Junction junction;
     Passing pass;
@@ -113,7 +116,7 @@ Node* link(const Node& a,int i,bool emergency=false) {
 }
 
 // CCarCtrl route choice. Prefer straight roads but occasionally turn at junctions.
-Node* onward(Node& a,Node& b,bool chase=false) {
+Node* onward(Node& a,Node& b,bool chase=false,Car* car=nullptr) {
     Node* best=nullptr;
     float score=chase ? -10000.f : -2.f;
     float x=b.p.x-a.p.x,y=b.p.y-a.p.y;
@@ -132,10 +135,11 @@ Node* onward(Node& a,Node& b,bool chase=false) {
         float u=n->p.x-b.p.x,v=n->p.y-b.p.y;
         float len=hypotf(u,v);
         if (len<8) continue;
+        if (car && car->avoidTransitions && fabsf(n->p.z-b.p.z)>len*.3f) continue;
         float dot=(x*u+y*v)/(length*len);
         if (!chase && dot<-.65f) continue;
         float value=chase ? dot*.25f+(u*(player::g.x-b.p.x*.125f)+v*(player::g.y-b.p.y*.125f))/len
-                          : dot+randomIndex(160)*.01f;
+                          : dot+(car && car->routeRandom.seeded ? car->routeRandom.next()%160 : randomIndex(160))*.01f;
         if (value>score) { best=n; score=value; }
     }
     return best;
@@ -200,9 +204,19 @@ void advance(int i,float r) {
     if (!c.health || (c.supported && !c.contacts)) { c.speed=0; ++d.stopped; return; }
     using namespace pc_police;
     const bool chase=pursuitMission(c.mission) && driver(i+1);
-    if (d.to && closed(*d.to,chase)) { c.speed=0; ++d.stopped; return; }
+    if (d.responseTicks) {
+        if (!--d.responseTicks || !c.siren || c.health<250) {
+            d.responseTicks=0;
+            c.siren=false;
+        } else if (hypotf(c.x-d.incidentX,c.y-d.incidentY)<6) {
+            if (d.responseTicks>300) d.responseTicks=300;
+            c.speed=0;
+            return;
+        }
+    }
+    if (d.to && closed(*d.to,chase || d.responseTicks)) { c.speed=0; ++d.stopped; return; }
     if (d.from && d.to && (!d.next || closed(*d.next,chase)))
-        d.next=onward(*d.from,*d.to,chase);
+        d.next=onward(*d.from,*d.to,chase,&c);
     const auto& target=current();
     const auto& p=player::g;
     const bool driving=target.occupied;
@@ -260,7 +274,7 @@ void advance(int i,float r) {
         d.junction={}; d.pass={};
         d.from=d.to; d.to=d.next;
         route.segment(d.from->p,d.to->p);
-        d.next=onward(*d.from,*d.to,chase);
+        d.next=onward(*d.from,*d.to,chase,&c);
         x=route.targetX-c.x; y=route.targetY-c.y;
     }
     float remaining=x*x+y*y;
@@ -285,8 +299,13 @@ void advance(int i,float r) {
     wanted*=1-.15f*c.flatCount();
     bool east=fabsf(route.laneY)>fabsf(route.laneX);
     if (!chase || c.style!=2) wanted=fminf(wanted,d.junction.limit(ticks,east,d.to->signal,remaining,c.speed));
-    float offset=d.direct ? 0 : d.pass.steer(c,route,remaining,d.junction.waiting,i%3);
-    if (d.pass.target) {
+    float offset=d.direct || c.convoy ? 0 : d.pass.steer(c,route,remaining,d.junction.waiting,i%3);
+    if (!d.direct) {
+        const float shift=c.lane.scale(d.pass.target!=0)-1.f;
+        x+=route.laneX*shift;
+        y+=route.laneY*shift;
+    }
+    if (!c.convoy && d.pass.target) {
         // Aim at a point a few metres ahead on the parallel lane.
         float rx=route.laneX/1.35f,ry=route.laneY/1.35f;
         float across=(route.targetX-c.x)*rx+(route.targetY-c.y)*ry+offset;
@@ -300,7 +319,7 @@ void advance(int i,float r) {
     for (const auto& b:cars)
         if (b.exists && !b.noCollision && &b!=&c) {
             if (d.direct && driving && &b==&target) continue;
-            if (d.pass.target && !d.pass.returning && &b==&cars[d.pass.target-1]) continue;
+            if (!c.convoy && d.pass.target && !d.pass.returning && &b==&cars[d.pass.target-1]) continue;
             yieldTo(b.x,b.y,b.z,6,2.25f);
         }
     if (!driving && !brakingForExit) yieldTo(player::g.x,player::g.y,player::g.z,3.5f,1.55f);
@@ -346,7 +365,7 @@ void advance(int i,float r) {
 
 // Find a nearby road link heading towards a distant objective. Cache the
 // waypoint for half a second, then reconsider as the lead car changes course.
-bool roadLeg(Driver& d,const Car& c,float dx,float dy,bool wander) {
+bool roadLeg(Driver& d,Car& c,float dx,float dy,bool wander) {
     float best=25*25;
     Node *from=nullptr,*to=nullptr;
     const float scale=12/fmaxf(1,hypotf(dx,dy));
@@ -373,7 +392,7 @@ bool roadLeg(Driver& d,const Car& c,float dx,float dy,bool wander) {
     d.from=from; d.to=to;
     if (to) {
         d.route.segment(from->p,to->p);
-        if (wander) d.next=onward(*from,*to);
+        if (wander) d.next=onward(*from,*to,false,&c);
     }
     return to!=nullptr;
 }
@@ -402,7 +421,8 @@ void advanceOrder(int i) {
     const bool coords=scm::coordinateMission(c.mission);
     if (coords) {
         const float distance=hypotf(o.x-c.x,o.y-c.y);
-        if (distance<1) { c.stopOrder(); return; }
+        float radius=o.opcode==0x02C2 ? .6f : o.opcode==0x0704 ? 3.f : o.opcode==0x00A7 ? 2.f : 1.f;
+        if (distance<radius) { c.stopOrder(); return; }
         goal.speed=fminf(goal.speed,distance);
     } else {
         const auto* person=o.target< -1 ? pc_ped::lookup(-o.target) : nullptr;
@@ -433,7 +453,7 @@ void advanceOrder(int i) {
         }
     }
     float x=goal.x-c.x,y=goal.y-c.y;
-    if (goal.speed>0 && x*x+y*y>24*24 && c.mission!=9 && c.mission!=14) {
+    if (goal.speed>0 && x*x+y*y>float(c.directDistance)*c.directDistance && c.mission!=9 && c.mission!=14) {
         if (!d.legTicks) { roadLeg(d,c,x,y,false); d.legTicks=30; }
         --d.legTicks;
         if (d.to) {
@@ -553,6 +573,61 @@ void clearRoads() {
     seed=1;
 }
 
+// CCarCtrl::GenerateEmergencyServicesCar. Project the incident onto
+// directed lanes, leaving an approach distance ahead of the responder.
+bool sendUnit(int type,float x,float y,float z) {
+    int slot=1;
+    while (slot<Capacity && cars[slot].exists) ++slot;
+    if (slot==Capacity) return false;
+    Driver chosen{};
+    Car car{};
+    float best=100*100;
+    for (auto& area:areas) {
+        if (!area.count || area.left>x+100 || area.right<x-100 || area.bottom>y+100 || area.top<y-100) continue;
+        for (unsigned i=0;i<area.count;i++) {
+            auto& a=area.nodes[i];
+            if (closed(a,true)) continue;
+            for (int k=0;k<a.p.numLinks;k++) {
+                auto* b=link(a,k,true);
+                Driver d{};
+                if (!b || !d.route.segment(a.p,b->p)) continue;
+                float ax=a.p.x*.125f,ay=a.p.y*.125f;
+                float dx=b->p.x*.125f-ax,dy=b->p.y*.125f-ay;
+                float len=hypotf(dx,dy);
+                if (len<8) continue;
+                float t=fminf(1.f-7/len,((x-ax)*dx+(y-ay)*dy)/(len*len)-7/len);
+                if (t<0) continue;
+                float px=ax+t*dx+d.route.laneX,py=ay+t*dy+d.route.laneY;
+                float dz=z<=-100 ? 0 : (a.p.z+(b->p.z-a.p.z)*t)*.125f-z;
+                float score=(px-x)*(px-x)+(py-y)*(py-y)+9*dz*dz;
+                if (score>=best || distance2(px,py)<25) continue;
+                bool clear=true;
+                for (const auto& c:cars)
+                    if (c.exists && hypotf(c.x-px,c.y-py)<6) clear=false;
+                if (!clear) continue;
+                d.from=&a; d.to=b;
+                d.next=onward(a,*b,false);
+                if (!d.next) continue;
+                chosen=d; best=score;
+                car.x=px; car.y=py; car.heading=atan2f(-dx,dy);
+            }
+        }
+    }
+    if (!chosen.from) return false;
+    car.type=type;
+    car.z=elevation(chosen,car);
+    car.exists=car.traffic=car.siren=true;
+    car.speed=4;
+    car.rules|=scm::EntityRules::ProvidesCover;
+    car.driverSkin=pc_ped::chooseSkin();
+    chosen.incidentX=x; chosen.incidentY=y;
+    chosen.responseTicks=900;
+    drivers[slot]=chosen;
+    resetDamage(slot);
+    cars[slot]=car;
+    return true;
+}
+
 void trafficStep(bool lowEnd) {
     const auto& policy=pc_scm::rules();
     const int limit=int(fminf(Capacity-1,(lowEnd ? 5 : 8)*policy.carDensity+.5f));
@@ -565,6 +640,25 @@ void trafficStep(bool lowEnd) {
     for (const auto& c:cars) if (c.order.target>0) tracked[c.order.target-1]=true;
     for (int i=0;i<Capacity;i++) {
         auto& c=cars[i];
+        if (c.exists && (c.held() || !c.inArea(world::area()))) continue;
+        if (c.exists && c.released && !tracked[i] && !c.occupied && c.stage==Stage::Free &&
+            !c.order.driver && distance2(c.x,c.y)>160*160) {
+            resetDamage(i);
+            c={};
+        }
+        if (c.exists && c.temporary.ticks && !c.occupied && c.health) {
+            struct Controls { float steer,accel,brake,pitch; bool handbrake; } pad{};
+            c.temporary.controls(pad,c.speed/50);
+            c.temporary.tick();
+            Car next=c;
+            next.speed=pad.handbrake ? c.speed*.8f : c.speed+.12f*(pad.accel-pad.brake);
+            next.heading+=pad.steer*next.speed*.002f;
+            next.x-=sinf(next.heading)*next.speed/60;
+            next.y+=cosf(next.heading)*next.speed/60;
+            trafficSuspension(next,c);
+            if (!contact(next,c)) c=next;
+            continue;
+        }
         if (c.order.driver) { advanceOrder(i); continue; }
         if (c.exists && c.type==pc_police::Heli) continue;
         if (c.exists && !c.occupied && c.noCollision) {

@@ -3083,6 +3083,7 @@ void mp_close() {
     chatUI={};
     mp_chat_cancel();
     visible = editing = boot = pendingJoin = false;
+    pc_scm::runtime().returnedFromMenu();
 }
 // Apply scripted effects after sampling the shot. Never feed these angles
 // back into the player camera, weapon aim or network camera reports.

@@ -4444,6 +4444,9 @@ void Vm::serviceVoice(int slot, uint32_t ms) {
 }
 
 static int speechIndex(int actor) {
+#ifndef ARM9
+	if (actor>=2 && actor<=26) return actor+15;
+#endif
 	return actor == 1 ? 0 : actor >= 100 && actor < 116 ? actor-99 : -1;
 }
 
@@ -4657,7 +4660,7 @@ bool Vm::locateParticle(int index) {
 bool Vm::locateFire(WorldEffects::Slot& s) {
 	const int h=s.owner<0 ? -s.owner : s.owner;
 	if (s.owner<0) {
-		if (m_host->isCarDead(h) || !m_host->getCarPos(h,s.x,s.y,s.z)) return false;
+		if (m_host->isCarDead(h) || !m_host->carFirePoint(h,s.x,s.y,s.z)) return false;
 		s.area=m_host->vehicleArea(h);
 	} else {
 		if (m_host->isCharDead(h) || !m_host->getCharPos(h,s.x,s.y,s.z)) return false;
@@ -4671,15 +4674,22 @@ void Vm::updateFires(uint32_t ms) {
 		auto& s=effects.slots[i];
 		if (!s.playing || !s.owner) continue;
 		if (!locateFire(s)) { effects.detach(s.owner); continue; }
+		if (m_host->stepFire(s,s.remaining && ms>s.remaining ? s.remaining : ms)) continue;
 		const unsigned interval=s.owner<0 ? 5000 : 500;
 		if (ms<interval-s.burnMs) { s.burnMs+=ms; continue; }
-		s.burnMs=0;
+		const unsigned elapsed=ms-(interval-s.burnMs);
+		s.burnMs=elapsed%interval;
 		if (s.owner<0) {
 			const int car=-s.owner;
 			effects.detach(s.owner);
 			m_host->fireDamage(-car);
-		} else if (s.owner!=1) m_host->fireDamage(s.owner);
-		// CJ is covered by the proximity test in weaponmodel::update.
+		} else if (s.owner!=1) {
+			const int owner=s.owner;
+			for (unsigned n=1+elapsed/interval; n && s.playing && s.owner==owner; --n) {
+				m_host->fireDamage(owner);
+				if (m_host->isCharDead(owner)) { effects.detach(owner); break; }
+			}
+		}
 	}
 }
 
@@ -4824,7 +4834,10 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 	m_objectStep = (dtMs > 100 ? 100 : dtMs) * 0.05f; // CTimer's 50 Hz time step
 	for (auto& g : m_looks) if (g.op) updateLook(g, dtMs);
 	if (m_host) for (auto& l:searchlights.slots) if (l.handle) l.tick(*m_host,dtMs);
-	effects.tick(dtMs);
+	// Apply only the live portion of the last tick before expiring released fires.
+	if (m_host && dtMs) m_host->playerFireExposure(effects);
+	if (m_host) updateFires(dtMs);
+	effects.tick(dtMs,m_host && m_host->advanceGroundFires(effects,dtMs));
 	updateDescents(dtMs);
 	if (frenzy.active()) {
 		if ((m_host && (m_host->isPlayerDead() || m_host->arrested(1))) ||
@@ -4832,7 +4845,6 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 		else if (frenzy.ms>=0) frenzy.ms-=dtMs;
 	}
 	m_rules.siteWait=m_rules.siteWait>dtMs ? m_rules.siteWait-dtMs : 0;
-	if (m_host) updateFires(dtMs);
 	updatePanels();
 	if (m_host) { advanceObjects(dtMs); advancePendingAnim(dtMs); advanceSocial(dtMs); }
 	advanceRoutes();
@@ -5835,7 +5847,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		switch (op) {
 		case 0x0501: if (m_params[0].i==0) c.driveBy = on; break;
 		case 0x0221: c.brakeCar = on; break;
-		case 0x0330: c.neverTired = on; break;
+		case 0x0330: if (!m_params[0].i) c.neverTired = on; break;
 		case 0x06AF: c.sprint = !on; break;
 		case 0x07CC: c.enterExit = on; break;
 		case 0x082A: c.duck = on; break;
@@ -5896,14 +5908,10 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (m_host && h>0 && h<=32767) {
 			pos.owner=op==0x0325 ? -h : h;
 			if (locateFire(pos)) {
-				if (auto* old=effects.attached(pos.owner)) {
-					if (old->handle) result=old->handle;
-					else *old={};
-				}
-				if (!result) {
-					result=effects.start(pos.x,pos.y,pos.z,pos.area,false,op==0x0325 ? 2 : 1);
-					if (auto* s=effects.find(result,true)) s->owner=pos.owner;
-				}
+				// CFireManager::StartScriptFire replaces the target's old script handle.
+				if (auto* old=effects.attached(pos.owner)) *old={};
+				result=effects.start(pos.x,pos.y,pos.z,pos.area,0,op==0x0325 ? 2 : 1);
+				if (auto* s=effects.find(result,true)) s->owner=pos.owner;
 			}
 		}
 		storeGlobalOrLocalInt(result);
@@ -6099,7 +6107,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		collectParams(t,5);
 		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(effects.start(m_params[0].f,m_params[1].f,m_params[2].f,
-			m_host ? m_host->objectArea() : 0,m_params[3].i != 0,m_params[4].i));
+			m_host ? m_host->objectArea() : 0,m_params[3].i,m_params[4].i));
 		return 0;
 	case 0x02D0: // IS_SCRIPT_FIRE_EXTINGUISHED
 	case 0x02D1: // REMOVE_SCRIPT_FIRE
@@ -6134,6 +6142,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		if (t.faulted) return 2;
 		effects.extinguish(m_params[0].f,m_params[1].f,m_params[2].f,m_params[3].f,
 		                   m_host ? m_host->objectArea() : 0);
+		if (m_host) m_host->extinguishFires({m_params[0].f,m_params[1].f,m_params[2].f,m_params[3].f,0,0,true});
 		return 0;
 	case 0x0669: case 0x066A: // CREATE_FX_SYSTEM_ON_CHAR[_WITH_DIRECTION]
 	case 0x066B: case 0x066C: // CREATE_FX_SYSTEM_ON_CAR[_WITH_DIRECTION]
@@ -10624,7 +10633,11 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		gen.minDelay = clamp(m_params[10].i, 65535);
 		gen.maxDelay = clamp(m_params[11].i, 65535);
 		if (gen.maxDelay < gen.minDelay) gen.maxDelay = gen.minDelay;
-		if (op == 0x09E2 && !skipOneParam(t, false)) return 2; // optional plate text
+#ifdef ARM9
+		if (op == 0x09E2 && !skipOneParam(t, false)) return 2;
+#else
+		if (op == 0x09E2) readTextLabel(t,gen.plate,sizeof gen.plate);
+#endif
 		if (t.faulted) return 2;
 		storeGlobalOrLocalInt(m_host ? m_host->createCarGenerator(gen) : 0);
 		return 0;

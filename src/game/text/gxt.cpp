@@ -45,6 +45,7 @@ bool CText::loadMission(const char* path, const char* table) {
 	m_missionKeys = nullptr;
 	m_missionData = nullptr;
 	m_missionKeyCount = m_missionDataSize = 0;
+	if (!table || !*table) return false;
 	FILE* f = files::open(path, "rb");
 	if (!f || fseek(f, 4, SEEK_SET) != 0) {
 		if (f) fclose(f);

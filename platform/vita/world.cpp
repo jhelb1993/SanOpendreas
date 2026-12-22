@@ -538,8 +538,18 @@ unsigned drawWorld(const Camera &c, const unsigned char *light, int hour, float 
     if (MeshBytes - used < VW_MAX)
         compact();
 #if defined(__vita__) || defined(__3DS__)
-    int ids[PC_SCRIPT_MODELS];
+    float sx,sy;
+    if (pc_scene_scan(&sx,&sy)) {
+        for (int z=cell(-sy-80);z<=cell(-sy+80);z++)
+            for (int x=cell(sx-80);x<=cell(sx+80);x++)
+                for (unsigned i=cells[x+Grid*z];i;i=next[i]) {
+                    const auto& p=places[i];
+                    if (p.mesh) pc_scene_offer(p.model,p.area,p.matrix[12],-p.matrix[14],p.matrix[13]);
+                }
+    }
+    int ids[PC_SCRIPT_MODELS+PC_SCENE_MODELS];
     unsigned requested=pc_script_models(ids);
+    requested+=pc_scene_models(ids+requested);
     for (unsigned i=0;i<requested;++i) {
         unsigned id=ids[i];
         if (id>=300 && (id<400 || id>611) && id<VW_MODELS && catalog.mesh[id])

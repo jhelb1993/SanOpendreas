@@ -56,9 +56,10 @@ struct WorldEffects {
 		int16_t owner; // positive actor handle, negative vehicle handle, zero for a fixed fire
 		uint16_t burnMs;
 		uint16_t remaining, spread;
-		uint8_t area, depth, size;
+		uint8_t area, depth, size, generations;
 		Kind kind;
-		bool playing, unbounded;
+		bool playing, unbounded, scriptChild;
+		bool scriptedFire() const { return kind==Fire && (handle || scriptChild); }
 	};
 	static constexpr int Count = 16;
 	struct Corona { float x,y,z,size; uint8_t r,g,b; };
@@ -180,11 +181,13 @@ struct WorldEffects {
 		}
 		return nullptr;
 	}
-	int start(float x, float y, float z, uint8_t area, bool propagate, int size) {
+	int start(float x, float y, float z, uint8_t area, int generations, int size) {
 		auto* s = allocate(Fire,x,y,z,area);
 		if (!s) return 0;
 		s->size = size > 2 ? 2 : size > 0 ? size : 0;
-		s->spread = propagate ? 1500 : 0;
+		// CFireManager::StartScriptFire caps the requested byte at ignition.
+		s->generations = uint8_t(generations) < limit ? uint8_t(generations) : limit;
+		s->spread = s->generations ? 1500 : 0;
 		s->playing = true;
 		return s->handle;
 	}
@@ -217,10 +220,12 @@ struct WorldEffects {
 		return n;
 	}
 	void clearFires(bool release) {
-		for (auto& s : slots) if (s.kind == Fire) {
+		// CFireManager::RemoveAllScriptFires skips ordinary and released fires.
+		for (auto& s : slots) if (s.scriptedFire()) {
 			if (!release || !s.playing) s = {};
 			else {
-				s.handle = s.spread = 0;
+				s.handle = 0;
+				s.scriptChild = false;
 				if (!s.remaining) s.remaining = 3000;
 			}
 		}
@@ -248,7 +253,13 @@ struct WorldEffects {
 		s->unbounded = unbounded;
 		return s->handle;
 	}
-	void tick(uint32_t ms) {
+	// ARM9 and the standalone VM keep the low-cost fixed spread schedule.
+	static bool fixedSpread(Slot& s,uint32_t ms,float& x,float& y,float&) {
+		if (s.spread>ms) { s.spread-=ms; return false; }
+		(s.depth & 1 ? y : x)+=1.4f;
+		return true;
+	}
+	void tick(uint32_t ms,bool groundHandled=false) {
 		for (auto& e:explosions) e.life=e.life>ms ? e.life-ms : 0;
 		// Repeated draw calls refresh the same slots in submission order.
 		for (unsigned i=fadeCount; i<8; ++i) {
@@ -269,30 +280,29 @@ struct WorldEffects {
 		uint16_t pending = 0;
 		for (int i = 0; i < Count*2; ++i) {
 			auto& s = slots[i];
+			if (groundHandled && s.kind==Fire && !s.owner) continue;
 			if (s.remaining) {
 				if (s.remaining > ms) s.remaining -= ms;
 				else if (s.handle) s.remaining = 0;
 				else { s = {}; continue; }
 			}
-			if (!s.spread) continue;
-			if (s.spread > ms) s.spread -= ms;
-			else {
-				s.spread = 0;
-				if (s.depth < limit) pending |= 1u << i;
-			}
+			if (s.spread && s.depth<s.generations && i<Count) pending |= 1u << i;
 		}
 		// Spawn after ticking so children never inherit their parent's elapsed time.
 		for (int i = 0; pending; ++i, pending >>= 1) if (pending & 1) {
 			auto& s = slots[i];
-			auto* child = allocate(Fire, s.x + (s.depth & 1 ? 0 : 1.4f),
-			                       s.y + (s.depth & 1 ? 1.4f : 0), s.z, s.area);
+			float x=s.x,y=s.y,z=s.z;
+			if (!fixedSpread(s,ms,x,y,z)) continue;
+			s.spread=0;
+			auto* child = allocate(Fire,x,y,z,s.area);
 			if (!child) break;
 			child->handle = 0;
 			child->playing = true;
 			child->size = s.size;
 			child->depth = s.depth + 1;
 			child->remaining = 4500;
-			child->spread = 1500;
+			child->generations = s.generations;
+			child->spread = child->depth < child->generations ? 1500 : 0;
 		}
 	}
 };

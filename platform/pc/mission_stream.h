@@ -30,6 +30,8 @@ class MissionStream {
     unsigned fraction=0;
 #endif
     float gain=.4f;
+    bool paused=false,once=false;
+    const char* pack="game:/audio/streams/ambience.dsst";
     bool rewindTrack() {
         uint8_t h[4];
         if (fseek(file,offset,SEEK_SET) || fread(h,1,4,file)!=4 || h[2]>88) return false;
@@ -37,7 +39,7 @@ class MissionStream {
         return true;
     }
     bool openTrack() {
-        file=files::open("game:/audio/streams/ambience.dsst","rb");
+        file=files::open(pack,"rb");
         uint16_t header[4];
         if (!file || fread(header,1,8,file)!=8 || memcmp(header,"DSST",4) ||
             header[2]!=1 || header[3]>256) return false;
@@ -54,7 +56,7 @@ class MissionStream {
         }
         return false;
     }
-    bool decode(int16_t* out) {
+    bool decode(int16_t* out,unsigned size) {
         static const uint16_t steps[89] = {
             7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37,
             41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173,
@@ -65,7 +67,7 @@ class MissionStream {
             16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
         };
         static const int index_delta[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
-        for (unsigned i=0;i<Block;i++) {
+        for (unsigned i=0;i<size;i++) {
             if (position==length && !rewindTrack()) return false;
             if (readAt==available) {
                 available=(length-position+1)/2;
@@ -90,9 +92,41 @@ class MissionStream {
     }
 public:
     // Commands and volume changes run with the output device locked.
-    void command(int id) {
+    void pause(bool value) {
+        paused=value;
+#ifdef __3DS__
+        ndspChnSetPaused(Channel,value);
+#endif
+    }
+    bool isPaused() const { return paused; }
+    unsigned elapsedMs() const {
+        if (!current) return 0;
+#ifdef __3DS__
+        unsigned queued=0;
+        for (const auto& w:waves)
+            if (w.status==NDSP_WBUF_QUEUED || w.status==NDSP_WBUF_PLAYING) queued+=w.nsamples;
+        return (position-queued+ndspChnGetSamplePos(Channel))/16;
+#else
+        return tail.load(std::memory_order_acquire)/16;
+#endif
+    }
+    bool finished() const {
+        if (!once || !wanted) return !wanted;
+        if (!current || position<length) return false;
+#ifdef __3DS__
+        for (const auto& w:waves)
+            if (w.status!=NDSP_WBUF_FREE && w.status!=NDSP_WBUF_DONE) return false;
+        return true;
+#else
+        return head.load()-tail.load()<=1;
+#endif
+    }
+    void command(int id,const char* source=nullptr) {
         if (id<0 && -id!=wanted) return;
-        if (id>0 && id==wanted) return;
+        if (!source && !once && id>0 && id==wanted) return;
+        if (paused) pause(false);
+        once=source!=nullptr;
+        pack=source ? source : "game:/audio/streams/ambience.dsst";
         wanted=id>0 ? id : 0;
         current=0;
 #ifdef __3DS__
@@ -146,19 +180,22 @@ public:
             if (at-tail.load(std::memory_order_acquire)>Capacity-Block) break;
             auto* dst=samples+at%Capacity;
 #endif
-            if (!decode(dst)) { current=wanted=0; break; }
+            unsigned size=once && length-position<Block ? length-position : Block;
+            if (!size) break;
+            if (!decode(dst,size)) { current=wanted=0; break; }
 #ifdef __3DS__
             DSP_FlushDataCache(dst,Block*sizeof(int16_t));
-            w={}; w.data_vaddr=dst; w.nsamples=Block;
+            w={}; w.data_vaddr=dst; w.nsamples=size;
             ndspChnWaveBufAdd(Channel,&w);
             next=(next+1)%4;
 #else
-            head.store(at+Block,std::memory_order_release);
+            head.store(at+size,std::memory_order_release);
 #endif
         }
     }
 #ifndef __3DS__
     void mix(float* stereo,int frames) {
+        if (paused) return;
         unsigned at=tail.load(std::memory_order_relaxed),end=head.load(std::memory_order_acquire);
         for (int i=0;i<frames && end-at>1;i++) {
             float a=samples[at%Capacity],b=samples[(at+1)%Capacity];

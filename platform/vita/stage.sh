@@ -13,12 +13,14 @@ if ! [ "$(wc -c < "$source_dir/data/script/main.scm")" -eq 3079599 ] ||
 fi
 mkdir -p "$dest"
 set --
-for path in audio/sfx/SCRIPT audio/streams/ambience.dsst SAMP/SAMP.img movies/Logo.mpg models/fronten2.txd models/txd/LOADSCS.txd data models/gta3.img models/gta_int.img models/player.img models/particle.txd \
+for path in audio/sfx/SCRIPT audio/streams/ambience.dsst audio/streams/aa.dsst audio/streams/beats.dsst \
+  audio/streams/175.dbet audio/streams/176.dbet audio/streams/177.dbet audio/streams/178.dbet audio/streams/179.dbet \
+  audio/streams/180.dbet audio/streams/181.dbet audio/streams/182.dbet audio/streams/183.dbet audio/streams/184.dbet SAMP/SAMP.img movies/Logo.mpg models/fronten2.txd models/txd/LOADSCS.txd data models/gta3.img models/gta_int.img models/player.img models/particle.txd \
   models/fonts.txd models/hud.txd models/generic/vehicle.txd anim/anim.img anim/ped.ifp \
   text/american.gxt audio/CONFIG/EventVol.dat audio/CONFIG/BankLkup.dat audio/CONFIG/PakFiles.dat \
   audio/sfx/GENRL audio/sfx/FEET audio/sfx/PAIN_A; do
     case "$path" in
-        audio/sfx/SCRIPT|audio/streams/ambience.dsst|SAMP/SAMP.img|movies/*|models/fronten2.txd|models/txd/LOADSCS.txd)
+        audio/sfx/SCRIPT|audio/streams/*.dsst|audio/streams/*.dbet|SAMP/SAMP.img|movies/*|models/fronten2.txd|models/txd/LOADSCS.txd)
             [ -f "$source_dir/$path" ] || continue ;;
     esac
     if [ "$mode" = --update ]; then
@@ -48,3 +50,4 @@ done
 if [ "$mode" = --update ]; then
     python3 "$(dirname "$0")/../../tools/stage_files.py" "$source_dir" "$dest" "$@"
 fi
+python3 "$(dirname "$0")/../../tools/stage_archive.py" "$source_dir" "$dest"

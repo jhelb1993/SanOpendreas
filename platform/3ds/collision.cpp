@@ -1,3 +1,5 @@
+#include "platform/pc/script_world.h"
+#include "platform/pc/placement_query.h"
 #include "platform/pc/online_world.h"
 #include "platform/nds/assets/ds_formats.h"
 #include "game/collision.h"
@@ -174,6 +176,25 @@ bool model(const col::ModelIndex &r, col::Model *m) {
            r.size;
 }
 } // namespace collision_source
+int pc_scm::placementState(int model,float x,float y,float z,float best,bool smashedOnly,int state) {
+    if (!grid || !instances || !props || model<=0 || model>=20000 || !collisionSlots[model]) return state;
+    roadside::Query query{x,y,z,best,smashedOnly,state};
+    const float radius=sqrtf(best);
+    for (int row=0;row<header.gridH;row++) {
+        float by=header.originY+row*header.sectorSize;
+        if (by>y+radius || by+header.sectorSize<y-radius) continue;
+        for (int col=0;col<header.gridW;col++) {
+            float bx=header.originX+col*header.sectorSize;
+            if (bx>x+radius || bx+header.sectorSize<x-radius) continue;
+            const auto& cell=grid[row*header.gridW+col];
+            for (unsigned i=0;i<cell.count;i++) {
+                const auto& in=instances[cell.first+i];
+                if (props[in.model].id==model && query.visit(in)) return query.state;
+            }
+        }
+    }
+    return query.state;
+}
 namespace world {
 int numModels() { return header.numModels; }
 const Stats &stats() { return ::stats; }

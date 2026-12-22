@@ -1,3 +1,4 @@
+#include "platform/pc/script_hud.h"
 #include <initializer_list>
 #include <new>
 #include "platform/pc/preview.h"
@@ -435,14 +436,83 @@ struct Entry {
     }
 } cache[24];
 
+// Script bindings outlive individual HUD draws. Never evict a bound sprite
+// to make room for a multiplayer preview. Duplicate bindings share one upload.
+constexpr int Slots=scm::SpriteCommands::Slots;
+Entry scriptCache[Slots];
+Entry* bound[Slots]{};
+bool rebuildScripts=false;
+
 Entry* lookup(const Label& label) {
     for (auto& e:cache) if (e.matches(label)) return &e;
     return nullptr;
 }
+void loadVisible(original_world& world,const Label& next) {
+    Entry* slot=nullptr;
+    for (auto& e:cache) if (!e.visible) {
+        slot=&e;
+        if (!e.used) break;
+    }
+    if (slot) slot->load(world,next);
+}
+}
+
+void scriptTextures(original_world& world,scm::SpriteCommands& queue,unsigned* textures) {
+    if (queue.dirty || rebuildScripts) {
+        // Match retained textures before reclaiming slots for new dictionaries.
+        for (auto& e:scriptCache) e.visible=false;
+        int next=-1;
+        queue.dirty=rebuildScripts=false;
+        for (int i=0;i<Slots;i++) {
+            auto& b=queue.bindings[i];
+            bound[i]=nullptr;
+            b.changed=b.preload=false;
+            if (!b.name[0]) continue;
+            char key[35];
+            snprintf(key,sizeof key,"%s:%s",b.dictionary,b.name);
+            for (auto& e:scriptCache) if (e.used && !strcasecmp(e.name,key)) {
+                bound[i]=&e;
+                e.visible=true;
+                break;
+            }
+            if (!bound[i]) {
+                b.preload=true;
+                if (next<0) next=i;
+            }
+        }
+        for (auto& e:scriptCache) if (e.used && !e.visible) e.reset();
+        // One new TXD upload per HUD tick. Visible requests take priority.
+        for (int i=0;i<queue.count;i++) {
+            int slot=queue.draws[i].slot;
+            if (slot && queue.bindings[slot-1].preload) { next=slot-1; break; }
+        }
+        if (next>=0) {
+            const auto& b=queue.bindings[next];
+            Label l{};
+            l.style=4;
+            snprintf(l.text,sizeof l.text,"%s:%s",b.dictionary,b.name);
+            for (auto& e:scriptCache) if (!e.used) {
+                e.load(world,l);
+                for (int i=0;i<Slots;i++) {
+                    auto& other=queue.bindings[i];
+                    if (!other.preload) continue;
+                    if (!strcmp(other.dictionary,b.dictionary) && !strcmp(other.name,b.name)) {
+                        other.preload=false;
+                        bound[i]=&e;
+                    } else queue.dirty=true;
+                }
+                break;
+            }
+        }
+    }
+    for (int i=0;i<Slots;i++) textures[i+1]=bound[i] ? bound[i]->texture : 0;
 }
 
 void clear() {
     for (auto& e:cache) e.reset();
+    for (auto& e:scriptCache) e.reset();
+    for (auto& slot:bound) slot=nullptr;
+    rebuildScripts=true;
 }
 void update(original_world& world,const mp::Session& session) {
     for (auto& e:cache) e.visible=false;
@@ -456,12 +526,7 @@ void update(original_world& world,const mp::Session& session) {
     }
     // Pin visible entries before evicting, and limit misses to one per tick.
     if (!next) return;
-    Entry* slot=nullptr;
-    for (auto& e:cache) if (!e.visible) {
-        slot=&e;
-        if (!e.used) break;
-    }
-    if (slot) slot->load(world,*next);
+    loadVisible(world,*next);
 }
 void draw(const Label& l,float x,float y,float w,float h,unsigned rgb) {
     auto e=lookup(l);

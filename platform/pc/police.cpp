@@ -251,6 +251,7 @@ void tick() {
     using namespace pc_car;
     const auto& p=player::g;
     if (!ready || detained) return;
+    for (auto& patrol:patrols) patrol.cop.event.advance(1);
     // CStreaming::StreamCopModels alternates bike and car shifts.
     if (p.wantedLevel>=3 || !pc_scm::rules().copsOnBikes) onBikes=false;
     if (bikeTicks) --bikeTicks;

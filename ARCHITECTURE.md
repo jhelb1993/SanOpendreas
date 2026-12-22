@@ -2198,6 +2198,31 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - Desktop WASD input applies the selected walk, run or sprint speed on
   the first movement tick. Turning while moving still uses pedmove::turn.
   The idle-to-run and idle-to-sprint animation transitions take 50 ms.
+- ARM9 and the shared PC single-player host use `game/sprint_energy.h`
+  at 60 Hz. The DS estimate for stat 22 gives five seconds at stamina
+  zero and eight at 100. Exhaustion blocks sprinting until the reserve
+  exceeds 40 percent. Running restores 15 percent of the drain rate.
+  Walking and resting restore 50 percent. These capacity and restart
+  values are port choices because the reference delegates those functions.
+  0330 bypasses exhaustion for player zero without refilling the reserve.
+  06AF still disables sprinting. PC filters input before weapon handling
+  and locomotion. Actual movement drives energy use and fitness training.
+  Non-BMX vehicles recover energy. Spawn and respawn refill it, while
+  teleports preserve it. Multiplayer movement bypasses offline fatigue.
+- On the shared PC host, SWITCH_WORLD_PROCESSING keeps the script clock
+  running while suppressing movement and scene drawing. Script FX read
+  live slots directly. The HUD draws the night tint before UI elements and
+  scrolls CRED labels on the VM clock. SET_MUSIC_DOES_FADE scales the
+  mission stream independently of SFX and multiplayer streams.
+- Aim + Right accepts a script trip offer. The host services destination
+  prefetch under the fade and checks collision before moving the selected
+  vehicle. A failed probe restores the original collision window. For
+  script-controlled trips, 0A36 consumes the ready flag before DO_FADE.
+  The offline chase camera uses the same zoom factors as the DS host.
+  Closing the in-game server browser triggers 09FA for one VM tick.
+- Offline kills and wrecks feed CDarkel frenzy events at the same
+  transitions that update model totals. The damage log supplies the
+  weapon ID. Repeated damage to a corpse or wreck adds no credit.
 - Offline Linux, Vita and 3DS use pc_street for gunshot reactions and
   crime reports. CEventGunShot checks a 45 m radius. A silenced pistol
   requires a forward view and line of sight. Civilian witnesses break
@@ -2826,6 +2851,198 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   effects remain approximate. Breaking removes both mesh and collision.
   Offline pickups accrue revenue by elapsed game minutes before 094A
   reads the balance. Collection requires leaving and re-entering the pickup.
+- `platform/pc/scm_cars.inc` contains VehicleHost methods for the shared
+  desktop and handheld runtime. The vehicle loading job reads the IDE,
+  handling prices and paint combinations, then scans at most one IPL per
+  step from gta.dat for named garages. Missing optional files leave the
+  corresponding services unavailable. Garage doors have timed script
+  states only. The world meshes and door colliders stay static. The shared
+  CGarage quote checks the target, spray permission and cash before a
+  repair. 0A15 consumes a successful service notification once.
+- CVehicleRecording uses the same `carrec::Bank` and `Track` as the DS.
+  The host resolves data/paths/carrec.img below the game root and services
+  the bank once per offline update. Playback owns the car transform until
+  stopped. Freezing also holds the playback clock. Releasing a pool slot
+  drops clip references, generator ownership and garage targets.
+  The 32 script generators use resident vehicle models. 09E2 passes the
+  script plate through to the parked car on non-ARM9 builds.
+- Script drivers use the existing road follower with per-car route seeds,
+  lane preferences and distinct arrival radii. Temporary actions use
+  `scm::TempDrive` at 60 Hz. Grade checks approximate level transitions.
+  The collision-pending flag refers to the near grid around the player.
+  08A4 and 098D share normalized travel without component mesh animation.
+- The offline vehicle host steps mission trains and aircraft and boat orders
+  at 60 Hz in `scm_trains.inc` and `scm_flight.inc`. Script motion pauses
+  ordinary traffic simulation. The VM receives the vehicle kind from the
+  model so shared winch logic can recognise helicopters and attach loads.
+  Aircraft use `PlaneOrder` and track landing gear travel over 90 ticks.
+  Direct flight and water courses do not plan around obstacles.
+- `script_rails.h` loads one optional track per loading step from
+  `data/Paths/tracks.dat` through `tracks4.dat`. The 3DS staging script
+  copies the complete `data/Paths` directory. Each train needs resident vehicle models
+  and one pool slot per carriage. Two samples per body follow the track.
+  DS and the PC host use `game/train_stations.h` for stock main-line stops
+  and city unlocks. Derailment releases the consist to ordinary physics.
+- `platform/pc/scm_characters.inc` connects character commands to VehicleHost.
+  Seat queries use actual occupants. 0811 also reports a pending vehicle
+  entry, which 09DE tracks separately. 0362 and 09C9 detach the character
+  immediately. 09C9 preserves the seat position and 0362 applies the warp.
+  Collision checks use the shared capsule tests and oriented model bounds.
+  Collision streaming still follows the player.
+- The loading job reads up to 512 entrance records alongside garages.
+  The 3DS stager extracts ENEX and GRGE sections in GTA.DAT order into
+  `data/script_placements.ipl` for packages without the full IPL list.
+  The actor stores a one-based entrance index. 08AD selects the closest
+  entrance and destination area. 094B and 094C describe the source.
+- Desktop pedestrian handles 2–16 and patrol handles 17–26 have independent
+  speech flags. Recycling a handle clears speech and conversation ownership.
+  The shared PedEvent priority window tracks damage and nearby threats.
+  Look tasks drive a separate head rotation after pose blending.
+  The facial talk clip still uses the body animation slot.
+- The PC host dispatches resident NPC tasks through `scm_characters.inc`
+  and `script_tasks.h`. Each resident owns a movement goal. `ped_tasks.inc`
+  uses the shared footprint trail, offset and car approach helpers. Path
+  tasks search up to 64 connected nodes per waypoint and fall back to
+  direct walking if no closer edge is available. No route heap is needed.
+  A leave-and-flee order keeps its destination through the door animation.
+  The VM tracks route legs through the driver's active coordinate order.
+  Temporary driving actions have an independent timer and clear with the task.
+  The host services one requested animation archive per update and exposes
+  script pose task IDs to the VM for paired gestures and cancellation.
+- `scm_world.inc` handles ambient cleanup, parking requests, responder
+  dispatch, fire counts and audio zones. 0994 resolves a permanent mark
+  against pedestrian nodes near the player, ignoring temporary closures.
+  Only wandering and spawning consult these marks. 06D9 preserves released
+  trains while 06DB removes complete consists regardless of ownership.
+  The desktop and 3DS collision grids use the same nearest and smashed-only
+  comparison in `placement_query.h`. Scripted entry history remains distinct
+  from the entrance locks used by radar markers.
+- The PC metadata job reads box and sphere zones from `data/maps/audiozon.ipl`.
+  The 3DS stager resolves the source file case-insensitively and copies it
+  alongside the compact placements. 0917 changes all matching names.
+  `src/audio/zone_track.h` shares the ambience track IDs with the DS mixer.
+- The shared PC host tracks object blips and resolves entry-linked radar
+  positions without moving the underlying target. The VM tracks searchlights.
+  Reverse doors use matching IPL names when explicit source areas are absent.
+  Mission text uses the GXT table selected by 054C. The HUD reads titles and
+  subtitles directly from the VM queues so expiration and clears need no
+  second timer. Offline script sprites use a separate cache for the 65
+  one-based bindings. The HUD services 038F requests even on frames with
+  no draws. Duplicate dictionary and texture pairs share an upload.
+  It prioritizes visible requests and uploads at most one texture per
+  frame. Rebinding or 0391 releases unused textures on the next HUD pass.
+  The 24 TextDraw preview entries remain available for multiplayer.
+  The renderer draws centred quads on either side of the fade pass.
+  `PC_TEST_SCM_MENU=1` checks title, subtitle and sprite pixels on Linux.
+- `platform/pc/scm_audio.inc` connects the VM dialogue channel, four
+  mission slots and two event voices to the shared sound manager. SCRIPT
+  and available speech archives use a 64-entry cache within the existing
+  16 MiB PCM limit. Loading runs in the bank service. Slot references,
+  physical channels and active virtual voices prevent eviction. Dialogue
+  answers use left and right while the question is visible.
+- `MissionStream` loops ambient tracks and plays AA and BEATS once.
+  The service reads DSST data while SDL or NDSP consumes buffered PCM.
+  Beat offsets use DBET rows and the playback cursor. The optional packs
+  are listed in `platform/pc/README.md`. Add `PC_TEST_MISSION_STREAMS=1`
+  to the Linux host review for real stream decoding, pause and end checks.
+- The PC streaming host reads vehicle subtypes from IDE records. Named
+  special characters share the skin cache. Replacing a name retires the
+  old cache entry until its last live actor leaves.
+- `scm_scene.inc` schedules up to 12 destination meshes and 12 collision
+  models using the original or packed placement grid. Directional requests
+  also score a point 32 metres ahead. A VM ticket suspends the requesting
+  thread until completion, area change or a 120-update timeout. Terminating
+  that thread cancels its request. Independent XY collision requests run
+  without suspending the script or replacing the local physics window.
+- PC scripted entrances resolve matching IPL names across source areas with
+  opposite flag 4, following `enex_pack`. Group warps check both ends of
+  the link. Returning to the exterior brings indoor followers back.
+  Mission cleanup restores original flags and releases named skin requests.
+- Garage service and SCM 09D4 suspend pursuit for 20 seconds. The HUD flashes
+  the suspended stars independently of live police dispatch. A new crime
+  restores at least the suspended score subject to the current wanted cap.
+- `game_state_bridge.cpp` reads optional `game:/display.cfg` preferences.
+  The active GXT path also supplies mission text. SCM language queries use
+  the loaded language, including English fallback. Dialogue captions use
+  the subtitle preference and answer choices stay visible independently.
+- `platform/pc/scm_cutscene.h` reads the VER2 directory in batches of 128
+  and parses up to 64 CUT or DAT lines per script update. It allocates the
+  four camera tracks individually with TAG_ANIM. Eye, target, horizontal
+  FOV and roll use the original timestamps and cubic control points.
+  `pc_scm::cameraView` gives active shots priority over gameplay views.
+  The player input path advances the VM and audio while blocking movement
+  during the shot. A fresh skip press after 200 ms ends the shot.
+  Missing data releases the waiting script without setting the skip flag.
+  The shared HUD looks up timed caption keys in the loaded GXT table.
+  Character staging, IFP animation and synchronized speech remain pending.
+- `tools/stage_archive.py` filters original VER2 archives for handhelds.
+  Vita and 3DS staging copy only CUT and DAT entries from anim/cuts.img.
+  Linux uses the original archive. Run PC_TEST_HOST_PORT with PC_TEST_DRIVE
+  and PC_TEST_RULES for the PROLOG1 camera, timing and interruption checks.
+- The PC vehicle host tracks script remote control separately from the
+  horn input. It uses the active vehicle for driving and the camera, hides
+  the driver, and saves the on-foot pose for release. Removing a borrowed
+  car from remote control leaves it in the pool. Explicit release deletes
+  a temporary car, while explosions retain the wreck for blast processing.
+- Offline object targeting uses the weapon ray and the nearest collision
+  hit. Only visible targetable props in the current area qualify. Only
+  fired player shots record static model indices for 0A3A and 0A3B.
+  The mouse setting in display.cfg drives SDL vertical motion and 0A4C.
+- The PC host draws 03BC markers as red cylinders using the checkpoint
+  renderer and a 2048 ms pulse. The 16 slots belong to their creation
+  area. Handles encode the generation above six slot bits. Checkpoints
+  occupy slots 0–31 and cylinders 32–47. Removal checks the full handle.
+  Stopping the script runtime clears the cylinders.
+- Shop metadata comes from the shared VM stock and price tables. The
+  Linux host tests cover overrides, GXT labels, clothing metadata and
+  the lifetime of named background threads started by 004F and 00D7.
+- For 04ED, 04EE and 04EF the host uses the shared animation store.
+  The script tick services pending IFP requests. Removing a library
+  cancels pending work or detaches referenced clips until their owners
+  release them. The Linux host fixture exercises DANCING and bd_clap.
+- The shared PC host draws area-matched script fires in `heavy.cpp`.
+  In `scm_world.inc`, eligible fires get a 1 in 128 spread chance per
+  20 ms of simulated time using a random stream separate from SCM.
+  Each horizontal axis samples a value from -1 to 1 with a shared scale
+  of 2 to 3 metres. A candidate needs dry ground and a clear path.
+  A parent may spawn several children. Each child consumes one generation
+  along its own branch. Spread requires six free slots out of 16 before
+  allocation. The remaining five are available for direct ignition.
+  A newly created child first rolls on the next simulation step. After a
+  stall the host processes at most 50 spread steps and ages the full interval.
+  On a 1 in 16 merge roll, an eligible ground fire samples one pool slot.
+  It can absorb a nearby ordinary ground fire of strength one or less within
+  3.5 m in the same area. Script-owned and attached targets are protected.
+  Each merge adds one strength level up to three and ensures at least seven
+  seconds of burn time. Ordinary children start with 20 to 26 seconds.
+  On-foot player contact within 1.2 squared metres creates
+  one seven-second burn. 055D protects against ignition, burn damage and
+  weapon causes 18 and 37. Damage uses elapsed milliseconds and carries
+  fractional points across frames. Armour absorbs damage first. The default
+  rates are 25 HP/s for NPCs and 8.25 for the player. NPC damage scales
+  with the model's defence weakness from `peds.ide` and `pedstats.dat`.
+  0325 and 06F5 use the transformed automobile headlight position plus
+  0.15 m in world Z. Other vehicles and missing dummies use the vehicle
+  position. Script-owned fire does not damage the engine until released. Released fires cost 60 HP/s
+  for their remaining lifetime. Engine damage can still trigger the normal
+  fuse. 0980 stops vehicle fires without reviving wrecks. Flame visibility
+  does not affect damage. These host rules stay outside multiplayer.
+- The PC host feeds 0297, 0298 and 0806 from player damage events.
+  CDarkel uses the same 800 signed 16-bit model counts for pedestrian
+  deaths and destroyed vehicles. The VM maintains their sum on each hit
+  that earns credit. The living-to-dead transition and vehicle wreck
+  guard prevent duplicate credit. A reset clears both counts and sum.
+  Only the built-in PCDRIVE program receives local damage event threads.
+  Other scripts can read the counters without inheriting player credit
+  for arbitrary DAMAGE_CHAR instructions.
+- The offline PC damage path checks 054A before reporting a bullet hit
+  on an occupant. Ramming and run-over events store the vehicle as the
+  damage source for 051B. The shared 051A query resolves the current
+  occupant from that vehicle. Drive-by shots retain the shooter as source.
+- `node tools/scm_partial_list.mjs --priorities` groups remaining PC
+  reviews with known limitations by gameplay area. Host fixtures for
+  these commands declare their expected dispatch kind explicitly. A PC
+  review leaves the dispatch audit and NDS/DSi results unchanged.
 - `node tools/scm_partial_list.mjs --adapters` groups unverified PC
   adapter candidates by service. The last two TSV columns identify
   inherited virtuals and all detected host calls. Inspect the active
@@ -3977,14 +4194,20 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   the 32-quad limit. 03A1 uses the separate location ring queue at half diameter.
   Handles include a serial to protect reused slots. Zero signals allocation failure.
   An extinguished script fire retains its position and handle until removal.
-  Propagation creates at most one child per generation every 1.5 seconds at the
-  parent's height. Released fires and one-shot particles expire on script time.
+  ARM9 attempts one child per generation after 1.5 seconds at the
+  parent's height. 02CF snapshots its generation count capped by 0828 at ignition.
+  Re-igniting a target invalidates the old handle and restarts its timer.
+  0986 drops script ownership. Released fires survive 031A. The default
+  release timer is three seconds. PC ground fires retain any longer running
+  timer and lose one strength level at expiry, then another every seven
+  seconds. PC children inherit script ownership separately from handles,
+  so 031A removes them until release. One-shot particles age independently.
   Mission finish and thread-pool reset discard all slots. Effects are transient.
   `weaponmodel.cpp` draws up to 32 area-filtered quads using the existing glow
   and puff textures. FX names select flame, smoke, water, spark or generic dust.
   The extinguisher and 0980 affect these fires. 0325 and 0326 bind a slot to
   a vehicle or actor until extinguished, removed or dead. The VM samples positions
-  before script dispatch. NPCs lose five health every 500 ms and susceptible cars
+  before script dispatch. On ARM9, NPCs lose five health every 500 ms and susceptible cars
   explode after five seconds. CJ uses the existing proximity check with 055D immunity.
   Sphere and box queries (06C3, 0786) include active script fires, ground fires
   and burning vehicles in the current area, counting attached vehicle fires once.
@@ -4492,9 +4715,10 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
 - 07A7 uses the task queue. CJ flies with the D-pad, X to climb, A to descend
   and Y to exit. NPCs hover two metres above their starting point. This uses
   existing poses and has no dedicated jetpack model or flight dynamics.
-- 0297 clears the per-model counts (0298) and total (0806) of pedestrian deaths
-  attributed to the player by the resident ped damage path. The total keeps
-  growing after the first 16 distinct model IDs fill the table.
+- On ARM9, 0297 clears the per-model counts (0298) and total (0806) of
+  pedestrian deaths attributed to the player by the resident ped damage
+  path. The total keeps growing after the first 16 distinct model IDs fill
+  the table.
 - 0457, 0458 and 068C read the same lock as the aiming marker. The player
   stores a resident ped slot or a script object handle. Removing the target
   clears the lock. Ambient peds qualify for 068C without a script handle.

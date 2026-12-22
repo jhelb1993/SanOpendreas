@@ -440,7 +440,8 @@ int main() {
         C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
         C3D_AlphaTest(true, GPU_GREATER, 114);
         C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-        if (world)
+        const bool drawScene=!ready || explore || pc_process_world();
+        if (world && drawScene)
             vita::drawWorld(view, ready || connecting ? env.light : nullptr, game.clock.hour,
                             ready || connecting ? game.view_range : 150);
         if (connecting) {
@@ -449,7 +450,7 @@ int main() {
                 pc_water_draw(&game);
             }
             mp_restore_view(&game,&savedView);
-        } else if (ready && !explore) {
+        } else if (ready && !explore && drawScene) {
             if (game.draw_vehicle)
                 game.draw_vehicle(env.light);
             if (game.draw_peds)

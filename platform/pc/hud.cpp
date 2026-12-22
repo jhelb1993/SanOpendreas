@@ -1,3 +1,7 @@
+#include "platform/pc/script_hud.h"
+#include "platform/pc/preview.h"
+#include "platform/pc/script_world.h"
+#include "platform/pc/game_state_bridge.h"
 #include "game/scm_vm.h"
 #include "platform/pc/preview_assets.h"
 #include "platform/pc/textdraw.h"
@@ -331,12 +335,14 @@ void markers(const original_world& world,float c,float s,float radius) {
     }
     for (size_t i=0;i<world.landmark_count;i++) {
         const auto& l=world.landmarks[i];
+        if (fabsf(l.x-p.x)>range || fabsf(l.y-p.y)>range || !pc_scm::entranceEnabled(l.x,l.y)) continue;
         draw(l.x,l.y,l.sprite,6,true,scm::hudColour(4));
     }
     for (const auto& m:traces.slots) {
-        if (!traces.visible(m) || !m.radius) continue;
+        float x,y;
+        if (!m.radius || !pc_scm::markerPosition(m,x,y)) continue;
         unsigned sprite=m.target==scm::ScriptRadar::Coord || m.target==scm::ScriptRadar::Contact ? m.handle : 0;
-        draw(m.x,m.y,sprite,fminf(18,5.f*m.radius),m.shortRange && !(m.always && traces.zoom),m.tint());
+        draw(x,y,sprite,fminf(18,5.f*m.radius),m.shortRange && !(m.always && traces.zoom),m.tint());
     }
 }
 
@@ -497,7 +503,8 @@ void stats(const pc_world_view& view,float right) {
         glRectf(right-204,y+3,right-204+201*fmaxf(0,p.breath)/p.maxBreath,y+17);
     }
     if (hidden==Flash::Wanted) return;
-    for (int i=0;i<p.wantedLevel;i++) {
+    const int suspended=pc_scm::suspendedStars(true);
+    for (int i=0;i<(suspended ? suspended : p.wantedLevel);i++) {
         const float x=right-16-34*i,y=(armoured ? 185 : 160)+(breathing ? 25 : 0);
         for (int layer=0;layer<2;layer++) {
             if (layer) glColor3ub(255,191,50);
@@ -541,6 +548,10 @@ extern "C" int pc_hud_step(pc_world_view* view) {
 }
 
 // CRadar::Draw3dMarkers. Match the DS script ring independently of HUD visibility.
+extern "C" int pc_process_world(void) {
+    return mp_playing() || mp_connecting() || pc_scm::rules().processWorld;
+}
+
 extern "C" void pc_draw_world_blips(const pc_world_view* view) {
     const auto& radar=pc_radar::traces();
     bool drawing=false;
@@ -628,9 +639,10 @@ void pc_menu_text(const char *s,float x,float y,float size,unsigned rgb) {
     glDisable(GL_TEXTURE_2D);
 }
 
-namespace { void scriptHud(float width,float height); }
+namespace { void scriptHud(original_world& world,float width,float height); }
 
-extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float dt) {
+extern "C" void pc_hud_draw(pc_world_view* view,int width,int height,float dt) {
+    pc_game_viewport(width,height);
     if (width<=0 || height<=0 || (job<=Side*Side && !mp_connecting())) return;
     float scale=fminf(height/720.f,width/960.f);
     glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT|GL_TEXTURE_BIT|GL_TRANSFORM_BIT);
@@ -646,6 +658,13 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
     glMatrixMode(GL_MODELVIEW);
     glPushMatrix();
     glLoadIdentity();
+    if (!mp_playing() && !mp_connecting()) {
+        const auto& rules=pc_scm::rules();
+        if (!rules.processWorld) glColor3ub(0,0,0);
+        else if (rules.presentation.vision==scm::Presentation::Night) glColor4ub(30,235,65,95);
+        if (!rules.processWorld || rules.presentation.vision==scm::Presentation::Night)
+            glRectf(0,0,width/scale,height/scale);
+    }
     if (mp_game::widescreen()) {
         // Draw before server TextDraws, chat and dialogs so they remain usable.
         const float h=height/scale, bar=h/8;
@@ -697,7 +716,7 @@ extern "C" void pc_hud_draw(const pc_world_view* view,int width,int height,float
         if (mp_dead() || pc_car::deathBanner()) digits("WASTED",width/scale*.5f+132,height/scale*.43f,44,77,196,39,39);
         else if (pc_police::banner()) digits("BUSTED",width/scale*.5f+132,height/scale*.43f,44,77,121,175,226);
     }
-    if (!mp_playing() && !mp_visible() && !mp_connecting()) scriptHud(width/scale,height/scale);
+    if (!mp_playing() && !mp_visible() && !mp_connecting()) scriptHud(view->world,width/scale,height/scale);
     mp_draw(width/scale,height/scale);
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
@@ -902,12 +921,8 @@ pc_textdraw::Bounds pc_textdraw::layout(const mp::Session::Label& l,float width,
 namespace {
 // Script coordinates use 640x480 and a full glyph height. Keep the network
 // TextDraw canvas and size limits independent of these native commands.
-const char* scriptString(const char* key) {
-    const auto* value=reinterpret_cast<const char*>(TheText.get(key));
-    return value && *value && strcmp(value,"MISSING") ? value : nullptr;
-}
 void scriptLine(const scm::TextDraw& line,int fade) {
-    const auto* source=scriptString(line.key);
+    const auto* source=pc_scm::messageText(line.key);
     if (!source) return;
     const auto& s=line.style;
     const unsigned opacity=s.beforeFade ? 31-fade : 31;
@@ -943,7 +958,7 @@ void scriptPanel(const scm::ScriptMenu& p) {
     auto label=[](int left,int top,int width,int align,unsigned colour,const char* key,
                   const scm::ScriptMenu::Cell* cell=nullptr) {
         if (!*key || width<4) return;
-        const char* source=scriptString(key);
+        const char* source=pc_scm::messageText(key);
         scm::TextDraw line{};
         if (cell) {
             line.count=cell->count;
@@ -996,7 +1011,7 @@ void scriptPanel(const scm::ScriptMenu& p) {
 void missionValues(const scm::MissionHud& hud) {
     auto row=[](const scm::HudValue& value,int y,bool timer) {
         if (!value.ref || ((value.flashMs/125)&1)) return;
-        const char* label=*value.key ? scriptString(value.key) : nullptr;
+        const char* label=*value.key ? pc_scm::messageText(value.key) : nullptr;
         if (label) {
             float size=fminf(13,13*140/fmaxf(1,pc_text_width(label,13,128)));
             float x=520-pc_text_width(label,size,128);
@@ -1031,7 +1046,7 @@ void missionValues(const scm::MissionHud& hud) {
     row(hud.timer,135,true);
     for (int i=0;i<4;++i) row(hud.counters[i],155+20*i,false);
     if (!hud.help.active()) return;
-    const auto* source=scriptString(hud.help.key);
+    const auto* source=pc_scm::messageText(hud.help.key);
     if (!source) return;
     mp::Session::Label l{};
     hud.help.format(source,nullptr,l.text,sizeof l.text);
@@ -1041,26 +1056,150 @@ void missionValues(const scm::MissionHud& hud) {
     layoutLabel(l,640,480,true,false,0,true);
 }
 
-void scriptHud(float width,float height) {
+void missionPrint(const scm::MissionHud& hud,bool big) {
+    const auto& msg=big ? hud.big : hud.small;
+    if (!msg.active()) return;
+    const char* source=pc_scm::messageText(msg.key);
+    if (!source) return;
+    mp::Session::Label l{};
+    msg.format(source,*msg.replacement ? pc_scm::messageText(msg.replacement) : nullptr,l.text,sizeof l.text);
+    const bool right=big && (msg.style==1 || msg.style==6);
+    l.x=right ? 610 : !big && hud.customPosition ? hud.margin : 320;
+    l.y=!big ? 410 : right ? 370 : msg.style==4 ? 105 : 195;
+    l.w=big ? .85f : .48f; l.h=big ? 1.8f : 1.f;
+    l.style=big ? 2 : 1;
+    l.flags=(right ? 4 : 8)|16;
+    l.bottom=!big && hud.customPosition && hud.messageWidth>0 ? hud.messageWidth : 560;
+    l.right=l.x+(right ? -l.bottom : l.bottom);
+    l.colour=big ? 0xff66bfee : 0xffffffff;
+    l.background=0xff000000; l.outline=big ? 2 : 1;
+    layoutLabel(l,640,480,true,false,0,true);
+}
+
+void conversationHud(const scm::Conversation& chat) {
+    mp::Session::Label l{};
+    l.x=320; l.bottom=560; l.right=600;
+    l.w=.46f; l.h=.95f; l.style=1; l.flags=8|16;
+    l.colour=0xffffffff; l.background=0xff000000; l.outline=1;
+    if (chat.captions && pc_game_subtitles()) {
+        if (const char* text=pc_scm::messageText(chat.key())) {
+            snprintf(l.text,sizeof l.text,"%s",text);
+            l.y=365;
+            layoutLabel(l,640,480,true,false,0,true);
+        }
+    }
+    if (!chat.choosing()) return;
+    l.bottom=260; l.y=418; l.colour=0xff66bfee;
+    for (int i=0;i<2;i++) {
+        const auto* text=pc_scm::messageText(chat.nodes[chat.index].answer[i]);
+        snprintf(l.text,sizeof l.text,"%s  %s",i ? "RIGHT" : "LEFT",text ? text : (i ? "No" : "Yes"));
+        l.x=i ? 465 : 175; l.right=l.x+l.bottom;
+        layoutLabel(l,640,480,true,false,0,true);
+    }
+}
+
+void scriptQuads(scm::SpriteCommands& q,const unsigned* textures,bool before) {
+    for (int i=0;i<q.count;i++) {
+        auto& d=q.draws[i];
+        if (d.beforeFade!=before) continue;
+        if (!(fabsf(d.x)+fabsf(d.width)*.5f<2600 && fabsf(d.y)+fabsf(d.height)*.5f<2000)) continue;
+        d.pending=d.slot && !textures[d.slot];
+        if (d.pending) continue;
+        if (d.slot) {
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D,textures[d.slot]);
+        } else glDisable(GL_TEXTURE_2D);
+        const float angle=d.angle*.01745329252f,c=cosf(angle),s=sinf(angle);
+        glColor4ub(d.colour.r,d.colour.g,d.colour.b,d.colour.a);
+        glBegin(GL_QUADS);
+        for (int j=0;j<4;++j) {
+            float u=j==1 || j==2, v=j>=2;
+            float x=(u-.5f)*d.width,y=(v-.5f)*d.height;
+            glTexCoord2f(u,v);
+            glVertex2f(d.x+x*c-y*s,d.y+x*s+y*c);
+        }
+        glEnd();
+    }
+    glDisable(GL_TEXTURE_2D);
+    glColor4ub(255,255,255,255);
+}
+
+void scriptHud(original_world& world,float width,float height) {
     const auto& vm=pc_scm::runtime();
     const auto& text=vm.textCommands();
     const auto& fade=vm.fade();
     const auto& hud=vm.missionHud();
     const bool show=vm.visibility().hud || hud.force;
-    bool values=show && (hud.timer.ref || hud.statMs || hud.help.active());
+    auto& sprites=pc_scm::scriptSprites();
+    const char* caption=pc_game_subtitles() ? pc_scm::cutsceneCaption() : nullptr;
+    bool values=show && (vm.conversation().visible() || hud.small.active() || hud.big.active() || hud.timer.ref || hud.statMs || hud.help.active());
     if (show) for (const auto& c:hud.counters) values|=c.ref!=nullptr;
-    if (!text.count && !vm.panel(0) && !vm.panel(1) && !fade.alpha && !values) return;
+    unsigned textures[scm::SpriteCommands::Slots+1]{};
+    if (sprites.dirty || sprites.count) preview::scriptTextures(world,sprites,textures);
+    const auto& credits=vm.rules().presentation.credits;
+    if (!vm.tripOffered() && !credits.running && !caption && !sprites.count && !text.count && !vm.panel(0) && !vm.panel(1) && !fade.alpha && !values) return;
     glDisable(GL_TEXTURE_2D);
     glPushMatrix();
     glLoadIdentity();
+    const float scale=fminf(width/640,height/480);
+    auto canvas=[&] {
+        glTranslatef((width-scale*640)/2,(height-scale*480)/2,0);
+        glScalef(scale,scale,1);
+    };
+    canvas();
+    if (vm.tripOffered()) {
+        mp::Session::Label l{};
+        l.x=320; l.y=403; l.bottom=580; l.right=610;
+        l.w=.46f; l.h=.95f; l.style=1; l.flags=8|16;
+        l.colour=0xffffffff; l.background=0xff000000; l.outline=1;
+        snprintf(l.text,sizeof l.text,"Aim + Right   Skip trip");
+        layoutLabel(l,640,480,true,false,0,true);
+    }
+    if (credits.running) {
+        // CCredits::Render uses the same GXT row order and clock as the VM.
+        const int offset=int(credits.elapsed/credits.pixelMs);
+        mp::Session::Label l{};
+        l.x=320; l.bottom=600; l.right=620;
+        l.w=.46f; l.h=.95f; l.style=1; l.flags=8|16;
+        l.colour=0xffffffff; l.background=0xff000000; l.outline=1;
+        for (int row=offset>credits.height ? (offset-credits.height)/credits.spacing : 0;
+             row<credits.rows(); ++row) {
+            int y=credits.height+row*credits.spacing-offset;
+            if (y>=credits.height) break;
+            char key[16];
+            snprintf(key,sizeof key,"CRED%03d",credits.key(row));
+            if (const char* line=pc_scm::messageText(key)) {
+                snprintf(l.text,sizeof l.text,"%s",line);
+                l.y=y*2.5f;
+                layoutLabel(l,640,480,true,false,0,true);
+            }
+        }
+    }
+    scriptQuads(sprites,textures,true);
+    if (show && hud.titleBeforeFade) missionPrint(hud,true);
     if (fade.alpha) {
+        glLoadIdentity();
+        glDisable(GL_TEXTURE_2D);
         glColor4ub(fade.r,fade.g,fade.b,fade.alpha*255/31);
         glRectf(0,0,width,height);
+        canvas();
     }
-    const float scale=fminf(width/640,height/480);
-    glTranslatef((width-scale*640)/2,(height-scale*480)/2,0);
-    glScalef(scale,scale,1);
-    if (values && !fade.alpha) missionValues(hud);
+    scriptQuads(sprites,textures,false);
+    if (caption && !fade.alpha) {
+        if (const char* line=pc_scm::messageText(caption)) {
+            mp::Session::Label l{};
+            l.x=320; l.y=390; l.bottom=560; l.right=600;
+            l.w=.46f; l.h=.95f; l.style=1; l.flags=8|16;
+            l.colour=0xffffffff; l.background=0xff000000; l.outline=1;
+            snprintf(l.text,sizeof l.text,"%s",line);
+            layoutLabel(l,640,480,true,false,0,true);
+        }
+    } else if (values && !fade.alpha) {
+        missionValues(hud);
+        if (vm.conversation().visible()) conversationHud(vm.conversation());
+        else missionPrint(hud,false);
+    }
+    if (show && !hud.titleBeforeFade) missionPrint(hud,true);
     glDisable(GL_TEXTURE_2D);
     for (int i=0;i<text.count;++i) scriptLine(text.lines[i],fade.alpha);
     glScalef(2.5f,2.5f,1);
