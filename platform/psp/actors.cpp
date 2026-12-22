@@ -1,3 +1,4 @@
+#include "game/vehicle_damage.h"
 #include "game/traffic_route.h"
 #include "game/pursuit.h"
 #include "game/dispatch.h"
@@ -334,7 +335,7 @@ bool drive(Actor& a,Controls in,float dt) {
             const bool front=i==0;
             float grip=handling::axleForce(h.grip*dir.roadGrip*handling::ContactGrip,h.tractionBias,front);
             const float demand=in.brake && !front ? 100.f : braking ?
-                handling::axleForce(h.brake,h.brakeBias,front) : 0.f;
+                handling::axleForce(h.brake*fabsf(throttle),h.brakeBias,front) : 0.f;
             if (demand>grip) grip*=h.loss;
             const unsigned axle=(a.flats>>(2*i))&3;
             const float contacts=2.f-.5f*((axle&1)+(axle>>1));
@@ -343,7 +344,7 @@ bool drive(Actor& a,Controls in,float dt) {
         a.speed=approach(a.speed,0,stop*dt);
     } else if (in.brake) a.speed=approach(a.speed,0,(sliding ? .72f : 1.6f)*h.brake*dt);
     else if (frontDecel) a.speed=approach(a.speed,0,frontDecel*dt);
-    else if (braking) a.speed=approach(a.speed,0,h.brake*dt);
+    else if (braking) a.speed=approach(a.speed,0,h.brake*fabsf(throttle)*dt);
     else if (!throttle) a.speed=approach(a.speed,0,(.65f+.003f*a.speed*a.speed)*dt);
     else {
         float limit=(throttle<0 ? h.reverse : h.limit)*(a.flats ? .68f : 1.f);
@@ -599,12 +600,20 @@ void panelHit(Actor& a,Point hit,bool heavy) {
         if (heavy || hit.y-a.y>=1.05f) vehicle_action::mark(a.panels,1u<<Glass);
     } else if (fabsf(front)<1.5f) vehicle_action::mark(a.panels,1u<<(side<0 ? Left : Right));
 }
-void dent(Actor& a,float speed,Point where) {
-    if (&a==driver && bike(a)) a.impactSpeed=fmaxf(a.impactSpeed,speed);
-    if (speed<3 || !a.condition) return;
-    panelHit(a,where,speed>8);
-    int loss=int((speed-2)*22*rig(a).damage);
-    if (loss && driver) a.playerDamage=true;
+void dent(Actor& a,float speed,Point where,const Actor* source=nullptr,float nx=0,float nz=0) {
+    if (&a==driver && bike(a) && speed>0) {
+        // CBike::DamageKnockOffRider. The PSP contact solver is planar.
+        const float s=sinf(a.yaw),c=cosf(a.yaw);
+        const float weight=.6f*fabsf(nx*s-nz*c)+.45f*fabsf(nx*c+nz*s);
+        a.impactSpeed=fmaxf(a.impactSpeed,speed*weight);
+    }
+    const auto& h=rig(a);
+    const float intensity=speed*h.mass/50;
+    if (intensity<=vehicle_damage::threshold(h.mass) || !a.condition) return;
+    if (component(intensity,vehicle_damage::Part::Panel)) panelHit(a,where,intensity>h.mass*.2f);
+    const bool playerSource=source && source==driver;
+    int loss=int(vehicle_damage::healthLoss(intensity,h.mass,h.damage,&a==driver,playerSource,false));
+    if (loss) a.playerDamage=playerSource;
     a.condition=vehicle_action::afterHit(a.condition,loss);
     if (&a==driver) sfx::play(sfx::Crash,fminf(.72f,speed*.06f));
     impact(where,Spark);
@@ -645,8 +654,8 @@ void collide(Actor& a,Actor& b,float dt) {
     a.spin+=arm*(ax*nz-az*nx)*fminf(da*.08f,.9f);
     b.recoil=.65f;
     Point hit{a.x+arm*ax-nx,a.y+.75f,a.z+arm*az-nz};
-    dent(a,da,hit);
-    dent(b,db,hit);
+    dent(a,da,hit,&b,nx,nz);
+    dent(b,db,hit,&a,-nx,-nz);
 }
 void roll(Actor& a,float dt) {
     auto v=velocity(a);
@@ -666,7 +675,7 @@ void roll(Actor& a,float dt) {
         float nx=wall.x/d,nz=wall.z/d;
         float closing=-v.x*nx-v.z*nz;
         impulse(a,1.12f*closing*nx,1.12f*closing*nz);
-        dent(a,closing,{a.x-2*nx,a.y+.7f,a.z-2*nz});
+        dent(a,closing,{a.x-2*nx,a.y+.7f,a.z-2*nz},nullptr,nx,nz);
     } else if (blocked) a.speed=a.lateral=0;
     a.phase=fmodf(a.phase+a.speed*dt/(a.model==BMX ? .27f : a.model==NRG ? .34f : .35f),6.283185f);
 }
@@ -881,7 +890,7 @@ void eject(Actor& a,Velocity v) {
     driver=nullptr;
     ride=0;
     hero.x=a.x; hero.y=a.y; hero.z=a.z; hero.yaw=a.yaw; hero.speed=0;
-    hurt(int(fminf(100,impactSpeed*1.7f)));
+    hurt(int(lroundf(vehicle_damage::fallDamage(impactSpeed*12,true))));
     float side=a.lean<0 ? -1.f : 1.f;
     tumble={.001f,.58f*v.x+side*2*cosf(a.yaw),.58f*v.z+side*2*sinf(a.yaw),a.height+.38f,2.5f};
     a.height=a.vertical=a.pitch=a.pitchRate=a.lean=a.impactSpeed=0;
@@ -1616,15 +1625,14 @@ void chase(Actor& car,Unit& u,float dt,unsigned level) {
     float d=separation(car,a);
     const float speed=driver ? distance(a.speed,a.lateral) : a.speed;
     const bool stop=!driver || speed<2;
-    const float cruise=pursuit::cruiseSpeed(level,rig(car).gearTop/50.f);
-    float desired=pursuit::chaseSpeed(cruise,level,d,driver!=nullptr,speed);
+    const float cruise=pursuit::cruiseSpeed(level,rig(car).limit/50.f);
+    float desired=pursuit::chaseSpeed(cruise,level,hypotf(d,a.y-car.y),driver!=nullptr,speed);
     while (u.hops) {
         auto& n=graph[u.path[u.next]];
         if (distance(n.x*.125f-car.x,-n.y*.125f-car.z)>2) break;
         ++u.next; --u.hops;
     }
     float dx=a.x-car.x,dz=a.z-car.z;
-    const float forward=dx*sinf(car.yaw)-dz*cosf(car.yaw);
     const bool direct=!u.hops || d<=14;
     if (!direct) {
         auto& n=graph[u.path[u.next]];
@@ -1638,7 +1646,7 @@ void chase(Actor& car,Unit& u,float dt,unsigned level) {
     }
     float error=angle(atan2f(dx,-dz)-car.yaw);
     if (stop) {
-        desired=pursuit::approachSpeed(desired,cruise,d,driver!=nullptr,direct,forward,1);
+        desired=pursuit::approachSpeed(desired,d,driver!=nullptr,direct,1);
         if (d<=(driver ? 9.f : 7.f)) desired=error=0;
     }
     car.yaw=angle(car.yaw+approach(0,error,dt*2.3f));
@@ -2405,7 +2413,7 @@ bool panelsForTest() {
             if (!(mask&(1u<<k))) return false;
     }
     a.yaw=0;
-    dent(a,10,{a.x,a.y+1,a.z-2});
+    dent(a,11,{a.x,a.y+1,a.z-2});
     dent(a,5,{a.x-1,a.y+1,a.z});
     dent(a,5,{a.x+1,a.y+1,a.z});
     return a.panels==((1u<<Hood)|(1u<<Glass)|(1u<<Left)|(1u<<Right));

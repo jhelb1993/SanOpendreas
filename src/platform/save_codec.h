@@ -317,9 +317,7 @@ static ReadStatus decode(FILE* file, Progress& out, Extras* extra=nullptr) {
 	return ReadStatus::INVALID;
 }
 
-static bool encode(FILE* file,const Progress& progress,const Extras* extra=nullptr) {
-	if (!file) return false;
-	RecordV14 data{};
+static void pack(RecordV14& data,const Progress& progress,const Extras* extra) {
 	auto& record=data.prefix;
 	memcpy(record.tuning,progress.tuning,sizeof record.tuning);
 	memcpy(record.cars,progress.cars,sizeof record.cars);
@@ -371,6 +369,13 @@ static bool encode(FILE* file,const Progress& progress,const Extras* extra=nullp
         data.extra=*extra;
         data.crc=crc32(&data,sizeof data-sizeof data.crc);
     }
+}
+
+static bool encode(FILE* file,const Progress& progress,const Extras* extra=nullptr) {
+    if (!file) return false;
+    RecordV14 data{};
+    pack(data,progress,extra);
+    const auto& record=data.prefix;
     const size_t bytes=extra ? sizeof data : sizeof record;
     const bool ok=fwrite(&data,bytes,1,file)==1 && fflush(file)==0;
     return fclose(file)==0 && ok;

@@ -1,3 +1,4 @@
+#include "game/vehicle_damage.h"
 #include "platform/pc/checkpoints.h"
 #include "game/sprint_energy.h"
 #include "game/world.h"
@@ -26,6 +27,7 @@
 #include "game/road_props.h"
 #include "game/waterlevel.h"
 #include "game/skidmarks.h"
+#include "game/vehicle_environment.h"
 #include "game/weather.h"
 #include <math.h>
 #include <initializer_list>
@@ -34,12 +36,12 @@
 namespace pc_car {
 Car cars[Capacity]{};
 int selected;
-static bool night;
+static vehicle_environment::Lighting lighting{12,0,0};
 static float blink,effects;
 float effectTime() { return effects; }
-void lightClock(int hour,float dt) {
+static void lightClock(unsigned hour,unsigned minute,float dt) {
     effects+=dt;
-    night=hour>=20 || hour<6;
+    lighting=vehicle_environment::lighting(hour,minute,weather::g.foggyness,weather::g.wetRoads);
     blink=fmodf(blink+dt,.512f);
 }
 bool flashPhase() { return blink<.25f; }
@@ -47,8 +49,11 @@ bool Car::signal() const {
     return health && (siren || (!occupied && pc_police::pursuitMission(mission) && pc_police::driver(int(this-cars)+1)));
 }
 bool Car::headlights() const {
+    // Model previews may use a temporary car outside the pool.
+    const auto offset=reinterpret_cast<uintptr_t>(this)-reinterpret_cast<uintptr_t>(cars);
+    const unsigned slot=offset<sizeof(cars) ? unsigned(offset/sizeof(Car)) : 0;
     return health && !pc_scm::rules().vehicleBlackout &&
-        (alarm ? blink>=.256f : lightControl.enabled(night,engineOn(),false));
+        (alarm ? blink>=.256f : lightControl.enabled(lighting.automatic(slot),engineOn(),false));
 }
 namespace {
 constexpr float Step=1.f/60.f;
@@ -358,7 +363,10 @@ void stepDamage() {
     }
     // Age all fuses before a blast can ignite a later pool slot.
     for (auto& c:cars) if (c.exists && !c.wreckTicks && c.burnTicks>=vehicle_action::FuseSeconds*60u) {
-        if (c.playerDamage) pc_street::report(pc_street::Crime::Wreck,-1-int(&c-cars));
+        if (c.playerDamage) {
+            const auto& model=modelFor(c.type);
+            pc_street::report(wanted_rules::wreck(model.ide.id,model.rotor() || model.plane()),-1-int(&c-cars));
+        }
         explode(c);
     }
 }
@@ -377,23 +385,45 @@ static void riderHit(Car& c,Vec normal,float deltaSpeed,bool passenger=false,flo
     const float up=normal.dot(frame.up);
     const bool sanchez=modelFor(c.type).ide.id==468;
     const float longitudinal=normal.dot(frame.forward);
-    const float forward=fabsf(longitudinal)*(c.upZ()<0 ? 5.f : .6f)*(sanchez ? .65f : 1.f);
+    const float vertical=normal.z>=.85f && fabsf(longitudinal)>.85f ? normal.z : 0.f;
+    const float forward=fabsf(longitudinal)*(c.upZ()<0 ? 5.f : .6f+7*vertical*vertical)*(sanchez ? .65f : 1.f);
     const float other=fabsf(normal.dot(frame.right))*.45f+fmaxf(0,up)*.05f*(sanchez ? .75f : 1.f)
                       -fminf(0,up)*1.5f;
-    if (!mp_playing() && deltaSpeed*16.f*(forward+other)>75.f) {
-        for (int seat=-1;seat<=0;seat++) {
-            const int actor=pc_ped::occupant(int(&c-cars)+1,seat);
-            auto* p=actor ? pc_ped::scriptActor(actor) : nullptr;
-            if (!p || p->stayOnBike || !p->health) continue;
+    const float skill=local ? pc_scm::bikeSkill() : 0.f;
+    const float weight=forward*(longitudinal>0 ? 1-.6f*skill : 1.f)+other;
+    const float force=deltaSpeed*(local ? 12.f*(1-.5f*skill) : 16.f)*weight;
+    if (force<=75 || (local && pc_scm::rules().stayOnBike)) return;
+    if (!mp_playing()) {
+        const int bike=int(&c-cars)+1;
+        // CBike::DamageKnockOffRider checks both seats before ejecting either.
+        const int seats[]={pc_ped::occupant(bike,-1),pc_ped::occupant(bike,0)};
+        for (int actor:seats) if (actor) {
+            auto* p=pc_ped::scriptActor(actor);
+            if (p && p->stayOnBike) return;
+        }
+        auto fall=[&](int actor,float hp,unsigned rules,float weakness) {
+            if (!scm::EntityRules{uint16_t(rules)}.allows(scm::EntityRules::Collision)) return;
+            const int loss=int(lroundf(vehicle_damage::fallDamage(force,actor==1,weakness)));
+            if (!loss) return;
+            auto& history=pc_scm::runtime().damage;
+            history.record(scm::Parent::Char,actor,scm::Parent::Car,bike);
+            history.setCause(scm::Parent::Char,actor,scm::Fall);
+            if (actor==1) player::g.health=fmaxf(0,hp-loss);
+            else pc_ped::setHealth(actor,int(fmaxf(0,hp-loss)));
+        };
+        for (int actor:seats) if (actor) {
+            auto* p=pc_ped::scriptActor(actor);
+            if (!p || !p->health) continue;
             pc_ped::dismount(actor);
+            fall(actor,p->health,p->rules,pc_ped::defencePercent(p->model)*.01f);
+            if (!p->health) continue;
+            p->event.begin(8);
             p->bikeFall=true;
             p->launch={vx(c)*.65f+normal.x*2,vy(c)*.65f+normal.y*2,2.5f,true};
         }
+        if (local && !c.knockOffSpeed) fall(1,player::g.health,pc_scm::rules().player.flags,1);
     }
-    const float skill=pc_scm::bikeSkill();
-    const float weight=forward*(longitudinal>0 ? 1-.6f*skill : 1.f)+other;
-    if (local && !pc_scm::rules().stayOnBike && deltaSpeed*12.f*(1-.5f*skill)*weight>75.f)
-        c.knockOffSpeed=fmaxf(magnitude(c),fminf(12,deltaSpeed*.5f));
+    if (local) c.knockOffSpeed=fmaxf(magnitude(c),fminf(12,deltaSpeed*.5f));
 }
 
 void passengerImpact(Car& c,const float* delta) {
@@ -409,26 +439,33 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
     const auto& h=modelFor(c.type).handling;
     if (!c.occupied && (c.rules&scm::EntityRules::NoRolloverDamage) && c.upZ()<0) return;
     const float intensity=impulse/50;
-    const float threshold=h.mass/60;
+    const float threshold=vehicle_damage::threshold(h.mass);
     if (!c.health || intensity<=threshold || !(h.damage_mult>0)) return;
     const bool player=source && source->occupied;
-    const float damage=(intensity-threshold)*h.damage_mult*.6f*scm::EntityRules{owner.rules}.collisionScale();
-    const int loss=int(fminf(1000,damage/(c.occupied ? 2.f : player ? 1.5f : 4.f)));
+    const int sourceModel=source ? modelFor(source->type).ide.id : 0;
+    const float damage=vehicle_damage::healthLoss(intensity,h.mass,h.damage_mult,c.occupied,player,
+        owner.rules&scm::EntityRules::Strong,modelFor(c.type).ide.id,sourceModel);
+    const int loss=int(fminf(65535,damage));
     bool visual=false;
-    if (!loss || !reportImpact(owner,source,visual)) return;
+    if (!reportImpact(owner,source,visual)) return;
     pc_audio::event(owner,aeveh::EV_CRASH,intensity);
     c.playerDamage=player;
     // Let the existing engine fire timer handle a fatal collision.
+    if (sourceModel==432 && !c.occupied && loss>=c.health && !mp_playing()) {
+        explode(c);
+        return;
+    }
     c.health=vehicle_action::afterHit(c.health,loss);
     if (modelFor(c.type).bike()) return; // no car panels or doors
     if (!visual) return;
+    using vehicle_damage::Part;
     const Frame frame(c);
     const float front=direction.dot(frame.forward),side=direction.dot(frame.right);
     const float top=direction.dot(frame.up);
     const Vec local=point-origin(c);
     // A roof or floor strike must not masquerade as a rear bumper impact.
     if (fabsf(top)>fmaxf(fabsf(front),fabsf(side))) {
-        if (top>0 && intensity>h.mass*.2f) c.damaged|=Glass;
+        if (top>0 && intensity>h.mass*.2f && component(intensity,Part::Glass)) c.damaged|=Glass;
         return;
     }
     // Keep the DFF damage stages. Add a bounded displacement only to
@@ -441,6 +478,7 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
     };
     const unsigned bumper=front>0 ? Front : Rear;
     if (fabsf(front)>=fabsf(side)) {
+        if (!component(intensity,Part::Panel)) return;
         if (intensity>h.mass*.35f && (c.damaged&bumper) && !(c.missing&bumper)) {
             removePart(c,bumper,true);
         }
@@ -448,7 +486,8 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
         dent(bumper,14);
         if (intensity>h.mass*.2f) {
             c.brokenLights|=front>0 ? (local.dot(frame.right)<0 ? 1 : 4) : 64;
-            if (front>0) c.damaged|=Glass;
+            if (front>0 && component(intensity,Part::Glass)) c.damaged|=Glass;
+            if (front>0 && !component(intensity,Part::Hood)) return;
             hitHinge(c,front>0 ? 0 : 1,intensity>h.mass*.35f);
             dent(front>0 ? Hood : Trunk,6);
             float lateral=local.dot(frame.right);
@@ -460,12 +499,11 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
         if (intensity>h.mass*.35f)
             vehicle_action::puncture(c.burst,1u<<((side<0 ? 0 : 2)+(forward ? 0 : 1)),
                                      c.rules&scm::EntityRules::ProtectTyres);
-        if (!c.access.canDamageDoors()) return;
+        if (!c.access.canDamageDoors() || !component(intensity,Part::Door)) return;
         const int index=(forward ? 2 : 4)+(side>=0);
         hitHinge(c,index,intensity>h.mass*.35f);
         dent(Doors[index],7);
     }
-    if (loss>=230 || c.health<300) c.damaged|=Glass;
 
 }
 
@@ -1057,7 +1095,8 @@ void drive(uint32_t held,float steer=0) {
     c.yawRate=(c.yawRate+dw)*.99f;
     // Suppress sub-0.1 degree/s yaw from uneven COL normals only when
     // all four intact tyres are rolling straight without slipping.
-    if (!c.steer && !c.rearSteer && c.contacts==15 && !c.burst && !c.sliding && !c.locked &&
+    if (!steer && fabsf(c.rawSteer)<.005f && fabsf(c.rearSteer)<.00001f &&
+        c.contacts==15 && !c.burst && !c.sliding && !c.locked &&
         fabsf(c.yawRate)<.00174533f) c.yawRate=0;
     c.pitchRate=(c.pitchRate+dp)*.99f;
     c.rollRate=(c.rollRate+db)*.99f;
@@ -1128,7 +1167,7 @@ void specialStep(Car& c,uint32_t held,float turn) {
     const bool brake=held&SA_INPUT_JUMP;
     if (m.bike()) {
         c.rawSteer=handling::steer(c.rawSteer,turn,Step);
-        if (speed<.01f*handling::Hz && !c.rawSteer)
+        if (speed<.01f*handling::Hz && !turn && fabsf(c.rawSteer)<.005f)
             c.steer*=powf(.96f,handling::Hz*Step);
         else
             c.steer=bikeWheelAngle(m,c.rawSteer,c.speed,c.roll,c.contacts!=0,c.surface[0]);
@@ -2347,7 +2386,7 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     using namespace pc_car;
     dt=fminf(.1f,fmaxf(0,dt));
     if (pc_scm::jumpActive()) dt*=.3f;
-    lightClock(view->clock.hour,dt);
+    lightClock(view->clock.hour,view->clock.minute,dt);
     streamTuning(view->world);
     if (!current().occupied || current().stage!=Stage::Free || current().doorSeat)
         pc_scm::sampleStunt(false);

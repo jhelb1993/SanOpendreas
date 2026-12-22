@@ -19,7 +19,7 @@ struct SprintEnergy {
     }
     // CPlayerPed::HandleSprintEnergy and ProcessControl. Both backends
     // advance at 60 Hz. Running restores less than walking or standing.
-    void tick(bool sprinting,bool running,bool neverTired) {
+    void tick(bool sprinting,bool running,bool neverTired,bool breaststroke=false) {
         const float maximum=capacity();
         if (remaining>maximum) remaining=maximum;
         if (sprinting) {
@@ -28,7 +28,8 @@ struct SprintEnergy {
                 if (remaining<=0) { remaining=0; spent=true; }
             }
         } else {
-            remaining+=running ? .075f : .25f;
+            // CTaskSimpleSwim::ProcessControlInput recovers at half rate in SWIM_SPRINT.
+            remaining+=running ? .075f : breaststroke ? .125f : .25f;
             if (remaining>maximum) remaining=maximum;
             if (remaining>maximum*.4f) spent=false;
         }

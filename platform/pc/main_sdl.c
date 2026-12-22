@@ -595,6 +595,10 @@ int main(int argc, char **argv) {
             if (keys[SDL_SCANCODE_UP] || (extra&PAD_ACTION)) buttons|=SA_INPUT_UP;
             if (keys[SDL_SCANCODE_DOWN] || (extra&PAD_BACK)) buttons|=SA_INPUT_DOWN;
         }
+        if (walking && (extra&PAD_YES) && pc_phone_prompt()) {
+            buttons|=SA_INPUT_WALK;
+            extra&=~PAD_YES;
+        }
         pc_group_input(walking && focused && (extra&PAD_YES),walking && focused && (extra&PAD_NO),view.yaw);
         const float steeringX = !focused ? 0 : x || !active ? x : pc_pad_axis(active,SDL_CONTROLLER_AXIS_LEFTX);
         pc_sample_pad(focused ? buttons : 0,focused ? extra : 0,

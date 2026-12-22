@@ -303,7 +303,7 @@ void play(Camera &camera, Controls controls, float dt, unsigned fps, bool yolo) 
             if (pressed & SA_INPUT_PRIMARY) pc_weapon_toggle();
         } else {
             if (pressed & SA_INPUT_HORN) pc_weapon_cycle(-1);
-            if (pressed & SA_INPUT_WALK) pc_weapon_cycle(1);
+            if ((pressed & SA_INPUT_WALK) && !pc_phone_prompt()) pc_weapon_cycle(1);
             if (pressed & SA_INPUT_NOSE_DOWN) pc_weapon_reload();
         }
     }

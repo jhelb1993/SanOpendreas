@@ -172,10 +172,42 @@ void standDown() {
     delay={}; retry=0; detained=false; withdrawing=false;
 }
 void reset() { standDown(); ready=false; bikeTicks=0; onBikes=false; }
-bool nearby() {
-    for (const auto& patrol:patrols)
-        if (patrol.cop.model && patrol.cop.health && patrol.distance()<18 &&
-            fabsf(patrol.cop.z-player::g.z)<5) return true;
+// CVehicle::IsLawEnforcementVehicle also covers models loaded through
+// the general traffic and script pools. Ambulances and fire trucks differ.
+bool lawVehicle(int type) {
+    if (groundUnit(type)) return true;
+    switch (pc_car::modelFor(type).ide.id) {
+    case 427: case 430: case 432: case 433: case 490: case 523:
+    case 528: case 596: case 597: case 598: case 599: case 601: return true;
+    default: return false;
+    }
+}
+
+// CWanted::WorkOutPolicePresence, shared by crime detection and decay.
+bool nearby(float radius) {
+    const auto& p=player::g;
+    const int area=world::area();
+    auto inside=[&](const auto& s) {
+        const float dx=s.x-p.x,dy=s.y-p.y,dz=s.z-p.z;
+        return dx*dx+dy*dy+dz*dz<radius*radius;
+    };
+    for (const auto& patrol:patrols) {
+        const auto& cop=patrol.cop;
+        if (!cop.model || cop.health<=0 || cop.area!=area) continue;
+        if (patrol.unit) {
+            const auto& car=pc_car::cars[patrol.unit-1];
+            if (car.exists && car.inArea(area) && inside(car)) return true;
+        } else if (inside(cop)) return true;
+    }
+    for (int h=2;h<=pc_ped::Capacity+1;++h) {
+        const auto* s=pc_ped::lookup(h);
+        if (s && s->health>0 && s->area==area && inside(*s) && pc_ped::actorType(h)==6) return true;
+    }
+    for (const auto& c:pc_car::cars) {
+        if (!c.exists || c.occupied || c.health<=0 || !c.inArea(area) ||
+            !(c.traffic || c.remoteDriver || c.order.driver) || !inside(c)) continue;
+        if (c.type==Heli || lawVehicle(c.type) || pc_car::modelFor(c.type).ide.id==497) return true;
+    }
     return false;
 }
 
@@ -211,12 +243,16 @@ void Patrol::leave() {
 
 void Patrol::hurt(int hp) {
     if (hp<=0 && unit) {
-        const auto& c=pc_car::cars[unit-1];
+        auto& c=pc_car::cars[unit-1];
+        if (!passenger && !c.occupied) {
+            c.mission=0;
+            c.traffic=false;
+        }
         cop.x=c.x; cop.y=c.y; cop.z=c.z;
         passenger=unit=0;
     }
     cop.health=hp>0 ? hp : 0;
-    if (!cop.health) { combat.jetpack=false; cop.special=0; }
+    if (!cop.health) { standby=false; combat.jetpack=false; cop.special=0; }
     hold={};
     wait=cop.health ? 24 : 360;
     motion(cop.health ? pc_ped::Hurt : pc_ped::Down);
@@ -245,6 +281,67 @@ void release() {
     p.health=p.maxHealth;
     col::resetScene();
     pc_walk_resume(destination.x,destination.y,destination.z);
+}
+
+// CWanted::Update and ComputePursuitCopToDisplace. Keep excess officers
+// in the world when stars drop. A passenger needs an active driver.
+static void balancePursuit(PursuitLimit limit) {
+    using namespace pc_car;
+    int active=0,units=0;
+    bool reserve=false;
+    for (auto& q:patrols) {
+        if (!q.cop.model || q.cop.health<=0) continue;
+        reserve|=q.standby;
+        if (!q.pursuing()) continue;
+        ++active;
+        if (q.unit && !q.passenger) ++units;
+    }
+    if (active<=limit.officers && units<=limit.cars && (!reserve || active==limit.officers)) return;
+
+    struct Candidate { Patrol* patrol; float d2; } order[pc_police::Capacity];
+    int n=0;
+    const auto& p=player::g;
+    for (auto& q:patrols) {
+        if (!q.cop.model || q.cop.health<=0 || (!q.pursuing() && !q.standby)) continue;
+        if (q.cop.missionOwned) {
+            --limit.officers;
+            if (q.unit && !q.passenger) --limit.cars;
+            continue;
+        }
+        const auto* c=q.unit ? &cars[q.unit-1] : nullptr;
+        const float dx=(c ? c->x : q.cop.x)-p.x,dy=(c ? c->y : q.cop.y)-p.y,dz=(c ? c->z : q.cop.z)-p.z;
+        const float d2=dx*dx+dy*dy+dz*dz;
+        int i=n++;
+        while (i && (order[i-1].d2>d2 || (order[i-1].d2==d2 && order[i-1].patrol->passenger>q.passenger))) {
+            order[i]=order[i-1];
+            --i;
+        }
+        order[i]={&q,d2};
+    }
+    for (int i=0;i<n;++i) {
+        auto& q=*order[i].patrol;
+        bool engage=limit.officers>0;
+        if (q.unit && q.passenger) {
+            auto* lead=officer(driver(q.unit));
+            if (lead && lead->standby) engage=false;
+        } else if (q.unit) {
+            if (limit.cars<=0) engage=false;
+            if (engage) --limit.cars;
+        }
+        if (engage) --limit.officers;
+        const bool pause=!engage;
+        if (q.standby==pause) continue;
+        q.standby=pause;
+        q.chasing=engage && !q.unit;
+        q.hold={};
+        q.approachTicks=q.slowTicks=q.stuck=0;
+        if (q.unit && !q.passenger) cars[q.unit-1].mission=engage ? int(BlockFar) : 0;
+        if (!engage) {
+            q.cop.aiming=false;
+            q.cop.speed=0;
+            if (!q.unit && !q.cop.recovering()) q.motion(pc_ped::Idle);
+        }
+    }
 }
 
 void tick() {
@@ -278,6 +375,7 @@ void tick() {
                 s.aiming=false; s.speed=0;
                 patrol.motion(pc_ped::Idle);
             }
+            patrol.standby=false;
             patrol.chasing=false;
             patrol.hold={};
             patrol.slowTicks=0;
@@ -295,18 +393,23 @@ void tick() {
         withdrawing=false;
     }
     delay.update(1,true,false);
+    const auto limit=limits[p.wantedLevel>6 ? 6 : p.wantedLevel];
+    balancePursuit(limit);
     int active=0,vehicles=0;
     for (auto& patrol:patrols) if (patrol.cop.model) {
         patrol.advance();
         if (detained) return;
-        if (patrol.cop.model) {
+        if (patrol.pursuing()) {
             ++active;
             if (patrol.unit && !patrol.passenger) ++vehicles;
-        } else if (retry<5*60) retry=5*60;
+        } else if (!patrol.cop.model && retry<5*60) retry=5*60;
     }
     if (retry && --retry) return;
-    const auto limit=limits[p.wantedLevel>6 ? 6 : p.wantedLevel];
     if (!pc_scm::rules().streaming || world::area() || active>=limit.officers || !delay.patrol(0) || pc_pop::noCops(p.x,p.y)) return;
+    // Bodies and script actors still own their slots while visible.
+    bool freeSlot=false;
+    for (const auto& q:patrols) if (!q.cop.model) { freeSlot=true; break; }
+    if (!freeSlot) return;
     // Keep dismounted cruisers in the local budget. An officer getting
     // out shouldn't immediately summon another vehicle to the same street.
     for (int i=0;i<pc_car::Capacity;i++) {
@@ -356,6 +459,11 @@ void Patrol::advance() {
         auto& c=cars[unit-1];
         cop.x=c.x; cop.y=c.y; cop.z=c.z;
         const float range=distance();
+        if (standby && c.exists) {
+            if (passenger && !driver(unit)) leave();
+            else if (range>90 && offCamera(c.x,c.y,c.z,5)) dismiss();
+            return;
+        }
         if (!c.exists || pursuit::retire({145,200},range,passenger ? 0 : stuck,
                 (range>145 || (stuck>480 && range>30)) && offCamera(c.x,c.y,c.z,5))) {
             dismiss();

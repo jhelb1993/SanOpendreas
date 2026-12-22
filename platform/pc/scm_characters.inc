@@ -92,6 +92,14 @@
             e.flags=e.initialFlags;
             e.locked=false;
         }
+        // CMissionCleanup releases mission slots, preserving explicitly
+        // retained actors, ambient traffic and the player's current vehicle.
+        for (int h=2;h<pc_police::Officer+pc_police::Capacity;++h) {
+            auto* actor=pc_ped::scriptActor(h);
+            if (actor && actor->missionOwned) deleteChar(h);
+        }
+        for (int h=1;h<=Capacity;++h)
+            if (cars[h-1].exists && cars[h-1].missionOwned) releaseCar(h);
         pc_ped::resetSpecials();
         bays.freeSprays=bays.noSprays=false;
         bays.cancel();

@@ -110,7 +110,8 @@ Forks, handlebars and front wheels inherit steering once per frame chain.
 PC_TEST_BIKE and PC_TEST_STEER measure left and right displacement at
 quarter, half and full input. PC and PSP share vehicle_handling.h for the 50 Hz
 unit conversion, cTransmission ratios, shifting, steering, brake distribution
-and bike balance. DS converts the same gear constants to Q8.24 and keeps
+and bike balance. Opposing pedal input brakes at 0.5 m/s regardless of
+pressure. Released steering decays continuously. DS converts the same gear constants to Q8.24 and keeps
 its ARM9 shift routine. PSP approximates locked tyres by axle and caps yaw
 using lateral grip and front tyre scrub on dry tarmac.
 The PSP converter reads the rubber-to-tarmac adhesion value from
@@ -783,6 +784,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Offline 081A sets the tier directly (default standard).
   The shared client reads weapon.dat during loading. Skill thresholds
   select movement speed and separate move-aim and move-fire flags.
+  Offline lock-on uses the tier's target range (column C) for pedestrians
+  on foot. Models 357 and 358 map to weapon IDs 33 and 34, leaving
+  the TEC-9 record (372) intact. Projectile reach stays independent.
+  Inside the camera cone, CPlayerPed::EvaluateTarget ranks pedestrians
+  by 0770 priority, horizontal angle and the fourth root of distance.
+  Combat poses and pursuit state approximate the kill and arrest tasks.
+  Online aiming remains manual.
   The same rows supply standing and ducked loop start, end and fire
   frames. weapon_pose.h converts 30 Hz markers to 60 Hz sampling ticks.
   Both local and remote upper bodies select the corresponding standing,
@@ -2100,7 +2108,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   zone restrictions (090C, 090D). 087A includes the approach and breaks.
   0A03 requires an active wave. See the DS rules below for timing.
   Recruitment prefers existing ambient rivals within 35 m. Fill one
-  vacant slot per poll from the street paths. A wave member can pursue
+  vacant slot per poll from the street paths. When the pool fills, prefer
+  recycling the farthest unprotected dead ambient actor beyond 10 m
+  before retiring a distant off-camera pedestrian. A wave member can pursue
   up to 50 m and is exempt from ordinary population trimming. Only the
   living-to-dead transition advances the wave counter. The offline
   radar clips live zone rectangles to the same disc as multiplayer
@@ -2177,7 +2187,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   contact. A surviving hit interrupts any pending contact and plays
   HIT_front through its full duration. CTaskSimpleFightingControl supplies
   the random attack interval at 60 Hz using pedstats.dat field J or
-  the SCM 07DD override. The first counter waits for recovery before
+  the SCM 07DD override. Rate 40 selects field J for ambient pedestrians
+  even when explicitly set. The default first punch uses six damage
+  points from the melee table. The first counter waits for recovery before
   counting down. Later intervals include the swing itself. The melee
   random stream is independent of pedestrian spawns and path choices.
   Each swing renews pursuit for twelve seconds. The task ends
@@ -2245,11 +2257,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   transitions that update model totals. The damage log supplies the
   weapon ID. Repeated damage to a corpse or wreck adds no credit.
 - Offline Linux, Vita and 3DS use pc_street for gunshot reactions and
-  crime reports. CEventGunShot checks a 45 m radius. A silenced pistol
-  requires a forward view and line of sight. Civilian witnesses break
+  crime reports. PC-family and DS use `ped_reaction.h` for
+  CEventGunShot's 45 m ambient radius and CPedIntelligence's 15 m
+  default perception (40 m for gangs). For scripted listeners a positive
+  098A overrides perception for shots only. Zero restores the default.
+  Gunshot checks use 3D distance. A silenced pistol requires a forward
+  view and line of sight. Civilian witnesses break
   conversations and flee. Hostile gang members can engage the shooter.
-  Direct aim checks use the crosshair target every eight simulation ticks.
-  Script orders, seated actors and ongoing fights take priority.
+  PC direct aim checks use the crosshair target every eight simulation
+  ticks. Group members ignore one another's aim and gunshot events.
+  Police witnesses must share the player's area. PC ally alerts prefer
+  nearby eligible friends within 15 m, up to three by default. 074E
+  changes the radius and count. This approximates the original scanner
+  and still requires visibility of the aggressor. Script orders, seated
+  actors and ongoing fights take priority.
   Before the AI step, the player vehicle sweeps its body spheres against
   standing or crouched actors, including stationary shooters. Collision
   proofs and the 0851 damage path apply to hit-and-run injuries.
@@ -2257,6 +2278,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   presets, detection floors, decay and the report queue for the PC family,
   PSP and DS/DSi. Each backend owns its clock, entity keys, police queries
   and script state. DS uses 60 Hz ticks and the other clients use milliseconds.
+  Player-caused wrecks score 70 within a 30 m detection radius. Planes
+  and helicopters score 400 with a 60 m detection radius, except the RC
+  Baron, Raider and Goblin. DS and PC report once on transition to wreck.
   Each queue holds 16 reports (192 bytes on ARM9) without heap allocations.
   The PSP uses the six-star cap and default multiplier. On PC-family clients
   multiplayer bypasses local reports, decay and star writes.
@@ -2269,8 +2293,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Gang victims count at one third before truncation. 03C7 scales new reports.
   Stars start at 50, 180, 550, 1200, 2400 and 4600 points. Outside an
   18 m police radius, one point fades per second. Default and desert
-  weather regions and interiors double this rate, except above one star in a cruiser
-  or aircraft. 010D and 0110 reset pending reports. 010E only raises
+  weather regions and interiors double this rate, except above one star in a law
+  enforcement vehicle or aircraft. Crime detection and decay use the same
+  3D range check for living officers (including scripted cops) and active
+  police vehicles. Parked, wrecked and player-driven vehicles do not count.
+  Observation holds at most one pending decay tick. 010D and 0110 reset pending reports. 010E only raises
   the level. 01C0 reads the live level and 010F gates patrol dispatch.
 - 099E controls a single ambient officer on the pedestrian graph.
   Select an off-camera path node 23–44 m away outside no-cop zones.
@@ -2295,7 +2322,12 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   approximations. There is no tank cannon or helicopter rappel task.
   The [CWanted pursuit limits](https://github.com/gta-reversed/gta-reversed/blob/master/source/game_sa/Wanted.cpp#L90-L126)
   allow 1/3/4/6/8/10 officers and 1/2/2/2/3/3 cars for stars 1–6.
-  The desktop scheduler waits six seconds before the first dispatch and
+  The PC family counts live pursuit members, including passengers. When a
+  limit drops, the nearest officers retain pursuit, with drivers taking
+  priority over passengers at equal distance. Surplus units leave pursuit
+  without despawning on screen and can rejoin when capacity opens. Dead
+  officers keep their pool slots during the death animation. Dispatch
+  requires a free slot. The desktop scheduler waits six seconds before the first dispatch and
   10/7/5 seconds between reinforcements at stars 1–2/3–4/5–6 respectively.
   Nearby unoccupied cruisers still count against the car budget within
   65 m. Each officer owns their arrest timer, pose and pursuit state.
@@ -2330,8 +2362,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   the return lane when the pedestrian is well behind the junction.
   Limit speed by remaining braking distance and hold heading inside 9 m
   of a stopped car or 7 m of a pedestrian to allow dismounts without
-  repeated U-turns. On a clear, straight approach to a pedestrian the
-  patrol can maintain 13 m/s until the braking curve takes over. Plan
+  repeated U-turns. PC-family, PSP and DS patrols share CCarAI cruise
+  limits based on flat speed from three stars up. MellowOutChaseSpeed
+  uses 3D distance. At one or two stars a pedestrian within 20 m sets
+  a limit of 5 AI units (4.17 m/s). PC and PSP use planar distance
+  for the final stop, which can only reduce this limit. Plan
   at 12 m/s² with up to 15 m/s² available at normal grip. Civilian and
   moving-target braking stay unchanged. Officers confirm a slow player
   vehicle for 12 ticks (0.2 s), including time on approach. They exit
@@ -2561,6 +2596,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   heads within 20 m horizontally and 1–9 m above a junction mark it as
   controlled. The SDL world draw pass lights the loaded pole using the same
   60 Hz clock as traffic. A car committed on green clears the junction.
+  For node-based driving, SCM 00AE styles 2, 3 and 4 ignore signals.
+  Styles 0, 1, 5 and 6 obey them. Ambulances responding to a call and
+  direct pursuits bypass the normal stop. Drivers account for perpendicular
+  traffic within 11 m, including a moving player and cars already committed.
+  At uncontrolled junctions the lower pool index resolves simultaneous
+  approaches to the same node. Cars light their brakes during deceleration
+  and while waiting at a signal. A junction hold cancels passing.
   On long segments drivers check the left lane for other vehicles before
   passing a parked or slow car. They steer back after 7 m of clearance.
 - Desktop vehicle contacts project relative velocity onto the collision
@@ -2581,11 +2623,21 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Parked cars coast after a hit and traffic temporarily
   suspends route steering. Above 3 m/s, CAutomobile::VehicleDamage converts
   normal impulse to 50 Hz units, subtracts a mass-dependent threshold and
-  scales health loss by handling.cfg and player involvement. A fatal collision
-  leaves one health point for the fire timer. The impact direction in body
+  scales health loss by handling.cfg and player involvement. The PC family,
+  PSP and DS use src/game/vehicle_damage.h. CAutomobile::VehicleDamage
+  applies the Securicar, RC and Rhino multipliers where model IDs are
+  available. A fatal collision leaves one health point for the fire timer
+  except when a Rhino destroys another non-player vehicle offline. The impact direction in body
   space selects bumpers, doors, wings, hood, windscreen or trunk. Roof and
   underbody contacts do not damage bumpers.
-  Heavy impacts can crack the windscreen. Zero health disables propulsion.
+  CDamageManager::ApplyDamage gates each component on a single strike
+  above 150 weighted units. The PSP uses a simplified panel mask. Zero
+  health disables propulsion. On the PC family, CBike::DamageKnockOffRider
+  checks 08C6 for both seats before throwing either rider. Offline falls
+  bypass armour, observe collision immunity and record the bike and cause
+  54 for 051B and 031D. NPCs receive event 8. The PSP uses horizontal
+  impact components and the unskilled player damage factor. DS retains
+  its separate rider impulse threshold and scripted bailout.
   The desktop SCM host exposes health,
   visible damage and repair. Repairs restore intact meshes and 1000 health.
 - Desktop vehicle damage uses SCM door order (hood, trunk, LF, RF, LR, RR)
@@ -2631,14 +2683,57 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   slot summaries on entry to Load Game. A selected snapshot survives
   PCMENU teardown. The final HUD loading step applies it after PCDRIVE,
   the actor, pickups and garage pools are ready. PCDRIVE keeps its own
-  transient handles. Imported campaign globals survive a resave but
-  require the matching MAIN script to resume campaign progression.
+  transient handles. Legacy sparse globals survive a free-roam resave.
+- `platform/pc/campaign_save.inc` wraps a v14 payload in a GMIS v16
+  campaign record. The wrapper CRC covers the inner checksum, the MAIN
+  fingerprint, 43,800 bytes of globals after the initial GOTO, stats,
+  script clock, mission flag, last pass key, up to 31 MAIN scripts and
+  100 raw tag alpha bytes. The v15 reader checks the shorter CRC span
+  and initializes missing tag bytes to zero.
+  Each script stores its name, instruction pointer, return stack, wake
+  time, comparison state and inline locals. A single static buffer keeps
+  this record off handheld stacks. On load, start PCDRIVE first, check
+  the MAIN fingerprint and address bounds before restoring script state,
+  and reload the stunt jump definitions without replaying INITIAL.
+  A mismatch falls back to player state with saving disabled.
+  Streamed threads, transient entities and in-flight missions are excluded.
+- MOB_LA1 requests model 330 before TASK_USE_MOBILE_PHONE. Resolve it
+  through the existing cellphone prop in `platform/pc/weapons.cpp`.
+  The PED_ANSWER_PHONE prompt maps to SCM pad button 4. Android reuses
+  the offline save button while the prompt is active.
+- In the stock INTRO2 mission, `platform/pc/scm_vehicle.cpp` checks the
+  linked Ganton entrance and consumes Interact near the barber chair or
+  pizza counter. Stream 62 (BARB) sets up the barber in private globals.
+  The shared VM allows that service while Ryder runs. The same haircut
+  and meal purchases as on DS signal completion to MAIN via byte offset
+  2704 for the haircut or 2712–2720 and 352 for the pizza. INTRO2 handles
+  the robbery, return trip and mission rewards.
+- SWEET1 uses the original mission 13. The player and TASK_SHOOT_AT_COORD
+  (0668) both trace the spray can (weapon 41, model 365) to the first
+  obstruction and advance the nearest tag along the spray ray. A pulse
+  adds eight alpha units up to 255. For 0702 and 08E1 the first
+  completed value is 229. A fresh tag crosses that threshold on pulse
+  29 and saturates on pulse 32. The crossing shows TAG_ONE or TAG_ALL
+  for five seconds outside script widescreen. The six-tick cadence and
+  hit radius are approximations. The can uses spraycan_fire and a green mist instead of
+  the firearm hit path. The offline host switches from material 0 to 1
+  at completion for model 1490 and models 1524–1531. The original DFF,
+  packed PC, Vita and 3DS renderers apply the same material selection.
+  Online play cannot change offline tag progress.
+- PC-family offline movement uses SprintEnergy for crawl fatigue.
+  CTaskSimpleSwim::ProcessControlInput restores half the resting amount
+  during breaststroke, equivalent to 0.125 units per 60 Hz step.
 - `platform/pc/checkpoints.inc` owns the offline save menu. 03D8 opens
   it and the first draw acknowledges 03D9. Closing queues 09FA once.
   Manual saves require a living player on foot. Autosave checks for a
   mission count increase or five minutes of play and waits for a quiet
   moment on foot. A temporary file must pass readback before rename.
-  The VM stores outfit keys independently of visible actor meshes.
+  The VM keeps all 18 outfit key pairs. BUILD_PLAYER_MODEL, outfit
+  restoration and checkpoint loading queue one changed body part per
+  loading step or actor tick. The renderer matches DFF and TXD stems
+  in player.img for torso, head, legs and shoes. It keeps the current
+  mesh and texture until both replacements are ready. The 3DS staging
+  job copies the full player.img for key lookup and reads entries on demand.
 - Linux, Vita and 3DS share `platform/pc/frontend.cpp`. At boot the
   bundled PL_MPEG decoder streams movies/Logo.mpg into a reusable RGBA
   texture and queues its sound on SDL or NDSP. Skip and natural EOF close
@@ -2797,13 +2892,21 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   VehicleHost carries fractional damage in hundredths until the next hit
   and clears it on death or script startup. Explicit SCM 0851 amounts,
   vehicle damage and SA:MP damage retain their original units.
+  Offline bullet hits on NPCs use the victim model's pedstats.dat defence
+  multiplier before rounding to whole points. Hits from the player on
+  recruited group members deal 10% damage, capped at 12.5 before rounding.
+  AccountForPedArmour also covers unarmed hits. Fall and drowning bypass
+  armour. PCMELEE and PCCOUNTR pass that choice to 0851 independently
+  of the original cause stored in the damage history.
   NPC fire checks the intended line before aiming, then traces the fired
   round with an approximate angular spread. 02E2 overrides the default
   accuracy of 60 (68 for SWAT, 76 for FBI and 84 for soldiers). A clear
   shot can miss or strike intervening geometry without refunding ammo.
   CWeapon::Reload caps the clip by total ammo. CWeapon::FireInstantHit
   supplies the reference pellet counts (15 for pump and sawn-off, four
-  for SPAS-12). Cadence, reload timing and spread are approximations.
+  for SPAS-12). Offline NPCs and the player trace the entire blast before
+  applying one damage event per ped or vehicle part. Each blast consumes
+  one shell. Cadence, reload timing and spread are approximations.
   The sniper sight moves to the firing origin and narrows the projection
   by 3x. The minigun uses GENRL stereo samples 11 and 12 with a short
   release timer.
@@ -3194,14 +3297,21 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   setup tick. INITIAL and INITIL2 run as mission threads. INITIAL's 0814
   calls replace the free-roam jump scan. LOAD_SCENE yields to rendering
   and collision streaming. INTRO starts through 0417. The VM opens
-  script.img when available. Background behaviour and mission completion
-  still need independent verification.
+  script.img when available. The VM matches MAIN declarations by name and
+  reads only their declared length. Standalone buffers use archive order.
+  Four streamed code slots share the 32-thread pool. A release waits for
+  the last instance, and a new request cancels that release. Linux tests
+  cover startup of 78 scripts plus one metadata entry, pool exhaustion
+  and archive replacement. The INTRO and INTRO1 completion tests are described below.
 - In this mode the VM borrows the resident PCDRIVE bytecode and a private
   scalar bank from the PC host. Slot -2 is reserved for these events.
   Their IPs and blips never index MAIN's globals or use script.img slots.
   The VM marks the current event for local damage attribution.
   tools/scm_world_data.py generates the negative SCM index to IDE ID
-  mapping for 0247/0248. It leaves ambiguous names unresolved.
+  mapping for 0247/0248/0249. For duplicate IDE names the generator searches
+  forward from the previous model hit, then backwards, as in CModelInfo.
+  VehicleHost normalizes aliases before the VM assigns per-thread ownership.
+  The final owner releases the shared request.
   PC_TEST_MAIN in the Linux walk test checks the menu through INTRO's
   stadium request with real rendering, model streaming and player ticks.
 - Offline bike placement through 00A5 and 00AB checks the road surface
@@ -3248,10 +3358,29 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   for weapon meshes, including models 346 and 352 after the cemetery.
   PC_TEST_BIG_SMOKE checks the transition through the next BMX prompt.
   PC_TEST_ESCAPE follows the mission cyclists in an accelerated test.
-  The road host ranks open nodes by 3D distance for 02C1, 03D3, 04D3
+  Together with PC_TEST_DRIVE, PC_TEST_MAIN, PC_TEST_INTRO_BMX and
+  PC_TEST_BIG_SMOKE, it checks the $350 handoff, the INTRO_1 pass,
+  three mission respect points and one progress point. The test moves the
+  rider beside the leader, protects the player during that leg and shortens
+  speech playback. PC_TEST_INTRO_RIDE plays the ride instead of skipping it.
+- REGISTER_MISSION_PASSED (0318) stores the last eight-byte GXT key and
+  increments stat 147, also used by the PC checkpoint service. Respect
+  and progress are separate commands. MISSION_HAS_FINISHED (00D8)
+  lets the current result title and respect notification finish while
+  clearing mission timers and prompts. Direct PC mission spawns take
+  ownership flags on their live car and actor slots. Cleanup releases
+  owned cars and deletes owned actors. DONT_REMOVE_CHAR (01C5) removes
+  an actor from cleanup. Slot replacement resets ownership. The mission
+  thread flag is scoped to VM execution so a concurrent ambient script
+  does not acquire mission ownership just because a mission is active.
+- The road host ranks open nodes by 3D distance for 02C1, 03D3, 04D3
   and 06F8 and derives headings from connected roads. Script cyclists
   mount from either side and use bike wheel contact for road height.
   Nonlethal hits keep seated mission actors on their current driving task.
+  Script cyclists detect stalls from displacement even with residual
+  wheel speed and can walk their bikes out of an existing overlap.
+  Each step requires ground, must move away from all remaining contacts
+  and cannot create a new vehicle contact.
 - Pedal cycles skip the ignition event. PC_SEATED selects BMX_still,
   BMX_Ride or BMX_pedal from bmx.ifp according to motion and pedal input.
   The crank follows the player's 0613 animation phase and the pedal frames
@@ -3290,7 +3419,10 @@ PC and DS check collisions during flight. PSP samples the arc above terrain.
 The world update loops remain separate. `game/trig.h` and
 `game/fx.h` delegate inline operations to `platform/{nds,pc}/backend/math.h`,
 keeping hardware-accelerated math calls outside `src/`. `engine/clock.h` is
-linked into the DS game and PC explorer. `engine/original_world.c` uses the
+linked into the DS game and PC explorer. Natural midnight follows
+CClock::Update and rolls over when the incremented day reaches the month
+length. Scripted day advancement follows CClock::OffsetClockByADay and
+includes the final day. `engine/original_world.c` uses the
 shared portable C parsers to read original PC game files without an
 asset-conversion step.
 The fixed-point animation sampler and LRU cache in `src/game/anim.*` and
@@ -3611,7 +3743,21 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   sandstorm (step_to with time-varying intensity), cloudCoverage, foggyness(SF), extraSunnyness,
   rainbow, sunGlare, heatHaze, wetRoads, wind/windClipped/windDir (gust tables), lightning
   bursts (rainy old+new), traffic light brightness, rain particle strength.
+  Traffic light brightness takes the maximum of the time ramp, road wetness,
+  fog and rain. Rendering the illuminated lamps is backend-specific.
   API: `forceWeather` (next hour), `forceWeatherNow`, `releaseWeather`, `debugFlash`.
+- PC-family and DS share the time and weather checks from
+  `CVehicle::GetVehicleLightsStatus` in `game/vehicle_environment.h`.
+  A stable 15-bit value per pool slot staggers the 20:00 and 06:00
+  transitions and the wet-road and fog thresholds. Automatic headlights
+  stay on from 21:00 through 05:59 with a running engine. Scripted light
+  controls and blackout take precedence. Driver gang and tunnel exceptions
+  remain outside this approximation.
+- Player wheel contact uses the surface's signed wet-grip percentage
+  times WetRoads. Tarmac retains 75% of its dry adhesion in full rain.
+  The steering limiter still uses dry tarmac. In the DS wheel-pair path,
+  NPC wheels skip the wet and off-road multipliers. Both backends share
+  the 1.15 and 1.40 off-road factors for groups above ROAD.
 - **CTimeCycle** (`game/timecycle.*`): `timecyc.dat` = 23 weathers x 8 samples
   (0,5,6,7,12,19,20,22 h), 52 columns, parsed by a loading job (one weather per slice, PERM
   ~10 KB, parsed once per boot; short lines keep the previous values like the original).
@@ -4266,7 +4412,13 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   copies. 074F tests the active response (the DS treats -1 as any
   response). 080E returns its event ID or -1. PedEvent gives damage a
   60-tick priority window, imminent collisions 45 ticks and other events
-  30 ticks. Lower priorities cannot interrupt during this window. Linked
+  30 ticks. PedEvent uses CEvent subclass priorities. Source-specific
+  exceptions and event lifetimes remain approximate. PC-family gunshots
+  report 15 and aimed guns 31. An approaching vehicle reports 12 and
+  respects 0688. The pedestrian chooses the earliest projected crossing
+  from longitudinal and lateral velocity. Both DS and PC exclude boats
+  from this threat scan. Lower priorities cannot interrupt during the
+  priority window. Linked
   tasks remain queryable until replaced. Timers advance for passengers too. DEBUG QUICKTEST with `SANOPENDREAS_SCMEVENTTEST` checks
   counts, named lookups and synthetic jump coordinates in `fat:/scmevent.txt`.
   The same test exercises a synthetic street assault, police retargeting
@@ -5230,8 +5382,9 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   unless their orders forbid leaving. Nearby swimmers probe eight directions
   twice per second for shore and require a shallow collision floor to land.
   This is a local search, so swimmers can remain offshore at steep banks.
-  03AB scales collision health and panel damage by an estimated 0.5,
-  preserving impact forces and damage attribution. EntityRules reuses
+  03AB selects the reduced CAutomobile collision health loss divisor
+  (6 for the player vehicle, 12 for other vehicles). Visible component
+  thresholds are independent of this flag. EntityRules reuses
   type-specific bits so each mask still fits in 16 bits.
 - SCM 0674 and 0771 are intentional DS compatibility handlers. They consume
   the model and text or design operands without storing plate state.
@@ -5277,9 +5430,11 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   traffic spawns. Cutscenes, explicit model pins and destination requests
   still run. Collision queries continue to protect the current player.
 - Run `python3 tools/scm_world_data.py` from the repository root to regenerate
-  the tag coordinates and vehicle bounds from the local PC files. 0702/0703
-  operate on 100 in-memory tag percentages until the VM resets. 08E1
-  counts only completed tags. 07A6 compares squared 3D distances against
+  the tag coordinates and vehicle bounds from the local PC files. 0703
+  clears an area with 0 and marks it finished with 1 as used by SWEET1.
+  The VM also accepts values from 2 to 100 for existing percentage scripts.
+  0702 computes the fraction of completed tags in the rectangle. 08E1
+  counts completed tags across all 100 IPL positions until the VM resets. 07A6 compares squared 3D distances against
   the 100 IPL positions quantized to 1/8 m, including completed tags.
   07E4 uses
   vehicle bounds, negative SCM model references into DWLD collision headers,
@@ -5654,7 +5809,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   cash, player position/heading/area, clock, health/armour, wanted level, all 13 weapon
   slots + equipped slot, up to 256 non-zero SCM global words, 182 pickup flags and 70 stunt jump flags) with
   backwards-compatible v2 through v12 reading. Later records include fitness,
-  territory, parked vehicles and tuning. PC writes v14 for custom outfits,
+  territory, parked vehicles and tuning. PC free roam writes v14 for custom outfits,
   debt or ammunition over 32767. The extended record contains a v13-shaped
   prefix with version 14, 18 pairs of clothing keys, 13 unsigned ammo
   counters, a presence flag and a final CRC. ARM9 reads the common fields
@@ -5854,7 +6009,7 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   with a fresh nearby segment. An explicit drive ends with the actor seated.
   An any-means trip stops about 5 m short, exits and walks to the target.
 - 01EC doubles effective mass for vehicle pairs and breakable props.
-  03AB halves collision damage. Panel hits accumulate and detachment
+  03AB reduces collision health loss. Qualifying panel hits accumulate and detachment
   resets the hinge and door sound state. 03F4 also gates ambient tyre
   bursts. 053F protects against new flats and still allows repairs.
   Grounded flats add rolling drag and front flats pull the steering
@@ -6920,8 +7075,15 @@ CDamageManager / CAEVehicleAudioEntity, reduced; every IDE type spawns, pool of 
   24 lamp positions in road-node units (1/8 m). No mesh is pinned and no
   extra file reads are needed. Up to eight visible loaded lamps use glow
   sprites. Head offsets approximate the primary light on each model.
-  CTrafficLights uses a shared 22-second VBlank cycle with 8 s green, 2 s
-  amber and 1 s all-red per axis. Blackout disables lights. DPED has no
+  CTrafficLights::LightForCars1/2 uses a 32.768 s cycle on DS and the
+  PC family. Each axis gets 10 s green and 2 s amber, followed after
+  both turns by 8.768 s all-red. The 60 Hz conversion preserves the
+  fractional tick across cycles. Approaching cars stop on amber unless
+  committed. On DS and the offline PC family, SCM 06C8 applies
+  CGameLogic::LaRiotsActiveHere to the player coordinates. Inside the
+  two LA rectangles up to 950 m, lamps alternate amber and off every
+  1024 ms. Drivers treat the junction as uncontrolled. DS blackout
+  disables lights. DPED has no
   signal-to-lane associations. ARM9 `trafficSignalNear` matches a node with
   at least three links to a head within 20 m and 1–9 m above the road.
   The dominant approach axis determines the phase. This can misclassify

@@ -16,6 +16,9 @@ typedef int16_t fx16;
 // GMIS v14 extends the checksummed v13 record with 18 texture/model key
 // pairs (u32), 13 ammo counts (u16), an outfit flag (u16) and a new CRC.
 constexpr uint16_t GMIS_VERSION_WITH_OUTFIT = 14;
+// PC campaign envelope around a complete v14 payload. DS keeps writing v13.
+constexpr uint16_t GMIS_VERSION_WITH_MAIN = 15;
+constexpr uint16_t GMIS_VERSION_WITH_TAGS = 16; // Adds 100 alpha bytes before the envelope CRC.
 
 // GMIS v13. Zero denotes an empty slot or the original paint.
 struct GarageTuning {

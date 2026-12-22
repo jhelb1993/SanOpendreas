@@ -39,7 +39,7 @@ struct State {
     float gunTravel=0;
     int area=0;
     bool frozen=false,skipCollision=false;
-    bool stayOnBike=false,bikeFall=false;
+    bool stayOnBike=false,bikeFall=false,missionOwned=false;
     bool holdPosition=false;
     uint16_t entrance=0;
     peds::PedEvent event{};

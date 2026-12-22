@@ -17,6 +17,6 @@ bool upload(C3D_Tex &texture, unsigned w, unsigned h, const unsigned char *pixel
 void bindWorldTexture(C3D_Tex* texture);
 C3D_Tex* entityTexture(unsigned id);
 void draw(const float *matrix, const unsigned char *mesh, unsigned size, C3D_Tex *(*texture)(unsigned),
-          const unsigned char *light, const float *pose,const mp_placement* obj);
+          const unsigned char *light, const float *pose,const mp_placement* obj,int layer);
 void signal(int id, const float *matrix);
 } // namespace ctr

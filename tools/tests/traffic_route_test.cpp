@@ -72,19 +72,30 @@ static void dispatchTiming() {
 int main() {
 	dispatchTiming();
 	using namespace veh;
-	int greens=0,clearance=0;
-	for (unsigned t=0;t<1320;++t) {
+	// 25 cycles realign the 60 Hz simulation and the millisecond clock.
+	for (unsigned t=0;t<49152;++t) {
 		const auto a=trafficPhase(t,false),b=trafficPhase(t,true);
-		assert(a==Light::Red || b==Light::Red);
-		assert(trafficPhase(t+660,false)==b);
-		greens+=a==Light::Green;
-		clearance+=a==Light::Red && b==Light::Red;
+		const unsigned ms=(t*1000/60)%32768;
+		const auto flashing=(ms/1024)%2 ? Light::Off : Light::Amber;
+		assert(visiblePhase(t,false,true)==flashing && visiblePhase(t,true,true)==flashing);
+		assert(visiblePhase(t,false,false)==a && visiblePhase(t,true,false)==b);
+		assert(a==(ms<10000 ? Light::Green : ms<12000 ? Light::Amber : Light::Red));
+		assert(b==(ms<12000 ? Light::Red : ms<22000 ? Light::Green : ms<24000 ? Light::Amber : Light::Red));
+		assert(trafficPhase(t+49152,false)==a && trafficPhase(t+49152,true)==b);
 	}
-	assert(greens==480 && clearance==120);
-	assert(stopForLight(Light::Red,49.f,.08f));
-	assert(!stopForLight(Light::Green,49.f,0));
-	assert(stopForLight(Light::Amber,144.f,.08f));
-	assert(!stopForLight(Light::Amber,64.f,.08f));
+	assert(riotTraffic(true,1620,-2178,950) && riotTraffic(true,157,-1192,0));
+	assert(!riotTraffic(true,1620,-2178,951) && !riotTraffic(false,2500,-1664,10));
+	assert(!riotTraffic(true,100,-1500,0) && !riotTraffic(true,200,-2100,0));
+	assert(crossingPriority(24,0,1,false,false,false));
+	assert(!crossingPriority(25,0,1,true,true,true));
+	assert(crossingPriority(81,0,-1,false,true,false));
+	assert(crossingPriority(81,0,-1,false,false,true));
+	assert(crossingPriority(81,0,-1,true,false,false));
+	assert(!crossingPriority(81,0,-1,false,false,false));
+	assert(!crossingPriority(122,0,-1,true,true,true));
+	assert(!crossingPriority(16,-1,-1,true,true,true));
+	assert(stopForLight(Light::Red) && stopForLight(Light::Amber));
+	assert(!stopForLight(Light::Green));
 	assert(approachSpeed(49.f)==0 && approachSpeed(64.f)<approachSpeed(100.f));
 	assert(passWindow(7.f,1024.f,0,false));
 	assert(slowPass(2,12,2500,.04f,false));

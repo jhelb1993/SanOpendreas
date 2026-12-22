@@ -673,7 +673,7 @@ void advance(const pc_actions& controls,float& yaw,float& pitch) {
 	                            gunMove ? strafe : int(pedmove::gait(true,input.walk,input.sprint));
     if (offline && p.health>0 && !flying && !move.skydive) {
         const bool sprint=motion==PC_SPRINT || motion==PC_CRAWL;
-        player::sprintEnergy.tick(sprint,motion==PC_RUN,rules.controls.neverTired);
+        player::sprintEnergy.tick(sprint,motion==PC_RUN,rules.controls.neverTired,motion==PC_BREAST);
         if (motion==PC_RUN || motion==PC_SPRINT || (swimming && p.speed>.1f)) {
             const auto activity=swimming ? player::Fitness::Swim :
                 sprint ? player::Fitness::Sprint : player::Fitness::Run;

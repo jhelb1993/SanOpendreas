@@ -121,7 +121,7 @@ struct Car {
     float riderDelay{}; // Send the impact to a network passenger before leaving.
     float knockOffSpeed{}; // Deferred until the vehicle contact solver finishes.
     // Lifetime follows the pool slot, including traffic and network reuse.
-    bool frozen{}, playback{}, scriptedLift{}, released{}, noRespray{}, resprayed{};
+    bool missionOwned{}, frozen{}, playback{}, scriptedLift{}, released{}, noRespray{}, resprayed{};
     bool ignoreEntry{}, avoidTransitions{}, convoy{}, skipStreaming{};
     int area=-1, directDistance=24;
     float component{};
@@ -210,7 +210,6 @@ void stepDebris();
 void stepDamageVisuals();
 void removePart(Car& car,unsigned bit,bool debris);
 bool burning(const Car& car);
-void lightClock(int hour,float dt);
 bool flashPhase();
 void explode(Car& c);
 void stepDamage();

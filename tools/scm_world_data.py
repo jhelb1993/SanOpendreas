@@ -112,7 +112,8 @@ Path("src/game/scm_world_data.inc").write_text(
     + table("gatePoints1024", gate_points))
 
 # The packed renderers have an ID catalog but no IDE names at runtime.
-# Leave ambiguous names unresolved instead of requesting an unrelated mesh.
+# CTheScripts::UpdateObjectIndices visits names in SCM order. CModelInfo::
+# GetModelInfo scans upwards from the previous hit, then backwards.
 ids = {}
 for path in (game / "data").rglob("*"):
     if path.suffix.lower() != ".ide":
@@ -125,11 +126,18 @@ for path in (game / "data").rglob("*"):
         elif len(fields) >= 2 and section in ("objs", "tobj", "anim", "hier", "weap", "cars", "peds") and fields[0].isdigit():
             ids.setdefault(fields[1], set()).add(int(fields[0]))
 bindings = []
+last = 0
 for i in range(count):
     start = segment + 12 + i * 24
     key = scm[start:start+24].split(b"\0")[0].decode("latin1").lower()
     matches = ids.get(key, set())
-    bindings.append(next(iter(matches)) if len(matches) == 1 else 0)
+    if not matches:
+        if i or key:
+            raise ValueError(f"No IDE entry for SCM object {i} ({key})")
+        bindings.append(0)
+        continue
+    last = min((mid for mid in matches if mid >= last), default=max(matches))
+    bindings.append(last)
 if bindings[99] != 17511:
     raise ValueError("Expected the SA 1.0 stadium binding for INTRO")
 Path("platform/pc/scm_model_ids.inc").write_text(

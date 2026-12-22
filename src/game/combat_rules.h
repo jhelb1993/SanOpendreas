@@ -24,6 +24,7 @@ constexpr Stats stats(int type) {
     case 38: return {38,500,140,75,2,90};
     case 39: return {39,1,75,30,36,25};
     case 40: return {40,1,0,1,30,20};
+    case 41: return {41,500,1,4,6,60};
     default: return {};
     }
 }

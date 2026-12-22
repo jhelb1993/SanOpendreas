@@ -525,6 +525,14 @@ void stats(const pc_world_view& view,float right) {
 
 bool pc_menu_font(gamefiles& files) { if (!font) loadFont(files); return font!=0; }
 
+extern "C" int pc_phone_prompt(void) {
+    if (mp_playing() || mp_connecting()) return 0;
+    const auto& help=pc_scm::runtime().missionHud().help;
+    if (!help.active()) return 0;
+    const char* text=pc_scm::messageText(help.key);
+    return text && strstr(text,"~k~~PED_ANSWER_PHONE~");
+}
+
 extern "C" int pc_hud_step(pc_world_view* view) {
     auto& world=view->world;
     if (!job) {
@@ -543,11 +551,11 @@ extern "C" int pc_hud_step(pc_world_view* view) {
         loadTile(world,job-1);
         if (dictionary) loadIcon();
     }
-    else return 1;
+    else return pc_actor_dress_step();
     ++job;
     if (job==Side*Side+1) fprintf(stderr,"HUD: %d radar tiles loaded\n",Side*Side-missing);
     if (job==Side*Side+1) checkpoints::startup();
-    return job>Side*Side;
+    return job>Side*Side && pc_actor_dress_step();
 }
 
 // CRadar::Draw3dMarkers. Match the DS script ring independently of HUD visibility.
@@ -1097,6 +1105,13 @@ void missionValues(const scm::MissionHud& hud) {
     // so wrapping uses the actual prompt width.
     struct Key { const char *action,*keyboard,*portable; };
     static const Key keys[]={
+#if defined(__3DS__)
+        {"PED_ANSWER_PHONE","Left Alt","L"},
+#elif defined(__ANDROID__)
+        {"PED_ANSWER_PHONE","Left Alt","Phone"},
+#else
+        {"PED_ANSWER_PHONE","Left Alt","D-pad right"},
+#endif
         {"GO_FORWARD","W","Stick up"},{"GO_BACK","S","Stick down"},
         {"GO_LEFT","A","Stick left"},{"GO_RIGHT","D","Stick right"},
         {"PED_SPRINT","Shift","Sprint"},{"PED_JUMPING","Space","Jump"},

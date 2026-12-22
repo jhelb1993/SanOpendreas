@@ -28,6 +28,11 @@ with alpha-weighted RGB, shares identical payloads and writes GPU-ready
 RGBA4 tiles. Mesh data stays at full resolution. HUD, actors and vehicles
 use the same staged game assets in both profiles.
 
+For saved outfits, rerun `make -j4 3ds-stage` and update
+`/3ds/sanopendreas/game/models/player.img` on the SD card. This replaces
+the default-only archive with the full player archive (about 64 MiB).
+Only the selected parts are loaded into memory.
+
 Set AZAHAR to the emulator executable if it is outside PATH. On Linux the
 launcher defaults to Mesa software OpenGL for older Intel GPUs. Set
 LIBGL_ALWAYS_SOFTWARE=0 to try hardware rendering. Audio requires NDSP.

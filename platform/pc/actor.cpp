@@ -18,6 +18,7 @@
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/scm.h"
 #include "game/scm_rules.h"
+#include "game/scm_clothes.h"
 #include "game/scm_objects.h"
 extern "C" {
 #include "platform/pc/gameplay.h"
@@ -140,6 +141,8 @@ constexpr Outfit outfit[]={
 	{"sneaker.dff","sneakerbincblk.txd","sneakerbincblk"}
 };
 static Part parts[5];
+static scm::Clothes worn,requested;
+static unsigned nextSlot=4;
 static GLuint textures[5];
 // Retain small swatches during normal loading. The player IMG is closed
 // long before a multiplayer server requests a model-zero preview.
@@ -192,35 +195,45 @@ struct Image {
 		auto* bytes=readEntry(scratch,file,size);
 		txd_texture t{};
 		for (int i=0;bytes && txd_get(bytes,size,i,&t);++i)
-			if (!strcasecmp(t.name,name)) return txd_decode(&t,0,&data,&w,&h) && w && h;
+			if (!name || !strcasecmp(t.name,name)) return txd_decode(&t,0,&data,&w,&h) && w && h;
 		return false;
 	}
 };
 
-bool loadTexture(int part) {
+bool loadTexture(int part,const char* dictionary=nullptr) {
 	if (!outfit[part].dictionary) return true;
 	Image base;
-	if (!base.load(outfit[part].dictionary,outfit[part].texture)) return false;
+	if (part && dictionary) {
+        if (!base.load(dictionary,nullptr)) return false;
+    } else if (!base.load(outfit[part].dictionary,outfit[part].texture)) return false;
 	if (part==0) {
 		// CClothesBuilder::ConstructTextures. The hands also use this composite.
 		Image shirt;
-		if (!shirt.load("vest.txd","vest")) return false;
+		if (!shirt.load(dictionary ? dictionary : "vest.txd",nullptr)) return false;
 		for (unsigned y=0;y<base.h;++y) for (unsigned x=0;x<base.w;++x) {
 			auto* dst=base.data+4ull*(y*base.w+x);
 			const auto* src=shirt.data+4ull*((y*shirt.h/base.h)*shirt.w+x*shirt.w/base.w);
 			for (int k=0;k<3;++k) dst[k]=(src[k]*src[3]+dst[k]*(255-src[3])+127)/255;
 		}
 	}
+    GLuint texture=0;
+    glGenTextures(1,&texture);
+    if (!texture) return false;
+    glBindTexture(GL_TEXTURE_2D,texture);
+	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+	glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,base.w,base.h,0,GL_RGBA,GL_UNSIGNED_BYTE,base.data);
+    if (glGetError()!=GL_NO_ERROR) {
+        glDeleteTextures(1,&texture);
+        return false;
+    }
+    if (textures[part]) glDeleteTextures(1,&textures[part]);
+    textures[part]=texture;
 	constexpr unsigned side=preview::OutfitSide;
 	auto* pixels=outfitPixels[part<2 ? part : part-1];
 	for (unsigned y=0;y<side;y++) for (unsigned x=0;x<side;x++)
 		memcpy(pixels+4*(y*side+x),base.data+4*((y*base.h/side)*base.w+x*base.w/side),4);
-	glGenTextures(1,&textures[part]);
-	glBindTexture(GL_TEXTURE_2D,textures[part]);
-	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-	glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,base.w,base.h,0,GL_RGBA,GL_UNSIGNED_BYTE,base.data);
-	return glGetError()==GL_NO_ERROR;
+    return true;
 }
 
 // HAnim push/pop flags give the skin hierarchy. Invert rigid inverse binds
@@ -279,16 +292,15 @@ bool preparePart(Part& p) {
     return true;
 }
 
-bool loadPart(int i) {
-	Part& p=parts[i];
+bool loadPart(int i,Part& p,const char* mesh=nullptr,const char* dictionary=nullptr) {
 	mem::Scratch scratch;
 	size_t size;
-	const auto* bytes=readEntry(scratch,outfit[i].mesh,size);
+	const auto* bytes=readEntry(scratch,mesh ? mesh : outfit[i].mesh,size);
 	if (!bytes || !dff_parse_model(bytes,size,&p.model) || !p.model.geometry_count) return false;
 	p.mesh=p.model.geometries;
 	if (!preparePart(p)) return false;
 	const auto& g=*p.mesh;
-	if (!i) {
+	if (!i && !mesh) {
 		if (!makeSkeleton(p,skeleton,nodes,bind,pos)) return false;
 		auto bone=[](int id) {
 			for (int n=0;n<skeleton.numBones;n++) if (nodes[n].boneId==id) return n;
@@ -299,8 +311,8 @@ bool loadPart(int i) {
 	}
 	if (g.skin->num_bones!=skeleton.numBones || p.model.hanim_count!=skeleton.numBones) return false;
 	for (unsigned j=0;j<skeleton.numBones;++j) if (p.model.hanim[j].id!=nodes[j].boneId) return false;
-	for (unsigned j=0;j<g.vertex_count;++j) lift=fmaxf(lift,-g.vertices[3*j+2]);
-	return loadTexture(i);
+	if (!mesh) for (unsigned j=0;j<g.vertex_count;++j) lift=fmaxf(lift,-g.vertices[3*j+2]);
+	return loadTexture(i,dictionary);
 }
 
 // Project a soft contact shadow onto the local floor plane. A ray that
@@ -519,10 +531,73 @@ static const char* const actionNames[]={
 static const char* activePedName;
 static float cycleSpeed(anim::Clip clip,int duration);
 static float gunSpeeds[PC_GUN_RIGHT-PC_DUCK_FWD+1];
+static void releasePart(Part& p) {
+#ifdef __3DS__
+    p.indexed.release();
+#endif
+    mem::free(p.inverse);
+    mem::free(p.vertices);
+    dff_free_model(&p.model);
+    p={};
+}
+
+// CClothesBuilder. IMG filenames carry the item key even when the
+// embedded texture is named "face" or "legs". Keep the old part on failure.
+static const char* itemFile(uint32_t key,const char* extension) {
+    for (size_t i=0;i<count;i++) {
+        const char* file=entries[i].name;
+        const char* dot=strrchr(file,'.');
+        if (!dot || strcasecmp(dot,extension)) continue;
+        char stem[25];
+        memcpy(stem,file,dot-file);
+        stem[dot-file]=0;
+        if (scm::Clothes::key(stem)==key) return file;
+    }
+    return nullptr;
+}
+
+void pc_actor_outfit(const scm::Clothes& clothes) {
+    requested=clothes;
+    nextSlot=0;
+}
+
+unsigned pc_actor_texture_key(unsigned slot) {
+    return slot<4 ? worn.parts[slot].texture : 0;
+}
+
+bool pc_actor_dress_step() {
+    if (job<5) return true;
+    while (nextSlot<4) {
+        const unsigned slot=nextSlot++;
+        const auto item=requested.parts[slot];
+        auto& old=worn.parts[slot];
+        if (item.texture==old.texture && item.model==old.model) continue;
+        const int part=slot<2 ? slot : slot+1;
+        Part replacement{};
+        if (openArchive()) {
+            const char* mesh=itemFile(item.model,".dff");
+            const char* txd=itemFile(item.texture,".txd");
+            if (mesh && txd && loadPart(part,replacement,mesh,txd)) {
+                releasePart(parts[part]);
+                parts[part]=replacement;
+                if (!part) skeleton.invBone=parts[0].inverse;
+                old=item;
+            } else releasePart(replacement);
+        }
+        if (archive) fclose(archive);
+        archive=nullptr;
+        img_free(entries);
+        entries=nullptr;
+        return nextSlot==4;
+    }
+    return true;
+}
+
 extern "C" int pc_actor_step() {
+    if (!job) worn.init(false);
 	if (!job && !openArchive()) return -1;
 	if (job<5) {
-		if (!loadPart(job)) { fprintf(stderr,"Player part unavailable: %s\n",outfit[job].mesh); return -1; }
+		if (!loadPart(job,parts[job])) { fprintf(stderr,"Player part unavailable: %s\n",outfit[job].mesh); return -1; }
 		++job;
 		return 0;
 	}
@@ -686,6 +761,7 @@ static bool isGait(int motion) {
     return motion==PC_SNEAK || (motion>=PC_WALK && motion<=PC_SPRINT) || (motion>=PC_DUCK_FWD && motion<=PC_GUN_RIGHT);
 }
 extern "C" unsigned pc_actor_tick(int movement,float seconds) {
+    if (nextSlot<4) pc_actor_dress_step();
     if (unsigned(movement)>=PC_MOTION_COUNT) return 0;
 	if (!clips[movement] && movement>=PC_FIGHT) movement=PC_IDLE;
 	if (!clips[movement] && movement>=PC_SEATED) {
@@ -1397,12 +1473,8 @@ extern "C" void pc_actor_close() {
     if (rightLaunch) animstore::release(rightLaunch);
     rightLaunch=nullptr;
     for (auto& c:stops) { if (c) animstore::release(c); c=nullptr; }
-	for (auto& p:parts) {
-#ifdef __3DS__
-        p.indexed.release();
-#endif
-        mem::free(p.inverse); mem::free(p.vertices); dff_free_model(&p.model); p={};
-    }
+    for (auto& p:parts) releasePart(p);
+    nextSlot=4;
 	glDeleteTextures(5,textures);
 	memset(textures,0,sizeof textures);
 	mem::free(skeleton.bindQ);

@@ -215,6 +215,10 @@ void Vm::serviceModels() {
 }
 
 void Vm::releaseLocals(Thread& t) {
+	if (!t.active && t.streamSlot>=0 && t.streamSlot<MAX_STREAM_SLOTS) {
+		const auto& slot=m_streamSlots[t.streamSlot];
+		if (slot.releasePending) unloadStreamedScript(slot.scriptId);
+	}
 	flushRoute(t,false);
 	if (t.sceneTicket && m_host) m_host->cancelScene(t.sceneTicket);
 	t.sceneTicket = 0;
@@ -248,7 +252,7 @@ void Vm::shutdown() {
 			if (s.fromHost && m_host) m_host->freeBytes(s.data);
 			else free(s.data);
 		}
-		s = { -1, 0, nullptr, false };
+		s = { -1, false, 0, nullptr, false };
 	}
 	m_imgCount = 0;
 	if (m_globals) {
@@ -267,7 +271,7 @@ void Vm::shutdown() {
 	m_memSize = 0;
 #ifndef ARM9
 	m_embedded = {};
-	m_inEvent = false;
+	m_inEvent = m_inMissionThread = false;
 #endif
 	m_globalBytes = 0;
 	m_ready = false;
@@ -468,6 +472,9 @@ bool Vm::openBuffer(const uint8_t* data, uint32_t size, uint32_t globalBytes, bo
 }
 
 bool Vm::openScriptImg(const char* path) {
+	// A live instruction pointer must never switch archives underneath it.
+	for (const auto& t : m_threads) if (t.active && t.streamSlot>=0) return false;
+	for (const auto& slot : m_streamSlots) if (slot.data) unloadStreamedScript(slot.scriptId);
 	if (m_imgFile) { fclose(m_imgFile); m_imgFile = nullptr; }
 	m_imgCount = 0;
 	m_hdr.scriptImgEntries = 0;
@@ -492,7 +499,7 @@ bool Vm::openScriptImg(const char* path) {
 		m_imgCount++;
 	}
 	m_hdr.scriptImgEntries = m_imgCount;
-	for (StreamSlot& s : m_streamSlots) s = { -1, 0, nullptr, false };
+	for (StreamSlot& s : m_streamSlots) s = { -1, false, 0, nullptr, false };
 	return m_imgCount > 0;
 }
 
@@ -513,28 +520,36 @@ bool Vm::isStreamMetadata(int id) {
 
 bool Vm::loadStreamedScript(int id) {
 	if (!m_ready || !m_imgFile || id < 0) return false;
-	if (findStreamSlot(id) >= 0) return true;
-	// Look up entry name from main.scm seg3Streamed table (or direct index into script.img)
-	int imgIdx = -1;
-	if (m_hdr.seg3Streamed && (uint32_t)id < m_hdr.numStreamed) {
+	const int loaded = findStreamSlot(id);
+	if (loaded >= 0) {
+		m_streamSlots[loaded].releasePending = false;
+		return true;
+	}
+	// MAIN orders scripts by declaration, VER2 by filename. Only standalone
+	// buffers without a declaration table use raw archive indices.
+	int imgIdx = id;
+	uint32_t bytes = 0;
+	if (m_hdr.seg3Streamed) {
 		uint8_t rec[28] = {};
-		if (readBytes(m_hdr.seg3Streamed + 16 + (uint32_t)id * 28, rec, 28, -1)) {
-			char want[28] = {};
-			memcpy(want, rec, 20);
-			// Match against script.img entry (e.g. "bar_staff" -> "bar_staff.scm")
-			for (uint16_t i = 0; i < m_imgCount; i++) {
-				char nm[24];
-				memcpy(nm, m_imgDir[i].name, 24);
-				for (char* c = nm; *c; c++) if (*c == '.') { *c = '\0'; break; }
-				if (eqNoCase(nm, want)) { imgIdx = i; break; }
-			}
+		if ((uint32_t)id >= m_hdr.numStreamed ||
+			!readBytes(m_hdr.seg3Streamed + 16 + (uint32_t)id * 28, rec, sizeof rec, -1))
+			return false;
+		bytes = le32(rec + 24);
+		if (!bytes || !rec[0]) return false;
+		rec[20] = 0;
+		for (imgIdx = 0; imgIdx < m_imgCount; ++imgIdx) {
+			char nm[24];
+			memcpy(nm, m_imgDir[imgIdx].name, sizeof nm);
+			char* ext = strchr(nm, '.');
+			if (!ext || !eqNoCase(ext, ".scm")) continue;
+			*ext = 0;
+			if (eqNoCase(nm, (const char*)rec)) break;
 		}
 	}
-	if (imgIdx < 0 && id < m_imgCount) imgIdx = id;
-	if (imgIdx < 0) return false;
-
+	if (imgIdx >= m_imgCount) return false;
 	const ImgEntry& ie = m_imgDir[imgIdx];
-	if (!ie.size || ie.size > 48 * 1024) return false;
+	if (!bytes) bytes = ie.size;
+	if (!bytes || bytes > ie.size || bytes > 48 * 1024) return false;
 
 	int slot = -1;
 	for (int i = 0; i < MAX_STREAM_SLOTS; i++)
@@ -552,26 +567,37 @@ bool Vm::loadStreamedScript(int id) {
 	if (m_streamSlots[slot].data) {
 		if (m_streamSlots[slot].fromHost && m_host) m_host->freeBytes(m_streamSlots[slot].data);
 		else free(m_streamSlots[slot].data);
-		m_streamSlots[slot] = { -1, 0, nullptr, false };
+		m_streamSlots[slot] = { -1, false, 0, nullptr, false };
 	}
-	uint8_t* buf = (uint8_t*)(m_host ? m_host->allocBytes(ie.size) : nullptr);
+	uint8_t* buf = (uint8_t*)(m_host ? m_host->allocBytes(bytes) : nullptr);
 	const bool fromHost = buf != nullptr;
 #ifndef ARM9
-	if (!buf) buf = (uint8_t*)malloc(ie.size);
+	if (!buf) buf = (uint8_t*)malloc(bytes);
 #endif
 	if (!buf) return false;
-	if (fseek(m_imgFile, (long)ie.offset, SEEK_SET) != 0 || fread(buf, 1, ie.size, m_imgFile) != ie.size) {
+	if (fseek(m_imgFile, (long)ie.offset, SEEK_SET) != 0 || fread(buf, 1, bytes, m_imgFile) != bytes) {
 		if (fromHost && m_host) m_host->freeBytes(buf); else free(buf);
 		return false;
 	}
-	m_streamSlots[slot] = { (int16_t)id, ie.size, buf, fromHost };
+	m_streamSlots[slot] = { (int16_t)id, false, bytes, buf, fromHost };
 	return true;
 }
 
 bool Vm::isStreamedScriptLoaded(int id) const { return findStreamSlot(id) >= 0; }
 
+static bool threadAvailable(const Thread& t, int i, const WorldEvents& events) {
+	return !t.active && events.brainThread != i && events.pairThread != i;
+}
+
 int Vm::startStreamedScript(int id) {
-	if (isStreamMetadata(id) || !loadStreamedScript(id)) return -1;
+	if (isStreamMetadata(id)) return -1;
+	bool available = false;
+	for (int i = 0; i < MAX_THREADS; ++i)
+		if (threadAvailable(m_threads[i],i,events)) {
+			available = true;
+			break;
+		}
+	if (!available || (!isStreamedScriptLoaded(id) && !loadStreamedScript(id))) return -1;
 	const int slot = findStreamSlot(id);
 	if (slot < 0) return -1;
 	return startThread(0, 0, "stream", false, (int8_t)slot);
@@ -581,10 +607,13 @@ void Vm::unloadStreamedScript(int id) {
 	const int slot = findStreamSlot(id);
 	if (slot < 0) return;
 	for (const Thread& th : m_threads)
-		if (th.active && th.streamSlot == slot) return; // still running
+		if (th.active && th.streamSlot == slot) {
+			m_streamSlots[slot].releasePending = true;
+			return;
+		}
 	if (m_streamSlots[slot].fromHost && m_host) m_host->freeBytes(m_streamSlots[slot].data);
 	else free(m_streamSlots[slot].data);
-	m_streamSlots[slot] = { -1, 0, nullptr, false };
+	m_streamSlots[slot] = { -1, false, 0, nullptr, false };
 }
 
 uint32_t Vm::missionOffset(uint16_t id) const {
@@ -1148,7 +1177,7 @@ int Vm::allocateThread(uint32_t entryIp, uint32_t baseIp, const char* name, bool
 		if (count > MAX_MISSION_LOCALS) return -1;
 	}
 	for (int i = 0; i < MAX_THREADS; i++) {
-		if (!m_threads[i].active && events.brainThread != i && events.pairThread != i) {
+		if (threadAvailable(m_threads[i],i,events)) {
 			Thread& t = m_threads[i];
 			if (m_minigame == &t) m_minigame = nullptr;
 			releaseLocals(t);
@@ -2709,7 +2738,7 @@ int Vm::startMapScript(const WorldEvents::Brain& binding, const ObjectPose& pose
 	const bool cart=binding.id==Thread::FoodVendor;
 	const bool gate=binding.id==Thread::Gates;
 	const char* name=gate ? "GATEOS\0" : cart ? "FODVEND" : "VENDING";
-	if (code.size!=2048 || memcmp(code.data,"\xa4\x03\x09",3) || memcmp(code.data+3,name,8)) return -1;
+	if (code.size!=(gate ? 1008u : cart ? 1187u : 1676u) || memcmp(code.data,"\xa4\x03\x09",3) || memcmp(code.data+3,name,8)) return -1;
 
 	const int h=m_host->createObject(binding.model,pose.pos[0],pose.pos[1],pose.pos[2]);
 	if (!h) return -1;
@@ -3228,10 +3257,68 @@ const Shop* Vm::barberShop() const {
 	return nullptr;
 }
 
+// CTagManager. The VM and world renderer share IPL centres quantised to 1/8 m.
+// CTagManager::UpdateNumTagged uses a strict comparison.
+static constexpr int TaggedThreshold=228;
+static int taggedCount(const Vm::Tags& tags) {
+	int count=0;
+	for (auto alpha : tags.alpha) if (alpha>TaggedThreshold) ++count;
+	return count;
+}
+static int tagPercent(int alpha) {
+	return alpha>TaggedThreshold ? 100 : alpha*100/(TaggedThreshold+1);
+}
+
+int Vm::tagProgress(float x,float y,float z) const {
+	for (unsigned i=0;i<sizeof m_tags.alpha;i++) {
+		const auto& p=tagXYZ8[i];
+		if (fabsf(x-p[0]*.125f)<.1f && fabsf(y-p[1]*.125f)<.1f && fabsf(z-p[2]*.125f)<.1f)
+			return tagPercent(m_tags.alpha[i]);
+	}
+	return 0;
+}
+
+int Vm::sprayTag(const float* origin,const float* direction,float depth) {
+	// Clip against the first solid surface. Allow for the origin of a tag
+	// being just behind its supporting wall.
+	float best=fminf(4.f,depth+.18f);
+	int index=-1;
+	for (unsigned i=0;i<sizeof m_tags.alpha;i++) {
+		const auto& p=tagXYZ8[i];
+		const float x=p[0]*.125f-origin[0],y=p[1]*.125f-origin[1],z=p[2]*.125f-origin[2];
+		const float d=x*direction[0]+y*direction[1]+z*direction[2];
+		if (d<=0 || d>best || x*x+y*y+z*z-d*d>1.f) continue;
+		best=d;
+		index=i;
+	}
+	if (index<0) return 0;
+	auto& value=m_tags.alpha[index];
+	// CWorld::SprayPaintWorld, one intercepted spray.
+	const bool incomplete=value<=TaggedThreshold;
+	value=value>247 ? 255 : value+8;
+	// CTagManager::SetAlpha only announces the threshold crossing.
+	if (incomplete && value>TaggedThreshold && !m_rules.scriptWidescreen) {
+		const int count=taggedCount(m_tags);
+		constexpr int total=sizeof m_tags.alpha;
+		if (count==total) m_hud.small.set("TAG_ALL",5000,0);
+		else m_hud.small.set("TAG_ONE",5000,0,2,count,total);
+	}
+	return tagPercent(value);
+}
+
+static bool ryderVisit(const Vm& vm) {
+	for (int i=0;i<MAX_THREADS;i++) {
+		const auto* t=vm.thread(i);
+		if (t->active && t->isMission && t->baseIp==vm.missionOffset(12) && eqNoCase(t->name,"intro2")) return true;
+	}
+	return false;
+}
+
 void Vm::enterBarber(int branch) {
 	if (branch==m_barber.branch) return;
 	leaveBarber();
-	if (branch<1 || branch>3 || !m_host || m_missionRunning || hasForegroundThreads()) return;
+	if (branch<1 || branch>3 || !m_host) return;
+	if ((m_missionRunning || hasForegroundThreads()) && (branch!=1 || !ryderVisit(*this))) return;
 	finishBrain();
 	// Keep the native Ryder service available if streaming runs out of RAM.
 	m_barber.branch=branch;
@@ -3281,7 +3368,7 @@ int Vm::haircutPrice(bool fade) const {
 }
 
 bool Vm::haircut(bool fade, bool ryder) {
-	if (!m_host || m_barber.served || m_missionRunning) return false;
+	if (!m_host || m_barber.served || (m_missionRunning && (!ryder || !ryderVisit(*this)))) return false;
 	if (ryder && (!fade || m_barber.branch!=1)) return false;
 	if (!ryder && (!m_barber.actor || m_host->isCharDead(m_barber.actor))) return false;
 	const auto* item=haircutItem(fade);
@@ -3289,7 +3376,7 @@ bool Vm::haircut(bool fade, bool ryder) {
 	if (fade!=m_host->highFade()) {
 		const bool broke=m_host->getMoney()<priceOf(*item);
 		if (broke && !ryder) return false;
-		buyItem(*item,broke);
+		if (!buyItem(*item,broke)) return false;
 	} else if (!ryder) return false;
 	m_barber.served=true;
 	return true;
@@ -3597,10 +3684,10 @@ void Vm::stopAllThreads(bool keepStyle) {
 		d={};
 	}
 	m_vehicleCheat=false;
-	m_lastOddJob[0] = 0;
+	m_lastOddJob[0] = m_lastMission[0] = 0;
 	m_saveMenuRequested = false;
 	stunts={};
-	memset(m_tagProgress,0,sizeof m_tagProgress);
+	memset(m_tags.alpha,0,sizeof m_tags.alpha);
 	wanderMarks = {};
 	effects.reset();
 	if (m_host && searchlights.serial) {
@@ -3644,7 +3731,7 @@ void Vm::stopAllThreads(bool keepStyle) {
 	m_text.enabled = false;
 	m_text.style = {};
 	for (auto& d : m_decisions) d = {};
-	for (Thread& t : m_threads) releaseLocals(t);
+	for (Thread& t : m_threads) { t.active=false; releaseLocals(t); }
 	m_nextModel = 0;
 	memset(m_threads, 0, sizeof m_threads);
 	m_missionRunning = false;
@@ -4948,6 +5035,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			bool traced=false;
 #ifndef ARM9
 			m_inEvent = t.streamSlot==EventSlot;
+			m_inMissionThread = t.isMission;
 #endif
 			while (t.active && !t.faulted && ops < maxOpsPerThread) {
 #if defined(SANOPENDREAS_DEBUG) && defined(SANOPENDREAS_RYDERTEST)
@@ -4967,7 +5055,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 				if (r != 0) break;
 			}
 #ifndef ARM9
-			m_inEvent = false;
+			m_inEvent = m_inMissionThread = false;
 #endif
 		}
 		if (t.mapScript==Thread::Barber && (!t.active || t.faulted || (int32_t)(m_timeMs-m_barberDeadline)>=0)) {
@@ -4975,7 +5063,7 @@ void Vm::update(uint32_t dtMs, uint32_t maxOpsPerThread) {
 			m_barber.thread=-1;
 			unloadStreamedScript(Thread::Barber);
 		}
-		if (t.faulted) releaseModels(t);
+		if (t.faulted) { releaseModels(t); if (t.streamSlot>=0) t.active=false; }
 		if (t.active) activeCount++;
 		else if (events.brainThread != i && events.pairThread != i) releaseLocals(t);
 	}
@@ -5296,7 +5384,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		m_minigame = nullptr;
 		m_allowOtherHelp = m_clockStored = false;
 		resetDialogue();
-		m_hud = {};
+		m_hud.finishMission();
 		clearShopping();
 		m_camera = {};
 		m_groups = {};
@@ -6873,9 +6961,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	}
 	case 0x08E1: { // FIND_NUMBER_TAGS_TAGGED
-		int count=0;
-		for (auto percent : m_tagProgress) if (percent==100) ++count;
-		storeGlobalOrLocalInt(count);
+		storeGlobalOrLocalInt(taggedCount(m_tags));
 		return 0;
 	}
 	case 0x0607: // RELEASE_PATH_NODES
@@ -6890,14 +6976,15 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		PathRequest box{x1<x2?x1:x2,y1<y2?y1:y2,x1<x2?x2:x1,y1<y2?y2:y1,true};
 		if (op == 0x0606) { m_rules.pathRequest = box; return 0; }
 		int count=0,total=0;
-		for (unsigned i=0; i<sizeof m_tagProgress; ++i) {
+		for (unsigned i=0; i<sizeof m_tags.alpha; ++i) {
 			if (!box.contains(tagXYZ8[i][0]*.125f,tagXYZ8[i][1]*.125f)) continue;
 			if (op == 0x0703) {
 				const int value=m_params[4].i;
-				m_tagProgress[i]=value<0 ? 0 : value>100 ? 100 : value;
+				// Stock SWEET1 uses 1 to mark the demonstration complete.
+				m_tags.alpha[i]=value<=0 ? 0 : value==1 || value>=100 ? 255 : (value*(TaggedThreshold+1)+99)/100;
 			}
 			++count;
-			total+=m_tagProgress[i];
+			if (m_tags.alpha[i]>TaggedThreshold) total+=100;
 		}
 		if (op == 0x0702) storeGlobalOrLocalInt(count ? total/count : 0);
 		return 0;
@@ -9598,7 +9685,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0247: // REQUEST_MODEL modelId
 		collectParams(t, 1);
 		if (t.faulted) return 2;
-		requestModel(t,m_params[0].i);
+		if (m_host) requestModel(t,m_host->modelRequestKey(m_params[0].i));
 		return 0;
 	case 0x0248: // HAS_MODEL_LOADED modelId
 		collectParams(t, 1);
@@ -9609,6 +9696,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0249: // MARK_MODEL_AS_NO_LONGER_NEEDED modelId
 		collectParams(t, 1);
 		if (t.faulted) return 2;
+		if (m_host) m_params[0].i = m_host->modelRequestKey(m_params[0].i);
 		releaseModels(t,&m_params[0].i);
 		return 0;
 	case 0x038B: // LOAD_ALL_MODELS_NOW
@@ -11827,6 +11915,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x08A9: // STREAM_SCRIPT id
 	case 0x08AA: // STREAM_SCRIPT_INTERNAL id
 		collectParams(t, 1);
+		if (t.faulted) return 2;
 		loadStreamedScript(m_params[0].i);
 		return 0;
 	case 0x08AB: // HAS_STREAMED_SCRIPT_LOADED id
@@ -12005,10 +12094,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x090F: // MARK_STREAMED_SCRIPT_AS_NO_LONGER_NEEDED id
 	case 0x0910: // REMOVE_STREAMED_SCRIPT id
 		collectParams(t, 1);
+		if (t.faulted) return 2;
 		unloadStreamedScript(m_params[0].i);
 		return 0;
 	case 0x0913: { // START_NEW_STREAMED_SCRIPT id [varargs...] 0x00
 		collectParams(t, 1);
+		if (t.faulted) return 2;
 		const int idx = startStreamedScript(m_params[0].i);
 		if (idx >= 0) readNewThreadParams(t, m_threads[idx]);
 		else { Thread dummy{}; readNewThreadParams(t, dummy); }
@@ -12572,8 +12663,12 @@ int Vm::stepThread(Thread& t,bool& traced) {
 		return 0;
 	}
 	case 0x0318: { // REGISTER_MISSION_PASSED "name"
-		char nm[16];
+		// CStats::LastMissionPassedName is an eight-byte GXT key.
+		char nm[sizeof m_lastMission];
 		readTextLabel(t, nm, sizeof nm);
+		if (t.faulted) return 2;
+		memcpy(m_lastMission,nm,sizeof nm);
+		if (m_host) m_host->setIntStat(147,(int32_t)((uint32_t)missionsPassed()+1u));
 		return 0;
 	}
 	case 0x0904: { // GET_HUD_COLOUR
@@ -12837,13 +12932,13 @@ bool Vm::gymReward(GymSet set, int branch) {
 	t.locals[0].i=1;
 	t.active=true;
 	t.streamSlot=slot;
-	m_streamSlots[slot]={-1,size,code,false};
+	m_streamSlots[slot]={-1,false,size,code,false};
 	bool traced=false;
 	for (unsigned i=0;i<steps;++i) {
 		if (i+1==steps && set!=GymSet::Lesson && t.locals[21].f<1.f) break;
 		if (stepThread(t,traced)!=0 || t.faulted) break;
 	}
-	m_streamSlots[slot]={-1,0,nullptr,false};
+	m_streamSlots[slot]={-1,false,0,nullptr,false};
 	return !t.faulted && (t.ip==size || (set!=GymSet::Lesson && t.locals[21].f<1.f && t.ip+9==size));
 }
 
@@ -12924,8 +13019,7 @@ int Vm::mealPrice(Restaurant branch,int row) const {
 bool Vm::ryderMeal() {
 	const auto* item=meal(Pizza,3);
 	if (!item || !m_host) return false;
-	buyItem(*item,m_host->getMoney()<priceOf(*item));
-	return true;
+	return buyItem(*item,m_host->getMoney()<priceOf(*item));
 }
 
 // AMUNAT (AMMU, stream 60) writes into MAIN's shared globals. Read just the

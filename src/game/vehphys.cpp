@@ -7,6 +7,7 @@
 // edges: spawn, publish() for the rest of the game, damage bookkeeping.
 #include "game/train_stations.h"
 #include "game/contact_log.h"
+#include "game/vehicle_environment.h"
 #include "game/vehicle_handling.h"
 #include <stddef.h>
 #include <initializer_list>
@@ -160,12 +161,17 @@ static void buildTables() {
 }
 
 // SurfaceInfos_c::GetAdhesiveLimit * GetWetMultiplier
-static q tyreAdhesion(uint8_t surface) {
-	const q a = s_adhesion[vehdata::surfaceGroup(surface)];
+static q tyreAdhesion(uint8_t surface, bool player, unsigned flags) {
+	const unsigned group = vehdata::surfaceGroup(surface);
+	q a = s_adhesion[group];
+	if (!player) return a;
 	const int wet = vehdata::wetGrip(surface);
-	if (!wet) return a;
-	const q wr = fx::fromFloat(weather::g.wetRoads);
-	return mul(a, ONE + mul(wr, wet * (ONE / 100)));
+	if (wet) a = mul(a, ONE + mul(fx::fromFloat(weather::g.wetRoads), wet * F(.01)));
+	switch (vehicle_environment::offroadPercent(group, flags)) {
+	case 140: return mul(a, F(1.4));
+	case 115: return mul(a, F(1.15));
+	default: return a;
+	}
 }
 
 // ---- cTransmission ------------------------------------------------------------------
@@ -897,7 +903,7 @@ static ITCM_CODE void wheelPair(Car& c, int l, int r, q steer, const V* cs, cons
 		V wr = cross(wf, n);
 		normalise(wr);
 		if (steer) vehSteerAxes(&wf, &wr, ss, sc);
-		const q adhesion = vehTyreGrip(&grip, tyreAdhesion(c.surf[w]), ONE - c.susp[w], v.burst & (1u << w));
+		const q adhesion = vehTyreGrip(&grip, tyreAdhesion(c.surf[w], v.status == STATUS_PLAYER, c.k.hflags), ONE - c.susp[w], v.burst & (1u << w));
 		processWheel(c, w, wf, wr, cs[w], cp[w], cw, drive ? accel : 0, axleBrake, adhesion);
 		if (drive && c.gas < 0 && c.wheelState[w] == WHEEL_SPINNING) c.wheelState[w] = WHEEL_NORMAL;
 	}

@@ -213,6 +213,17 @@ struct MissionHud {
 	float change = 0;
 	uint32_t statMs = 0;
 
+	// INTRO1 prints the result immediately before MISSION_HAS_FINISHED.
+	// Drop timers and queued mission prompts, but let the result expire normally.
+	void finishMission() {
+		const HudMessage result=big;
+		const bool reward=statId==224 && statMs;
+		const float delta=change;
+		const uint32_t remaining=statMs;
+		*this={};
+		if (!strncmp(result.key,"M_PASS",6) || !strncmp(result.key,"M_FAIL",6)) big=result;
+		if (reward) { statId=224; change=delta; statMs=remaining; }
+	}
 	void release(void* bank, size_t bytes) {
 		auto unbind = [&](HudValue& v) {
 			if (v.ref && (uintptr_t)v.ref - (uintptr_t)bank < bytes) v = {};

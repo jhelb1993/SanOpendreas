@@ -12,6 +12,7 @@
 #include "platform/pc/car.h"
 #include "platform/pc/bike_steering.h"
 #include "platform/pc/ground_light.h"
+#include "game/vehicle_environment.h"
 #include "game/weather.h"
 #include "platform/pc/multiplayer.h"
 #include "platform/pc/tyre_effects.h"
@@ -1540,7 +1541,7 @@ bool sandSurface(uint8_t surface) { return surfaces[surface].group==4; }
 
 float tyreGrip(uint8_t surface,float wet,unsigned flags) {
     const auto& s=surfaces[surface];
-    const float ability=s.group<=2 ? 1.f : flags&0x200000 ? 1.4f : flags&0x100000 ? 1.15f : 1.f;
+    const float ability=vehicle_environment::offroadPercent(s.group,flags)*.01f;
     return fmaxf(.1f,s.dry*(1+s.wet*wet))*ability;
 }
 

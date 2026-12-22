@@ -57,6 +57,7 @@ constexpr Gun guns[]={
     {combat_rules::stats(36),"HEATSEEKER","heatseek","rocket.ifp","RocketFire",nullptr},
     {combat_rules::stats(37),"FLAMETHROWER","flame","flame.ifp","FLAME_fire",nullptr},
     {combat_rules::stats(39),"SATCHEL","satchel","grenade.ifp","WEAPON_throw",nullptr},
+    {combat_rules::stats(41),"SPRAY CAN","spraycan","spraycan.ifp","spraycan_fire",nullptr},
     {combat_rules::stats(40),"DETONATOR","bomb",nullptr,nullptr,nullptr}
 };
 constexpr int Count=sizeof guns/sizeof *guns;
@@ -116,9 +117,9 @@ struct Drop { float x,y,z; int type,count,life; } drops[16];
 int cooldown,loading,duration,hold,fireAge=-1,fireDuration;
 constexpr int HoldTicks=27;
 bool yolo,sight,freeAim,sprinting;
-// CWeaponInfo::LoadWeaponData, columns O/P/R and Z (hex flags).
+// CWeaponInfo::LoadWeaponData, columns C/O/P/R and Z (hex flags).
 struct Mobility {
-    float speed;
+    float speed,targetRange;
     unsigned threshold,flags;
     FireLoop standing,duck;
 };
@@ -133,13 +134,13 @@ void loadMobility(original_world& world) {
     while (fgets(line,sizeof line,file)) {
         int model,level;
         Mobility m{};
-        if (sscanf(line," $ %*s %*s %*s %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %d %u %*s %f %d %d %d %d %d %d %*s %x",
-                   &model,&level,&m.threshold,&m.speed,
+        if (sscanf(line," $ %*s %*s %f %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %d %u %*s %f %d %d %d %d %d %d %*s %x",
+                   &m.targetRange,&model,&level,&m.threshold,&m.speed,
                    &m.standing.start,&m.standing.end,&m.standing.fire,
-                   &m.duck.start,&m.duck.end,&m.duck.fire,&m.flags)!=11 ||
+                   &m.duck.start,&m.duck.end,&m.duck.fire,&m.flags)!=12 ||
             unsigned(level)>=4 || !(m.speed>0 && m.speed<=4)) continue;
-        int type=model==372 ? 32 : model>=359 && model<=364 ? model-324 :
-                 model>=355 && model<=358 ? model-325 :
+        int type=model==372 ? 32 : model>=357 && model<=365 ? model-324 :
+                 model>=355 && model<=356 ? model-325 :
                  model>=346 && model<=353 ? model-324 : -1;
         for (int i=0;i<Count;i++) if (guns[i].type==type) mobility[i][level]=m;
     }
@@ -267,16 +268,33 @@ static bool throughWindow(const pc_car::Car& car,const float* a,const float* dir
     const float z=o[2]+enter*d[2];
     return z>m.seat[2]+.24f && z<m.roofZ;
 }
+// CPlayerPed::FindTargetPriority. Attack and arrest tasks are represented
+// here by active combat poses and pursuing officers.
+static float lockPriority(int h,const pc_ped::State& s) {
+    const auto* combat=pc_ped::combatRules(h);
+    if (combat && combat->priority) return 1.f;
+    if (s.aiming || s.fired || s.motion==pc_ped::Counter ||
+        (pc_police::officer(h) && player::g.wantedLevel)) return .8f;
+    const auto& group=pc_scm::runtime().groups().entries[0];
+    if (group.used && group.slot(h)>=0) return .05f;
+    if (pc_ped::actorType(h)==8) return .06f;
+    return s.missionOwned ? .25f : .1f;
+}
 bool lock(float& yaw,float& pitch,float range) {
     bool found=false;
-    float best=.96f,sy=sinf(yaw),cy=cosf(yaw),cp=cosf(pitch),sp=sinf(pitch);
+    float best=0.f,sy=sinf(yaw),cy=cosf(yaw),cp=cosf(pitch),sp=sinf(pitch);
     float a[3]; muzzlePoint(a);
     for (int h=2;h<pc_police::Officer+pc_police::Capacity;h++) {
         auto* s=pc_ped::lookup(h);
         if (!s || s->health<=0 || s->motion==pc_ped::Seated || (s->rules&scm::EntityRules::NoTarget)) continue;
         float x=s->x-a[0],y=s->y-a[1],z=s->z+(s->duck ? .65f : 1.f)-a[2],d=sqrtf(x*x+y*y+z*z);
         if (d>range || d<.1f) continue;
-        float score=((x*sy+y*cy)*cp-z*sp)/d;
+        // CPlayerPed::EvaluateTarget. Keep the camera cone as a candidate
+        // filter, then rank by priority, horizontal angle and fourth-root distance.
+        if (((x*sy+y*cy)*cp-z*sp)/d<=.96f) continue;
+        const float angle=fabsf(atan2f(x*cy-y*sy,x*sy+y*cy));
+        const float score=lockPriority(h,*s)*(1.f-angle*(180.f/(140.f*3.14159265f)))/
+                          (d>1.f ? sqrtf(sqrtf(d)) : 1.f);
         if (score<=best) continue;
         col::Hit wall;
         const float b[]={s->x,s->y,a[2]+z};
@@ -286,6 +304,7 @@ bool lock(float& yaw,float& pitch,float range) {
         yaw=atan2f(x,y);
         pitch=atan2f(-z,hypotf(x,y));
     }
+    if (!found) best=.96f;
     if (!found) for (int h=1;h<=scm::ObjectPool::Capacity;h++) {
         float b[3];
         if (!pc_scm::targetPoint(h,b)) continue;
@@ -407,9 +426,57 @@ void puncture(pc_car::Car& car,unsigned mask) {
     if (!vehicle_action::puncture(car.burst,mask,car.rules&scm::EntityRules::ProtectTyres)) return;
     pc_audio::event(car,aeveh::EV_TYRE_BURST);
 }
+static void spray(const float* origin,float yaw,float pitch,float depth) {
+    if (mp_playing() || world::area()) return;
+    const float dir[]={sinf(yaw)*cosf(pitch),cosf(yaw)*cosf(pitch),-sinf(pitch)};
+    pc_scm::runtime().sprayTag(origin,dir,depth);
+}
+
+void instantHit(const Gun& g,const float* muzzle,float yaw,float pitch,int shooter,int ownCar) {
+    const bool playerShot=shooter==1;
+    // CWeapon::FireInstantHit pellet counts. Trace before applying damage
+    // so a kill never lets the rest of the blast pass through the victim.
+    unsigned parts[15]{};
+    int hits[15]={},n=combat_rules::pellets(g.type);
+    for (int k=0;k<n;k++) {
+        float angle=k*2.4f,r=.05f*sqrtf(float(k)/n);
+        float y=yaw+r*cosf(angle),p=pitch+r*sinf(angle),depth=0;
+        hits[k]=trace(muzzle,y,p,g.range,&depth,shooter,ownCar,&parts[k],nullptr,playerShot);
+        const float end[]={muzzle[0]+depth*sinf(y)*cosf(p),muzzle[1]+depth*cosf(y)*cosf(p),muzzle[2]-depth*sinf(p)};
+        pc_heavy::shot(g.type,muzzle,end,hits[k]<0 ? 2 : hits[k]>0 ? 1 : 0,k==0);
+        markVehicle(hits[k],parts[k],muzzle,y,p,depth,playerShot);
+    }
+    for (int k=0;k<n;k++) {
+        int h=hits[k],count=1;
+        if (!h) continue;
+        bool critical=criticalHit(h,g.type,parts[k],playerShot && freeAim);
+        for (int j=k+1;j<n;j++) if (hits[j]==h && (h>0 || parts[j]==parts[k])) {
+            hits[j]=0; ++count;
+            critical|=criticalHit(h,g.type,parts[j],playerShot && freeAim);
+        }
+        const int damage=combat_rules::damage(g,count);
+        if (h>0) pc_ped::scriptHit(h,damage,!playerShot || pc_ped::actorType(h)>=7,g.type,shooter,false,critical);
+        else {
+            auto& car=pc_car::cars[-h-1];
+            if (!car.health || !pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,playerShot)) continue;
+            if (parts[k]) {
+                puncture(car,parts[k]);
+            } else {
+                // Keep a burning engine alive until the five-second fuse expires.
+                car.health=car.health>damage ? car.health-damage : 1;
+            }
+            car.playerDamage=playerShot;
+            if (playerShot) pc_street::report(
+                pc_police::groundUnit(car.type) ? pc_street::Crime::ShootCop : pc_street::Crime::Shooting,h);
+            auto& log=pc_scm::runtime().damage;
+            log.record(scm::Parent::Car,-h,scm::Parent::Char,shooter);
+            log.setCause(scm::Parent::Car,-h,g.type);
+        }
+    }
+}
 void fire(const Gun& g,float yaw,float pitch) {
     const auto& p=player::g;
-    if (audio::enabled()) {
+    if (g.type!=41 && audio::enabled()) {
         if (g.type==38) miniFire();
         else aeweapon::fire(g.type,p.x,p.y,p.z+1);
     }
@@ -429,6 +496,12 @@ void fire(const Gun& g,float yaw,float pitch) {
         yaw=atan2f(x,y);
         pitch=atan2f(-z,hypotf(x,y));
     }
+    if (g.type==41) {
+        float depth;
+        trace(muzzle,yaw,pitch,g.range,&depth);
+        spray(muzzle,yaw,pitch,depth);
+        return;
+    }
     if (!mp_playing()) pc_street::gunshot(1,g.type,muzzle[0],muzzle[1],muzzle[2]);
     if (pc_heavy::handles(g.type)) {
         aimYaw=yaw; aimPitch=pitch;
@@ -444,45 +517,7 @@ void fire(const Gun& g,float yaw,float pitch) {
         mp_game::fire(h-1,g.type,muzzle,hit,h<0 ? -h : 0);
         return;
     }
-    // CWeapon::FireInstantHit pellet counts. Trace before applying damage
-    // so a kill never lets the rest of the blast pass through the victim.
-    unsigned parts[15]{};
-    int hits[15]={},n=combat_rules::pellets(g.type);
-    for (int k=0;k<n;k++) {
-        float angle=k*2.4f,r=.05f*sqrtf(float(k)/n);
-        float y=yaw+r*cosf(angle),p=pitch+r*sinf(angle),depth=0;
-        hits[k]=trace(muzzle,y,p,g.range,&depth,1,0,&parts[k],nullptr,true);
-        const float end[]={muzzle[0]+depth*sinf(y)*cosf(p),muzzle[1]+depth*cosf(y)*cosf(p),muzzle[2]-depth*sinf(p)};
-        pc_heavy::shot(g.type,muzzle,end,hits[k]<0 ? 2 : hits[k]>0 ? 1 : 0,k==0);
-        markVehicle(hits[k],parts[k],muzzle,y,p,depth,true);
-    }
-    for (int k=0;k<n;k++) {
-        int h=hits[k],count=1;
-        if (!h) continue;
-        bool critical=criticalHit(h,g.type,parts[k],freeAim);
-        for (int j=k+1;j<n;j++) if (hits[j]==h && (h>0 || parts[j]==parts[k])) {
-            hits[j]=0; ++count;
-            critical|=criticalHit(h,g.type,parts[j],freeAim);
-        }
-        const int damage=combat_rules::damage(g,count);
-        if (h>0) pc_ped::scriptHit(h,damage,pc_ped::actorType(h)>=7,g.type,1,false,critical);
-        else {
-            auto& car=pc_car::cars[-h-1];
-            if (!car.health || !pc_scm::rules().allowsCar({car.rules},scm::EntityRules::Bullet,true)) continue;
-            if (parts[k]) {
-                puncture(car,parts[k]);
-            } else {
-                // Keep a burning engine alive until the five-second fuse expires.
-                car.health=car.health>damage ? car.health-damage : 1;
-            }
-            car.playerDamage=true;
-            pc_street::report(
-                pc_police::groundUnit(car.type) ? pc_street::Crime::ShootCop : pc_street::Crime::Shooting,h);
-            auto& log=pc_scm::runtime().damage;
-            log.record(scm::Parent::Car,-h,scm::Parent::Char,1);
-            log.setCause(scm::Parent::Car,-h,g.type);
-        }
-    }
+    instantHit(g,muzzle,yaw,pitch,1,0);
 }
 }
 bool traceVehicle(const pc_car::Car& c,const float* a,const float* direction,bool occupant,float& range,unsigned& piece) {
@@ -686,14 +721,15 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
     s.weapons.setAmmo(t,s.weapons.ammo(t)-1);
     s.fired=true;
     s.shotAge=0;
-    // Keep line-of-fire and windup checks stable. Only a fired round
-    // gets a new ray, including misses, cover and unintended impacts.
-    if (!mp_playing() && h!=1 && !pc_heavy::handles(t)) {
-        npcSpread(h,s.model,yaw,pitch);
-        hit=trace(a,yaw,pitch,gun.range,&depth,h,s.car,&part);
-        markVehicle(hit,part,a,yaw,pitch,depth,false);
+    if (t==41) {
+        spray(a,yaw,pitch,depth);
+        s.delay=gun.interval;
+        return true;
     }
-    if (!pc_heavy::handles(t)) {
+    // Keep the windup and line-of-fire check independent of pellet spread.
+    const bool localShot=!mp_playing() && h!=1 && !pc_heavy::handles(t);
+    if (localShot) npcSpread(h,s.model,yaw,pitch);
+    else if (!pc_heavy::handles(t)) {
         const float end[]={a[0]+depth*sinf(yaw)*cosf(pitch),a[1]+depth*cosf(yaw)*cosf(pitch),a[2]-depth*sinf(pitch)};
         pc_heavy::shot(t,a,end,hit<0 ? 2 : hit>0 ? 1 : 0);
     }
@@ -703,6 +739,7 @@ bool shootAt(pc_ped::State& s,int h,int target,float x,float y,float z,bool shoo
     pc_street::gunshot(h,t,s.x,s.y,a[2]);
     if (audio::enabled()) aeweapon::fire(t,s.x,s.y,a[2]);
     if (pc_heavy::handles(t)) pc_heavy::fire(h,t,a,yaw,pitch);
+    else if (localShot) instantHit(gun,a,yaw,pitch,h,s.car);
     else if (hit>0) pc_ped::scriptHit(hit,gun.damage,true,t,h,false,criticalHit(hit,t,part,false));
     else if (hit<0) {
         auto& car=pc_car::cars[-hit-1];
@@ -847,6 +884,13 @@ static const Mobility& weaponMobility(int i,unsigned tier) {
     return tier<4 && levels[tier].speed ? levels[tier] : levels[1];
 }
 static const Mobility& weaponMobility(int i) { return weaponMobility(i,localTier(i)); }
+// CWeapon::GetWeaponRange for a pedestrian on foot.
+float targetRange(int type,unsigned tier) {
+    const int i=indexOf(type);
+    if (i<0) return 0.f;
+    const float range=weaponMobility(i,tier).targetRange;
+    return range>0 && range<=1000 ? range : guns[i].range;
+}
 unsigned shotTicks(int type,unsigned tier,bool duck) {
     const int i=indexOf(type);
     if (i<0) return HoldTicks;
@@ -953,7 +997,7 @@ void tick(const pc_actions& input,float& yaw,float& pitch) {
     freeAim=!combat_rules::assisted(mp_playing(),input.free_aim);
     // Without a lock (e.g. an aircraft), use the same centre ray as
     // the mouse so the displaced drive-by camera cannot bias the shot.
-    if (sight && !freeAim) freeAim=!lock(yaw,pitch,g.range);
+    if (sight && !freeAim) freeAim=g.type==41 || !lock(yaw,pitch,targetRange(g.type,localTier(i)));
     if (!vehicleAim) pc_scm::limitMountedAim(1,yaw,pitch);
     aimYaw=yaw; aimPitch=pitch;
     if (cooldown) --cooldown;
@@ -1088,7 +1132,7 @@ bool loadStep(original_world& world) {
     if (g.type==38 && audio::enabled()) {
         aebank::find(ae::BANK_GENRL_WEAPONS,11);
         aebank::find(ae::BANK_GENRL_WEAPONS,12);
-    } else if (g.type) aeweapon::prepare(g.type);
+    } else if (g.type && g.type!=41) aeweapon::prepare(g.type);
     auto& a=assets[job++];
     int block=g.block ? animstore::openArchive(g.block) : -1;
     if (block>=0) {
@@ -1361,8 +1405,9 @@ static void gunFlash(int i,int age) {
     if (!particles::enabled || unsigned(age)>=3 || unsigned(i)>=Count) return;
     const int type=guns[i].type;
     if (pc_heavy::handles(type)) return;
+    const bool mist=type==41;
     const auto* p=assets[i].muzzle;
-    const float length=(type==23 ? .065f : type>=25 && type<=27 ? .43f : type>=30 ? .31f : .21f)*(1-age*.21f);
+    const float length=(mist ? .75f : type==23 ? .065f : type>=25 && type<=27 ? .43f : type>=30 ? .31f : .21f)*(1-age*.21f);
     glPushAttrib(GL_ENABLE_BIT|GL_CURRENT_BIT|GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_CULL_FACE);
@@ -1373,11 +1418,14 @@ static void gunFlash(int i,int age) {
     for (int k=0;k<6;k++) {
         float angle=k*1.04719755f+age*.65f;
         float y=.29f*length*cosf(angle),z=.29f*length*sinf(angle);
-        glColor4f(1,.96f,.66f,1);
+        if (mist) glColor4f(.23f,.95f,.34f,.36f);
+        else glColor4f(1,.96f,.66f,1);
         glVertex3f(p[0],p[1],p[2]);
-        glColor4f(1,.6f,.08f,.8f);
+        if (mist) glColor4f(.18f,.83f,.25f,.16f);
+        else glColor4f(1,.6f,.08f,.8f);
         glVertex3f(p[0]+length*.25f,p[1]+y,p[2]+z);
-        glColor4f(1,.24f,.02f,0);
+        if (mist) glColor4f(.21f,.78f,.31f,0);
+        else glColor4f(1,.24f,.02f,0);
         glVertex3f(p[0]+length,p[1],p[2]);
     }
     glEnd();
@@ -1460,6 +1508,7 @@ static int pickupIndex(int model) {
     if (model==335) return Count;
     if (model==342) return Count+1;
     if (model==370) return PropStart;
+    if (model==330) return PropStart+1; // cellphone, also used by MAIN before TASK_USE_MOBILE_PHONE
     if (model<321 || model>372) return -1;
     int i=indexOf(scm::Inventory::fromModel(model));
     if (i>=0) return i;

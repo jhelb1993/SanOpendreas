@@ -140,7 +140,7 @@ bool upload(C3D_Tex &tex, unsigned w, unsigned h, const unsigned char *pixels) {
     return true;
 }
 void draw(const float *m, const unsigned char *p, unsigned size, C3D_Tex *(*texture)(unsigned),
-          const unsigned char *light, const float *pose,const mp_placement* obj) {
+          const unsigned char *light, const float *pose,const mp_placement* obj,int layer) {
     if (C3D_GetCmdBufUsage() > .94f)
         return;
     C3D_Mtx model, transform;
@@ -176,6 +176,10 @@ void draw(const float *m, const unsigned char *p, unsigned size, C3D_Tex *(*text
                 return;
             auto b = reinterpret_cast<const pc_batch *>(p);
             p += sizeof *b;
+            if (layer>=0 && b->material!=layer) {
+                p+=(b->count*2+3)&~3u;
+                continue;
+            }
             auto mat=obj && b->material<16 ? obj->materials[b->material] : nullptr;
             uint8_t rgba[4];
             auto color=mp_tint(mat,b->color,rgba);

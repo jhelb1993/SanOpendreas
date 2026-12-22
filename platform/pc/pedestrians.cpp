@@ -68,7 +68,7 @@ struct Ped {
     int driveBurst=0;
     scm::Attitudes attitudes{};
     scm::Combat combat{};
-    int combo=-1,contact=10,damage=8;
+    int combo=-1,contact=10,damage=0;
     scm::AimOrder aim{};
     struct Goal {
         scm::FootFollow follow{};
@@ -723,10 +723,13 @@ bool takeCover(Ped& p,float x,float y,float z,float distance) {
 // CTaskSimpleFightingControl::ProcessPed. SCM 07DD encodes rate as value+1.
 // Count from the start of the swing, including its contact and recovery.
 int meleeDelay(const Ped& p) {
-    const int rate=p.combat.rate ? p.combat.rate-1 : p.scriptType>=0 ? 40 : fightRate[p.type];
+    const int configured=p.combat.rate ? p.combat.rate-1 : 40;
+    // A default rate of 40 selects pedstats.dat J even after SET_CHAR_SHOOT_RATE.
+    const int rate=configured==40 && p.scriptType<0 && !p.state.missionOwned ? fightRate[p.type] : configured;
     fightSeed=1664525*fightSeed+1013904223;
     const float random=.25f+float(fightSeed>>8)/16777216.f;
-    return int(ceilf(120.f*random/(rate*.025f*.7f+.3f)));
+    const int ms=int(2000.f*random/(rate*.025f*.7f+.3f));
+    return (ms*60+999)/1000;
 }
 bool fight(Ped& p) {
     auto& s=p.state;
@@ -762,7 +765,7 @@ bool fight(Ped& p) {
             const int tick=melee::hitTicks(hit);
             if (p.timer<=tick) p.timer=tick+10;
             p.contact=p.timer-tick+1;
-            p.damage=group ? hit.damage : 8;
+            p.damage=hit.damage;
             p.swingDelay=meleeDelay(p);
             p.combatTicks=12*60;
         } else s.motion=Idle;
@@ -1035,6 +1038,15 @@ scm::Groups::Group* membership(int actor) {
         if (group.used && group.slot(actor)>=0) return &group;
     return nullptr;
 }
+// IsPedTypeGang covers all ten SCM types, including types with no
+// locally spawned skin in the ambient model pool.
+bool gangType(int type) { return type>=7 && type<=16; }
+bool sameGroup(int a,int b) {
+    if (a<=0 || b<=0) return false;
+    for (const auto& g:pc_scm::runtime().groups().entries)
+        if (g.used && (g.leader==a || g.slot(a)>=0) && (g.leader==b || g.slot(b)>=0)) return true;
+    return false;
+}
 bool grouped(const Ped& p) {
     const int h=int(&p-people)+2;
     for (const auto& g:pc_scm::runtime().groups().entries)
@@ -1222,22 +1234,33 @@ void advance(Ped& p) {
         return;
     }
     if (p.cooldown) --p.cooldown;
-    // Step away from the projected lane of an approaching vehicle.
-    for (auto& c:pc_car::cars) {
-        if (!c.exists || c.noCollision || fabsf(c.speed)<2 || fabsf(c.z-s.z)>2) continue;
+    // CEventPotentialGetRunOver. Choose the earliest crossing even
+    // when a nearer car sits later in the pool. Include sideways slides.
+    float soonest=1.5f,escapeX=0,escapeY=0;
+    bool danger=false;
+    if (canScan(p) && !s.event.blocks(12)) for (const auto& c:pc_car::cars) {
+        if (!c.exists || !c.health || c.noCollision || !c.inArea(s.area) || fabsf(c.z-s.z)>2) continue;
         const float dx=s.x-c.x,dy=s.y-c.y;
-        // Enclose the 1.5 second lane segment and its 2 m side margin.
-        const float reach=1.5f*fabsf(c.speed)+2.f;
-        if (fabsf(dx)>reach || fabsf(dy)>reach) continue;
-        const float si=sinf(c.heading),co=cosf(c.heading);
-        float t=(dy*co-dx*si)/c.speed,side=dx*co+dy*si;
-        if (t<0 || t>1.5f || fabsf(side)>2) continue;
-        stopPair(p);
-        p.escapeX=copysignf(1,side)*co;
-        p.escapeY=copysignf(1,side)*si;
-        s.motion=Run;
-        p.timer=46;
-        break;
+        const float speed2=squared(c.speed,c.lateral);
+        if (speed2<4 || squared(dx,dy)>speed2*soonest*soonest+4 || pc_car::modelFor(c.type).boat()) continue;
+        const float x=pc_car::vx(c),y=pc_car::vy(c);
+        const float t=(dx*x+dy*y)/speed2,side=dx*y-dy*x;
+        if (t<0 || t>soonest || side*side>4*speed2) continue;
+        soonest=t;
+        danger=true;
+        escapeX=side>=0 ? y : -y;
+        escapeY=side>=0 ? -x : x;
+    }
+    if (danger && !(s.event.ticks && s.event.id==12)) {
+        s.event.begin(12);
+        const int task=p.decision ? pc_scm::runtime().pedEventTask(p.decision,p.profile,12,3,false,pick(32768)) : -1;
+        if (task<0 || task==603 || task==726 || task==927) {
+            stopPair(p);
+            p.escapeX=escapeX;
+            p.escapeY=escapeY;
+            s.motion=Run;
+            p.timer=46;
+        }
     }
     if (p.partner>=0 && (!p.timer || distance(s.x,s.y)<1.5f)) stopPair(p);
     if (p.timer) --p.timer;
@@ -2155,26 +2178,37 @@ void attack(int h,int enemy,bool passive) {
 void alertGang(int h,int enemy) {
     if (h<2 || h>Capacity+1) return;
     auto& victim=people[h-2];
+    const int type=actorType(h);
+    const bool gang=gangType(type);
+    if (sameGroup(h,enemy) || (gang && actorType(enemy)==type)) return;
     float x,y,z;
-    if (victim.gang>=0 && actorType(enemy)==7+victim.gang) return;
     if (int car=targetCar(enemy)) {
         const auto& c=pc_car::cars[car-1];
         x=c.x; y=c.y; z=c.z;
     } else if (!opponent(enemy,x,y,z)) return;
+    // CPedIntelligence defaults and CEventEditableResponse::InformRespectedFriends.
+    // Keep the closest eligible allies first, independent of spawn order.
     const auto& policy=victim.combat;
-    int remaining=policy.informCustom ? policy.informCount : Capacity;
-    const float radius=policy.informCustom ? policy.informRadius : 12.f;
+    const int limit=policy.informCustom ? policy.informCount : 3;
+    const float radius=policy.informCustom ? policy.informRadius : 15.f;
+    if (!limit || radius<=0) return;
+    struct Candidate { int handle; float distance2; } nearby[Capacity];
+    int count=0;
     for (auto& ally:people) {
-        if (!remaining) break;
-        if (&ally==&victim || !ally.state.model || !ally.state.health || ally.response || ally.command ||
-            ally.state.area!=victim.state.area || &ally-people+2==enemy) continue;
-        if ((victim.gang<0 || ally.gang!=victim.gang) &&
-            attitude(victim,actorType(int(&ally-people)+2))!=scm::Attitudes::Respect) continue;
-        auto& s=ally.state;
-        if (hypotf(s.x-victim.state.x,s.y-victim.state.y)>radius || !visible(s,x,y,z)) continue;
-        attack(int(&ally-people)+2,enemy);
-        --remaining;
+        const int id=int(&ally-people)+2;
+        const auto& s=ally.state;
+        if (id==h || id==enemy || !s.model || !s.health || ally.response || ally.command ||
+            s.area!=victim.state.area || s.frozen || ally.combat.detained || sameGroup(id,enemy)) continue;
+        const int other=actorType(id);
+        if ((!gang || other!=type) && attitude(victim,other)!=scm::Attitudes::Respect) continue;
+        const float dx=s.x-victim.state.x,dy=s.y-victim.state.y,dz=s.z-victim.state.z;
+        const float d2=dx*dx+dy*dy+dz*dz;
+        if (d2>=radius*radius || !visible(s,x,y,z)) continue;
+        int i=count++;
+        while (i && nearby[i-1].distance2>d2) { nearby[i]=nearby[i-1]; --i; }
+        nearby[i]={id,d2};
     }
+    for (int i=0;i<count && i<limit;++i) attack(nearby[i].handle,enemy);
 }
 
 // CTaskComplexFallAndGetUp. Keep the last fall pose until the floor timer
@@ -2498,8 +2532,8 @@ bool gangOpposition(int gang) {
     const auto& rules=pc_scm::rules();
     const auto& e=rules.war.local;
     if (unsigned(gang)>=GangCount || rules.ignoresPlayer(false)) return false;
-    int members=0,slot=-1,retire=-1;
-    float farthest=35*35;
+    int members=0,slot=-1,retire=-1,corpse=-1;
+    float farthest=35*35,corpseDistance=10*10;
     for (int pass=0;pass<2;++pass) for (int i=0;i<Capacity;++i) {
         auto& p=people[i];
         auto& s=p.state;
@@ -2507,7 +2541,14 @@ bool gangOpposition(int gang) {
         if (p.wave!=(pass==0)) continue;
         const float d=playerDistance2(s.x,s.y);
         if (p.scriptType>=0 || grouped(p) || s.car || s.area || s.frozen || p.entry.car || p.stolenCar || p.riding) continue;
-        if (!p.wave && !p.command && !p.response && d>farthest && pc_police::offCamera(s.x,s.y,s.z+1,2)) {
+        // A full pool of fallen attackers must not starve the next wave.
+        // Keep nearby bodies and all mission actors, even after death.
+        if (!p.wave && !s.missionOwned && !s.health && d>corpseDistance && !pc_scm::mountedCar(i+2)) {
+            corpse=i;
+            corpseDistance=d;
+        }
+        if (!p.wave && !s.missionOwned && s.health && !p.command && !p.response &&
+            d>farthest && pc_police::offCamera(s.x,s.y,s.z+1,2)) {
             farthest=d;
             retire=i;
         }
@@ -2526,6 +2567,7 @@ bool gangOpposition(int gang) {
         if (++members>=e.wave-e.defeated) return true;
     }
     if (!rules.streaming || !rules.pedDensity || !gangLoaded[gang]) return members>0;
+    if (corpse>=0) retire=corpse;
     if (slot<0 && retire>=0) {
         slot=retire;
         forget(slot+2);
@@ -2693,11 +2735,13 @@ static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
     auto& p=people[h-2];
     if (!canScan(p)) return;
     auto& s=p.state;
-    if (p.command || p.entry.car || p.response<0 || p.duck || p.combat.jetpack ||
+    if (s.frozen || p.combat.detained || p.command || p.entry.car || p.response<0 || p.duck || p.combat.jetpack ||
         s.recovering() || s.motion==Down || s.motion==Hurt || s.motion==Counter || s.motion==Pulled || s.motion==Rise ||
         pc_scm::mountedCar(h)) return;
-    const int event=direct ? 15 : 11;
-    if (!s.event.blocks(event)) s.event.begin(event);
+    // CEventGunAimedAt / CEventGunShot. Event 11 is a dead pedestrian.
+    const int event=direct ? 31 : 15;
+    if (s.event.blocks(event)) return;
+    s.event.begin(event);
     const int task=decisionTask(h,shooter,event);
     if (task==1200 || task==1502 || task==1700) {
         attack(h,shooter);
@@ -2705,8 +2749,9 @@ static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
         return;
     }
     if (task>=0 && task!=726 && task!=927 && task!=427 && task!=603) return;
-    if (task<0 && p.gang>=0) {
-        if (actorType(shooter)==7+p.gang) return;
+    const int type=actorType(h);
+    if (task<0 && gangType(type)) {
+        if (actorType(shooter)==type) return;
         if (direct || attitude(p,actorType(shooter))==scm::Attitudes::Hate) attack(h,shooter);
         return;
     }
@@ -2725,13 +2770,23 @@ static void reactToThreat(int h,int shooter,float x,float y,bool direct) {
 }
 void pc_street::gunshot(int shooter,int weapon,float x,float y,float z) {
     using namespace pc_ped;
-    if (weapon<22 || weapon>38 || weapon==37 || (shooter==1 && pc_scm::rules().ignoresPlayer(false))) return;
+    if (mp_playing() || weapon<22 || weapon>38 || weapon==37 ||
+        (shooter==1 && pc_scm::rules().ignoresPlayer(false))) return;
     if (shooter==1 && weapon!=23) report(Crime::FireWeapon,1);
+    // Test hearing from the shooter's position, visibility from the muzzle.
+    const auto* source=lookup(shooter);
+    const auto& cj=player::g;
+    const float sx=source ? source->x : shooter==1 ? cj.x : x;
+    const float sy=source ? source->y : shooter==1 ? cj.y : y;
+    const float sz=source ? source->z : shooter==1 ? cj.z : z;
+    const int area=source ? source->area : world::area();
     for (int h=2;h<2+Capacity;h++) {
         auto* s=lookup(h);
-        if (h==shooter || !s || !s->health || s->car) continue;
-        float dx=s->x-x,dy=s->y-y,dz=s->z-z;
-        if (dx*dx+dy*dy+dz*dz>45*45 || (weapon==23 && !seesThreat(*s,x,y,z))) continue;
+        if (h==shooter || !s || !s->health || s->car || s->area!=area || sameGroup(h,shooter)) continue;
+        const float range=peds::gunshotRange(s->missionOwned || people[h-2].scriptType>=0,
+            peds::perceptionRange(gangType(actorType(h))),pc_scm::rules().riotHearing);
+        const float dx=s->x-sx,dy=s->y-sy,dz=s->z-sz;
+        if (dx*dx+dy*dy+dz*dz>range*range || (weapon==23 && !seesThreat(*s,x,y,z))) continue;
         reactToThreat(h,shooter,x,y,false);
     }
 }
@@ -2739,9 +2794,11 @@ void pc_street::aimAt(int h) {
     using namespace pc_ped;
     const auto& p=player::g;
     const auto* s=lookup(h);
-    if (!s || !s->health || s->car || h<2 || p.weaponType<22 || p.weaponType>38 ||
-        pc_scm::rules().ignoresPlayer(false) || distance(s->x,s->y)>20 ||
-        !seesThreat(*s,p.x,p.y,p.z+1.3f)) return;
+    if (mp_playing() || !s || !s->health || s->car || h<2 || p.weaponType<22 || p.weaponType>38 ||
+        pc_scm::rules().ignoresPlayer(false) || s->area!=world::area() || sameGroup(h,1)) return;
+    const float range=peds::perceptionRange(gangType(actorType(h)));
+    const float dx=s->x-p.x,dy=s->y-p.y,dz=s->z-p.z;
+    if (dx*dx+dy*dy+dz*dz>=range*range || !seesThreat(*s,p.x,p.y,p.z+1.3f)) return;
     if (pc_police::officer(h)) report(Crime::Aim,h);
     else reactToThreat(h,1,p.x,p.y,true);
 }

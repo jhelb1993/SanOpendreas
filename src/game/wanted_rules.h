@@ -6,14 +6,21 @@ namespace wanted_rules {
 // victim tracking and time. These rules never access the active player.
 enum class Crime : uint8_t {
     None, Assault, AssaultCop, Shooting, ShootCop, Stab, StabCop,
-    HitAndRun, RunOverCop, Burn, BurnCop, Explosion, Wreck, Theft, Aim, FireWeapon
+    HitAndRun, RunOverCop, Burn, BurnCop, Explosion, Wreck, Theft, Aim, FireWeapon, AircraftWreck
 };
 constexpr unsigned points(Crime c) {
-    constexpr uint8_t value[]={0,5,45,30,80,35,100,18,80,20,80,25,70,15,2,0};
-    static_assert(sizeof(value)==unsigned(Crime::FireWeapon)+1);
+    constexpr uint16_t value[]={0,5,45,30,80,35,100,18,80,20,80,25,70,15,2,0,400};
+    static_assert(sizeof(value)/sizeof(*value)==unsigned(Crime::AircraftWreck)+1);
     return value[unsigned(c)];
 }
-constexpr int radius(Crime c) { return c==Crime::Explosion ? 60 : c==Crime::Wreck ? 30 : 14; }
+// CVehicle::InflictDamage and CCrime::FindImmediateDetectionRange.
+// RC Baron, Raider and Goblin use the ordinary wreck penalty.
+constexpr Crime wreck(int model,bool aircraft) {
+    return aircraft && model!=464 && model!=465 && model!=501 ? Crime::AircraftWreck : Crime::Wreck;
+}
+constexpr int radius(Crime c) {
+    return c==Crime::Explosion || c==Crime::AircraftWreck ? 60 : c==Crime::Wreck ? 30 : 14;
+}
 constexpr int minimum(Crime c,bool witnessed) {
     if (c==Crime::ShootCop || c==Crime::StabCop) return 2;
     return c==Crime::AssaultCop || witnessed ? 1 : 0;

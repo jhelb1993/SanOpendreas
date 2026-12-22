@@ -433,9 +433,9 @@ Enter or Space skips the current logo or title and confirms a choice.
 Use Up/Down, W/S or the mouse wheel to navigate. Escape goes back or
 highlights Quit Game. Start Game offers Story Mode and YOLO Mode (armed free roam).
 A new Story game starts the original 1.0 MAIN script and its introductory
-mission. This is experimental. Later missions and campaign resume are
-still in development. If MAIN cannot be opened the host logs a warning
-and falls back to free roam. YOLO, multiplayer and Load Game skip MAIN.
+mission. Later missions are experimental. If MAIN cannot be opened the
+host logs a warning and falls back to free roam. YOLO, multiplayer and
+legacy free-roam checkpoints skip MAIN.
 
 Run the Linux startup check with
 `PC_TEST_DRIVE=1 PC_TEST_MAIN=1 build/linux/pc_walk_test game /tmp/story-test`.
@@ -453,6 +453,24 @@ Add `PC_TEST_ESCAPE=1` to follow the mission riders through the return to
 Grove Street and check the mission completion flag. The test positions
 the player's bicycle automatically, disables its collisions and restores
 player health during the ride. It skips speech to accelerate the simulation.
+Add `PC_TEST_CAMPAIGN_SAVE=/tmp/story` with an existing empty directory
+to dismount, change the shirt and haircut and write slot 1. In a new
+process run `PC_TEST_DRIVE=1 PC_TEST_CAMPAIGN_LOAD=/tmp/story build/linux/pc_walk_test game`
+to check the restored story and write slot 2.
+Add `PC_TEST_RYDER=1` to the load command to continue through INTRO2.
+The test answers Sweet’s call, resets the haircut, shortens travel by moving the player and
+Picador between objectives, skips dialogue and checks the barber, pizza
+counter, return to Ganton and mission rewards. In normal play, use the
+vehicle entry button near the chair and at the pizza counter.
+Answer a call with left Alt on keyboard, D-pad right on SDL controllers
+and Vita, L on 3DS or the Phone button on Android.
+Add `PC_TEST_SWEET1=1` alongside `PC_TEST_RYDER=1` to continue into
+Tagging Up Turf. The test follows the MAIN marker, moves the Greenwood,
+checks Sweet’s demonstration, places the player beside each of the five
+remaining tags and fires the spray can through the weapon simulation.
+It checks the mission pass, $200 and three respect points. Travel, the
+rooftop climb and the gang encounter are accelerated or skipped.
+Individual tags currently reset when reloading a saved game.
 Use `PC_TEST_DRIVE=1 PC_TEST_RULES=1 PC_TEST_BIKE=1` separately to
 test rider impacts, wheelies and stoppies.
 Set `PC_TEST_MISSION_STREAMS=1` with audio enabled to check both track
@@ -483,12 +501,16 @@ directory. Vita uses `ux0:data/sanopendreas`, 3DS uses
 The files are `sanopendreas_missions.dat` and `sanopendreas_slot1.dat`
 through `sanopendreas_slot8.dat`.
 
-Checkpoints restore free roam. They preserve stats, gear, outfit keys,
-stored garage vehicles, collectible flags and completed stunt jumps.
-Active missions, vehicles in traffic and running script threads are not
-restored. The PC character renderer does not display every saved outfit.
-Older DS builds support GMIS through v13. Extended v14 saves require
-the updated reader.
+New Story checkpoints use GMIS v16 and save partially sprayed tags.
+GMIS v15 campaigns resume with an empty tag table. Load with the same 1.0 main.scm
+to resume MAIN between missions. A different script loads the player in
+free roam and disables saving for that session. Active missions, streamed
+script threads and traffic vehicles are excluded. Checkpoints through v14
+restore free roam. Keep v15 and v16 files separate from DS saves.
+
+The renderer uses the saved torso, head, trousers and shoe keys when
+matching models and textures are available in player.img. All 18 slots
+are stored. Accessories, tattoos and body morphs are still pending.
 
 ### Gameplay status
 

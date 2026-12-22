@@ -1031,6 +1031,7 @@ struct Host {
 	virtual void loadedCars(LoadedCarChoices&) {}
 	enum ModelState { Pending, Ready, Failed };
 	enum { ModelMissing = -2, ModelBusy = -1 };
+	virtual int modelRequestKey(int id) { return id; }
 	virtual int requestModel(int) { return ModelMissing; }
 	virtual ModelState modelState(int id, int) { return modelResident(id) ? Ready : Pending; }
 	virtual bool hasModelLoaded(int id) { return modelResident(id); }
@@ -1282,6 +1283,7 @@ public:
 	int startEvent(uint32_t ip,const char* name);
 	bool hasEvents(const void* code) const { return code && m_embedded.code==code; }
 	bool inEvent() const { return m_inEvent; }
+	bool inMissionThread() const { return m_inMissionThread; }
 #endif
 	bool campaignBusy() const {
 		return m_missionRunning || (m_hasMissionFlag && globalInt(m_missionFlagOff));
@@ -1582,6 +1584,12 @@ public:
 	const ShopItem* meal(Restaurant branch,int row) const;
 	int mealPrice(Restaurant branch,int row) const;
 	bool ryderMeal();
+	// CTagManager::Save/Load stores the raw alpha, including unfinished tags.
+	struct Tags { uint8_t alpha[100]; };
+	const Tags& tags() const { return m_tags; }
+	void restoreTags(const Tags& tags) { m_tags=tags; }
+	int tagProgress(float x,float y,float z) const;
+	int sprayTag(const float* origin,const float* direction,float depth);
 	void leaveServices() { leaveAmmu(); leaveRestaurant(); leaveBarber(); }
 
 	// BARB owns the shop setup. The DS controller owns interaction and payment.
@@ -1621,9 +1629,26 @@ public:
 	void setGlobalFloat(uint32_t byteOffset, float value);
 	const uint8_t* globalSpace() const { return m_globals; }
 	uint32_t globalSpaceSize() const { return m_globalBytes; }
+	const char* lastMission() const { return m_lastMission; }
+	int missionsPassed() const { return m_host ? m_host->getIntStat(147) : 0; }
+	int missionRespect() const { return m_host ? m_host->getIntStat(224) : 0; }
+	float progressMade() const { return m_host ? m_host->getFloatStat(0) : 0.f; }
 	const char* lastOddJob() const { return m_lastOddJob; }
 	uint32_t missionFlagOffset() const { return m_missionFlagOff; }
 
+#ifndef ARM9
+    uint32_t scriptTime() const { return m_timeMs; }
+    void resumeClockAndMission(uint32_t time,uint32_t flag,const char (&last)[9]) {
+        m_timeMs=time;
+        m_missionFlagOff=flag;
+        m_hasMissionFlag=flag!=0;
+        for (unsigned i=0;i<sizeof m_lastMission;i++) m_lastMission[i]=last[i];
+    }
+    Thread* resumeMainThread(uint32_t ip,const char* name) {
+        const int i=startThread(ip,0,name);
+        return i<0 ? nullptr : &m_threads[i];
+    }
+#endif
 	const Thread* thread(int idx) const {
 		return (idx >= 0 && idx < MAX_THREADS) ? &m_threads[idx] : nullptr;
 	}
@@ -1649,6 +1674,7 @@ private:
 	};
 	struct StreamSlot {
 		int16_t scriptId;
+		bool releasePending;
 		uint32_t size;
 		uint8_t* data;
 		bool fromHost;
@@ -1701,7 +1727,7 @@ private:
 		Param* words;
 		unsigned count;
 	} m_embedded{};
-	bool m_inEvent = false;
+	bool m_inEvent = false, m_inMissionThread = false;
 #endif
 	const uint8_t* m_memBuf = nullptr;
 	uint32_t m_memSize = 0;
@@ -1719,7 +1745,7 @@ private:
 	uint32_t m_missionOffsets[MAX_MISSIONS]{};
 	uint32_t m_missionFlagOff = 0;
 	bool m_hasMissionFlag = false;
-	char m_lastOddJob[12]{};
+	char m_lastOddJob[12]{}, m_lastMission[9]{};
 	bool m_vehicleCheat = false;
 	bool m_missionRunning = false;
 
@@ -1973,7 +1999,7 @@ private:
 	CarCheck* carCheck(int car) {
 		return car > 0 && car <= MAX_SCRIPT_CARS ? &m_checks[car - 1] : nullptr;
 	}
-	uint8_t m_tagProgress[100]{};
+	Tags m_tags{};
 	uint8_t m_requestedMods[25]{};
 	int upgradeId(int model);
 	bool m_saveMenuRequested = false;

@@ -14,6 +14,7 @@ char root[1024];
 struct Snapshot {
     save::Progress state{};
     save::Extras extra{};
+    bool campaign=false;
 };
 Snapshot pending;
 bool loading=false,restored=false,menu=false,confirm=false,manual=false;
@@ -32,8 +33,19 @@ save::ReadStatus readSlot(int slot,Snapshot& data,const char* suffix="") {
     char path[1100];
     if (!pathFor(path,sizeof path,slot,suffix)) return save::ReadStatus::INVALID;
     data={};
-    auto result=save::decode(fopen(path,"rb"),data.state,&data.extra);
+    FILE* f=fopen(path,"rb");
+    if (!f) return save::ReadStatus::MISSING;
+    uint16_t header[3];
+    data.campaign=fread(header,sizeof header,1,f)==1 &&
+        (header[2]==ds::GMIS_VERSION_WITH_MAIN || header[2]==ds::GMIS_VERSION_WITH_TAGS);
+    rewind(f);
+    if (data.campaign && !campaignSave::read(f)) {
+        fclose(f);
+        return save::ReadStatus::INVALID;
+    }
+    auto result=save::decode(f,data.state,&data.extra);
     const auto& s=data.state;
+    if (data.campaign && (!s.hasState || !data.extra.hasOutfit || s.numGlobals)) return save::ReadStatus::INVALID;
     if (result==save::ReadStatus::OK && s.hasState &&
         (s.clockDay>31 || s.clockMonth>12 || !world::validArea(s.area))) return save::ReadStatus::INVALID;
     return result;
@@ -46,10 +58,11 @@ bool safe() {
 }
 void directory(const char* dir) {
     if (!dir || snprintf(root,sizeof root,"%s",dir)>=int(sizeof root)) root[0]=0;
-    loading=false;
+    loading=campaignSave::pending=false;
     reset();
 }
 void reset() {
+    campaignSave::mismatch=false;
     restored=menu=confirm=manual=false;
     lastKeys=elapsed=retry=0;
     previousPassed=0;
@@ -57,7 +70,7 @@ void reset() {
 }
 bool write(int slot) {
     char tmp[1100],path[1100];
-    if (!safe() || !pathFor(path,sizeof path,slot) || !pathFor(tmp,sizeof tmp,slot,".tmp")) return false;
+    if (campaignSave::mismatch || !safe() || !pathFor(path,sizeof path,slot) || !pathFor(tmp,sizeof tmp,slot,".tmp")) return false;
     Snapshot data{};
     auto& s=data.state;
     // Preserve campaign-only fields on a DS import. PCDRIVE has no MAIN
@@ -101,7 +114,8 @@ bool write(int slot) {
         if (t==host.getCharWeapon(1)) s.equippedSlot=i;
     }
     // PCDRIVE globals contain transient handles and spawn coordinates.
-    if (!vm.usesBuffer(&program)) {
+    const bool campaign=vm.hasEvents(&program);
+    if (!campaign && !vm.usesBuffer(&program)) {
         for (unsigned off=8;off+4<=vm.globalSpaceSize() && off<=65535;off+=4) {
             int value=vm.globalInt(off);
             if (!value) continue;
@@ -110,7 +124,9 @@ bool write(int slot) {
         }
     }
     Snapshot check{};
-    if (!save::encode(fopen(tmp,"wb"),s,full ? &data.extra : nullptr) ||
+    const bool written=campaign ? campaignSave::write(tmp,s,data.extra)
+                                : save::encode(fopen(tmp,"wb"),s,full ? &data.extra : nullptr);
+    if (!written ||
         readSlot(slot,check,".tmp")!=save::ReadStatus::OK || !check.state.hasState ||
         rename(tmp,path)!=0) {
         remove(tmp);
@@ -155,7 +171,7 @@ static void apply(const Snapshot& data) {
     }
     gear.selected=s.weaponType[s.equippedSlot]>0 && gear.has(s.weaponType[s.equippedSlot]) ? s.weaponType[s.equippedSlot] : 0;
     pc_scm::applyGear(gear,true);
-    if (!vm.usesBuffer(&program)) {
+    if (!data.campaign && !vm.hasEvents(&program) && !vm.usesBuffer(&program)) {
         for (unsigned off=8;off+4<=vm.globalSpaceSize() && off<=65535;off+=4) vm.setGlobalInt(off,0);
         for (int i=0;i<s.numGlobals;i++) {
             auto word=s.globals[i];
@@ -166,6 +182,7 @@ static void apply(const Snapshot& data) {
 }
 bool load(int slot) {
     loading=readSlot(slot,pending)==save::ReadStatus::OK;
+    campaignSave::pending=loading && pending.campaign;
     return loading;
 }
 void startup() {
@@ -210,6 +227,7 @@ bool input(unsigned keys) {
         notice="No readable save in this slot";
         return false;
     }
+    if (campaignSave::mismatch) { notice="Different MAIN script. Save disabled"; return false; }
     if (!safe()) { notice="Save on foot outside a mission event"; return false; }
     if (occupied[cursor] && !confirm) { confirm=true; notice=nullptr; return false; }
     confirm=false;
@@ -267,7 +285,7 @@ bool step(unsigned ms) {
         browse(true);
         return true;
     }
-    if (!root[0] || !driveActive()) return false;
+    if (campaignSave::mismatch || !root[0] || !driveActive()) return false;
     elapsed+=ms;
     retry=retry>ms ? retry-ms : 0;
     int passed=host.getIntStat(147);

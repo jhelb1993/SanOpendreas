@@ -587,7 +587,7 @@ struct WorldRules {
 	bool stadium = false;
 	bool processWorld = true;
 	bool riots = false, pimpCheat=false;
-	float riotHearing=30.f;
+	float riotHearing=0.f; // 098A, zero restores mission ped perception
 	struct GangGear { uint8_t types[3]; bool custom; } gangGear[10]{};
 	int passengerPayment(int money) const {
 		return pimpCheat ? (money<=99999989 ? 10 : 0) : money>=10 ? -10 : 0;

@@ -1,6 +1,10 @@
 #pragma once
 #include "game/entity_limits.h"
 
+namespace scm { struct Clothes; }
+bool pc_actor_dress_step();
+void pc_actor_outfit(const scm::Clothes& clothes);
+unsigned pc_actor_texture_key(unsigned slot);
 namespace scm { class Vm; struct WorldRules; }
 
 namespace scm { struct Inventory; struct CameraView; }

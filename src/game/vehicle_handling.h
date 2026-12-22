@@ -35,13 +35,15 @@ inline int shift(const Gear (&gears)[7],int n,int current,float gas,float v) {
     while (current>0 && v<gears[current].down && (current>1 || gas<0)) --current;
     return current;
 }
-constexpr bool braking(float pedal,float forward) { return pedal*forward<=-speed(ReverseGate); }
+constexpr bool braking(float pedal,float forward) {
+    // CAutomobile::ProcessControlInputs checks speed before pedal magnitude.
+    return (pedal<0 && forward>=speed(ReverseGate)) || (pedal>0 && forward<=-speed(ReverseGate)); }
 
 // CAutomobile::ProcessControlInputs and ProcessControl
 inline float steer(float raw,float input,float dt) {
     input=fminf(1,fmaxf(-1,input));
     raw+=(input-raw)*fminf(1,Hz*dt/5);
-    return !input && fabsf(raw)<.005f ? 0 : raw;
+    return fminf(1.f,fmaxf(-1.f,raw));
 }
 inline float wheelAngle(float raw,float lock,float forward,float side,float grip,
                         bool hand,bool supported,bool bike=false) {

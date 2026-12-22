@@ -7,6 +7,7 @@
 #include "platform/3ds/pack.h"
 #endif
 #include "platform/pc/population.h"
+#include "platform/pc/multiplayer.h"
 #include "platform/pc/car.h"
 #include "game/player.h"
 #include "game/collision.h"
@@ -40,7 +41,7 @@ struct Driver {
     int stars,reverse,barrierTicks;
     unsigned responseTicks;
     float incidentX,incidentY;
-    float shuffleX,shuffleY;
+    float shuffleX,shuffleY,rideX,rideY;
     bool direct;
     Junction junction;
     Passing pass;
@@ -200,6 +201,32 @@ void spawn(int slot) {
     }
 }
 
+bool riotSignals() {
+    const auto& p=player::g;
+    return veh::riotTraffic(pc_scm::rules().riots,p.x,p.y,p.z) && !mp_playing();
+}
+
+// Match the DS path follower. Test the crossing centre, independent of
+// lane offsets and the steering lookahead used for turns.
+bool crossTraffic(int i,float s,float co,bool signal) {
+    const auto* node=drivers[i].to;
+    const auto& c=cars[i];
+    for (int j=0;j<Capacity;++j) {
+        const auto& b=cars[j];
+        if (j==i || !b.exists || b.noCollision || !b.inArea(world::area()) || fabsf(b.z-c.z)>3) continue;
+        const float dx=b.x-node->p.x*.125f,dy=b.y-node->p.y*.125f;
+        const float d2=dx*dx+dy*dy;
+        if (d2>121) continue;
+        const float bx=-sinf(b.heading),by=cosf(b.heading);
+        const bool routed=b.traffic || b.order.driver;
+        if (veh::crossingPriority(d2,by*co-bx*s,dx*bx+dy*by,
+                routed && drivers[j].junction.committed,
+                !signal && routed && drivers[j].to==node && j<i,
+                b.occupied && b.speed>2)) return true;
+    }
+    return false;
+}
+
 void advance(int i,float r) {
     auto& c=cars[i];
     auto& d=drivers[i];
@@ -240,7 +267,7 @@ void advance(int i,float r) {
     if (chase) {
         if (d.stars!=p.wantedLevel) {
             d.stars=p.wantedLevel;
-            c.cruise=cruiseSpeed(d.stars,modelFor(c.type).handling.max_vel);
+            c.cruise=cruiseSpeed(d.stars,modelFor(c.type).handling.max_flat);
         }
         if (driving && modelFor(target.type).bike() && (c.mission==RamFar || c.mission==RamClose))
             c.mission=BlockFar;
@@ -281,7 +308,7 @@ void advance(int i,float r) {
     }
     float remaining=x*x+y*y;
     float bend=route.lookAhead(d.next ? &d.next->p : nullptr,remaining,x,y);
-    float wanted=chase ? chaseSpeed(c.cruise,p.wantedLevel,distance,driving,speed) : c.order.driver ? c.cruise : veh::streetSpeed(i%3)*75;
+    float wanted=chase ? chaseSpeed(c.cruise,p.wantedLevel,hypotf(distance,(driving ? target.z : p.z)-c.z),driving,speed) : c.order.driver ? c.cruise : veh::streetSpeed(i%3)*75;
     if (d.direct) {
         x=dx; y=dy;
         if (moving) {
@@ -293,14 +320,16 @@ void advance(int i,float r) {
                 dx*vx(target)+dy*vy(target)<0) wanted=0;
         }
     } else if (remaining<196) wanted/=1+bend;
-    // On a clear approach use stopping distance instead of crawling
-    // the final 20 m at the pedestrian pursuit speed. Keep a margin
-    // below the available 15 m/s² (10.8 on the road graph).
+    // Use planar stopping distance after the 3D pursuit speed check.
     const bool brakingForExit=pullUp && d.direct;
-    if (pullUp) wanted=pursuit::approachSpeed(wanted,c.cruise,distance,driving,d.direct,forward,c.aiTraction);
+    if (pullUp) wanted=pursuit::approachSpeed(wanted,distance,driving,d.direct,c.aiTraction);
     wanted*=1-.15f*c.flatCount();
     bool east=fabsf(route.laneY)>fabsf(route.laneX);
-    if (!chase || c.style!=2) wanted=fminf(wanted,d.junction.limit(ticks,east,d.to->signal,remaining,c.speed));
+    if (d.to->p.numLinks>=3 && !d.direct && !d.responseTicks && c.style!=3) {
+        const bool signal=d.to->signal && !riotSignals();
+        const bool blocked=!d.junction.committed && remaining<=121 && crossTraffic(i,s,co,signal);
+        wanted=fminf(wanted,d.junction.limit(ticks,east,signal && obeySignals(c.style),remaining,blocked));
+    } else d.junction={};
     float offset=d.direct || c.convoy ? 0 : d.pass.steer(c,route,remaining,d.junction.waiting,i%3);
     if (!d.direct) {
         const float shift=c.lane.scale(d.pass.target!=0)-1.f;
@@ -326,6 +355,7 @@ void advance(int i,float r) {
         }
     if (!driving && !brakingForExit) yieldTo(player::g.x,player::g.y,player::g.z,3.5f,1.55f);
     Car next=c;
+    next.brakeLights=c.speed>wanted+.5f || (d.junction.waiting && wanted==0);
     float turn=remainderf(atan2f(-x,y)-c.heading,6.2831853f);
     if (brakingForExit && distance<=(driving ? 9.f : 7.f)) {
         // Already in arrest range. Hold the heading even when the target
@@ -397,6 +427,20 @@ bool roadLeg(Driver& d,Car& c,float dx,float dy,bool wander) {
         if (wander) d.next=onward(*from,*to,false,&c);
     }
     return to!=nullptr;
+}
+
+// A rider who has stopped in contact with another bike must be able to
+// walk it back out. Reject new contacts and any step towards the blocker.
+bool shuffleStep(Car& step,const Car& bike) {
+    if (!settle(step)) return false;
+    if (!overlaps(step,bike)) return true;
+    for (const auto& other:cars) {
+        if (&other==&bike || !other.exists || !touching(step,other)) continue;
+        if (!touching(bike,other)) return false;
+        const float dx=step.x-bike.x,dy=step.y-bike.y;
+        if (dx*(bike.x-other.x)+dy*(bike.y-other.y)<=0) return false;
+    }
+    return true;
 }
 
 void advanceOrder(int i) {
@@ -473,7 +517,12 @@ void advanceOrder(int i) {
     if (cyclist && !playerDriver && goal.speed>0 && c.engineOn()) {
         // A stopped rider can put a foot down and shuffle sideways. Choose
         // the less crowded side once and keep it until clear of the queue.
-        if (fabsf(c.speed)>.45f) d.stopped=0;
+        // A rejected contact can leave residual wheel speed on a stationary
+        // bike. Measure actual travel and finish the chosen sidestep.
+        const float dxRide=c.x-d.rideX,dyRide=c.y-d.rideY;
+        d.rideX=c.x; d.rideY=c.y;
+        constexpr float minStep=.45f/60;
+        if (d.stopped<=60 && dxRide*dxRide+dyRide*dyRide>minStep*minStep) d.stopped=0;
         else if (++d.stopped>60) {
             if (d.stopped==61) {
                 float best=-100;
@@ -485,7 +534,7 @@ void advanceOrder(int i) {
                     Car probe=c;
                     for (int j=1;j<=6;j++) {
                         probe.x+=dx*.5f; probe.y+=dy*.5f;
-                        if (overlaps(probe,c) || !settle(probe)) break;
+                        if (!shuffleStep(probe,c)) break;
                         score+=1;
                     }
                     if (score<=best) continue;
@@ -498,7 +547,7 @@ void advanceOrder(int i) {
             step.speed=0;
             step.x+=d.shuffleX;
             step.y+=d.shuffleY;
-            if (!overlaps(step,c) && settle(step)) c=step;
+            if (shuffleStep(step,c)) c=step;
             return;
         }
     }
@@ -809,7 +858,8 @@ extern "C" void pc_draw_signal(int id,const float* matrix) {
     using namespace pc_car;
     const auto* h=head(id);
     if (!h) return;
-    auto light=veh::trafficPhase(ticks,fabsf(matrix[2])>fabsf(matrix[0]));
+    auto light=veh::visiblePhase(ticks,fabsf(matrix[2])>fabsf(matrix[0]),riotSignals());
+    if (light==veh::Light::Off) return;
     glDisable(GL_TEXTURE_2D);
     if (light==veh::Light::Green) glColor3ub(45,255,82);
     else if (light==veh::Light::Amber) glColor3ub(255,190,12);
@@ -866,7 +916,7 @@ bool scriptedUnit(float x,float y,float z,float tx,float ty,bool block) {
     c.x=x; c.y=y; c.z=z+modelFor(Cruiser).rideHeight;
     c.heading=atan2f(x-tx,ty-y);
     c.mission=chooseMission(player::g.wantedLevel,randomIndex(4));
-    c.cruise=cruiseSpeed(player::g.wantedLevel,modelFor(Cruiser).handling.max_vel);
+    c.cruise=cruiseSpeed(player::g.wantedLevel,modelFor(Cruiser).handling.max_flat);
     Driver route{};
     if (!roadLeg(route,c,tx-x,ty-y,true)) return false;
     auto* officerPtr=officer(create(x,y,z));
@@ -984,7 +1034,7 @@ void assign(Patrol& patrol,int h) {
     int stars=player::g.wantedLevel;
     if (stars<2 || c.type==Bike || c.type==Rhino || partner(h)) return;
     int active=0;
-    for (auto& other:patrols) if (other.cop.model) ++active;
+    for (auto& other:patrols) if (other.pursuing()) ++active;
     int seats=c.type==Enforcer || c.type==Rancher ? 3 : 1;
     for (int seat=1;seat<=seats && active<limits[stars>6 ? 6 : stars].officers;++seat) {
         auto* mate=officer(create(c.x,c.y,c.z));

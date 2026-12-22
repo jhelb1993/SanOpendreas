@@ -166,6 +166,37 @@ static void testCoreLanguage() {
 	printf("  [PASS] testCoreLanguage (%u ops)\n", vm.stats().commandsExecuted);
 }
 
+static void testMissionResult() {
+	struct ResultHost : scm::Host {
+		int passed=0,respect=0;
+		int getIntStat(int id) override { return id==147 ? passed : respect; }
+		void setIntStat(int id,int value) override {
+			assert(id==147 || id==224);
+			(id==147 ? passed : respect)=value;
+		}
+	} host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	Builder b;
+	b.op(0x0318); b.pShortStr("INTRO_1");
+	b.op(0x01E3); b.pShortStr("M_PASSR"); b.pI8(3); b.pI16(5000); b.pI8(1);
+	b.op(0x0998); b.pI8(3);
+	b.op(0x00D8); b.op(0x004E);
+	assert(vm.openBuffer(b.buf.data(),b.pos(),128) && vm.startThread(0,0,"intro1",true)>=0);
+	vm.update(0);
+	assert(!vm.campaignBusy() && host.passed==1 && host.respect==3);
+	assert(!strcmp(vm.lastMission(),"INTRO_1"));
+	const auto& hud=vm.missionHud();
+	assert(hud.big.active() && hud.big.numbers[0]==3 && hud.statMs==3000);
+	vm.update(3000);
+	assert(!hud.statMs && hud.big.active());
+	vm.update(2000);
+	assert(!hud.big.active() && host.passed==1);
+	assert(vm.openBuffer(b.buf.data(),6,128) && vm.startThread(0)>=0);
+	vm.update(0);
+	assert(vm.thread(0)->faulted && !*vm.lastMission() && host.passed==1);
+}
+
 static void testRecordsClockAndHealthCare() {
 	struct RecordHost : scm::Host {
 		int stats[343]{}, lang=0;
@@ -211,6 +242,17 @@ static void testRecordsClockAndHealthCare() {
 	assert(host.stats[134]==1 && host.clock.day==1 && host.clock.month==1 && host.clock.weekday==1);
 	assert(host.clock.hour==23 && host.clock.minute==59);
 	assert(sa_clock_next_minute(&host.clock) && host.clock.day==2 && host.clock.weekday==2);
+	for (unsigned month=1;month<=12;month++) {
+		const unsigned last=month==2 ? 29 : month==4 || month==6 || month==9 || month==11 ? 30 : 31;
+		sa_clock natural{23,59,last-1,month,7,0}, script=natural;
+		assert(sa_clock_next_minute(&natural));
+		assert(natural.day==1 && natural.month==month%12+1 && natural.weekday==1);
+		assert(!natural.hour && !natural.minute && natural.minutes_passed==1);
+		sa_clock_next_day(&script);
+		assert(script.day==last && script.month==month && script.weekday==1);
+		sa_clock_next_day(&script);
+		assert(script.day==1 && script.month==month%12+1 && script.weekday==2);
+	}
 	assert(fabsf(vm.globalFloat(0)-10)<.001f && vm.globalInt(4)==-32 && vm.globalInt(8)==INT32_MAX);
 	assert(vm.globalInt(12)==1);
 	auto& restart=vm.restarts();
@@ -7000,6 +7042,14 @@ static void testAnimationTasks() {
 static void testEventPriority() {
 	peds::PedEvent e{};
 	assert(e.current(0)==-1);
+	e.begin(7);
+	assert(e.blocks(49) && !e.blocks(12) && !e.blocks(31));
+	e.begin(49);
+	assert(e.blocks(15) && !e.blocks(7));
+	e.begin(36);
+	assert(e.blocks(11) && !e.blocks(15));
+	e.begin(1);
+	assert(e.blocks(12) && !e.blocks(9));
 	e.begin(15,3);
 	assert(e.blocks(11) && !e.blocks(31));
 	e.begin(31,4);
@@ -8193,6 +8243,7 @@ static void testLoadedCarSelection() {
 static void testStreamingRequests() {
 	struct Host final : scm::Host {
 		int started=0, released=0, busy=0;
+		int modelRequestKey(int id) override { return id==-213 ? 492 : id; }
 		bool ready=false, fail=false;
 		int requestModel(int id) override {
 			if (id==999) return ModelMissing;
@@ -8220,9 +8271,9 @@ static void testStreamingRequests() {
 	model(0x0248,492); wait();
 	b.op(0x038B); mark(0);
 	model(0x0248,492); wait();
-	model(0x0249,492); b.op(0x004E);
+	model(0x0249,-213); b.op(0x004E);
 	const auto second=b.pos();
-	model(0x0247,492); model(0x07DE,492); wait();
+	model(0x0247,-213); model(0x07DE,492); wait();
 	mark(4); model(0x0488,492); wait();
 	b.op(0x038B); wait(); wait();
 	b.op(0x004E);
@@ -10823,6 +10874,74 @@ static void testFaultIsolation() {
 	       vm.stats().lastUnknownOp, vm.stats().lastUnknownThread);
 }
 
+static void testBackgroundStreams() {
+	const char* archive="game/data/script/script.img";
+	const char* main="game/data/script/main.scm";
+	MockHost host;
+	scm::Vm vm;
+	vm.setHost(&host);
+	assert(vm.openFile(main) && vm.openScriptImg(archive));
+	const auto h=vm.header();
+	assert(h.numStreamed==79 && vm.isStreamMetadata(78));
+	assert(vm.startStreamedScript(78)<0 && vm.startStreamedScript(79)<0);
+	// Exercise every stock entry independently. AAA is a data record.
+	for (int id=0;id<78;++id) {
+		const int t=vm.startStreamedScript(id);
+		assert(t>=0);
+		vm.update(0,1);
+		assert(!vm.thread(t)->faulted);
+		vm.stopAllThreads();
+		vm.unloadStreamedScript(id);
+	}
+	const int first=vm.startStreamedScript(7);
+	assert(first>=0);
+	vm.update(0,1);
+	assert(!strcmp(vm.thread(first)->name,"arcade"));
+	assert(!vm.openScriptImg(archive));
+	assert(vm.startStreamedScript(7)>=0);
+	vm.unloadStreamedScript(7);
+	vm.terminateByName("stream");
+	assert(vm.isStreamedScriptLoaded(7));
+	vm.terminateByName("arcade");
+	assert(!vm.isStreamedScriptLoaded(7));
+
+	// Four live scripts cannot evict each other. A fresh request cancels
+	// deferred removal even if the original owner stops afterwards.
+	for (int id=0;id<scm::MAX_STREAM_SLOTS;++id) assert(vm.startStreamedScript(id)>=0);
+	assert(vm.startStreamedScript(7)<0);
+	vm.unloadStreamedScript(0);
+	assert(vm.loadStreamedScript(0));
+	vm.unloadStreamedScript(1);
+	vm.stopAllThreads();
+	assert(vm.isStreamedScriptLoaded(0) && !vm.isStreamedScriptLoaded(1));
+	assert(vm.openScriptImg(archive) && !vm.isStreamedScriptLoaded(0));
+	for (int i=0;i<scm::MAX_THREADS;++i) assert(vm.startStreamedScript(7)>=0);
+	assert(vm.startStreamedScript(8)<0 && !vm.isStreamedScriptLoaded(8));
+	vm.terminateByName("stream");
+	assert(vm.startStreamedScript(8)>=0);
+	vm.stopAllThreads();
+
+	// A missing declaration cannot fall through to the same numbered
+	// archive entry. Truncating a script must hide its sector padding.
+	std::vector<uint8_t> data(h.fileSize);
+	FILE* f=fopen(main,"rb");
+	assert(f && fread(data.data(),1,data.size(),f)==data.size());
+	fclose(f);
+	auto* rec=data.data()+h.seg3Streamed+16+7*28;
+	rec[0]='?';
+	assert(vm.openBuffer(data.data(),data.size(),0,true) && vm.openScriptImg(archive));
+	assert(!vm.loadStreamedScript(7));
+	rec[0]='A';
+	memset(rec+24,0,4);
+	rec[24]=1;
+	const int bad=vm.startStreamedScript(7);
+	assert(bad>=0);
+	vm.unloadStreamedScript(7);
+	vm.update(0,1);
+	assert(vm.thread(bad)->faulted && !vm.thread(bad)->active && !vm.isStreamedScriptLoaded(7));
+	vm.shutdown();
+}
+
 static void testRealMainScm() {
 	MockHost host;
 	scm::Vm vm;
@@ -11422,6 +11541,7 @@ int main(int argc, char** argv) {
 #ifdef SCM_TEST_COVERAGE
     if (argc==2 && !strcmp(argv[1],"--review")) { testGameplayReview(); return 0; }
 #endif
+    testMissionResult();
     testReviewQueries();
     testJumpAndTextDraw();
 	if (argc == 2 && !strcmp(argv[1], "--audit")) return auditScripts();
@@ -11587,6 +11707,7 @@ int main(int argc, char** argv) {
 	testMissionLocals();
 	testVerticalMission();
 	testFaultIsolation();
+	testBackgroundStreams();
 	testRealMainScm();
 	testRyderStartup(false, false, false);
 	testRyderStartup(true, false, false);

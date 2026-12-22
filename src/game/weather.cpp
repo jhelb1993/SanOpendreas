@@ -272,6 +272,8 @@ void update(float camX, float camY, float camZ) {
 	                          : h > 5 ? 1.0f - clock.minute / 60.0f : 1.0f;
 	g.headLightsSpectrum = g.rain > g.foggyness ? g.rain : g.foggyness;
 	if (g.headLightsSpectrum > 1.0f) g.headLightsSpectrum = 1.0f;
+	if (g.trafficLightsBrightness < g.headLightsSpectrum) g.trafficLightsBrightness = g.headLightsSpectrum;
+	if (g.trafficLightsBrightness < g.wetRoads) g.trafficLightsBrightness = g.wetRoads;
 
 	// RenderRainStreaks' particle strength ramp (one unit per frame)
 	const u32 target = (u32)(g.rain * 110.0f);

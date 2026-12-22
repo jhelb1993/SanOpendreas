@@ -14,7 +14,7 @@ inline int chooseMission(int stars,unsigned roll) {
 inline float cruiseSpeed(int stars,float flat) {
     float factor=stars==3 ? .9f : stars==4 ? 1.2f : stars==5 ? 1.25f : 1.3f;
     int ai=stars<=1 ? 25 : stars==2 ? 34 : int(flat*60*factor);
-    return fminf(40,ai*(50.f/60));
+    return ai*(50.f/60);
 }
 inline float chaseSpeed(float cruise,int stars,float distance,bool driving,float speed) {
     // CCarAI::MellowOutChaseSpeed
@@ -43,10 +43,8 @@ inline float intercept(float distance,float wanted,float speed,bool ram) {
     if (speed<2) return 0;
     return fminf(1.25f,distance/fmaxf(8,wanted+speed*.5f))+(ram ? 0 : 3.5f/speed);
 }
-inline float approachSpeed(float wanted,float cruise,float distance,bool driving,
-                           bool direct,float forward,float traction) {
-    if (direct && !driving && forward>.8f*distance)
-        wanted=fmaxf(wanted,fminf(13.f,cruise));
+// Braking can reduce the speed from MellowOutChaseSpeed, never raise it.
+inline float approachSpeed(float wanted,float distance,bool driving,bool direct,float traction) {
     if (distance<=20 && !direct) return wanted;
     const float decel=direct ? 12.f : 8.f;
     return fminf(wanted,sqrtf(2*decel*fminf(1,traction)*fmaxf(0,distance-(driving ? 7.f : 5.f))));

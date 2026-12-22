@@ -399,7 +399,7 @@ static unsigned replacement(pc_world_view* view,const mp_material* mat,unsigned 
     return id ? id : fallback;
 }
 static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
-                        const ide_object *object, const uint8_t light[3],const mp_placement* online) {
+                        const ide_object *object, const uint8_t light[3],const mp_placement* online,int layer) {
     const uint8_t *p=slot->packed, *end=p+slot->packed_size;
     glEnableClientState(GL_VERTEX_ARRAY);
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -412,6 +412,10 @@ static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
         for (unsigned m=0;m<g->batches;m++) {
             const pc_batch *b=(const pc_batch *)p;
             p+=sizeof *b;
+            if (layer>=0 && b->material!=layer) {
+                p+=(b->count*2+3)&~3u;
+                continue;
+            }
             unsigned texture=*b->texture ? texture_for(view,object->txd,b->texture) : 0;
             const mp_material* mat=online && b->material<16 ? online->materials[b->material] : NULL;
             texture=replacement(view,mat,texture);
@@ -432,7 +436,7 @@ static void draw_packed(pc_world_view *view, const pc_model_slot *slot,
 #endif
 
 static void draw_model(pc_world_view *view, const dff_model *model,
-                       const ide_object *object, const uint8_t light[3],const mp_placement* online) {
+                       const ide_object *object, const uint8_t light[3],const mp_placement* online,int layer) {
     uint16_t indices[1536];
     glEnableClientState(GL_VERTEX_ARRAY);
     for (uint32_t g = 0; g < model->geometry_count; g++) {
@@ -445,6 +449,7 @@ static void draw_model(pc_world_view *view, const dff_model *model,
         } else glDisableClientState(GL_TEXTURE_COORD_ARRAY);
         uint32_t groups = geometry->material_count ? geometry->material_count : 1;
         for (uint32_t m = 0; m < groups; m++) {
+            if (layer>=0 && m!=(unsigned)layer) continue;
             unsigned texture = 0;
             if (m < geometry->material_count) {
                 const dff_material *material = &geometry->materials[m];
@@ -517,8 +522,8 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
         if (!slot) continue;
         glPushMatrix();
         glMultMatrixf(m);
-        if (slot->packed) draw_packed(view,slot,obj,light,p);
-        else draw_model(view,&slot->mesh,obj,light,p);
+        if (slot->packed) draw_packed(view,slot,obj,light,p,-1);
+        else draw_model(view,&slot->mesh,obj,light,p,-1);
         glPopMatrix();
     }
     view->read_limit=limit;
@@ -580,6 +585,11 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
         if (!item->slot) continue;
         const ipl_instance *instance = &view->world.instances[i];
         if (instance->lod >= 0 && items[instance->lod].slot) continue;
+        int layer=-1;
+#ifndef _WIN32
+        if (pc_tag_model(instance->model))
+            layer=pc_tag_layer(instance->transform[0],instance->transform[1],instance->transform[2]);
+#endif
 #ifndef _WIN32
         float pose[7];
         int fallen=pc_prop_pose(instance,pose);
@@ -603,10 +613,10 @@ static void draw_map(pc_world_view *view, const unsigned char light[3]) {
 #endif
         glMultMatrixf(m);
 #ifndef _WIN32
-        if (item->slot->packed) draw_packed(view,item->slot,item->object,light,NULL);
+        if (item->slot->packed) draw_packed(view,item->slot,item->object,light,NULL,layer);
         else
 #endif
-        draw_model(view, &item->slot->mesh, item->object, light,NULL);
+        draw_model(view, &item->slot->mesh, item->object, light,NULL,layer);
 #ifndef _WIN32
         if (!fallen && instance->model>=1283 && instance->model<=1352)
             pc_draw_signal(instance->model,m);

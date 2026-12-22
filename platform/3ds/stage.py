@@ -90,8 +90,9 @@ def stage(root, dest):
         archive(root/'SAMP/SAMP.img', dest/'SAMP/SAMP.img', extra, aliases)
     deps = (aliases, pickups, root/'data/peds.ide', root/'data/vehicles.ide', root/'data/maps/veh_mods/veh_mods.ide')
     archive(root/'models/gta3.img', dest/'models/gta3.img', models, max(deps, key=lambda p:p.stat().st_mtime))
-    archive(root/'models/player.img', dest/'models/player.img',
-            set('vest.dff head.dff hands.dff jeans.dff sneaker.dff player_torso.txd player_face.txd vest.txd jeansdenim.txd sneakerbincblk.txd'.split()))
+    # Saved clothing keys may reference any player dictionary or mesh.
+    # The actor loader reads the index and individual entries on demand.
+    copy_changed(root/'models/player.img', dest/'models/player.img')
     stage_cameras(root, dest)
     # Server animations may come from any original IFP library.
     copy_changed(root/'anim/anim.img', dest/'anim/anim.img')

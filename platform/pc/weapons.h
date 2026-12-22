@@ -45,6 +45,7 @@ bool driving();
 void vehicleTick(const pc_world_view& camera,const pc_actions& input,int steps);
 bool aiming();
 unsigned onlineSkill(int type);
+float targetRange(int type,unsigned tier);
 unsigned skillTier(int type,unsigned level);
 unsigned shotTicks(int type,unsigned tier,bool duck);
 float aimRate();

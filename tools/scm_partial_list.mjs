@@ -133,9 +133,9 @@ const reviewed = checkReview('gameplay', gameplay, 'build/scm-gameplay-test', ['
 const hostIds = checkReview('host', hostReview, 'build/linux/pc_walk_test', ['game'], 'HOST ', {
     SDL_AUDIODRIVER: 'dummy', PC_TEST_DRIVE: '1', PC_TEST_RULES: '1', PC_TEST_HOST_PORT: '1'
 });
-// These VM-only commands depend on live movement, damage events or fire
+// These VM-only commands depend on live movement, tag progress, damage events or fire
 // propagation exercised by the PC host fixture.
-const hostState = new Set(['0297', '0298', '0330', '055D', '0806', '0828', '0986']);
+const hostState = new Set(['0297', '0298', '0330', '055D', '0702', '0703', '07A6', '0806', '0828', '08E1', '0986', '098A']);
 for (const id of hostIds) {
     const handler = cases.get(id);
     if (reviewed.has(id) || !handler || (!handler.host && !hostState.has(id)))

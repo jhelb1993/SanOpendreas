@@ -2022,17 +2022,19 @@ void hearFootstep(float radius) {
 	}
 }
 
-static void gunShotFrom(float sx, float sy, int shooter) {
+static void gunShotFrom(float sx, float sy, float sz, int shooter) {
 	if (!world::area()) veh::alertTraffic(sx,sy);
 	for (int i = 0; i < MAX; i++) {
 		Ped* p = pedAt(i);
 		if (!p || !alive(*p) || detained(*p) || i == shooter || p->task == TASK_ATTACK || p->task >= TASK_HIT) continue;
-		const float dx = p->x - sx, dy = p->y - sy, d2 = dx * dx + dy * dy;
-		const auto& rules=scm_host::rules();
-		const bool rioter=rules.riots && !s_pop.worldZone && !isCop(*p) && p->gang==0xff;
-		const float hearing=rioter ? rules.riotHearing : sense(*p,30.f);
+		const float dx = p->x - sx, dy = p->y - sy, dz = p->z - sz;
+		const float d2 = dx * dx + dy * dy + dz * dz;
+		const bool shot = shooter == TARGET_PLAYER;
+		const float hearing = shot ? gunshotRange(p->scriptOwned, sense(*p, perceptionRange(p->gang!=0xff)),
+		                                         scm_host::rules().riotHearing) : sense(*p,30.f);
 		if (d2 > hearing*hearing) continue;
-		if (shooter == TARGET_PLAYER && ignoresPlayer(*p)) continue;
+		if (shot && (ignoresPlayer(*p) || (p->groupSlot && p->groupLeader==TARGET_PLAYER))) continue;
+		if (shot && player::g.weaponType==23 && !canSee(*p,sx,sy,sz,hearing)) continue;
 		if (!canScan(*p)) continue;
 		if (respondToEvent(*p, 15, shooter, sx, sy)) continue;
 		if (shooter == TARGET_PLAYER) {
@@ -2067,27 +2069,32 @@ static void gunShotFrom(float sx, float sy, int shooter) {
 	}
 }
 
-void gunShot(float x, float y, float) { gunShotFrom(x, y, TARGET_PLAYER); }
+void gunShot(float x, float y, float z) { gunShotFrom(x, y, z, TARGET_PLAYER); }
 
 // CJ aiming a gun at this ped (CEventGunAimedAt)
 static bool aimedAt(const Ped& p) {
 	const player::State& g = player::g;
 	if (!g.aiming || g.weaponType < player::WEAPON_PISTOL || g.inVehicle) return false;
-	const float dx = p.x - g.x, dy = p.y - g.y, d2 = dx * dx + dy * dy;
-	return d2 < 20.0f * 20.0f && fabsf(wrap(headingTo(dx, dy) - g.heading)) < 0.25f;
+	if (p.passengerCar || (p.groupSlot && p.groupLeader==TARGET_PLAYER)) return false;
+	const int locked = player::aimLock().ped;
+	if (locked >= 0 && locked != indexOf(p)) return false;
+	const float dx=p.x-g.x, dy=p.y-g.y, dz=p.z-g.z;
+	const float range=sense(p,perceptionRange(p.gang!=0xff));
+	if (dx*dx+dy*dy+dz*dz >= range*range || (locked<0 && fabsf(wrap(headingTo(dx,dy)-g.heading))>=.25f)) return false;
+	return canSee(p,g.x,g.y,g.z,range);
 }
 
 static void scan(Ped& p, int i) {
 	if (detained(p)) return;
 	const player::State& g = player::g;
-	if (!ignoresPlayer(p) && aimedAt(p) && calm(p)) {
+	if (calm(p) && !ignoresPlayer(p) && aimedAt(p)) {
 		if (respondToEvent(p, 31, TARGET_PLAYER, g.x, g.y)) return;
 		if (isCop(p)) {
 			player::registerCrime(player::Crime::Aim,2+indexOf(p));
 			startAttack(p, TARGET_PLAYER);
 		} else if (hatesPlayer(p)) {
 			// CEventGunAimedAt (seen) -> the group: kill or flee, even odds
-			if (canSee(p, g.x, g.y, g.z, seeingRange(p))) respondAsGroup(p, irand(2) != 0, TARGET_PLAYER, g.x, g.y, 31);
+			respondAsGroup(p, irand(2) != 0, TARGET_PLAYER, g.x, g.y, 31);
 		} else if (!friendOfPlayer(p)) {
 			p.fleePlayer=true;
 			p.thx = g.x;
@@ -2168,7 +2175,8 @@ static void vehicleThreat(Ped& p) {
 	const float here[] = {p.x, p.y};
 	for (int i = 0; i < veh::MAX; i++) {
 		const veh::Vehicle* v = veh::get(i);
-		if (!v || v->status==veh::STATUS_WRECKED || v->hidden || v->noCollision ||
+		// CEventPotentialGetRunOver::AffectsPed excludes boats.
+		if (!v || v->cls==veh::CLS_BOAT || v->status==veh::STATUS_WRECKED || v->hidden || v->noCollision ||
 		    !v->inArea(p.area) || fabsf(p.z-v->pos[2])>2.f) continue;
 		if (!pedThreatCandidate(v->pos, v->moveSpeed, here)) continue;
 		const float mx = v->moveSpeed[0], my = v->moveSpeed[1];
@@ -4366,7 +4374,7 @@ void explosion(float x, float y, float z, float radius, float dmg, bool byPlayer
 		damage(*p, dmg * k, x, y, fire ? DMG_FIRE : DMG_EXPLOSION, 0,
 		       byPlayer ? TARGET_PLAYER : TARGET_NONE, true, dx * inv * 8.0f * k, dy * inv * 8.0f * k, -1, sourceCar);
 	}
-	gunShotFrom(x, y, TARGET_NONE);
+	gunShotFrom(x, y, z, TARGET_NONE);
 }
 
 int findLockTarget(float x, float y, float z, float heading, bool fists,

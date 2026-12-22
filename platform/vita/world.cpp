@@ -322,11 +322,16 @@ pc_visibility::View mapCamera;
 #endif
 bool draw(const vw_place &place, const unsigned char *light,const mp_placement* obj=nullptr) {
     const auto *p = arena + meshes[place.mesh].offset;
+    int layer=-1;
+#if defined(__vita__) || defined(__3DS__)
+    if (!obj && pc_tag_model(place.model))
+        layer=pc_tag_layer(place.matrix[12],-place.matrix[14],place.matrix[13]);
+#endif
 #ifdef __3DS__
     const float* m=place.matrix;
     float pose[7];
     bool fallen=roadside::debrisCount && roadside::pose(place.model,m[12],-m[14],m[13],pose);
-    ctr::draw(m, p, records[place.mesh].size, texture,light,fallen ? pose : nullptr,obj);
+    ctr::draw(m, p, records[place.mesh].size, texture,light,fallen ? pose : nullptr,obj,layer);
     if (!fallen && place.model>=1283 && place.model<=1352)
         ctr::signal(place.model,m);
 #else
@@ -362,6 +367,10 @@ bool draw(const vw_place &place, const unsigned char *light,const mp_placement* 
         for (unsigned i = 0; i < g->batches; i++) {
             auto b = reinterpret_cast<const pc_batch *>(p);
             p += sizeof *b;
+            if (layer>=0 && b->material!=layer) {
+                p+=(b->count*2+3)&~3u;
+                continue;
+            }
             auto mat=obj && b->material<16 ? obj->materials[b->material] : nullptr;
             uint8_t rgba[4];
             auto color=mp_tint(mat,b->color,rgba);

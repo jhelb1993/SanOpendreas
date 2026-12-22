@@ -16,6 +16,9 @@ void pc_scene_offer(int model,int area,float x,float y,float z);
 unsigned pc_scene_models(int ids[PC_SCENE_MODELS]);
 unsigned pc_script_models(int ids[PC_SCRIPT_MODELS]);
 int pc_ambient_streaming(void);
+// Tag DFFs contain the rival and Grove materials on overlapping faces.
+int pc_tag_layer(float x,float y,float z);
+static inline int pc_tag_model(int model) { return model==1490 || (model>=1524 && model<=1531); }
 #if defined(__vita__) || defined(__3DS__)
 int pc_packed_mesh_state(int id);
 #endif

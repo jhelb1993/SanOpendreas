@@ -3,17 +3,40 @@
 
 namespace peds {
 
+// CPedIntelligence constructor and CEventGunShot::AffectsPed.
+// 098A overrides mission perception even outside an active riot.
+constexpr float perceptionRange(bool gang) { return gang ? 40.f : 15.f; }
+constexpr float gunshotRange(bool mission, float perception, float overrideRange) {
+	return !mission ? 45.f : overrideRange>0.f ? overrideRange : perception;
+}
+
 // CEventHandler. Keep a short priority window for transients. A continuing
 // reaction remains queryable after the window but can then be interrupted.
 struct PedEvent {
 	uint8_t id, ticks, task;
 	static constexpr int priority(int e) {
 		switch (e) {
-		case 7: case 9: return 6;   // damage
-		case 12: return 5;  // imminent collision
-		case 31: case 49: return 4;  // direct threat
-		case 15: return 3;  // nearby shot
-		case 11: return 2;  // death
+		// CEvent subclasses' GetEventPriority. Source-specific overrides
+		// require more context than this compact event record carries.
+		case 1: return 58;  // vehicle collision
+		case 2: return 60;  // pedestrian collision
+		case 7: return 40;  // dragged out of a car
+		case 8: return 70;  // knocked off a bike
+		case 9: return 65;  // damage
+		case 10: return 73; // death
+		case 11: return 15; // dead pedestrian
+		case 12: return 51; // potential run-over
+		case 14: return 14; // hit and run
+		case 15: return 35; // gunshot
+		case 30: return 19; // vehicle threat
+		case 31: return 50; // gun aimed at pedestrian
+		case 36: return 26; // acquaintance hate
+		case 37: return 24; // dislike
+		case 38: return 22; // like
+		case 39: return 23; // respect
+		case 49: return 36; // bullet passing nearby
+		case 56: return 29; // potential walk into vehicle
+		case 79: return 54; // vehicle on fire
 		default: return 1;
 		}
 	}

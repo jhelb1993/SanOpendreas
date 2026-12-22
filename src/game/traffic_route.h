@@ -13,15 +13,38 @@ inline float yieldSpeed(float desired,float ahead,float across,float height,floa
 }
 
 
-// CTrafficLights. 8 s green, 2 s amber and 1 s clearance per direction.
-enum class Light : uint8_t { Green, Amber, Red };
+// CTrafficLights::LightForCars1/2. Convert 60 Hz ticks to 2 ms units
+// of the game clock. Reduce before multiplying
+// so the fractional tick at the end of each cycle never accumulates.
+enum class Light : uint8_t { Green, Amber, Red, Off };
 inline Light trafficPhase(uint32_t ticks,bool eastWest) {
-	const unsigned t=(ticks%1320+(eastWest ? 660 : 0))%1320;
-	return t<480 ? Light::Green : t<600 ? Light::Amber : Light::Red;
+	const unsigned t=((ticks%49152u)*25u/3u)&16383u;
+	const unsigned start=eastWest ? 6000u : 0u;
+	if (t<start || t>=start+6000u) return Light::Red;
+	return t<start+5000u ? Light::Green : Light::Amber;
 }
-inline bool stopForLight(Light light,float distance2,float speed) {
-	return light==Light::Red || (light==Light::Amber && (distance2>100.f || speed<.025f));
+// CGameLogic::LaRiotsActiveHere uses the player position, not the signal.
+constexpr bool riotTraffic(bool enabled,float x,float y,float z) {
+	return enabled && z<=950.f && ((x>=1620 && x<=2824 && y>=-2178 && y<=-1067) ||
+	                                (x>=157 && x<=1630 && y>=-1950 && y<=-1192));
 }
+// CTrafficLights::LightForCars1_Visual / LightForCars2_Visual.
+// Drivers see green while the lamps flash amber every 1024 ms.
+inline Light visiblePhase(uint32_t ticks,bool eastWest,bool riots) {
+	if (!riots) return trafficPhase(ticks,eastWest);
+	return ((ticks%3072u)*25u/1536u)&1u ? Light::Off : Light::Amber;
+}
+
+// Stable priority on unsignalled roads. An occupied crossing or a car
+// committed before a phase change takes precedence over a new arrival.
+inline bool crossingPriority(float d2,float alignment,float approach,bool committed,
+                             bool earlier,bool playerMoving) {
+	return d2<=121.f && fabsf(alignment)<=.75f &&
+	       (d2<25.f || (approach<0 && (committed || earlier || playerMoving)));
+}
+
+// CTrafficLights::ShouldCarStopForLight. Committed vehicles clear the junction.
+constexpr bool stopForLight(Light light) { return light!=Light::Green; }
 inline float approachSpeed(float d2) {
 	return d2<=49.f ? 0.f : d2<81.f ? .021f : d2<144.f ? .045f : .075f;
 }

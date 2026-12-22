@@ -31,12 +31,18 @@ inline void steerTraffic(Car& car,float wanted,float turn,bool chase,bool pullUp
     car.heading+=fmaxf(-limit,fminf(limit,turn));
 }
 
+// eCarDrivingStyle, set by SCM 00AE. Modes 5 and 6 avoid cars
+// while still respecting signals.
+constexpr bool obeySignals(int style) {
+    return style!=2 && style!=3 && style!=4;
+}
+
 struct Junction {
     bool committed,waiting;
-    float limit(unsigned ticks,bool east,bool signal,float d2,float speed) {
+    float limit(unsigned ticks,bool east,bool signal,float d2,bool blocked=false) {
         waiting=false;
-        if (committed || d2>256 || !signal) return 100;
-        if (veh::stopForLight(veh::trafficPhase(ticks,east),d2,speed/50)) {
+        if (committed || d2>256) return 100;
+        if (blocked || (signal && veh::stopForLight(veh::trafficPhase(ticks,east)))) {
             waiting=true;
             return veh::approachSpeed(d2)*50;
         }
@@ -84,7 +90,7 @@ struct Passing {
             passed=nearest;
         }
         if (!target) return 0;
-        if (!cars[target-1].exists || passed< -7 || remaining<64 ||
+        if (!cars[target-1].exists || passed< -7 || remaining<64 || junction ||
             (!clear && passed>5.5f)) returning=true;
         if (returning && fabsf(offset)<.15f) { *this={}; return 0; }
         return returning ? 0 : -3.1f;

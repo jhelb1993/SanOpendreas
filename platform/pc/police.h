@@ -14,7 +14,8 @@ struct Patrol {
     pc_ped::State cop;
     scm::Combat combat{};
     int unit,wait,stuck,slowTicks;
-    bool chasing;
+    bool chasing,standby;
+    bool pursuing() const { return cop.model && cop.health>0 && !standby && (unit || chasing); }
     float approachX,approachY;
     int approachTicks;
     int passenger; // 0 driver, 1 front, 2 and 3 rear
@@ -57,7 +58,8 @@ bool callFoot(float x,float y,float z);
 void dismount(int actor,int unit);
 bool arrestPlayer();
 bool wanted();
-bool nearby();
+bool nearby(float radius=18.f);
+bool lawVehicle(int type);
 void release();
 bool banner();
 int create(float x,float y,float z);

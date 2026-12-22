@@ -1,4 +1,5 @@
 #include "touch.h"
+#include "platform/pc/hud.h"
 #include "platform/pc/checkpoints.h"
 #include "platform/pc/frontend.h"
 #include "engine/input_bits.h"
@@ -69,6 +70,11 @@ void touch_event(const SDL_TouchFingerEvent* e,int width,int height,int* mx,int*
             const auto& b=buttons[i];
             if (fabsf(w-x-b.right)>47 || fabsf(y-b.y)>42) continue;
             if (i==Chat && !mp_playing()) {
+                if (pc_phone_prompt()) {
+                    f.control=Chat;
+                    taps|=SA_INPUT_WALK;
+                    return;
+                }
                 if (!pc_weapon_yolo()) pc_request_save();
                 touch_reset();
                 return;
@@ -96,7 +102,8 @@ unsigned touch_buttons(int driving,float* steeringX) {
             if (f.x>stickX+25) bits|=SA_INPUT_RIGHT;
             if (f.y<stickY-25) bits|=SA_INPUT_UP;
             if (f.y>stickY+25) bits|=SA_INPUT_DOWN;
-        } else if (f.control>=0) bits|=buttons[f.control].bit;
+        } else if (f.control==Chat) bits|=SA_INPUT_WALK;
+        else if (f.control>=0) bits|=buttons[f.control].bit;
     }
     // Keep the other thumb free for steering. The touch drag still sets the aim direction.
     if (driving && (bits&SA_INPUT_PRIMARY)) bits|=SA_INPUT_AIM;
@@ -128,12 +135,13 @@ void touch_draw(int width,int height,int driving) {
     }
     box(stickX+dx,stickY+dy,46,46,true);
     for (int i=0;i<int(sizeof buttons/sizeof *buttons);++i) {
-        if (i==Chat && !mp_playing() && (pc_weapon_yolo() || driving)) continue;
+        const bool phone=i==Chat && pc_phone_prompt();
+        if (i==Chat && !phone && !mp_playing() && (pc_weapon_yolo() || driving)) continue;
         const auto& b=buttons[i];
         bool down=false;
         for (const auto& f:fingers) if (f.active && f.control==i) down=true;
         box(w-b.right,b.y,88,66,down);
-        const char* label=i==Chat && !mp_playing() ? "SAVE" : driving ? b.car : b.label;
+        const char* label=phone ? "PHONE" : i==Chat && !mp_playing() ? "SAVE" : driving ? b.car : b.label;
         pc_menu_text(label,w-b.right-pc_text_width(label,13,~0u)/2,b.y-9,13,0xffffff);
     }
     glPopMatrix(); glMatrixMode(GL_PROJECTION); glPopMatrix(); glPopAttrib();

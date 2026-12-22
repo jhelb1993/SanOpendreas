@@ -267,6 +267,7 @@
         bays.release(h);
         auto& c=cars[h-1];
         c.scriptedLift=false;
+        c.missionOwned=false;
         c.released=true;
         freezeCar(h,false);
         stopPlayback(h,false);

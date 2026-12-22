@@ -62,6 +62,7 @@ extern "C" {
 #include <GL/gl.h>
 #include "platform/pc/checkpoint_render.h"
 #include <stddef.h>
+#include "platform/save_codec.h"
 
 namespace pc_car {
 namespace {
@@ -79,6 +80,11 @@ struct UniqueJump {
     char text[96]{};
 } jump;
 struct VehicleHost final : scm::Host {
+    void buildClothes(const scm::Clothes& clothes) override {
+        player::g.highFade=clothes.parts[1].texture==scm::Clothes::key("highfade");
+        pc_actor_outfit(clothes);
+    }
+    bool highFade() override { return player::g.highFade; }
 #include "scm_characters.inc"
 #include "scm_cars.inc"
 #include "scm_world.inc"
@@ -467,6 +473,10 @@ struct VehicleHost final : scm::Host {
         return h.seg1UsedObjects==scriptModelSegment && h.numUsedObjects==count &&
                index<count && scriptModelIds[index] ? scriptModelIds[index] : -1;
     }
+    int modelRequestKey(int id) override {
+        const int resolved=modelId(id);
+        return resolved<0 ? id : resolved;
+    }
     bool modelDefined(int id) override {
         id=modelId(id);
         if (id<0 || !scene) return false;
@@ -520,6 +530,7 @@ struct VehicleHost final : scm::Host {
             resetDamage(i);
             cars[i]={};
             cars[i].exists=true;
+            cars[i].missionOwned=pc_scm::runtime().inMissionThread();
             cars[i].rules|=scm::EntityRules::ProvidesCover;
             cars[i].type=type;
             // Fixed liveries (including police cars) use the sole carcols pair.
@@ -1096,11 +1107,20 @@ struct VehicleHost final : scm::Host {
     int createChar(int type,int model,float x,float y,float z) override {
         using namespace pc_police;
         if (mp_playing() || !isfinite(x+y+z)) return 0;
-        if (ready && type==6 && model==pc_police::Model && !world::area()) return create(x,y,z);
-        return pc_ped::createScript(type,model,x,y,z);
+        const int h=ready && type==6 && model==pc_police::Model && !world::area()
+            ? create(x,y,z) : pc_ped::createScript(type,model,x,y,z);
+        if (auto* actor=pc_ped::scriptActor(h)) actor->missionOwned=pc_scm::runtime().inMissionThread();
+        return h;
+    }
+    void retainActor(int h) override {
+        if (auto* actor=pc_ped::scriptActor(h)) actor->missionOwned=false;
     }
     void deleteChar(int h) override { if (!mp_playing()) pc_ped::removeScript(h,false); }
-    void releaseChar(int h) override { if (!mp_playing()) pc_ped::removeScript(h,true); }
+    void releaseChar(int h) override {
+        if (mp_playing()) return;
+        retainActor(h);
+        pc_ped::removeScript(h,true);
+    }
     void stayOnBike(int h,bool on) override {
         if (auto* p=pc_ped::scriptActor(h)) p->stayOnBike=on;
     }
@@ -1690,6 +1710,7 @@ scm::Vm vm;
 constexpr uint8_t patrolGlobal(int i) { return uint8_t(72+4*i); }
 constexpr uint8_t Objective=patrolGlobal(pc_police::Capacity);
 
+#include "platform/pc/campaign_save.inc"
 bool wantCampaign=false;
 scm::Param driveWords[Objective/4+1]{};
 bool driveActive();
@@ -1790,7 +1811,7 @@ constexpr Program program={{
 },{{
     0x18,0x81,L,0,0, // NOT IS_CHAR_DEAD (another queued hit may have killed this actor)
     0x4d,0,I,label(offsetof(Hit,fall)-2),
-    0x51,8,L,0,0,L,1,0,L,4,0, // DAMAGE_CHAR, bullets drain armour first
+    0x51,8,L,0,0,L,1,0,L,4,0, // DAMAGE_CHAR, L4 selects armour absorption
     0x18,1,L,0,0,           // IS_CHAR_DEAD
     0x4d,0,I,label(offsetof(Hit,fall))
 },{
@@ -1812,7 +1833,7 @@ constexpr Program program={{
     0xdd,5,L,0,0,I,1,scm::PARAM_FLOAT,0,0,0xa0,0x41,scm::PARAM_INT16,0xb8,0x0b,
     0x4e,0
 }},{
-    0x51,8,I,1,L,0,0,L,1,0, // counter, L1 selects armour for bullets
+    0x51,8,I,1,L,0,0,L,1,0, // counter, L1 selects armour absorption
     0x4e,0
 },{
     0x14,2,L,0,0,          // HAS_PICKUP_BEEN_COLLECTED
@@ -2024,13 +2045,20 @@ bool startScript(pc_world_view& view,float x,float y,float z) {
     for (auto& m:host.gates) m={};
     vm.setHost(&host);
     char archive[PATH_MAX];
-    bool campaign=wantCampaign;
+    const bool resume=campaignSave::pending;
+    bool campaign=wantCampaign || resume;
+    campaignSave::pending=false;
     wantCampaign=false;
     auto* code=reinterpret_cast<const uint8_t*>(&program);
     if (campaign) {
         campaign=gamefiles_resolve(&view.world.files,"data/script/main.scm",archive) &&
                  vm.openFile(archive) && vm.header().fileSize==SA10_MAIN_BYTES &&
                  vm.header().numMissions>2;
+        if (campaign) campaign=campaignSave::identify(archive,resume);
+        if (resume && !campaign) {
+            fprintf(stderr,"Cannot resume campaign with a different MAIN. Loading player state only.\n");
+            campaignSave::mismatch=true;
+        }
         if (campaign) {
             memset(driveWords,0,sizeof driveWords);
             vm.attachEvents(code,sizeof program,driveWords,sizeof driveWords/sizeof *driveWords);
@@ -2039,8 +2067,8 @@ bool startScript(pc_world_view& view,float x,float y,float z) {
     if (!campaign && !vm.openBuffer(code,sizeof program,Objective+4,false)) return false;
     if (gamefiles_resolve(&view.world.files,"data/script/script.img",archive))
         vm.openScriptImg(archive);
-    host.introWait=campaign ? 30000 : 0;
-    if (campaign) jump={}; // INITIAL registers jumps via 0814.
+    host.introWait=campaign && !resume ? 30000 : 0;
+    if (campaign && !resume) jump={}; // INITIAL registers jumps via 0814.
     else loadJumps(vm.events);
     setDriveInt(0,Greenwood);
     setDriveFloat(4,x); setDriveFloat(8,y); setDriveFloat(12,z);
@@ -2049,6 +2077,7 @@ bool startScript(pc_world_view& view,float x,float y,float z) {
     vm.update(0);
     // CTheScripts::StartNewScript. The first normal game tick services
     // LOAD_SCENE after the remaining player, pedestrian and HUD jobs.
+    if (campaign && resume) return campaignSave::restore();
     if (campaign && vm.startThread(vm.header().mainEntry,0,"main")<0) return false;
     return driveInt(20)==1 && driveInt(24)==Greenwood;
 }
@@ -2255,7 +2284,55 @@ static void stepObjects(unsigned ms) {
 }
 
 // CTaskSimpleGoToPoint uses the normal on-foot solver even with input disabled.
+// INTRO2 normally waits for BARB and the pizza shop scripts to signal a sale.
+// Keep the handoff scoped to the linked Ganton interiors in the stock campaign.
+enum class RyderShop { None, Barber, Pizza };
+static RyderShop ryderShop() {
+    if (!host.outsideDoor || host.outsideDoor>host.entrancesUsed || !vm.hasEvents(&program) ||
+        !vm.campaignBusy() || mp_playing() || mp_connecting()) return RyderShop::None;
+    const auto& door=host.entrances[host.outsideDoor-1];
+    for (int i=0;i<scm::MAX_THREADS;i++) {
+        const auto* t=vm.thread(i);
+        if (!t->active || !t->isMission || t->baseIp!=vm.missionOffset(12)) continue;
+        if (world::area()==2 && hypotf(door.pos[0]-2070.86f,door.pos[1]+1793.84f)<1)
+            return RyderShop::Barber;
+        if (world::area()==5 && hypotf(door.pos[0]-2105.32f,door.pos[1]+1806.49f)<1)
+            return RyderShop::Pizza;
+        break;
+    }
+    return RyderShop::None;
+}
+
+static const char* ryderCounter(bool interact) {
+    const auto shop=ryderShop();
+    if (shop==RyderShop::None || !pc_scm::controlEnabled() || current().occupied ||
+        player::isDown() || player::inAir() || player::isClimbing()) return nullptr;
+    const auto& p=player::g;
+    if (shop==RyderShop::Barber && vm.barber().branch==1) {
+        if (vm.globalInt(2704)==1) return "Leave the barber shop";
+        const auto& visit=vm.barber();
+        const float x=visit.actor ? visit.chair[0] : 414.3f;
+        const float y=visit.actor ? visit.chair[1] : -19.9f;
+        if (hypotf(p.x-x,p.y-y)>1.5f) return "Walk to the barber chair";
+        if (interact && vm.haircut(true,true)) vm.setGlobalInt(2704,1);
+        return "Interact - High fade";
+    }
+    if (shop==RyderShop::Pizza && vm.globalInt(352)==1) {
+        constexpr float x=372.9f,y=-118.8f,z=1000.57f;
+        if (hypotf(p.x-x,p.y-y)>1.f) return "Walk to the pizza counter";
+        if (interact && vm.ryderMeal()) {
+            vm.setGlobalFloat(2712,x);
+            vm.setGlobalFloat(2716,y);
+            vm.setGlobalFloat(2720,z);
+            vm.setGlobalInt(352,3);
+        }
+        return "Interact - Pizza";
+    }
+    return nullptr;
+}
+
 bool scriptWalk(pc_actions& input,float dt) {
+    if (input.interact && ryderCounter(true)) input.interact=0;
     auto& g=host.goal;
     if (!g.active) return false;
     const auto& p=player::g;
@@ -2303,17 +2380,22 @@ void updateScript(unsigned ms) {
     host.remainder+=ms*60;
     host.ticks+=host.remainder/1000;
     host.remainder%=1000;
-    if (!mp_playing() && host.chaos && !pc_police::nearby()) {
+    if (!mp_playing() && host.chaos) host.quietMs+=ms;
+    if (!mp_playing() && host.chaos && host.quietMs>=1000) {
         // CWanted::Update. In remote regions pursuit decays twice as
         // fast, except above one star in a police vehicle or aircraft.
         bool remote=world::area() || weather::g.region==weather::REGION_DEFAULT || weather::g.region==weather::REGION_DESERT;
         const auto& c=current();
         bool exposed=remote && host.wantedLevel()>1 && c.occupied &&
-            (pc_police::groundUnit(c.type) || modelFor(c.type).rotor() || modelFor(c.type).plane());
-        host.quietMs+=ms;
-        host.chaos=wanted_rules::decay(host.chaos,host.quietMs/1000,remote,exposed);
-        host.quietMs%=1000;
-        host.syncStars();
+            (pc_police::lawVehicle(c.type) || modelFor(c.type).rotor() || modelFor(c.type).plane());
+        // Keep a single pending check while police are close. Time spent
+        // under observation must never turn into a backlog of decay ticks.
+        if (!exposed && pc_police::nearby()) host.quietMs=1000;
+        else {
+            host.chaos=wanted_rules::decay(host.chaos,host.quietMs/1000,remote,exposed);
+            host.quietMs%=1000;
+            host.syncStars();
+        }
     }
     if (!mp_playing()) host.updateCrimes();
     auto& pool=host.pickups;
@@ -2364,7 +2446,7 @@ void updateScript(unsigned ms) {
         auto& patrol=pc_police::patrols[i];
         const auto base=offsetof(Program,traces)+sizeof(TraceProgram)*i;
         auto* trace=host.radar.get(driveInt(patrolGlobal(i)));
-        if (!pursuing || patrol.passenger || !patrol.cop.model || !patrol.cop.health) {
+        if (!pursuing || patrol.passenger || !patrol.pursuing()) {
             if (trace) event(base+offsetof(TraceProgram,remove),"PCUNMARK");
             continue;
         }
@@ -2389,6 +2471,8 @@ void updateScript(unsigned ms) {
     host.serviceScene();
     vm.update(ms);
     if (ms && !mp_playing() && !mp_connecting()) host.walkDoors();
+    if (ryderShop()==RyderShop::Barber) vm.enterBarber(1);
+    else if (vm.barber().branch) vm.leaveBarber();
     host.skipEdge=false;
     host.localEvents=false;
     if (!mp_playing() && !mp_connecting()) {
@@ -2475,22 +2559,7 @@ void pc_street::report(Crime type,int victim,bool reduced) {
     using namespace pc_car;
     if (mp_playing() || !vm.rules().maxWanted || vm.rules().wanted<=0 ||
         vm.rules().ignoresPlayer(true) || vm.rules().war.local.phase==scm::GangWar::Fighting || host.isPlayerDead()) return;
-    bool witnessed=false;
-    const auto& p=player::g;
-    float range=radius(type);
-    for (auto& patrol:pc_police::patrols) {
-        const auto& c=patrol.cop;
-        if (!c.model || !c.health) continue;
-        float dx=p.x-c.x,dy=p.y-c.y,dz=p.z-c.z;
-        if (dx*dx+dy*dy+dz*dz>range*range) continue;
-        if (type==Crime::Theft) {
-            const float eye[]={c.x,c.y,c.z+1.6f},door[]={p.x,p.y,p.z+1.1f};
-            col::Hit hit;
-            if (col::castSegment(eye,door,hit)) continue;
-        }
-        witnessed=true;
-        break;
-    }
+    const bool witnessed=pc_police::nearby(float(radius(type)));
     host.reports.add(host.clockMs,type,victim,reduced,witnessed,[](const auto& e){ host.applyCrime(e); });
     // Immediate detection retains the deduplication key.
     const auto detected=wanted_rules::detect(host.chaos,type,witnessed,vm.rules().maxWanted);
@@ -2516,11 +2585,19 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker,b
         // CPedDamageResponseCalculator::AccountForPedDamageStats runs
         // before armour. Keep the fraction across hits in our integer VM.
         // Explicit 0851 amounts and multiplayer damage bypass this path.
-        if (h==1 && attacker!=1 && !mp_playing() &&
-            ((weapon>=22 && weapon<=34) || weapon==38)) {
-            unsigned scaled=unsigned(damage)*33+host.bulletHundredths;
-            host.bulletHundredths=scaled%100;
-            damage=int(scaled/100);
+        if (!mp_playing() && ((weapon>=22 && weapon<=34) || weapon==38)) {
+            if (h==1 && attacker!=1) {
+                unsigned scaled=unsigned(damage)*33+host.bulletHundredths;
+                host.bulletHundredths=scaled%100;
+                damage=int(scaled/100);
+            } else if (h!=1) {
+                unsigned scaled=unsigned(damage)*defencePercent(actor->model);
+                if (attacker==1 && vm.groups().entries[0].slot(h)>=0) {
+                    scaled/=10;
+                    if (scaled>1250) scaled=1250;
+                }
+                damage=int((scaled+50)/100);
+            }
             if (!damage) return;
         }
         // CPedDamageResponseCalculator applies normal armour loss before
@@ -2545,6 +2622,9 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker,b
         else vm.damage.record(scm::Parent::Char,h,scm::Parent::Char,attacker);
         vm.damage.setCause(scm::Parent::Char,h,weapon);
     }
+    // AccountForPedArmour includes unarmed strikes. Forced deaths
+    // already charged armour above. Preserve the multiplayer hit policy.
+    const bool absorb=!critical && (mp_playing() ? weapon!=0 : weapon!=scm::Fall && weapon!=scm::Drowning);
     const int task=h!=1 && !mp_playing() ? decisionTask(h,attacker,9) : -1;
     if (task>=0) retaliate=task==1200 || task==1502 || task==1700;
     const bool flee=task<0 || task==726 || task==927 || task==427 || task==603;
@@ -2552,7 +2632,7 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker,b
         // The local PCMELEE thread always attributes crimes to CJ. Rival
         // hits use the same armour/health path without assigning a crime.
         int cash=lookup(h)->cash;
-        host.Host::damageChar(h,damage,weapon!=0 && !critical);
+        host.Host::damageChar(h,damage,absorb);
         if (host.isCharDead(h)) {
             if (cash>0) if (auto* a=event(offsetof(Program,hit)+offsetof(Hit,fatal),"PCLOOT")) {
                 a[0].i=h;
@@ -2565,7 +2645,7 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker,b
     if (h==1) {
         if (auto* a=event(offsetof(Program,counter),"PCCOUNTR")) {
             a[0].i=damage;
-            a[1].i=weapon!=0;
+            a[1].i=absorb;
             return;
         }
     } else if (auto* a=event(offsetof(Program,hit),"PCMELEE")) {
@@ -2573,12 +2653,12 @@ void pc_ped::scriptHit(int h,int damage,bool retaliate,int weapon,int attacker,b
         a[1].i=damage;
         a[2].i=retaliate ? 1 : flee ? 0 : -1;
         a[3].i=lookup(h)->cash;
-        a[4].i=critical ? 0 : weapon;
+        a[4].i=absorb;
         a[9].i=knock;
         return;
     }
     host.localEvents=true;
-    host.damageChar(h,damage,weapon!=0 && !critical);
+    host.damageChar(h,damage,absorb);
     host.localEvents=false;
     if (knock) fall(h,false,combat_rules::floorMs);
     if (h!=1 && (retaliate || flee)) respond(h,retaliate,3000);
@@ -2830,6 +2910,7 @@ bool markerPosition(const scm::ScriptRadar::Marker& m,float& x,float& y,float* w
 bool jumpActive() { return !mp_playing() && pc_car::jump.index>=0; }
 const char* hudNotice() {
     if (mp_playing()) return nullptr;
+    if (auto* prompt=pc_car::ryderCounter(false)) return prompt;
     if (pc_car::host.turfMs && rules().gangWars) return pc_car::host.turfText;
     return pc_car::jump.notice ? pc_car::jump.text : nullptr;
 }
@@ -2979,6 +3060,10 @@ extern "C" unsigned pc_scene_models(int* ids) {
     for (unsigned i=0;i<d.count;i++) ids[i]=d.list[i].id;
     return d.count;
 }
+extern "C" int pc_tag_layer(float x,float y,float z) {
+    return !mp_playing() && pc_scm::runtime().tagProgress(x,y,z)==100 ? 1 : 0;
+}
+
 extern "C" unsigned pc_script_models(int* ids) {
     static_assert(scm::Vm::ModelCapacity==PC_SCRIPT_MODELS);
     if (mp_playing() || mp_connecting()) return 0;
