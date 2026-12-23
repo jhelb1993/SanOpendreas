@@ -1,5 +1,5 @@
 #include <open.mp>
-const TestRows = 9;
+const TestRows = 13;
 new TestActions[][][] = {
     {"Create actor", "/create"},
     {"Walk in place", "/walk"},
@@ -20,10 +20,15 @@ new TestActions[][][] = {
     {"Clear icons", "/clearicons"},
     {"Bubble (2 players)", "/bubble"},
     {"3D sound", "/spatial"},
+    {"Timed animation", "/timed"},
+    {"Spawn NPC", "/bot"},
+    {"Move NPC", "/jog"},
+    {"Kill NPC", "/botkill"},
+    {"Remove NPC", "/botremove"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
-new npc=INVALID_ACTOR_ID;
+new npc=INVALID_ACTOR_ID, bot=INVALID_PLAYER_ID;
 main() {}
 stock SpawnTestActor(skin=285) {
     if (IsValidActor(npc)) DestroyActor(npc);
@@ -69,7 +74,23 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     }
     else if (!strcmp(cmdtext,"/bubble",true)) SetPlayerChatBubble(playerid,"Hello {50FF99}world!",0xFFFFFFFF,35.0,5000);
     else if (!strcmp(cmdtext,"/spatial",true)) PlayerPlaySound(playerid,1131,2496.6,-1660.0,13.35);
+    else if (!strcmp(cmdtext,"/bot",true)) {
+        if (NPC_IsValid(bot)) NPC_Destroy(bot);
+        bot=NPC_Create("Walker23");
+        if (!NPC_IsValid(bot)) return 0;
+        NPC_Spawn(bot);
+        NPC_SetSkin(bot,285);
+        NPC_SetPos(bot,2491.0,-1662.0,13.35);
+    }
+    else if (!strcmp(cmdtext,"/jog",true) && NPC_IsValid(bot))
+        NPC_Move(bot,2500.0,-1662.0,13.35,NPC_MOVE_TYPE_JOG);
+    else if (!strcmp(cmdtext,"/botkill",true) && NPC_IsValid(bot)) NPC_Kill(bot);
+    else if (!strcmp(cmdtext,"/botremove",true) && NPC_IsValid(bot)) {
+        NPC_Destroy(bot);
+        bot=INVALID_PLAYER_ID;
+    }
     else if (!IsValidActor(npc)) return 0;
+    else if (!strcmp(cmdtext,"/timed",true)) ApplyActorAnimation(npc,"PED","WALK_CIVI",4.0,true,true,true,false,1100);
     else if (!strcmp(cmdtext,"/walk",true)) ApplyActorAnimation(npc,"PED","WALK_CIVI",4.0,true,true,true,false,0);
     else if (!strcmp(cmdtext,"/stop",true)) ClearActorAnimations(npc);
     else if (!strcmp(cmdtext,"/move",true)) SetActorPos(npc,2493.0,-1660.0,13.35);

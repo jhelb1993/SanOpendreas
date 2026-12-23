@@ -45,6 +45,8 @@ void Client::stop(State reason) {
     state = reason;
     server = {};
     version[0]=0;
+    allowed=AllowedClients::Unknown;
+    artwork=Artwork::Unknown;
     rulesRequested=rulesPending=false;
     listState=State::Offline;
     count=listTries=0;
@@ -137,15 +139,32 @@ bool Client::decodeRules(const uint8_t* p,unsigned size) {
     if (size<13 || std::memcmp(p,packet,10) || p[10]!='r') return false;
     unsigned pairs=p[11]+256u*p[12],pos=13;
     char result[sizeof version]{};
+    AllowedClients clients{};
+    Artwork art{};
+    bool seenClients=false,seenArt=false;
     while (pairs--) {
         if (pos>=size) return false;
         unsigned key=p[pos++];
         if (key>=size-pos) return false;
-        bool match=key==7 && !std::memcmp(p+pos,"version",7);
+        const auto* name=p+pos;
         pos+=key;
         unsigned len=p[pos++];
         if (len>size-pos) return false;
-        if (match) {
+        auto valueIs=[&](const char* text) {
+            return len==std::strlen(text) && !std::memcmp(p+pos,text,len);
+        };
+        // Only interpret known open.mp rule values. Duplicate hints are ambiguous.
+        if (key==15 && !std::memcmp(name,"allowed_clients",15)) {
+            clients=seenClients ? AllowedClients::Unknown :
+                    valueIs("0.3.DL") ? AllowedClients::DL :
+                    valueIs("0.3.7") ? AllowedClients::Classic :
+                    valueIs("0.3.7, 0.3.DL") ? AllowedClients::Both : AllowedClients::Unknown;
+            seenClients=true;
+        } else if (key==7 && !std::memcmp(name,"artwork",7)) {
+            art=seenArt ? Artwork::Unknown : valueIs("Yes") ? Artwork::On :
+                valueIs("No") ? Artwork::Off : Artwork::Unknown;
+            seenArt=true;
+        } else if (key==7 && !std::memcmp(name,"version",7)) {
             unsigned i=0;
             for (;i<len && i+1<sizeof result;i++) {
                 unsigned c=p[pos+i];
@@ -156,6 +175,8 @@ bool Client::decodeRules(const uint8_t* p,unsigned size) {
         pos+=len;
     }
     if (pos!=size) return false;
+    allowed=clients;
+    artwork=art;
     std::memcpy(version,result,sizeof version);
     return true;
 }

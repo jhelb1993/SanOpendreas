@@ -1,5 +1,5 @@
 #include <open.mp>
-const TestRows = 21;
+const TestRows = 22;
 new testCar, tuneCar, targetActor=INVALID_ACTOR_ID;
 new TestActions[][][] = {
     {"Johnson house", "/house"},
@@ -9,6 +9,7 @@ new TestActions[][][] = {
     {"Find ground", "/findz"},
     {"Hide car", "/hidecar"},
     {"Show car", "/showcar"},
+    {"Shared car", "/sharedcar"},
     {"Food shop", "/food"},
     {"Ammu-Nation", "/arms"},
     {"Map click", "/map"},
@@ -39,6 +40,14 @@ public OnGameModeInit() {
 }
 public OnPlayerClickTextDraw(playerid,Text:clickedid) {
     return TestClick(playerid,clickedid);
+}
+public OnPlayerConnect(playerid) {
+    RemoveBuildingForPlayer(playerid,1211,2495.0,-1660.0,13.0,5.0);
+    return 1;
+}
+public OnPlayerInteriorChange(playerid,newinteriorid,oldinteriorid) {
+    printf("AREA %d %d",oldinteriorid,newinteriorid);
+    return 1;
 }
 public OnPlayerSpawn(playerid) {
     SetPlayerInterior(playerid,0);
@@ -99,7 +108,13 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         return 1;
     }
     if (!strcmp(cmdtext,"/resetcam",true)) return SetCameraBehindPlayer(playerid);
+    // Automated teardown only. Removing the road lasts until disconnect.
+    if (!strcmp(cmdtext,"/removefloor",true)) {
+        RemoveBuildingForPlayer(playerid,-1,2495.0,-1663.5,13.0,200.0);
+        return 1;
+    }
     if (!strcmp(cmdtext,"/hidecar",true)) return LinkVehicleToInterior(testCar,3);
+    if (!strcmp(cmdtext,"/sharedcar",true)) return LinkVehicleToInterior(testCar,13);
     if (!strcmp(cmdtext,"/showcar",true)) return LinkVehicleToInterior(testCar,0);
     if (!strcmp(cmdtext,"/map",true)) {
         TestClose(playerid);

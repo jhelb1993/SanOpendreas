@@ -7263,19 +7263,19 @@ int Vm::stepThread(Thread& t,bool& traced) {
 				fmaxf(-10,fminf(10,m_params[2].f)),fmaxf(-45,fminf(60,m_params[3].f))*DEG_TO_RAD};
 		return 0;
 	}
-	case 0x03FD: case 0x052C: { // steering delay / player drunkenness
+	case 0x03FD: { // SET_DRUNK_INPUT_DELAY
 		collectParams(t,2);
 		if (t.faulted) return 2;
-		auto& fx=m_rules.presentation;
-		const int n=m_params[1].i;
-		if (op==0x03FD && m_params[0].i==0) {
-			const int delay=n<0 ? 0 : n>32 ? 32 : n;
-			if (fx.delay!=delay) {
-				fx.delay=delay;
-				fx.cursor=0;
-				memset(fx.history,0,sizeof fx.history);
-			}
-		} else if (op==0x052C && m_params[0].u<=1) fx.drunk=byte(n);
+		// The first argument selects the pad, not a character handle.
+		if (m_params[0].i==0)
+			m_rules.presentation.steering.set(m_params[1].i);
+		return 0;
+	}
+	case 0x052C: { // SET_PLAYER_DRUNKENNESS
+		collectParams(t,2);
+		if (t.faulted) return 2;
+		if (m_params[0].u<=1)
+			m_rules.presentation.drunk=drunkenness(m_params[1].i);
 		return 0;
 	}
 	case 0x0834: case 0x099C: { // DO_CAMERA_BUMP / CAMERA_SET_SHAKE_SIMULATION_SIMPLE

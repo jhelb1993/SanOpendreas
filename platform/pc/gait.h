@@ -2,6 +2,8 @@
 #include "game/anim.h"
 
 namespace pc_ped {
+struct State;
+void snapshotTransition(int slot,anim::Player& pose,const State& state,anim::Local* out);
 bool movingCycle(unsigned id);
 float nativeAnimation(int op,const char* name,float value);
 

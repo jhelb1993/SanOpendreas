@@ -18,12 +18,17 @@ void Downloads::closeTransfer() {
 
 void Downloads::reset() {
     closeTransfer();
-    for (auto& m:models) m.type=0;
+    if (models!=small) delete[] models;
+    delete[] links;
+    links=nullptr;
+    models=small;
+    allocated=sizeof small/sizeof *small;
+    for (auto& m:small) m={};
     ++revision;
     cursor=total=received=budget=world=redirects=0;
     resolving=secure=false;
     host[0]=resource[0]=0;
-    pending=false;
+    pending=removedFirst=false;
     stage=Idle;
 }
 
@@ -41,15 +46,69 @@ static bool activeModel(const Downloads::Model& m,int32_t world) {
     return m.type==1 || (m.type==2 && (m.world==-1 || m.world==world));
 }
 
-int Downloads::index(int id) const {
-    int global=-1;
-    for (unsigned i=0;i<total;i++) {
-        const auto& m=models[i];
-        if (m.id!=id || !activeModel(m,world)) continue;
-        if (m.type==1 || m.world==world) return int(i);
-        if (global<0) global=int(i);
+bool Downloads::reserve(unsigned count) {
+    if (count<=allocated) return true;
+    unsigned capacity=allocated*2;
+    if (capacity<count) capacity=count;
+    if (capacity>Capacity) capacity=Capacity;
+    auto* entries=new(std::nothrow) Model[capacity]{};
+    auto* buckets=new(std::nothrow) Links[capacity]{};
+    if (!entries || !buckets) {
+        delete[] entries;
+        delete[] buckets;
+        return false;
     }
-    return global;
+    memcpy(entries,models,total*sizeof(Model));
+    if (models!=small) delete[] models;
+    delete[] links;
+    models=entries;
+    links=buckets;
+    allocated=capacity;
+    for (unsigned i=0;i<total;i++) if (models[i].type) linkModel(i,false);
+    return true;
+}
+
+void Downloads::linkModel(unsigned index,bool remove) {
+    if (!links) return;
+    const auto& m=models[index];
+    for (unsigned column=0;column<3;column++) {
+        uint32_t value=column ? m.crc[column-1] : uint32_t(m.id);
+        auto* head=&links[value%allocated].head[column];
+        auto& following=links[index].next[column];
+        if (remove) {
+            while (*head && *head!=index+1) head=&links[*head-1].next[column];
+            if (*head) *head=following;
+            following=0;
+        } else {
+            following=*head;
+            *head=uint16_t(index+1);
+        }
+    }
+}
+
+unsigned Downloads::first(unsigned column,uint32_t value) const {
+    if (!links) return 0;
+    unsigned slot=links[value%allocated].head[column];
+    return slot ? slot-1 : total;
+}
+
+unsigned Downloads::next(unsigned column,unsigned index) const {
+    if (!links) return index+1;
+    unsigned slot=links[index].next[column];
+    return slot ? slot-1 : total;
+}
+
+int Downloads::index(int id,bool includeInactive) const {
+    // Prefer the first exact match in wire order even after rehashing.
+    int exact=-1,global=-1,inactive=-1;
+    for (unsigned i=first(0,uint32_t(id));i<total;i=next(0,i)) {
+        const auto& m=models[i];
+        if (!m.type || m.id!=id) continue;
+        int& match=m.type==1 || m.world==world ? exact : m.world==-1 ? global : inactive;
+        if (match<0 || int(i)<match) match=int(i);
+    }
+    if (exact>=0) return exact;
+    return global>=0 || !includeInactive ? global : inactive;
 }
 
 int Downloads::base(int id) const {
@@ -62,6 +121,21 @@ const char* Downloads::receive(unsigned code,const uint8_t* p,unsigned n,const C
         if (n!=4) return "BAD DL WORLD";
         world=int32_t(integer(p,4));
         refresh(now);
+    } else if (code==180) {
+        // ScrCustomModelsReset calls Initialize (idempotent) then
+        // DeleteRecord(0). Keep other wire indices, world and cache files.
+        if (n || !total || !models[0].type) return nullptr;
+        linkModel(0,true);
+        models[0]={};
+        --received;
+        if (total==1) total=0;
+        removedFirst=total!=0;
+        ++revision;
+        if (!total && stage!=Confirm) {
+            closeTransfer();
+            cursor=0;
+            stage=Idle;
+        } else if (stage!=Confirm && cursor<2) refresh(now);
     } else if (code==179) {
         if (n!=39) return "BAD DL MANIFEST";
         unsigned index=integer(p,4),count=integer(p+4,4);
@@ -72,8 +146,12 @@ const char* Downloads::receive(unsigned code,const uint8_t* p,unsigned n,const C
             m.type!=2 || m.base<=0 || m.base>65535 || m.id< -30000 || m.id> -1000)
             return "BAD DL MODEL";
         for (auto size:m.size) if (!size || size>32*1024*1024) return "DL FILE LIMIT";
+        if (!reserve(count)) return "DL MANIFEST MEMORY";
         const auto& old=models[index];
-        if (!old.type) ++received;
+        if (!old.type) {
+            ++received;
+            if (!index) removedFirst=false;
+        }
         else {
             // Retransmission must not invalidate resident meshes or restart
             // a transfer. Retain only unchanged, verified file bindings.
@@ -86,7 +164,9 @@ const char* Downloads::receive(unsigned code,const uint8_t* p,unsigned n,const C
                 old.size[0]==m.size[0] && old.size[1]==m.size[1]) return nullptr;
         }
         ++revision;
+        if (old.type) linkModel(index,true);
         models[index]=m;
+        linkModel(index,false);
         if (count>total) total=count;
         refresh(now);
     } else if (code==185) {
@@ -385,7 +465,7 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
     action=0;
     if (stage==Idle) return nullptr;
     if (now-since>20000) return "DL TIMEOUT";
-    if (received!=total || stage==Confirm || stage==Url) return nullptr;
+    if (received+unsigned(removedFirst)!=total || stage==Confirm || stage==Url) return nullptr;
     if (stage==Resolve) {
         if (artworkDNS.running.load()) return nullptr;
         if (!resolving) {
@@ -492,7 +572,7 @@ const char* Downloads::tick(const Config& cfg,uint32_t now,unsigned& action,uint
     closeTransfer();
     // A dictionary can be shared by many entries. The cache key includes
     // file type, length and CRC. The loader revalidates bytes on use.
-    for (unsigned i=0;i<total;i++) {
+    for (unsigned i=first(kind+1,checksum);i<total;i=next(kind+1,i)) {
         auto& other=models[i];
         if (other.type && other.crc[kind]==checksum && other.size[kind]==size)
             other.ready|=1u<<kind;

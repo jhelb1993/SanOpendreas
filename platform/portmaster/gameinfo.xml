@@ -3,7 +3,7 @@
   <game>
     <path>./SanOpendreas.sh</path>
     <name>SanOpendreas</name>
-    <desc>Experimental ARM64 client with single-player and SA:MP modes. Requires GTA San Andreas PC 1.0 data.</desc>
+    <desc>Play solo or join open.mp servers. Classic SA:MP servers are unsupported. Requires GTA San Andreas PC 1.0 data.</desc>
     <genre>Action</genre>
     <players>1</players>
   </game>

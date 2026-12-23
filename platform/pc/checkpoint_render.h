@@ -23,8 +23,7 @@ inline void draw(const scm::Checkpoint& m,uint32_t now,Vec player,float yaw) {
         float a=t*3.14159265f;
         f={f.x*cosf(a)-f.y*sinf(a),f.x*sinf(a)+f.y*cosf(a),f.z};
     } else if (m.type==7 || m.type==8) {
-        if (distance2<r*r) center.z=fminf(center.z,player.z-.75f);
-        else center.z+=(m.type==7 ? 1.f : -1.f)*sinf(t*3.14159265f);
+        center.z+=m.heightOffset;
     }
     const Vec right=(fabsf(f.z)>.99f ? Vec{1,0,0} : f.cross({0,0,1})).unit();
     const Vec up=right.cross(f).unit();
@@ -53,7 +52,7 @@ inline void draw(const scm::Checkpoint& m,uint32_t now,Vec player,float yaw) {
             for (int j=count-1;j>=0;--j) {
                 Vec pos=center+f*(j*.375f*(1-cosf(t*6.28318531f)));
                 Vec a0=pos+prev*r,b0=pos+radial*r;
-                glColor4ub(255,58,45,218-48*j);
+                glColor4ub(255,58,45,218-16*j);
                 quad(a0,b0,pos+radial*(.84f*r),pos+prev*(.84f*r));
                 quad(a0,b0,b0+f*(.07f*r),a0+f*(.07f*r));
             }

@@ -4,7 +4,7 @@
 namespace mp {
 struct Config {
     char ip[16] = "127.0.0.1", port[6] = "7777", nick[21] = "Player";
-    bool dl=false,publicDL=false;
+    bool dl=false,publicDL=false,ompEncryption=false;
     bool valid() const;
 };
 struct Info {
@@ -28,6 +28,9 @@ struct Transport {
 };
 Transport &udp();
 
+enum class AllowedClients : uint8_t { Unknown, Classic, DL, Both };
+enum class Artwork : uint8_t { Unknown, Off, On };
+
 class Client {
     Transport &io;
     State state = State::Offline;
@@ -36,6 +39,8 @@ class Client {
     uint8_t packet[11]{};
     Info server;
     char version[32]{};
+    AllowedClients allowed{};
+    Artwork artwork{};
     bool rulesRequested{},rulesPending{};
     uint32_t rulesSent{};
     bool decodeRules(const uint8_t*,unsigned);
@@ -51,6 +56,8 @@ class Client {
     struct Player { char name[25]{}; int32_t score{}; };
     Player players[100]{};
     unsigned count=0;
+    AllowedClients allowedClients() const { return allowed; }
+    Artwork serverArtwork() const { return artwork; }
     void requestVersion(uint32_t now);
     const char* serverVersion() const { return version; }
     void requestPlayers(uint32_t now);

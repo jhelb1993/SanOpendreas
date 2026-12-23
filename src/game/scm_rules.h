@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 #include "game/scm_traffic.h"
+#include "scm_steering.h"
 #include "game/vehicle_interaction.h"
 #include "game/scm_inventory.h"
 
@@ -407,15 +408,9 @@ struct Presentation {
 	enum Vision : uint8_t { Normal, Night, Infrared } vision=Normal;
 	bool haze=false, fadeMusic=false, fixedCollision=false;
 	int8_t zoom=-1;
-	uint8_t drunk=0, delay=0, cursor=0;
-	int16_t history[32]{};
-	int steer(int value) {
-		if (!delay) return value;
-		const int result=history[cursor];
-		history[cursor]=value;
-		if (++cursor>=delay) cursor=0;
-		return result;
-	}
+	uint8_t drunk=0;
+	SteeringDelay steering{};
+	int steer(int value) { return steering.sample(value); }
 	struct Tweak {
 		int model;
 		float distance, altitude, angle;

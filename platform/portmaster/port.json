@@ -6,7 +6,7 @@
   "attr": {
     "title": "SanOpendreas",
     "porter": ["SanOpendreas"],
-    "desc": "Experimental handheld client with single-player and SA:MP modes.",
+    "desc": "Play solo or join open.mp servers. Classic SA:MP servers are unsupported.",
     "inst": "Copy your GTA San Andreas PC 1.0 files into sanopendreas/game/. Place the optional pc-lowend.pak beside game/.",
     "genres": ["action"],
     "image": {},

@@ -922,6 +922,14 @@ float shotYaw() { return aimYaw; }
 float shotPitch() { return aimPitch; }
 int shotAge() { return fireAge; }
 bool reloading() { return loading>0; }
+const char* weaponLabel(int type) {
+    if (type==0) return "FISTS";
+    if (type==4) return "KNIFE";
+    if (type==16) return "GRENADE";
+    if (type==46) return "PARACHUTE";
+    int i=indexOf(type);
+    return i<0 ? nullptr : guns[i].label;
+}
 const char* name() {
     if (!vehicleAim && active.inv.selected==46) return "PARACHUTE";
     if (mp_playing() && !vehicleAim && active.inv.selected==4) return "KNIFE";

@@ -572,7 +572,11 @@ shared GXT and zone readers. See [the roadmap](../../LINUX-TODO.md).
 
 ### Multiplayer
 
-For a 0.3.DL server, select the server first and enable **0.3.DL DOWNLOADS**
+**Only open.mp servers are supported.** Classic SA:MP servers may appear
+online in the browser, but you cannot join them. The 0.3.7 and 0.3.DL
+options select the protocol for open.mp.
+
+For an open.mp server with custom models, enable **0.3.DL DOWNLOADS**
 in its details before joining. Switching servers resets this option.
 The client accepts HTTP and HTTPS from the server IP on its game port
 or 7777. **PUBLIC HTTP(S)** enables external public hosts. HTTPS uses
@@ -616,9 +620,9 @@ sanopendreas preference directory. Only **Join Game** sends the nickname.
 
 On foot, press F4, Down, Enter to join. Use Left/Right to choose a class
 and Enter to spawn. During play, F4 requests another class after death.
-Shift+F4 leaves and restores the offline player. The legacy
-client requires the [open.mp protocol tables](../../README.md#samp-setup),
-which the build downloads automatically when needed. Choose **SA:MP** from the main menu to edit the
+Shift+F4 leaves and restores the offline player. The multiplayer
+client requires the [open.mp protocol tables](../../README.md#openmp-setup),
+which the build downloads automatically when needed. Choose **open.mp** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
 joining. Desktop builds support 128 active remote players and 768 shared
 slots for global objects, player objects and accessories. Linux x86 LowEnd
@@ -633,7 +637,7 @@ Look up or down while swimming underwater to change depth. The blue
 breath bar refills at the surface. Swim faster with Sprint.
 When holding a drink or cigarette, use left click to use it and E to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
-The built-in multiplayer client can join servers without installing the
+The built-in client can join open.mp servers without installing the
 Windows SA:MP client. The extra skins 300–311, handcuff model and
 `SAMP:FishingIdle` require the optional local `SAMP/SAMP.img`.
 Online play always uses manual aim, including controller input and rockets.

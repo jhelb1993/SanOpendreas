@@ -94,7 +94,11 @@ For an installed Vita3K build, run `vita3k --frontend sdl -r GTASD0001`.
 
 ## Multiplayer
 
-For a 0.3.DL server, select the server first and enable **0.3.DL DOWNLOADS**
+**Only open.mp servers are supported.** Classic SA:MP servers may appear
+online in the browser, but you cannot join them. The 0.3.7 and 0.3.DL
+options select the protocol for open.mp.
+
+For an open.mp server with custom models, enable **0.3.DL DOWNLOADS**
 in its details before joining. Switching servers resets this option.
 The client accepts HTTP from the server IP on its game port or 7777 and
 caches files in `ux0:data/sanopendreas/dl`. Rendering supports standard PC DFF/TXD
@@ -128,14 +132,14 @@ Start again to resume. Settings live at `ux0:data/sanopendreas/multiplayer.cfg`.
 On a physical Vita use the server's LAN address. Loopback targets the Vita itself.
 On foot, choose **Join Game** below **Check server** and press Cross.
 Use Left/Right to pick a class and Cross to spawn. Start leaves the server.
-Joining requires the [open.mp protocol tables](../../README.md#samp-setup),
-which the build downloads automatically when needed. Choose **SA:MP** from the main menu to edit the
+Joining requires the [open.mp protocol tables](../../README.md#openmp-setup),
+which the build downloads automatically when needed. Choose **open.mp** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
 joining. Up to 48 remote players can appear on foot. Skins load on demand.
 Global objects, player objects and accessories share 384 slots.
 When holding a drink or cigarette, use Circle or R to use it and Triangle to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
-The built-in multiplayer client can join servers without installing the
+The built-in client can join open.mp servers without installing the
 Windows SA:MP client. The extra skins 300–311, handcuff model and
 `SAMP:FishingIdle` require the optional local `SAMP/SAMP.img`.
 Online play always uses manual aim, including controller input and rockets.

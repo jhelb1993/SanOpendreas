@@ -1,7 +1,10 @@
 # SanOpendreas
 
-SanOpendreas is a cross-platform port of GTA San Andreas. The PC, PS Vita,
-Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
+SanOpendreas is a cross-platform port of GTA San Andreas.
+
+**Multiplayer supports open.mp servers only.** Classic SA:MP servers are
+unsupported, even if they appear online in the browser. Choose **open.mp**
+in the main menu on PC, Android, PS Vita, Nintendo Switch or Nintendo 3DS.
 
 ## Getting started
 
@@ -10,7 +13,7 @@ Nintendo Switch and Nintendo 3DS versions include an experimental SA:MP client.
 2. Install Python 3.8+, GNU Make and the tools for your platform.
    Run `make doctor` to check your setup.
 3. Run one command below from the repository root. The build prepares
-   the required game data and fetches the [SA:MP tables](#samp-setup) when needed.
+   the required game data and fetches the [open.mp tables](#openmp-setup) when needed.
 
 ## Building
 
@@ -101,7 +104,13 @@ for packaging and cross builds.
 - `make distclean` also removes generated game data, staged copies and
   downloaded build tables. Keep your original files outside `build/` and `nitrofs/`.
 
-## SA:MP setup
+<a id="samp-setup"></a>
+
+## open.mp setup
+
+Use an **open.mp server**. The 0.3.7 and 0.3.DL settings select the protocol
+used to connect to open.mp. Neither setting enables classic SA:MP servers.
+See the [server compatibility tests](tools/multiplayer/README.md#server-compatibility-check).
 
 The first build downloads about 81 KiB from the open.mp RakNet and SDK
 repositories on GitHub. It verifies SHA-256 checksums and caches the three
@@ -113,14 +122,12 @@ files in `build/mp/open.mp/` for subsequent offline builds.
 - If the sources are unavailable, the build warns that you can query servers
   but cannot join them. Run the same build again when online.
 
-The Windows SA:MP client is optional. If you have `SAMP.img`, place it at
+You do not need the Windows SA:MP client to play on open.mp. If you have `SAMP.img`, place it at
 `game/SAMP/SAMP.img` before staging to enable extra skins, handcuffs and
 the fishing animation.
 
-**Compatibility** — Use open.mp for the tested multiplayer path. The two
-classic Linux SA:MP 0.3.7 packages R2-1 and R2-2-1 answered browser queries
-but joining stopped at server authentication. An online listing only confirms
-that the query service responded. Direct Connect displays the server version
+An online listing only confirms that the query service responded.
+Direct Connect displays the server version
 when available. Nicknames can include clan tags such as `[Team]Player`.
 
 In **Direct Connect**, enter an IPv4 address or a DNS name such as
@@ -150,6 +157,20 @@ during online play. The 3DS shows labels. On Vita the zones are invisible.
 | Middle | Look left | Look behind | Look right | Crouch key |
 | Bottom | Analog left | Analog up | Analog down | Analog right |
 
+### open.mp packet encryption
+
+In the open.mp server editor, set **OMP ENCRYPTION** to **REQUIRED** before
+joining a server with [open.mp packet encryption](https://open.mp/docs/changelog)
+enabled (`network.use_omp_encryption` in the server configuration). This
+preference applies to all servers and is saved with the browser settings.
+It defaults to **OFF**. Required mode stops the join if negotiation fails.
+Switch it off manually for open.mp servers without packet encryption.
+
+The connection screen confirms when encrypted **server-to-client** packets
+are active. Outbound game packets, including passwords, keep their usual
+framing. This setting does not authenticate the server or secure credentials.
+The client still identifies itself as SanOpendreas.
+
 ### Server radio and downloads
 
 Server radio uses a separate permission prompt. Check the address before
@@ -159,7 +180,7 @@ MP3, Ogg Vorbis and PCM WAV work by default. For AAC radio, add
 `MP_AAC=1` to each build command. This downloads and links the optional
 GPLv2+ FAAD2 decoder. See the [audio format and playlist limits](tools/multiplayer/README.md#server-radio).
 
-For an artwork-enabled 0.3.DL server, select the server first. Press
+For an open.mp server with 0.3.DL artwork enabled, select the server first. Press
 **0.3.DL Downloads** to cycle through the following options before
 choosing **Join Game**. Changing the endpoint resets the selection.
 

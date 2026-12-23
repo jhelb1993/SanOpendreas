@@ -113,7 +113,7 @@ bool openMenu(Screen next) {
 }
 const char* caption(const char* key) {
     if (!strcmp(key,"START")) return "START GAME";
-    if (!strcmp(key,"SAMP")) return "SA:MP";
+    if (!strcmp(key,"SAMP")) return "open.mp";
     if (!strcmp(key,"LOAD")) return "LOAD GAME";
     if (!strcmp(key,"QUIT")) return "QUIT GAME";
     if (!strcmp(key,"STORY")) return "STORY MODE";

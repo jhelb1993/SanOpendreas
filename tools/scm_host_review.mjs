@@ -1,5 +1,7 @@
 // Stock contracts exercised by PC_TEST_HOST_PORT with the Linux gameplay host.
 export const hostReview = [
+    ['Done', '03FD', 'Delay the driving axis by zero through nine samples. Preserve history when changing delay and clear it when controls lock.', 'known-partial'],
+    ['Partial', '052C', 'Set camera sway strength independently of network drunk statistics. Rendering uses the local camera effect.', 'known-partial'],
     ['Done', '098A', 'Mission actors hear shots within the configured 3D radius. Zero restores normal perception. Ambient listeners retain their 45 m radius.', 'known-partial'],
     ['Done', '0770', 'Sets and clears priority per actor for offline weapon lock-on. Online aiming stays manual.', 'known-partial'],
     ['Done', '0702 0703 07A6 08E1', 'Stock tag centres, area completion, setting and clearing tags, and the global count share spray progress with SWEET1.', 'known-partial'],

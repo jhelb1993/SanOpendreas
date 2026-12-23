@@ -25,6 +25,12 @@ struct Scene {
         void restart(uint32_t now);
         void sample(uint32_t now);
     };
+    struct ObjectEditor {
+        unsigned mode{}; // RPC 27 (select), 117 (object), 116 (accessory)
+        int slot=-1,axis{};
+        bool local{},fine{};
+        Object original{};
+    };
     struct Zone {
         int id=-1;
         float x1{},y1{},x2{},y2{};
@@ -43,6 +49,9 @@ struct Scene {
     static constexpr int MaxObjects=2000, MaxAccessories=200*10;
     Deferred<Object,MaxObjects+MaxAccessories-Capacity> waiting;
     unsigned ordinary{},accessories{};
+    // The renderer and streaming priority must accept the same chains.
+    static constexpr int MaxChain=32;
+    Object* activeRoot(Object& child,bool* pinned=nullptr);
     void refill(Object& slot);
     struct Material { int owner,index; mp_material value; uint16_t next; };
     Pages<Material,MaxObjects*16+MaxAccessories*2,32,mem::TAG_WORLD> materials;
@@ -54,7 +63,7 @@ struct Scene {
     void exchange(Object& active,Object& pending);
     static constexpr int MaxZones=1024;
     SlotPages<Zone,MaxZones,64> zones;
-    Removal removals[1024]{};
+    Pages<Removal,8192,64,mem::TAG_WORLD> removals;
     unsigned heads[257]{},count{};
     uint32_t generation{};
     uint16_t slots[2000]{};
@@ -70,7 +79,8 @@ struct Scene {
     bool dirty{};
     void reset();
     void removeAccessories(int player);
-    bool rpc(unsigned code,const uint8_t* data,unsigned size,uint32_t now,const Downloads* dl=nullptr);
+    bool rpc(unsigned code,const uint8_t* data,unsigned size,uint32_t now,const Downloads* dl=nullptr,
+             ObjectEditor* editor=nullptr);
     void advance(uint32_t now);
     bool removed(int model,float x,float y,float z) const;
 };

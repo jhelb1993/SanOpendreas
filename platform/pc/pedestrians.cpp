@@ -162,7 +162,8 @@ bool pedDefinitions[300];
 char specialNames[10][9];
 // A failed GPU allocation or an interrupted read must not blacklist a skin
 // for the rest of the session. Back off while other IDs continue streaming.
-constexpr unsigned SkinKeys=312+mp::Downloads::Capacity;
+// Dense skin IDs keep scratch storage independent of object manifest slots.
+constexpr unsigned SkinKeys=312+mp::Downloads::SkinCount;
 uint32_t skinFrame, retrySkin[SkinKeys];
 int job,types[Models],loaded;
 int temper[Models],fightRate[Models],gangLoaded[GangCount],gangTypes[GangCount][GangSkins];
@@ -1458,21 +1459,23 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
     // Local skin first, then the closest distinct nonresident skins.
     ++skinFrame;
     unsigned wanted[ExtraSkins]{},n=0;
-    bool requested[SkinKeys]{};
+    static bool requested[SkinKeys];
+    static unsigned char uses[SkinKeys];
+    memset(requested,0,sizeof requested);
+    memset(uses,0,sizeof uses);
     const auto& dl=mp_game::modelSession().downloads;
     auto key=[&](unsigned model)->unsigned {
         if (model<312) return model;
         if (model<20001 || model>30000) return 0;
         int i=dl.index(int(model));
         if (i<0) return 0;
-        unsigned k=312u+i;
+        unsigned k=312u+(model-20001);
         if (dl.models[i].ready!=3 || (retrySkin[k] && int32_t(skinFrame-retrySkin[k])<0))
             return unsigned(dl.models[i].base);
         return k;
     };
     // Prefer shared models under pressure. Input order breaks ties by
     // distance and keeps the local and spectated players ahead of crowds.
-    unsigned char uses[SkinKeys]{};
     if (count>budget) for (unsigned i=0;i<count;i++) {
         unsigned id=key(models[i]);
         if (uses[id]<254) uses[id]=i<pinned ? 255 : uses[id]+1;
@@ -1514,7 +1517,7 @@ void requestSkins(original_world& world,const unsigned* models,unsigned count,un
         int slot=Models+free;
         if (onlineModels[free]) releaseModel(slot);
         pedparse_ide_entry entry{};
-        entry.id=id<312 ? int(id) : dl.models[id-312].id;
+        entry.id=id<312 ? int(id) : 20001+int(id-312);
         auto base=mp_game::baseSkin(entry.id);
         memcpy(entry.model,skins[base].model,32);
         memcpy(entry.txd,skins[base].txd,32);

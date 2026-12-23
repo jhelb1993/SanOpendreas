@@ -232,6 +232,13 @@ int load(original_world& world);
 void unload();
 void draw(const unsigned char light[3]);
 bool loadScriptVehicles(original_world& map);
+struct RailPose {
+    int track=-1;
+    float distance{},sign=1,speed{};
+    bool locate(const Car& c);
+    void advance(float seconds);
+    void place(Car& c,float offset) const;
+};
 bool startScript(pc_world_view& view,float x,float y,float z);
 void updateScript(unsigned ms);
 bool wasted();

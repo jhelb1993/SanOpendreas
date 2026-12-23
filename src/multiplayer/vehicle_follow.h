@@ -14,9 +14,14 @@ struct BikePassenger {
     int health{};
 
     bool impact(const Vehicle& v,uint32_t now,float* delta) {
-        if (v.correction || v.spawned || !v.hp || now-v.updated>250 ||
-            (!v.loose && v.driverId==65535)) {
+        if (v.correction || v.spawned || !v.hp || now-v.updated>250) {
             bike=0;
+            return false;
+        }
+        // The exit can arrive a frame before the driver's first 209.
+        // Keep the pre-impact sample until its original deadline.
+        if (!v.loose && v.driverId==65535) {
+            if (bike!=v.id || now-stamp>250) bike=0;
             return false;
         }
         const unsigned source=v.loose ? v.source : v.driverId;

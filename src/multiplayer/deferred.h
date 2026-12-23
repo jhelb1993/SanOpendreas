@@ -19,20 +19,27 @@ public:
     Pages& operator=(const Pages&)=delete;
     ~Pages() { release(); }
     int size() const { return int(used*Block<N ? used*Block : N); }
-    bool grow() {
-        if (used*Block>=N) return false;
+    // Only Deferred can leave holes. Other users keep a dense prefix.
+    bool resident(unsigned slot) const { return pages[slot/Block]!=nullptr; }
+    bool ensure(unsigned slot) {
+        if (slot>=N) return false;
+        unsigned block=slot/Block;
+        if (pages[block]) return true;
         void* storage=mem::alloc(sizeof(Page),Tag,alignof(Page));
         if (!storage) return false;
-        pages[used++]=new(storage) Page{};
+        pages[block]=new(storage) Page{};
+        if (block>=used) used=block+1;
         return true;
     }
+    bool grow() { return ensure(used*Block); }
+    void discard(unsigned block) {
+        if (!block || !pages[block]) return;
+        pages[block]->~Page();
+        mem::free(pages[block]);
+        pages[block]=nullptr;
+    }
     void release() {
-        while (used>1) {
-            auto* p=pages[--used];
-            p->~Page();
-            mem::free(p);
-            pages[used]=nullptr;
-        }
+        while (used>1) discard(--used);
     }
     T& operator[](unsigned i) { return pages[i/Block]->items[i%Block]; }
     const T& operator[](unsigned i) const { return pages[i/Block]->items[i%Block]; }
@@ -65,10 +72,12 @@ struct SlotPages : Pages<T,N,Block,mem::TAG_WORLD> {
 template<class T, unsigned N>
 struct Deferred {
     static_assert(N<=65535);
-    Pages<T,N,32,mem::TAG_WORLD> entries;
+    static constexpr unsigned Block=32;
+    Pages<T,N,Block,mem::TAG_WORLD> entries;
     uint16_t order[N]{};
     unsigned count{},used{};
 private:
+    uint8_t occupancy[(N+Block-1)/Block]{};
     // One-based links into stable slots. Keep FIFO order independent of ID
     // lookup, including synthetic accessory IDs outside the wire ID range.
     struct Index { uint16_t head[N]{},next[N]{}; };
@@ -91,7 +100,12 @@ private:
     }
 public:
     ~Deferred() { freeIndex(); }
-    void reset() { freeIndex(); entries.release(); count=used=0; }
+    void reset() {
+        freeIndex();
+        entries.release();
+        for (auto& n:occupancy) n=0;
+        count=used=0;
+    }
     void exchange(T& active,T& pending) {
         if (index) {
             unsigned slot=unlink(pending);
@@ -114,8 +128,19 @@ public:
     bool full() const { return count==N; }
     T* append(unsigned id) {
         if (count==N) return nullptr;
-        if (count==unsigned(entries.size()) && !entries.grow()) return nullptr;
-        if (count==used) { order[count]=count; ++used; }
+        if (count==used) order[count]=count;
+        // Reuse resident holes before allocating a previously freed page.
+        if (!entries.resident(order[count])) {
+            for (unsigned i=count+1;i<used;++i) if (entries.resident(order[i])) {
+                const auto slot=order[i];
+                order[i]=order[count];
+                order[count]=slot;
+                break;
+            }
+            if (!entries.ensure(order[count])) return nullptr;
+        }
+        if (count==used) ++used;
+        ++occupancy[order[count]/Block];
         // The first overflow page justifies an index. Under memory
         // pressure the original linear scan remains valid.
         if (count==32 && !index) {
@@ -137,9 +162,12 @@ public:
             --count;
             for (;i<count;i++) order[i]=order[i+1];
             order[count]=free;
-            // Leaving a busy area should not retain its high-water memory
-            // until disconnect. Only release pages once no queued ID uses them.
-            if (!count && used>32) reset();
+            // Release empty overflow pages without relocating live entries.
+            // Keep the index through small oscillations around the page boundary.
+            const unsigned block=free/Block;
+            if (!--occupancy[block]) entries.discard(block);
+            if (count<=Block/2) freeIndex();
+            if (!count && used>Block) reset();
             return true;
         }
         return false;

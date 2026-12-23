@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,10 @@ from mp_trajectory import run_pair
 
 def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=None, lag_mode=1, vehicle_shots=False):
     port = 18321
+    if seat_test == 'tow':
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
     qawno = server / 'qawno'
     (root/'components').symlink_to(server/'components', target_is_directory=True)
     for name in ('gamemodes', 'filterscripts', 'scriptfiles'):
@@ -50,6 +55,14 @@ def trial(server, root, jitter, loss, weapon=22, high_latency=False, seat_test=N
         assert len(re.findall(r'TYRES 1 0 [1-9]', server_log)) == 1, server_log[-1000:]
         assert server_log.count('SHOT 1 -> 1 weapon 22 kind 2') == (2 if lag_mode else 0), server_log[-1000:]
         assert 'TAKE ' not in server_log, server_log[-1000:]
+        return
+    if seat_test == 'tow':
+        assert bool(dropped) == loss
+        assert 'STATE 1 2 -> 1' in server_log, server_log[-1000:]
+        assert 'TRAILER 1 6' in server_log and 'LOOSE 1 4 ' in server_log, server_log[-1000:]
+        assert 'seats=15 loose=1 trailer=1 entry=1 exit=1' in logs[0], logs[0][-500:]
+        assert 'Online seat changes, coasting and hitch OK' in logs[1], logs[1][-500:]
+        print(f'Trailer, loose car and all seats OK, jitter {jitter}, dropped {dropped}/{received}')
         return
     if seat_test == 'bike':
         assert bool(dropped) == loss
@@ -127,10 +140,10 @@ if __name__ == '__main__':
             with tempfile.TemporaryDirectory() as tmp:
                 trial(Path(sys.argv[1]).resolve(), Path(tmp), False, False, lag_mode=mode, vehicle_shots=vehicle_shots)
         sys.exit(0)
-    if '--bike' in sys.argv:
+    if '--bike' in sys.argv or '--tow' in sys.argv:
         for jitter, loss in ((False, False), (True, False), (True, True)):
             with tempfile.TemporaryDirectory() as tmp:
-                trial(Path(sys.argv[1]).resolve(), Path(tmp), jitter, loss, None, seat_test='bike')
+                trial(Path(sys.argv[1]).resolve(), Path(tmp), jitter, loss, None, seat_test='tow' if '--tow' in sys.argv else 'bike')
         sys.exit(0)
     if '--seats' in sys.argv:
         for seat_test in ('race', 'jack', 'resist'):

@@ -1,3 +1,4 @@
+#include "src/multiplayer/stream_profile.h"
 #include "platform/pc/checkpoints.h"
 #include "platform/pc/mp_projection.h"
 #include "src/multiplayer/codepage.h"
@@ -139,7 +140,7 @@ void panel(bool ready, bool explore, unsigned fps, bool failed) {
     if (mp_typing()) {
         auto s=mp_draft();
         size_t n=strlen(s);
-        printf("\x1b[2J\x1b[1;1H\x1b[36;1m  SA:MP INPUT               %3u / 128\x1b[0m",unsigned(n));
+        printf("\x1b[2J\x1b[1;1H\x1b[36;1m  open.mp INPUT             %3u / 128\x1b[0m",unsigned(n));
         const unsigned cursor=mp_chat_cursor(),first=cursor>36 ? cursor-36 : 0;
         printf("\x1b[3;2H");
         for (unsigned i=first;i<=n && i<=first+36;i++) {
@@ -471,6 +472,8 @@ int main() {
         if ((ready && !explore) || connecting)
             pc_hud_draw(&game, 400, 240, menu ? 0 : dt);
         mp_capture_frame(400,240);
+        static mp::StreamProfile profile;
+        profile.sample(mp_game::radarSession(),"sdmc:/3ds/sanopendreas/stream-profile.csv",unsigned(dt*1000000.f));
         metrics.sample(tick, wait, resume);
         C3D_FrameEnd(0);
 #ifdef CTR_BENCHMARK

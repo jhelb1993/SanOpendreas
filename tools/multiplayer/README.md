@@ -1,4 +1,58 @@
-# Server corrections for thrown grenades
+# open.mp multiplayer tests
+
+**Only open.mp servers are supported.** Classic SA:MP servers can respond
+to browser queries. The [classic connection tests](#server-compatibility-check)
+document why they remain unsupported. References to SA:MP below describe
+protocol features, test inputs and the Windows reference client.
+
+## Reliable message delivery
+
+The ordered queue shares its budget across channels. Split messages have
+a separate budget until assembled. Payloads allocate on demand. The table
+excludes metadata and the temporary contiguous copy during assembly.
+
+| Build | Ordered entries | Ordered payload | Split groups | Per group |
+| --- | ---: | ---: | ---: | ---: |
+| 3DS, Vita | 128 | 64 KiB | 4 | 16 KiB |
+| Low-end, Android, Switch | 256 | 128 KiB | 8 | 32 KiB |
+| Default | 512 | 256 KiB | 16 | 64 KiB |
+
+Run `make multiplayer-test` for queue saturation, duplicate handling,
+64-piece reassembly, wraparound, channel isolation and timeout checks.
+Run `python3 tools/tests/mp_compat.py ~/OmpServer --burst` on Linux to
+send four 3,500-character dialogs after spawn. The test drops one incoming
+datagram and reverses two more. It checks four deliveries and the final
+dialog contents for protocols 4057 and 4062 with legacy and encrypted
+open.mp receive modes. The fault injection runs only in the test client.
+
+## Large model lists
+
+Run `make multiplayer-test` to exercise all 39,001 open.mp artwork slots
+with synthetic RPC 179 messages. The test also checks growth, holes,
+replacements, deletion of slot zero, excess counts and session reset.
+
+For a live Linux check with local game data, run
+
+```sh
+make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
+python3 tools/tests/mp_custom_models.py ~/OmpServer
+```
+
+The valid and broken fixtures register 600 additional objects sharing files,
+then a skin and two objects. The test checks rendering and fallback above slot
+511. The valid fixture also switches worlds and checks collision and cache
+reuse. The stock and invalid collision fixtures keep three records to cover
+inline storage. The server and its artwork files are temporary.
+
+After `make multiplayer-test`, run
+`python3 tools/tests/mp_custom_models.py ~/OmpServer --full` separately
+on the same loopback port. This optional stress test registers every
+allowed object and skin ID on open.mp and reuses four local files.
+The headless Linux client must reach spawn with 39,001 records and no
+server ACK rate warnings. This measures list handling and file reuse.
+It does not load 39,001 distinct meshes into memory.
+
+## Server corrections for thrown grenades
 
 This optional open.mp side script runs the grenade simulation for the
 Linux, Vita and 3DS clients. A stock server keeps local prediction.
@@ -55,6 +109,22 @@ For a two-client Linux test, start a fresh fixture, launch
 `build/multiplayer-test --traffic` and immediately run
 `PC_TEST_DRIVE=1 PC_TEST_JOIN=1 PC_TEST_MP_CAR=1 PC_TEST_MP_TOW=1 build/linux/pc_walk_test game /tmp/drive`.
 The observer checks all four sedan seats and packets 209 and 210.
+
+To automate this comparison on Linux, build both clients and run
+
+```sh
+make multiplayer-test
+make -f platform/pc/Makefile build/linux/pc_walk_test
+python3 tools/tests/mp_combat.py ~/OmpServer --tow
+```
+
+The test starts an isolated loopback server on a temporary port. It repeats the
+drive with no added delay, with 65–105 ms of delay and with the same delay
+plus loss of every seventeenth datagram to the observer. The driving client
+executes SCM 0676 to switch seats and SCM 07AB before and after detaching
+and reattaching. The observer requires actual trailer motion. An attachment
+alone cannot satisfy the test. Use `--collision` to compare the final
+health and stopping positions of a parked vehicle after impact.
 
 In the vehicle fixture, open `/tests` on two clients. Choose **Motorcycle
 driver** on one and **Motorcycle passenger** on the other. Both use the
@@ -172,6 +242,10 @@ make -j4 multiplayer-test
 make -j4 -f platform/pc/Makefile build/linux/pc_walk_test
 python3 tools/tests/mp_combat.py ~/OmpServer
 ```
+
+Run `make multiplayer-test` for deterministic packet reordering, duplicate
+and serial wrap cases. The burst test checks health and recoil time.
+The passenger test delivers the firing ray after the seat update.
 
 Run `python3 tools/tests/mp_combat.py ~/OmpServer --lag-modes` for a
 separate three-server comparison. Both clients report the mode received
@@ -321,6 +395,13 @@ standalone pickup menu, **Next checkpoint** cycles through race types
 world marker in map slot 99. The race direction points uphill.
 **Clear** removes both checkpoints, the map icon and the pickups.
 
+Types 7 and 8 lower the visible ring as the player passes underneath.
+The server checks the original XYZ position. The fixture checks one entry
+and one exit for each checkpoint and confirms that the ring shifts without
+moving that position. Run `make multiplayer-test` for fixed-step motion,
+clock wraparound and unsent pickup contacts across teleports, death and
+entry into spectator mode.
+
 Run `tools/tests/mp_pickups.pwn` with `mp_test_menu.inc`. Open `/tests`
 and select **3D pickups**. The menu closes and four collectible items
 appear north of the player. The fixture starts the player with 50 health
@@ -417,7 +498,10 @@ After building the Linux walk test and multiplayer test, run
 starts an isolated server on 127.0.0.1 port 17779 with UsePlayerPedAnims.
 A second client checks movement, drinks, smoking, the phone release and
 the switch to carrying. The rendered client checks the outgoing leg pose
-on the player and SWAT rigs.
+on the player and SWAT rigs, including interrupted blends. The fixture
+checks the stationary and running landing clips separately. **Visual run**
+and **Locked run** play the same looping animation with both horizontal
+locks off and on respectively. Use **Clear action** to end either run.
 
 In `mp_avatars.pwn`, select **Sit down** or **Urinate** from `/tests`,
 wait for the loop and select **Clear action** to see the exit. **Phone**
@@ -520,10 +604,12 @@ damage protection, health, virtual world and destruction controls.
 The fixture applies reported damage in OnPlayerGiveDamageActor. Other
 servers decide their own health rules.
 
-For the Linux walk harness use `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1
-PC_TEST_JOIN=1 PC_TEST_MP_ACTORS=1` and a client configuration pointing at
-the fixture. Start with an empty server so player 0 and actor 0 coexist.
-The test checks animation state, position, angle, damage and stream changes.
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --actors` with the
+Linux walk harness and the open.mp NPC component. The isolated server
+uses UDP 17777 and allows four bots. The fixture checks animation state,
+position, facing, damage, health and stream changes while player 0 and
+actor 0 coexist. It also creates a moving NPC named Walker23, which
+occupies a player slot. The manual NPC buttons require a free bot slot.
 
 ## Player visibility and camera targets
 
@@ -552,7 +638,8 @@ targets** to check the weapon IDs. Release aim to clear both to 65535.
 The local open.mp build reads the weapon player ID in
 `GetPlayerCameraTargetPlayer`. The fixture therefore checks the camera
 player ID on the client for RPC 168 and reads weapon IDs on the server
-for packet 204.
+for packet 204. After 200 ms of inactivity the client repeats pending
+slot and target values once to cover a lost update.
 
 ### Object editor
 
@@ -666,6 +753,17 @@ server on loopback port 17777 checks the selected row and the name
 the left mouse button on **Select me** to finish. The automated run also
 checks editing inside a line in all three supported code pages.
 
+The Linux client probes the same live list and TextDraw at 400×240,
+960×544, 800×600, 1280×720, 1366×749 and 1920×1080. The probes check
+both list rows, the nonselectable header, every edge of the selectable
+rectangle and the winning ID. They also measure a 24-character name
+in the death feed against the loaded font. These are coordinate and
+font checks within one window. They do not emulate handheld GPUs.
+
+Run `make multiplayer-test` to check the five-entry death feed, including
+player removal and colour retention. Run the streaming command above
+with `--death` to exercise RPC 55 during the open.mp respawn sequence.
+
 ## Object surfing
 
 In the visibility fixture, open `/tests` and select **Object surfing**.
@@ -684,7 +782,7 @@ on the fixture port. Set the Linux client nickname to `LocalDrive` and
 use the same server with `PC_TEST_FRONTEND=1 PC_TEST_DRIVE=1 PC_TEST_JOIN=1
 PC_TEST_MP_STUNTS=1 PC_TEST_MP_PLATFORM=1` in the walk test. The observer
 checks the object ID, constant local offset, world rotation and release. The rider also checks
-the vertical displacement and object recreation.
+vertical displacement, support through the grounded jump animation, release at takeoff and object recreation.
 
 ## Stunts and camera collision
 
@@ -727,7 +825,11 @@ the boundary on foot and in a car, gravity, explosion damage, vehicle
 collisions and stunt bonuses. It also checks a scripted exit, mid-air
 freeze and release, and a ground-seeking teleport out of the car. Run `python3 tools/tests/mp_streaming.py
 ~/OmpServer --interiors` to check that exterior boundaries do not affect
-the house, restaurant or police station. Both fixtures use UDP port 17777.
+the house, restaurant or police station. The test checks interior change
+callbacks, virtual world streaming and vehicle links including shared area
+13. It also checks a building removal during class selection, removes
+the road on the test client and verifies collision returns on disconnect.
+Both fixtures use UDP port 17777.
 Run them one at a time.
 
 ## Entity streaming
@@ -785,6 +887,19 @@ travel keeps the destination and the collision follows the crate.
 **Stop crate** compares the final position and rotation with the server
 and verifies that the crate stays solid at its stopped position.
 
+### Attachment order and object editing
+
+The world fixture also provides **Chain root first**, **Chain leaf first**
+and **Remove chain** in `/tests`. Each order creates 33 crates along X.
+The Linux `--world` check expects 32 visible crates with the final visible
+material at X=2511. The same run checks both tint slots on **Wear cone**.
+
+Run `make multiplayer-test` for the ordered packet checks. One test delays
+a stop received 250 ms into a move until the original trajectory has ended.
+While the preview is active a material changes. Cancelling must restore the
+250 ms pose with that material intact. Truncated updates must leave the
+editor open.
+
 ### Stopping moving objects
 
 RPC 122 transmits only the object ID. The client uses the original receipt
@@ -841,6 +956,11 @@ with 175, 350 and 700 vehicles and 250, 500 and 1,000 objects respectively.
 It sends player skin and vehicle health RPCs through the datagram decoder
 and calls the scene handler for object positions. It then drains the queues
 and checks the final state of every entity and the release of world memory.
+The last pass fills all pools together with 200 players, 700 vehicles,
+2,000 objects and 2,000 accessories. It alternates two locations over
+50 priority passes and checks active handles, observer targets and
+memory reclaimed while a queued object stays live. The reported ranking
+time excludes rendering, transport and the test assertions.
 
 The second test injects a static crowd with one car per five players and
 five objects per player. Outgoing traffic stays on a temporary loopback
@@ -852,6 +972,23 @@ name tags and checks a distant view for reduced triangle counts. Pass a
 file prefix after `game` for PPM captures at each stage. The shared skin
 and vehicle model keep asset variation low. These figures
 depend on the host GL driver and exclude live server latency.
+
+### Handheld streaming measurements
+
+Create an empty, writable file before starting the game to enable recording.
+
+- Vita uses `ux0:data/sanopendreas/stream-profile.csv`.
+- 3DS uses `sdmc:/3ds/sanopendreas/stream-profile.csv`.
+
+Join a busy server and travel between a dense area and an empty area.
+The client appends a CSV row every five seconds while playing. Compare
+mean and worst frame intervals in microseconds, the highest sampled
+`TAG_WORLD` byte count and current managed bytes with the active and
+waiting counts at the end of each interval. Frame intervals include
+presentation waits and can include the previous write. Managed memory
+excludes untracked allocations and GPU memory. Move or remove the file
+before the next launch to disable recording. No server or player names
+are logged.
 
 ### Vehicle and object streaming priority
 
@@ -985,15 +1122,74 @@ It reports the optional version rule and player list, then makes a single
 join attempt. Success requires a class, spawn and the input monitor's
 response to `/tests`. No game assets or graphical client are required.
 
-| Linux server package | Public version rule | Info and player list | Join result |
-|---|---|---|---|
-| open.mp 1.6.7.3218 | omp 1.6.7.3218 | Passed | Spawn and dialog confirmed |
-| SA:MP 0.3.7 R2-1 | 0.3.7-R2 | Passed | Unsupported server authentication |
-| SA:MP 0.3.7 R2-2-1 | 0.3.7-R2 | Passed | Unsupported server authentication |
+| Linux server package | Public version rule | Info and player list | Join | Spawn | Dialog 31 |
+|---|---|---|---|---|---|
+| open.mp 1.6.7.3218 (default) | omp 1.6.7.3218 | Passed | Passed | Passed | Passed |
+| SA:MP 0.3.7 R2-1 | 0.3.7-R2 | Passed | Unsupported server authentication | Not reached | Not reached |
+| SA:MP 0.3.7 R2-2-1 | 0.3.7-R2 | Passed | Unsupported server authentication | Not reached | Not reached |
 
 The classic builds came from the [sampctl runtime catalog](https://github.com/sampctl/runtimes/blob/master/runtimes.json).
 Their version strings are identical. Keep the package identifier with the
 test results. The server executables are external test inputs.
+
+Reproduce the 2026-12-23 Linux check with the extracted Linux binaries.
+
+```sh
+make multiplayer-test
+python3 tools/tests/mp_classic.py ~/OmpServer/qawno /path/to/R2-1/samp03/samp03svr /path/to/R2-2-1/samp03/samp03svr
+```
+
+The runner identifies each package by the executable's SHA-256 digest,
+compiles the input monitor and starts a temporary loopback server with
+announcements disabled. Server callbacks confirm join and spawn separately.
+The client confirms dialog 31 after sending `/tests`. The runner exits
+nonzero until all supplied builds pass. In both recorded classic runs
+the client stopped at packet 12 with `UNSUPPORTED SERVER AUTH` before
+`OnPlayerConnect`. No server rejection was observed.
+
+#### open.mp connection variants
+
+From the project root, run the Linux checks with a local open.mp package
+containing the server, components and Qawno compiler.
+
+```sh
+make multiplayer-test
+python3 tools/tests/mp_compat.py ~/OmpServer
+```
+
+The script compiles the input monitor into a temporary directory and starts
+six loopback servers in sequence with announcements disabled. It uses an
+empty model list. Each run checks the public rules and tries both protocols.
+For a single local server, use `--compat-dl` instead of `--compat` to test
+4062. The probe waits for the download phase to finish before requesting spawn.
+
+Results for the default receive mode on Linux with open.mp 1.6.7.3218 follow. Pass means the client joined,
+selected a class, spawned and received dialog 31 from `/tests`.
+
+| Artwork | Allow 037 | Optional OMP encryption | Public query | Advertised clients | 0.3.7 | 0.3.DL |
+|---|---|---|---|---|---|---|
+| Off | Yes | Off | On | Both | Pass | Pass |
+| On | Yes | Off | On | Both | Pass | Pass |
+| On | No | Off | On | DL | Version rejected before class selection | Pass |
+| Off | No | Off | On | DL | Pass | Pass |
+| On | Yes | On | On | Both | Pass | Pass |
+| Off | Yes | Off | Off | Unavailable | Pass | Pass |
+
+The browser uses `allowed_clients` and `artwork` for advice only. The fourth
+row shows why it still permits a classic join. Selecting 0.3.DL and permitting
+public downloads remain separate user choices. The encryption row checks
+legacy connections to a server that offers open.mp packet encryption.
+
+The same fixture also runs four required-mode probes. Use
+`--compat-omp PORT` for 4057 or `--compat-dl-omp PORT` for 4062.
+With artwork and both client versions allowed, both probes reached dialog
+31 when `network.use_omp_encryption` was enabled. The client checked its
+receive status and the server reported `IsPlayerUsingOmp` for both.
+With the setting disabled, both probes stopped before OnPlayerConnect.
+This gives 16 expected results across the six configurations. No official
+launcher or model files are required. The fixture checks interoperability,
+not confidentiality. The client uses the server's negotiated receive
+format and does not claim to be the official launcher.
 
 ### Motion regression
 

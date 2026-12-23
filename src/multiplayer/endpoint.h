@@ -8,18 +8,18 @@ namespace mp {
 // and the model cache, which all need the same four IPv4 octets.
 struct Endpoint {
     char ip[254]="127.0.0.1",port[6]="7777",nick[21]="Player";
-    bool dl=false,publicDL=false;
+    bool dl=false,publicDL=false,ompEncryption=false;
     Endpoint()=default;
     Endpoint(const Config& c) {
         strcpy(ip,c.ip); strcpy(port,c.port); strcpy(nick,c.nick);
-        dl=c.dl; publicDL=c.publicDL;
+        dl=c.dl; publicDL=c.publicDL; ompEncryption=c.ompEncryption;
     }
     Config numeric(const char* address) const {
         Config c;
         if (strlen(address)>=sizeof c.ip) c.ip[0]=0;
         else strcpy(c.ip,address);
         strcpy(c.port,port); strcpy(c.nick,nick);
-        c.dl=dl; c.publicDL=publicDL;
+        c.dl=dl; c.publicDL=publicDL; c.ompEncryption=ompEncryption;
         return c;
     }
     bool valid() const {

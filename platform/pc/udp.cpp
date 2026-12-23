@@ -21,6 +21,12 @@ class Socket final : public Transport {
         fd = socket(AF_INET, SOCK_DGRAM, 0);
         if (fd < 0)
             return false;
+#if defined(__linux__)
+        // open.mp can send an entire artwork manifest during client init.
+        // Let the kernel clamp the request to its configured receive limit.
+        int receiveBytes=4*1024*1024;
+        setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&receiveBytes,sizeof receiveBytes);
+#endif
         if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 ||
             ::connect(fd, reinterpret_cast<sockaddr *>(&peer), sizeof peer) < 0) {
             close();

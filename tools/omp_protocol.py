@@ -46,7 +46,7 @@ source = pathlib.Path(sys.argv[1]).resolve()
 if not source.is_file() and "--auto" in sys.argv[2:]:
     source = cached_sources("--offline" in sys.argv[2:])
 if not source or not source.is_file():
-    print("Warning: SA:MP server queries only. Joining requires open.mp tables.", file=sys.stderr)
+    print("Warning: Server queries only. Joining open.mp servers requires the protocol tables.", file=sys.stderr)
     print("// Query-only build")
     sys.exit()
 data = source.read_text()

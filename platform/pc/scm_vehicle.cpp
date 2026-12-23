@@ -758,7 +758,7 @@ struct VehicleHost final : scm::Host {
         return doesCarExist(h) ? fmodf(cars[h-1].heading*Deg+360,360) : 0;
     }
     void setCarHeading(int h,float degrees) override {
-        if (doesCarExist(h) && isfinite(degrees)) cars[h-1].heading=remainderf(degrees,360)/Deg;
+        if (doesCarExist(h)) setWorldHeading(cars[h-1],degrees);
     }
     bool isCarUpsideDown(int h) override {
         return doesCarExist(h) && cars[h-1].upZ()<-.5f;
@@ -1672,7 +1672,7 @@ struct VehicleHost final : scm::Host {
     bool animationLoaded(const char* name) override { return animstore::scriptBlock(name)!=animstore::NO_BLOCK; }
     void removeAnimation(const char* name) override { animstore::removeScriptBlock(name); }
     bool animationBlocked(int h) override {
-        return !mp_playing() && mp_game::animationCommand(h,0x062e,nullptr,0x0812)==1;
+        return mp_game::animationCommand(h,0x062e,nullptr,0x0812)==1;
     }
     bool deferAnimation(int h,const scm::Animation& request) override {
         return animationBlocked(h) || (!mp_playing() && animstore::scriptBlockPending(request.block));
@@ -2008,6 +2008,22 @@ static void updateJump(unsigned ms) {
     pc_audio::scriptSound(1058,0,0,0);
     s.notice=5000;
     snprintf(s.text,sizeof s.text,"%s   $%d",all ? "All unique stunts completed!" : "Unique stunt bonus!",prize);
+}
+
+// Online trains share 07C7 projection and bogie placement without owning SCM handles.
+bool RailPose::locate(const Car& c) {
+    track=host.rails.nearest(c.x,c.y,c.z,distance);
+    if (track<0) return false;
+    const auto& line=host.rails.tracks[track];
+    auto a=line.at(distance-1),b=line.at(distance+1);
+    sign=(b.y-a.y)*cosf(c.heading)-(b.x-a.x)*sinf(c.heading)<0 ? -1.f : 1.f;
+    return true;
+}
+void RailPose::advance(float seconds) {
+    distance=host.rails.tracks[track].wrap(distance+sign*speed*50*seconds);
+}
+void RailPose::place(Car& c,float offset) const {
+    host.placeRailCar(c,host.rails.tracks[track],distance-sign*offset,sign,speed);
 }
 
 bool loadScriptVehicles(original_world& map) {
@@ -2376,6 +2392,8 @@ void updateScript(unsigned ms) {
     host.cornerCount=host.locationCount=0;
     host.turfMs=host.turfMs>ms ? host.turfMs-ms : 0;
     host.clockMs+=ms;
+    for (auto& gate:host.gates)
+        gate.animate(host.clockMs,{player::g.x,player::g.y,player::g.z});
     host.paroleMs=ms<host.paroleMs ? host.paroleMs-ms : 0;
     host.remainder+=ms*60;
     host.ticks+=host.remainder/1000;

@@ -43,6 +43,8 @@ new TestActions[][][] = {
     {"Sit down", "/sit"},
     {"Urinate", "/urinate"},
     {"160 labels", "/labels"},
+    {"Visual run", "/visualrun"},
+    {"Locked run", "/lockedrun"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -119,6 +121,10 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         UpdatePlayer3DTextLabelText(playerid,tag[playerid],0x88EEFFFF,"Skin %d",skin);
     } else if (!strcmp(cmdtext,"/wave"))
         ApplyAnimation(playerid,"ON_LOOKERS","wave_loop",4.1,true,false,false,false,0,SYNC_ALL);
+    else if (!strcmp(cmdtext,"/visualrun"))
+        ApplyAnimation(playerid,"PED","RUN_player",4.1,true,false,false,false,0,SYNC_ALL);
+    else if (!strcmp(cmdtext,"/lockedrun"))
+        ApplyAnimation(playerid,"PED","RUN_player",4.1,true,true,true,false,0,SYNC_ALL);
     else if (!strcmp(cmdtext,"/dance"))
         ApplyAnimation(playerid,"DANCING","dnce_M_a",4.1,true,false,false,false,0,SYNC_ALL);
     else if (!strcmp(cmdtext,"/hands")) SetPlayerSpecialAction(playerid,SPECIAL_ACTION_HANDSUP);

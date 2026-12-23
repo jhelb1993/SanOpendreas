@@ -10,6 +10,7 @@ session = root / "src/multiplayer/session.cpp"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--write", action="store_true", help="refresh totals and diagnostic bitset")
 parser.add_argument("--netcode", type=Path, help="local open.mp Shared/NetCode directory")
+parser.add_argument("--clone", type=Path, help="require a local SampSourceClone checkout")
 args = parser.parse_args()
 source = session.read_text()
 text = doc.read_text()
@@ -52,6 +53,41 @@ if args.netcode:
     if listed != definitions:
         raise SystemExit(f"NetCode mismatch: {sorted(listed ^ definitions)}")
 
+# Keep the variant registrations independent of the open.mp header inventory.
+extra = {}
+section = text.split("## Additional 0.3.DL registrations\n")[1].split("\n## ")[0]
+for number, handler in re.findall(r"^\| (\d+) \| (\w+) \|", section, re.M):
+    i = int(number)
+    if i in extra or ("RPCs", i) in rows or not 0 < i < 256:
+        raise SystemExit(f"Invalid or duplicate DL registration {i}")
+    extra[i] = handler
+
+clone = (args.clone or root / "third_party/SampSourceClone") / "src/client/net"
+if args.clone or clone.is_dir():
+    registered = {}
+    symbols = {}
+    for path in clone.parent.rglob("*.cpp"):
+        symbols.update(re.findall(r"const int (g_\w+)\s*=\s*(\d+);", path.read_text(errors="replace")))
+    for name in ("netrpc.cpp", "scriptrpc.cpp"):
+        path = clone / name
+        if not path.is_file():
+            raise SystemExit(f"Missing reference file {path}")
+        code = path.read_text()
+        calls = re.findall(r"->RegisterAsRemoteProcedureCall\(const_cast<int\*>\(&(\w+)\), (\w+)\)", code)
+        if not calls:
+            raise SystemExit(f"No RPC registrations found in {path}")
+        for key, handler in calls:
+            if key not in symbols:
+                raise SystemExit(f"Unknown RPC symbol {key} in {path}")
+            i = int(symbols[key])
+            if i in registered and registered[i] != handler:
+                raise SystemExit(f"Conflicting reference handlers for {i}")
+            registered[i] = handler
+    additional = {i: name for i, name in registered.items() if ("RPCs", i) not in rows}
+    if additional != extra:
+        raise SystemExit(f"DL mismatch: {sorted(additional.items() ^ extra.items())}")
+    print(f"SampSourceClone: {len(registered)} registrations, {len(extra)} additional IDs.")
+
 # Match the literal IDs in the receive branches. A new dispatch idiom must
 # be reflected here. The bitset controls diagnostics only, never routing.
 ids = set(map(int, re.findall(r"\bcode\s*==\s*(\d+)", source)))
@@ -59,6 +95,8 @@ packets = set(map(int, re.findall(r"\*p==(\d+)", source.split("void Session::dis
 packets.update(int(i) for i in re.findall(r"case (\d+):", source.split("void Session::handle(")[1].split("void Session::datagram(")[0]) if int(i) >= 200)
 for kind, actual in (("RPCs", ids), ("Game packets", packets)):
     expected = {i for (section, i), (_, rx, _) in rows.items() if section == kind and rx == "Yes"}
+    if kind == "RPCs":
+        expected.update(extra)
     if expected != actual:
         raise SystemExit(f"{kind} receive mismatch: {sorted(expected ^ actual)}")
 mask = bytearray(32)

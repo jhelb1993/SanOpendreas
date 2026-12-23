@@ -185,14 +185,14 @@ struct ServerObject {
         return true;
     }
 } serverObjects[ObjectSlots];
-bool rejected[mp::Downloads::Capacity];
+std::bitset<mp::Downloads::Capacity> rejected;
 int serverHour;
 }
 
 void mp_game::clearObjects() {
     for (auto& o:serverObjects) o.clear();
     for (auto& entry:overrides) entry.clear();
-    memset(rejected,0,sizeof rejected);
+    rejected.reset();
 }
 
 static bool useLod(const ServerObject& o,unsigned i,float distance2) {

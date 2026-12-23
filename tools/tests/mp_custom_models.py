@@ -35,6 +35,7 @@ def add_collision(path, malformed):
 
 def run(root, fixture):
     broken = fixture == "broken"
+    full = fixture == "full"
     models = root / "models"
     for sub in ("models", "gamemodes", "filterscripts", "scriptfiles", "sanopendreas"):
         (root / sub).mkdir(parents=True)
@@ -60,7 +61,17 @@ def run(root, fixture):
     if broken:
         (models / "swat.dff").write_bytes(b"bad mesh")
         (models / "dyncones.txd").write_bytes(b"bad texture")
-    (models / "artconfig.txt").write_text(
+    # Put the live skin, collision and fallback objects beyond the old
+    # 512-record limit. Shared files must still be verified just once.
+    extra = 600 if fixture in ("valid", "broken") else 0
+    prefix = ''.join(f'AddSimpleModel(-1, 1337, {-2000-i}, "trafficcone.dff", "dyncones.txd");\n'
+                     for i in range(extra))
+    if full:
+        prefix = ''.join(f'AddSimpleModel(-1, 1337, {i}, "trafficcone.dff", "dyncones.txd");\n'
+                         for i in range(-30000, -1001))
+        prefix += ''.join(f'AddCharModel(7, {i}, "swat.dff", "swat.txd");\n'
+                          for i in range(20002, 30001))
+    (models / "artconfig.txt").write_text(prefix +
         'AddCharModel(7, 20001, "swat.dff", "swat.txd");\n'
         f'AddSimpleModel({0 if fixture == "valid" else -1}, 1337, -1000, "trafficcone.dff", "dyncones.txd");\n'
         'AddSimpleModel(-1, 1337, -1001, "swat.dff", "swat.txd");\n')
@@ -103,11 +114,26 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
     (root / "sanopendreas/multiplayer.cfg").write_text(f"{host} {port} LocalDrive\n")
     with subprocess.Popen([server / "omp-server"], cwd=root) as proc:
         try:
+            if full:
+                log = root / "log.txt"
+                for _ in range(600):
+                    if proc.poll() is not None or (log.exists() and "Legacy Network started" in log.read_text()):
+                        break
+                    time.sleep(.1)
+                else:
+                    raise TimeoutError("open.mp did not finish registering models")
             time.sleep(1)
             assert proc.poll() is None
             env = dict(os.environ, HOME=str(root), XDG_DATA_HOME=str(root), SDL_VIDEODRIVER="offscreen",
                        SDL_AUDIODRIVER="dummy", PC_TEST_DRIVE="1", PC_TEST_FRONTEND="1", PC_TEST_JOIN="1",
-                       PC_TEST_MP_DL="1", PC_TEST_DL_FIXTURE="valid" if fixture == "stock" else fixture)
+                       PC_TEST_MP_DL="1", PC_TEST_DL_EXTRA=str(extra), PC_TEST_DL_FIXTURE="valid" if fixture == "stock" else fixture)
+            if full:
+                result = subprocess.run(["build/multiplayer-test", "--dl", str(port)], env=env,
+                                        check=True, timeout=75, stdout=subprocess.PIPE, text=True)
+                print(result.stdout)
+                assert "DL spawn OK, 39001 models" in result.stdout
+                assert "ackslimit" not in log.read_text()
+                return
             subprocess.run(["build/linux/pc_walk_test", "game", root / "view"], env=env, check=True, timeout=90)
         finally:
             proc.terminate()
@@ -140,6 +166,6 @@ public OnPlayerFinishedDownloading(playerid,virtualworld) {
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    for fixture in ("valid", "stock", "badcol", "broken"):
+    for fixture in (("full",) if "--full" in sys.argv else ("valid", "stock", "badcol", "broken")):
         run(Path(tmp) / fixture, fixture)
-print("0.3.DL skin, object, COL, LOD and malformed-file fallback OK")
+print("0.3.DL full manifest OK" if "--full" in sys.argv else "0.3.DL skin, object, COL, LOD and malformed-file fallback OK")

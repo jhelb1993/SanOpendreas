@@ -33,7 +33,9 @@ def run_pair(port, impaired, weapon, *, seat_test=None, packet_loss=True, delays
                        PC_TEST_JOIN="1", PC_TEST_PROJECTILE=str(weapon or 0))
             if seat_test:
                 env["PC_TEST_MP_CAR"] = "1"
-                if seat_test == "bike":
+                if seat_test == "tow":
+                    env["PC_TEST_MP_TOW"] = "1"
+                elif seat_test == "bike":
                     env["PC_TEST_MP_BIKE"] = "driver" if role=="shooter" else "passenger"
                 elif seat_test == "race":
                     env["PC_TEST_MP_RACE"] = str(Path(tmp) / "race")
@@ -47,9 +49,11 @@ def run_pair(port, impaired, weapon, *, seat_test=None, packet_loss=True, delays
                 env.update(PC_TEST_MP_STUNTS="1", PC_TEST_MP_KNIFE="attacker" if role=="shooter" else "target")
             else:
                 env[{0: "PC_TEST_MP_MELEE", 22: "PC_TEST_MP_COMBAT"}.get(weapon, "PC_TEST_MP_TRAJECTORY")] = role
+            command = ["build/linux/pc_walk_test", "game", str(root / "shot")]
+            if seat_test == "tow" and role == "observer":
+                command = ["build/multiplayer-test", "--traffic-relay", host, str(port)]
             with (root / "client.log").open("w") as log:
-                clients[role] = subprocess.Popen(
-                    ["build/linux/pc_walk_test", "game", str(root / "shot")],
+                clients[role] = subprocess.Popen(command,
                     env=env, stdout=log, stderr=subprocess.STDOUT)
 
         try:

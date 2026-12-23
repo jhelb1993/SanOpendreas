@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 1037 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Done | 1038 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
 | Partial | 183 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 0 | 0 | The required platform behaviour is missing. |
-| Unverified | 409 | 712 | Platform support has not been reviewed. |
+| Unverified | 408 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -73,10 +73,12 @@ Run `make -j4 scm-verify-gameplay` with the original game files in `game/`. This
 
 ### Host verification
 
-Run `make -j4 scm-verify-host` on Linux with a graphics context and game files in `game/`. The walk test executes 510 stock commands against the PC gameplay host. These ratings do not change NDS/DSi coverage.
+Run `make -j4 scm-verify-host` on Linux with a graphics context and game files in `game/`. The walk test executes 512 stock commands against the PC gameplay host. These ratings do not change NDS/DSi coverage.
 
 | PC | Stock IDs | Behaviour and limitations |
 |---|---|---|
+| Done | 03FD | Delay the driving axis by zero through nine samples. Preserve history when changing delay and clear it when controls lock. |
+| Partial | 052C | Set camera sway strength independently of network drunk statistics. Rendering uses the local camera effect. |
 | Done | 098A | Mission actors hear shots within the configured 3D radius. Zero restores normal perception. Ambient listeners retain their 45 m radius. |
 | Done | 0770 | Sets and clears priority per actor for offline weapon lock-on. Online aiming stays manual. |
 | Done | 0702 0703 07A6 08E1 | Stock tag centres, area completion, setting and clearing tags, and the global count share spray progress with SWEET1. |
@@ -258,19 +260,19 @@ Run `make -j4 scm-verify-host` on Linux with a graphics context and game files i
 | VM with no detected host dependency | 0 |
 | VM with matching host methods | 0 |
 | Host adapter review | 0 |
-| Known partial behaviour on at least one platform | 409 |
+| Known partial behaviour on at least one platform | 408 |
 | Missing implementation | 0 |
 
 These categories follow the [reuse rules](#reusing-stock-commands). Run `node tools/scm_partial_list.mjs --audit` for individual IDs and host calls.
 
 ### PC gameplay priorities
 
-These 409 unverified commands have a known limitation on at least one platform. P1 covers direct player interaction and mission flow, P2 covers world systems and progression, and P3 covers presentation and utilities. This is a suggested review order based on behaviour, not measured usage. Run `node tools/scm_partial_list.mjs --priorities` for the command names and dependencies.
+These 408 unverified commands have a known limitation on at least one platform. P1 covers direct player interaction and mission flow, P2 covers world systems and progression, and P3 covers presentation and utilities. This is a suggested review order based on behaviour, not measured usage. Run `node tools/scm_partial_list.mjs --priorities` for the command names and dependencies.
 
 | Priority | Gameplay area | Remaining | Stock IDs |
 |---|---|---:|---|
 | P1 | Combat, damage and deaths | 24 | 01F9 0321 0366 0480 04A5 05BE 0637 06E3 0762 0829 0841 0875 087E 0889 08DD 08FF 093B 0970 0982 099F 09B5 09CA 09F8 0A27 |
-| P1 | Player input and recovery | 21 | 015B 0293 03EE 03EF 03FD 04E3 06DF 06F3 0858 0861 08D0 08DE 08F5 08F6 0960 0974 09D7 09EB 09FF 0A4A 0A4B |
+| P1 | Player input and recovery | 20 | 015B 0293 03EE 03EF 04E3 06DF 06F3 0858 0861 08D0 08DE 08F5 08F6 0960 0974 09D7 09EB 09FF 0A4A 0A4B |
 | P1 | Pedestrians and AI tasks | 78 | 0245 02CB 0332 0337 0376 03A3 03FE 0433 0489 04C5 04F4 0503 0561 05C0 05C1 05C2 05C9 05D8 0603 060F 0619 061D 061E 0621 062F 0630 0631 0648 0655 065C 0680 06A5 06A9 06AC 06AD 06AE 06C2 06C8 06FF 0729 0749 074A 07A0 07A1 07A3 07A9 07B3 07BC 07C9 07CD 07E5 07E6 0804 0816 0817 083E 084D 085B 087D 08A0 0947 094D 094E 094F 0961 0978 09A0 09A1 09A7 09A8 09D5 09D6 09F2 09F4 09F6 0A13 0A1A 0A1D |
 | P1 | Vehicles and traffic | 27 | 0216 02CA 0338 03A2 0572 0594 06FD 0705 0706 070C 0763 084E 085E 0878 08CB 08F2 08F3 0939 0975 099B 09AB 09BF 09C4 0A11 0A12 0A17 0A21 |
 | P1 | Mission flow and streaming | 15 | 045C 0707 0776 0777 0778 07D3 07E4 0884 08E8 0928 0929 0950 09AF 09E0 0A35 |
@@ -1251,11 +1253,11 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0298`](src/game/scm_vm.cpp#L8399) | `GET_NUM_OF_MODELS_KILLED_BY_PLAYER` | Done | Partial | PARTIAL | VM |
 | [`03EE`](src/game/scm_vm.cpp#L6387) | `CAN_PLAYER_START_MISSION` | Unverified | Partial | PARTIAL | VM + host |
 | [`03EF`](src/game/scm_vm.cpp#L12201) | `MAKE_PLAYER_SAFE_FOR_CUTSCENE` | Unverified | Partial | PARTIAL | VM |
-| [`03FD`](src/game/scm_vm.cpp#L7266) | `SET_DRUNK_INPUT_DELAY` | Unverified | Partial | PARTIAL | VM |
+| [`03FD`](src/game/scm_vm.cpp#L7266) | `SET_DRUNK_INPUT_DELAY` | Done | Partial | PARTIAL | VM |
 | [`0494`](src/game/scm_vm.cpp#L8935) | `GET_POSITION_OF_ANALOGUE_STICKS` | Done | Partial | PARTIAL | VM + host |
 | [`04E3`](src/game/scm_vm.cpp#L8484) | `SET_PLAYER_MOOD` | Unverified | Partial | PARTIAL | VM |
 | [`0501`](src/game/scm_vm.cpp#L5977) | `SET_PLAYER_CAN_DO_DRIVE_BY` | Done | Partial | PARTIAL | VM |
-| [`052C`](src/game/scm_vm.cpp#L7266) | `SET_PLAYER_DRUNKENNESS` | Partial | Partial | PARTIAL | VM |
+| [`052C`](src/game/scm_vm.cpp#L7274) | `SET_PLAYER_DRUNKENNESS` | Partial | Partial | PARTIAL | VM |
 | [`0563`](src/game/scm_vm.cpp#L7663) | `ENSURE_PLAYER_HAS_DRIVE_BY_WEAPON` | Done | Partial | PARTIAL | VM + host |
 | [`06DF`](src/game/scm_vm.cpp#L5939) | `DELETE_PLAYER` | Unverified | Partial | PARTIAL | VM + host |
 | [`070D`](src/game/scm_vm.cpp#L7924) | `BUILD_PLAYER_MODEL` | Partial | Partial | PARTIAL | VM + host |

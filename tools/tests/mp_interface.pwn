@@ -18,7 +18,7 @@ public OnPlayerSpawn(playerid) {
     TextDrawShowForPlayer(playerid,label);
     TextDrawShowForPlayer(playerid,underlay);
     TextDrawSetString(label,"Select me");
-    ShowPlayerDialog(playerid,42,DIALOG_STYLE_TABLIST_HEADERS,"SA:MP Demo","Name\tCost\nFirst\t10\nSecond\t20","OK","Back");
+    ShowPlayerDialog(playerid,42,DIALOG_STYLE_TABLIST_HEADERS,"open.mp Demo","Name\tCost\nFirst\t10\nSecond\t20","OK","Back");
     return 1;
 }
 public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {

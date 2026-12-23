@@ -1,6 +1,7 @@
 #include "game/vehicle_types.h"
 #include "vehicle_light.h"
 #include <new>
+#include <bitset>
 #include "platform/pc/assets/anim_source.h"
 #include "game/pedmove_core.h"
 #include "platform/pc/entity_view.h"
@@ -1682,6 +1683,40 @@ void snapshot(int slot,anim::Player& pose,anim::Local* out,anim::Player* legs) {
         for (int i=0;i<rig.numBones;i++) if (!pose.nodeSeq[i]) out[i]=idle[i];
     }
     if (legs) overlayLegs(rig,*legs,out);
+}
+// Interrupt a running blend at its last rendered pose. The prior buffer
+// belongs to the avatar and may also be the destination.
+void snapshotTransition(int slot,anim::Player& pose,const State& state,anim::Local* out) {
+    const int w=state.priorWeight;
+    if (!state.prior || w<=0) return snapshot(slot,pose,out,state.lowerBody);
+    const auto& rig=slot==PlayerSkin ? skeleton : civilians[slot].rig;
+    if (w>=4096) {
+        if (out!=state.prior) memcpy(out,state.prior,rig.numBones*sizeof *out);
+        return;
+    }
+    anim::Local current[N];
+    snapshot(slot,pose,current,state.lowerBody);
+    for (int i=0;i<rig.numBones;i++) {
+        const auto& a=current[i];
+        const auto& b=state.prior[i];
+        // Same quaternion hemisphere as anim::blendWorld. Normalize before
+        // reusing this pose as a layer in the next blend.
+        int64_t dot=0;
+        for (int j=0;j<4;j++) dot+=int64_t(a.q[j])*b.q[j];
+        const int weight=dot<0 ? -w : w;
+        float length2=0;
+        for (int j=0;j<4;j++) {
+            const int q=((a.q[j]*(4096-w))>>12)+((b.q[j]*weight)>>12);
+            out[i].q[j]=q;
+            length2+=float(q)*q;
+        }
+        if (length2>0) {
+            const float scale=4096.f/sqrtf(length2);
+            for (auto& q:out[i].q) q=lroundf(q*scale);
+        }
+        for (int j=0;j<3;j++)
+            out[i].t[j]=(int64_t(a.t[j])*(4096-w)+int64_t(b.t[j])*w)>>12;
+    }
 }
 // Rotate each joint and its descendants together, preserving limb lengths.
 // Alternating elbow and shoulder corrections pull the wrists behind the back.

@@ -1,4 +1,8 @@
-# SA:MP protocol inventory
+# open.mp multiplayer protocol inventory
+
+**Supported servers are limited to open.mp.** Classic SA:MP servers are
+unsupported. SA:MP names identify protocol features, reference clients and
+compatibility tests. Package 26 tracks the known limitation.
 
 Shared by Linux, PS Vita and 3DS. IDs are decimal. Each row represents one
 wire ID, including aliases and both directions. RPCs and game packets have
@@ -67,7 +71,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 - [x] **9. 0.3.DL models and textures** — Compared RPCs 48, 84, 153, 179 and 181–185 with `CCustomModels::MarkResourceRequests/RefreshCachedResources/LoadObjectEntry`, `CObjectPool::Create` and `CObject::SetMaterial`. No new game packet or SCM opcode is required. Related SCM commands are `0247`–`0249`, `038B` and `06BD`.
   - Skins are global. Simple models follow the selected world and time window. Verified DFF and TXD files can serve multiple records. The renderer selects NoModelFile (18631) for rejected objects where available. Missing material names retain the mesh texture.
   - Linux open.mp tests cover world 0 → 7 → 0, cache reuse, stock and custom materials, malformed meshes, textures and collision data. Loopback HTTPS tests cover redirects, trust failures and CRC validation. Vita and 3DS were build-tested only.
-  - **Partial** remains for the 512-record limit, serial transfers, platform mesh budgets and packs without the placeholder. Base collision remains available if custom collision fails. Standard 0.3.7 does not negotiate this artwork channel.
+  - **Partial** remains for serial transfers, platform mesh budgets and packs without the placeholder. Base collision remains available if custom collision fails. Standard 0.3.7 does not negotiate this artwork channel.
 
 - [x] **10. Vehicle hits without lag compensation** — Mode 0 traces remote fire against the current vehicle and occupant poses. The closest eligible hit wins. Vehicle health and tyre updates share the packet 206 damage path with modes 1 and 2. Empty vehicles remain shooter-managed.
   - Reference points are `CRemotePlayer::UpdateAim` (203), `CRemotePlayer::UpdateBullet` (206) and `CLocalPlayer::ProcessVehicleDamage`. Driver sync (200) carries vehicle HP and RPC 106 carries changed tyre bits.
@@ -127,11 +131,127 @@ and **Verified** requires matching behaviour in the tested scenarios.
   - Linux transport tests cover damage changes, repair, ID reuse and expiry. The open.mp visibility fixture checks an observer explosion, repair, entry, exit and a second fire with one server callback. The offline test covers SCM 0119, 0185, 020B, 0224 and 0227.
   - **Partial** — The active driver can report destruction before leaving the seat. Vehicle submersion uses the local collision and water model. Damage visuals depend on the available models.
 
+- [x] **21. Server vehicle corrections and per-player controls** — Compared `ScrSetVehiclePosition`, `ScrSetVehicleZAngle`, `CVehiclePool::AssignSpecialParams`, `ScrSetVehicleVelocity` and `ScrDisableVehicleCollisions` with open.mp.
+  - RPC 159 retains orientation and RPC 160 uses the same heading change as SCM 0175. Both retain seat ownership and the trailer link. Driver, loose vehicle and trailer packets (200, 209, 210) respect the correction sequence across wraparound.
+  - Linux packet tests cover stale motion, seated passengers, trailer updates, malformed velocity commands and the legacy 161 marker latch. The two-client open.mp test (`mp_streaming.py --physics`) covers driver placement, rotation, RPC 91 impulses and RPC 167 collision filtering. open.mp sends per-player locks and markers through 24. Legacy 161 only raises the objective and always applies the lock through the SCM 020A access state.
+  - **Partial** — The local solver bounds angular rates.
+
+- [x] **22. Multiplayer trains** — RPC 159 shares SCM 07C7 track projection for models 449, 537 and 538. Packet 200 carries signed speed along the track. Remote trains follow the ten-metre horizontal correction threshold in `CRemotePlayer::UpdateTrain`.
+  - Freight and Streak create three owned coaches using the consecutive IDs reserved by open.mp. Tram uses a single vehicle. Explicit stream-in takes precedence over an inferred coach.
+  - Linux packet tests cover ID reservation, reuse and removal for all three models. The two-client open.mp test (`mp_streaming.py --physics`) checks Streak placement, three coach gaps and signed speed in both directions. Freight and Tram still need live driving checks.
+  - Local acceleration and braking use the port's train controller. Missing track files fall back to ordinary vehicle positioning.
+
+- [x] **23. Server actors and open.mp NPCs** — Compared CActorPool::Create, CActor::PerformAnimation and CActor::SetHealth with the actor RPCs in open.mp.
+  - Actors use 0446 independently of 02AB. RPC 173 runs as 0812 for task queries (062E). RPC 174 and death end the task. Restoring health resets the pose and hit samples. The server owns health and receives damage through RPC 177.
+  - Player NPCs use RPC 137 and the remote player pool. A new RPC 32 invalidates the previous avatar even when the ID and skin match.
+  - Linux `mp_streaming.py --actors` exercises a static actor and a walking open.mp NPC. It checks movement, protection, damage callbacks, death, revival, virtual world changes and removal. Animation blending and death visuals remain renderer-specific.
+
+- [x] **24. Interiors, virtual worlds and building removal** — Compared ScrSetPlayerInterior, ScrLinkVehicleToInterior and GameRemoveBuildingsInRange with open.mp.
+  - RPCs 156 and 118 set and report the current area once per change. RPC 65 follows the area visibility rule used by SCM 0840, including shared area 13. SCM 04BB, 077E, 0860 and 09E8 retain their existing coverage.
+  - Legacy servers control virtual worlds through stream changes. DL RPC 48 also supplies a world ID. RPC 43 persists across both kinds of transition and applies before spawn. The client extends storage to 8192 distinct model and centre pairs. LOD models need their own removal when using specific model IDs.
+  - Linux packet tests cover repeated spheres, boundary distance, storage growth, reset and train relinking. The open.mp test (`mp_streaming.py --interiors`) checks class selection, callbacks, shared vehicles, world-specific actors and cars, road collision and disconnect.
+
+### Follow-up packages 25–38
+
+The 2026-12-22 review compared the local open.mp and SampSourceClone
+revisions listed above. These counts track client parity in the inventories
+below. Pending entries still need comparison and may already work.
+
+| Inventory | Verified | Partial | Pending | Total |
+|---|---:|---:|---:|---:|
+| RPCs | 30 | 74 | 54 | 158 |
+| Game packets | 2 | 9 | 1 | 12 |
+
+The dispatcher handles 156 RPCs and all 12 game packets. RPC 103
+(`ClientCheck`) covers types 2 and 72 with limits on native physics flags.
+Types 5, 69, 70 and 71 depend on Windows process or original runtime data
+that native builds lack. RPC 54 (`NPCConnect`) belongs to bot clients.
+
+#### Very high priority
+
+- [x] **25. Additional 0.3.DL RPCs** — The [reference checker](tools/multiplayer/check_samp.py) compares the registrations in [scriptrpc.cpp](third_party/SampSourceClone/src/client/net/scriptrpc.cpp) and [netrpc.cpp](third_party/SampSourceClone/src/client/net/netrpc.cpp) with the two RPC inventories. The seven additional IDs stay outside the open.mp totals.
+  - [x] **169** — Disable camera collision for active and queued objects. An ID replacement uses the new object's flag.
+  - [x] **180** — Follow `CCustomModels::Initialize` and `DeleteRecord(0)`. Preserve unrelated records, transfers and virtual world selection.
+  - [x] **151** — Remove a weapon drop by owner like RPC 97. A normal pickup with the same number survives.
+  - [x] **92** — Apply the SCM `052C` strength without changing RPC 35 statistics. The camera effect remains renderer-specific.
+  - [x] **150** — Share SCM `03FD` steering delay with an independent online history.
+  - [x] **64 and 125** — Consume isolated messages without changing gameplay. The reference reads a 16-bit ID for 64 and ignores 125.
+  - Linux packet tests cover synthetic frames for all seven IDs, malformed payloads, editor cancellation, queue promotion and the 0.3.7 boundary. The open.mp streaming and interior fixtures passed. They do not emit all seven IDs.
+  - The Linux host tests cover the steering delay and camera strength. Other targets were build-tested only. See [TODO_OPCODES.md](TODO_OPCODES.md) for the separate platform ratings.
+- [ ] **26. Classic SA:MP joins** — Both classic Linux builds still stop during authentication.
+  - [x] [Recheck 0.3.7 R2-1 and R2-2-1](tools/multiplayer/README.md#server-compatibility-check) on 2026-12-23. Both passed info, version and player-list queries. Neither reached the server join callback, spawn or dialog 31.
+  - [ ] Confirm a supported classic authentication path. The client reports `UNSUPPORTED SERVER AUTH` at packet 12. Repeat the check before claiming classic server support.
+- [x] **27. open.mp connection variants** — [Linux matrix](tools/multiplayer/README.md#openmp-connection-variants) covers both protocols on six open.mp 1.6.7.3218 configurations. Eleven reached spawn and dialog 31. With artwork enabled and 0.3.7 disabled the classic join received a version rejection. The browser shows advisory rules without enabling downloads. The optional encryption setting accepts legacy clients.
+  - [x] **Required open.mp receive encryption** — Four additional tests cover 4057 and 4062 with the server setting on and off. Both encrypted joins reached dialog 31 with server confirmation. Both incompatible joins stopped before login. The saved option applies to incoming gameplay packets only. Client sends and browser queries are unchanged.
+- [x] **28. Vehicle synchronization** — [Two-client Linux tests](tools/multiplayer/README.md#vehicle-sync-demo) compare packets 200, 209, 210 and 211 with open.mp. The relay delays traffic to the observer and optionally drops every seventeenth datagram.
+  - A stationary seat change previously disappeared when its only packet was lost. Manual entries and switches now confirm the current seat for up to two more vehicle intervals. The four-seat test uses SCM 0676 and checks the hitch through 07AB. Both commands already have PC coverage.
+  - Exit and takeover boundaries discard delayed seat, loose vehicle and trailer updates. The motorcycle passenger can still detect the first impact after a driver exit. Driver prediction drops inferred spin on abrupt changes of velocity.
+  - The loss run observed all seats, entry and exit, loose motion and trailer motion with 25 of 429 datagrams dropped. The parked vehicle ended at 949 HP on both clients with a 0.001 m separation. These comparisons cover the local fixture. Prediction thresholds and the extra seat confirmations are client-side choices, with no frame-by-frame claim for the Windows client.
+- [x] **29. Combat and lag compensation** — Compared packets 203, 204 and 206 with the reference layouts and tested all three open.mp lag modes with two Linux clients.
+  - Aim survives an overtaking movement packet. Reload start and finish send immediately. A delayed bullet within 16 serials and 150 ms can hit once without restarting recoil. Packet tests cover rollover, duplicate hits, seated targets and passenger fire.
+  - Weapon slots and target IDs get one current-state repeat after 200 ms of quiet. The live target test checked player, actor and cleared IDs. The repeat and reorder windows are client policies.
+  - Standing, moving, crouching and jumping tests recorded four GIVE and four TAKE reports in modes 1 and 2, including separate runs with 16/273 and 17/300 datagrams dropped. Mode 0 used local rays without BulletSync and recorded three TAKE reports for four GIVE reports. Both clients ended the vehicle tests at 992 HP with one flat tyre in each mode. Recoil timing was checked in packet tests, without frame-by-frame comparison to the Windows client.
+
+#### High priority
+
+- [x] **30. Movement and special actions** — RPCs 86–88 and packet 207. Interrupted transitions retain the previous pose, moving legs and visual XY offset. Entry and exit clips follow their own clock. Holding an item preserves the walking cycle and item switches reject mismatched gestures.
+  - The [avatar fixture](tools/multiplayer/README.md#avatar-actions) checks both skins, locked and visual movement, cancellation, both landing clips, phone interruption, drinks and smoking. The two-client gait runs checked six SWAT and seven player stride transitions. Existing SCM 0611 and 0613 check clip identity and playback progress.
+  - Checked the four hand offsets against CPed::GiveStuff in SampSourceClone. The tests compare sampled poses and playback state. A frame-by-frame visual comparison to a recorded Windows client remains open.
+- [ ] **31. Large server streaming** — Keep the existing active limits until handheld measurements are available.
+  - [x] Stress 200 players, 700 vehicles, 2,000 objects and 2,000 accessories simultaneously with alternating camera targets. Preserve live pointers, FIFO order and ID lookup while freeing unused overflow pages. [Linux crowd checks](tools/multiplayer/README.md#synthetic-crowd-checks) reclaimed 806,528 bytes with one object still queued. Linux runs using the Vita and 3DS capacity constants reclaimed 903,296 and 919,424 bytes respectively. These figures use host data layouts.
+  - [x] Test live open.mp streaming and spectator changes on Linux. The 1,000-object map queued 232 objects, promoted the destination and cleared the materials after a world change.
+  - [x] Add optional [frame time and memory recording](tools/multiplayer/README.md#handheld-streaming-measurements) to both handheld builds.
+  - [ ] Record a populated and a quiet area on physical Vita and 3DS hardware. Compare peak memory and frame intervals before changing capacities.
+- [x] **32. Multiplayer UI** — [Linux UI checks](tools/multiplayer/README.md#dialog-and-textdraw-test) cover six desktop and handheld sizes. Check list headers, row selection, overlapping TextDraws, chat line spacing and death feed widths. Six open.mp death and respawn cases verify notice delivery.
+  - [ ] Compare actual handheld rendering with Windows captures. The local font atlases and text causes still differ from the reference weapon sprites and fonts.
+- [x] **33. Dynamic objects** — [Linux object checks](tools/multiplayer/README.md#attachment-order-and-object-editing) cover RPCs 44–47, 75, 84, 99, 113 and 122. Compared CObject::Move, CObject::Stop and CObject::UpdateAttachedObjectRotation with the shared object path. Ordered packet tests preserve materials and the stop pose across editing and delayed delivery. Live open.mp checks cover both attachment orders, collision, 1000 objects and [two-client platform riding](tools/multiplayer/README.md#object-surfing). The existing SCM object pose path remains unchanged.
+  - [ ] Compare accessory alignment on hardware. RPC 122 carries only the object ID, so arrival time alone cannot correct network transit delay. Servers can send the exact final pose with `tools/multiplayer/stop_object.inc`.
+- [x] **34a. 0.3.DL model lists** — RPC 179 grows to 39,001 records. [Linux tests](tools/multiplayer/README.md#large-model-lists) cover high-slot skins, materials, SCM 06BD collision and malformed assets with 603 records. A second open.mp test reached spawn with 39,001 registrations sharing four files, zero unknown RPCs and no ACK limit warnings. Only Linux has runtime coverage.
+- [ ] **34b. 0.3.DL resource budgets** — Review serial transfers, missing model fallbacks and collision budgets on each platform.
+- [x] **38. Reliable receive window** — Both open.mp protocols defer ACKs under pressure and retain accepted split fragments for retry. Per-channel queues use [platform budgets](tools/multiplayer/README.md#reliable-message-delivery) and latency-based timeouts. Linux tests cover saturated queues and four large dialogs under loss and reordering in both receive modes. No SCM opcode changes.
+
+#### Medium priority
+
+- [x] **35a. Pickup lifecycle and race ring motion** — [Checkpoint tests](tools/multiplayer/README.md#checkpoints-and-pickups) cover RPCs 95/63/131 and 107/37/38/39. Pending contacts expire on teleport, spectating, death and spawn. Compared CPickupPool::SendNotification and CPickupPool::Process with open.mp pickup handling. Normal server rewards remain server-owned. CCheckpoint::Update informs the fixed 25 Hz visual motion of types 7 and 8. The same state is used by SCM 06D5/06D6, 07F3 and 0996. The return to the original height is a local approximation.
+- [ ] **35b. Camera and marker fidelity** — Compare remaining marker geometry, spectator tracking and camera transitions. Legacy owner-only weapon notifications (RPC 97) have no counterpart in the checked open.mp pickup receiver.
+- [ ] **36. Audio** — Compare event timing, sound mix and streamed playback. Check Vita and 3DS hardware.
+- [ ] **37. SAMPFUNCS** — Review remaining extensions including `0BC0`–`0BC3` and `0BC7` separately from native packet support.
+
+#### Current active entity limits
+
+| Profile | Remote players | Vehicles | Objects including accessories |
+|---|---:|---:|---:|
+| Desktop | 128 | 64 | 768 |
+| Linux x86 LowEnd and Raspberry Pi | 96 | 32 | 640 |
+| PS Vita | 48 | 20 | 384 |
+| 3DS | 40 | 16 | 320 |
+
+The [active pools](src/game/entity_limits.h) have separate overflow queues.
+The [server actor pool](src/multiplayer/session.h) holds 50 actors.
+
 ### Verification
 
 - [x] Add a **Client parity** column to both inventories and update `tools/multiplayer/check_samp.py` to validate `Pending`, `Partial` and `Verified` independently of dispatch status.
 - [ ] For each package, record reference functions, relevant RPCs, packets and SCM opcodes. Update [TODO_OPCODES.md](TODO_OPCODES.md) when opcode coverage changes.
 - [ ] Before checking off a package, add regression tests, run them on Linux, build all Linux variants, Vita and 3DS, and document remaining platform differences.
+- [ ] Run a mixed Linux and handheld session on the same local server. Verify wireless networking, text input, streaming and reconnects on physical Vita and 3DS hardware.
+
+## Additional 0.3.DL registrations
+
+These receive handlers are registered by SampSourceClone outside the open.mp
+inventory below. The checker reads the local clone when available. Pass
+`--clone third_party/SampSourceClone` to require it. IDs 64 and 125 have
+no observed gameplay effect.
+
+| ID | Reference handler | Behaviour |
+|---:|---|---|
+| 64 | ScrRpc64 | Consume the isolated payload without changing state. |
+| 92 | ScrPlayerOpcode052C | Set the local camera effect independently of the reported drunk level. |
+| 125 | ScrRpc125 | Empty handler. |
+| 150 | ScrPlayerOpcode03FD | Delay the steering axis. |
+| 151 | ScrDestroyWeaponPickup | Remove the owner's weapon drop. |
+| 169 | ScrStopObjectCameraCollision | Disable camera collision for an existing object. |
+| 180 | ScrCustomModelsReset | Initialize the model registry and remove record zero. |
 
 ## RPCs
 
@@ -170,7 +290,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 40 | PlayerClose | Yes | - | Handled | Pending | Keep transport and roster until the next PlayerInit. |
 | 41 | PlayAudioStreamForPlayer | Yes | - | Handled | Pending | HTTP(S) MP3, Vorbis, PCM WAV, optional ADTS AAC, redirects, M3U/PLS and unencrypted packed audio or MPEG-TS HLS. Origin consent, retries, volume and spatial attenuation. |
 | 42 | StopAudioStreamForPlayer | Yes | - | Handled | Pending |  |
-| 43 | RemoveBuildingForPlayer | Yes | - | Handled | Pending |  |
+| 43 | RemoveBuildingForPlayer | Yes | - | Handled | Verified | Model and wildcard spheres from class preview until disconnect. |
 | 44 | CreateObject | Yes | - | Handled | Partial | Up to 2000 retained objects with proximity swaps and separate accessory capacity. Active rendering remains platform limited. |
 | 45 | SetObjectPosition | Yes | - | Handled | Partial | Rebase the move at receipt time and keep its speed and destination. |
 | 46 | SetObjectRotation | Yes | - | Handled | Partial | Restart interpolation from the corrected orientation at receipt time. |
@@ -180,7 +300,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 52 | PlayerSpawn | - | Yes | Handled | Verified | Acknowledge once when spectator release and forced spawn arrive together. |
 | 53 | OnPlayerDeath | - | Yes | Handled | Verified | Player kills and environmental deaths |
 | 54 | NPCConnect | - | Missing | Separate | Pending | Bot handshake, outside the player client. |
-| 55 | SendDeathMessage | Yes | - | Handled | Partial | Text notices and cause history |
+| 55 | SendDeathMessage | Yes | - | Handled | Partial | Five persistent rows with player colours, names and text causes. Weapon sprites remain open. |
 | 56 | SetPlayerMapIcon | Yes | - | Handled | Partial | Four styles, local sprite availability |
 | 57 | RemoveVehicleComponent | Yes | - | Handled | Pending |  |
 | 58 | PlayerHideTextLabel | Yes | - | Handled | Pending | Frees the label string and retires its slot. Duplicate hides are harmless. |
@@ -189,7 +309,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 61 | ShowDialog | Yes | - | Handled | Partial | Scrolling text, four-column lists and editable input. Font metrics differ. |
 | 62 | OnPlayerDialogResponse | - | Yes | Handled | Partial | Zero-based rows and first-cell colour stripping. Cancelled input stays local. |
 | 63 | PlayerDestroyPickup | Yes | - | Handled | Verified | Delete the matching ID and cancel unsent pickup contact. |
-| 65 | LinkVehicleToInterior | Yes | - | Handled | Pending | Keep streamed state while filtering rendering, collision and shots by interior. |
+| 65 | LinkVehicleToInterior | Yes | - | Handled | Verified | Keep streamed state while filtering rendering, collision and shots by interior. |
 | 66 | SetPlayerArmour | Yes | - | Handled | Partial | Armour on vehicle entry and respawn |
 | 67 | SetPlayerArmedWeapon | Yes | - | Handled | Verified | Inventory selection |
 | 68 | SetSpawnInfo | Yes | - | Handled | Verified | Future spawn team, skin, transform and weapons survive a denied class. |
@@ -199,7 +319,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 72 | SetPlayerColor | Yes | - | Handled | Verified | Per-player RGB and radar alpha, including transparent markers. |
 | 73 | SendGameText | Yes | - | Handled | Pending |  |
 | 74 | ForcePlayerClassSelection | Yes | - | Handled | Verified | Class selection on death and spectator release |
-| 75 | AttachObjectToPlayer | Yes | - | Handled | Pending |  |
+| 75 | AttachObjectToPlayer | Yes | - | Handled | Partial | Checked IDs and offset/rotation layout against open.mp. Valid attachment ends editing, invalid updates retain the preview. Reference command 069B. |
 | 76 | PlayerInitMenu | Yes | - | Handled | Pending | Fixed-width labels, one or two columns and 12 row flags. |
 | 77 | PlayerShowMenu | Yes | - | Handled | Pending | Reuses cached definitions and selects the first enabled row. |
 | 78 | PlayerHideMenu | Yes | - | Handled | Pending | Closes the matching menu without a player exit event. |
@@ -233,15 +353,15 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 108 | ShowGangZone | Yes | - | Handled | Pending | 1024 paged radar zones with slot reuse, colour updates and server-timed flashing. |
 | 111 | ToggleWidescreen | Yes | - | Handled | Pending |  |
 | 112 | PlayCrimeReport | Yes | - | Handled | Pending | Scanner voice queue uses GENRL and SCRIPT. Unknown phrases are skipped. |
-| 113 | SetPlayerAttachedObject | Yes | - | Handled | Pending |  |
+| 113 | SetPlayerAttachedObject | Yes | - | Handled | Partial | Checked create/remove bit and payload sizes. Live cone test checks both material colours. Bone alignment awaits visual comparison. |
 | 115 | OnPlayerGiveTakeDamage | - | Yes | Handled | Partial | Reports hit parts from posed limbs with fallback zones. Preserves fractional damage across integer SCM updates. See packet 206 for lag compensation limitations. |
 | 116 | PlayerBeginAttachedObjectEdit / OnPlayerEditAttachedObject | Yes | Yes | Handled | Pending |  |
 | 117 | PlayerBeginObjectEdit / OnPlayerEditObject | Yes | Yes | Handled | Pending | Promotes deferred targets. Cancelling a transform preserves incoming materials. |
-| 118 | OnPlayerInteriorChange | - | Yes | Handled | Pending | Report each interior transition once. |
+| 118 | OnPlayerInteriorChange | - | Yes | Handled | Verified | Report each interior transition once. |
 | 119 | OnPlayerClickMap | - | Yes | Handled | Pending | Use zero Z outside the loaded exterior collision window. |
 | 120 | HideGangZone | Yes | - | Handled | Pending |  |
 | 121 | FlashGangZone | Yes | - | Handled | Pending |  |
-| 122 | StopObject | Yes | - | Handled | Partial | Use arrival time across ordered gaps, even after local completion. Optional server helper sends final pose via 45/46. |
+| 122 | StopObject | Yes | - | Handled | Partial | Use arrival time across ordered gaps, even after local completion. Cancelling an edit restores the stopped pose and latest material. Optional server helper sends final pose via 45/46. |
 | 123 | SetVehiclePlate | Yes | - | Handled | Pending | Eight visible GTA plate cells. Embedded colour tags are stripped. |
 | 124 | TogglePlayerSpectating | Yes | - | Handled | Partial | Resets the watched target on enable. Coalesces release with a forced spawn in the same update. |
 | 126 | PlayerSpectatePlayer | Yes | - | Handled | Partial | Prioritize watched players and their vehicles. Hold the last view during stream gaps. |
@@ -269,29 +389,29 @@ and **Verified** requires matching behaviour in the tested scenarios.
 | 153 | SetPlayerSkin | Yes | - | Handled | Partial | Validated stock skin IDs for local, active and queued players. Extra skins require local SA:MP assets. |
 | 154 | OnPlayerExitVehicle / ExitVehicle | Yes | Yes | Handled | Partial | Delayed exits preserve newer approaches. Manual road vehicle bailouts send one exit and sync the rollout on foot. |
 | 155 | SendPlayerScoresAndPings / OnPlayerRequestScoresAndPings | Yes | Yes | Handled | Pending |  |
-| 156 | SetPlayerInterior | Yes | - | Handled | Pending | Update the active area and reset spatial history on change. |
+| 156 | SetPlayerInterior | Yes | - | Handled | Verified | Update the active area and reset spatial history on change. |
 | 157 | SetPlayerCameraPosition | Yes | - | Handled | Partial | Explicit eye position cancels its motion track and follow target. |
 | 158 | SetPlayerCameraLookAt | Yes | - | Handled | Partial | Independent target override. CAMERA_MOVE uses a 500 ms blend from the previous target. |
-| 159 | SetVehiclePosition | Yes | - | Handled | Pending |  |
-| 160 | SetVehicleZAngle | Yes | - | Handled | Pending |  |
-| 161 | SetVehicleParamsForPlayer | Yes | - | Handled | Pending | Objective and door lock (shared SCM 020A state). |
+| 159 | SetVehiclePosition | Yes | - | Handled | Partial | Retains orientation and occupants. Train engines project onto loaded tracks. |
+| 160 | SetVehicleZAngle | Yes | - | Handled | Verified | SCM 0175 heading, retained ownership and motion. |
+| 161 | SetVehicleParamsForPlayer | Yes | - | Handled | Verified | Legacy objective latch and independent SCM 020A lock. |
 | 162 | SetPlayerCameraBehindPlayer | Yes | - | Handled | Partial | Clear object attachment, tracked target and both interpolation channels. |
 | 163 | PlayerStreamOut | Yes | - | Handled | Partial |  |
 | 164 | StreamInVehicle | Yes | - | Handled | Partial | Initial interior, 700 vehicles with proximity swaps, protected seats and immediate RPC 70 promotion. Active physics slots remain platform-limited. |
 | 165 | StreamOutVehicle | Yes | - | Handled | Partial | Wreck expiry and stream-out share seat, trailer, support and driver cleanup. |
 | 166 | PlayerDeath | Yes | - | Handled | Partial | Clears vehicle, attack and movement state |
-| 167 | DisableRemoteVehicleCollisions | Yes | - | Handled | Pending |  |
+| 167 | DisableRemoteVehicleCollisions | Yes | - | Handled | Verified | Per-client ghost mode, solid contacts and disconnect reset. |
 | 168 | OnPlayerCameraTarget | - | Yes | Handled | Partial | Independent camera IDs |
 | 170 | SetPlayerCameraTargeting | Yes | - | Handled | Verified | Camera reporting toggle |
-| 171 | ShowActorForPlayer | Yes | - | Handled | Pending | Stock 50 streamed actors, validated skins and reusable slots. Rendering needs the local skin assets. |
-| 172 | HideActorForPlayer | Yes | - | Handled | Pending |  |
-| 173 | ApplyActorAnimationForPlayer | Yes | - | Handled | Pending | All 1812 indexed clips passed the Linux loader test. FishingIdle requires SAMP/SAMP.img. |
-| 174 | ClearActorAnimationsForPlayer | Yes | - | Handled | Pending |  |
-| 175 | SetActorFacingAngleForPlayer | Yes | - | Handled | Pending |  |
-| 176 | SetActorPosForPlayer | Yes | - | Handled | Pending |  |
-| 177 | OnPlayerDamageActor | - | Yes | Handled | Pending |  |
-| 178 | SetActorHealthForPlayer | Yes | - | Handled | Pending |  |
-| 179 | ModelRequest | Yes | - | Handled | Partial | Up to 512 entries. Global skins and world-filtered objects with verified file reuse and placeholder fallback. Stream embedded COL2–COL4 with base fallback and generate distance LODs. |
+| 171 | ShowActorForPlayer | Yes | - | Handled | Partial | Separate 50-slot pool. Replacing an ID resets the pose. Skin availability depends on local assets. |
+| 172 | HideActorForPlayer | Yes | - | Handled | Verified | Virtual world changes and destruction remove the actor independently of player IDs. |
+| 173 | ApplyActorAnimationForPlayer | Yes | - | Handled | Partial | 0812 task, blocked library, loop and duration checks. Blend timing depends on the local clip loader. |
+| 174 | ClearActorAnimationsForPlayer | Yes | - | Handled | Verified | Clears the actor animation and ends its 0812 task. |
+| 175 | SetActorFacingAngleForPlayer | Yes | - | Handled | Verified | Facing changes independently of position. |
+| 176 | SetActorPosForPlayer | Yes | - | Handled | Verified | Applies server coordinates with the local pedestrian origin offset. |
+| 177 | OnPlayerDamageActor | - | Yes | Handled | Verified | The open.mp fixture received one callback for a vulnerable actor and none while protected or dead. |
+| 178 | SetActorHealthForPlayer | Yes | - | Handled | Partial | Server health controls death and revival. The death pose uses the local animation set. |
+| 179 | ModelRequest | Yes | - | Handled | Partial | Up to 39,001 entries with indexed lookups. Global skins and world-filtered objects with verified file reuse and placeholder fallback. Stream embedded COL2–COL4 with base fallback and generate distance LODs. |
 | 181 | RequestDFF | - | Yes | Handled | Partial | DFF CRC32. |
 | 182 | RequestTXD | - | Yes | Handled | Partial | TXD CRC32. |
 | 183 | ModelUrl | Yes | - | Handled | Partial | HTTP and verified HTTPS on the selected host or opt-in public CDN hosts. Up to five redirects with address checks and no HTTPS downgrade. |

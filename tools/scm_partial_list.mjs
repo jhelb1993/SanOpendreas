@@ -135,7 +135,7 @@ const hostIds = checkReview('host', hostReview, 'build/linux/pc_walk_test', ['ga
 });
 // These VM-only commands depend on live movement, tag progress, damage events or fire
 // propagation exercised by the PC host fixture.
-const hostState = new Set(['0297', '0298', '0330', '055D', '0702', '0703', '07A6', '0806', '0828', '08E1', '0986', '098A']);
+const hostState = new Set(['0297', '0298', '0330', '03FD', '052C', '055D', '0702', '0703', '07A6', '0806', '0828', '08E1', '0986', '098A']);
 for (const id of hostIds) {
     const handler = cases.get(id);
     if (reviewed.has(id) || !handler || (!handler.host && !hostState.has(id)))

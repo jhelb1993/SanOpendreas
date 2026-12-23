@@ -37,6 +37,23 @@
         while (scm::trainModel(t->type,n+1)>0) ++n;
         return carriage(h,n);
     }
+    static void placeRailCar(Car& c,const ScriptRails::Track& track,float d,float sign,float speed) {
+        const auto& body=modelFor(c.type).body;
+        // Sample both bogies to follow bends and gradients.
+        const float half=sign*fmaxf(1,.35f*(body.upper[1]-body.lower[1]));
+        auto a=track.at(d-half),b=track.at(d+half);
+        c.x=(a.x+b.x)*.5f;
+        c.y=(a.y+b.y)*.5f;
+        c.z=(a.z+b.z)*.5f-body.lower[2];
+        c.heading=atan2f(a.x-b.x,b.y-a.y);
+        c.pitch=atan2f(b.z-a.z,hypotf(b.x-a.x,b.y-a.y));
+        c.roll=c.yawRate=c.rollRate=c.pitchRate=c.lateral=0;
+        c.speed=speed*50*cosf(c.pitch);
+        c.vertical=speed*50*sinf(c.pitch);
+        c.supported=true;
+        c.contacts=15;
+        c.scriptMotion=true;
+    }
     void positionTrain(Train& t) {
         const auto& track=rails.tracks[t.track];
         float sign=t.control.reverse ? -1.f : 1.f;
@@ -48,20 +65,7 @@
             const auto& body=modelFor(c.type).body;
             if (n) d-=sign*fmaxf(1,body.upper[1]-tail+.35f);
             tail=body.lower[1];
-            // Sample both bogies to follow bends and gradients.
-            const float half=sign*fmaxf(1,.35f*(body.upper[1]-body.lower[1]));
-            auto a=track.at(d-half),b=track.at(d+half);
-            c.x=(a.x+b.x)*.5f;
-            c.y=(a.y+b.y)*.5f;
-            c.z=(a.z+b.z)*.5f-body.lower[2];
-            c.heading=atan2f(a.x-b.x,b.y-a.y);
-            c.pitch=atan2f(b.z-a.z,hypotf(b.x-a.x,b.y-a.y));
-            c.roll=c.yawRate=c.rollRate=c.pitchRate=c.lateral=0;
-            c.speed=t.speed*50*cosf(c.pitch);
-            c.vertical=t.speed*50*sinf(c.pitch);
-            c.supported=true;
-            c.contacts=15;
-            c.scriptMotion=true;
+            placeRailCar(c,track,d,sign,t.speed);
         }
     }
     int createTrain(int type,float x,float y,float z,bool forward) override {

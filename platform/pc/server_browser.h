@@ -105,6 +105,10 @@ struct Browser {
         c=loaded;
         char line[320];
         while (fgets(line,sizeof line,file)) {
+            if (!strncmp(line,"OMP_REQUIRED",12) && strcspn(line,"\r\n")==12) {
+                c.ompEncryption=true;
+                continue;
+            }
             unsigned cp;
             if (sscanf(line,"CP %u",&cp)==1 && cp>=1250 && cp<=1252) { codepage=cp; continue; }
             if (sscanf(line,"H %253s %5s",loaded.ip,loaded.port)==2 && loaded.valid()) {
@@ -135,6 +139,7 @@ struct Browser {
 #endif
         bool ok=fprintf(file,"%s\n%s\n%s\n",c.ip,c.port,c.nick)>0;
         if (ok) ok=fprintf(file,"CP %u\n",codepage)>0;
+        if (ok && c.ompEncryption) ok=fputs("OMP_REQUIRED\n",file)>=0;
         for (unsigned i=0;i<count && ok;i++) {
             const auto& f=favorites[i];
             ok=fprintf(file,"F %s %s%s%s\n",f.ip,f.port,*f.password ? " " : "",f.password)>0;

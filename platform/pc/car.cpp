@@ -2451,6 +2451,8 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         if (!c.occupied) { pc_walk_move(view,input,turn,look,dt); return; }
         col::update(c.x,c.y,c.z);
         bool passenger=mp_game::passenger();
+        const bool blockSteering=passenger || mp_typing() || c.knockOffSpeed ||
+            (mp_playing() && !mp_game::controllable());
         float steeringX=input->steering_x;
         if (passenger || mp_typing() || c.knockOffSpeed) { held=0; steeringX=0; }
         if (c.riderDelay>0) c.riderDelay-=dt;
@@ -2463,8 +2465,11 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
         accumulator+=dt;
         while (accumulator>=Step) {
             ++steps;
+            steeringX=mp_game::steeringInput(input->steering_x,blockSteering || c.knockOffSpeed);
             if (!passenger && !col::nearPending()) {
-                if (modelFor(c.type).specialized()) specialStep(c,held,-steeringX);
+                if (c.scriptMotion && mp_game::driveTrain(!!(held&SA_INPUT_UP)-!!(held&SA_INPUT_DOWN),held&SA_INPUT_JUMP)) {
+                    // The rail controller owns the entire consist.
+                } else if (modelFor(c.type).specialized()) specialStep(c,held,-steeringX);
                 else drive(held,-steeringX);
                 // RPC 154 can overtake unreliable driver sync. Keep sending
                 // the damaged bike at the normal rate for a short handoff.
@@ -2517,7 +2522,8 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
     pc_ped::streamScripts(view->world);
     mp_game::stepScripts(dt);
     pc_actions allowed=*input;
-    if (!pc_scm::controlEnabled() || pc_scm::rules().playerFrozen) {
+    const bool controlsBlocked=!pc_scm::controlEnabled() || pc_scm::rules().playerFrozen;
+    if (controlsBlocked) {
         allowed={};
         held=0;
         turn=look=0;
@@ -2588,8 +2594,9 @@ extern "C" void pc_play_move(pc_world_view* view,const pc_actions* input,uint32_
             else if (car.occupied && (car.held() || car.order.driver==1)) { /* SCM owns motion. */ }
             else if (car.occupied && car.noCollision) freeMotion(car);
             else if (car.occupied && !col::nearPending()) {
-                if (modelFor(car.type).specialized()) specialStep(car,held,-allowed.steering_x);
-                else drive(held,-allowed.steering_x);
+                const float axis=mp_game::steeringInput(allowed.steering_x,controlsBlocked);
+                if (modelFor(car.type).specialized()) specialStep(car,held,-axis);
+                else drive(held,-axis);
                 pc_scm::sampleStunt(true);
             }
             if (view->draw_vehicle) {

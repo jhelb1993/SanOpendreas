@@ -2,7 +2,8 @@
 #include "../multiplayer/stop_object.inc"
 new zone, car, crate[MAX_PLAYERS], box[MAX_PLAYERS];
 new deck[MAX_PLAYERS];
-const TestRows = 16;
+new chain[MAX_PLAYERS][33];
+const TestRows = 19;
 new TestActions[][][] = {
     {"Paint crate", "/paint"},
     {"Replace texture", "/texture"},
@@ -19,6 +20,9 @@ new TestActions[][][] = {
     {"High platform", "/highmap"},
     {"Underground", "/lowmap"},
     {"Return to Grove", "/mapreset"},
+    {"Chain root first", "/chain"},
+    {"Chain leaf first", "/reverse"},
+    {"Remove chain", "/clearchain"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -38,6 +42,7 @@ public OnGameModeInit() {
 }
 public OnPlayerConnect(playerid) {
     deck[playerid]=INVALID_OBJECT_ID;
+    for (new i=0;i<33;i++) chain[playerid][i]=INVALID_OBJECT_ID;
     return 1;
 }
 public OnPlayerSpawn(playerid) {
@@ -54,6 +59,23 @@ public OnPlayerSpawn(playerid) {
 public OnPlayerCommandText(playerid,cmdtext[]) {
     if (TestMenu(playerid,cmdtext)) return 1;
     new id=crate[playerid];
+    if (!strcmp(cmdtext,"/chain") || !strcmp(cmdtext,"/reverse") || !strcmp(cmdtext,"/clearchain")) {
+        for (new i=32;i>=0;i--) {
+            if (chain[playerid][i]!=INVALID_OBJECT_ID) DestroyPlayerObject(playerid,chain[playerid][i]);
+            chain[playerid][i]=INVALID_OBJECT_ID;
+        }
+        if (!strcmp(cmdtext,"/clearchain")) return 1;
+        new bool:reverse=!strcmp(cmdtext,"/reverse");
+        for (new i=0;i<33;i++) {
+            new k=reverse ? 32-i : i;
+            chain[playerid][k]=CreatePlayerObject(playerid,1271,2480.0,-1657.0,13.0,0.0,0.0,0.0);
+        }
+        for (new i=1;i<33;i++) {
+            AttachPlayerObjectToObject(playerid,chain[playerid][i],chain[playerid][i-1],1.0,0.0,0.0,0.0,0.0,0.0);
+        }
+        SetPlayerObjectMaterial(playerid,chain[playerid][31],0,-1,"none","none",0xFF123456);
+        return 1;
+    }
     if (!strcmp(cmdtext,"/highmap") || !strcmp(cmdtext,"/lowmap") || !strcmp(cmdtext,"/mapreset")) {
         if (deck[playerid]!=INVALID_OBJECT_ID) {
             DestroyPlayerObject(playerid,deck[playerid]);
@@ -83,7 +105,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     else if (!strcmp(cmdtext,"/sign"))
         SetPlayerObjectMaterialText(playerid,id,"GROVE",0,OBJECT_MATERIAL_SIZE_256x128,"Arial",48,true,0xFFFFFFFF,0xFF005533,OBJECT_MATERIAL_TEXT_ALIGN_CENTER);
     else if (!strcmp(cmdtext,"/hat"))
-        SetPlayerAttachedObject(playerid,0,1238,2,0.3,0.0,0.0,0.0,90.0,0.0,0.6,0.6,0.6);
+        SetPlayerAttachedObject(playerid,0,1238,2,0.3,0.0,0.0,0.0,90.0,0.0,0.6,0.6,0.6,0xFF123456,0xFFABCDEF);
     else if (!strcmp(cmdtext,"/off")) RemovePlayerAttachedObject(playerid,0);
     else if (!strcmp(cmdtext,"/carry"))
         AttachPlayerObjectToPlayer(playerid,box[playerid],playerid,0.75,0.0,0.0,0.0,0.0,0.0);

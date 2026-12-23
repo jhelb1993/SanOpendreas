@@ -1,3 +1,4 @@
+#include "src/multiplayer/stream_profile.h"
 #include "runtime.h"
 #include "platform/pc/multiplayer.h"
 #include <psp2/kernel/threadmgr.h>
@@ -67,6 +68,8 @@ int main() {
         }
         play(camera, controls, dt, fps, choice==FRONT_YOLO);
         if (!chatKeyboardActive()) mp_capture_frame(Width,Height);
+        static mp::StreamProfile profile;
+        profile.sample(mp_game::radarSession(),"ux0:data/sanopendreas/stream-profile.csv",unsigned(dt*1000000.f));
         vglSwapBuffers(chatKeyboardActive() ? GL_TRUE : GL_FALSE);
         ++frames;
     }

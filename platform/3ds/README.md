@@ -115,7 +115,13 @@ when the audio device is unavailable. START or B resumes and X exits
 from this menu. Settings last for the session. START exits directly
 during loading, in multiplayer and when the game data is unavailable.
 
-For a 0.3.DL server, select the server first and enable **0.3.DL DOWNLOADS**
+## Multiplayer
+
+**Only open.mp servers are supported.** Classic SA:MP servers may appear
+online in the browser, but you cannot join them. The 0.3.7 and 0.3.DL
+options select the protocol for open.mp.
+
+For an open.mp server with custom models, enable **0.3.DL DOWNLOADS**
 in its details before joining. Switching servers resets this option.
 The client accepts HTTP from the server IP on its game port or 7777 and
 caches files in `sdmc:/3ds/sanopendreas/dl`. Rendering supports standard PC DFF/TXD
@@ -147,8 +153,8 @@ to confirm, B to go back and Y to delete. The default is Player at
 and nickname on separate lines in /3ds/sanopendreas/multiplayer.cfg on SD.
 The Azahar SD root is build/3ds/azahar/data/azahar-emu/sdmc/.
 
-The build automatically fetches the [open.mp tables](../../README.md#samp-setup)
-needed to join servers. Without them only server queries are available. Choose **SA:MP** from the main menu to edit the
+The build automatically fetches the [open.mp tables](../../README.md#openmp-setup)
+needed to join servers. Without them only server queries are available. Choose **open.mp** from the main menu to edit the
 server, check its status or join. Back returns to the main menu before
 joining. Up to 40 remote players can appear on foot. Skins load on demand.
 Global objects, player objects and accessories share 320 slots.
@@ -156,7 +162,7 @@ When holding a drink or cigarette, use A to use it and X to drop it.
 Close the test menu before using the item. Repeated use requires 3.5 seconds.
 Skin-specific movement requires `game/data/animgrp.dat`. Older SD installs
 can copy this file from the PC game or run `make -j4 3ds-stage` again.
-The built-in multiplayer client can join servers without installing the
+The built-in client can join open.mp servers without installing the
 Windows SA:MP client. The extra skins 300–311, handcuff model and
 `SAMP:FishingIdle` require the optional local `SAMP/SAMP.img`.
 Online play always uses manual aim, including controller input and rockets.

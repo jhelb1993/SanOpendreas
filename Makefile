@@ -42,7 +42,7 @@ include tools/targets.mk
 multiplayer-test: build/multiplayer-test
 	$<
 
-build/multiplayer-test: src/game/combat_rules.h platform/pc/surf_pose.h src/game/scm_objects.h src/multiplayer/coordinates.h platform/pc/drive_aim.h src/multiplayer/vehicle_follow.h tools/tests/mp_short_rpc.h src/game/entity_limits.h src/multiplayer/endpoint.h src/multiplayer/codepage.h src/multiplayer/codepage_data.inc src/multiplayer/download.h src/multiplayer/download.inc build/mp/protocol.h src/multiplayer/scene.h src/multiplayer/hit.h src/multiplayer/rcon.h src/multiplayer/deferred.h platform/pc/mem/mem.cpp src/multiplayer/session.cpp src/multiplayer/session.h src/game/scm_menu.h tools/tests/multiplayer.cpp src/multiplayer/client.cpp src/multiplayer/client.h platform/pc/server_browser.h platform/pc/udp.cpp
+build/multiplayer-test: src/multiplayer/receive_window.h src/game/checkpoint.h src/multiplayer/stream_profile.h src/game/combat_rules.h platform/pc/surf_pose.h src/game/scm_objects.h src/multiplayer/coordinates.h platform/pc/drive_aim.h src/multiplayer/vehicle_follow.h tools/tests/mp_short_rpc.h src/game/entity_limits.h src/multiplayer/endpoint.h src/multiplayer/codepage.h src/multiplayer/codepage_data.inc src/multiplayer/download.h src/multiplayer/download.inc build/mp/protocol.h src/multiplayer/scene.h src/multiplayer/hit.h src/multiplayer/rcon.h src/multiplayer/deferred.h platform/pc/mem/mem.cpp src/multiplayer/session.cpp src/multiplayer/session.h src/game/scm_menu.h tools/tests/multiplayer.cpp src/multiplayer/client.cpp src/multiplayer/client.h platform/pc/server_browser.h platform/pc/udp.cpp
 	@mkdir -p build
 	$(HOST_CXX_MP) -std=c++17 -Wall -Wextra -Werror -I. -Isrc -Iplatform/pc $(filter %.cpp,$^) $(TLS_LIB) -pthread -o $@
 HOST_CXX_MP ?= c++
@@ -53,7 +53,7 @@ TLS_CC := $(CC)
 TLS_CXX := $(HOST_CXX_MP)
 TLS_AR := $(AR)
 include tools/tls.mk
-build/multiplayer-test: $(TLS_LIB) src/multiplayer/tls.h
+build/multiplayer-test: $(TLS_LIB) src/multiplayer/tls.h src/game/scm_steering.h
 
 # Host-only SCM verification. No game data, graphics SDK or emulator required.
 .PHONY: scm-verify scm-review-core

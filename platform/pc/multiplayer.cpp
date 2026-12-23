@@ -36,6 +36,7 @@
 #include "platform/pc/gameplay.h"
 #include "platform/pc/scm.h"
 #include "platform/pc/textdraw.h"
+#include "platform/pc/mp_ui.h"
 #include "platform/pc/car.h"
 #include "platform/pc/bike_steering.h"
 #include "platform/pc/audio.h"
@@ -257,6 +258,32 @@ void applyVehicleShot(mp::Vehicle& v) {
     v.hitBy=-1;
 }
 unsigned driverAudioInput;
+pc_car::RailPose railPoses[pc_car::Capacity];
+
+void placeConsist(int slot) {
+    using namespace pc_car;
+    auto& g=game();
+    const auto& v=g.cars[slot];
+    const auto& rail=railPoses[slot];
+    auto& engine=cars[slot];
+    rail.place(engine,0);
+    if (!v.locomotive()) return;
+    float tail=modelFor(engine.type).body.lower[1],offset=0;
+    for (unsigned n=1;n<=3;n++) {
+        auto* coach=g.vehicle(v.id+n);
+        if (!coach || coach->trainHead!=v.id || !g.visibleCar(*coach)) {
+            offset+=19;
+            continue;
+        }
+        auto& c=cars[coach-g.cars];
+        const auto& body=modelFor(c.type).body;
+        offset+=fmaxf(1,body.upper[1]-tail+.35f);
+        tail=body.lower[1];
+        rail.place(c,offset);
+        coach->pos=carSpawn(c);
+    }
+}
+
 void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
     using namespace pc_car;
     auto& g=game();
@@ -332,6 +359,9 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             continue;
         }
         bool fresh=v.spawned || v.id!=carIDs[i];
+        auto& rail=railPoses[i];
+        const bool headingChanged=v.headingDirty;
+        if (fresh) rail={};
         if (fresh || v.correction) {
             if (v.id==g.riding) g.contact={};
             vehicleHistory[i].clear();
@@ -372,7 +402,12 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
         const bool pushed=c.remoteDriver && c.coast==70;
         const bool driven=g.driven(v.id);
         c.remoteDriver=!c.occupied && driven;
-        if (fresh || v.correction || !driven) followers[i]={};
+        if (fresh || v.correction || v.headingDirty || !driven) followers[i]={};
+        if (v.headingDirty) {
+            setWorldHeading(c,v.pos.angle);
+            c.yawRate=0;
+            v.headingDirty=false;
+        }
         if (!c.occupied || g.seat) {
             const bool recent=(c.remoteDriver || (c.occupied && g.seat)) && previousTick-v.updated<350;
             c.boosting=v.remoteBoost && recent;
@@ -437,6 +472,33 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             sendMotion(i,false,true);
             --stopCopies[i];
         }
+        if (v.railEngine()) {
+            // CRemotePlayer::UpdateTrain only teleports on a large horizontal error.
+            const bool local=c.occupied && !g.seat;
+            const bool remote=driven && !local;
+            if (fresh || v.correction || headingChanged || (remote &&
+                (fabsf(c.x-v.pos.x)>10 || fabsf(c.y-v.pos.y)>10))) {
+                c.x=v.pos.x; c.y=v.pos.y; c.z=v.pos.z;
+                c.heading=v.pos.angle*.01745329252f;
+                // CVehicle maps the spawn rotation to the 06D8 direction flag.
+                // A subsequent 07C7 teleport keeps that direction on bends.
+                const float sign=rail.sign;
+                if (rail.locate(c)) {
+                    if (fresh && !remote) rail.sign=v.pos.angle>180 ? 1.f : -1.f;
+                    else if (!fresh && !headingChanged) rail.sign=sign;
+                }
+            }
+            if (rail.track>=0) {
+                c.coast=0;
+                if (!local) {
+                    rail.speed=0;
+                    if (remote && previousTick-v.updated<350 && !v.correction)
+                        memcpy(&rail.speed,&v.thrustOrTrainSpeed,sizeof rail.speed);
+                    rail.advance(dt);
+                }
+                if (!v.hp) rail.speed=0;
+            }
+        }
         if (!fresh && !v.correction && ((c.occupied && !g.seat) || c.coast ||
             (parents[i] && g.cars[parents[i]-1].id==g.riding && !g.seat))) continue;
         const bool moving=v.loose || driven;
@@ -493,6 +555,9 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
         }
         v.correction=false;
     }
+    // Place after model and state updates, independent of pool slot order.
+    for (int i=0;i<Capacity;i++) if (g.visibleCar(g.cars[i]) && g.cars[i].railEngine() && railPoses[i].track>=0)
+        placeConsist(i);
     // Simulate only loose cars pushed here. The server arbitrates nearest-player ownership.
     if (g.spectating) looseTime=0;
     else looseTime+=dt;
@@ -506,7 +571,7 @@ void syncCars(float dt,const mp::Spawn& eye,unsigned support) {
             if (c.wreckTicks) --c.wreckTicks;
             // A driver who shuffles to a passenger seat can still own
             // the unoccupied motion until another driver takes over.
-            if (c.coast && !parents[i] && (c.occupied ? g.seat && !g.driven(v.id) : !g.seat && !c.remoteDriver)) {
+            if (c.coast && !c.scriptMotion && !parents[i] && (c.occupied ? g.seat && !g.driven(v.id) : !g.seat && !c.remoteDriver)) {
                 coastStep(c);
                 if (!c.coast) {
                     c.speed=c.lateral=c.vertical=0;
@@ -932,16 +997,19 @@ struct Avatar {
         task={};
     }
     uint32_t doorClock=0;
-    uint32_t last{},started{},retry{},aimTime{};
+    uint32_t last{},started{},retry{},aimTime{},streamRevision{};
     char playing[80]{};
     float rate=1, fraction{};
     bool paused{},entered{},moving{};
     unsigned sequence{},leaving{};
     anim::Local prior[anim::MAX_NODES]{};
     uint32_t blendStart{},blendMs{};
+    float offsetX{},offsetY{},priorX{},priorY{};
     void beginBlend(uint32_t now,float delta) {
         // Save the outgoing pose before releasing the IFP block.
-        pc_ped::snapshot(slot,pose,prior,state.lowerBody);
+        pc_ped::snapshotTransition(slot,pose,state,prior);
+        priorX=offsetX;
+        priorY=offsetY;
         blendStart=now;
         blendMs=unsigned(fminf(2000,fmaxf(1,1000.f/(delta>0 ? delta : 8.f))));
     }
@@ -964,9 +1032,17 @@ struct Avatar {
         }
         x=(after[0]-start[0])/4096.f;
         y=(after[1]-start[1])/4096.f;
-        if (!action.lockX) state.x+=c*x-s*y;
+        if (!action.lockX) {
+            const float shift=(c*x-s*y)*(1.f-state.priorWeight/4096.f);
+            offsetX+=shift;
+            state.x+=shift;
+        }
         else if (unsigned(id)==game().id) state.x+=dx;
-        if (!action.lockY) state.y+=s*x+c*y;
+        if (!action.lockY) {
+            const float shift=(s*x+c*y)*(1.f-state.priorWeight/4096.f);
+            offsetY+=shift;
+            state.y+=shift;
+        }
         else if (unsigned(id)==game().id) state.y+=dy;
     }
     animstore::Clip* clip{};
@@ -1014,7 +1090,8 @@ struct Avatar {
         if (!*action.name && ((special==1 && duckMotion(animation)) || special==24)) name="";
         // A miss still has a full swing. Contact packets only determine damage.
         bool oneShot=false;
-        if (!*name && !action.holding() && animation && motion<BladeIdle && !seated && health>0) {
+        const bool heldGait=action.holding() && !*action.name && movingCycle(animation);
+        if (!*name && (!action.holding() || heldGait) && animation && motion<BladeIdle && !seated && health>0) {
             bool punch=false;
             const char* fight=pc_fight::pose(animation,punch);
             oneShot=punch || animation==1033 || animation==1047 || animation==1175 || runStop(animation) || animation==971 || animation==967 || animation==1069 || animation==1070 || (animation>=land && animation<=launchRight) || (animation>=1062 && animation<=1067) ||
@@ -1025,14 +1102,14 @@ struct Avatar {
         if (seated || health<=0 || !strchr(name,':')) name="";
         // FootSync flags apply to the transmitted clip only. RPC 86 owns
         // its own blend and loop settings. The packet position owns root motion.
-        bool flagged=animation && !*action.name && !special && (flags&0xff00);
+        bool flagged=animation && !*action.name && !special && !leaving && (flags&0xff00);
         bool changed=!sameActor;
         // Capture the stride before releasing the outgoing IFP. A phone
         // transition must not restart a moving character on the other foot.
         const float outgoing=sameActor && state.lowerBody ? stridePhase(legs,legFraction) :
             sameActor && moving && clip && pose.loop ? stridePhase(pose,fraction) : -1.f;
         float phase=-1;
-        const bool cycle=!*action.name && (!special || special==1) && !leaving &&
+        const bool cycle=!*action.name && (!special || special==1 || heldGait) && !leaving &&
             *name && !oneShot && (!flagged || (flags&256)) && movingCycle(animation);
         if (changed) { blendMs=0; hits.mask=0; }
         else if (slot>=0 && pose.clip && (started!=action.start || strcmp(playing,name) ||
@@ -1066,8 +1143,15 @@ struct Avatar {
             state.prior=prior;
             state.priorWeight=4096-int((now-blendStart)*4096/blendMs);
         } else blendMs=0;
+        // Fade only the visual root displacement. Locked movement already
+        // belongs to the simulation and must never be applied twice.
+        if (seated || health<=0) priorX=priorY=0;
+        offsetX=priorX*(state.priorWeight/4096.f);
+        offsetY=priorY*(state.priorWeight/4096.f);
+        state.x+=offsetX;
+        state.y+=offsetY;
         unsigned dt=now-last;
-        if (speed>.1f && (leaving==11 || special==11 || special==13 || special==25 || (action.holding() && *action.name))) {
+        if (!seated && health>0 && speed>.1f && (leaving==11 || special==11 || special==13 || special==25 || (action.holding() && *action.name))) {
             if (restart || !hadLegs) {
                 animate(slot,motion,legs,true);
                 legFraction=outgoing>=0 ? resumeStride(legs,outgoing)+fminf(250.f,float(dt))*.06f : 0;
@@ -1097,13 +1181,13 @@ struct Avatar {
                 if (flagged) pose.loop=(flags&256)!=0;
                 // The dictionary may have waited behind another avatar.
                 // Catch up to the RPC clock without replaying root motion.
-                if (*action.name && action.start && pose.duration>0) {
+                if (*action.name && pose.duration>0) {
                     uint64_t elapsed=uint64_t(now-action.start)*60/1000;
                     if (pose.loop) elapsed%=pose.duration;
                     else if (elapsed>=unsigned(pose.duration)) elapsed=pose.duration-1;
                     anim::setTime(pose,int(elapsed));
                 }
-                if (phase<0) { last=now; return; }
+                if (phase<0) { applyRoot(action,0); last=now; return; }
                 fraction=resumeStride(pose,phase);
             }
             if (!clip && !busy) {
@@ -1583,7 +1667,8 @@ struct ChatControls {
 } chatUI;
 
 mp::Browser browser;
-enum { Password=5, Remember, Favorite, Browse, Players, DownloadMode, Codepage, MenuCount };
+enum { JoinGame=4, Password, Remember, Favorite, Browse, Players, DownloadMode, Codepage, OmpEncryption, MenuCount };
+constexpr int EditorStep=25;
 char *field() { return row==Password ? browser.password : row == 0 ? config.ip : row == 1 ? config.port : config.nick; }
 unsigned limit() { return row==Password ? 32 : row == 0 ? 253 : row == 1 ? 5 : 20; }
 const char *alphabet() {
@@ -1909,6 +1994,7 @@ void change(int direction) {
 const char *status() {
     switch (game().phase) {
     case Phase::Failed:
+        if (!strcmp(game().error,"UNSUPPORTED SERVER AUTH")) return "OPEN.MP SERVERS ONLY";
         return game().error;
     case Phase::Retry:
         return "RECONNECTING";
@@ -1968,13 +2054,12 @@ scm::ObjectPose poses[mp::Scene::Capacity];
 uint8_t visited[mp::Scene::Capacity];
 bool carried[mp::Scene::Capacity];
 // Resolve once per frame in parent order, even when children stream in first.
-bool resolvePose(int i,int depth=0) {
+bool resolvePose(int i) {
     using Object=mp::Scene::Object;
     auto& g=game();
     auto& o=g.scene.objects[i];
     auto& pose=poses[i];
     if (visited[i]) return visited[i]==2;
-    if (depth>=32) return false;
     visited[i]=1;
     carried[i]=false;
     if (!o.target) {
@@ -1984,7 +2069,7 @@ bool resolvePose(int i,int depth=0) {
         scm::ObjectPose parent{},local{};
         if (o.target==Object::Parent) {
             int j=g.scene.findSlot(o.parent);
-            if (j<0 || !resolvePose(j,depth+1)) return false;
+            if (j<0 || !resolvePose(j)) return false;
             parent=poses[j];
             carried[i]=carried[j];
         } else {
@@ -2145,7 +2230,13 @@ void rebuildScene() {
     memset(visited,0,sizeof visited);
     for (int indexObject=0;indexObject<mp::Scene::Capacity;indexObject++) {
         const auto& o=scene.objects[indexObject];
-        if (o.id<0 || !resolvePose(indexObject)) continue;
+        if (o.id<0) continue;
+        // Validate uncached chains from the leaf before recursion. A cached
+        // parent cannot bypass the depth limit and an overlong leaf cannot
+        // poison the pose cache for its independently valid ancestors.
+        if (!visited[indexObject] && o.target==mp::Scene::Object::Parent &&
+            !scene.activeRoot(scene.objects[indexObject])) continue;
+        if (!resolvePose(indexObject)) continue;
         const auto& pose=poses[indexObject];
         auto& camera=game().preview;
         if (camera.object==o.id) {
@@ -2331,7 +2422,8 @@ mp_render_item* mp_render_plan(float x,float y,float z,float range,int* count,in
     return plan;
 }
 int mp_removed(int id,float x,float y,float z) {
-    return mp_playing() && game().scene.removed(id,x,y,z);
+    // OnPlayerConnect can change the map before the first class preview.
+    return visible && game().live() && game().scene.removed(id,x,y,z);
 }
 int mp_game::objectSector(world::SectorView* out,int capacity) {
     if (!capacity || !solidCount) return 0;
@@ -2596,6 +2688,21 @@ bool coupled(int first,int second) {
     return (carIDs[first] && g.cars[second].trailer==carIDs[first]) ||
            (carIDs[second] && g.cars[first].trailer==carIDs[second]);
 }
+bool driveTrain(int throttle,bool brake) {
+    using namespace pc_car;
+    auto& rail=railPoses[selected];
+    if (rail.track<0) return false;
+    auto& c=current();
+    const float accel=fminf(.003f,fmaxf(.0005f,modelFor(c.type).handling.engine_accel*2.5f));
+    scm::TrainControl control{false,true,brake ? 0.f : float(throttle)};
+    if (!c.health) rail.speed=0;
+    else if (brake || (throttle && c.engineOn())) rail.speed=control.step(rail.speed,brake ? .004f : accel);
+    else rail.speed*=.997f;
+    rail.advance(1.f/60);
+    placeConsist(selected);
+    return true;
+}
+
 void drive(float vx,float vy,int steer,int keys) {
     auto& c=pc_car::current();
     float velocity[]={vx,vy,c.vertical};
@@ -2745,6 +2852,15 @@ int occupant(int car,int seat) {
 int model(int h) { return h>=1 && h<=pc_car::Capacity ? game().cars[h-1].model : 0; }
 unsigned specialAction() { return game().action.special; }
 unsigned drunkLevel() { return game().drunk; }
+float steeringInput(float axis,bool blocked) {
+    auto& delay=mp_playing() ? game().steering : pc_scm::runtime().presentation().steering;
+    if (blocked) {
+        delay.clear();
+        return 0;
+    }
+    const int result=delay.sample(int(lroundf(128*axis)));
+    return delay.delay ? result/128.f : axis;
+}
 bool drinking() {
     const auto& a=game().action;
     return a.holding() && a.special!=21 && *a.name;
@@ -2861,7 +2977,8 @@ void playAnimation(int actor,const scm::Animation& anim) {
 float animationCommand(int actor,int op,const char* name,float value) {
     Avatar* a=actor==1 ? &localAvatar : actorAvatar(actor);
     for (auto& v:avatars) if (v.slot>=0 && actor==1001+v.id) a=&v;
-    int task=0x0605;
+    // CActor::PerformAnimation uses TASK_PLAY_ANIM_NON_INTERRUPTABLE.
+    int task=actor>=mp::Session::ActorBase ? 0x0812 : 0x0605;
     if (!mp_playing() && actor>0 && actor<ScriptSlots) {
         auto& s=scripts[actor];
         a=&s.avatar;
@@ -3006,6 +3123,10 @@ void mp_open(const char *settings) {
 static bool showingClass;
 static void endClass(bool release) {
     if (!showingClass) return;
+    // The preview may have gathered collision before the first spawn.
+    // Rebuild for play or restore static scenery on a cancelled join.
+    game().scene.dirty=true;
+    col::invalidateObjects();
     localAvatar.clear();
     if (release) pc_ped::clearSkins();
     showingClass=false;
@@ -3134,8 +3255,7 @@ static void cameraSway(float* yaw,float* pitch,float& roll,bool fixed) {
     }
     if (player::g.health>0 && pc_weapons::aiming())
         *pitch-=pc_weapons::recoil(weapon,age,player::isCrouching());
-    const auto level=mp_playing() ? game().drunk : 0;
-    const unsigned strength=mp_playing() ? (level>2000 ? (level>12500 ? 250 : level/50) : 0)
+    const unsigned strength=mp_playing() ? game().drunkStrength()
         : pc_scm::rules().presentation.drunk;
     if (!strength) return;
     float t=(mp_playing() ? previousTick : swayClock)*.001f;
@@ -3575,7 +3695,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     if (!mp_playing()) {
         restore();
         if (selecting) {
-            if (g.preview.object>=0 || g.downloads.total) rebuildScene();
+            if (g.preview.object>=0 || g.downloads.total || (g.preview.findZ && g.scene.dirty)) rebuildScene();
             if (g.downloads.total)
                 mp_game::streamObjects(online,objectCount,view->x,view->y,view->z,view->clock.hour);
             if (g.preview.findZ && resolveGround(g.preview.actor,now-g.findStarted))
@@ -3783,6 +3903,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     }
     float dt=fminf(.1f,(now-previousTick)*.001f);
     previousTick=now;
+    g.checkpoints[1].animate(now,{player::g.x,player::g.y,player::g.z});
     mp::Surf pinned{};
     int base=pc_scm::mountedCar();
     if (!base) base=pc_car::surfCar();
@@ -3825,6 +3946,8 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             const auto& v=g.linear;
             if (v.pending && v.vehicle==g.riding) {
                 c.speed=v.y*co-v.x*si; c.lateral=v.x*co+v.y*si; c.vertical=v.z;
+                auto& rail=railPoses[pc_car::selected];
+                if (rail.track>=0) rail.speed=(c.speed*cosf(c.pitch)+c.vertical*sinf(c.pitch))/50;
             }
             const auto& w=g.angular;
             if (w.pending && w.vehicle==g.riding) {
@@ -3965,12 +4088,17 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         }
         v.update(a.action,mp::Session::ActorBase+a.id,a.pos,0,int(ceilf(fminf(a.health,2147483520.f))),now);
         v.state.area=world::area();
-        if (a.invulnerable) v.state.rules=scm::EntityRules::Proofs|scm::EntityRules::Invulnerable;
+        // CActor::CActor disables critical kills (0446) independently of 02AB.
+        v.state.rules=scm::EntityRules::NoCritical;
+        if (a.invulnerable) v.state.rules|=scm::EntityRules::Proofs|scm::EntityRules::Invulnerable;
     }
     for (unsigned i=0;i<mp::Session::MaxRemote;i++) {
         auto& r=g.peers[i];
-        if (avatars[i].id>=0 && avatars[i].id!=r.id) {
+        // WorldPlayerAdd can replace an NPC with the same ID and skin
+        // between ticks. Discard the old animation, aim and hit samples.
+        if (avatars[i].id>=0 && (avatars[i].id!=r.id || avatars[i].streamRevision!=r.streamRevision)) {
             pc_heavy::clear(1001+avatars[i].id);
+            avatars[i].clear();
             avatars[i].id=-1;
         }
         if (r.id<0) { avatars[i].clear(); continue; }
@@ -3979,6 +4107,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             continue;
         }
         auto& avatar=avatars[i];
+        avatar.streamRevision=r.streamRevision;
         const auto& old=avatar.state;
         const bool same=avatar.slot>=0 && avatar.id==r.id && old.weapons.selected==r.weapon;
         const float previous=same ? old.aimBlend : 0;
@@ -4036,7 +4165,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         const unsigned motion=networkAnimation();
         localAvatar.update(g.action,g.id,pos,local.speed,local.health,now,g.riding!=0,false,motion);
         if ((pc_fight::attack(motion) || locomotion(motion) || (motion>=745 && motion<=751) || motion==1175 || motion==1209 || motion==1033) && localAvatar.pose.clip &&
-            !g.action.special && !*g.action.name)
+            (!g.action.special || g.action.holding()) && !*g.action.name && !localAvatar.leaving)
             anim::setTime(localAvatar.pose,lroundf(pc_actor_phase()*localAvatar.pose.duration));
         localAvatar.state.weapons.selected=local.weaponType;
     } else if (localAvatar.slot>=0) localAvatar.clear();
@@ -4244,6 +4373,11 @@ void mp_keypress(mp_key key, uint32_t now) {
         row = (row + 1) % MenuCount;
     if (key != MP_ACCEPT)
         return;
+    if (row==OmpEncryption) {
+        config.ompEncryption=!config.ompEncryption;
+        save();
+        return;
+    }
     if (row==Codepage) {
         mp::text::page=browser.codepage=browser.codepage==1252 ? 1250 : browser.codepage+1;
         save();
@@ -4278,7 +4412,7 @@ void mp_keypress(mp_key key, uint32_t now) {
         save();
         return;
     }
-    if (row == 4) {
+    if (row == JoinGame) {
         client().disconnect();
         if (!config.valid()) {
             game().phase=Phase::Failed;
@@ -4551,8 +4685,8 @@ static void drawChat(float width,float height) {
 #endif
     const int size=base+2*c.font;
     const int rows=c.rows;
-    const float spacing=fminf(size*1.65f,(height-80)/(rows+1));
-    const float font=fminf(size,spacing*.8f);
+    const float spacing=fminf(size*pc_mp_ui::GlyphHeight+2,(height-80)/(rows+1));
+    const float font=pc_mp_ui::chatSize(size,spacing);
     const float available=width*.57f-24;
     if (available<8*font || font<=0) return;
     float y=61+rows*spacing;
@@ -5104,8 +5238,8 @@ int mp_pointer(float x,float y,float width,float height,int clicks) {
                 }
             }
         } else if (!editing && browser.page==mp::Browser::Editor && fabsf(x)<344 &&
-                   y>=-206 && y<-206+MenuCount*27) {
-            row=unsigned((y+206)/27);
+                   y>=-206 && y<-206+MenuCount*EditorStep) {
+            row=unsigned((y+206)/EditorStep);
             mp_keypress(MP_ACCEPT,d.lastTick);
         } else if (browser.page!=mp::Browser::Editor && fabsf(x)<342 && y>=-199 && y<-199+browser.Rows*42) {
             unsigned line=browser.selected/browser.Rows*browser.Rows+unsigned((y+199)/42);
@@ -5117,11 +5251,11 @@ int mp_pointer(float x,float y,float width,float height,int clicks) {
         return 1;
     }
     if (!mp_modal() || width<=0 || height<=0) return 0;
-    float scale=fminf(height/720.f,width/960.f);
+    float scale=boot ? height/540.f : fminf(height/720.f,width/960.f);
     x/=scale; y/=scale; width/=scale; height/=scale;
     if (streamPrompt()) {
         x-=width*.5f; y-=height*.5f;
-        if (clicks && fabsf(x)<340 && y>35 && y<92) game().answerAudio(x<0);
+        if (clicks && fabsf(x)>=10 && fabsf(x)<340 && y>=35 && y<92) game().answerAudio(x<0);
         return 1;
     }
     if (mp_object_editor()) { editorPointer(x,y,width,height,clicks); return 1; }
@@ -5235,7 +5369,14 @@ static void drawInterface(float width,float height) {
     glDisable(GL_TEXTURE_2D);
     box(x,y,w,h,0x0d1721);
     box(x,y,w,3,0x63e8b4);
-    uiLine(d.title,x+18,y+7,size,w-36,0x77efc4);
+    auto caption=[&](const char* text,float left,float baseline,float available,unsigned colour,bool center=false) {
+        const char* end=text+strlen(text);
+        float span=dialogWidth(text,end,layout.size);
+        float scale=fmaxf(.75f,fminf(1,available/fmaxf(1,span)));
+        if (center) left+=(available-fminf(available,span*scale))*.5f;
+        dialogText(text,end,left,baseline,layout.size*scale,available,colour);
+    };
+    caption(d.title,x+18,y+7,w-36,0x77efc4);
     if (header) layout.tableRow(d.body,top,0xf2cc81);
     if (total>rows) {
         glDisable(GL_TEXTURE_2D);
@@ -5267,11 +5408,10 @@ static void drawInterface(float width,float height) {
     }
     if (!d.no[0] || !d.yes[0]) {
         const char* label=d.yes[0] ? d.yes : d.no;
-        float span=fminf(w-36,dialogWidth(label,label+strlen(label),size));
-        uiLine(label,x+(w-span)*.5f,y+h-step,size,w-36,d.yes[0] ? 0x77efc4 : 0xd8dfe8);
+        caption(label,x+18,y+h-step,w-36,d.yes[0] ? 0x77efc4 : 0xd8dfe8,true);
     } else {
-        uiLine(d.yes,x+18,y+h-step,size,w*.45f,0x77efc4);
-        uiLine(d.no,x+w*.55f,y+h-step,size,w*.42f,0xd8dfe8);
+        caption(d.yes,x+18,y+h-step,w*.5f-36,0x77efc4,true);
+        caption(d.no,x+w*.5f+18,y+h-step,w*.5f-36,0xd8dfe8,true);
     }
 }
 static void connectionScreen(float width,float height) {
@@ -5283,7 +5423,7 @@ static void connectionScreen(float width,float height) {
         pc_menu_text(text,22,y,size,color);
         y+=size*1.9f;
     };
-    line("SA-MP client started.",0xbddcff);
+    line("Multiplayer started. Only open.mp servers are supported.",0xbddcff);
     if (pendingJoin) {
         line("Loading San Andreas...");
         return;
@@ -5300,6 +5440,7 @@ static void connectionScreen(float width,float height) {
     }
     snprintf(text,sizeof text,"Connecting to %.65s:%s...",config.ip,config.port);
     line(text);
+    if (g.ompEncrypted()) line("open.mp packet encryption active (receive only).",0x9af29a);
     if (g.phase>=Phase::Joining) line("Connected. Joining the game...");
     if (g.phase>=Phase::LoadingClass) {
         snprintf(text,sizeof text,"Connected as %s (ID: %u).",config.nick,g.id);
@@ -5342,7 +5483,7 @@ void Scoreboard::draw(float width,float height) const {
     box(x,y,840,508,0x101922);
     box(x,y,840,5,0x63dfba);
     char text[96];
-    snprintf(text,sizeof text,"SA:MP    %.62s:%s",config.ip,config.port);
+    snprintf(text,sizeof text,"open.mp    %.62s:%s",config.ip,config.port);
     pc_menu_text(text,x+22,y+18,22,0xf0f4fa);
     snprintf(text,sizeof text,"%d PLAYERS",count);
     pc_menu_text(text,x+640,y+20,18,0x6defbe);
@@ -5398,7 +5539,7 @@ void DirectoryPanel::draw(float width,float height) {
         pc_menu_text(buf,x,y,font,color);
     };
     char text[128];
-    pc_menu_text("SA:MP   SERVER BROWSER",19,12,20,0xffca72);
+    pc_menu_text("SERVER BROWSER   OPEN.MP ONLY",19,12,20,0xffca72);
     snprintf(text,sizeof text,"%u / %u SERVERS",visibleCount,size);
     pc_menu_text(text,622,15,15,0xbad1df);
     const char* tabs[]={"INTERNET","LAN","FAVORITES","HISTORY","DIRECT CONNECT"};
@@ -5459,6 +5600,43 @@ void DirectoryPanel::draw(float width,float height) {
     glPopMatrix();
 }
 
+static void drawDeaths(float width,float height) {
+    // CDeathWindow::Draw uses five fixed rows, with the newest at the bottom.
+    const pc_mp_ui::DeathLayout a(width,height,16+chatUI.font);
+    float y=height*.30f;
+    for (const auto& line:game().deaths) {
+        if (*line.victim) {
+            auto text=[&](const char* s,float x,float size,unsigned rgb) {
+                pc_menu_text(s,x+1,y+2,size,0);
+                pc_menu_text(s,x,y,size,rgb);
+            };
+            char left[28],right[28],fallback[16];
+            const float span=a.fit(left,*line.killer ? line.killer : line.victim);
+            text(left,a.center-a.causeWidth*.5f-6-span,a.size,*line.killer ? line.killerRGB : line.victimRGB);
+            if (*line.killer) {
+                a.fit(right,line.victim);
+                text(right,a.center+a.causeWidth*.5f+6,a.size,line.victimRGB);
+            }
+            const char* cause=nullptr;
+            switch (line.weapon) {
+            case 49: cause="Vehicle"; break;
+            case 51: cause="Explosion"; break;
+            case 53: cause="Drowning"; break;
+            case 54: cause="Fall"; break;
+            case 255: cause="Death"; break;
+            default:
+                cause=pc_weapons::weaponLabel(line.weapon);
+                if (!cause) {
+                    snprintf(fallback,sizeof fallback,"Weapon %u",unsigned(line.weapon));
+                    cause=fallback;
+                }
+            }
+            const float w=pc_text_width(cause,a.size);
+            text(cause,a.center-fminf(w,a.causeWidth)*.5f,a.size*fminf(1,a.causeWidth/fmaxf(1,w)),0xffca72);
+        }
+        y+=a.step;
+    }
+}
 void mp_draw(float width, float height) {
     if (mp_connecting()) {
         connectionScreen(width,height);
@@ -5479,11 +5657,7 @@ void mp_draw(float width, float height) {
         if (mp_object_editor()) drawEditor(width,height,focal);
         if (fixed) mp_restore_view(activeView,&saved);
         drawChat(width,height);
-        if (!mp_modal()) for (int i=0;i<5;i++) {
-            const auto& line=game().deaths[i];
-            if (*line.text && previousTick-line.time<8000)
-                pc_menu_text(line.text,width*.59f,height*.32f+18*i,13,0xffffff);
-        }
+        if (!mp_modal()) drawDeaths(width,height);
         if (!mp_dead() && game().choosingClass() && !mp_spectating() && !mp_modal())
             pc_menu_text("Change class after death",30,54,14,0xffca72);
         if (mp_dead() && !mp_spectating() && !mp_modal())
@@ -5511,8 +5685,8 @@ void mp_draw(float width, float height) {
     box(0,0,720,5,0x6defbe);
     const auto& b=browser;
     const bool fav=b.page==mp::Browser::Favorites;
-    char line[112];
-    pc_menu_text(b.page==mp::Browser::Editor ? "SA:MP   SERVER BROWSER" :
+    char line[160];
+    pc_menu_text(b.page==mp::Browser::Editor ? "SERVER BROWSER   OPEN.MP ONLY" :
                  fav ? "FAVORITES" : "SERVER PLAYERS",24,15,21,0xffca72);
     if (b.page!=mp::Browser::Editor) {
         unsigned count=fav ? b.rows() : client().count;
@@ -5556,7 +5730,7 @@ void mp_draw(float width, float height) {
     bool remembered=index>=0 && *b.favorites[index].password;
     const char* labels[]={"SERVER ADDRESS","PORT","NICKNAME",client().active() ? "STOP REFRESH" : "CHECK SERVER",
                           "JOIN GAME","PASSWORD","REMEMBER PASSWORD",index>=0 ? "REMOVE FAVORITE" : "ADD FAVORITE",
-                          "FAVORITES","PLAYER LIST","0.3.DL DOWNLOADS","TEXT ENCODING"};
+                          "FAVORITES","PLAYER LIST","0.3.DL DOWNLOADS","TEXT ENCODING","OMP ENCRYPTION"};
     char masked[33]{},total[20];
     snprintf(total,sizeof total,"%u / %d",b.count,b.Capacity);
     memset(masked,'x',strlen(b.password));
@@ -5565,26 +5739,33 @@ void mp_draw(float width, float height) {
     unsigned skip=editing && !row && cursor>19 ? cursor-19 : 0;
     char address[23];
     snprintf(address,sizeof address,"%.22s",config.ip+skip);
-    const char* values[]={address,config.port,config.nick,"","",masked,remembered ? "ON" : "OFF","",total,"",config.publicDL ? "PUBLIC HTTP(S)" : config.dl ? "ON / SAME HOST" : "OFF",encodings[b.codepage-1250]};
+    const char* values[]={address,config.port,config.nick,"","",masked,remembered ? "ON" : "OFF","",total,"",config.publicDL ? "PUBLIC HTTP(S)" : config.dl ? "ON / SAME HOST" : "OFF",encodings[b.codepage-1250],config.ompEncryption ? "REQUIRED" : "OFF"};
     for (unsigned i=0;i<MenuCount;i++) {
-        int y=54+27*i;
+        int y=54+EditorStep*i;
         if (row==i) {
             glDisable(GL_TEXTURE_2D);
-            box(16,y-5,688,26,0x263d50);
-            box(16,y-5,5,26,0x6defbe);
+            box(16,y-5,688,EditorStep-1,0x263d50);
+            box(16,y-5,5,EditorStep-1,0x6defbe);
         }
         pc_menu_text(labels[i],32,y,16,row==i ? 0x6defbe : 0xd1dfef);
         pc_menu_text(values[i],320,y,16,0xffffff);
         if (editing && row==i) {
             glDisable(GL_TEXTURE_2D);
-            box(320+pc_text_width(values[i],16,cursor-skip),y+22,11,2,0xffca72);
+            box(320+pc_text_width(values[i],16,cursor-skip),y+17,11,2,0xffca72);
         }
     }
     pc_menu_text(b.checkingLocal ? "CHECKING LOCALHOST" : status(),24,388,15,0xffca72);
     if (client().status()==mp::State::Online) {
         const auto& info=client().info();
-        snprintf(line,sizeof line,"%u/%u   %u ms   %s   %s   %s   %s",info.players,info.capacity,info.replyMs,
-                 info.password ? "LOCKED" : "",client().serverVersion(),info.mode,info.language);
+        const auto allowed=client().allowedClients();
+        const auto artwork=client().serverArtwork();
+        snprintf(line,sizeof line,"%u/%u   %u ms   %s%s%s%s   %s   %s",info.players,info.capacity,info.replyMs,
+                 info.password ? "LOCKED   " : "",
+                 allowed==mp::AllowedClients::Both ? "0.3.7 + DL   " :
+                 allowed==mp::AllowedClients::DL ? "0.3.DL   " :
+                 allowed==mp::AllowedClients::Classic ? "0.3.7   " : "",
+                 artwork==mp::Artwork::On ? "ART ON   " : artwork==mp::Artwork::Off ? "ART OFF   " : "",
+                 client().serverVersion(),info.mode,info.language);
         for (size_t n=strlen(line);n && pc_text_width(line,13)>590;) line[--n]=0;
         pc_menu_text(info.name,320,388,14,0xffffff);
         pc_menu_text(line,24,416,13,0x9fbed8);
@@ -5600,7 +5781,18 @@ void mp_draw(float width, float height) {
 #endif
     pc_menu_text(help,24,449,14,0xbecfde);
     const char* note="ONLY JOIN GAME SENDS YOUR NICKNAME";
+    if (row==JoinGame && !b.checkingLocal && client().status()==mp::State::Online) {
+        const auto allowed=client().allowedClients();
+        if (!config.dl && allowed==mp::AllowedClients::DL)
+            note=client().serverArtwork()==mp::Artwork::Off ? "SERVER LISTS 0.3.DL / ARTWORK OFF / 0.3.7 MAY WORK" :
+                 "SERVER LISTS ONLY 0.3.DL / CHECK 0.3.DL DOWNLOADS";
+        else if (config.dl && allowed==mp::AllowedClients::Classic)
+            note="SERVER LISTS ONLY 0.3.7 / TURN OFF 0.3.DL DOWNLOADS";
+        else if (!config.dl && allowed==mp::AllowedClients::Both && client().serverArtwork()==mp::Artwork::On)
+            note="0.3.7 ACCEPTED / ENABLE 0.3.DL FOR CUSTOM MODELS";
+    }
     if (row==DownloadMode) note="CUSTOM SKINS AND OBJECTS / HTTP(S) / UP TO 128 MIB";
+    if (row==OmpEncryption) note="SERVER TO CLIENT ONLY / DOES NOT PROTECT PASSWORDS";
     if (row==Codepage) note="MATCH THE SERVER LANGUAGE FOR CHAT AND DIALOGS";
     if (!row) note="ENTER AN IPV4 ADDRESS OR HOSTNAME WITH OPTIONAL PORT";
     if (row==Remember) note=*b.password ? "SAVES IN PLAIN TEXT FOR THIS FAVORITE ONLY" : "ENTER A PASSWORD FIRST";

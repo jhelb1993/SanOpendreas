@@ -34,6 +34,7 @@ $(OUT)/shared/%.o: %.cpp platform/pc/sources.mk platform/vita/Makefile
 	@mkdir -p $(dir $@)
 	$(CXX) $(FLAGS) -std=gnu++17 $(SHARED_FLAGS) -c $< -o $@
 
+$(OUT)/main.o: FLAGS += -Isrc -Iplatform/pc
 $(OUT)/%.o: platform/vita/%.cpp platform/vita/Makefile | $(OUT)
 	$(CXX) $(FLAGS) -ffunction-sections -fdata-sections -MMD -MP -c $< -o $@
 

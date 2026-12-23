@@ -9,10 +9,12 @@ import tempfile
 import time
 
 
-def run(server, root, world=False, platform=False, gait=None, avatars=False, interface=False, watch=False, physics=False, interiors=False, targets=False, death=False, pickups=False, wreck=False):
+def run(server, root, world=False, platform=False, gait=None, avatars=False, interface=False, watch=False, physics=False, interiors=False, targets=False, death=False, pickups=False, wreck=False, actors=False):
     host = '127.0.0.1'
-    render = wreck or pickups or death or targets or interiors or physics or watch or interface or world or platform or avatars or gait is not None
-    if pickups:
+    render = actors or wreck or pickups or death or targets or interiors or physics or watch or interface or world or platform or avatars or gait is not None
+    if actors:
+        port, fixture = 17777, 'mp_actors.pwn'
+    elif pickups:
         port, fixture = 17777, 'mp_pickups.pwn'
     elif death:
         port, fixture = 17777, 'mp_death.pwn'
@@ -37,7 +39,7 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
         (root / directory).mkdir()
     (root / 'models/artconfig.txt').touch()
     (root / 'config.json').write_text(json.dumps({
-        'announce': False, 'network': {'bind': host, 'port': port, 'allow_037_clients': render},
+        'max_bots': 4 if actors else 0, 'announce': False, 'network': {'bind': host, 'port': port, 'allow_037_clients': render},
         'artwork': {'enable': not render, 'port': port, 'web_server_bind': host},
         'pawn': {'main_scripts': ['streaming 1'], 'side_scripts': []},
         'rcon': {'enable': False},
@@ -69,7 +71,12 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
                     data.mkdir(exist_ok=True)
                     (data / 'multiplayer.cfg').write_text(f'{host} {port} LocalDrive\n')
                     env['PC_TEST_FRONTEND'] = '1'
-                if targets:
+                if actors:
+                    subprocess.run(client, env=dict(env, PC_TEST_MP_ACTORS='1'), check=True, timeout=90)
+                    hits = [line for line in log.read_text(errors='replace').splitlines() if 'Actor hit ' in line]
+                    if len(hits) != 1 or 'weapon 16 part 3 damage 25.' not in hits[0]:
+                        raise RuntimeError(f'unexpected actor damage callbacks {hits}')
+                elif targets:
                     with subprocess.Popen(client, env=dict(env, PC_TEST_MP_VISIBILITY='1')) as local:
                         try:
                             for _ in range(400):
@@ -111,8 +118,19 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
                     assert trace.count('REQUEST 0') == 6
                 elif interiors:
                     subprocess.run(client, env=dict(env, PC_TEST_MP_INTERIORS='1'), check=True, timeout=90)
+                    changes = [line.split('AREA ')[1].strip() for line in log.read_text(errors='replace').splitlines() if 'AREA ' in line]
+                    if changes[:4] != ['0 3', '3 10', '10 6', '6 0']:
+                        raise RuntimeError(f'Unexpected interior reports: {changes}')
                 elif physics:
-                    subprocess.run(client, env=dict(env, PC_TEST_MP_PHYSICS='1'), check=True, timeout=90)
+                    observer = Path('build/multiplayer-test').resolve()
+                    with subprocess.Popen([observer, '--physics-peer', str(port)], cwd=root) as peer:
+                        try:
+                            subprocess.run(client, env=dict(env, PC_TEST_MP_PHYSICS='1'), check=True, timeout=90)
+                            if peer.wait(timeout=10):
+                                raise RuntimeError('remote vehicle correction check failed')
+                        finally:
+                            if peer.poll() is None:
+                                peer.kill()
                 elif watch:
                     observer = Path('build/multiplayer-test').resolve()
                     with subprocess.Popen([observer, '--spectated', str(port)], cwd=root) as peer:
@@ -181,6 +199,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('server', type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--actors', action='store_true', help='test server actors and a moving open.mp NPC')
     mode.add_argument('--wreck', action='store_true', help='observe, repair and report a destroyed vehicle')
     mode.add_argument('--pickups', action='store_true', help='test all race gates, map icons and pickup contacts')
     mode.add_argument('--death', action='store_true', help='test death, class selection and respawns')
@@ -195,4 +214,4 @@ if __name__ == '__main__':
     mode.add_argument('--gait', choices=['swat', 'player'], help='compare two clients using skin or player gaits')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sanopendreas-streaming-') as folder:
-        run(args.server.resolve(), Path(folder), args.world, args.platform, args.gait, args.avatars, args.interface, args.watch, args.physics, args.interiors, args.targets, args.death, args.pickups, args.wreck)
+        run(args.server.resolve(), Path(folder), args.world, args.platform, args.gait, args.avatars, args.interface, args.watch, args.physics, args.interiors, args.targets, args.death, args.pickups, args.wreck, args.actors)

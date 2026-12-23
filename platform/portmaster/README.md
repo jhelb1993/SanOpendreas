@@ -2,7 +2,8 @@
 
 Experimental local build for 64-bit ARM Linux handhelds with two analog sticks,
 SDL2, OpenGL ES 2 and a recent glibc. Device compatibility is unverified.
-The shared SDL client includes the SCM interpreter and experimental SA:MP.
+The shared SDL client includes the SCM interpreter and experimental multiplayer.
+**Only open.mp servers are supported.** Classic SA:MP servers are unsupported.
 Thanks to the PortMaster and GL4ES developers for the handheld runtime and GL support.
 
 ## Installation

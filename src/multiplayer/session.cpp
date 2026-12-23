@@ -1,4 +1,5 @@
 #include "stream_url.h"
+#include <new>
 #include "session.h"
 #include "endpoint.h"
 #include <ctime>
@@ -111,11 +112,14 @@ constexpr unsigned Version = 4057;
 } // namespace
 #include "download.inc"
 void Session::fail(const char *why,bool transient) {
+    inbox.reset();
     downloads.reset();
     retryable=transient && (retries || restarting || phase==Phase::Playing ||
                             phase==Phase::ClassDenied || phase==Phase::Selecting || phase==Phase::Spawning);
     if (live() && phase!=Phase::Retry)
         io.close();
+    omp={};
+    memset(joinPassword,0,sizeof joinPassword);
     phase = Phase::Failed;
     memset(queued,0,sizeof queued);
     clearOutbound();
@@ -188,6 +192,7 @@ void Session::resetGame() {
     gearChanged=resetGear=respawned=trigger=sight=false; repeatWeapon=0;
     spectating=false;
     died=aimSent=gearSent=0;
+    gearRepeat=0;
     wasted=forceClass=spawnApproved=releasePending=false;
     spawnInfo=spawn={};
     footPoseValid=footDuck=false;
@@ -197,6 +202,8 @@ void Session::resetGame() {
     team=spawnTeam=255;
     vehicleFriendlyFire=false;
     money=drunk=statsTime=0;
+    steering={};
+    cameraDrunk=-1;
     targetPlayer=targetActor=65535;
 }
 void Session::leave() {
@@ -214,9 +221,10 @@ void Session::leave() {
     traffic={};
     retries=clockOffset=unknownRpcs=unknownPackets=0;
     memset(seenUnknown,0,sizeof seenUnknown);
-    for (auto& f:fragments) f.parts=0;
-    for (auto& item:waiting) item.size=0;
-    backlogSize=0;
+    inbox.reset();
+    drainingOrdered=false;
+    artworkAckDebt=0;
+    artworkAckTime=0;
     memset(ordered,0,sizeof ordered);
     memset(sequenced,0,sizeof sequenced);
     clearOutbound();
@@ -225,6 +233,7 @@ void Session::leave() {
     for (auto& score:scores) score={};
     lines=0;
     memset(joinPassword,0,sizeof joinPassword);
+    omp={};
     phase = Phase::Idle;
 }
 void Session::join(const Config &cfg, uint32_t t,const char* password) {
@@ -446,6 +455,8 @@ void Session::spawnPlayer() {
     wasted=forceClass=releasePending=false;
     spawnApproved=true;
     drunk=0;
+    steering={};
+    cameraDrunk=-1;
     watch={};
     controllable=true;
     sync = now;
@@ -464,6 +475,7 @@ void Session::spawnPlayer() {
     knifeDeath=false;
     gear=classGear;
     sentGear={};
+    gearRepeat=0;
     gearChanged=respawned=true;
     trigger=sight=false; repeatWeapon=0;
     rpc(52);
@@ -706,15 +718,15 @@ Vehicle* Session::activateVehicle(unsigned number) {
 }
 // Match resolvePose's 32-object limit. A cycle or missing link cannot
 // render, so it must not permanently reserve slots in a saturated pool.
-static Scene::Object* activeRoot(Scene& scene,Scene::Object& child,bool* pinned=nullptr) {
+Scene::Object* Scene::activeRoot(Object& child,bool* pinned) {
     auto* root=&child;
     int first=-1;
     for (int depth=1;root->target==Scene::Object::Parent;++depth) {
-        if (depth>=32) return nullptr;
-        int slot=scene.findSlot(root->parent);
+        if (depth>=MaxChain) return nullptr;
+        int slot=findSlot(root->parent);
         if (slot<0) return nullptr;
         if (depth==1) first=slot;
-        root=&scene.objects[slot];
+        root=&objects[slot];
     }
     // Each active link is visited separately, so mark just its direct parent.
     if (pinned && first>=0) pinned[first]=true;
@@ -723,10 +735,10 @@ static Scene::Object* activeRoot(Scene& scene,Scene::Object& child,bool* pinned=
 // Camera and editor RPCs can target objects outside the active draw budget.
 // Bring in the requested parent chain before looking up a renderer slot.
 int Session::activateObject(int number) {
-    int chain[32],depth=0;
+    int chain[Scene::MaxChain],depth=0;
     int target=number;
     while (true) {
-        if (depth==32) return -1;
+        if (depth==Scene::MaxChain) return -1;
         for (int k=0;k<depth;++k) if (chain[k]==target) return -1;
         chain[depth++]=target;
         int i=scene.findSlot(target);
@@ -738,7 +750,7 @@ int Session::activateObject(int number) {
     if (!scene.waiting.count) return scene.findSlot(number);
     bool pinned[Scene::Capacity]{};
     for (auto& o:scene.objects) if (o.id>=0 && o.target==Scene::Object::Parent)
-        activeRoot(scene,o,pinned);
+        scene.activeRoot(o,pinned);
     for (int k=0;k<depth;++k) {
         int i=scene.findSlot(chain[k]);
         if (i>=0) pinned[i]=true;
@@ -818,7 +830,7 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
     Scene::Object* anchors[3]{};
     if (waitingPeers.count || waitingCars.count) {
         auto rootFor=[&](int slot) -> Scene::Object* {
-            return slot>=0 && slot<Scene::Capacity ? activeRoot(scene,scene.objects[slot]) : nullptr;
+            return slot>=0 && slot<Scene::Capacity ? scene.activeRoot(scene.objects[slot]) : nullptr;
         };
         if (preview.object>=0) anchors[0]=rootFor(scene.findSlot(preview.object));
         if (editor.mode && editor.mode!=27) anchors[1]=rootFor(editor.slot);
@@ -851,11 +863,11 @@ void Session::prioritize(const Spawn& eye,const Surf& support) {
     if (!scene.waiting.count) return;
     bool parent[Scene::Capacity]{};
     for (auto& o:scene.objects) if (o.id>=0 && o.target==Scene::Object::Parent)
-        activeRoot(scene,o,parent);
+        scene.activeRoot(o,parent);
     choose(scene.objects,scene.waiting,batch,[&](Scene::Object& o,int slot) {
         if (o.id<0 || o.id==preview.object || unsigned(o.id)==support.object) return -1.f;
         if (slot>=0 && (parent[slot] || (editor.mode && editor.slot==slot))) return -1.f;
-        auto* root=activeRoot(scene,o);
+        auto* root=scene.activeRoot(o);
         if (!root) return 1e30f;
         if (root->target==Scene::Object::Player) {
             if (unsigned(root->parent)==id) return -1.f;
@@ -881,6 +893,21 @@ Remote* Session::findRemote(unsigned player) {
     unsigned slot=peerSlot[player];
     return slot && slot<=MaxRemote && peers[slot-1].id==int(player) ? &peers[slot-1] : nullptr;
 }
+// A foot or passenger snapshot can be the only indication of an exit.
+// Keep the last predicted pose and fence off earlier loose-body updates
+// without extending the prediction window or detaching the trailer.
+static void releaseDriver(Vehicle* car,const Remote& rider,uint16_t serial,uint32_t now) {
+    if (!car || rider.seat || car->driverId!=unsigned(rider.id)) return;
+    if (!car->staleMotion(serial,now)) car->stampMotion(serial,now);
+    car->pos=car->predicted(now);
+    car->driverId=65535;
+    car->turnRate=car->acceleration=0;
+    for (auto& axis:car->angular) axis=0;
+    for (auto& axis:car->velocity) axis=0;
+    car->steering=0;
+    car->remoteBrake=car->remoteHandbrake=car->remoteBoost=false;
+}
+
 // Server FootSync uses conditional axes, a normalized quaternion and
 // compressed velocity. Never apply a partial snapshot to an actor.
 void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
@@ -984,6 +1011,7 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
         ? atan2f(-side,-longitudinal) : 0.f;
     r->health=(ha>>4)==15 ? 100 : (ha>>4)*7;
     r->armour=(ha&15)==15 ? 100 : (ha&15)*7;
+    if (r->car) releaseDriver(incomingCar(r->car),*r,serial,now);
     r->car=r->seat=0;
     r->cuffed=false;
     bool attack=(keys&4)!=0;
@@ -1043,8 +1071,10 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
         auto& a=r->action;
         a={}; a.special=special;
         const char* name=animationName(animation);
-        if (!strcmp(name,"BAR:DNK_STNDM_LOOP") || !strcmp(name,"BAR:DNK_STNDF_LOOP") ||
-            !strcmp(name,"GANGS:SMKCIG_PRTL")) {
+        // An item switch can carry the previous tick's gesture in 207.
+        const bool smoke=special==21;
+        if (smoke ? !strcmp(name,"GANGS:SMKCIG_PRTL") :
+            (!strcmp(name,"BAR:DNK_STNDM_LOOP") || !strcmp(name,"BAR:DNK_STNDF_LOOP"))) {
             strcpy(a.name,name);
             a.index=animation;
             a.start=now;
@@ -1058,20 +1088,25 @@ void Session::footSync(const uint8_t* p,unsigned n,uint16_t serial) {
     r->serial=serial;
     r->synced=true;
 }
-// A dimension change can happen without a position RPC. Keep the
-// authoritative streams, but never sweep contacts or replay shots across it.
-void Session::resetSpatialState() {
-    streamTick=streamSupport=0;
-    scene.dirty=true;
+// Drop only unsent contacts. Server-owned pickups and their notification
+// cooldowns survive a move, but a previous life cannot claim a reward.
+void Session::resetPickupContacts() {
     contact={};
-    footPoseValid=false;
-    blastCount=0;
-    for (auto& shot:shots) shot={};
     for (int i=0;i<pickups.size();++i) {
         auto& p=pickups[i];
         p.inside=p.pending=false;
         p.fresh=true;
     }
+}
+// A dimension change can happen without a position RPC. Keep the
+// authoritative streams, but never sweep contacts or replay shots across it.
+void Session::resetSpatialState() {
+    streamTick=streamSupport=0;
+    scene.dirty=true;
+    resetPickupContacts();
+    footPoseValid=false;
+    blastCount=0;
+    for (auto& shot:shots) shot={};
     for (auto& peer:peers) if (peer.id>=0) {
         peer.from=peer.to;
         for (auto& axis:peer.travel) axis=0;
@@ -1191,6 +1226,7 @@ void Scene::reset() {
     freeMaterial=highWater=materialCount=materialFailures=0;
     for (int i=0;i<materials.size();++i) materials[i]={};
     zones.reset();
+    removals.release();
     count=0;
     memset(heads,0,sizeof heads);
     dirty=true;
@@ -1375,16 +1411,43 @@ void Scene::removeAccessories(int player) {
         dirty=true;
     }
 }
-bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Downloads* dl) {
-    if (code==122 && n!=2) return true;
+bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Downloads* dl,ObjectEditor* editor) {
+    if (code==169) {
+        if (!dl || n!=2) return true;
+        const unsigned id=integer(p,2);
+        if (id>=2000) return true;
+        const int index=findSlot(id);
+        auto* obj=index>=0 ? &objects[index] : waiting.find(id);
+        if (obj && !obj->noCamera) {
+            obj->noCamera=true;
+            if (index>=0) dirty=true;
+        }
+        return true;
+    }
+    if ((code==122 || code==47) && n!=2) return true;
+    if (code==75 && n!=28) return true;
     if (n<2) return false;
     int id=integer(p,2);
     if (code==43) {
-        if (n<20 || count>=1024) return true;
+        if (n!=20) return true;
         int model=int32_t(integer(p,4));
         float x=real(p+4),y=real(p+8),z=real(p+12),r=real(p+16);
         if (model< -1 || !inWorld(x,y,z) || !(r>=0 && r<=20000)) return true;
         auto& head=heads[model==-1 ? 256 : model&255];
+        // Removals last for the connection. Replayed map scripts can only
+        // enlarge a sphere at the same centre, never restore part of it.
+        for (unsigned i=head;i;) {
+            auto& old=removals[i-1];
+            if (old.model==model && old.x==x && old.y==y && old.z==z) {
+                if (old.r2<r*r) {
+                    old.r2=r*r;
+                    dirty=true;
+                }
+                return true;
+            }
+            i=old.next;
+        }
+        if (count==unsigned(removals.size()) && !removals.grow()) return true;
         removals[count]={model,x,y,z,r*r,head};
         head=++count;
         dirty=true;
@@ -1404,6 +1467,7 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
     }
     if (code==113) {
         if (n<7 || id>=1000 || integer(p+2,4)>=10) return true;
+        if (n!=((p[6]&128) ? 59u : 7u)) return true;
         id=65536+10*id+integer(p+2,4);
     }
     if (code!=113 && code!=75 && code!=84 && code!=44 && code!=45 && code!=46 && code!=47 && code!=99 && code!=122) return false;
@@ -1432,19 +1496,23 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
     auto bindModel=[&](Object& object) {
         if (!dl || object.model>=0) return;
         object.custom=object.model;
-        object.model=dl->base(object.custom);
-        if (object.model<0) for (unsigned i=0;i<dl->total;i++) {
-            const auto& entry=dl->models[i];
-            if (entry.type==2 && entry.id==object.custom) {
-                object.model=entry.base;
-                break;
-            }
-        }
+        const int i=dl->index(object.custom,true);
+        object.model=i<0 ? -1 : dl->models[i].base;
     };
+    // Only a validated replacement may interrupt an editor. Position and
+    // rotation can be echoes of EDIT_RESPONSE_UPDATE. Keep those previews.
+    const bool editing=editor && (editor->mode==116 || editor->mode==117) &&
+        editor->original.id==id && editor->original.generation==slot->generation;
+    const bool interrupt=editing && (code==44 || code==47 || code==75 || code==99 || code==113);
     Object o=*slot;
+    if (interrupt || (editing && code==122)) {
+        o=editor->original;
+        o.noCamera=slot->noCamera;
+        memcpy(o.material,slot->material,sizeof o.material);
+    }
     // A stop can sit behind a missing ordered packet until after the
     // animation ends. Recover the path for delayed motion edits as well.
-    if (o.speed>0 && (code==45 || code==46 || code==99 || code==122)) {
+    if (o.speed>0 && (code==45 || code==46 || code==75 || code==99 || code==122)) {
         // Ordered delivery can reverse receive ticks. Never sample before
         // the preceding move began, even when replacing it mid-turn.
         if (int32_t(now-o.start)<0) now=o.start;
@@ -1489,6 +1557,7 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
     } else if (code==75) {
         if (!vector(4,o.offset) || !vector(16,o.rotation,true)) return true;
         o.parent=integer(p+2,2);
+        if (o.parent>=1000 && o.parent!=65535) return true;
         o.target=o.parent==65535 ? Object::None : Object::Player;
         o.sync=true;
         o.duration=o.speed=0;
@@ -1521,8 +1590,15 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
         if (!vector(2,code==45 ? o.pos : o.rot,code==46)) return true;
         if (o.duration) o.restart(now);
         if (!o.duration) o.speed=0;
-    } else if (code==122) o.duration=o.speed=0;
-    else {
+    } else if (code==122) {
+        o.duration=o.speed=0;
+        if (editing) {
+            // Stop the underlying path at receipt time. The preview stays
+            // editable, but cancelling cannot resurrect the moving object.
+            editor->original=o;
+            return true;
+        }
+    } else {
         float target[3];
         if (!vector(2,o.pos) || !vector(14,o.to) || !vector(30,target,true)) return true;
         o.speed=real(p+26);
@@ -1549,6 +1625,7 @@ bool Scene::rpc(unsigned code,const uint8_t* p,unsigned n,uint32_t now,const Dow
             for (unsigned i=0;i<entries;++i) store(o,pending[i]);
         } else o={};
     }
+    if (interrupt) *editor={};
     if (deferred) {
         if (o.id<0) waiting.erase(slot);
         else *slot=o;
@@ -1808,12 +1885,15 @@ void Session::actorRpc(unsigned code,const uint8_t* p,unsigned n) {
         if (!a) for (auto& slot:actors) if (slot.id<0) { a=&slot; break; }
         if (a) *a={number,pos,fmaxf(0,hp),p[26]!=0,{},++actorRevision};
     } else if (a) {
-        if (code==172) { retireTarget(3,number); *a={}; }
-        else if (code==175 && n>=6 && std::isfinite(real(p+2))) a->pos.angle=real(p+2);
-        else if (code==176 && n>=14 && inWorld(real(p+2),real(p+6),real(p+10))) {
+        if (code==172 && n==2) { retireTarget(3,number); *a={}; }
+        else if (code==175 && n==6 && std::isfinite(real(p+2))) a->pos.angle=real(p+2);
+        else if (code==176 && n==14 && inWorld(real(p+2),real(p+6),real(p+10))) {
             a->pos.x=real(p+2); a->pos.y=real(p+6); a->pos.z=real(p+10);
-        } else if (code==178 && n>=6 && std::isfinite(real(p+2))) {
-            a->health=fmaxf(0,real(p+2));
+        } else if (code==178 && n==6 && std::isfinite(real(p+2))) {
+            const float next=fmaxf(0,real(p+2));
+            // Never carry a death pose or its hit volumes into a new life.
+            if (!a->health && next>0) a->revision=++actorRevision;
+            a->health=next;
             if (!a->health) a->action={};
         }
     }
@@ -1915,6 +1995,9 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
     if (code==65) {
         if (n==3) if (auto* v=incomingCar(integer(p,2)); v && v->interior!=p[2]) {
             v->interior=p[2];
+            if (v->locomotive()) for (unsigned n=1;n<=3;n++)
+                if (auto* coach=incomingCar(v->id+n); coach && coach->trainHead==v->id)
+                    coach->interior=v->interior;
             streamTick=0;
             scene.dirty=true;
         }
@@ -2056,7 +2139,11 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
             if (!b.ok || !std::isfinite(a.delta)) return true;
             for (unsigned i=1;*animationName(i);i++) if (!strcmp(a.name,animationName(i))) { a.index=i; break; }
         }
-        if (actor) actor->action=a;
+        if (actor) {
+            // CActor::PerformAnimation rejects this library before loading it.
+            if ((code==174 && n!=2) || !actor->health || !strncmp(a.name,"SEX:",4)) return true;
+            actor->action=a;
+        }
         else if (remote) {
             remote->action=a;
             remote->animation=remote->animationFlags=0;
@@ -2211,8 +2298,9 @@ void Session::closeEditor(bool restore) {
     if (!editor.mode) return;
     if (restore && editor.mode!=27 && editor.slot>=0) {
         auto& o=scene.objects[editor.slot];
-        if (o.id==editor.original.id) {
-            // Material RPCs received during editing survive a transform rollback.
+        if (o.id==editor.original.id && o.generation==editor.original.generation) {
+            // Preserve material and camera flags received during a transform edit.
+            editor.original.noCamera=o.noCamera;
             memcpy(editor.original.material,o.material,sizeof o.material);
             o=editor.original;
             o.sample(now);
@@ -2237,7 +2325,7 @@ void Session::changeObject(int direction) {
     auto& e=editor;
     if ((e.mode!=116 && e.mode!=117) || e.slot<0) return;
     auto& o=scene.objects[e.slot];
-    if (o.id!=e.original.id) return closeEditor(false);
+    if (o.id!=e.original.id || o.generation!=e.original.generation) return closeEditor(false);
     bool attached=e.mode==116;
     float* pos=attached || o.target ? o.offset : o.pos;
     float* rot=attached || o.target ? o.rotation : o.rot;
@@ -2254,7 +2342,8 @@ void Session::changeObject(int direction) {
 void Session::finishObject(bool save) {
     auto& e=editor;
     if (!e.mode) return;
-    if (e.mode==27) return closeEditor(false);
+    if (e.mode==27 || e.slot<0 || scene.objects[e.slot].id!=e.original.id ||
+        scene.objects[e.slot].generation!=e.original.generation) return closeEditor(false);
     const auto& o=save ? scene.objects[e.slot] : e.original;
     if (e.mode==116) sendAccessory(save,o.id-65536-10*id,o.custom ? o.custom : o.model,o.bone,o.offset,o.rotation,o.scale);
     else sendEdit(e.local,o.id,save,o.target ? o.offset : o.pos,o.target ? o.rotation : o.rot);
@@ -2285,7 +2374,7 @@ static bool uptimeMs(uint32_t& ms) {
     return true;
 }
 void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
-    if (code==48 || code==179 || code==183 || code==185) {
+    if (code==48 || code==179 || code==180 || code==183 || code==185) {
         if (config.dl && live() && phase>=Phase::Joining) {
             const auto previous=downloads.world;
             if (auto why=downloads.receive(code,p,n,config,now)) fail(why);
@@ -2296,6 +2385,20 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             }
         }
         return;
+    }
+    // 0.3.DL ScrRpc64 consumes a WORD and ScrRpc125 has no side effects.
+    // RakNet has already isolated their payloads.
+    if (code==64 || code==125) return;
+    if (code==92 || code==150) {
+        if (!config.dl || n!=4 || phase!=Phase::Playing || wasted) return;
+        const int value=int32_t(integer(p,4));
+        if (code==92) cameraDrunk=scm::drunkenness(value);
+        else steering.set(value);
+        return;
+    }
+    if (code==151) {
+        if (!config.dl || phase!=Phase::Playing) return;
+        code=97; // ScrDestroyWeaponPickup also uses the one-byte owner ID.
     }
     // Normalize the DL layout while preserving registered custom skin IDs.
     uint8_t stock[64]{};
@@ -2374,16 +2477,6 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         }
         return;
     }
-    // Discard a preview before a server update can reuse the same slot.
-    if (editor.mode && editor.mode!=27 && n>=2) {
-        int object=int(integer(p,2));
-        if (code==113 && n>=7 && integer(p+2,4)<10)
-            object=65536+int(integer(p+2,4))+10*object;
-        // Scripts can echo position/rotation for every UPDATE. Keep the
-        // original cancel transform until the server ends or replaces it.
-        if (object==editor.original.id && (code==44 || code==47 || code==75 ||
-            code==99 || code==113)) closeEditor(true);
-    }
     if (code==17 && n==16) {
         WorldSettings::Bounds b{real(p),real(p+4),real(p+8),real(p+12)};
         if (b.xmin<b.xmax && b.ymin<b.ymax && b.xmin>=-WorldLimit && b.xmax<=WorldLimit &&
@@ -2433,18 +2526,18 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     if (code==55 && n>=5) {
         unsigned killer=integer(p,2),victim=integer(p+2,2);
         if (victim>=1000 || (killer>=1000 && killer!=65535)) return;
-        auto name=[&](unsigned who) { return nickname(who); };
-        for (int i=4;i>0;--i) deaths[i]=deaths[i-1];
-        auto& line=deaths[0];
-        line.time=now;
-        const char* cause=p[4]==53 ? "Drowning" : p[4]==54 ? "Fall" :
-            p[4]==51 ? "Explosion" : p[4]==49 ? "Vehicle" : p[4]==255 ? "Death" : nullptr;
-        char reason[20];
-        if (!cause) {
-            snprintf(reason,sizeof reason,"Weapon %u",unsigned(p[4]));
-            cause=reason;
-        }
-        snprintf(line.text,sizeof line.text,"%s [%s] %s",killer==65535 ? "" : name(killer),cause,name(victim));
+        // CDeathWindow::AddEntry snapshots names and colours before ID reuse.
+        for (int i=0;i<4;i++) deaths[i]=deaths[i+1];
+        auto& line=deaths[4];
+        line={};
+        auto snapshot=[&](unsigned who,char (&name)[25],uint32_t& rgb) {
+            rgb=scores[who].rgb;
+            if (*nickname(who)) snprintf(name,sizeof name,"%.24s",nickname(who));
+            else snprintf(name,sizeof name,"ID %u",who);
+        };
+        if (killer!=65535) snapshot(killer,line.killer,line.killerRGB);
+        snapshot(victim,line.victim,line.victimRGB);
+        line.weapon=p[4];
         return;
     }
     if (code==74) { forceClass=true; return; }
@@ -2535,6 +2628,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     if (code==20) { money=0; return; }
     if (code==35 && n>=4) {
         unsigned level=integer(p,4);
+        cameraDrunk=-1;
         drunk=level>0x7fffffff ? 0 : level>50000 ? 50000 : level;
         return;
     }
@@ -2579,14 +2673,10 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     // dispatch drains the backlog. Use it for both ends of the move so
     // a missing unrelated packet does not extend the object's travel.
     uint32_t motionTime=now;
-    if (backlogSize && (code==45 || code==46 || code==99 || code==122)) {
-        for (const auto& item:waiting) if (item.size && item.packet.serial==serial) {
-            motionTime=item.since;
-            break;
-        }
-    }
-    if (scene.rpc(code,p,n,motionTime,config.dl ? &downloads : nullptr)) {
-        if (n>=2 && (code==47 || (code==44 && priorGeneration!=scene.generation))) {
+    if (drainingOrdered && (code==45 || code==46 || code==75 || code==99 || code==122))
+        motionTime=orderedArrival;
+    if (scene.rpc(code,p,n,motionTime,config.dl ? &downloads : nullptr,&editor)) {
+        if ((code==47 && n==2) || (code==44 && priorGeneration!=scene.generation)) {
             unsigned object=integer(p,2);
             retireTarget(0,object);
             // CObjectPool::Create deletes an existing ID first. Only
@@ -2632,7 +2722,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         if (n<(code==26 ? 5u : 4u)) return;
         auto* r=incomingPeer(integer(p,2));
         const unsigned number=integer(p+2,2);
-        auto* v=vehicle(number);
+        auto* v=incomingCar(number);
         if (!v || !r || r->health<=0) return;
         // Foot packets continue during the approach. Order the two door
         // events independently, even after the animation has ended.
@@ -2667,6 +2757,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 r->synced=true;
             }
             if (r->car==number && newer) {
+                releaseDriver(v,*r,serial,now);
                 r->door={number,r->seat,now,true};
                 r->car=r->seat=0;
                 r->speed=0;
@@ -2675,10 +2766,12 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         }
         return;
     }
-    if (code==161 && n==4 && p[2]<=1 && p[3]<=1) {
+    if (code==161 && n==4) {
         if (auto* v=incomingCar(integer(p,2))) {
-            v->objective=p[2]!=0;
-            v->locked=p[3];
+            // CVehiclePool::AssignSpecialParams only raises the marker.
+            // The full RPC 24 replaces it, including explicit clears.
+            if (p[2]) v->objective=true;
+            v->locked=p[3]!=0;
             v->paramsDirty=true;
         }
         return;
@@ -2722,12 +2815,11 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             if (lastDriven==number) lastDriven=0;
             if (damageVehicle==number) damageVehicle=0;
             if (v) retireTarget(1,number);
-            if (!v) for (auto& candidate:cars) if (!candidate.id) {
-                v=&candidate;
-                carSlot[number]=uint8_t(v-cars+1);
-                break;
+            if (v && v->locomotive()) {
+                removeCoaches(number);
+                v=incomingCar(number); // Removing a coach may promote a deferred engine.
             }
-            if (!v) v=waitingCars.append(number);
+            if (!v) v=reserveVehicle(number);
             if (v) {
                 *v={number,model,pos,int(fminf(65535,fmaxf(0,hp))),now,true,p[22],p[23]};
                 // RPC 164 includes the initial interior before the damage
@@ -2745,6 +2837,20 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 }
                 v->tuningDirty=true;
                 v->spawned=v->damageDirty=v->paramsDirty=true;
+                // open.mp allocates these IDs but omits their stream-in RPCs.
+                if (v->locomotive() && number<=1996) {
+                    const int health=v->hp;
+                    const auto interior=v->interior;
+                    for (unsigned id=number+1;id<=number+3;id++) {
+                        if (incomingCar(id)) continue;
+                        if (auto* coach=reserveVehicle(id)) {
+                            *coach={id,model==538 ? 570u : 569u,pos,health,now,true,p[22],p[23]};
+                            coach->trainHead=number;
+                            coach->interior=interior;
+                            coach->spawned=true;
+                        }
+                    }
+                }
             }
         } else if (v) {
             if (code==165) {
@@ -2757,7 +2863,10 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 })) return;
                 if (!activateVehicle(number)) return;
                 if (gear.selected==46) { gear.selected=0; gearChanged=true; }
-                if (riding!=number || seat!=p[2]) clearSeat();
+                if (riding!=number || seat!=p[2]) {
+                    resetPickupContacts();
+                    clearSeat();
+                }
                 boarding=boardSeat=0;
                 boardingDriver=-1;
                 trigger=sight=manualSeat=exitRequested=false;
@@ -2767,19 +2876,27 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 moved=findZ=false;
                 action={};
                 seat=p[2];
-            } else if (code==159 && n>=14 && inWorld(real(p+2),real(p+6),real(p+10))) {
-                v->pos={real(p+2),real(p+6),real(p+10),v->pos.angle};
-                v->turnRate=v->acceleration=0; v->driverId=65535;
-                for (float& component:v->velocity) component=0;
-                for (float& w:v->angular) w=0;
-                v->loose=false;
-                v->correction=true;
-            } else if (code==160 && n>=6 && std::isfinite(real(p+2))) {
-                v->pos.angle=real(p+2);
-                for (float& w:v->angular) w=0;
-                v->loose=false;
-                v->turnRate=v->acceleration=0; v->driverId=65535;
-                v->correction=true;
+            } else if (code==159 || code==160) {
+                // ScrSetVehiclePosition / ScrSetVehicleZAngle change the transform,
+                // never the seat owner. TrailerSync authenticates against driverId.
+                if (code==159) {
+                    if (n!=14 || !inWorld(real(p+2),real(p+6),real(p+10))) return;
+                    if (riding==number) resetPickupContacts();
+                    v->pos.x=real(p+2); v->pos.y=real(p+6); v->pos.z=real(p+10);
+                    for (auto& component:v->velocity) component=0;
+                    v->correction=true;
+                    v->loose=false;
+                } else {
+                    if (n!=6 || !std::isfinite(real(p+2))) return;
+                    v->pos.angle=real(p+2);
+                    v->headingDirty=true;
+                }
+                v->turnRate=v->acceleration=0;
+                for (auto& w:v->angular) w=0;
+                // Keep the motion watermark even when a teleport ends loose
+                // extrapolation. An older packet must not undo this correction.
+                if (serial>=0 && !v->staleMotion(uint16_t(serial),now))
+                    v->stampMotion(uint16_t(serial),now);
             } else if (code==147 && n>=6 && std::isfinite(real(p+2))) {
                 v->hp=int(fminf(65535,fmaxf(0,real(p+2))));
                 if (v->hp>0) v->deathReported=v->wrecked=false;
@@ -3010,6 +3127,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         if (!r) return;
         *r={};
         r->id=int(who);
+        r->streamRevision=++actorRevision;
         r->team=p[2];
         if (n>=28 && validStyle(p[27])) r->fightingStyle=p[27];
         if (n>=27) {
@@ -3217,6 +3335,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         float x = real(p), y = real(p + 4), z = real(p + 8);
         if (!inWorld(x,y,z))
             return fail("OUTSIDE WORLD");
+        resetPickupContacts();
         spawn.x = x;
         spawn.y = y;
         spawn.z = z;
@@ -3243,45 +3362,6 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             if (lastAttacker>=0 && now-hitTime<1200) die(lastAttacker,lastWeapon);
             else die(65535,255);
         } else if (health>0) lastAttacker=-1;
-    }
-}
-// Reliable RPCs can span multiple datagrams. Insert out-of-order pieces
-// in index order and never dispatch an incomplete message.
-void Session::fragment(Delivery packet,unsigned id,unsigned part,unsigned parts,const uint8_t* data,unsigned size) {
-    if (part>=parts || parts>16 || !size) return;
-    Fragments* f=nullptr;
-    for (auto& item:fragments) {
-        if (item.parts && now-item.started>5000) {
-            if (item.packet.reliability>=8) return fail("SPLIT MESSAGE TIMEOUT",true);
-            item.parts=0;
-        }
-        if (item.parts && item.id==id && item.packet.channel==packet.channel &&
-            item.packet.index==packet.index && item.packet.reliability==packet.reliability) {
-            f=&item;
-            break;
-        }
-        if (!item.parts) f=&item;
-    }
-    if (!f) {
-        if (packet.reliability>=8) fail("SPLIT MESSAGE QUEUE FULL");
-        return;
-    }
-    if (!f->parts) {
-        f->packet=packet;
-        f->id=id; f->parts=parts; f->started=now;
-        f->used=f->received=0;
-        memset(f->length,0,sizeof f->length);
-    }
-    if (f->parts!=parts || f->length[part] || size>sizeof f->data-f->used) return;
-    unsigned offset=0;
-    for (unsigned i=0;i<part;i++) offset+=f->length[i];
-    memmove(f->data+offset+size,f->data+offset,f->used-offset);
-    memcpy(f->data+offset,data,size);
-    f->length[part]=size;
-    f->used+=size;
-    if (++f->received==parts) {
-        f->parts=0;
-        deliver(f->packet,f->data,f->used);
     }
 }
 void Session::unsupported(bool rpc,unsigned code,unsigned bytes) {
@@ -3399,20 +3479,20 @@ void Session::handle(const uint8_t *p, unsigned n,int serial) {
             return;
         Bits b(p + 2, n - 2);
         unsigned count = b.compact(4);
-        if (p[1]==122 && count!=16) return;
+        if ((p[1]==47 || p[1]==122) && count!=16) return;
         if (!b.ok || count > b.size - b.pos)
             return;
         auto& payload=rpcPayload;
         unsigned bytes=count/8;
-        if (bytes+(count%8!=0)>(p[1]==155 ? sizeof payload : 4096u)) return;
+        if (bytes+(count%8!=0)>((p[1]==155 || p[1]==61) ? sizeof payload : 4096u)) return;
         for (unsigned i = 0; i < bytes; i++)
             payload[i] = b.le(1);
         if (count%8) payload[bytes++]=uint8_t(b.bits(count%8)<<(8-count%8));
         // Generated from the receive inventory by tools/multiplayer/check_samp.py.
         static constexpr uint8_t handled[32]={
             0x00,0xf8,0x7f,0x7d,0xff,0xff,0x85,0xbf,
-            0xfe,0xff,0xff,0xef,0xef,0x9f,0x33,0xdf,
-            0xe7,0x0e,0x3f,0xff,0xff,0xfc,0x8d,0x02,
+            0xff,0xff,0xff,0xff,0xef,0x9f,0x33,0xff,
+            0xe7,0x0e,0xff,0xff,0xff,0xfe,0x9d,0x02,
             0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
         };
         if (!(handled[p[1]>>3]&(1u<<(p[1]&7)))) unsupported(true,p[1],bytes);
@@ -3423,6 +3503,52 @@ void Session::handle(const uint8_t *p, unsigned n,int serial) {
         unsupported(false,p[0],n);
     }
 }
+// SAMPRakNet::ReplyToOmpClientAccessRequest and SocketLayer::SendTo.
+// Only server-to-client packets change. Client sends keep the regular
+// RakNet framing, version string and third-party client identity.
+void Session::receiveWire(uint8_t* data,unsigned size) {
+    if (!config.ompEncryption) {
+        datagram(data,size);
+        return;
+    }
+    if (!omp.negotiated) {
+        if (phase!=Phase::Opening) return;
+        if (size==13 && data[0]==94 && integer(data+1,4)==0x006f6d70) {
+            if (!omp.requested) return;
+            if (integer(data+9,4)!=0x000104) return fail("UNSUPPORTED OMP ENCRYPTION VERSION");
+            omp.key=integer(data+5,4);
+            omp.negotiated=true;
+            ++traffic.received;
+            traffic.bytesIn+=size;
+            if (!omp.pending) return;
+            // UDP can deliver the encrypted open reply before the key.
+            omp.pending=false;
+            data=omp.reply;
+            size=sizeof omp.reply;
+        } else if (size==3 && data[0]!=26 && omp.requested) {
+            memcpy(omp.reply,data,size);
+            omp.pending=true;
+            return;
+        } else {
+            if (size<=2 || (size==3 && data[0]==26)) datagram(data,size);
+            return;
+        }
+    }
+    if (size<2 || size>1501) return;
+    uint8_t checksum=0;
+    for (unsigned i=1;i<size;++i) {
+        data[i]^=uint8_t(omp.key>>(8*((i-1)%4)));
+        checksum^=data[i]&0xaa;
+    }
+    if (checksum!=data[0]) return;
+    if (!omp.active) {
+        if (size!=3 || data[2]!=0 || (data[1]!=25 && data[1]!=31)) return;
+        omp.active=true;
+    }
+    ++traffic.bytesIn;
+    datagram(data+1,size-1);
+}
+
 void Session::datagram(const uint8_t *p, unsigned n) {
     if (!live() || phase==Phase::Retry || !n || n > 1500)
         return;
@@ -3430,9 +3556,11 @@ void Session::datagram(const uint8_t *p, unsigned n) {
     traffic.bytesIn+=n;
     if (phase == Phase::Opening) {
         if (p[0] == 26 && n == 3) {
-            cookie = integer(p + 1, 2) ^ 0x6969;
+            omp.requested=config.ompEncryption;
+            cookie = integer(p + 1, 2) ^ (omp.requested ? 0x6d70 : 0x6969);
             openRequest();
         } else if (p[0] == 25 && n <= 2) {
+            if (config.ompEncryption && !omp.active) return fail("OMP ENCRYPTION UNAVAILABLE");
             phase = Phase::Connecting;
             // RakClient::SetPassword includes the terminator for nonempty passwords.
             uint8_t req[1+sizeof joinPassword]={11};
@@ -3479,7 +3607,14 @@ void Session::datagram(const uint8_t *p, unsigned n) {
             return;
         last = now;
         b.pos = (offset + bytes) * 8;
-        if (rel >= 8) {
+        const unsigned slot=num%ReceiveHistory;
+        const bool duplicate=rel>=8 && received[slot] && seen[slot]==num;
+        ReceiveWindow::Message ready;
+        const auto result=duplicate ? ReceiveWindow::Stored :
+            inbox.accept(packet,ordered[packet.channel],now,split,group,part,parts,p+offset,bytes,ready);
+        if (result==ReceiveWindow::Retry) continue;
+        if (rel>=8) {
+            if (config.dl && artworkAckDebt<200) artworkAckDebt+=2;
             uint8_t ack[4]{};
             Bits a(ack, sizeof ack);
             a.bits(1, 1);
@@ -3488,17 +3623,11 @@ void Session::datagram(const uint8_t *p, unsigned n) {
             a.le(2, num);
             if (!wire(ack, a.bytes()))
                 return fail("ACK FAILED",true);
-            unsigned slot = num % 128;
-            if (received[slot] && seen[slot] == num)
-                continue;
-            received[slot] = true;
-            seen[slot] = num;
+            received[slot]=true;
+            seen[slot]=num;
         }
-        if (split) {
-            fragment(packet,group,part,parts,p+offset,bytes);
-            continue;
-        }
-        deliver(packet,p+offset,bytes);
+        if (result==ReceiveWindow::Ready)
+            deliver(ready.packet,ready.data ? ready.data : p+offset,ready.size);
     }
 }
 void Session::dispatch(uint16_t serial,const uint8_t* p,unsigned n) {
@@ -3541,49 +3670,27 @@ void Session::deliver(Delivery packet,const uint8_t* p,unsigned n) {
     if (packet.reliability==7 || packet.reliability==10) {
         auto& next=sequenced[channel];
         if (uint16_t(packet.index-next)>=0x8000) {
-            // Sync packets share a channel. A newer movement snapshot
-            // supersedes movement, but cannot replace a discrete shot.
-            // Keep the channel watermark and let bullet() reject repeats
-            // and shots older than the shooter's last accepted bullet.
-            if (n && *p==206 && uint16_t(next-packet.index)<=16)
-                bullet(p,n,packet.serial);
+            // Movement can overtake aim and fire on the same channel.
+            // Their per-player serial checks keep the newest pose.
+            if (n && (*p==203 || *p==206) && uint16_t(next-packet.index)<=16)
+                dispatch(packet.serial,p,n);
             return;
         }
         next=uint16_t(packet.index+1);
     }
     if (packet.reliability!=9) return dispatch(packet.serial,p,n);
-    // RakNet ordered streams have independent 16-bit indices. Only hold
-    // messages beyond a gap. Unrelated channels continue immediately.
+    // The inbox has already committed all messages beyond the gap.
     auto& next=ordered[channel];
-    if (uint16_t(packet.index-next)>=0x8000) return;
-    if (packet.index!=next) {
-        Waiting* slot=nullptr;
-        for (auto& item:waiting) {
-            if (!item.size) slot=&item;
-            else if (item.packet.channel==channel && item.packet.index==packet.index) return;
-        }
-        if (!slot || n>sizeof backlog-backlogSize) return fail("ORDERED QUEUE FULL");
-        *slot={packet,uint16_t(backlogSize),uint16_t(n),now};
-        memcpy(backlog+backlogSize,p,n);
-        backlogSize+=n;
-        return;
-    }
     ++next;
     dispatch(packet.serial,p,n);
-    while (live() && backlogSize) {
-        Waiting* ready=nullptr;
-        for (auto& item:waiting) if (item.size && item.packet.channel==channel && item.packet.index==next) {
-            ready=&item;
-            break;
-        }
-        if (!ready) break;
+    while (live()) {
+        ReceiveWindow::Message ready;
+        if (!inbox.pop(channel,next,now,ready)) break;
         ++next;
-        dispatch(ready->packet.serial,backlog+ready->offset,ready->size);
-        if (!live()) return;
-        backlogSize-=ready->size;
-        memmove(backlog+ready->offset,backlog+ready->offset+ready->size,backlogSize-ready->offset);
-        for (auto& item:waiting) if (item.offset>ready->offset) item.offset-=ready->size;
-        ready->size=0;
+        orderedArrival=ready.since;
+        drainingOrdered=true;
+        dispatch(ready.packet.serial,ready.data,ready.size);
+        drainingOrdered=false;
     }
 }
 // Ordinary on-foot firearms. Keep health in whole points like the SCM host.
@@ -3615,10 +3722,11 @@ void Session::aim(bool aiming,bool firing,const float* eye,float yaw,float pitch
     // InitGame translates wire lag modes 1/2/0 into internal modes 0/1/2.
     // CLocalPlayer::Process uses the negotiated aim rate for wire mode 0.
     const bool active=aiming || firing || reload || repeatWeapon;
-    if (!active && riding && seat) return;
+    const bool reloadChanged=reload!=((lastAim[30]>>6)==3);
+    if (!active && riding && seat && !reloadChanged) return;
     const unsigned interval=!active ? 1000u :
         (riding || repeatWeapon || !settings.lagComp ? settings.aimMs : 100u);
-    if (!firing && !start && !(reload && (lastAim[30]>>6)!=3) && now-aimSent<interval) return;
+    if (!firing && !start && !reloadChanged && now-aimSent<interval) return;
     if (!firing && repeatWeapon && repeatWeapon!=16) {
         aimSent=now;
         message(releaseAim,sizeof releaseAim*8,false);
@@ -3629,7 +3737,7 @@ void Session::aim(bool aiming,bool firing,const float* eye,float yaw,float pitch
     memcpy(data+2,dir,12);
     memcpy(data+14,eye,12);
     memcpy(data+26,dir+2,4);
-    data[30]=uint8_t((reload ? 3 : clip>=2 ? 2 : clip)<<6);
+    data[30]=uint8_t((reload ? 3 : clip>=2 ? 2 : clip>0 ? 1 : 0)<<6);
     if (!firing && !start && now-aimSent<=500 && !memcmp(data,lastAim,sizeof data)) return;
     memcpy(lastAim,data,sizeof data);
     aimSent=now;
@@ -3667,7 +3775,7 @@ void Vehicle::driverSnapshot(unsigned driver,const Spawn& next,const float* spee
     for (auto& w:angular) w=0;
     // Driver sync has no angular velocity. Infer it only for consecutive
     // moving samples of the same car, avoiding corrections and spins.
-    if (driver==driverId && !loose && !correction && gap>=15 && gap<=200 &&
+    if (driver==driverId && !loose && !correction && !headingDirty && gap>=15 && gap<=200 &&
         fabsf(yaw)<=gap*.25f &&
         dx*dx+dy*dy<=64 && fabsf(next.z-pos.z)<=4) {
         const float current=hypotf(speed[0],speed[1]);
@@ -3685,10 +3793,12 @@ void Vehicle::driverSnapshot(unsigned driver,const Spawn& next,const float* spee
         }
         const float change=(current-previous)*1000.f/elapsed;
         // Reject impacts and reversals. Short gaps amplify arrival jitter.
-        if (elapsed>=30 && current>.1f && change>=-16 && change<=10 &&
-            speed[0]*velocity[0]+speed[1]*velocity[1]>.85f*current*previous)
+        const bool aligned=speed[0]*velocity[0]+speed[1]*velocity[1]>.85f*current*previous;
+        if (elapsed>=30 && current>.1f && change>=-16 && change<=10 && aligned)
             acceleration=change;
-        if (current>1) {
+        // A reversal or a sudden speed change is an impulse, not a
+        // continuing turn. Use the new velocity without inferred spin.
+        if (current>1 && aligned && fabsf(change)<=45.f) {
             turnRate=yaw*1000.f/elapsed;
             angular[0]=(next.pitch-pos.pitch)*1000.f/elapsed;
             angular[1]=remainderf(next.roll-pos.roll,6.2831853f)*1000.f/elapsed;
@@ -3780,7 +3890,21 @@ bool Session::protectedVehicle(unsigned number,unsigned attacker) const {
         if (r.id>=0 && r.team==team && r.car==number && !r.seat && r.health>0) return true;
     return false;
 }
+Vehicle* Session::reserveVehicle(unsigned number) {
+    for (auto& candidate:cars) if (!candidate.id) {
+        carSlot[number]=uint8_t(&candidate-cars+1);
+        return &candidate;
+    }
+    return waitingCars.append(number);
+}
+
+void Session::removeCoaches(unsigned number) {
+    for (unsigned id=number+1;id<=number+3 && id<2000;id++)
+        if (auto* coach=incomingCar(id); coach && coach->trainHead==number) removeVehicle(*coach);
+}
+
 void Session::removeVehicle(Vehicle& item) {
+    const bool engine=item.locomotive();
     auto* v=&item;
     const unsigned number=v->id;
     retireTarget(1,number);
@@ -3805,6 +3929,7 @@ void Session::removeVehicle(Vehicle& item) {
     }
     if (lastDriven==number) lastDriven=0;
     if (damageVehicle==number) damageVehicle=0;
+    if (engine) removeCoaches(number);
 }
 
 // CVehiclePool::Process drops a zero-health vehicle after 15 seconds.
@@ -3822,6 +3947,7 @@ void Session::expireWrecks() {
         return now-v.wreckSince>15000;
     };
     for (unsigned i=waitingCars.count;i>0;--i) {
+        if (i>waitingCars.count) continue;
         auto& v=waitingCars.entries[waitingCars.order[i-1]];
         if (expired(v)) removeVehicle(v);
     }
@@ -3976,6 +4102,7 @@ void Session::reportDamage(const VehicleDamage& damage) {
     rpc(106,bytes,sizeof bytes);
 }
 void Session::resetSync() {
+    resetPickupContacts();
     resetKeys();
     sentKeys={};
     lastMovement[0]=0;
@@ -4073,14 +4200,19 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
         for (int i=0;i<3;i++) put(velocity[i]/50);
         put(float(hp));
         b.le(1,health); b.le(1,armour); b.le(1,packed);
-        if (v->model==537 || v->model==538 || v->model==449) {
+        if (v->railEngine()) {
             float h=pos.angle*.01745329252f;
-            float speed=(velocity[1]*cosf(h)-velocity[0]*sinf(h))/50;
+            float speed=((velocity[1]*cosf(h)-velocity[0]*sinf(h))*cosf(pos.pitch)+velocity[2]*sinf(pos.pitch))/50;
             memcpy(&v->thrustOrTrainSpeed,&speed,4);
         }
         b.le(1,v->siren); b.le(1,v->landingGear); b.le(2,v->trailer); b.le(4,v->thrustOrTrainSpeed);
     }
-    if (b.ok) publishMovement(data,b.bytes(),destroyed || crash || (keys&4));
+    // 200/211 are unreliable. A stationary shuffle otherwise has only one
+    // chance to arrive before the 500 ms heartbeat. Re-sample the current
+    // seat at the next two network intervals, never replay an old packet.
+    const unsigned interval=sendInterval(true);
+    const bool confirmSeat=manualSeat && now-seatChanged<3*interval && now-movementSent>=interval;
+    if (b.ok) publishMovement(data,b.bytes(),destroyed || crash || (keys&4) || confirmSeat);
 }
 // Empty vehicles send right and forward axes. Trailers use WXYZ like drivers.
 void Session::motion(unsigned number,const Spawn& pos,const float* velocity,const float* turn,
@@ -4128,20 +4260,13 @@ void Session::motion(unsigned number,const Spawn& pos,const float* velocity,cons
     if (!trailer) put(float(hp));
     if (b.ok) message(data,b.pos,false);
 }
-// The server sequences all senders on our RakNet connection. Compare
-// motion across changes of driver, tractor and unoccupied sync owner.
-// Expire the comparison after inactivity to avoid ambiguous 16-bit wraps.
-static bool staleMotion(const Vehicle& v,uint16_t serial,uint32_t now) {
-    return ((v.loose && v.receivedMotion) || v.driverId!=65535) && now-v.updated<2000 &&
-           uint16_t(serial-v.serial-1)>=32767;
-}
 void Session::motionSync(const uint8_t* p,unsigned n,uint16_t serial) {
     bool trailer=*p==210;
     if (phase!=Phase::Playing || n!=(trailer ? 57u : 70u)) return;
     unsigned who=integer(p+1,2);
     auto* r=incomingPeer(who);
     auto* v=incomingCar(integer(p+3,2));
-    if (!r || !v || driven(v->id) || staleMotion(*v,serial,now)) return;
+    if (!r || !v || driven(v->id) || v->staleMotion(serial,now)) return;
     if (auto* driver=incomingPeer(v->driverId); driver && driver->car==v->id &&
         !driver->seat && driver->health>0) return;
     unsigned at=5;
@@ -4177,7 +4302,7 @@ void Session::motionSync(const uint8_t* p,unsigned n,uint16_t serial) {
     if (!(hp>=0 && hp<=65535)) return;
     v->pos=pos; v->hp=int(hp); v->updated=now;
     v->turnRate=v->acceleration=0; v->driverId=65535;
-    v->source=who; v->serial=serial; v->receivedMotion=true; v->loose=true;
+    v->source=who; v->stampMotion(serial,now); v->loose=true;
     memcpy(v->velocity,speed,sizeof speed);
     memcpy(v->angular,turn,sizeof turn);
 }
@@ -4265,9 +4390,14 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
         bool siren=b.bits(1)!=0;
         bool gearDown=b.bits(1)!=0;
         uint32_t auxiliary=b.bits(1) ? b.le(4) : 0;
+        if (v->railEngine()) {
+            float rate;
+            memcpy(&rate,&auxiliary,sizeof rate);
+            if (!(fabsf(rate)<=100.f)) return;
+        }
         unsigned trailer=b.bits(1) ? b.le(2) : 0;
         if (!b.ok || !inWorld(pos.x,pos.y,pos.z) || !(speed>=0 && speed<=100) ||
-            staleMotion(*v,serial,now) || !resolveSeat()) return;
+            v->staleMotion(serial,now) || !resolveSeat()) return;
         if (riding!=v->id || seat) {
             v->steering=steering;
             v->landingGear=gearDown;
@@ -4277,7 +4407,15 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
             v->remoteBoost=(keys&12)==12 && !weapon;
             v->siren=siren;
             v->sirenDirty=true;
-            hitch(v->id,trailer);
+            const bool newTow=v->trailer!=trailer || v->driverId!=unsigned(r->id);
+            if (hitch(v->id,trailer) && trailer && newTow) {
+                // A late 210 from an earlier stint by the same driver
+                // must not move a newly reattached trailer.
+                if (auto* tow=incomingCar(trailer)) {
+                    tow->loose=false;
+                    if (!tow->staleMotion(serial,now)) tow->stampMotion(serial,now);
+                }
+            }
             if (v->driverId!=unsigned(r->id)) {
                 // A lost exit must not leave two drivers in the same seat.
                 if (auto* old=incomingPeer(v->driverId); old && old->car==v->id && !old->seat) {
@@ -4285,15 +4423,17 @@ void Session::carSync(const uint8_t* p,unsigned n,uint16_t serial) {
                     old->speed=0;
                     old->aiming=old->attacking=false;
                     old->door={};
+                    old->serial=serial;
+                    old->synced=true;
                 }
-                if (auto* tow=incomingCar(v->trailer)) tow->loose=false;
             }
-            v->serial=serial;
+            v->stampMotion(serial,now);
             if (lastDriven==v->id) lastDriven=0;
             v->driverSnapshot(r->id,pos,velocity,now);
             v->hp=body;
         }
     }
+    if (r->car && (place || r->car!=v->id)) releaseDriver(incomingCar(r->car),*r,serial,now);
     r->from=r->to=pos;
     for (auto& axis:r->travel) axis=0;
     r->action={}; r->animation=r->animationFlags=0;
@@ -4324,7 +4464,8 @@ void Session::die(unsigned killer,int weapon) {
     downAt=2500;
     resetSync();
     drunk=0;
-    contact={};
+    steering={};
+    cameraDrunk=-1;
     moved=turned=trigger=sight=false; repeatWeapon=0;
     action={};
     armour=0;
@@ -4439,7 +4580,13 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
     auto* r=findRemote(integer(p+1,2));
     int weapon=p[42];
     float amount=shotDamage(weapon);
-    if (!r || !amount || (r->shotSeen && uint16_t(serial-r->lastBullet-1)>=32767)) return;
+    if (!r || !amount) return;
+    const uint16_t advance=serial-r->lastBullet;
+    const bool late=r->shotSeen && advance>=0x8000;
+    const uint16_t age=r->lastBullet-serial;
+    if (r->shotSeen && !advance) return;
+    if (late && (age>16 || now-r->shotTime>150 ||
+                 (r->previousBullets & (1u<<(age-1))))) return;
     float x=real(p+6),y=real(p+10),z=real(p+14);
     float tx=real(p+18),ty=real(p+22),tz=real(p+26);
     if (!inWorld(x,y,z) || !inWorld(tx,ty,tz) || hypotf(x-tx,y-ty)>350 || fabsf(tz-z)>350) return;
@@ -4483,22 +4630,30 @@ void Session::bullet(const uint8_t* p,unsigned n,uint16_t serial) {
         } else HitFrame(*centre).local(offset);
         tx=centre->x+delta[0]; ty=centre->y+delta[1]; tz=centre->z+delta[2];
     }
-    r->lastBullet=serial;
-    r->shotSeen=true;
-    r->shotTime=now;
-    r->fired=true;
-    r->shotWeapon=weapon;
-    const bool current=!r->synced || uint16_t(serial-r->serial-1)<32767;
-    if (current) r->weapon=weapon;
-    r->shotCancelled=r->weapon!=weapon || r->health<=0 ||
-        (r->weaponState==3 && r->aimSeen && now-r->aimTime<500 && uint16_t(serial-r->aimSerial-1)>=32767);
-    // A newer AimSync may already have arrived. Still process damage once.
-    if (r->weapon==weapon && (!r->aimSeen || now-r->aimTime>=500 || uint16_t(serial-r->aimSerial-1)<32767)) {
-        r->weaponState=0;
-        const float horizontal=hypotf(tx-x,ty-y);
-        if (horizontal>.00001f) r->aimHeading=atan2f(x-tx,ty-y);
-        r->pitch=atan2f(z-tz,horizontal);
-        r->aimTime=now;
+    // Consume even blocked hits once. A reordered hit can deal damage
+    // without rewinding the weapon, reload, recoil or aim animation.
+    if (late) {
+        r->previousBullets|=1u<<(age-1);
+    } else {
+        r->previousBullets=r->shotSeen && advance<=16
+            ? uint16_t((unsigned(r->previousBullets)<<advance) | (1u<<(advance-1))) : 0;
+        r->lastBullet=serial;
+        r->shotSeen=true;
+        r->shotTime=now;
+        r->fired=true;
+        r->shotWeapon=weapon;
+        const bool current=!r->synced || uint16_t(serial-r->serial-1)<32767;
+        if (current) r->weapon=weapon;
+        r->shotCancelled=r->weapon!=weapon || r->health<=0 ||
+            (r->weaponState==3 && r->aimSeen && now-r->aimTime<500 && uint16_t(serial-r->aimSerial-1)>=32767);
+        // A newer AimSync may already have arrived. Still process damage once.
+        if (r->weapon==weapon && (!r->aimSeen || now-r->aimTime>=500 || uint16_t(serial-r->aimSerial-1)<32767)) {
+            r->weaponState=0;
+            const float horizontal=hypotf(tx-x,ty-y);
+            if (horizontal>.00001f) r->aimHeading=atan2f(x-tx,ty-y);
+            r->pitch=atan2f(z-tz,horizontal);
+            r->aimTime=now;
+        }
     }
     const unsigned targetCar=p[3]==2 ? number : number==id ? riding : peer ? peer->car : 0;
     // Recheck the original ray, never a ray extended to the new position.
@@ -4643,15 +4798,21 @@ void Session::sendGear(bool targetChanged) {
     if (!targetChanged && gear.selected==sentGear.selected && now-gearSent<100) return;
     uint8_t slots[5+4*scm::Inventory::Slots]={204,uint8_t(targetPlayer),uint8_t(targetPlayer>>8),
                                            uint8_t(targetActor),uint8_t(targetActor>>8)};
+    // 204 is unreliable. Repeat a delta once after a quiet interval,
+    // always encoding current values, including slot and target clears.
+    const bool repeat=gearRepeat && now-gearSent>=200;
+    uint16_t changed=0;
     unsigned used=5;
     for (int i=0;i<scm::Inventory::Slots;i++) {
         int t=gear.at(i), ammo=gear.ammo(t);
-        if (sentGear.at(i)==t && sentGear.ammo(t)==ammo) continue;
+        if (sentGear.at(i)!=t || sentGear.ammo(t)!=ammo) changed|=1u<<i;
+        else if (!repeat || !(gearRepeat & (1u<<i))) continue;
         slots[used++]=i; slots[used++]=t;
         slots[used++]=uint8_t(ammo); slots[used++]=uint8_t(ammo>>8);
     }
     sentGear=gear;
-    if (used>5 || targetChanged) {
+    if (used>5 || targetChanged || repeat) {
+        gearRepeat=changed | (repeat ? 0 : gearRepeat & 0x1fff) | (targetChanged ? 0x8000 : 0);
         gearSent=now;
         message(slots,used*8,false);
     }
@@ -4693,14 +4854,24 @@ void Session::update(uint32_t t) {
     for (auto& r:peers)
         if (*r.bubble.text && t-r.bubble.start>=r.bubble.duration) r.bubble.text[0]=0;
     now = t;
-    uint8_t buf[1500];
+    // open.mp counts each acknowledged message, including range members.
+    // Budget two units per ACK and five per millisecond (2500 ACKs/s).
+    // Bank at most 100 ACKs between frames and finish the current datagram.
+    // The server default is 3000/s. Keep gameplay and small lists unpaced.
+    const unsigned elapsed=t-artworkAckTime;
+    artworkAckTime=t;
+    artworkAckDebt-=int(elapsed>100 ? 500 : elapsed*5);
+    if (artworkAckDebt< -200) artworkAckDebt=-200;
+    uint8_t buf[1502]; // one OMP checksum byte plus a truncation guard
     for (int i = 0; i < 32 && live(); i++) {
+        if (config.dl && downloads.total>2000 && artworkAckDebt>0 &&
+            downloads.received+unsigned(downloads.removedFirst)<downloads.total) break;
         int n = io.receive(buf, sizeof buf);
         if (n < 0)
             return fail("NETWORK ERROR",true);
         if (!n)
             break;
-        datagram(buf, n);
+        receiveWire(buf,n);
     }
     // Drain first so objects promoted by destroys, camera or editor RPCs
     // enter the collision grid at the current pose, even on their first frame.
@@ -4722,8 +4893,9 @@ void Session::update(uint32_t t) {
         if (!seat || riding!=passengerShop.car || !driver || driver->seat ||
             driver->car!=riding || world.interior!=passengerShop.area) leavePassengerShop();
     }
-    if (backlogSize) for (auto& item:waiting)
-        if (item.size && now-item.since>8000) return fail("ORDERED MESSAGE TIMEOUT",true);
+    const unsigned timeout=rtt+4*variation;
+    const unsigned delay=timeout<600 ? 600 : timeout>2500 ? 2500 : timeout;
+    if (const char* why=inbox.expire(now,delay)) return fail(why,true);
     if (releasePending) {
         spawnPlayer();
         if (!live()) return;
@@ -4732,7 +4904,8 @@ void Session::update(uint32_t t) {
     preview.lookTrack.sample(preview.target,now);
     // open.mp Pawn Manager defaults to a 12 s GMX delay. Keep the
     // ordinary silence timeout, but allow longer for a live server to reload.
-    const uint32_t setupTimeout=restarting ? 60000 : 10000;
+    // Allow the initial manifest to span multiple receive windows.
+    const uint32_t setupTimeout=restarting ? 60000 : 10000 + (downloads.total>2000 ? downloads.total/2 : 0);
     // A live server can wait for credentials or a menu selection before
     // answering a request. Keep the transport silence deadline independent.
     if ((phase==Phase::LoadingClass || phase==Phase::Spawning) &&
@@ -4741,13 +4914,14 @@ void Session::update(uint32_t t) {
         ((phase!=Phase::Selecting && phase!=Phase::ClassDenied && phase!=Phase::Playing) && now-started>setupTimeout)) {
         return fail("SESSION TIMEOUT",true);
     }
-    if (phase == Phase::Opening && now - sent >= 1000)
+    if (phase == Phase::Opening && now - sent >= 1000) {
+        if (omp.negotiated) return fail("OMP ENCRYPTED REPLY TIMEOUT",true);
+        if (omp.requested && now-started>=3000) return fail("OMP ENCRYPTION UNAVAILABLE");
         openRequest();
+    }
     if (!live()) return;
     // Keep the original 600 ms floor on fast links, allow for jitter
     // on slow ones, and retain the session's ten-second silence limit.
-    const unsigned timeout=rtt+4*variation;
-    const unsigned delay=timeout<600 ? 600 : timeout>2500 ? 2500 : timeout;
     for (auto& item:outstanding) if (item.size) {
         if (now-item.time<delay) continue;
         // A mode restart can span several seconds with a live connection.

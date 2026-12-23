@@ -58,6 +58,7 @@ pc_ped::State::Barrel localBarrel();
 void spinBarrel(pc_ped::State::Barrel& barrel,bool active,float dt);
 float advanceAim(float weight,float seconds,bool aim,bool fired);
 const char* name();
+const char* weaponLabel(int type);
 bool reloading();
 float shotPitch();
 float shotYaw();
