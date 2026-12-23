@@ -1206,7 +1206,11 @@ void specialStep(Car& c,uint32_t held,float turn) {
             const float retain=powf(limit(h[6],0,1),handling::Hz*Step);
             roll=c.roll*retain+target*(1-retain);
         } else pitch=c.pitch+tilt*.18f;
-        if (!c.occupied && c.coast) {
+        // A released upright bike runs on until it slows or tips over.
+        if (c.occupied || !c.coast || speed<4.f || fabsf(c.roll)>.85f) {
+            if (c.stage!=Stage::JumpOut) c.rearJump=false;
+        }
+        if (!c.occupied && c.coast && !c.rearJump) {
             roll=c.roll<0 ? -1.34f : 1.34f;
             c.speed=towards(c.speed,0,Step*6);
             c.lateral=towards(c.lateral,0,Step*6);
@@ -1792,6 +1796,13 @@ bool clearLanding(const Car& c,Landing& out) {
     return true;
 }
 
+bool clearRear(const Car& c,Landing& out) {
+    const auto& m=modelFor(c.type);
+    const float rear=m.wheel[2][1]-.5f*m.ide.wheel_rear-col::PED_RADIUS-.12f;
+    point(c,0,rear,out.x,out.y);
+    return clearLanding(c,out);
+}
+
 bool clearDoor(const Car& c,int side,Landing& out,unsigned place=0) {
     const auto& m=modelFor(c.type);
     float at[3];
@@ -1819,6 +1830,7 @@ bool releaseRider(Car& car) {
     car.occupied=false;
     if (!seat) {
         car.coast=70;
+        car.rearJump=false;
         car.rollRate=side*2.f;
     }
     pc_actor_tick(side<0 ? PC_ROLLOUT_L : PC_ROLLOUT_R,0);
@@ -1876,13 +1888,17 @@ bool leave(bool immediate,bool manual=false,bool forced=false) {
             !mp_game::seat() && mp_game::occupant(selected+1,0))) {
         const int seat=mp_playing() ? mp_game::seat() : c.doorSeat;
         const int preferred=aircraft.doorSide(seat);
+        const bool rear=aircraft.bike() && c.speed>0;
         for (int side:{preferred,-preferred}) {
             if (side!=preferred && seat && aircraft.bus()) break;
-            if (!clearDoor(c,side,landing,seat)) continue;
+            if (rear) {
+                if (!clearRear(c,landing)) return false;
+            } else if (!clearDoor(c,side,landing,seat)) continue;
             c.side=side;
             c.doorSeat=seat;
             exitTicks=0;
             exitSpeed=sqrtf(speed2+c.vertical*c.vertical);
+            c.rearJump=rear;
             begin(Stage::JumpOut,side<0 ? PC_ROLLOUT_L : PC_ROLLOUT_R);
             return true;
         }
@@ -1933,14 +1949,19 @@ void boardStep() {
         const float release=vehicle_action::releaseTime(saddle);
         if (!saddle) c.entryDoor()=fmaxf(c.entryDoor(),fminf(1,(elapsed-.01f)/.09f));
         // Recheck the door at the moving vehicle, not at the input position.
-        if (!clearDoor(c,c.side,landing,c.doorSeat)) { cancelBoard(); return; }
+        if (!(c.rearJump ? clearRear(c,landing) : clearDoor(c,c.side,landing,c.doorSeat))) {
+            cancelBoard();
+            return;
+        }
         float at[3],sx,sy;
         seatPoint(model,c.doorSeat,at);
         point(c,at[0],at[1],sx,sy);
-        const float t=fminf(1,elapsed/release);
+        const float t=c.rearJump ? vehicle_action::smooth(elapsed,0,release) : fminf(1,elapsed/release);
         p.x=sx+(landing.x-sx)*t;
         p.y=sy+(landing.y-sy)*t;
         p.z=landing.z;
+        // Clear the saddle and rear tyre, then meet the rollout on the ground.
+        if (c.rearJump) p.z+=4*t*(1-t)*(.32f+model.rideHeight*.5f);
         p.heading=c.heading;
         if (exitTicks<vehicle_action::releaseTicks(saddle)) return;
         c.stage=vehicle_action::finish(c.stage,false,saddle,false).next;
@@ -2059,6 +2080,7 @@ bool scriptBailout() {
     c.side=side;
     exitTicks=0;
     exitSpeed=magnitude(c);
+    c.rearJump=false;
     begin(Stage::JumpOut,side<0 ? PC_ROLLOUT_L : PC_ROLLOUT_R);
     return true;
 }

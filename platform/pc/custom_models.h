@@ -7,6 +7,8 @@ const mp::Session& modelSession();
 constexpr int HiddenModel=-2; // -1 selects the base collision instead.
 int customCollision(int id);
 unsigned customTriangles(int id,float distance);
+struct CollisionUpdate { bool changed{},pending{}; };
+CollisionUpdate streamCollision(const mp_placement*,int,float,float,float,int,float,float,bool destination);
 bool streamObjects(const mp_placement*,int,float,float,float,int);
 void clearObjects();
 inline unsigned baseSkin(unsigned id) {

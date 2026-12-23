@@ -2,6 +2,7 @@
 #include "platform/pc/population.h"
 #include "platform/pc/pad_state.h"
 #include "src/multiplayer/nickname.h"
+#include "src/multiplayer/scoreboard.h"
 #include "audio_stream.h"
 #include "platform/pc/entity_view.h"
 #include "platform/pc/fight.h"
@@ -30,7 +31,7 @@
 #include "platform/pc/mp_projection.h"
 #include "src/multiplayer/client.h"
 #include "src/multiplayer/session.h"
-#include "src/multiplayer/hit.h"
+#include "src/multiplayer/world_text.h"
 #include "src/multiplayer/rcon.h"
 #include "platform/pc/preview.h"
 #include "platform/pc/gameplay.h"
@@ -1398,6 +1399,7 @@ struct OnlineEnvironment {
     int paused{};
     weather::State local{};
     void restore() {
+        pc_scm::runtime().setGameTimerOffset(0);
         if (!view) return;
         view->clock=clock;
         view->clock_fraction=fraction;
@@ -1420,13 +1422,13 @@ struct OnlineEnvironment {
             view->clock_fraction=0;
             settings.timeChanged=false;
         }
-        // With a running server clock the normal hourly weather cycle
-        // resumes after the last explicit weather change.
-        if (settings.weather>=0 && settings.weather<weather::NUM_WEATHERS) {
-            weather::forceWeatherNow(weather::Type(settings.weather));
-            settings.weather=-1;
-        }
-        if (settings.ticking) weather::releaseWeather();
+        // CGame::SetWorldWeather sets all three slots with a held clock,
+        // but only the forced target when time is advancing (01B6 / 01B5).
+        if (settings.immediateWeather>=0 && settings.immediateWeather<weather::NUM_WEATHERS)
+            weather::forceWeatherNow(weather::Type(settings.immediateWeather));
+        if (settings.weather>=0 && settings.weather<weather::NUM_WEATHERS)
+            weather::forceWeather(weather::Type(settings.weather));
+        settings.weather=settings.immediateWeather=-1;
     }
 } onlineEnvironment;
 void restore() {
@@ -1467,36 +1469,27 @@ mp::Config joined;
 bool visible, editing, saveError, replace, boot, pendingJoin;
 unsigned row, cursor;
 bool typing;
-struct Scoreboard {
+struct Scoreboard : mp::ScoreList {
     static constexpr int Rows=10, Step=40;
     bool open{};
-    uint16_t ids[1000]{};
-    int count{},selected{};
     int first() const { return selected/Rows*Rows; }
     void refresh() {
-        auto& g=game();
-        unsigned keep=count ? ids[selected] : g.id;
-        count=0;
-        if (g.id<1000) ids[count++]=g.id;
-        for (unsigned i=0;i<1000;i++) {
-            if (i==g.id || !*g.nickname(i)) continue;
-            if (i==keep) selected=count;
-            ids[count++]=i;
-        }
-        if (selected>=count || keep==g.id || ids[selected]!=keep) selected=0;
-        g.requestScores();
+        ScoreList::refresh(game(),order);
+        game().requestScores();
     }
     void key(mp_key key) {
-        if (key==MP_BACK) open=false;
+        pressed=-1;
+        if (key==MP_BACK) { open=false; return; }
+        if (key==MP_DELETE) return ScoreList::refresh(game(),Order((order+1)%3));
         if (!count) return;
         if (key==MP_ACCEPT) {
+            if (!confirmed) return;
             game().clickPlayer(ids[selected]);
             open=false;
             return;
         }
-        selected+=key==MP_DOWN ? 1 : key==MP_UP ? -1 : key==MP_LEFT ? -Rows : key==MP_RIGHT ? Rows : 0;
-        if (selected<0) selected=0;
-        if (selected>=count) selected=count-1;
+        int delta=key==MP_DOWN ? 1 : key==MP_UP ? -1 : key==MP_LEFT ? -Rows : key==MP_RIGHT ? Rows : 0;
+        if (delta) select(game(),std::clamp(selected+delta,0,count-1));
     }
     void draw(float width,float height) const;
 } board;
@@ -3205,8 +3198,8 @@ int mp_scores_open() { return board.open; }
 void mp_scores(int open) {
     if (!open) { board.open=false; return; }
     if (!mp_playing() || mp_modal() || mp_typing()) return;
+    board=Scoreboard{};
     board.open=true;
-    board.count=board.selected=0;
     board.refresh();
 }
 void mp_close() {
@@ -3535,6 +3528,16 @@ void mp_restore_view(pc_world_view* v,const mp_camera* saved) {
 }
 // RPC 13 uses the same vertical trace as 02CE. Allow the destination
 // sector and its collision records to arrive before accepting a floor.
+static bool prepareCollision(const mp::Spawn& focus,int hour,bool destination,float vx=0,float vy=0) {
+    if (!game().downloads.total) return false;
+    const auto update=mp_game::streamCollision(online,objectCount,focus.x,focus.y,focus.z,hour,vx,vy,destination);
+    if (update.changed) {
+        game().scene.dirty=true;
+        rebuildScene();
+    }
+    return update.pending;
+}
+
 static bool resolveGround(mp::Spawn& p,uint32_t elapsed) {
     // Gather the entire column, including floating maps above the requested Z.
     constexpr float ceiling=mp::WorldTop-1.f;
@@ -3630,6 +3633,12 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     unsigned gameRevision=game().gameRevision;
     unsigned manifest=game().downloads.revision;
     const auto dlWorld=game().downloads.world;
+    // Snapshot before dispatch so a pause followed by RPC 94 keeps the
+    // minute reached on this frame, including a possible midnight rollover.
+    if (view && game().world.ticking && !game().world.timeChanged) {
+        game().world.hour=view->clock.hour;
+        game().world.minute=view->clock.minute;
+    }
     game().service(now,browser.password);
     if (manifest!=game().downloads.revision || dlWorld!=game().downloads.world) {
         game().scene.dirty=true;
@@ -3689,7 +3698,11 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     if (revision!=game().dialogRevision || (!mp_playing() && !mp_modal()) || (typing && mp_modal()))
         mp_chat_cancel();
     auto &g = game();
-    if (g.live() && g.world.hour>=0) onlineEnvironment.apply(view,g.world);
+    if (g.live() && g.timerSynced) {
+        auto& vm=pc_scm::runtime();
+        vm.setGameTimerOffset(g.serverTime(now)-vm.scriptTime());
+    }
+    if (view && g.live() && g.world.hour>=0) onlineEnvironment.apply(view,g.world);
     const bool selecting=!g.spectating && (g.phase==Phase::Selecting || g.phase==Phase::Spawning);
     if (!selecting && (g.spectating || g.phase!=Phase::LoadingClass)) endClass(!g.live());
     if (!mp_playing()) {
@@ -3698,7 +3711,8 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             if (g.preview.object>=0 || g.downloads.total || (g.preview.findZ && g.scene.dirty)) rebuildScene();
             if (g.downloads.total)
                 mp_game::streamObjects(online,objectCount,view->x,view->y,view->z,view->clock.hour);
-            if (g.preview.findZ && resolveGround(g.preview.actor,now-g.findStarted))
+            const bool waiting=prepareCollision(g.preview.actor,view->clock.hour,g.preview.findZ);
+            if (g.preview.findZ && (!waiting || now-g.findStarted>=2000) && resolveGround(g.preview.actor,now-g.findStarted))
                 g.preview.findZ=false;
             auto pos=classActor();
             pc_ped::requestSkins(view->world,&pos.skin,1);
@@ -3873,6 +3887,7 @@ void mp_tick(uint32_t now, pc_world_view *view) {
         pc_scm::applyGear(g.gear,g.respawned || g.resetGear);
         g.gearChanged=g.resetGear=false;
     }
+    const bool destination=!g.moved && (g.respawned || g.serverPlacement);
     if (g.moved || g.turned) {
         const auto &p = g.spawn;
         if (g.moved) {
@@ -3885,9 +3900,12 @@ void mp_tick(uint32_t now, pc_world_view *view) {
             if (!g.riding) car.occupied=false;
             g.boarding=g.boardSeat=0;
             // Bring the destination floor into the solid grid before probing Z.
-            if (g.findZ) g.prioritize(g.spawn);
-            if (g.findZ && g.scene.dirty) rebuildScene();
-            if (g.findZ && !resolveGround(g.spawn,now-g.findStarted)) {
+            if (g.findZ || g.downloads.total) {
+                g.prioritize(g.spawn);
+                if (g.scene.dirty) rebuildScene();
+            }
+            const bool waiting=prepareCollision(g.spawn,view->clock.hour,true);
+            if (g.findZ && ((waiting && now-g.findStarted<2000) || !resolveGround(g.spawn,now-g.findStarted))) {
                 pc_scm::placePlayer(p.x,p.y,p.z,p.angle,g.health);
                 previousTick=now;
                 return;
@@ -3959,6 +3977,11 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     g.respawned=false;
     if (g.scene.dirty || followsEntity) rebuildScene();
     if (g.downloads.total) {
+        const auto& vehicleAtFocus=pc_car::current();
+        const bool driving=g.riding && !g.spectating && vehicleAtFocus.occupied;
+        const auto focus=driving ? mp::Spawn{vehicleAtFocus.x,vehicleAtFocus.y,vehicleAtFocus.z} : streamFocus;
+        prepareCollision(focus,view->clock.hour,destination,
+                         driving ? pc_car::vx(vehicleAtFocus) : 0,driving ? pc_car::vy(vehicleAtFocus) : 0);
         int count;
         auto* places=mp_placements(&count);
         if (mp_game::streamObjects(places,count,streamFocus.x,streamFocus.y,streamFocus.z,view->clock.hour)) {
@@ -4746,13 +4769,13 @@ static void drawChat(float width,float height) {
         }
     }
 }
-static void uiLine(const char*,float,float,float,float,unsigned);
+static unsigned uiLine(const char*,float,float,float,float,unsigned);
 // Both RPCs carry literal strings, not the GXT keys used by PRINT_BIG.
 static void displayLines(const char* text,float width,float center,float y,float size,unsigned rgb,bool right=false) {
-    char line[1025],plain[1025];
+    char line[sizeof game().banners[0].text],plain[sizeof line];
     while (*text) {
         unsigned n=0,k=0;
-        while (*text && *text!='\n' && strncmp(text,"~n~",3) && n<sizeof line-1) {
+        while (*text && *text!='\n' && strncmp(text,"~n~",3) && strncmp(text,"~N~",3) && n<sizeof line-1) {
             unsigned token=(*text=='~' && text[1] && text[2]=='~') ? 3 :
                 (*text=='{' && strspn(text+1,"0123456789abcdefABCDEF")==6 && text[7]=='}') ? 8 : 0;
             if (!token) plain[k++]=*text;
@@ -4764,7 +4787,7 @@ static void displayLines(const char* text,float width,float center,float y,float
         float w=pc_text_width(plain,size);
         float scale=w>width-24 ? (width-24)/w : 1.f;
         float x=fmaxf(8,fminf(width-w*scale-8,center-w*scale*(right ? 1.f : .5f)));
-        uiLine(line,x,y,size*scale,width-x,rgb);
+        rgb=uiLine(line,x,y,size*scale,width-x,rgb);
         y+=size*1.25f;
         if (!*text) break;
         text+=*text=='\n' ? 1 : 3;
@@ -4787,7 +4810,7 @@ static void drawTags(float width,float height,float focal) {
     float sy=sinf(v.yaw),cy=cosf(v.yaw),sp=sinf(v.pitch),cp=cosf(v.pitch);
     const float eye[]={v.x,v.y,v.z};
     const auto& vis=game().visibility;
-    struct Candidate { unsigned slot; float u,b,d2; bool tag,bubble; };
+    struct Candidate { unsigned slot; float u,b,d2; };
     static Candidate list[mp::Session::MaxRemote];
     static pc_visibility::TagRect accepted[mp::Session::MaxRemote];
     unsigned count=0,used=0;
@@ -4800,16 +4823,14 @@ static void drawTags(float width,float height,float focal) {
         if (avatar.slot<0 || a.health<=0 || unsigned(avatar.id)>=1000 || peer.id!=avatar.id) continue;
         float x=a.x-v.x,y=a.y-v.y,z=a.z+2.05f-v.z;
         float d2=x*x+y*y+z*z;
-        const auto& bubble=peer.bubble;
         bool tag=vis.tags && !game().scores[avatar.id].hiddenTag && d2<=vis.distance*vis.distance;
-        bool chat=*bubble.text && (bubble.rgba&255) && d2<=bubble.range*bubble.range;
-        if (!tag && !chat) continue;
+        if (!tag) continue;
         float forward=x*sy+y*cy,depth=forward*cp-z*sp;
         if (depth<1) continue;
         float scale=focal/depth;
         float u=width*.5f+scale*(x*cy-y*sy),b=height*.5f-scale*(forward*sp+z*cp);
         if (u<0 || u>width || b<30 || b>height) continue;
-        list[count++]={i,u,b,d2,tag,chat};
+        list[count++]={i,u,b,d2};
     }
     // Keep each name attached to its player. Nearer visible players win
     // overlapping space and a stable server ID breaks equal-distance ties.
@@ -4825,9 +4846,9 @@ static void drawTags(float width,float height,float focal) {
         float u=c.u,b=c.b;
         char label[40];
         float half=0;
-        bool tag=c.tag;
+        bool tag=true;
         pc_visibility::TagRect rect{};
-        if (tag) {
+        {
             const char* name=game().nickname(avatar.id);
             snprintf(label,sizeof label,"%s (%d)%s",*name ? name : "Player",avatar.id,
                      game().playerPaused(game().peers[c.slot]) ? " [AFK]" : "");
@@ -4840,15 +4861,10 @@ static void drawTags(float width,float height,float focal) {
                 break;
             }
         }
-        if (!tag && !c.bubble) continue;
+        if (!tag) continue;
         float target[]={a.x,a.y,a.z+1.45f};
         col::Hit hit;
-        bool blocked=(c.bubble || !vis.throughWalls) && col::castSegment(eye,target,hit);
-        if (c.bubble && !blocked) {
-            const auto& bubble=game().peers[c.slot].bubble;
-            displayLines(bubble.text,width,u,b-47,14,bubble.rgba>>8);
-        }
-        if (!tag || (blocked && !vis.throughWalls)) continue;
+        if (!vis.throughWalls && col::castSegment(eye,target,hit)) continue;
         accepted[used++]=rect;
         ++stats.tags;
         pc_menu_text(label,u-half+1,b-23,14,0);
@@ -4860,7 +4876,7 @@ static void drawTags(float width,float height,float focal) {
     }
 }
 // Server strings use tabs, colour tags and GTA formatting controls.
-static void uiLine(const char* s,float x,float y,float size,float width,unsigned rgb) {
+static unsigned uiLine(const char* s,float x,float y,float size,float width,unsigned rgb) {
     char part[256];
     float left=x,extent=width;
     unsigned tab=0;
@@ -4877,13 +4893,20 @@ static void uiLine(const char* s,float x,float y,float size,float width,unsigned
             continue;
         }
         if (*s=='~' && s[1] && s[2]=='~') {
-            switch (s[1]) {
+            switch (s[1] | 32) {
             case 'n': width+=x-left; x=left; y+=size*1.6f; break;
             case 'r': rgb=0xff534b; break;
             case 'g': rgb=0x68ec88; break;
             case 'b': rgb=0x70aaff; break;
             case 'y': rgb=0xffcf58; break;
-            case 'w': rgb=0xffffff; break;
+            case 's': case 'w': rgb=0xffffff; break;
+            case 'p': rgb=0xc390e9; break;
+            case 'l': rgb=0; break;
+            case 'h': {
+                auto bright=[](unsigned c) { return std::min(255u,(c&255)*3/2); };
+                rgb=(bright(rgb>>16)<<16)|(bright(rgb>>8)<<8)|bright(rgb);
+                break;
+            }
             }
             s+=3;
             continue;
@@ -4897,6 +4920,7 @@ static void uiLine(const char* s,float x,float y,float size,float width,unsigned
         float w=pc_text_width(part,size);
         x+=w; width-=w;
     }
+    return rgb;
 }
 static void drawWorldText(float width,float height,float focal) {
     if (!activeView) return;
@@ -4904,37 +4928,33 @@ static void drawWorldText(float width,float height,float focal) {
     const auto& g=game();
     const float eye[]={v.x,v.y,v.z};
     float sy=sinf(v.yaw),cy=cosf(v.yaw),sp=sinf(v.pitch),cp=cosf(v.pitch);
-    for (unsigned slot=0;slot<g.text3d.size();++slot) {
-        const auto& label=g.text3d[slot];
-        if (!(label.rgba&255)) continue;
-        float x=label.x,y=label.y,z=label.z;
-        if (label.player!=65535) {
-            if (label.player==g.id) {
-                x+=player::g.x; y+=player::g.y; z+=player::g.z+.9f;
-            } else {
-                if (label.player>=1000 || !g.peerSlot[label.player]) continue;
-                const auto& owner=avatars[g.peerSlot[label.player]-1];
-                if (owner.slot<0 || unsigned(owner.id)!=label.player) continue;
-                x+=owner.state.x; y+=owner.state.y; z+=owner.state.z+.9f;
-            }
-        } else if (label.vehicle!=65535) {
-            if (!label.vehicle || label.vehicle>=2000 || !g.carSlot[label.vehicle]) continue;
-            const int i=g.carSlot[label.vehicle]-1;
-            if (carIDs[i]!=label.vehicle) continue;
-            const auto& c=pc_car::cars[i];
-            x+=c.x; y+=c.y; z+=c.z;
-        }
-        float dx=x-v.x,dy=y-v.y,dz=z-v.z;
+    const mp::Spawn camera{v.x,v.y,v.z};
+    mp::Spawn local{player::g.x,player::g.y,player::g.z+.9f,player::g.heading*57.29578f};
+    if (g.riding) targetFrame(g.id,false,local);
+    const auto& observer=g.spectating ? camera : local;
+    auto anchor=[&](const Avatar& avatar,bool self,float range,mp::Spawn& head,float& distance) {
+        const auto& a=avatar.state;
+        const bool seated=self ? g.riding!=0 : a.motion==pc_ped::Seated;
+        const bool duck=self ? player::isCrouching() : a.duck;
+        mp::Spawn pose=self ? local : mp::Spawn{a.x,a.y,a.z+.9f,a.heading*57.29578f};
+        if (!self && seated && !targetFrame(avatar.id,false,pose)) return false;
+        if (!mp::world_text::visible(observer,pose,range)) return false;
+        const bool sampled=avatar.seatedHits==seated && avatar.duckHits==duck &&
+                           previousTick-avatar.hits.stamp<=150;
+        head=mp::world_text::head(pose,avatar.hits,sampled,seated,duck);
+        distance=sqrtf(mp::world_text::distance2(camera,pose));
+        return true;
+    };
+    auto draw=[&](const mp::Spawn& at,const char* s,unsigned rgba,bool los,float size) {
+        float dx=at.x-v.x,dy=at.y-v.y,dz=at.z-v.z;
         float forward=dx*sy+dy*cy,depth=forward*cp-dz*sp;
-        if (depth<.2f || dx*dx+dy*dy+dz*dz>label.range*label.range || !*label.text) continue;
+        if (depth<.2f) return;
         float scale=focal/depth;
         float u=width*.5f+scale*(dx*cy-dy*sy),b=height*.5f-scale*(forward*sp+dz*cp);
-        if (u<0 || u>width || b<0 || b>height) continue;
-        float target[]={x,y,z};
+        if (u<0 || u>width || b<0 || b>height) return;
+        float target[]={at.x,at.y,at.z};
         col::Hit hit;
-        if (label.los && col::castSegment(eye,target,hit)) continue;
-        constexpr float size=15;
-        const char* s=label.text;
+        if (los && col::castSegment(eye,target,hit)) return;
         for (const char* t=s;*t;t++) if (*t==10) b-=size*.8f;
         while (*s && b<height) {
             char plain[1025];
@@ -4946,11 +4966,49 @@ static void drawWorldText(float width,float height,float focal) {
             }
             plain[n]=0;
             float left=u-pc_text_width(plain,size)*.5f;
-            pc_menu_text(plain,left+1,b+1,size,0);
-            uiLine(start,left,b,size,width-left,label.rgba>>8);
+            if ((rgba&255)==255) pc_menu_text(plain,left+1,b+1,size,0);
+            uiLine(start,left,b,size,width-left,rgba>>8);
             b+=size*1.6f;
             if (*s) ++s;
         }
+    };
+    // CLabelPool::Draw. Player offsets are in world axes, vehicle
+    // offsets are in the local frame, including pitch and roll.
+    for (unsigned slot=0;slot<g.text3d.size();++slot) {
+        const auto& label=g.text3d[slot];
+        if (!(label.rgba&255) || !*label.text) continue;
+        mp::Spawn at{label.x,label.y,label.z};
+        if (label.player!=65535) {
+            const bool self=label.player==g.id;
+            if (!self && (label.player>=1000 || !g.peerSlot[label.player])) continue;
+            const auto& owner=self ? localAvatar : avatars[g.peerSlot[label.player]-1];
+            if (!self && (owner.slot<0 || unsigned(owner.id)!=label.player)) continue;
+            float distance;
+            if (!anchor(owner,self,label.range,at,distance)) continue;
+            at.x+=label.x; at.y+=label.y; at.z+=label.z+.05f*distance;
+        } else if (label.vehicle!=65535) {
+            if (!label.vehicle || label.vehicle>=2000 || !g.carSlot[label.vehicle]) continue;
+            const int i=g.carSlot[label.vehicle]-1;
+            if (carIDs[i]!=label.vehicle || !pc_car::cars[i].exists) continue;
+            const auto pose=carSpawn(pc_car::cars[i]);
+            if (!mp::world_text::visible(observer,pose,label.range)) continue;
+            at=mp::world_text::transform(pose,label.x,label.y,label.z);
+        } else if (!mp::world_text::visible(local,at,label.range)) continue;
+        draw(at,label.text,label.rgba,label.los,15);
+    }
+    // CChatBubble::Draw uses a separate range and disables the LOS test.
+    for (unsigned i=0;i<mp::Session::MaxRemote;++i) {
+        const auto& peer=g.peers[i];
+        const auto& bubble=peer.bubble;
+        const auto& owner=avatars[i];
+        if (!*bubble.text || owner.slot<0 || owner.id!=peer.id) continue;
+        mp::Spawn at{};
+        float distance;
+        if (!anchor(owner,false,bubble.range,at,distance)) continue;
+        unsigned rows=1;
+        for (auto s=bubble.text;*s;++s) if (*s=='\n') ++rows;
+        at.z+=mp::world_text::bubbleLift(distance,rows);
+        draw(at,bubble.text,bubble.rgba,false,14);
     }
 }
 static unsigned textRGB(unsigned abgr) {
@@ -4965,6 +5023,7 @@ struct ServerMenuLayout {
         float a=fmaxf(80,m.width[0]),b=m.columns==2 ? fmaxf(80,m.width[1]) : 0;
         w=fminf(width-16,(a+b)*width/640);
         split=m.columns==1 ? w : fmaxf(88,fminf(w-88,w*a/(a+b)));
+        step=fminf(step,(height-24)/(m.rows+headers+1));
         h=step*(m.rows+headers+1)+8;
         x=fmaxf(8,fminf(width-w-8,m.x*width/640));
         y=fmaxf(8,fminf(height-h-8,m.y*height/448));
@@ -5275,12 +5334,21 @@ int mp_pointer(float x,float y,float width,float height,int clicks) {
         return 1;
     }
     if (board.open) {
-        float offset=y-(height*.5f-152);
-        if (fabsf(x-width*.5f)>414 || offset<0 || offset>=board.Rows*board.Step) return 0;
+        float offset=y-(height*.5f-152),col=x-width*.5f+420;
+        if (clicks && clicks!=2) board.pressed=-1;
+        if (col<6 || col>=834) return 0;
+        if (offset>=-43 && offset<-3 && col<664) {
+            if (clicks==1) board.ScoreList::refresh(game(),col<80 ? board.Default : col<500 ? board.Name : board.Points);
+            return 1;
+        }
+        if (offset>=406 && offset<450 && col>=330 && col<510) {
+            if (clicks) board.key(col<420 ? MP_LEFT : MP_RIGHT);
+            return 1;
+        }
+        if (offset<0 || offset>=board.Rows*board.Step) return 0;
         int row=board.first()+int(offset/board.Step);
         if (row>=board.count) return 0;
-        board.selected=row;
-        if (clicks>1) board.key(MP_ACCEPT);
+        if (board.click(game(),row,clicks)) board.key(MP_ACCEPT);
         return 1;
     }
     auto& g=game();
@@ -5443,7 +5511,7 @@ static void connectionScreen(float width,float height) {
     if (g.ompEncrypted()) line("open.mp packet encryption active (receive only).",0x9af29a);
     if (g.phase>=Phase::Joining) line("Connected. Joining the game...");
     if (g.phase>=Phase::LoadingClass) {
-        snprintf(text,sizeof text,"Connected as %s (ID: %u).",config.nick,g.id);
+        snprintf(text,sizeof text,"Connected as %s (ID: %u).",g.nickname(g.id),g.id);
         line(text,0x9af29a);
     }
     if (g.downloads.stage!=mp::Downloads::Idle) {
@@ -5488,20 +5556,20 @@ void Scoreboard::draw(float width,float height) const {
     snprintf(text,sizeof text,"%d PLAYERS",count);
     pc_menu_text(text,x+640,y+20,18,0x6defbe);
     box(x+6,y+59,828,40,0x213444);
-    pc_menu_text("ID",x+23,y+67,17,0xbdd3e4);
-    pc_menu_text("PLAYER",x+96,y+67,17,0xbdd3e4);
-    pc_menu_text("SCORE",x+516,y+67,17,0xbdd3e4);
+    pc_menu_text("ID",x+23,y+67,17,order==Default ? 0x6defbe : 0xbdd3e4);
+    pc_menu_text("PLAYER",x+96,y+67,17,order==Name ? 0x6defbe : 0xbdd3e4);
+    pc_menu_text("SCORE",x+516,y+67,17,order==Points ? 0x6defbe : 0xbdd3e4);
     pc_menu_text("PING (ms)",x+680,y+67,17,0xbdd3e4);
     for (int i=first();i<count && i<first()+Rows;i++) {
         unsigned id=ids[i];
         const auto& s=game().scores[id];
         float top=y+102+(i-first())*Step;
         glDisable(GL_TEXTURE_2D);
-        box(x+6,top,828,Step-2,i==selected ? 0x254f59 : i%2 ? 0x162431 : 0x101922);
-        if (i==selected) box(x+6,top,5,Step-2,0x6defbe);
+        box(x+6,top,828,Step-2,confirmed && i==selected ? 0x254f59 : i%2 ? 0x162431 : 0x101922);
+        if (confirmed && i==selected) box(x+6,top,5,Step-2,0x6defbe);
         snprintf(text,sizeof text,"%u",id);
         pc_menu_text(text,x+23,top+6,18,0xbdd3e4);
-        snprintf(text,sizeof text,"%s%s",game().nickname(id),s.npc ? " [NPC]" : "");
+        snprintf(text,sizeof text,"%s",game().nickname(id));
         float size=fminf(19,398.f*19/fmaxf(1,pc_text_width(text,19)));
         pc_menu_text(text,x+96,top+6,size,s.rgb ? s.rgb : 0xffffff);
         if (s.known) snprintf(text,sizeof text,"%d",int(s.points));

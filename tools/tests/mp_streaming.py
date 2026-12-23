@@ -9,10 +9,12 @@ import tempfile
 import time
 
 
-def run(server, root, world=False, platform=False, gait=None, avatars=False, interface=False, watch=False, physics=False, interiors=False, targets=False, death=False, pickups=False, wreck=False, actors=False):
+def run(server, root, world=False, platform=False, gait=None, avatars=False, interface=False, watch=False, physics=False, interiors=False, targets=False, death=False, pickups=False, wreck=False, actors=False, hud=False, menus=False):
     host = '127.0.0.1'
-    render = actors or wreck or pickups or death or targets or interiors or physics or watch or interface or world or platform or avatars or gait is not None
-    if actors:
+    render = menus or hud or actors or wreck or pickups or death or targets or interiors or physics or watch or interface or world or platform or avatars or gait is not None
+    if hud:
+        port, fixture = 17949, 'mp_actors.pwn'
+    elif actors:
         port, fixture = 17777, 'mp_actors.pwn'
     elif pickups:
         port, fixture = 17777, 'mp_pickups.pwn'
@@ -30,7 +32,7 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
         port, fixture = 17779, 'mp_avatars.pwn'
     elif world:
         port, fixture = 17778, 'mp_world.pwn'
-    elif platform or targets or wreck:
+    elif platform or targets or wreck or menus:
         port, fixture = 17777, 'mp_visibility.pwn'
     else:
         port, fixture = 18333, 'mp_streaming.pwn'
@@ -39,7 +41,7 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
         (root / directory).mkdir()
     (root / 'models/artconfig.txt').touch()
     (root / 'config.json').write_text(json.dumps({
-        'max_bots': 4 if actors else 0, 'announce': False, 'network': {'bind': host, 'port': port, 'allow_037_clients': render},
+        'max_bots': 4 if actors or hud else 0, 'announce': False, 'network': {'bind': host, 'port': port, 'allow_037_clients': render},
         'artwork': {'enable': not render, 'port': port, 'web_server_bind': host},
         'pawn': {'main_scripts': ['streaming 1'], 'side_scripts': []},
         'rcon': {'enable': False},
@@ -66,12 +68,22 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
                 env = dict(os.environ, SDL_VIDEODRIVER='offscreen', SDL_AUDIODRIVER='dummy',
                            XDG_DATA_HOME=str(root), PC_TEST_DRIVE='1', PC_TEST_JOIN='1')
                 client = ['build/linux/pc_walk_test', 'game', root / 'view']
-                if targets or wreck:
+                if targets or wreck or menus:
                     data = root / 'sanopendreas'
                     data.mkdir(exist_ok=True)
                     (data / 'multiplayer.cfg').write_text(f'{host} {port} LocalDrive\n')
                     env['PC_TEST_FRONTEND'] = '1'
-                if actors:
+                if hud:
+                    test = Path('build/multiplayer-test').resolve()
+                    with subprocess.Popen([test, '--hud-watch', str(port)], cwd=root) as peer:
+                        try:
+                            subprocess.run([test, '--hud-send', str(port)], cwd=root, check=True, timeout=25)
+                            if peer.wait(timeout=20):
+                                raise RuntimeError('observer did not receive the chat bubble')
+                        finally:
+                            if peer.poll() is None:
+                                peer.kill()
+                elif actors:
                     subprocess.run(client, env=dict(env, PC_TEST_MP_ACTORS='1'), check=True, timeout=90)
                     hits = [line for line in log.read_text(errors='replace').splitlines() if 'Actor hit ' in line]
                     if len(hits) != 1 or 'weapon 16 part 3 damage 25.' not in hits[0]:
@@ -131,7 +143,7 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
                         finally:
                             if peer.poll() is None:
                                 peer.kill()
-                elif watch:
+                elif watch or menus:
                     observer = Path('build/multiplayer-test').resolve()
                     with subprocess.Popen([observer, '--spectated', str(port)], cwd=root) as peer:
                         try:
@@ -141,8 +153,17 @@ def run(server, root, world=False, platform=False, gait=None, avatars=False, int
                                 time.sleep(.05)
                             else:
                                 raise RuntimeError('spectator target failed to join')
-                            subprocess.run(client, env=dict(env, PC_TEST_MP_WATCH='1'), check=True, timeout=45)
-                            if 'SPECTATOR INPUT OK' not in log.read_text(errors='replace'):
+                            if menus:
+                                env.update(PC_TEST_MP_STUNTS='1', PC_TEST_LEGACY_MENU='1', PC_TEST_MP_SCORES='1')
+                            else:
+                                env['PC_TEST_MP_WATCH'] = '1'
+                            subprocess.run(client, env=env, check=True, timeout=45)
+                            trace = log.read_text(errors='replace')
+                            if menus:
+                                assert trace.count('selected row 2') == trace.count('selected row 0') == 1
+                                assert trace.count('Legacy menu exit 1') == 1
+                                assert trace.count('Scoreboard click 1 -> 0') == trace.count('Scoreboard click') == 2
+                            elif 'SPECTATOR INPUT OK' not in trace:
                                 raise RuntimeError('server did not receive spectator axes and jump')
                         finally:
                             peer.terminate()
@@ -199,6 +220,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('server', type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--menus', action='store_true', help='test server menus and scoreboard callbacks with two clients')
+    mode.add_argument('--hud', action='store_true', help='test chat bubbles with two open.mp clients')
     mode.add_argument('--actors', action='store_true', help='test server actors and a moving open.mp NPC')
     mode.add_argument('--wreck', action='store_true', help='observe, repair and report a destroyed vehicle')
     mode.add_argument('--pickups', action='store_true', help='test all race gates, map icons and pickup contacts')
@@ -214,4 +237,4 @@ if __name__ == '__main__':
     mode.add_argument('--gait', choices=['swat', 'player'], help='compare two clients using skin or player gaits')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='sanopendreas-streaming-') as folder:
-        run(args.server.resolve(), Path(folder), args.world, args.platform, args.gait, args.avatars, args.interface, args.watch, args.physics, args.interiors, args.targets, args.death, args.pickups, args.wreck, args.actors)
+        run(args.server.resolve(), Path(folder), args.world, args.platform, args.gait, args.avatars, args.interface, args.watch, args.physics, args.interiors, args.targets, args.death, args.pickups, args.wreck, args.actors, args.hud, args.menus)

@@ -1,6 +1,7 @@
 #include "stream_url.h"
 #include <new>
 #include "session.h"
+#include "world_text.h"
 #include "endpoint.h"
 #include <ctime>
 #include <atomic>
@@ -220,6 +221,7 @@ void Session::leave() {
     denyAudio=retryable=restarting=false;
     traffic={};
     retries=clockOffset=unknownRpcs=unknownPackets=0;
+    timerSynced=false;
     memset(seenUnknown,0,sizeof seenUnknown);
     inbox.reset();
     drainingOrdered=false;
@@ -249,7 +251,7 @@ void Session::join(const Config &cfg, uint32_t t,const char* password) {
     port = atoi(cfg.port);
     if (!io.open(cfg.ip, port))
         return fail("NETWORK ERROR",true);
-    number = cookie = 0;
+    number = cookie = sendOrder = 0;
     index = classes = id = 0;
     moved = turned = false;
     damageRemainder=0;
@@ -348,7 +350,14 @@ void Session::transmit(const uint8_t* p,unsigned count,bool reliable,Reliable* s
     Bits b(data, sizeof data);
     b.bits(1);
     b.le(2, number);
-    b.bits(4, reliable ? 8 : 6);
+    // CScoreboard::SendNotification uses RELIABLE_ORDERED on channel 0.
+    // Inspect the queued RPC envelope here so retries keep the original index.
+    const bool orderedClick=reliable && count>=16 && p[0]==20 && p[1]==23;
+    b.bits(4, orderedClick ? 9 : reliable ? 8 : 6);
+    if (orderedClick) {
+        b.bits(5,0);
+        b.le(2,sendOrder++);
+    }
     b.bits(1);
     b.compact(2, count);
     unsigned n = (count + 7) / 8;
@@ -417,13 +426,14 @@ void Session::retireTarget(unsigned kind,unsigned number) {
     if ((kind==2 && targetPlayer==number) || (kind==3 && targetActor==number)) weaponTarget();
 }
 void Session::requestScores() {
-    if (phase!=Phase::Playing || (requestedScores && now-lastScores<2000)) return;
+    // CNetGame::UpdatePlayersInfo. Allow an immediate first sample on join.
+    if (phase!=Phase::Playing || (requestedScores && now-lastScores<=3000)) return;
     requestedScores=true;
     lastScores=now;
     rpc(155);
 }
 void Session::clickPlayer(unsigned who) {
-    if (phase!=Phase::Playing || !nickname(who)[0]) return;
+    if (phase!=Phase::Playing || !nickname(who)[0] || scores[who].npc) return;
     uint8_t data[]={uint8_t(who),uint8_t(who>>8),0}; // CLICK_SOURCE_SCOREBOARD
     rpc(23,data,sizeof data);
 }
@@ -2060,14 +2070,17 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
         float range=real(p+6);
         if (!r || !std::isfinite(range) || range<0) return true;
         auto& b=r->bubble;
-        b={integer(p+2,4),range,now,integer(p+10,4)};
-        if (b.duration) memcpy(b.text,p+15,p[14]);
+        b={integer(p+2,4)|255u,range,now,integer(p+10,4)};
+        if (b.duration) world_text::wrap(b.text,p+15,p[14]);
         return true;
     }
     if (code==73) {
         if (n<12) return true;
         unsigned style=integer(p,4),length=integer(p+8,4);
-        if (style>=7 || length!=n-12 || length>=sizeof banners[0].text) return true;
+        // ScrDisplayGametext validates the payload before CGame::DisplayGameText
+        // issues CLEAR_PRINTS (00BE). Independent server TextDraws stay visible.
+        if (style>=7 || !length || length>200 || length!=n-12) return true;
+        for (auto& old:banners) old.text[0]=0;
         auto& line=banners[style];
         line={now,integer(p+4,4)};
         if (line.duration) memcpy(line.text,p+12,length);
@@ -2449,7 +2462,11 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         return;
     }
     if (code==60 && n==4) {
-        clockOffset=integer(p,4)-now;
+        // CGame::SetTimer ignores updates while the game clock runs.
+        if (!world.ticking) {
+            clockOffset=(integer(p,4)&0x3fffffffu)-now;
+            timerSynced=true;
+        }
         return;
     }
     if (code==28) return closeEditor(true);
@@ -2511,16 +2528,21 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         if (n==1) changeInterior(p[0]);
         return;
     }
-    if (code==133 && n>=1) { world.wanted=p[0]>6 ? 6 : p[0]; return; }
+    if (code==133 && n==1) { world.wanted=p[0]>6 ? 6 : p[0]; return; }
     if (code==111 && n>=1) { world.widescreen=p[0]!=0; return; }
-    if (code==152 && n>=1) { world.weather=p[0]; return; }
-    if (code==30 && n>=1) { world.ticking=p[0]!=0; return; }
-    if (code==94 || code==29) {
-        if (n>=(code==29 ? 2u : 1u) && p[0]<24 && (code!=29 || p[1]<60)) {
-            world.hour=p[0];
-            world.minute=code==29 ? p[1] : 0;
-            world.timeChanged=true;
-        }
+    if (code==152 && n==1) { world.setWeather(p[0]); return; }
+    if (code==30 && n==1) { world.ticking=p[0]!=0; return; }
+    if (code==29 && n==2 && p[0]<24 && p[1]<60) {
+        world.hour=p[0];
+        world.minute=p[1];
+        world.timeChanged=true;
+        return;
+    }
+    // ScrSetWorldTime only changes the held hour. ScrToggleClock takes
+    // a fresh snapshot when the running clock stops.
+    if (code==94 && n==1 && p[0]<24 && !world.ticking) {
+        world.hour=p[0];
+        world.timeChanged=true;
         return;
     }
     if (code==55 && n>=5) {
@@ -2624,8 +2646,10 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         preview.heading=true;
         return;
     }
-    if (code==18 && n>=4) { money+=integer(p,4); return; }
-    if (code==20) { money=0; return; }
+    // CGame::IncreasePlayerMoney (0109). Keep the 32-bit wire balance,
+    // including debt, separate from RPC 155 scoreboard points.
+    if (code==18 && n==4) { money+=integer(p,4); return; }
+    if (code==20 && !n) { money=0; return; }
     if (code==35 && n>=4) {
         unsigned level=integer(p,4);
         cameraDrunk=-1;
@@ -2971,6 +2995,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
     }
     if (code==155) {
         if (n%10) return;
+        ++scoreRevision;
         for (unsigned at=0;at<n;at+=10) {
             unsigned who=integer(p+at,2);
             if (!nickname(who)[0]) continue;
@@ -2989,12 +3014,13 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         }
         return;
     }
-    if (code==11 && n>=4 && p[2] && p[2]<=24 && p[2]<=n-4 && p[3+p[2]]) {
+    if (code==11 && n>=4 && p[2] && p[2]<=24 && p[2]==n-4 && p[3+p[2]]==1) {
         unsigned who=integer(p,2);
         if (nickname(who)[0]) {
             for (unsigned i=0;i<p[2];++i)
                 names[who][i]=p[3+i]>=32 && p[3+i]<127 ? char(p[3+i]) : '?';
             names[who][p[2]]=0;
+            ++scoreRevision;
         }
         return;
     }
@@ -3002,6 +3028,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         unsigned who=integer(p,2);
         if (who<1000) {
             scores[who]={};
+            scores[who].joined=++scoreRevision;
             scores[who].rgb=integer(p+2,4)>>8;
             scores[who].alpha=p[2];
             scores[who].npc=p[6]!=0;
@@ -3015,6 +3042,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         const unsigned who=integer(p,2);
         scene.removeAccessories(who);
         names[who][0]=0;
+        ++scoreRevision;
         scores[who]={};
         skills[who]={};
         auto release=[who](Vehicle& car) {
@@ -3260,7 +3288,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 world.minute=0;
                 world.timeChanged=true;
             }
-            world.weather=((p[20]<<1)&255)|(p[21]>>7);
+            world.setWeather(((p[20]<<1)&255)|(p[21]>>7));
         }
         // InitGame packs the length-prefixed hostname at bit 395.
         if (n>=51) {

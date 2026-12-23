@@ -343,10 +343,13 @@ void flow() {
     timer.word(0x4e);
     vm.update(10);
     CHECK(timer.t->active && timer.t->ip==12);
+    // A network timer correction must not wake the script early.
+    vm.setGameTimerOffset(100000);
     vm.update(49);
     CHECK(timer.t->ip==12 && !vm.globalInt(8));
     vm.update(1);
-    CHECK(!timer.t->active && !timer.t->faulted && vm.globalInt(8)-vm.globalInt(12)==50);
+    CHECK(!timer.t->active && !timer.t->faulted && vm.globalInt(8)-vm.globalInt(12)==100050);
+    vm.setGameTimerOffset(0);
     CHECK(vm.stats().commandsExecuted==4);
     covered.insert({1,0x1bd,0x4e});
     checks+=4;

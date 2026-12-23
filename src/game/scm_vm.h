@@ -1638,6 +1638,7 @@ public:
 
 #ifndef ARM9
     uint32_t scriptTime() const { return m_timeMs; }
+    void setGameTimerOffset(uint32_t offset) { m_gameTimerOffset=offset; }
     void resumeClockAndMission(uint32_t time,uint32_t flag,const char (&last)[9]) {
         m_timeMs=time;
         m_missionFlagOff=flag;
@@ -2064,6 +2065,12 @@ private:
 	uint16_t m_nextDecision = 0;
 	bool decisionReaction(int handle, Reaction& out, bool group = false) const;
 	uint32_t m_timeMs = 0;
+#ifdef ARM9
+    static constexpr uint32_t m_gameTimerOffset=0;
+#else
+    // Only GET_GAME_TIMER observes network time. WAIT and task deadlines stay local.
+    uint32_t m_gameTimerOffset=0;
+#endif
 	float m_objectStep = 1;
 	// One shared shoe. Store multiplicities instead of one byte per card.
 	uint8_t m_cards[52]{}, m_decks=1;

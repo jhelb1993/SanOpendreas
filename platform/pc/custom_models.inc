@@ -19,7 +19,7 @@ struct CustomAsset {
     const uint8_t* dictionary{};
     unsigned length{},pixels{};
 
-    bool load(int id,dff_model& mesh,worldcol_entry* collision=nullptr) {
+    bool load(int id,dff_model& mesh,bool geometryOnly=false) {
         const auto& session=mp_game::modelSession();
         const auto& dl=session.downloads;
         int slot=dl.index(id);
@@ -30,11 +30,6 @@ struct CustomAsset {
             mem::Scratch tmp;
             auto* data=static_cast<uint8_t*>(tmp.alloc(m.size[0]));
             if (!session.readModel(m,0,data) || !dff_parse_server_model(data,m.size[0],&mesh,TriangleLimit,TriangleLimit*2)) return false;
-            if (collision) {
-                size_t size=0;
-                auto* chunk=dff_collision_chunk(data,m.size[0],&size);
-                if (chunk) worldcol_parse_server(chunk,size,collision);
-            }
         }
         if (!mesh.geometry_count || mesh.geometry_count>16 || (id>0 && mesh.geometry_count!=1)) return false;
         unsigned triangles=0,materials=0;
@@ -60,7 +55,7 @@ struct CustomAsset {
                 if (!(skin->weights[j]>=0 && skin->weights[j]<=1) ||
                     (skin->weights[j] && skin->indices[j]>=skin->num_bones)) return false;
         }
-        return collision || loadDictionary(m);
+        return geometryOnly || loadDictionary(m);
     }
 
     bool loadDictionary(const mp::Downloads::Model& m) {
@@ -145,28 +140,19 @@ struct ServerObject {
     int id{};
     dff_model mesh{};
     GLuint textures[16]{};
-    worldcol_entry collision{};
-    int record=-1;
-    unsigned recordSlot{};
     bool textured{};
     unsigned nextLod{};
     cluster_result lod[16]{};
     void clear() {
-        if (record>=0) col::bindServerModel(unsigned(recordSlot),nullptr,0);
-        free(collision.record);
         for (auto& l:lod) cluster_free(&l);
         if (id) glDeleteTextures(16,textures);
         dff_free_model(&mesh);
         *this={};
     }
-    bool geometry(int model,unsigned slot) {
+    bool geometry(int model) {
         id=model;
         CustomAsset asset;
-        if (!asset.load(id,mesh,&collision)) return false;
-        recordSlot=slot;
-        if (collision.record)
-            record=col::bindServerModel(slot,collision.record,collision.radius);
-        return true;
+        return asset.load(id,mesh,true);
     }
     bool upload(const mp::Downloads::Model& model) {
         CustomAsset asset;
@@ -186,12 +172,27 @@ struct ServerObject {
     }
 } serverObjects[ObjectSlots];
 std::bitset<mp::Downloads::Capacity> rejected;
-int serverHour;
+int serverHour,blockedKey=-1;
+unsigned blockedSpace;
+struct ServerCollision {
+    int id{},record=-1;
+    worldcol_entry data{};
+    void clear(unsigned slot) {
+        if (record>=0) col::bindServerModel(slot,nullptr,0);
+        free(data.record);
+        *this={};
+    }
+} physics[col::ServerSlots];
+std::bitset<mp::Downloads::Capacity> noCollisionData;
+
 }
 
 void mp_game::clearObjects() {
     for (auto& o:serverObjects) o.clear();
     for (auto& entry:overrides) entry.clear();
+    for (unsigned i=0;i<col::ServerSlots;++i) physics[i].clear(i);
+    blockedKey=-1;
+    noCollisionData.reset();
     rejected.reset();
 }
 
@@ -214,7 +215,8 @@ int mp_game::customCollision(int id) {
     const auto& dl=modelSession().downloads;
     int key=dl.index(id);
     if (key<0 || !inHours(dl.models[key])) return HiddenModel;
-    for (const auto& o:serverObjects) if (o.id==id) return o.record;
+    if (rejected[key]) return -1;
+    for (const auto& c:physics) if (c.id==id) return c.record;
     return -1;
 }
 
@@ -222,6 +224,116 @@ static float focusX,focusY,focusZ;
 static bool inHours(const mp::Downloads::Model& m) {
     return m.on==m.off || (m.on<m.off ? serverHour>=m.on && serverHour<m.off :
                                          serverHour>=m.on || serverHour<m.off);
+}
+
+// Keep collision independent of mesh, texture and LOD eviction. The list
+// contains scene objects only, never decorative pickups or cash drops.
+mp_game::CollisionUpdate mp_game::streamCollision(const mp_placement* list,int count,
+        float x,float y,float z,int hour,float vx,float vy,bool destination) {
+    CollisionUpdate result{serverHour!=hour,false};
+    serverHour=hour;
+    const auto& session=modelSession();
+    const auto& dl=session.downloads;
+    struct Candidate { int key,slot; float score; };
+    Candidate wanted[col::ServerSlots];
+    unsigned n=0;
+    // Sweep up to one second ahead, keeping the current support first.
+    const float lead=fminf(1.f,48.f/fmaxf(1.f,hypotf(vx,vy)));
+    vx*=lead; vy*=lead;
+    const float len2=vx*vx+vy*vy;
+    for (int i=0;i<count;++i) {
+        const auto& p=list[i];
+        if (!p.custom) continue;
+        int key=dl.index(p.custom);
+        if (key<0 || rejected[key] || noCollisionData[key] || !inHours(dl.models[key])) continue;
+        float dx=p.matrix[12]-x,dy=-p.matrix[14]-y,dz=p.matrix[13]-z;
+        float t=len2>0 ? fminf(1,fmaxf(0,(dx*vx+dy*vy)/len2)) : 0;
+        int slot=-1;
+        for (unsigned j=0;j<col::ServerSlots;++j)
+            if (physics[j].id==p.custom) { slot=int(j); break; }
+        float radius=slot<0 ? 0 : physics[slot].data.radius/16.f;
+        const float lateral=fmaxf(0,hypotf(dx-t*vx,dy-t*vy)-radius);
+        const float vertical=destination ? 0 : fmaxf(0,fabsf(dz)-radius);
+        if (lateral>64 || vertical>64) continue;
+        float score=lateral*lateral+vertical*vertical+100*t*t;
+        if (dz<=0 && dz>=-4-radius) score*=.5f;
+        if (slot>=0) score=score*.8f-.01f;
+        unsigned pos=0;
+        while (pos<n && wanted[pos].key!=key) ++pos;
+        if (pos<n && wanted[pos].score<=score) continue;
+        if (pos==col::ServerSlots) {
+            if (wanted[n-1].score<=score) continue;
+            --pos;
+        } else if (pos==n) ++n;
+        while (pos && wanted[pos-1].score>score) { wanted[pos]=wanted[pos-1]; --pos; }
+        wanted[pos]={key,slot,score};
+    }
+
+    // Reserve existing candidates before admitting new records. A model
+    // displaced by the byte limit must not trigger another read every tick.
+    bool keep[col::ServerSlots]{},reserved[col::ServerSlots]{};
+    for (unsigned i=0;i<n;++i) if (wanted[i].slot>=0) reserved[wanted[i].slot]=true;
+    // Bound disk work even when several large DFFs share a destination.
+    constexpr unsigned maxFile=FileMiB*1024*1024;
+    unsigned used=0,reads=destination ? 4 : 1,readBytes=0;
+    for (unsigned i=0;i<col::ServerSlots;++i) if (!reserved[i] && physics[i].id) {
+        physics[i].clear(i);
+        result.changed=true;
+    }
+    for (unsigned i=0;i<n;++i) {
+        auto& w=wanted[i];
+        const auto& m=dl.models[w.key];
+        if (w.slot>=0) {
+            const auto bytes=physics[w.slot].data.length;
+            if (bytes>col::ServerBytes-used) break;
+            used+=bytes;
+            keep[w.slot]=true;
+            continue;
+        }
+        if (blockedKey==w.key && blockedSpace==col::ServerBytes-used) break;
+        if (m.size[0]>maxFile) { noCollisionData.set(w.key); continue; }
+        if (!reads || m.ready!=3 || m.size[0]>maxFile-readBytes) {
+            if (destination && w.score<=64) result.pending=true;
+            continue;
+        }
+        --reads;
+        mem::Scratch tmp;
+        readBytes+=m.size[0];
+        auto* data=static_cast<uint8_t*>(tmp.alloc(m.size[0]));
+        if (!data) break;
+        size_t length=0;
+        const auto* chunk=session.readModel(m,0,data) ?
+            dff_collision_chunk(data,m.size[0],&length) : nullptr;
+        worldcol_entry entry{};
+        if (!chunk || !worldcol_parse_server(chunk,length,&entry) || !entry.record ||
+            entry.length>col::ServerBytes) {
+            free(entry.record);
+            noCollisionData.set(w.key);
+            continue;
+        }
+        if (entry.length>col::ServerBytes-used) {
+            blockedKey=w.key;
+            blockedSpace=col::ServerBytes-used;
+            free(entry.record);
+            break;
+        }
+        unsigned victim=0;
+        while (victim<col::ServerSlots && (keep[victim] || reserved[victim])) ++victim;
+        if (victim==col::ServerSlots) { free(entry.record); break; }
+        auto& c=physics[victim];
+        c.data=entry;
+        c.id=m.id;
+        c.record=col::bindServerModel(victim,entry.record,entry.radius);
+        if (c.record<0) { c.clear(victim); break; }
+        keep[victim]=true;
+        used+=entry.length;
+        result.changed=true;
+    }
+    for (unsigned i=0;i<col::ServerSlots;++i) if (!keep[i] && physics[i].id) {
+        physics[i].clear(i);
+        result.changed=true;
+    }
+    return result;
 }
 
 unsigned mp_material_texture(const mp_material* mat) {
@@ -260,7 +372,6 @@ bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,f
     focusX=x; focusY=y; focusZ=z;
     const auto& dl=modelSession().downloads;
     // Rank distinct models, with a small eviction margin for resident ones.
-    // A full pool of distant visible props must not starve nearby collision.
     struct Candidate { int key,slot; float score; } wanted[ObjectSlots]{};
     unsigned n=0;
     for (int i=0;i<count;i++) {
@@ -305,7 +416,7 @@ bool mp_game::streamObjects(const mp_placement* list,int count,float x,float y,f
         }
         auto& o=serverObjects[victim];
         o.clear();
-        if (!o.geometry(dl.models[w.key].id,victim)) {
+        if (!o.geometry(dl.models[w.key].id)) {
             o.clear();
             rejected[w.key]=true;
         }

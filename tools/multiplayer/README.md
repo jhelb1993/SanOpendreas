@@ -52,6 +52,32 @@ The headless Linux client must reach spawn with 39,001 records and no
 server ACK rate warnings. This measures list handling and file reuse.
 It does not load 39,001 distinct meshes into memory.
 
+## Custom map collision
+
+The custom object renderer and the packed collision cache have independent
+limits. Packed data grows with demand. The byte limit applies to retained
+records after a pass and excludes the source DFF, parser scratch and metadata.
+
+| Build | Mesh slots | Collision slots | Packed data | DFF limit per collision pass |
+| --- | ---: | ---: | ---: | ---: |
+| 3DS | 4 | 16 | 512 KiB | 2 MiB |
+| Vita | 8 | 32 | 1 MiB | 4 MiB |
+| Low-end, Android, Switch | 24 | 64 | 2 MiB | 16 MiB |
+| Default | 24 | 128 | 4 MiB | 16 MiB |
+
+Downloads remain serial with a 128 MiB session transfer limit. Cache hits
+must match the advertised size and CRC. Missing, malformed, rejected and
+out-of-budget records use the base collision where available. Models outside
+their world or time window are hidden. A distant model with a large offset
+between its origin and its floor may need to stream in before the client
+knows its radius.
+
+The Linux test above adds 200 object IDs sharing a cone asset. It forces
+mesh eviction, checks ground contact, then uses SetPlayerPosFindZ on an
+elevated object 100 m away. A separate placement checks vehicle prefetch
+80 m ahead. This exercises ID pressure with small records. Measure large
+unique files and frame times on hardware separately.
+
 ## Server corrections for thrown grenades
 
 This optional open.mp side script runs the grenade simulation for the
@@ -316,6 +342,45 @@ and spawns the player automatically. Replace 18217 with the test port.
 The frontend retries after 2, 4 and 8 seconds. Back cancels the wait.
 Explicit disconnects, bans, invalid passwords and rejected joins end the
 attempt. Changing servers clears the previous server's gameplay state.
+
+### Server clock and weather
+
+With the pickup fixture, use `/tests` and select **Run clock** for rain at
+23:58. **Global hour** broadcasts hour 15 and requests sunny weather.
+The running player clock keeps its own time and the weather changes at
+the next transition. **Freeze hour** pauses the clock, broadcasts hour 6
+and applies fog immediately. The minute stays unchanged. Global hour
+changes affect every player on the test server.
+
+The Linux `--pickups` test advances to 23:59 and checks the frozen time
+of 06:59, the weather slots, and SCM 00BF and 01BD. The packet test
+covers the 30-bit timer and ignores updates while the clock runs.
+
+### Player data and HUD
+
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --pickups` to check
+the HUD in the Linux client. In the pickup fixture, open `/tests` and
+select **Player HUD**. The server assigns Driver_ followed by the player
+ID, resets the wallet, adds $125 and deducts $200. Expect a red $75 debt,
+six stars and a two-line message. **Clear player HUD** resets the wallet
+and stars and hides the message. The session name lasts until disconnect.
+The score is independent of cash. The client requests another sample
+after more than three seconds while the scoreboard is open.
+
+### Server menus and scoreboard
+
+Run `python3 tools/tests/mp_streaming.py ~/OmpServer --menus` for the
+two-client Linux test. It checks menu selection, cancellation and two
+scoreboard clicks against the open.mp server log.
+
+Hold Tab to view the scoreboard. Click ID to restore local-first order,
+Player for alphabetical order or Score for highest first. Backspace
+cycles through the same orders. On a controller use the menu delete
+button (X on SDL controllers, Y on 3DS). The active heading turns green.
+Use Up and Down to select a player and Left and Right to change pages.
+Press Enter or double-click a player to notify the server. The server
+decides what happens next. NPCs stay in the game but do not appear in
+the scoreboard.
 
 ### Legacy SA:MP menus
 
@@ -724,7 +789,13 @@ The actor fixture also provides the following buttons under `/tests`.
   at the actor spawn.
 - **Bubble (2 players)** shows a five-second message to nearby peers.
 
-For a two-client wire test, run `build/multiplayer-test --hud-watch 17949`
+The **Long bubble** menu item lets a second player check line wrapping
+and head tracking during movement. Run `make multiplayer-test` and
+`python3 tools/tests/mp_streaming.py ~/OmpServer --hud` to start a temporary
+server and both clients. The observer checks the message and range.
+Use `--avatars` separately to test attached labels and the avatar renderer.
+
+For a server already running the actor fixture, run `build/multiplayer-test --hud-watch 17949`
 and `build/multiplayer-test --hud-send 17949` concurrently. Replace 17949
 with the local fixture port. Both clients disconnect automatically.
 

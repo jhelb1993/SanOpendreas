@@ -1,6 +1,6 @@
 #include <open.mp>
 #if !defined VISIBILITY_MENU
-const TestRows = 10;
+const TestRows = 15;
 new gateType[MAX_PLAYERS];
 new TestActions[][][] = {
     {"3D pickups", "/models"},
@@ -12,6 +12,11 @@ new TestActions[][][] = {
     {"Scoreboard", "/scoretest"},
     {"Pool stress", "/poolstress"},
     {"Next checkpoint", "/gate"},
+    {"Player HUD", "/playerhud"},
+    {"Clear player HUD", "/clearplayerhud"},
+    {"Run clock", "/runclock"},
+    {"Global hour", "/globalhour"},
+    {"Freeze hour", "/freezehour"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -87,6 +92,47 @@ stock PickupCommand(playerid, const cmdtext[]) {
     new Float:x,Float:y,Float:z;
     GetPlayerPos(playerid,x,y,z);
     #if !defined VISIBILITY_MENU
+        if (!strcmp(cmdtext,"/runclock")) {
+            if (TestActive(playerid)) TestClose(playerid);
+            TogglePlayerClock(playerid,false);
+            SetPlayerTime(playerid,23,58);
+            SetPlayerWeather(playerid,8);
+            TogglePlayerClock(playerid,true);
+            return 1;
+        }
+        if (!strcmp(cmdtext,"/globalhour")) {
+            if (TestActive(playerid)) TestClose(playerid);
+            SetWorldTime(15);
+            SetPlayerWeather(playerid,1);
+            return 1;
+        }
+        if (!strcmp(cmdtext,"/freezehour")) {
+            if (TestActive(playerid)) TestClose(playerid);
+            TogglePlayerClock(playerid,false);
+            SetWorldTime(6);
+            SetPlayerWeather(playerid,9);
+            return 1;
+        }
+        if (!strcmp(cmdtext,"/playerhud")) {
+            if (TestActive(playerid)) TestClose(playerid);
+            new name[24];
+            format(name,sizeof name,"Driver_%d",playerid);
+            SetPlayerName(playerid,name);
+            ResetPlayerMoney(playerid);
+            GivePlayerMoney(playerid,125);
+            GivePlayerMoney(playerid,-200);
+            SetPlayerWantedLevel(playerid,6);
+            GameTextForPlayer(playerid,"First",8000,4);
+            GameTextForPlayer(playerid,"~r~Debt~N~~h~$75",8000,3);
+            return 1;
+        }
+        if (!strcmp(cmdtext,"/clearplayerhud")) {
+            if (TestActive(playerid)) TestClose(playerid);
+            ResetPlayerMoney(playerid);
+            SetPlayerWantedLevel(playerid,0);
+            HideGameTextForPlayer(playerid,3);
+            return 1;
+        }
         if (!strcmp(cmdtext,"/gate")) {
             new kind=gateType[playerid];
             gateType[playerid]=(kind+1)%9;

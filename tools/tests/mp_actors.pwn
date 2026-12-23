@@ -19,6 +19,7 @@ new TestActions[][][] = {
     {"HUD and sound", "/hudtest"},
     {"Clear icons", "/clearicons"},
     {"Bubble (2 players)", "/bubble"},
+    {"Long bubble", "/longbubble"},
     {"3D sound", "/spatial"},
     {"Timed animation", "/timed"},
     {"Spawn NPC", "/bot"},
@@ -73,6 +74,7 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
         RemovePlayerMapIcon(playerid, 99);
     }
     else if (!strcmp(cmdtext,"/bubble",true)) SetPlayerChatBubble(playerid,"Hello {50FF99}world!",0xFFFFFFFF,35.0,5000);
+    else if (!strcmp(cmdtext,"/longbubble",true)) SetPlayerChatBubble(playerid,"Follow this message while I walk, crouch and get into a vehicle. {50FF99}Watch the line breaks.",0xFFFFFFFF,35.0,10000);
     else if (!strcmp(cmdtext,"/spatial",true)) PlayerPlaySound(playerid,1131,2496.6,-1660.0,13.35);
     else if (!strcmp(cmdtext,"/bot",true)) {
         if (NPC_IsValid(bot)) NPC_Destroy(bot);

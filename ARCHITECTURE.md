@@ -537,8 +537,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   clearance. CVehicle::CanPedJumpOutCar speed limits are converted from
   50 Hz units to m/s. Cars use squared speeds 250–1250 and bikes start
   at 175. Stage::JumpOut keeps driving until CTaskSimpleCarJumpOut's
-  release threshold (70 ms for cars, 350 ms for bikes and quads). The
-  walker keeps the PED rollout cursor (1052/1053) and applies both IFP
+  release threshold (70 ms for cars, 350 ms for bikes and quads).
+  On a forward manual BMX or motorcycle jump, check the ground and
+  clearance behind the moving rear tyre at input and on each exit tick.
+  A short arc moves the rider back relative to the saddle. The driverless
+  bike coasts upright until it slows below 4 m/s or leans past 0.85 rad.
+  These limits and the arc approximate the motion. Impact ejections and
+  scripted bailouts keep their side exits. PC_TEST_DRIVE with PC_TEST_RULES
+  and PC_TEST_BIKE covers rear clearance and coast on models 481 and 522.
+  The walker keeps the PED rollout cursor (1052/1053) and applies both IFP
   root axes plus the initial speed shift, decayed by 0.96 per 50 Hz tick
   through 450 ms or 733 ms respectively. Getup uses GETUP_FRONT (1156).
   A clean exit has no fixed damage charge. Hard landings use the normal
@@ -569,8 +576,10 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   can submit one line of up to 128 bytes via RPC 50 (slash) or 101 (chat).
   Invalid formats skip through PARAM_END to preserve VM alignment.
   Allow 60 s for a live mode reload, with the normal 10 s silence limit.
-  RPC 60 offsets the radar zone flash phase without changing local physics
-  or timeout clocks. Legacy RPC 161 sets the objective on a
+  RPC 60 follows CGame::SetTimer. With the HUD clock stopped, the low
+  30 bits anchor the radar zone flash phase and GET_GAME_TIMER (01BD).
+  A running HUD clock ignores new samples. WAIT, physics and network
+  timeouts use local time. Leaving multiplayer removes the VM offset. Legacy RPC 161 sets the objective on a
   nonzero flag and always applies the lock. RPC 24 replaces both flags.
   TODO_SAMP.md tracks game packet and RPC IDs. The diagnostic mask only
   controls logging. Unknown IDs log once per connection, without payloads.
@@ -961,8 +970,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and moves the final entry into the hole. GMX and leave free all strings
   and overflow pages. Draw only live entries and look up attached owners
   by peerSlot or carSlot, checking the current render ID after swaps. Resolve
-  player and vehicle offsets each frame, test distance and optional line
-  of sight and draw multiline text with inline colours through the HUD.
+  player and vehicle offsets each frame. Check range from the local
+  player centre to the label or its owner before adding offsets. During
+  spectating use the camera for attached owners. Use the rendered seat
+  basis and HAnim head sample (tag 5) from captureBones. After 150 ms
+  or a posture mismatch use a seated, crouching or standing fallback.
+  Add player offsets in world axes and lift by 5% of camera distance.
+  Vehicle offsets rotate in all three axes. Project through the active
+  camera and apply the server LOS flag at the final label position.
   The local vehicle (17777), world (17778) and avatar (17779) fixtures
   expose /tests as the common demo entry point. Keep mp_test_menu.inc
   beside each Pawn source when compiling. Register future demo actions
@@ -1098,12 +1113,24 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - The multiplayer scoreboard uses join/quit (137/138), name and colour
   changes (11/72) and signed score plus ping pairs (155). Its roster
   holds 1000 IDs independently of the streamed actor pool. Only the
-  scoreboard and stat queries request updates, at most once every two
-  seconds. Missing samples display a dash and return zero to scripts.
-  RPC 23 sends a confirmed player selection with source 0. Server
-  dialogs and TextDraw selection take priority over this local panel.
+  scoreboard and stat queries request updates. The first sample is
+  immediate. CNetGame::UpdatePlayersInfo waits over 3000 ms between
+  requests. Missing samples display a dash and return zero to scripts.
+  RPC 11 commits a name only on success (1). The session name appears
+  in the joining panel and roster without changing the saved nickname.
+  ScoreList rebuilds on roster and score changes or a sort request.
+  The default order puts the local player first and skips NPCs. The
+  other orders compare names bytewise or signed scores descending.
+  A join serial distinguishes reused slots even within one frame.
+  A double click must target the same player and the same connection.
+  RPC 23 sends a confirmed player selection with source 0 on reliable
+  ordered channel 0. The send index survives mode changes and resets
+  on a new connection. Server dialogs and TextDraw selection take priority over this local panel.
   SAMPFUNCS 0B2A/0B65 read ping/score, 0BD5/0BD6 query and change
-  visibility. Stock 0109–010B still refer to the player's wallet.
+  visibility. RPC 18 applies a signed delta to a 32-bit wallet and
+  RPC 20 clears it. The HUD and STORE_SCORE (010B) read the resulting
+  signed balance. RPC 133 sets the HUD stars read by 01C0 without
+  starting a local police chase.
   For a two-client test, run multiplayer-test --spectated PORT first
   against mp_pickups.pwn and enable PC_TEST_MP_SCORES alongside
   PC_TEST_MP_PICKUPS for the Linux walk test.
@@ -1148,8 +1175,15 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
 - Server map icons use 100 independent slots (56/144). The radar shares
   its sprite table and clipping with 018A. Styles 2 and 3 also draw a
   world marker. Chat bubbles (59) live on streamed peers and use their
-  range, expiry and line of sight. GameText (73) uses seven independent
-  timers for literal strings. PRINT_BIG (00BA) keeps its GXT queue.
+  own range and expiry independently of nameplates. CChatBubble::Draw
+  disables occlusion. src/multiplayer/world_text.h wraps up to 144 bytes
+  at 36 bytes with a 12-byte word margin, preserves colour escapes and
+  computes head clearance from camera distance and line count.
+  ScrDisplayGametext (73) accepts 1–200 bytes. CGame::DisplayGameText
+  clears previous multiplayer prints (00BE) before displaying the new
+  timed text in one of seven styles. Zero duration clears the display.
+  Colours carry across ~n~ and ~N~. Server TextDraws, bubbles and the
+  single-player PRINT_BIG (00BA) GXT queue remain independent.
 - PlayerPlaySound (16), ADD_ONE_OFF_SOUND (018C) and positional reports
   (097A) share ScriptEvent mappings and the PC audio bank queue. Events
   1800–1829 prefetch SCRIPT banks within a 4 MiB allowance. The last
@@ -2137,8 +2171,13 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   after the world and before the HUD. Low-end profiles reduce stars, cloud
   layers and rain streaks. This does not implement framebuffer bloom.
   SA:MP InitGame reads the unaligned time and weather after marker mode.
-  RPCs 29, 30, 94 and 152 set player time, clock progression, world hour
-  and weather. RPC 30 also controls clock visibility. RPC 133 sets the
+  RPC 29 sets both hour and minute (00C0). RPC 30 controls clock
+  progression and visibility. ScrToggleClock snapshots the running
+  time on pause. RPC 94 changes only the held hour, preserving minutes.
+  GET_TIME_OF_DAY (00BF) reads the active view clock. RPC 152 records
+  the clock mode at receipt, even for multiple updates per frame.
+  A stopped clock sets old, new and forced weather immediately (01B6).
+  A running clock sets the forced target for the next transition (01B5). RPC 133 sets the
   local wanted readout (0–6) for the HUD and SCM queries 01C0/010F.
   Only the server changes this online value. Offline crime and dispatch
   stay suspended. RPC 111 and offline SCM 02A3 select the same letterbox
@@ -2930,7 +2969,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   time windows. The pool holds 24 models on desktop, 8 on Vita and 4
   on 3DS. File limits for rendering are 16, 4 and 2 MiB respectively.
   Rank distinct models by distance with a retention margin for resident
-  objects. Each tick handles one DFF with its embedded COL, one TXD upload
+  objects. Each graphics tick handles one DFF, one TXD upload
   or one geometry reduction. For eligible meshes the renderer selects the
   reduced index list beyond 42 m or six bounding radii, whichever is larger.
   Use the base mesh during streaming. Rejected objects select the SA:MP
@@ -2943,8 +2982,17 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   pool and clears on world, manifest and session changes. Stock sources
   use the world texture cache. The 3DS renderer borrows its C3D texture
   directly for the primitive. Missing names preserve the mesh texture.
-  Embedded COL2–COL4 records up to 512 KiB
-  use the shared world collision packer. Missing or invalid COL falls back
+  The independent collision cache reads the CRC-checked DFF and packs its
+  embedded COL2–COL4 chunk (up to 512 KiB) without loading a mesh or TXD.
+  See [profile budgets](tools/multiplayer/README.md#custom-map-collision).
+  Rank distinct models along a one-second vehicle sweep capped at 48 m,
+  favouring nearby supports and retaining loaded models by bounding radius.
+  Only scene placements participate. A normal pass reads one file. Spawn
+  and teleport passes can read four within the same aggregate file limit.
+  For RPC 13, prioritise the destination column before resolveGround.
+  Wait at most two seconds for nearby records and world streaming.
+  Rebuild the scene after slot changes before querying ground. A graphics
+  eviction alone leaves the packed collision bound. Missing or invalid COL falls back
   to the base collision. Server slots borrow records outside the world LRU
   and discard near references before eviction. Time windows and virtual
   worlds also control collision. The SDL host checks buildings and online

@@ -90,6 +90,12 @@ public OnPlayerCommandText(playerid, cmdtext[]) {
         SetObjectMaterial(cone, 0, -1001, "server_only", "missing");
     else if (!strcmp(cmdtext, "/stock"))
         SetObjectMaterial(cone, 0, 1337, "swat.txd", "swat");
+    else if (!strcmp(cmdtext, "/dense")) {
+        for (new i=0;i<200;i++)
+            CreateObject(-2000-i,2498.0+float(i%20),-1663.5+float(i/20),12.8,0.0,0.0,0.0);
+        CreateObject(-2200,2595.0,-1663.5,80.0,0.0,0.0,0.0);
+    }
+    else if (!strcmp(cmdtext, "/probe")) SetPlayerPosFindZ(playerid,2595.0,-1663.5,90.0);
     else if (!strcmp(cmdtext, "/away")) SetPlayerVirtualWorld(playerid, 7);
     else if (!strcmp(cmdtext, "/home")) SetPlayerVirtualWorld(playerid, 0);
     else return 0;

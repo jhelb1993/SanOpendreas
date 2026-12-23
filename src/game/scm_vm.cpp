@@ -5211,7 +5211,7 @@ int Vm::stepThread(Thread& t,bool& traced) {
 	case 0x0000: // NOP
 		return 0;
 	case 0x01BD: // GET_GAME_TIMER
-		storeGlobalOrLocalInt((int32_t)m_timeMs);
+		storeGlobalOrLocalInt((int32_t)(m_timeMs+m_gameTimerOffset));
 		return 0;
 	case 0x0001: // WAIT ms
 		collectParams(t, 1);

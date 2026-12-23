@@ -4102,6 +4102,26 @@ static void rulesTest() {
                 assert(ticks>36 && ticks<60 && rider.knockOffSpeed);
             }
             rider=base;
+            rider.speed=15;
+            const auto beforeJump=p;
+            pc_actions dismount{};
+            dismount.interact=1;
+            for (int frame=1;frame<=22;frame++) {
+                pc_play_move(&view,&dismount,0,0,0,1.f/60);
+                dismount.interact=0;
+                if (frame==11) assert(p.z>base.groundZ+.3f);
+            }
+            const float dx=rider.x-p.x,dy=rider.y-p.y;
+            assert(!rider.occupied && rider.coast && player::isDown());
+            assert(-dx*sinf(rider.heading)+dy*cosf(rider.heading)>-m.wheel[2][1]);
+            assert(fabsf(dx*cosf(rider.heading)+dy*sinf(rider.heading))<.05f);
+            const float x=rider.x,y=rider.y;
+            for (int i=0;i<12;i++) coastStep(rider);
+            fprintf(stderr,"Bike %d rear jump, coasting %.2f m\n",model,hypotf(rider.x-x,rider.y-y));
+            assert(hypotf(rider.x-x,rider.y-y)>2 && fabsf(rider.roll)<.4f);
+            pc_walk_resume(beforeJump.x,beforeJump.y,beforeJump.z);
+            p=beforeJump;
+            rider=base;
             assert(run({0xd0,9,I,1}));
         }
         auto& target=cars[1];
@@ -7544,7 +7564,8 @@ static void driveTest() {
                 assert(g.selecting && mp_pointer(34,60,640,448,1));
                 poll(24);
                 assert(mp_server_menu() && !g.selecting && g.menu()->columns==2);
-                assert(g.menuRow==0 && !strcmp(g.menu()->header[1],"Status"));
+                mp_scores(1);
+                assert(!mp_scores_open() && g.menuRow==0 && !strcmp(g.menu()->header[1],"Status"));
                 capture("garage-menu",true);
                 assert(!mp_pointer(480,316,960,720,1) && g.menuRow==0);
                 mp_keypress(MP_DOWN,t);
@@ -7563,6 +7584,30 @@ static void driveTest() {
                 mp_keypress(MP_BACK,t);
                 poll(24);
                 assert(!mp_modal() && g.lines && !strcmp(g.history[(g.lines-1)%mp::Session::History].text,"Menu exit received."));
+                if (getenv("PC_TEST_MP_SCORES")) {
+                    assert(g.id==1 && !strcmp(g.nickname(0),"WatchTarget"));
+                    mp_chat_open(); mp_text("/scoretest"); mp_chat_send(); poll(18);
+                    mp_scores(1);
+                    poll(205);
+                    assert(mp_scores_open() && g.scores[1].points==-42 && g.scores[0].known);
+                    // Player name ascending, then signed score descending.
+                    assert(mp_pointer(200,90,640,360,1));
+                    assert(mp_pointer(200,115,640,360,1));
+                    assert(mp_pointer(390,90,640,360,1));
+                    assert(mp_pointer(200,115,640,360,2) && mp_scores_open());
+                    assert(mp_pointer(200,115,640,360,1));
+                    assert(mp_pointer(200,115,640,360,2) && !mp_scores_open());
+                    poll(15);
+                    mp_scores(1);
+                    poll(205);
+                    assert(g.scores[1].points==-35);
+                    mp_keypress(MP_DOWN,t);
+                    mp_keypress(MP_DELETE,t);
+                    mp_keypress(MP_DELETE,t);
+                    mp_keypress(MP_ACCEPT,t);
+                    assert(!mp_scores_open());
+                    poll(20);
+                }
                 fprintf(stderr,"Legacy menus: click, blocked row, navigation, reopen and exit OK\n");
                 return;
             }
@@ -10125,6 +10170,48 @@ static void driveTest() {
                                    mp_game::customCollision(-1000)>=0);
                 }
                 fprintf(stderr,"DL world round trip, skin, collision and cache reuse OK\n");
+                const auto& live=mp_game::radarSession();
+                mp_chat_open(); mp_text("/dense"); mp_chat_send();
+                for (int i=0;i<240;i++) {
+                    SDL_Delay(10);
+                    mp_tick(t+=10,&view);
+                }
+                int count=0;
+                const auto* scene=mp_placements(&count);
+                unsigned visibleMeshes=0,solids=0;
+                for (int id=-2000;id>-2200;--id) {
+                    visibleMeshes+=mp_game::customTriangles(id,10)>0;
+                    solids+=mp_game::customCollision(id)>=0;
+                }
+                fprintf(stderr,"Dense DL map %d placements, %u meshes and %u collisions\n",count,visibleMeshes,solids);
+                assert(count>=201 && visibleMeshes>0 && solids>visibleMeshes);
+                assert(mp_game::customCollision(-2200)<0);
+                // Force a graphics-only eviction while keeping the physical map.
+                for (int i=0;i<60;i++)
+                    mp_game::streamObjects(scene,count,2516,-1655,13,view.clock.hour);
+                assert(!mp_game::customTriangles(-1000,10) && mp_game::customCollision(-1000)>=0);
+                col::update(2496,-1663.5f,16);
+                col::Hit hit{};
+                assert(col::groundAt(2496,-1663.5f,16,14,hit) && hit.onlineSlot && hit.surface==9);
+                mp_chat_open(); mp_text("/probe"); mp_chat_send();
+                for (int i=0;i<240;i++) {
+                    SDL_Delay(10);
+                    mp_tick(t+=10,&view);
+                    if (!live.findZ && fabsf(live.spawn.x-2595)<.1f) break;
+                }
+                fprintf(stderr,"DL teleport target %.2f, player Z %.2f\n",live.spawn.z,player::g.z);
+                assert(!live.findZ && fabsf(live.spawn.z-83.25f)<.02f && player::g.z>=81.75f);
+                assert(mp_game::customCollision(-2200)>=0 && mp_game::customCollision(-1000)<0);
+                // A second model 80 m ahead is outside the stationary radius.
+                mp_placement road{};
+                road.custom=-2250;
+                road.matrix[12]=2675;
+                road.matrix[13]=80;
+                road.matrix[14]=1663.5f;
+                mp_game::streamCollision(&road,1,2595,-1663.5f,82,view.clock.hour,0,0,false);
+                assert(mp_game::customCollision(-2250)<0);
+                mp_game::streamCollision(&road,1,2595,-1663.5f,82,view.clock.hour,32,0,false);
+                assert(mp_game::customCollision(-2250)>=0);
             }
         }
         if (!getenv("PC_TEST_MP_AVATARS")) while (!pc_hud_step(&view)) {}
@@ -10524,9 +10611,11 @@ static void driveTest() {
                 0x65,11,I,local,G,80,0,0x2a,11,I,local,G,84,0,0x4e,0,
                 0xd6,11,I,0,0xd5,11,0x4e,0,
                 0x39,11,scm::PARAM_GLOBAL_LONG_STR,92,0,G,88,0,
-                0x3a,11,scm::PARAM_GLOBAL_LONG_STR,108,0,0x4e,0
+                0x3a,11,scm::PARAM_GLOBAL_LONG_STR,108,0,0x4e,0,
+                0x0b,1,I,0,G,120,0,0xc0,1,I,0,G,124,0,0x4e,0,
+                0xbf,0,G,128,0,G,132,0,0xbd,1,G,136,0,0x4e,0
             };
-            assert(vm.openBuffer(script,sizeof script,128));
+            assert(vm.openBuffer(script,sizeof script,144));
             auto run=[&](int offset) {
                 int tid=vm.startThread(offset,0,"SCORES");
                 assert(tid>=0);
@@ -10540,16 +10629,19 @@ static void driveTest() {
                 assert(vm.globalInt(108)==0x706f6f6c);
             }
             assert(run(0) && mp_modal());
-            poll(245);
+            poll(325);
             run(8);
             assert(vm.globalInt(80)==-42 && vm.globalInt(84)>=0);
             capture("scoreboard",true);
-            if (local) assert(mp_pointer(320,130,640,360,2));
+            if (local) {
+                assert(mp_pointer(320,130,640,360,1));
+                assert(mp_pointer(320,130,640,360,2));
+            }
             else mp_keypress(MP_ACCEPT,t);
             assert(!mp_modal());
             poll();
             mp_scores(1);
-            poll(230);
+            poll(330);
             run(8);
             assert(vm.globalInt(80)==-35);
             assert(!run(24) && !mp_modal());
@@ -10579,6 +10671,38 @@ static void driveTest() {
                 assert(mp_pointer(34,122,640,448,1));
                 poll(150);
                 checkPools(0,0);
+                auto hudAction=[&](int y) {
+                    mp_chat_open(); mp_text("/tests"); mp_chat_send(); poll();
+                    assert(mp_pointer(34,y,640,448,1));
+                    poll();
+                    assert(!mp_modal());
+                    run(47); // STORE_SCORE and STORE_WANTED_LEVEL
+                };
+                hudAction(262);
+                assert(!strcmp(g.nickname(g.id),"Driver_0"));
+                assert(vm.globalInt(120)==-75 && vm.globalInt(124)==6);
+                assert(g.scores[g.id].points==-35);
+                assert(!*g.banners[4].text && !strcmp(g.banners[3].text,"~r~Debt~N~~h~$75"));
+                capture("player-hud",true);
+                hudAction(282);
+                assert(!vm.globalInt(120) && !vm.globalInt(124) && !*g.banners[3].text);
+                puts("Server rename, debt, reset, stars and GameText replacement through HUD and SCM OK");
+                hudAction(302);
+                assert(!view.clock_paused && mp_game::showClock() && g.timerSynced);
+                assert(view.clock.hour==23 && view.clock.minute==58);
+                assert(weather::g.oldType==8 && weather::g.newType==8 && weather::g.forcedType==8);
+                for (int i=0;i<11;i++) pc_world_move(&view,0,0,0,0,0,.1f);
+                hudAction(322);
+                assert(view.clock.hour==23 && view.clock.minute==59);
+                assert(weather::g.oldType==8 && weather::g.newType==8 && weather::g.forcedType==1);
+                hudAction(342);
+                assert(view.clock_paused && !mp_game::showClock());
+                assert(view.clock.hour==6 && view.clock.minute==59);
+                assert(weather::g.oldType==9 && weather::g.newType==9 && weather::g.forcedType==9);
+                run(63); // GET_TIME_OF_DAY and GET_GAME_TIMER
+                assert(vm.globalInt(128)==6 && vm.globalInt(132)==59);
+                assert(uint32_t(vm.globalInt(136))==g.serverTime(t));
+                puts("Running clock, global hour, frozen minute, weather targets and server timer OK");
             }
         }
         if (getenv("PC_TEST_MP_PREVIEW")) {

@@ -213,7 +213,7 @@ class Session {
     void swapCar(Vehicle& active,Vehicle& pending);
     Config config;
     uint32_t sync{}, last{}, started{}, ping{}, sent{}, now{};
-    uint16_t port{}, number{}, cookie{};
+    uint16_t port{}, number{}, cookie{}, sendOrder{};
     struct OmpReceive {
         uint32_t key{};
         bool requested{},negotiated{},active{},pending{};
@@ -340,7 +340,7 @@ class Session {
     MapIcon icons[100];
     struct GameText {
         uint32_t start{},duration{};
-        char text[1025]{};
+        char text[201]{};
     } banners[7];
     struct Traffic {
         uint32_t sent{},received{},bytesOut{},bytesIn{};
@@ -570,7 +570,12 @@ class Session {
                 return hit;
             }
         } bounds;
-        int hour=-1, minute=0, weather=-1;
+        int hour=-1, minute=0, weather=-1, immediateWeather=-1;
+        // Capture clock mode at receipt. A batch may toggle it before rendering.
+        void setWeather(int type) {
+            weather=type;
+            if (!ticking) immediateWeather=type;
+        }
         bool ticking=false, timeChanged=false, widescreen=false;
         uint8_t wanted=0, interior=0;
     } world;
@@ -607,12 +612,13 @@ class Session {
     unsigned hitAge() const { return lastAttacker<0 ? ~0u : now-hitTime; }
     struct Score {
         int32_t points{};
-        uint32_t pingMs{},rgb=0xffffff;
+        uint32_t pingMs{},rgb=0xffffff,joined{};
         bool known{},npc{},hiddenTag{};
         uint8_t alpha=255;
         int16_t x{},y{},z{};
         bool marked{},markerKnown{};
     } scores[1000]{};
+    unsigned scoreRevision{};
     const char* nickname(unsigned who) const {
         if (who>=1000) return "";
         return who==id && !names[who][0] ? config.nick : names[who];
@@ -700,6 +706,7 @@ class Session {
     bool restarting{};
     uint32_t serverTime(uint32_t local) const { return local+clockOffset; }
     uint32_t clockOffset{};
+    bool timerSynced{};
     void onFoot(float x, float y, float z, float angle, float speed,unsigned animation=0,float travelOffset=0,Surf surf={},float climbRate=0,
                 GaitKey gait=GaitKey::None);
     void datagram(const uint8_t *, unsigned);

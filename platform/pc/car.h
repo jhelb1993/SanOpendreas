@@ -118,6 +118,7 @@ struct Car {
     int gear=1;
     uint8_t surface[4];
     unsigned coast;
+    bool rearJump{}; // Manual bike exit and subsequent riderless coast.
     float riderDelay{}; // Send the impact to a network passenger before leaving.
     float knockOffSpeed{}; // Deferred until the vehicle contact solver finishes.
     // Lifetime follows the pool slot, including traffic and network reuse.

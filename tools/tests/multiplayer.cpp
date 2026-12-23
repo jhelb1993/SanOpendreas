@@ -3,7 +3,8 @@
 #include "src/multiplayer/codepage.h"
 #include "src/multiplayer/session.h"
 #include "src/multiplayer/stream_profile.h"
-#include "src/multiplayer/hit.h"
+#include "src/multiplayer/world_text.h"
+#include "src/multiplayer/scoreboard.h"
 #include "platform/pc/drive_aim.h"
 #include "platform/pc/surf_pose.h"
 #include "src/multiplayer/vehicle_follow.h"
@@ -502,8 +503,30 @@ static void recoveryChecks() {
     assert(io.sends==before);
     g.clickMap(1000,-500,0);
     assert(io.sends==before+1);
-    const uint8_t tick[]={0xe8,3,0,0};
+    const uint8_t tick[]={0xe8,3,0,0xc0};
     send(60,tick,4);
+    assert(g.timerSynced && g.serverTime(100)==1000);
+    const uint8_t night[]={23,58},morning[]={6},run[]={1},stop[]={0},rain[]={8},dry[]={1};
+    send(29,night,2);
+    send(94,morning,1);
+    assert(g.world.hour==6 && g.world.minute==58);
+    const uint8_t invalid[]={24,60};
+    send(29,invalid,2);
+    send(29,night,1);
+    send(94,invalid,1);
+    send(152,rain,1);
+    send(30,run,1);
+    send(152,dry,1);
+    assert(g.world.ticking && g.world.immediateWeather==8 && g.world.weather==1);
+    send(60,invalid,2);
+    const uint8_t otherTick[]={3,2,1,0};
+    send(60,otherTick,4);
+    send(94,night,1);
+    assert(g.world.hour==6 && g.world.minute==58);
+    send(29,night,2);
+    assert(g.world.hour==23 && g.world.minute==58);
+    send(30,stop,1);
+    assert(!g.world.ticking);
     assert(g.serverTime(120)==1020);
     send(60,tick,3);
     assert(g.serverTime(120)==1020);
@@ -752,6 +775,56 @@ static void legacyMenuChecks() {
     shortRpc(g)(40,nullptr,0);
     send(77,&id,1);
     assert(!g.menu());
+    g.phase=Phase::Playing;
+    g.id=4;
+    auto rpc=shortRpc(g);
+    uint8_t join[]={3,0,0,0,0,0,0,3,'Z','e','d'};
+    rpc(137,join,sizeof join,1);
+    join[0]=2; join[6]=1;
+    rpc(137,join,sizeof join,2);
+    ScoreList list;
+    list.refresh(g,ScoreList::Default);
+    assert(list.count==2 && list.ids[0]==4 && list.ids[1]==3);
+    unsigned sent=io.sends;
+    g.clickPlayer(2);
+    g.clickPlayer(1000);
+    assert(io.sends==sent);
+    list.refresh(g,ScoreList::Name);
+    assert(!list.click(g,1,1));
+    uint8_t rename[]={3,0,3,'A','c','e',1};
+    rpc(11,rename,sizeof rename,3);
+    list.refresh(g,ScoreList::Name);
+    assert(list.selected==0 && list.ids[0]==3);
+    assert(!list.click(g,1,2)); // Another ID moved under the pointer.
+    uint8_t points[]={3,0,255,255,255,255,0,0,0,0};
+    rpc(155,points,sizeof points,4);
+    list.refresh(g,ScoreList::Points);
+    assert(list.ids[0]==4 && list.ids[1]==3);
+    assert(!list.click(g,1,1));
+    rpc(138,rename,2,5);
+    join[0]=3; join[6]=0;
+    rpc(137,join,sizeof join,6);
+    list.refresh(g,ScoreList::Points);
+    assert(!list.confirmed && !list.click(g,1,2));
+    assert(!list.click(g,1,1) && list.click(g,1,2));
+    rename[6]=2; // Only the exact success flag may commit a rename.
+    rpc(11,rename,sizeof rename,7);
+    assert(!strcmp(g.nickname(3),"Zed"));
+    const uint8_t debt[]={0xb5,0xff,0xff,0xff};
+    rpc(18,debt,sizeof debt,8);
+    assert(int32_t(g.money)==-75);
+    rpc(20,nullptr,0,9);
+    assert(!g.money);
+    g.requestScores();
+    g.update(3000);
+    sent=io.sends;
+    g.requestScores();
+    assert(io.sends==sent);
+    g.update(3001);
+    sent=io.sends;
+    g.requestScores();
+    assert(io.sends==sent+1);
+    puts("Scoreboard NPC exclusion, signed sorting, rename, reused IDs, wallet and 3s throttle OK");
     g.leave();
     puts("Legacy menu cache, invalid replacements, blocked rows, server hide and exit OK");
 #endif
@@ -3652,8 +3725,47 @@ static void serverHudChecks() {
     p[0]=100; g.interfaceRpc(56,p,19);
     auto& r=g.peers[0];
     r.id=23; g.peerSlot[23]=1;
-    uint8_t b[]={23,0,255,0,255,0,0,0,32,65,32,0,0,0,2,'H','i'};
+    uint8_t b[]={23,0,0,255,0,255,0,0,32,65,32,0,0,0,2,'H','i'};
     assert(g.interfaceRpc(59,b,sizeof b) && !strcmp(r.bubble.text,"Hi") && r.bubble.range==10);
+    assert(r.bubble.rgba==0xff00ffff);
+    {
+        using namespace mp::world_text;
+        const mp::Spawn local{10,20,5},owner{10,25,5,90},camera{10,40,5};
+        assert(visible(local,owner,5) && !visible(camera,owner,5));
+        auto vehicle=transform(owner,2,1,3);
+        assert(fabsf(vehicle.x-9)<.001f && fabsf(vehicle.y-27)<.001f && vehicle.z==8);
+        mp::Spawn tilted=owner;
+        tilted.pitch=1.57079633f;
+        assert(fabsf(transform(tilted,0,1,0).z-6)<.001f);
+        tilted.pitch=0;
+        tilted.roll=1.57079633f;
+        assert(fabsf(transform(tilted,1,0,0).z-4)<.001f);
+        mp::HitPose bones{};
+        bones.set(5,.1f,.2f,.25f);
+        const auto sampled=head(owner,bones,true,false,true);
+        assert(fabsf(sampled.x-9.8f)<.001f && fabsf(sampled.y-25.1f)<.001f && sampled.z==5.25f);
+        assert(head(owner,bones,false,false,true).z<head(owner,bones,false,false,false).z);
+        assert(fabsf(bubbleLift(10,1)-.85f)<.001f && fabsf(bubbleLift(10,2)-.995f)<.001f);
+        uint8_t packet[15+145]{};
+        memcpy(packet,b,15);
+        memset(packet+15,'x',145);
+        auto send=[&](int length) {
+            packet[14]=length;
+            assert(g.interfaceRpc(59,packet,15+length));
+        };
+        send(144);
+        assert(strlen(r.bubble.text)==147 && r.bubble.text[36]=='\n');
+        packet[15+26]=' ';
+        send(40);
+        assert(r.bubble.text[26]=='\n' && strlen(r.bubble.text)==40);
+        memcpy(packet+15+31,"{AA00BB}",8);
+        packet[15+26]='x';
+        send(44);
+        assert(strstr(r.bubble.text,"\n{AA00BB}"));
+        send(145);
+        assert(!*r.bubble.text);
+        assert(g.interfaceRpc(59,b,sizeof b));
+    }
     b[14]=4; g.interfaceRpc(59,b,sizeof b);
     assert(!strcmp(r.bubble.text,"Hi"));
     uint8_t line[]={6,0,0,0,32,0,0,0,2,0,0,0,'G','O'};
@@ -3661,9 +3773,18 @@ static void serverHudChecks() {
     line[0]=1; line[4]=50; g.interfaceRpc(73,line,sizeof line);
     line[8]=255; g.interfaceRpc(73,line,sizeof line);
     g.update(15);
-    assert(*g.banners[6].text && *r.bubble.text);
+    assert(!*g.banners[6].text && !strcmp(g.banners[1].text,"GO") && *r.bubble.text);
     g.update(16);
     assert(!*g.banners[6].text && !*r.bubble.text && *g.banners[1].text);
+    g.update(34);
+    assert(!*g.banners[1].text);
+    uint8_t maxText[12+201]={1,0,0,0,50,0,0,0,200};
+    memset(maxText+12,'A',201);
+    g.interfaceRpc(73,maxText,sizeof maxText-1);
+    assert(strlen(g.banners[1].text)==200);
+    maxText[8]=201; maxText[12]='B';
+    g.interfaceRpc(73,maxText,sizeof maxText);
+    assert(g.banners[1].text[0]=='A');
     uint8_t sound[16]={33,4};
     g.interfaceRpc(16,sound,15);
     assert(!g.soundCount);
