@@ -731,7 +731,7 @@ void combatAction(int owner,int type,float x,float y,float z,float angle,float p
     }
     if (!type && pc_fight::strikeCar(owner==int(g.id) ? 1 : owner+1001,x,y,z,angle,range,8)) return;
     if (best>=0 && (owner==int(g.id) || best==int(g.id))) {
-        int before=g.health+g.armour;
+        float before=g.health+g.armour;
         g.impact(owner,best,type,type==4 ? 19.8f : 5.28f);
         if (best==int(g.id) && g.health>0 && g.health+g.armour<before) {
             pc_ped::playerHit();
@@ -1563,7 +1563,7 @@ struct OnlineShop {
             g.armour=100;
             break;
         case scm::ShopItem::Calories: case scm::ShopItem::Meal:
-            g.health=std::min(100,g.health+item->extra);
+            g.health=std::max(g.health,std::min(100.f,g.health+item->extra));
             break;
         default: return;
         }
@@ -3957,23 +3957,35 @@ void mp_tick(uint32_t now, pc_world_view *view) {
     }
     if (!g.riding || g.seat || !g.world.stunts || g.respawned || g.dead() || g.spectating) stunt={};
     if (!g.dead() && !g.spectating) {
-        if (!g.riding && g.launch.pending) pc_walk_launch(g.launch.x,g.launch.y,g.launch.z);
-        if (g.riding && !g.seat && pc_car::selected>=0 && carIDs[pc_car::selected]==g.riding) {
+        if (!g.riding && g.launch.pending) {
+            pc_walk_launch(g.launch.x,g.launch.y,g.launch.z);
+            g.launch={};
+        } else if (g.riding) g.launch={};
+        // The server can put CJ into a vehicle and set its velocity in
+        // one batch. Wait for the matching local chassis to be available.
+        auto expire=[&](mp::Session::Velocity& velocity) {
+            if (velocity.pending && (velocity.vehicle!=g.riding || g.seat || now-velocity.received>2000))
+                velocity={};
+        };
+        expire(g.linear);
+        expire(g.angular);
+        if (g.riding && !g.seat && pc_car::selected>=0 && carIDs[pc_car::selected]==g.riding && pc_car::current().occupied) {
             auto& c=pc_car::current();
             float co=cosf(c.heading),si=sinf(c.heading);
             const auto& v=g.linear;
-            if (v.pending && v.vehicle==g.riding) {
+            if (v.pending) {
                 c.speed=v.y*co-v.x*si; c.lateral=v.x*co+v.y*si; c.vertical=v.z;
                 auto& rail=railPoses[pc_car::selected];
                 if (rail.track>=0) rail.speed=(c.speed*cosf(c.pitch)+c.vertical*sinf(c.pitch))/50;
+                g.linear={};
             }
             const auto& w=g.angular;
-            if (w.pending && w.vehicle==g.riding) {
+            if (w.pending) {
                 pc_car::setWorldTurn(c,w.x,w.y,w.z,false);
+                g.angular={};
             }
         }
-    }
-    g.launch=g.linear=g.angular={};
+    } else g.launch=g.linear=g.angular={};
     g.respawned=false;
     if (g.scene.dirty || followsEntity) rebuildScene();
     if (g.downloads.total) {

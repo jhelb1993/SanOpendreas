@@ -60,7 +60,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
   - Linux checks cover reordered moves and corrections, a tilted platform, two-client rotation and detachment (`--platform`), stopped collision geometry (`--world`) and vehicle deck contact (`PC_TEST_RULES` with `PC_TEST_SURF`). Vita and 3DS are build-only targets for these checks.
 - [x] **6. TextDraws, dialogs and chat** — Compared RPCs 61–62, 83, 93, 101, 105 and 134–135 with `CDialog::Close`, `CTextDrawPool::Draw`, `CTextDrawSelection::UpdateHovered/MsgProc`, `CChat::AddChatMessage` and `ChatStripColorTags`. No game sync packet is required.
   - The Linux `--interface` fixture shows two overlapping labels in reverse ID order, checks a tablist response and an edited input, and waits for mouse release before accepting RPC 83. Chat tests cover CP1250, CP1251, CP1252 and player colours. Existing SAMPFUNCS commands `0AF9`, `0B47`–`0B49` and `0BCA` keep their existing handlers.
-  - **Partial** covers font metrics, wrapping, hover highlighting and platform input. The reference copies input even on cancellation. We discard cancelled input, including passwords. Vita uses the native IME and 3DS uses touch input with D-pad cursor movement. Both handhelds are build-tested only.
+  - **Partial** covers font metrics, wrapping, hover highlighting and platform input. The response now includes the current draft on cancellation when available. Native IME cancellation still depends on the platform supplying the draft. Vita uses the native IME and 3DS uses touch input with D-pad cursor movement. Both handhelds are build-tested only.
 - [x] **7. Camera and spectating** — Compared RPCs 81, 82, 124, 126, 127, 157, 158 and 162 and packet 212 with `CLocalPlayer::ToggleSpectating`, `SpectatePlayer`, `SpectateVehicle`, `ProcessSpectating`, `ScrInterpolateCamera` and `CCamera::SetMoveVector/SetTrackVector`.
   - The Linux `--watch` test uses two clients and a temporary open.mp server. It covers player and vehicle cameras, input with local controls locked, a simulated vehicle stream gap, simultaneous eye and target movement, and release through RPC 52. Unit tests cover clock wrap and a watched passenger in a deferred vehicle.
   - **Partial** covers the custom follow rig, stream-gap recovery and sync timing. The reference needs an available target. We retain the last view during temporary stream loss and allow a pending target to appear. Vita and 3DS are build-tested only.
@@ -151,7 +151,7 @@ and **Verified** requires matching behaviour in the tested scenarios.
   - Legacy servers control virtual worlds through stream changes. DL RPC 48 also supplies a world ID. RPC 43 persists across both kinds of transition and applies before spawn. The client extends storage to 8192 distinct model and centre pairs. LOD models need their own removal when using specific model IDs.
   - Linux packet tests cover repeated spheres, boundary distance, storage growth, reset and train relinking. The open.mp test (`mp_streaming.py --interiors`) checks class selection, callbacks, shared vehicles, world-specific actors and cars, road collision and disconnect.
 
-### Follow-up packages 25–42
+### Follow-up packages 25–44
 
 The 2026-12-22 review compared the local open.mp and SampSourceClone
 revisions listed above. These counts track client parity in the inventories
@@ -216,6 +216,9 @@ that native builds lack. RPC 54 (`NPCConnect`) belongs to bot clients.
 - [x] **41. Player data and HUD** — Compared ScrSetPlayerName, CGame money and wanted handlers, ScrDisplayGametext and CNetGame::UpdatePlayersInfo. The [HUD fixture](tools/multiplayer/README.md#player-data-and-hud) exercises the session name, signed wallet, score, wanted stars and message replacement. RPC verification covers state and timing. Exact Windows typography is outside this check.
 - [x] **42. Server clock and weather** — Compared ScrSetPlayerTime, ScrToggleClock, ScrSetWorldTime, ScrSetWeather and ScrSetIngameTimer with open.mp. The [Linux fixture](tools/multiplayer/README.md#server-clock-and-weather) verifies held minutes, running weather targets, clock visibility and SCM time reads. The core test changes the timer while a script waits.
 
+- [x] **43. Dialog response fidelity** — Compared CDialog::PopulateList, PopulateTable and Close. Empty item lines no longer consume row indices. RPC 62 sends the current draft on cancellation, retains tabs for plain list replies and uses reliable ordered channel 0. The Linux interface fixture exercises blank rows and cancellation. Native IME cancellation and font metrics remain open.
+- [x] **44. Fractional health and vehicle impulses** — Compared CPed::SetHealth/SetArmour, CVehicle::SetHealth and the two velocity RPCs. Preserve fractional corrections through local HUD and vehicle physics, distinguish sub-one HP from death, and hold velocity until the matching chassis is ready. The Linux physics fixture tests fractional health and armour, vehicle correction and launch/spin. SCM integer queries and compressed sync keep their original precision. Local damage and physics timing remain partly approximate.
+
 #### Medium priority
 
 - [x] **35a. Pickup lifecycle and race ring motion** — [Checkpoint tests](tools/multiplayer/README.md#checkpoints-and-pickups) cover RPCs 95/63/131 and 107/37/38/39. Pending contacts expire on teleport, spectating, death and spawn. Compared CPickupPool::SendNotification and CPickupPool::Process with open.mp pickup handling. Normal server rewards remain server-owned. CCheckpoint::Update informs the fixed 25 Hz visual motion of types 7 and 8. The same state is used by SCM 06D5/06D6, 07F3 and 0996. The return to the original height is a local approximation.
@@ -268,7 +271,7 @@ no observed gameplay effect.
 | 11 | SetPlayerName | Yes | - | Handled | Verified | Only success 1 commits the session name. Saved connection settings stay intact. |
 | 12 | SetPlayerPosition | Yes | - | Handled | Partial | Clear vehicle, support and pending motion before placement. |
 | 13 | SetPlayerPositionFindZ | Yes | - | Handled | Partial | SCM 02CE on the destination column, including high and underground objects. Falls back to supplied Z on a miss. |
-| 14 | SetPlayerHealth | Yes | - | Handled | Partial | Server lethal correction |
+| 14 | SetPlayerHealth | Yes | - | Handled | Partial | Float HP through session and local player, including positive values below one and up to 255. Server lethal correction. Sync bytes remain quantized. |
 | 15 | TogglePlayerControllable | Yes | - | Handled | Partial | Control lock with on-foot freeze and input reset. |
 | 16 | PlayerPlaySound | Yes | - | Handled | Pending | Ambient tracks and reset, helicopter controls, one replaceable mission voice and SCM 018C effects. Requires matching local samples and DSST tracks.
 | 17 | SetWorldBounds | Yes | - | Handled | Partial | Exterior walker and driver rebound, warning and on-foot disarm. See package 13 for corner and warp handling. |
@@ -313,10 +316,10 @@ no observed gameplay effect.
 | 59 | SetPlayerChatBubble | Yes | - | Handled | Partial | 144 bytes, 36-byte wrapping, opaque colour, no LOS test. Preserves colour escapes and uses wrap-safe expiry. |
 | 60 | SendGameTimeUpdate | Yes | - | Handled | Verified | Use the low 30 bits only with the clock held. Synchronize 01BD and zone flashing without moving local deadlines. |
 | 61 | ShowDialog | Yes | - | Handled | Partial | Scrolling text, four-column lists and editable input. Font metrics differ. |
-| 62 | OnPlayerDialogResponse | - | Yes | Handled | Partial | Zero-based rows and first-cell colour stripping. Cancelled input stays local. |
+| 62 | OnPlayerDialogResponse | - | Yes | Handled | Partial | Zero-based visible rows, first-cell colour stripping, current draft on cancellation and reliable ordered delivery. Native IME cancellation needs hardware validation. |
 | 63 | PlayerDestroyPickup | Yes | - | Handled | Verified | Delete the matching ID and cancel unsent pickup contact. |
 | 65 | LinkVehicleToInterior | Yes | - | Handled | Verified | Keep streamed state while filtering rendering, collision and shots by interior. |
-| 66 | SetPlayerArmour | Yes | - | Handled | Partial | Armour on vehicle entry and respawn |
+| 66 | SetPlayerArmour | Yes | - | Handled | Partial | Fractional armour through session and local player, up to 255. Armour-first damage retains the existing point accumulator. |
 | 67 | SetPlayerArmedWeapon | Yes | - | Handled | Verified | Inventory selection |
 | 68 | SetSpawnInfo | Yes | - | Handled | Verified | Future spawn team, skin, transform and weapons survive a denied class. |
 | 69 | SetPlayerTeam | Yes | - | Handled | Verified | Team changes apply to local and streamed players independently of colour. |
@@ -340,8 +343,8 @@ no observed gameplay effect.
 | 87 | ClearPlayerTasks | Yes | - | Handled | Partial | Clear clip flags and gait. Reject stale movement after cancellation. |
 | 88 | SetPlayerSpecialAction | Yes | - | Handled | Partial | SCM 0AFD and 0B62. Hand offsets, wrist-aligned cuffs, gait overlays, transitions and loop-only action 68 particles. Requires local models.
 | 89 | SetPlayerFightingStyle | Yes | - | Handled | Pending |  |
-| 90 | SetPlayerVelocity | Yes | - | Handled | Partial | On-foot launch at 50 Hz scale, discarded on freeze or teleport. |
-| 91 | SetVehicleVelocity | Yes | - | Handled | Partial | Driver-only linear and world angular velocity, discarded on seat replacement. |
+| 90 | SetPlayerVelocity | Yes | - | Handled | Partial | On-foot launch at 50 Hz scale, discarded on freeze, teleport or vehicle entry. Native physical drag remains engine-specific. |
+| 91 | SetVehicleVelocity | Yes | - | Handled | Partial | Driver-only linear and world angular velocity. Wait for the matching occupied chassis for up to two seconds. Seat replacement discards impulses. Angular solver limits remain. |
 | 93 | SendClientMessage | Yes | - | Handled | Partial | Inline RGB changes survive wrapping. Line breaks depend on the viewport. |
 | 94 | SetPlayerWorldTime | Yes | - | Handled | Verified | Change the held hour without resetting minutes or overriding the running player clock. |
 | 95 | PlayerCreatePickup | Yes | - | Handled | Partial | 4096 paged slots including legacy drops. Render up to 128 nearby items within 90 m. |
@@ -388,7 +391,7 @@ no observed gameplay effect.
 | 144 | RemovePlayerMapIcon | Yes | - | Handled | Verified | Removal by slot |
 | 145 | SetPlayerAmmo | Yes | - | Handled | Verified | 16-bit ammo update |
 | 146 | SetPlayerGravity | Yes | - | Handled | Pending |  |
-| 147 | SetVehicleHealth | Yes | - | Handled | Partial | Integer HP. Positive health cancels wreck expiry. Repairs can span separate frames. |
+| 147 | SetVehicleHealth | Yes | - | Handled | Partial | Float HP through network pool and physical chassis. Compressed incoming driver sync is integer precision. Positive health cancels wreck expiry. Repairs can span separate frames. |
 | 148 | AttachTrailer | Yes | - | Handled | Partial | Active and deferred tractors share hitch state. |
 | 149 | DetachTrailer | Yes | - | Handled | Partial | Active and deferred tractors share hitch state. |
 | 152 | SetPlayerWeather | Yes | - | Handled | Verified | Apply immediately with the clock held. A running clock changes the forced weather target (01B6/01B5). |

@@ -350,9 +350,9 @@ void Session::transmit(const uint8_t* p,unsigned count,bool reliable,Reliable* s
     Bits b(data, sizeof data);
     b.bits(1);
     b.le(2, number);
-    // CScoreboard::SendNotification uses RELIABLE_ORDERED on channel 0.
+    // CScoreboard::SendNotification and CDialog::Close use RELIABLE_ORDERED on channel 0.
     // Inspect the queued RPC envelope here so retries keep the original index.
-    const bool orderedClick=reliable && count>=16 && p[0]==20 && p[1]==23;
+    const bool orderedClick=reliable && count>=16 && p[0]==20 && (p[1]==23 || p[1]==62);
     b.bits(4, orderedClick ? 9 : reliable ? 8 : 6);
     if (orderedClick) {
         b.bits(5,0);
@@ -1738,12 +1738,12 @@ void Session::respond(bool accept,const char* text) {
         if (dialog.list() && dialog.rows) {
             item=dialog.row;
             text=dialog.line(item+(dialog.style==5));
-        } else if (!dialog.input() || !accept) text="";
+        } else if (!dialog.input()) text="";
         // Send the displayed first column. Colour markup in user input is literal.
         uint8_t data[134]={uint8_t(dialog.id),uint8_t(dialog.id>>8),uint8_t(accept),
                            uint8_t(item),uint8_t(unsigned(item)>>8)};
         unsigned n=0;
-        while (*text && *text!='\r' && *text!='\n' && *text!='\t' && n<128) {
+        while (*text && *text!='\r' && *text!='\n' && (dialog.style<4 || *text!='\t') && n<128) {
             if (dialog.list() && *text=='{' && strspn(text+1,"0123456789abcdefABCDEF")==6 && text[7]=='}') {
                 text+=8;
                 continue;
@@ -2183,8 +2183,32 @@ bool Session::interfaceRpc(unsigned code,const uint8_t* p,unsigned n) {
         Bits b(p+at,n-at);
         unsigned used=0;
         if (!compressedText(b,d.body,used)) return true;
-        for (unsigned i=0;i<used;i++) if (!i || d.body[i-1]=='\n') ++d.rows;
-        if (d.style==5 && d.rows) --d.rows;
+        if (d.list()) {
+            // CDialog::PopulateList/PopulateTable omit empty item lines.
+            // Compact in place so rendering, keyboard selection and RPC 62
+            // all use the same row index. Preserve the table header.
+            char* out=d.body;
+            const char* row=d.body;
+            bool header=d.style==5;
+            bool emitted=false;
+            while (*row) {
+                const char* end=row+strcspn(row,"\n");
+                const char* next=*end ? end+1 : end;
+                if (end!=row || header) {
+                    if (emitted) *out++='\n';
+                    emitted=true;
+                    const size_t len=end-row;
+                    memmove(out,row,len);
+                    out+=len;
+                    if (!header) ++d.rows;
+                }
+                header=false;
+                row=next;
+            }
+            *out=0;
+        } else {
+            for (unsigned i=0;i<used;i++) if (!i || d.body[i-1]=='\n') ++d.rows;
+        }
         ++dialogRevision;
         dialog=d;
 #endif
@@ -2513,7 +2537,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         if (code==91 && (p[0]>1 || !riding || seat)) return;
         if (wasted || spectating || (code==90 && (riding || !controllable))) return;
         const auto* v=p+(code==91);
-        Velocity next{real(v)*50,real(v+4)*50,real(v+8)*50,riding,true};
+        Velocity next{real(v)*50,real(v+4)*50,real(v+8)*50,riding,true,now};
         if (fabsf(next.x)<=200 && fabsf(next.y)<=200 && fabsf(next.z)<=200)
             (code==90 ? launch : *p ? angular : linear)=next;
         return;
@@ -2845,7 +2869,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
             }
             if (!v) v=reserveVehicle(number);
             if (v) {
-                *v={number,model,pos,int(fminf(65535,fmaxf(0,hp))),now,true,p[22],p[23]};
+                *v={number,model,pos,fminf(65535,fmaxf(0,hp)),now,true,p[22],p[23]};
                 // RPC 164 includes the initial interior before the damage
                 // fields. RPC 65 can change it later without a stream-out.
                 if (n>=29) v->interior=p[28];
@@ -2863,7 +2887,7 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 v->spawned=v->damageDirty=v->paramsDirty=true;
                 // open.mp allocates these IDs but omits their stream-in RPCs.
                 if (v->locomotive() && number<=1996) {
-                    const int health=v->hp;
+                    const float health=v->hp;
                     const auto interior=v->interior;
                     for (unsigned id=number+1;id<=number+3;id++) {
                         if (incomingCar(id)) continue;
@@ -2921,8 +2945,8 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
                 // extrapolation. An older packet must not undo this correction.
                 if (serial>=0 && !v->staleMotion(uint16_t(serial),now))
                     v->stampMotion(uint16_t(serial),now);
-            } else if (code==147 && n>=6 && std::isfinite(real(p+2))) {
-                v->hp=int(fminf(65535,fmaxf(0,real(p+2))));
+            } else if (code==147 && n==6 && std::isfinite(real(p+2))) {
+                v->hp=fminf(65535,fmaxf(0,real(p+2)));
                 if (v->hp>0) v->deathReported=v->wrecked=false;
                 if (v->hp!=1000) v->repairPending=false;
                 v->hitBy=-1;
@@ -3219,9 +3243,9 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         else if (auto* r=incomingPeer(who)) r->to.skin=integer(p+4,4);
         return;
     }
-    if (!wasted && code==66 && n>=4 && std::isfinite(real(p))) {
+    if (!wasted && code==66 && n==4 && std::isfinite(real(p))) {
         damageRemainder=0;
-        armour=int(fminf(100,fmaxf(0,real(p))));
+        armour=fminf(255,fmaxf(0,real(p)));
     }
     if (code == 130 && n) {
         return fail(p[0] == 2 ? "NAME REJECTED" : p[0] == 1 ? "VERSION REJECTED" : "JOIN REJECTED");
@@ -3382,9 +3406,9 @@ void Session::onRpc(unsigned code, const uint8_t *p, unsigned n,int serial) {
         spawn.angle = fmodf(real(p), 360);
         turned = true;
     }
-    if (code == 14 && n >= 4 && std::isfinite(real(p))) {
+    if (code == 14 && n == 4 && std::isfinite(real(p))) {
         damageRemainder=0;
-        health = int(fminf(100, fmaxf(0, real(p))));
+        health = fminf(255, fmaxf(0, real(p)));
         // A game mode can apply fatal bonus damage in OnPlayerTakeDamage.
         if (!health && !spectating && phase == Phase::Playing) {
             if (lastAttacker>=0 && now-hitTime<1200) die(lastAttacker,lastWeapon);
@@ -3721,7 +3745,7 @@ void Session::deliver(Delivery packet,const uint8_t* p,unsigned n) {
         drainingOrdered=false;
     }
 }
-// Ordinary on-foot firearms. Keep health in whole points like the SCM host.
+// Ordinary on-foot firearms. Weapon damage uses the shared point accumulator.
 static float shotDamage(unsigned weapon) {
     switch (weapon) {
     case 22: case 28: case 32: return 8.25f;
@@ -4181,7 +4205,12 @@ KeySample Session::takeKeys() {
     return first;
 }
 
-void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,int keys) {
+// The player sync fields are bytes. Retain a positive health byte until
+// the local death state is reached, even for a fractional server correction.
+static uint8_t syncHealth(float hp) {
+    return hp>0 ? uint8_t(fminf(255,fmaxf(1,hp))) : 0;
+}
+void Session::drive(const Spawn& pos,const float* velocity,float hp,int steering,int keys) {
     auto* v=vehicle(riding);
     if (!v || phase!=Phase::Playing || !inWorld(pos.x,pos.y,pos.z)) return;
     const bool destroyed=!seat && !hp && v->hp>0;
@@ -4216,7 +4245,7 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
     trigger=false;
     if (seat) {
         b.le(1,seat | (weapon ? 64 : 0) | (cuffed ? 128 : 0)); b.le(1,packed);
-        b.le(1,health); b.le(1,armour);
+        b.le(1,syncHealth(health)); b.le(1,uint8_t(armour));
     }
     b.le(2,steering); b.le(2,pad.y); b.le(2,keys);
     if (!seat) writeRotation(b,pos);
@@ -4227,7 +4256,7 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
     if (!seat) {
         for (int i=0;i<3;i++) put(velocity[i]/50);
         put(float(hp));
-        b.le(1,health); b.le(1,armour); b.le(1,packed);
+        b.le(1,syncHealth(health)); b.le(1,uint8_t(armour)); b.le(1,packed);
         if (v->railEngine()) {
             float h=pos.angle*.01745329252f;
             float speed=((velocity[1]*cosf(h)-velocity[0]*sinf(h))*cosf(pos.pitch)+velocity[2]*sinf(pos.pitch))/50;
@@ -4244,7 +4273,7 @@ void Session::drive(const Spawn& pos,const float* velocity,int hp,int steering,i
 }
 // Empty vehicles send right and forward axes. Trailers use WXYZ like drivers.
 void Session::motion(unsigned number,const Spawn& pos,const float* velocity,const float* turn,
-                     int hp,bool trailer,bool final) {
+                     float hp,bool trailer,bool final) {
     auto* v=vehicle(number);
     if (!v || phase!=Phase::Playing || driven(number) || !inWorld(pos.x,pos.y,pos.z) ||
         !std::isfinite(pos.angle+pos.pitch+pos.roll)) return;
@@ -4328,7 +4357,7 @@ void Session::motionSync(const uint8_t* p,unsigned n,uint16_t serial) {
     for (float& f:turn) { f=get()*50; if (!(fabsf(f)<=100)) return; }
     float hp=trailer ? float(v->hp) : get();
     if (!(hp>=0 && hp<=65535)) return;
-    v->pos=pos; v->hp=int(hp); v->updated=now;
+    v->pos=pos; v->hp=hp; v->updated=now;
     v->turnRate=v->acceleration=0; v->driverId=65535;
     v->source=who; v->stampMotion(serial,now); v->loose=true;
     memcpy(v->velocity,speed,sizeof speed);
@@ -4541,7 +4570,7 @@ void Session::shoot(int target,int weapon,const float* origin,const float* hit,u
         // An empty car has no driver to relay the hit. The server decides
         // whether to accept this shooter's unoccupied vehicle update.
         if (tyreHit && tyreHit(*vehicleHit,offset,true)) return;
-        vehicleHit->hp=int(fmaxf(1,vehicleHit->hp-roundf(shotDamage(weapon))));
+        vehicleHit->hp=fmaxf(1,vehicleHit->hp-roundf(shotDamage(weapon)));
         vehicleHit->hitBy=id;
         vehicleHit->hitWeapon=weapon;
         motion(car,vehicleHit->pos,vehicleHit->velocity,vehicleHit->angular,vehicleHit->hp,false,true);
@@ -4599,7 +4628,7 @@ void Session::replayShot(Remote& r,const Spawn& centre,const HitPose& body,float
 void Session::driverHit(Vehicle& v,const Remote& shooter,unsigned weapon,float amount,const float* offset) {
     if (v.id!=riding || seat || shooter.car==riding || !v.hp || wasted || spectating) return;
     if (tyreHit && tyreHit(v,offset,false)) return;
-    v.hp=int(fmaxf(1,v.hp-roundf(amount)));
+    v.hp=fmaxf(1,v.hp-roundf(amount));
     v.hitBy=shooter.id;
     v.hitWeapon=weapon;
 }
@@ -4755,7 +4784,7 @@ void Session::impact(int attacker,int target,int weapon,float amount,int part,bo
     else if (weapon==53 || weapon==54) health-=points; // Drowning and falls bypass body armour.
     else if (applyHit) applyHit(health,armour,points);
     else {
-        int absorbed=points<armour ? points : armour;
+        float absorbed=fminf(points,armour);
         armour-=absorbed;
         health-=points-absorbed;
     }
@@ -4806,8 +4835,8 @@ void Session::onFoot(float x, float y, float z, float angle, float speed,unsigne
         packet[37]|=pad.extra<<6;
     }
     trigger=false;
-    packet[35] = health;
-    packet[36] = armour;
+    packet[35] = syncHealth(health);
+    packet[36] = uint8_t(armour);
     memcpy(packet + 39, velocity, sizeof velocity);
     unsigned support=surf.vehicle && vehicle(surf.vehicle) ? surf.vehicle : 0;
     if (!support && surf.object && scene.findSlot(surf.object)>=0)

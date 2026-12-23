@@ -24,6 +24,7 @@
 #include "platform/pc/scm.h"
 #include "game/scm_rules.h"
 #include "game/collision.h"
+#include "game/contact_geometry.h"
 #include "game/road_props.h"
 #include "game/waterlevel.h"
 #include "game/skidmarks.h"
@@ -105,15 +106,7 @@ bool settle(Car& c) {
 }
 
 namespace {
-struct Vec {
-    float x,y,z;
-    Vec operator+(Vec v) const { return {x+v.x,y+v.y,z+v.z}; }
-    Vec operator-(Vec v) const { return {x-v.x,y-v.y,z-v.z}; }
-    Vec operator*(float k) const { return {x*k,y*k,z*k}; }
-    float dot(Vec v) const { return x*v.x+y*v.y+z*v.z; }
-    Vec cross(Vec v) const { return {y*v.z-z*v.y,z*v.x-x*v.z,x*v.y-y*v.x}; }
-    float length() const { return sqrtf(dot(*this)); }
-};
+using contacts::Vec;
 
 // Impulses change the velocities, but the chassis axes stay fixed until
 // the integrator advances the pose. Reuse only the axes across wheel hits.
@@ -167,12 +160,28 @@ void applyImpulse(Car& c,Vec arm,Vec impulse,const Heading& heading) {
 void applyImpulse(Car& c,Vec arm,Vec impulse) { applyImpulse(c,arm,impulse,Heading(c)); }
 
 struct BodyHit {
+    Car* car{};
     Vec normal,aArm,bArm;
-    float closing;
+    float closing{};
+};
+struct BodyContacts {
+    // One representative manifold per nearby chassis. Keep the strongest
+    // four initial contacts without allocating or repeating the sphere scan.
+    static constexpr unsigned Limit=4;
+    BodyHit hits[Limit]{};
+    unsigned count{};
+    void add(BodyHit hit) {
+        unsigned index=0;
+        while (index<count && hits[index].closing>=hit.closing) ++index;
+        if (index>=Limit) return;
+        if (count<Limit) ++count;
+        for (unsigned i=count-1;i>index;--i) hits[i]=hits[i-1];
+        hits[index]=hit;
+    }
 };
 // Weight overlapping sphere pairs by squared penetration. Average equivalent
 // bumper contacts so a square hit doesn't spin around the first corner.
-Car* collider(const Car& c,const Car& ignore,BodyHit* hit,const Car* only=nullptr) {
+Car* collider(const Car& c,const Car& ignore,BodyContacts* contacts,const Car* only=nullptr) {
     if (c.noCollision) return nullptr;
     Car* target=nullptr;
     const auto& a=modelFor(c.type).body;
@@ -183,6 +192,7 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit,const Car* only=nullpt
         const Vec separation=origin(b)-origin(c);
         if (separation.dot(separation)>reach*reach) continue;
         if (mp_playing() && (mp_game::ghostCars() || mp_game::coupled(int(&ignore-cars),int(&b-cars)))) continue;
+        if (!mp_playing() && pc_scm::coupledRail(ignore,b)) continue;
         Frame fa(c),fb(b);
         Vec centres[DFF_MAX_BODY_SPHERES];
         for (unsigned j=0;j<other.count;j++) {
@@ -200,7 +210,7 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit,const Car* only=nullpt
                 if (d.dot(d)>=radius*radius) continue;
                 float length=d.length(),depth=radius-length;
                 if (length<.0001f) continue;
-                if (!hit && depth>0) return &b;
+                if (!contacts && depth>0) return &b;
                 Vec n=d*(1/length);
                 float w=depth*depth;
                 normal=normal+n*w;
@@ -209,7 +219,7 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit,const Car* only=nullpt
             }
         }
         if (weight<=0) continue;
-        if (!hit) return &b;
+        if (!contacts) return &b;
         // When thin bumper spheres cross between steps, their centres
         // exchange sides. A reversed normal would let the cars pass through
         // or pull them back together while separating (also after 099A).
@@ -221,11 +231,10 @@ Car* collider(const Car& c,const Car& ignore,BodyHit* hit,const Car* only=nullpt
         point=point*(1/weight);
         const Vec aArm=point-origin(c)-fa.centre,bArm=point-origin(b)-fb.centre;
         const float closing=(velocityAt(c,aArm,fa.heading)-velocityAt(b,bArm,fb.heading)).dot(n);
-        // A separating vehicle must not hide a second approaching one.
-        if (closing>hit->closing) {
-            *hit={n,aArm,bArm,closing};
-            target=&b;
-        }
+        // Keep separating overlaps as well. Another contact can turn one
+        // into an approaching pair during this same resolution pass.
+        contacts->add({&b,n,aArm,bArm,closing});
+        if (closing>0) target=&b;
     }
     return target;
 }
@@ -265,6 +274,48 @@ bool burning(const Car& c) {
 }
 
 // Shared by CAutomobile::BlowUpCar, SCM 020B and the network bridge.
+// CWorld::TriggerExplosionSectorList applies a turn force at the nearest
+// point of the vehicle bounds. Convert the original per-tick force to SI rates.
+void blastTurn(Car& c,const float* source,float radius,float strength,bool victim) {
+    if (c.held() || c.noCollision || !(radius>0 && strength>0)) return;
+    const auto& m=modelFor(c.type);
+    const Frame frame(c);
+    const Vec offset=Vec{source[0],source[1],source[2]}-origin(c);
+    const Vec axes[]={frame.right,frame.forward,frame.up};
+    float local[3],nearest[3];
+    for (int i=0;i<3;++i) {
+        local[i]=offset.dot(axes[i]);
+        nearest[i]=fminf(m.body.upper[i],fmaxf(m.body.lower[i],local[i]));
+    }
+    Vec point=frame.rotate(nearest[0],nearest[1],nearest[2]);
+    Vec away=point-offset;
+    if (away.length()<.001f) {
+        int axis=0; float closest=1.e10f;
+        for (int i=0;i<3;++i) {
+            const float low=local[i]-m.body.lower[i],high=m.body.upper[i]-local[i];
+            if (fminf(low,high)<closest) { axis=i; closest=fminf(low,high); }
+        }
+        nearest[axis]=local[axis]-m.body.lower[axis]<m.body.upper[axis]-local[axis] ? m.body.lower[axis] : m.body.upper[axis];
+        point=frame.rotate(nearest[0],nearest[1],nearest[2]);
+        away=point-offset;
+    }
+    const float distance=away.length();
+    if (distance<.001f || distance>=radius) return;
+    Vec normal=away*(1.f/distance);
+    if (normal.z<0) normal.z=-.2f;
+    else if (normal.z>0 && normal.z<.2f) normal.z+=.2f;
+    float force=fminf(1.f,2.f*(radius-distance)/radius)*fminf(1.f,m.handling.mass/3000.f)*strength;
+    if (victim) force*=.2f;
+    const Vec arm=point-frame.centre;
+    const float moving=velocityAt(c,arm).dot(normal)/50.f;
+    if (moving>force*3.f) force=fmaxf(0.f,force-moving);
+    const Vec turn=arm.cross(normal*(force*50.f/fmaxf(1.f,m.handling.turn_mass)));
+    c.yawRate+=turn.z;
+    c.pitchRate+=turn.x*frame.heading.co+turn.y*frame.heading.s;
+    c.rollRate+=turn.y*frame.heading.co-turn.x*frame.heading.s;
+    if (!c.occupied && force>0) c.coast=70;
+}
+
 void explode(Car& c) {
     if (c.wreckTicks) return;
     pc_audio::event(c,aeveh::EV_EXPLOSION);
@@ -509,7 +560,7 @@ static void impact(Car& c,Vec direction,Vec point,float impulse,Car& owner,const
 
 // CPhysical::ApplyFriction. Use contact velocities after the normal
 // impulse, including spin. Never reverse slip or exceed the friction limit.
-static void friction(Car& a,Vec aArm,Vec normal,float push,Car* b=nullptr,Vec bArm={}) {
+static void friction(Car& a,Vec aArm,Vec normal,float push,Car* b=nullptr,Vec bArm={},uint8_t surface=63) {
     Vec relative=velocityAt(a,aArm);
     if (b) relative=relative-velocityAt(*b,bArm);
     Vec slide=relative-normal*relative.dot(normal);
@@ -518,18 +569,18 @@ static void friction(Car& a,Vec aArm,Vec normal,float push,Car* b=nullptr,Vec bA
     const Vec tangent=slide*(1/speed);
     const float aScale=b ? a.collisionScale() : 1.f;
     float inverse=inverseMass(a,aArm,tangent)*aScale;
-    if (b) inverse+=inverseMass(*b,bArm,tangent)*b->collisionScale();
-    const Vec impulse=tangent*fminf(.25f*push,speed/inverse);
+    const float bScale=b && !b->held() ? b->collisionScale() : 0.f;
+    if (bScale>0) inverse+=inverseMass(*b,bArm,tangent)*bScale;
+    if (inverse<=0) return;
+    const Vec impulse=tangent*fminf(bodyFriction(surface)*push,speed/inverse);
     applyImpulse(a,aArm,impulse*(-aScale));
-    if (b && !b->held()) applyImpulse(*b,bArm,impulse*b->collisionScale());
+    if (bScale>0) applyImpulse(*b,bArm,impulse*bScale);
 }
 
 // CPhysical::ApplyCollision. The proposed transform is rolled back on
 // impact. Resolve the impulses on the two persistent bodies.
-bool contact(const Car& next,Car& c) {
-    BodyHit hit{};
-    Car* b=collider(next,c,&hit);
-    if (!b) return false;
+static void resolveContact(Car& c,const BodyHit& hit) {
+    Car* b=hit.car;
     const Vec n=hit.normal;
     const Vec aArm=hit.aArm,bArm=hit.bArm;
     const float closing=hit.closing;
@@ -550,13 +601,155 @@ bool contact(const Car& next,Car& c) {
     if (modelFor(b->type).bike())
         riderHit(*b,n,push*bScale/modelFor(b->type).handling.mass,false,closing);
     applyImpulse(c,aArm,n*(-push*aScale));
-    applyImpulse(*b,bArm,n*(push*bScale));
+    if (bScale>0) applyImpulse(*b,bArm,n*(push*bScale));
     friction(c,aArm,n,push,b,bArm);
     if (!c.occupied) c.coast=70;
     if (!b->occupied && !b->held()) b->coast=70;
     if (n.z<-.35f) c.supported=true;
     if (n.z>.35f) b->supported=true;
-    return true;
+}
+
+bool contact(const Car& next,Car& c) {
+    BodyContacts contacts{};
+    collider(next,c,&contacts);
+    bool resolved=false;
+    // Re-evaluate the closing speeds after each impulse. Each pair applies
+    // damage at most once per step, and separating pairs remain untouched.
+    for (unsigned pass=0;pass<contacts.count;++pass) {
+        BodyHit* best=nullptr;
+        for (unsigned i=0;i<contacts.count;++i) {
+            auto& hit=contacts.hits[i];
+            if (!hit.car) continue;
+            if (resolved) hit.closing=(velocityAt(c,hit.aArm)-velocityAt(*hit.car,hit.bArm)).dot(hit.normal);
+            if (hit.closing>0 && (!best || hit.closing>best->closing)) best=&hit;
+        }
+        if (!best) break;
+        resolveContact(c,*best);
+        best->car=nullptr;
+        resolved=true;
+    }
+    return resolved;
+}
+
+namespace {
+// CVehicle::SpecialEntityCalcCollisionSteps uses 0.2 m for player cars
+// and 0.15 m for player bikes at speed. Retain our smaller-distance
+// safety probes and account for the rotating body's outermost spheres.
+constexpr unsigned MaxCollisionSteps=32;
+float collisionSpacing(const Car& c,const Model& model) {
+    float spacing=c.occupied ? (model.bike() ? .15f : .2f) : .28f;
+    for (unsigned i=0;i<model.body.count;++i) {
+        const float radius=model.body.spheres[i].r;
+        if (radius>0) spacing=fminf(spacing,fmaxf(.08f,radius));
+    }
+    return spacing;
+}
+float collisionReach(const Car& c,const Model& model) {
+    const auto& com=model.handling.com;
+    return model.body.bound_radius+fabsf(float(com[0]))+
+        fabsf(float(com[1]))+fabsf(float(com[2])+c.balanceZ);
+}
+bool pooled(const Car& car) {
+    const auto offset=reinterpret_cast<uintptr_t>(&car)-reinterpret_cast<uintptr_t>(cars);
+    return offset<sizeof(cars) && offset%sizeof(Car)==0;
+}
+}
+
+// Probe a specialized vehicle's proposed motion without rerunning its
+// engine, wheelie balance, or flight controls in each collision sample.
+bool sweepContact(const Car& start,const Car& end,Car& moving,float fraction) {
+    if (moving.noCollision || !pooled(moving) || !(fraction>0)) return false;
+    fraction=fminf(1,fraction);
+    const auto& model=modelFor(moving.type);
+    const Vec delta=origin(end)-origin(start);
+    const float yaw=remainderf(end.heading-start.heading,6.2831853f);
+    const float pitch=remainderf(end.pitch-start.pitch,6.2831853f);
+    const float roll=remainderf(end.roll-start.roll,6.2831853f);
+    const float distance=delta.length()+collisionReach(moving,model)*(fabsf(yaw)+fabsf(pitch)+fabsf(roll));
+    const unsigned count=unsigned(fminf(MaxCollisionSteps,fmaxf(1,ceilf(distance*fraction/collisionSpacing(moving,model)))));
+    const float worldX=vx(end),worldY=vy(end);
+    const float endSine=sinf(end.heading),endCosine=cosf(end.heading);
+    const float angularX=endCosine*end.pitchRate-endSine*end.rollRate;
+    const float angularY=endSine*end.pitchRate+endCosine*end.rollRate;
+    for (unsigned i=1;i<=count;++i) {
+        const float t=fraction*float(i)/count;
+        Car sample=end;
+        sample.x=start.x+delta.x*t;
+        sample.y=start.y+delta.y*t;
+        sample.z=start.z+delta.z*t;
+        sample.heading=start.heading+yaw*t;
+        sample.pitch=start.pitch+pitch*t;
+        sample.roll=start.roll+roll*t;
+        // Interpolation must not rotate the velocity already calculated
+        // by the specialized controller.
+        const float sine=sinf(sample.heading),cosine=cosf(sample.heading);
+        sample.speed=worldY*cosine-worldX*sine;
+        sample.lateral=worldX*cosine+worldY*sine;
+        sample.pitchRate=angularX*cosine+angularY*sine;
+        sample.rollRate=angularY*cosine-angularX*sine;
+        if (contact(sample,moving)) return true;
+    }
+    return false;
+}
+
+// Sweep the full COL sphere hull of a specialized vehicle, including wing
+// and tail spheres. Translational rays are continuous; rotation is split
+// by the same travel limit as pair collision. Upward floor contacts are
+// handled by the existing landing, suspension and buoyancy paths.
+bool sweepWorldHull(const Car& start,const Car& end,col::Hit& hit) {
+    if (end.noCollision || !col::available()) return false;
+    const auto& model=modelFor(end.type);
+    const Vec delta=origin(end)-origin(start);
+    const float yaw=remainderf(end.heading-start.heading,6.2831853f);
+    const float pitch=remainderf(end.pitch-start.pitch,6.2831853f);
+    const float roll=remainderf(end.roll-start.roll,6.2831853f);
+    const float rotateTravel=collisionReach(end,model)*(fabsf(yaw)+fabsf(pitch)+fabsf(roll));
+    if (delta.length()+rotateTravel<.001f) return false;
+    const unsigned steps=unsigned(fminf(MaxCollisionSteps,fmaxf(1,ceilf(rotateTravel/collisionSpacing(end,model)))));
+    const float reach=collisionReach(end,model)+.1f;
+    const float aPos[]={start.x,start.y,start.z},bPos[]={end.x,end.y,end.z};
+    int32_t lo[3],hi[3];
+    for (int k=0;k<3;++k) {
+        lo[k]=int32_t(floorf((fminf(aPos[k],bPos[k])-reach)*128));
+        hi[k]=int32_t(ceilf((fmaxf(aPos[k],bPos[k])+reach)*128));
+    }
+    col::focus(lo,hi);
+    Car previous=start;
+    bool found=false;
+    hit.t=1;
+    for (unsigned i=1;i<=steps;++i) {
+        const float t=float(i)/steps;
+        Car next=end;
+        next.x=start.x+delta.x*t; next.y=start.y+delta.y*t; next.z=start.z+delta.z*t;
+        next.heading=start.heading+yaw*t; next.pitch=start.pitch+pitch*t; next.roll=start.roll+roll*t;
+        const Frame fromFrame(previous),toFrame(next);
+        auto sweep=[&](Vec local) {
+            const Vec from=origin(previous)+fromFrame.rotate(local.x,local.y,local.z);
+            const Vec to=origin(next)+toFrame.rotate(local.x,local.y,local.z);
+            const float a[]={from.x,from.y,from.z},b[]={to.x,to.y,to.z};
+            col::Hit candidate;
+            if (!col::castSegment(a,b,candidate) || candidate.nz>.45f) return;
+            const Vec n{candidate.nx,candidate.ny,candidate.nz};
+            if ((to-from).dot(n)>=-1.e-5f) return;
+            candidate.t=(float(i-1)+candidate.t)/steps;
+            if (!found || candidate.t<hit.t) { hit=candidate; found=true; }
+        };
+        if (!model.body.count) sweep({});
+        for (unsigned j=0;j<model.body.count;++j) {
+            const auto& sphere=model.body.spheres[j];
+            const Vec centre{sphere.x,sphere.y,sphere.z};
+            sweep(centre);
+            for (float sign:{-1.f,1.f}) {
+                sweep(centre+Vec{sign*sphere.r,0,0});
+                sweep(centre+Vec{0,sign*sphere.r,0});
+                sweep(centre+Vec{0,0,sign*sphere.r});
+            }
+        }
+        if (found) break;
+        previous=next;
+    }
+    col::unfocus();
+    return found;
 }
 
 // cBuoyancy::SimpleCalcBuoyancy and CAutomobile/CBike::ProcessBuoyancy.
@@ -641,7 +834,7 @@ bool blocked(Car& c,Car* moving=nullptr) {
         if (closing<=0) continue;
         float push=1.05f*closing/inverseMass(c,arm,n);
         applyImpulse(c,arm,n*push);
-        friction(c,arm,n,push);
+        friction(c,arm,n,push,nullptr,{},surface);
         if (closing>3 && push>worst) {
             worst=push;
             hitNormal=n;
@@ -698,29 +891,39 @@ void advancePose(Car& c,float dt) {
 }
 
 void integrate(Car& car,float grip) {
-    // Bound the travel of the outermost spheres during a fast fall or spin.
     const auto& model=modelFor(car.type);
-    const auto& com=model.handling.com;
-    const float reach=model.body.bound_radius+fabsf(float(com[0]))+fabsf(float(com[1]))+fabsf(float(com[2])+car.balanceZ);
-    const float movement=magnitude(car)+fabsf(car.vertical)+
-        reach*(fabsf(car.yawRate)+fabsf(car.pitchRate)+fabsf(car.rollRate));
-    const int steps=int(fminf(32,1+movement*Step/.28f));
-    float dt=Step/steps;
+    const float reach=collisionReach(car,model);
+    const float spacing=collisionSpacing(car,model);
+    float remaining=Step;
     car.supported=false;
-    for (int i=0;i<steps;i++) {
-        // After a glancing hit, retry once with the outgoing velocity.
-        // Keep the remaining substeps even if a second car blocks this one.
+    for (unsigned i=0;i<MaxCollisionSteps && remaining>1.e-6f;++i) {
+        // A contact can accelerate a previously slow vehicle. Recompute
+        // the maximum travel for the remaining time after every impulse,
+        // rather than using the speed captured at the start of the tick.
+        const float movement=hypotf(magnitude(car),car.vertical)+
+            reach*hypotf(hypotf(car.yawRate,car.pitchRate),car.rollRate);
+        const float dt=movement>0 ? fminf(remaining,spacing/movement) : remaining;
+        if (!(dt>0)) break;
+        // After a glancing hit, retry with its outgoing velocity, but do
+        // not let that retry travel farther than the collision spacing.
+        float consumed=dt;
         for (int attempt=0;attempt<2;attempt++) {
+            const float travel=hypotf(magnitude(car),car.vertical)+
+                reach*hypotf(hypotf(car.yawRate,car.pitchRate),car.rollRate);
+            consumed=travel>0 ? fminf(consumed,spacing/travel) : consumed;
             Car next=car;
-            next.lateral=towards(car.lateral,0,grip*dt);
-            next.x+=vx(next)*dt;
-            next.y+=vy(next)*dt;
-            advancePose(next,dt);
+            next.lateral=towards(car.lateral,0,grip*consumed);
+            next.x+=vx(next)*consumed;
+            next.y+=vy(next)*consumed;
+            advancePose(next,consumed);
             if (blocked(next,&car)) continue;
-            next.spin=remainderf(car.spin+2*next.speed*dt/modelFor(car.type).ide.wheel_front,6.2831853f);
+            next.spin=remainderf(car.spin+2*next.speed*consumed/model.ide.wheel_front,6.2831853f);
             car=next;
             break;
         }
+        // If the budget is exhausted after an extreme scripted impulse,
+        // discard the unprocessed time instead of moving through unchecked space.
+        remaining-=consumed;
     }
 }
 
@@ -1154,6 +1357,7 @@ static float bikeContacts(Car& c,const Model& m,float authority,bool brake) {
 // Shared 60 Hz online simulation, in metres and seconds like the road solver.
 void specialStep(Car& c,uint32_t held,float turn) {
     const Model& m=modelFor(c.type);
+    const Car start=c;
     const auto& h=m.special;
     auto limit=[](float x,float lo,float hi) { return fmaxf(lo,fminf(hi,x)); };
     auto follow=[](float& value,float target,float rate) { value+=(target-value)*rate*Step; };
@@ -1325,13 +1529,46 @@ void specialStep(Car& c,uint32_t held,float turn) {
                 return;
             }
         }
-        if (&c==&current()) {
-            auto next=c;
-            next.x=b[0]; next.y=b[1]; next.z=b[2];
-            if (contact(next,c)) return;
-        }
     }
-    if (!c.noCollision && col::castSegment(a,b,hit)) {
+    Car proposed=c;
+    proposed.x=b[0]; proposed.y=b[1]; proposed.z=b[2];
+    const bool hullHit=!m.bike() && sweepWorldHull(start,proposed,hit);
+    const bool worldHit=hullHit || (!c.noCollision && col::castSegment(a,b,hit));
+    if (!c.noCollision && pooled(c)) {
+        // A body beyond the first world hit must not receive an impulse.
+        if (sweepContact(start,proposed,c,worldHit ? hit.t : 1.f)) return;
+    }
+    if (hullHit) {
+        // Stop the swept transform at contact and resolve the actual hull
+        // impact at its lever arm instead of reversing the whole vehicle.
+        const Vec n{hit.nx,hit.ny,hit.nz};
+        c.x=start.x+(proposed.x-start.x)*hit.t+.01f*n.x;
+        c.y=start.y+(proposed.y-start.y)*hit.t+.01f*n.y;
+        c.z=start.z+(proposed.z-start.z)*hit.t+.01f*n.z;
+        const Vec linear=Heading(c).linear(c);
+        const float angularX=cosf(c.heading)*c.pitchRate-sinf(c.heading)*c.rollRate;
+        const float angularY=sinf(c.heading)*c.pitchRate+cosf(c.heading)*c.rollRate;
+        c.heading=start.heading+remainderf(proposed.heading-start.heading,6.2831853f)*hit.t;
+        c.pitch=start.pitch+remainderf(proposed.pitch-start.pitch,6.2831853f)*hit.t;
+        c.roll=start.roll+remainderf(proposed.roll-start.roll,6.2831853f)*hit.t;
+        const float sn=sinf(c.heading),co=cosf(c.heading);
+        c.speed=linear.y*co-linear.x*sn;
+        c.lateral=linear.x*co+linear.y*sn;
+        c.pitchRate=angularX*co+angularY*sn;
+        c.rollRate=angularY*co-angularX*sn;
+        const Frame frame(c);
+        const Vec point{hit.x,hit.y,hit.z};
+        const Vec arm=point-origin(c)-frame.centre;
+        const float closing=-velocityAt(c,arm).dot(n);
+        if (closing>0) {
+            const float push=1.05f*closing/inverseMass(c,arm,n);
+            applyImpulse(c,arm,n*push);
+            friction(c,arm,n,push,nullptr,{},hit.surface);
+            if (closing>3) impact(c,n*(-1),point,push,c,nullptr);
+        }
+        return;
+    }
+    if (worldHit) {
         c.speed*=-.15f;
         c.lateral=0;
         c.vertical=0;

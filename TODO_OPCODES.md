@@ -17,10 +17,10 @@ These counts cover the **1629 functional stock commands**. PC refers to the SDL 
 
 | Status | PC | NDS/DSi | Meaning |
 |---|---:|---:|---|
-| Done | 1038 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
-| Partial | 183 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
+| Done | 1042 | 384 | Implemented for the platform's supported gameplay. Documented shortcuts still apply. |
+| Partial | 184 | 533 | Some behaviour is missing or simplified, including placeholder handlers. |
 | Open | 0 | 0 | The required platform behaviour is missing. |
-| Unverified | 408 | 712 | Platform support has not been reviewed. |
+| Unverified | 403 | 712 | Platform support has not been reviewed. |
 
 Edit the platform cells as support changes. Run `node tools/scm_partial_list.mjs --write` to refresh the inventory and handler links. Use `--check` to verify it without writing. Stock no-ops and unsupported commands carry N/A on both platforms.
 
@@ -260,14 +260,14 @@ Run `make -j4 scm-verify-host` on Linux with a graphics context and game files i
 | VM with no detected host dependency | 0 |
 | VM with matching host methods | 0 |
 | Host adapter review | 0 |
-| Known partial behaviour on at least one platform | 408 |
+| Known partial behaviour on at least one platform | 403 |
 | Missing implementation | 0 |
 
 These categories follow the [reuse rules](#reusing-stock-commands). Run `node tools/scm_partial_list.mjs --audit` for individual IDs and host calls.
 
 ### PC gameplay priorities
 
-These 408 unverified commands have a known limitation on at least one platform. P1 covers direct player interaction and mission flow, P2 covers world systems and progression, and P3 covers presentation and utilities. This is a suggested review order based on behaviour, not measured usage. Run `node tools/scm_partial_list.mjs --priorities` for the command names and dependencies.
+These 403 unverified commands have a known limitation on at least one platform. P1 covers direct player interaction and mission flow, P2 covers world systems and progression, and P3 covers presentation and utilities. This is a suggested review order based on behaviour, not measured usage. Run `node tools/scm_partial_list.mjs --priorities` for the command names and dependencies.
 
 | Priority | Gameplay area | Remaining | Stock IDs |
 |---|---|---:|---|
@@ -276,7 +276,7 @@ These 408 unverified commands have a known limitation on at least one platform. 
 | P1 | Pedestrians and AI tasks | 78 | 0245 02CB 0332 0337 0376 03A3 03FE 0433 0489 04C5 04F4 0503 0561 05C0 05C1 05C2 05C9 05D8 0603 060F 0619 061D 061E 0621 062F 0630 0631 0648 0655 065C 0680 06A5 06A9 06AC 06AD 06AE 06C2 06C8 06FF 0729 0749 074A 07A0 07A1 07A3 07A9 07B3 07BC 07C9 07CD 07E5 07E6 0804 0816 0817 083E 084D 085B 087D 08A0 0947 094D 094E 094F 0961 0978 09A0 09A1 09A7 09A8 09D5 09D6 09F2 09F4 09F6 0A13 0A1A 0A1D |
 | P1 | Vehicles and traffic | 27 | 0216 02CA 0338 03A2 0572 0594 06FD 0705 0706 070C 0763 084E 085E 0878 08CB 08F2 08F3 0939 0975 099B 09AB 09BF 09C4 0A11 0A12 0A17 0A21 |
 | P1 | Mission flow and streaming | 15 | 045C 0707 0776 0777 0778 07D3 07E4 0884 08E8 0928 0929 0950 09AF 09E0 0A35 |
-| P2 | World, paths and objects | 72 | 015D 02C0 02CC 02DD 0327 0339 034D 034E 035D 0363 038A 03B6 03BA 0418 042B 0453 04B9 04D9 04E7 050E 053E 05A3 05A7 0606 0654 0681 0682 069B 072D 072E 073E 073F 0754 0755 075A 07DF 080A 0810 0815 0827 0830 0833 0836 0855 0866 0867 0876 088D 089E 08D2 08E5 08FD 0905 0906 0907 0908 0909 091C 092E 0971 0977 0984 0985 09A2 09C0 09C3 09FC 0A0A 0A24 0A3E 0A45 0A46 |
+| P2 | World, paths and objects | 67 | 015D 02C0 02CC 02DD 0327 0339 034D 034E 035D 0363 038A 03B6 03BA 0418 042B 0453 04B9 04E7 050E 053E 05A3 05A7 0606 0654 0681 0682 069B 072D 072E 073E 073F 0754 0755 075A 07DF 080A 0810 0815 0827 0830 0833 0836 0855 0866 0867 0876 088D 089E 08D2 08E5 08FD 0905 091C 092E 0971 0977 0984 0985 09A2 09C0 09C3 09FC 0A0A 0A24 0A3E 0A45 0A46 |
 | P2 | Pickups, shops and progression | 24 | 02ED 0424 042C 0445 04A6 0517 0518 0595 06F1 06F2 06FA 075D 0790 08C8 08F8 0942 0958 0959 095A 0997 09E6 09F5 0A3D 0A43 |
 | P2 | Special vehicles | 18 | 046E 048A 04D6 04DB 0541 06D7 070E 0715 0724 079D 079E 07A8 07F9 07FA 08A2 0923 09E4 0A1C |
 | P2 | Camera, prompts and navigation | 77 | 00C2 0161 0167 01E4 0217 02A7 02FD 02FF 0302 0303 0308 032A 0341 0343 0344 0345 0348 0349 036D 0384 038E 03A1 03E0 03E3 03E7 03F0 041D 0454 045A 045B 0460 0463 0513 059C 060D 0679 067A 067B 067C 067D 067E 06E0 074B 075B 076F 07BF 07FC 081C 0822 0888 0890 08A8 08B1 08B2 08FB 0904 0912 0924 0937 093D 0944 0989 09A3 09A6 09AD 09C1 09EE 09EF 09FD 0A08 0A1E 0A2C 0A2D 0A2F 0A40 0A41 0A48 |
@@ -1415,7 +1415,7 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`0418`](src/game/scm_vm.cpp#L10693) | `SET_OBJECT_DRAW_LAST` | Unverified | Partial | PARTIAL | VM + host |
 | [`0453`](src/game/scm_vm.cpp#L10659) | `SET_OBJECT_ROTATION` | Unverified | Partial | PARTIAL | VM + host |
 | [`04A6`](src/game/scm_vm.cpp#L11511) | `CREATE_PROTECTION_PICKUP` | Unverified | Partial | PARTIAL | VM + host |
-| [`04D9`](src/game/scm_vm.cpp#L10701) | `SET_OBJECT_RECORDS_COLLISIONS` | Unverified | Partial | PARTIAL | VM + host |
+| [`04D9`](src/game/scm_vm.cpp#L10701) | `SET_OBJECT_RECORDS_COLLISIONS` | Partial | Partial | PARTIAL | VM + host |
 | [`04E7`](src/game/scm_vm.cpp#L10298) | `IS_OBJECT_IN_WATER` | Unverified | Partial | PARTIAL | VM + host |
 | [`050E`](src/game/scm_vm.cpp#L10123) | `SORT_OUT_OBJECT_COLLISION_WITH_CAR` | Unverified | Partial | PARTIAL | VM + host |
 | [`0517`](src/game/scm_vm.cpp#L11505) | `CREATE_LOCKED_PROPERTY_PICKUP` | Unverified | Partial | PARTIAL | VM + host |
@@ -1437,10 +1437,10 @@ The [dispatch audit](tools/scm_coverage.mjs) classifies **1096 dedicated handler
 | [`08D2`](src/game/scm_vm.cpp#L10161) | `SET_OBJECT_SCALE` | Unverified | Partial | PARTIAL | VM + host |
 | [`08FF`](src/game/scm_vm.cpp#L10683) | `HAS_OBJECT_BEEN_DAMAGED_BY_WEAPON` | Unverified | Partial | PARTIAL | VM + host |
 | [`0905`](src/game/scm_vm.cpp#L10697) | `LOCK_DOOR` | Unverified | Partial | PARTIAL | VM + host |
-| [`0906`](src/game/scm_vm.cpp#L10162) | `SET_OBJECT_MASS` | Unverified | Partial | PARTIAL | VM + host |
-| [`0907`](src/game/scm_vm.cpp#L10177) | `GET_OBJECT_MASS` | Unverified | Partial | PARTIAL | VM + host |
-| [`0908`](src/game/scm_vm.cpp#L10163) | `SET_OBJECT_TURN_MASS` | Unverified | Partial | PARTIAL | VM + host |
-| [`0909`](src/game/scm_vm.cpp#L10178) | `GET_OBJECT_TURN_MASS` | Unverified | Partial | PARTIAL | VM + host |
+| [`0906`](src/game/scm_vm.cpp#L10162) | `SET_OBJECT_MASS` | Done | Partial | PARTIAL | VM + host |
+| [`0907`](src/game/scm_vm.cpp#L10177) | `GET_OBJECT_MASS` | Done | Partial | PARTIAL | VM + host |
+| [`0908`](src/game/scm_vm.cpp#L10163) | `SET_OBJECT_TURN_MASS` | Done | Partial | PARTIAL | VM + host |
+| [`0909`](src/game/scm_vm.cpp#L10178) | `GET_OBJECT_TURN_MASS` | Done | Partial | PARTIAL | VM + host |
 | [`0958`](src/game/scm_vm.cpp#L11507) | `CREATE_SNAPSHOT_PICKUP` | Unverified | Partial | PARTIAL | VM + host |
 | [`0959`](src/game/scm_vm.cpp#L11508) | `CREATE_HORSESHOE_PICKUP` | Unverified | Partial | PARTIAL | VM + host |
 | [`095A`](src/game/scm_vm.cpp#L11509) | `CREATE_OYSTER_PICKUP` | Unverified | Partial | PARTIAL | VM + host |

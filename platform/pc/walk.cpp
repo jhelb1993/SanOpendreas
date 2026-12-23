@@ -15,6 +15,7 @@ extern "C" {
 }
 #include "platform/pc/car.h"
 #include "platform/pc/scm.h"
+#include "platform/pc/surf_pose.h"
 #include "game/scm_rules.h"
 #include "game/scm_vm.h"
 #include "game/collision.h"
@@ -41,8 +42,8 @@ struct Movement {
     bool fightFall;
     int recovery,hold,roll,rollFrame,rollout,shiftTicks;
     float exitSpeed;
-    int deck;
-    float anchor[3];
+    int deck, objectSupport;
+    float anchor[3], objectAnchor[3];
     float jetX,jetY,launchX,launchY;
     bool skydive,open;
     float drift;
@@ -636,7 +637,13 @@ void advance(const pc_actions& controls,float& yaw,float& pitch) {
 		timecycle::setSurfaceLight(hit.light);
 	} else p.z=next;
     if (mp_playing()) mp_game::standOnObject(grounded ? hit.onlineSlot : 0,p.x,p.y,p.z);
-    if (grounded && !hit.onlineSlot && !move.deck && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
+    move.objectSupport=0;
+    scm::ObjectPose support;
+    if (grounded && !swimming && !move.deck && hit.object && pc_scm::supportPose(hit.object,support)) {
+        move.objectSupport=hit.object;
+        mp_game::supportOffset(support,p.x,p.y,p.z,move.objectAnchor);
+    }
+    if (grounded && !hit.onlineSlot && !move.objectSupport && !move.deck && (!wet || p.z>level+.05f) && hit.nz>.8f && !outside(p.x,p.y,p.z)) {
 		if (++drySteps>=30) { safe={p.x,p.y,p.z}; drySteps=0; }
 	} else drySteps=0;
     if (impact || swimming || move.skydive) move.rollout=0;
@@ -925,8 +932,14 @@ extern "C" int pc_walk_spawn(pc_world_view* view) {
 }
 
 int pc_car::surfCar() { return move.deck; }
+void pc_scm::clearObjectSupport(int handle) {
+    if (!handle || move.objectSupport==handle) move.objectSupport=0;
+}
 void pc_car::clearSurf(int handle) {
-    if (!handle) mp_game::standOnObject(0,0,0,0);
+    if (!handle) {
+        mp_game::standOnObject(0,0,0,0);
+        pc_scm::clearObjectSupport();
+    }
     if (!handle || move.deck==handle) move.deck=0;
 }
 void pc_car::followDeck() {
@@ -957,6 +970,17 @@ extern "C" void pc_walk_move(pc_world_view* view,const pc_actions* input,float t
 	const bool aiming=(input->aim && pc_weapons::armed()) || pc_weapons::aiming() || pc_scm::mountedCar();
 	view->pitch=fminf(1.12f,fmaxf(aiming ? pc_weapons::FootPitchMin : -.35f,view->pitch));
     pc_car::followDeck();
+    if (move.objectSupport) {
+        scm::ObjectPose support;
+        float x,y,z;
+        if (!grounded || swimming || move.climb || p.health<=0 || pc_vehicle_busy() ||
+            !pc_scm::supportPose(move.objectSupport,support)) move.objectSupport=0;
+        else {
+            mp_game::supportPoint(support,move.objectAnchor,x,y,z);
+            if (hypotf(x-p.x,y-p.y)>6 || fabsf(z-p.z)>4) move.objectSupport=0;
+            else { p.x=x; p.y=y; p.z=z; }
+        }
+    }
 	if (outside(p.x,p.y,p.z)) recover();
     const auto& rules=pc_scm::rules();
     if (mp_playing() || !rules.skipPlayerCollisionLoad) col::update(p.x,p.y,p.z);
@@ -971,7 +995,7 @@ extern "C" void pc_walk_move(pc_world_view* view,const pc_actions* input,float t
     }
 	jump|=input->jump!=0;
     if (pc_scm::mountedCar()) {
-        move.deck=0;
+        move.deck=move.objectSupport=0;
         move.duck=false;
         move.roll=0;
         grounded=true;

@@ -18,14 +18,17 @@ public OnPlayerSpawn(playerid) {
     TextDrawShowForPlayer(playerid,label);
     TextDrawShowForPlayer(playerid,underlay);
     TextDrawSetString(label,"Select me");
-    ShowPlayerDialog(playerid,42,DIALOG_STYLE_TABLIST_HEADERS,"open.mp Demo","Name\tCost\nFirst\t10\nSecond\t20","OK","Back");
+    ShowPlayerDialog(playerid,42,DIALOG_STYLE_TABLIST_HEADERS,"open.mp Demo","Name\tCost\nFirst\t10\n\nSecond\t20","OK","Back");
     return 1;
 }
 public OnDialogResponse(playerid,dialogid,response,listitem,inputtext[]) {
     printf("Dialog %d %d %d",dialogid,response,listitem);
     if (dialogid==42 && response && listitem==1 && !strcmp(inputtext,"Second"))
         ShowPlayerDialog(playerid,43,DIALOG_STYLE_INPUT,"Name","Enter a test name","Send","Exit");
-    if (dialogid==43 && response && !strcmp(inputtext,"Tester")) SelectTextDraw(playerid,0xFFA000FF);
+    if (dialogid==43 && response && !strcmp(inputtext,"Tester"))
+        ShowPlayerDialog(playerid,44,DIALOG_STYLE_INPUT,"Cancel test","Enter then cancel","Send","Exit");
+    if (dialogid==44 && !response && listitem==-1 && !strcmp(inputtext,"Draft"))
+        SelectTextDraw(playerid,0xFFA000FF);
     return 1;
 }
 public OnPlayerClickTextDraw(playerid,Text:clickedid) {

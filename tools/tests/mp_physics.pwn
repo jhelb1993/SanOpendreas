@@ -26,6 +26,9 @@ new TestActions[][][] = {
     {"Drive train", "/train"},
     {"Move train", "/railmove"},
     {"Reset", "/reset"},
+    {"Fractional health", "/fractional"},
+    {"Reset health", "/resethealth"},
+    {"Fractional vehicle HP", "/fractionalcar"},
     {"Close", "/"}
 };
 #include "mp_test_menu.inc"
@@ -50,6 +53,15 @@ public OnPlayerCommandText(playerid,cmdtext[]) {
     if (TestMenu(playerid,cmdtext)) return 1;
     if (!strcmp(cmdtext,"/low",true)) SetPlayerGravity(playerid,0.004);
     else if (!strcmp(cmdtext,"/normal",true)) SetPlayerGravity(playerid,0.008);
+    else if (!strcmp(cmdtext,"/fractional",true)) {
+        SetPlayerHealth(playerid,0.75);
+        SetPlayerArmour(playerid,125.5);
+    }
+    else if (!strcmp(cmdtext,"/resethealth",true)) {
+        SetPlayerHealth(playerid,100.0);
+        SetPlayerArmour(playerid,0.0);
+    }
+    else if (!strcmp(cmdtext,"/fractionalcar",true)) SetVehicleHealth(car,999.75);
     else if (!strcmp(cmdtext,"/launch",true)) SetPlayerVelocity(playerid,0.15,0.0,0.20);
     else if (!strcmp(cmdtext,"/bounds",true)) SetPlayerWorldBounds(playerid,2496.0,2488.0,-1658.0,-1670.0);
     else if (!strcmp(cmdtext,"/clear",true)) ClearPlayerWorldBounds(playerid);

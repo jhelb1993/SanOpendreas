@@ -335,7 +335,7 @@ static void impactComparison() {
         assert((a.health<1000)==(speed>3) && a.health==b.health);
         assert(speed<=3 || ((a.damaged&Front) && (b.damaged&Rear)));
         fprintf(stderr,"Greenwood %d m/s -> %.4f %.4f HP %d %d panels %u %u\n",
-                speed,a.speed,b.speed,a.health,b.health,a.damaged,b.damaged);
+                speed,a.speed,b.speed,int(a.health),int(b.health),a.damaged,b.damaged);
     }
     a=beforeA; b=beforeB;
 }
@@ -409,7 +409,43 @@ static void roadTest() {
                 (car->yawRate*car->yawRate+car->rollRate*car->rollRate+car->pitchRate*car->pitchRate);
         assert(energy<14*14+7*7);
     }
+    // Two approaching cars on opposite sides must both receive impulses
+    // in the same contact pass. No second broad-phase query is required.
+    a=original;
+    a.speed=a.lateral=a.vertical=0;
+    a.yawRate=a.pitchRate=a.rollRate=0;
+    b=other=a;
+    b.x+=5;
+    other.x-=5;
+    b.speed=12;
+    other.speed=-12;
+    assert(contact(a,a));
+    assert(b.coast && other.coast && b.health<1000 && other.health<1000);
+    assert(fabsf(a.speed+b.speed+other.speed)<.002f);
+    // The default road and hard car-body groups use different entries
+    // in the original surface.dat matrix.
+    assert(fabsf(bodyFriction(63)-.25f)<.001f && bodyFriction(0)>bodyFriction(63));
     other={};
+
+    // A fast chassis can cross the other vehicle entirely between its
+    // start and end poses. The specialized vehicle sweep must see it.
+    a=original;
+    a.heading=1.5707963f;
+    a.x=780; a.y=-2220; a.z=50;
+    a.speed=120;
+    a.lateral=a.vertical=a.pitchRate=a.rollRate=a.yawRate=0;
+    b=a;
+    b.x-=12;
+    b.speed=0;
+    Car sweepStart=a, sweepEnd=a;
+    sweepEnd.x-=24;
+    assert(!overlaps(sweepStart,a) && !overlaps(sweepEnd,a));
+    assert(!sweepContact(sweepStart,sweepEnd,a,.1f) && b.health==1000);
+    assert(sweepContact(sweepStart,sweepEnd,a) && b.health<1000 && b.coast);
+    a=sweepStart; b.health=1000; a.noCollision=true;
+    assert(!sweepContact(sweepStart,sweepEnd,a) && b.health==1000);
+    a=original; b={};
+
     // A low-speed slide along a bumper must still move during the tick
     // in which the impact is resolved, even with a single substep.
     a=original; b=a; b.x-=6;
@@ -648,12 +684,17 @@ static void rulesTest() {
         cars[1]=c;
         cars[1].occupied=false;
         cars[1].x+=3;
+        cars[1].y+=.5f;
+        vm.damage.record(scm::Parent::Car,1,scm::Parent::Char,h);
+        c.playerDamage=false;
         c.health=1;
         for (int i=0;i<299;++i) stepDamage();
         assert(c.health && p.health==100 && pc_ped::lookup(h)->health);
         stepDamage();
         assert(!c.health && c.wreckTicks && cars[1].health>0 && cars[1].health<250);
         assert(cars[1].burnTicks==0);
+        assert(vm.damage.matches(scm::Parent::Car,2,scm::Parent::Char,h));
+        assert(fabsf(cars[1].rollRate)+fabsf(cars[1].pitchRate)+fabsf(cars[1].yawRate)>.001f);
         assert(vm.effects.explosions[0].life && vm.effects.explosions[0].type==4);
         explode(c);
         assert(!vm.effects.explosions[1].life);
@@ -1316,6 +1357,216 @@ static void rulesTest() {
         assert(!out() && !placement(1224));
         exec({8,1,G,28,0});
         assert(!exec({0xca,3,G,28,0}));
+
+        // A fast prop must contact with its leading face before its centre
+        // crosses the stationary crate. Test above the floor to isolate the side.
+        exec({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,60,0,G,16,0});
+        updateScript(1);
+        for (int i=0;i<60;++i) {
+            col::update(p.x,p.y,p.z);
+            if (!col::nearPending()) break;
+        }
+        exec({0x07,9,G,16,0,G,0,0});
+        assert(vm.globalFloat(0)==250);
+        exec({0x09,9,G,16,0,G,0,0});
+        assert(vm.globalFloat(0)==250);
+        // The centre line misses the crate, but an outer COL sphere hits it.
+        const auto& hull=modelFor(car.type).body;
+        Car from=car,to=car;
+        float right=0;
+        for (unsigned i=0;i<hull.count;++i) right=fmaxf(right,hull.spheres[i].x+hull.spheres[i].r);
+        from.x=to.x=p.x+4-right+.05f;
+        from.y=p.y-5; to.y=p.y+5;
+        from.z=to.z=p.z+3;
+        from.heading=to.heading=from.pitch=to.pitch=from.roll=to.roll=0;
+        from.noCollision=to.noCollision=false;
+        const float rayA[]={from.x,from.y,from.z},rayB[]={to.x,to.y,to.z};
+        col::Hit hullHit;
+        assert(!col::castSegment(rayA,rayB,hullHit));
+        assert(sweepWorldHull(from,to,hullHit) && hullHit.object==vm.globalInt(16));
+        to.noCollision=true;
+        assert(!sweepWorldHull(from,to,hullHit));
+        vm.setGlobalFloat(68,p.x+1);
+        exec({0x9b,2,S,0xc8,4,G,68,0,G,36,0,G,60,0,G,28,0});
+        exec({0xd9,4,G,28,0,I,1});
+        vm.setGlobalFloat(72,50);
+        exec({0x81,3,G,28,0,G,72,0,I,0,I,0});
+        updateScript(100);
+        coordinates();
+        assert(exec({0xda,4,G,28,0}));
+        assert(vm.globalFloat(0)<p.x+3.5f);
+        exec({8,1,G,28,0});
+
+        const auto savedWalker=p;
+        const float platformX=p.x+4, platformY=p.y;
+        col::Hit top;
+        assert(col::groundAt(platformX+.1f,platformY,p.z+5,p.z+2,top));
+        assert(top.object==vm.globalInt(16));
+        pc_walk_resume(platformX+.1f,platformY,top.z);
+        pc_actions idle{};
+        pc_walk_move(&view,&idle,0,0,1.f/60);
+        vm.setGlobalFloat(68,platformX+1);
+        exec({0xbc,1,G,16,0,G,68,0,G,36,0,G,60,0});
+        exec({0x77,1,G,16,0,G,48,0});
+        updateScript(1);
+        pc_walk_move(&view,&idle,0,0,1.f/60);
+        assert(fabsf(p.x-(platformX+1))<.05f && fabsf(p.y-(platformY+.1f))<.05f);
+        assert(fabsf(p.z-top.z)<.05f);
+        exec({8,1,G,16,0});
+        p=savedWalker;
+        pc_walk_resume(p.x,p.y,p.z);
+        puts("SCM prop side sweep and translating/rotating support OK");
+
+        // Two approaching dynamic crates must exchange momentum before
+        // either centre crosses the other, with each contact recorded.
+        vm.setGlobalFloat(68,p.x+1);
+        exec({0x9b,2,S,0xc8,4,G,68,0,G,36,0,G,60,0,G,28,0});
+        exec({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,60,0,G,16,0});
+        updateScript(1);
+        for (int i=0;i<60;++i) {
+            col::update(p.x,p.y,p.z);
+            if (!col::nearPending()) break;
+        }
+        exec({0xd9,4,G,28,0,I,1});
+        exec({0xd9,4,G,16,0,I,1});
+        vm.setGlobalFloat(72,20);
+        exec({0x81,3,G,28,0,G,72,0,I,0,I,0});
+        vm.setGlobalFloat(72,-20);
+        exec({0x81,3,G,16,0,G,72,0,I,0,I,0});
+        updateScript(100);
+        assert(exec({0xda,4,G,28,0}) && exec({0xda,4,G,16,0}));
+        coordinates();
+        const float left=vm.globalFloat(0);
+        exec({0xbb,1,G,16,0,G,0,0,G,4,0,G,8,0});
+        assert(left<p.x+2.5f && vm.globalFloat(0)>p.x+2.5f);
+        exec({0x9f,5,G,28,0,G,0,0,G,4,0,G,8,0});
+        const float rebound=vm.globalFloat(0);
+        exec({0x9f,5,G,16,0,G,0,0,G,4,0,G,8,0});
+        assert(rebound<0 && vm.globalFloat(0)>0 && fabsf(rebound+vm.globalFloat(0))<.1f);
+        exec({8,1,G,28,0});
+        exec({8,1,G,16,0});
+
+        // Glancing contacts must generate angular motion and conserve the
+        // two-body linear momentum. A larger SCM turn mass reduces spin.
+        assert(fabsf(bodyFriction(63,0)-bodyFriction(0))<.001f &&
+               fabsf(bodyFriction(0,63)-bodyFriction(63,0))<.001f &&
+               bodyFriction(0,63)>bodyFriction(63,63));
+        auto glance=[&](float inertia) {
+            vm.setGlobalFloat(68,p.x+1);
+            vm.setGlobalFloat(72,p.z+6);
+            vm.setGlobalFloat(76,p.y+.25f);
+            exec({0x9b,2,S,0xc8,4,G,68,0,G,36,0,G,72,0,G,28,0});
+            exec({0x9b,2,S,0xc8,4,G,32,0,G,76,0,G,72,0,G,16,0});
+            updateScript(1);
+            for (int i=0;i<60;++i) {
+                col::update(p.x,p.y,p.z);
+                if (!col::nearPending()) break;
+            }
+            vm.setGlobalFloat(76,inertia);
+            exec({0x08,9,G,28,0,G,76,0});
+            exec({0x08,9,G,16,0,G,76,0});
+            exec({0x09,9,G,28,0,G,0,0});
+            assert(vm.globalFloat(0)==inertia);
+            vm.setGlobalFloat(80,2);
+            exec({0x06,9,G,28,0,G,80,0});
+            exec({0x07,9,G,28,0,G,0,0});
+            assert(vm.globalFloat(0)==2);
+            exec({0x06,9,G,16,0,G,44,0});
+            exec({0x07,9,G,16,0,G,0,0});
+            assert(vm.globalFloat(0)==1);
+            exec({0xd9,4,G,28,0,I,1});
+            exec({0xd9,4,G,16,0,I,1});
+            vm.setGlobalFloat(80,20); vm.setGlobalFloat(84,-1);
+            exec({0x81,3,G,28,0,G,80,0,G,84,0,I,0});
+            vm.setGlobalFloat(80,-20); vm.setGlobalFloat(84,1);
+            exec({0x81,3,G,16,0,G,80,0,G,84,0,I,0});
+            updateScript(100);
+            assert(exec({0xda,4,G,28,0}) && exec({0xda,4,G,16,0}));
+            exec({0x9f,5,G,28,0,G,0,0,G,4,0,G,8,0});
+            const float vx=vm.globalFloat(0),vy=vm.globalFloat(4);
+            exec({0x9f,5,G,16,0,G,0,0,G,4,0,G,8,0});
+            const float drag=powf(.99f,5);
+            assert(fabsf(2*vx+vm.globalFloat(0)-20*drag)<.1f && fabsf(2*vy+vm.globalFloat(4)+drag)<.1f);
+            exec({0xa6,5,G,28,0,G,0,0,G,4,0,G,8,0});
+            const float spin=fabsf(vm.globalFloat(8));
+            exec({8,1,G,28,0});
+            exec({8,1,G,16,0});
+            return spin;
+        };
+        const float lightSpin=glance(1),heavySpin=glance(100);
+        printf("SCM glancing impact: turn mass 1 = %.3f deg/s, 100 = %.3f deg/s\n",lightSpin,heavySpin);
+        assert(lightSpin>1 && heavySpin>0 && lightSpin>heavySpin);
+
+        // Three bodies in a row: both outer contacts close in the same
+        // frame. The iterative contact pass must not duplicate momentum.
+        vm.setGlobalFloat(68,p.x+1); vm.setGlobalFloat(72,p.z+6);
+        vm.setGlobalFloat(76,p.x+2.5f);
+        exec({0x9b,2,S,0xc8,4,G,68,0,G,36,0,G,72,0,G,28,0});
+        exec({0x9b,2,S,0xc8,4,G,76,0,G,36,0,G,72,0,G,88,0});
+        exec({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,72,0,G,16,0});
+        updateScript(1);
+        for (int i=0;i<60;++i) {
+            col::update(p.x,p.y,p.z);
+            if (!col::nearPending()) break;
+        }
+        for (uint8_t ref:{28,88,16}) {
+            exec({0xd9,4,G,ref,0,I,1});
+            exec({0x92,3,G,ref,0,I,1});
+        }
+        vm.setGlobalFloat(80,15);
+        exec({0x81,3,G,28,0,G,80,0,I,0,I,0});
+        vm.setGlobalFloat(80,-15);
+        exec({0x81,3,G,16,0,G,80,0,I,0,I,0});
+        updateScript(100);
+        float momentum=0,previous=-1.e6f;
+        for (uint8_t ref:{28,88,16}) {
+            assert(exec({0xda,4,G,ref,0}));
+            exec({0xbb,1,G,ref,0,G,0,0,G,4,0,G,8,0});
+            assert(vm.globalFloat(0)>previous);
+            previous=vm.globalFloat(0);
+            exec({0x9f,5,G,ref,0,G,0,0,G,4,0,G,8,0});
+            momentum+=vm.globalFloat(0);
+            exec({8,1,G,ref,0});
+        }
+        assert(fabsf(momentum)<.1f);
+        puts("SCM three-body contact momentum OK");
+
+        // An actual VM tick moves a floor beneath a ped and a parked car.
+        vm.setGlobalFloat(68,p.x+4);
+        vm.setGlobalFloat(72,p.z+7);
+        exec({0x9b,2,S,0x17,0x0c,G,68,0,G,36,0,G,72,0,G,16,0});
+        updateScript(1);
+        for (int i=0;i<60;++i) {
+            col::update(p.x,p.y,p.z);
+            if (!col::nearPending()) break;
+        }
+        col::Hit platform;
+        assert(col::groundAt(p.x+4,p.y,p.z+15,p.z+4,platform) && platform.object==vm.globalInt(16));
+        const int rider=pc_ped::createScript(4,-1,p.x+4,p.y,platform.z);
+        assert(rider>1);
+        auto& passenger=*pc_ped::scriptActor(rider);
+        const auto savedPlatformCar=car;
+        car.x=p.x+4; car.y=p.y; car.z=platform.z+modelFor(car.type).rideHeight;
+        car.heading=car.pitch=car.roll=car.vertical=0;
+        car.contacts=15;
+        const uint8_t translate[]={0xbc,1,G,16,0,G,32,0,G,36,0,G,76,0,0x4e,0};
+        vm.setGlobalFloat(76,p.z+8);
+        memcpy(code,translate,sizeof translate);
+        assert(vm.startThread(0,0,"PLATFORM")>=0);
+        updateScript(16);
+        assert(fabsf(passenger.z-platform.z-1)<.05f);
+        assert(fabsf(car.z-(platform.z+modelFor(car.type).rideHeight+1))<.05f);
+        // A freely moving, collision-enabled platform must also carry riders.
+        exec({0x81,3,G,16,0,G,44,0,I,0,I,0});
+        const float pedestrianX=passenger.x,vehicleX=car.x;
+        updateScript(100);
+        exec({0xbb,1,G,16,0,G,0,0,G,4,0,G,8,0});
+        const float moved=vm.globalFloat(0)-(p.x+4);
+        assert(moved>.05f && fabsf(passenger.x-pedestrianX-moved)<.02f && fabsf(car.x-vehicleX-moved)<.02f);
+        car=savedPlatformCar;
+        pc_ped::removeScript(rider,false);
+        exec({8,1,G,16,0});
+        puts("Dynamic prop pair and SCM pedestrian/vehicle support OK");
 
         // An object hoist picks up only explicitly enabled loads.
         exec({0x9b,2,S,0xc8,4,G,32,0,G,36,0,G,60,0,G,28,0});
@@ -7229,6 +7480,10 @@ static void driveTest() {
             pc_mp_menu_key(SDLK_RETURN);
             assert(!SDL_IsTextInputActive());
             poll();
+            assert(mp_dialog_input() && ui.dialog.id==44);
+            mp_text("Draft");
+            mp_keypress(MP_BACK,t);
+            poll();
             assert(mp_modal() && !mp_typing());
             SDL_Event mouse{};
             mouse.type=SDL_MOUSEBUTTONDOWN;
@@ -7364,7 +7619,7 @@ static void driveTest() {
                 }
                 if (rose && i>260 && !player::isDown()) break;
             }
-            fprintf(stderr,"Combat melee %s fall %d rise %d hp %d\n",role,fell,rose,session.health);
+            fprintf(stderr,"Combat melee %s fall %d rise %d hp %d\n",role,fell,rose,int(session.health));
             assert(fell && rose && !player::isDown());
             assert(session.health==(attacker ? 100 : 84));
             return;
@@ -8212,6 +8467,11 @@ static void driveTest() {
                 assert(mp_playing());
             };
             assert(fabsf(mp_game::gravityScale()-1)<.001f);
+            cmd("/fractional");
+            assert(fabsf(p.health-.75f)<.001f && fabsf(p.armour-125.5f)<.001f);
+            assert(!mp_game::radarSession().dead());
+            cmd("/resethealth");
+            assert(p.health==100 && !p.armour);
             cmd("/low");
             assert(fabsf(mp_game::gravityScale()-.5f)<.001f);
             cmd("/bounds");
@@ -8279,6 +8539,8 @@ static void driveTest() {
             assert(cosf(pc_car::current().heading)<-.99f && session.riding==driven && !session.seat);
             cmd("/unlockveh");
             assert(!pc_car::current().objective && pc_car::current().access.lock==scm::CarAccess::Unlocked);
+            cmd("/fractionalcar");
+            assert(pc_car::current().health==999.75f);
             cmd("/ghost");
             cmd("/bonus");
             int cash=p.money;
@@ -9289,7 +9551,7 @@ static void driveTest() {
                     else still=0;
                 }
                 fprintf(stderr,"Impact %s %.3f %.3f %.3f hp %d rolling %d still %d\n",
-                    role,parked.x,parked.y,parked.z,parked.health,rolling,still);
+                    role,parked.x,parked.y,parked.z,int(parked.health),rolling,still);
                 assert(rolling && still==35 && parked.health<1000 && parked.y>-1663 && !parked.coast);
                 if (driver) {
                     auto& c=pc_car::current();
@@ -9343,7 +9605,7 @@ static void driveTest() {
                 for (int i=0;i<360;i++) {
                     step({});
                     if (pc_actor_motion()==PC_ROLLOUT_L || pc_actor_motion()==PC_ROLLOUT_R) {
-                        if (!fell) fprintf(stderr,"Bike %s impact hp %d speed %.2f\n",role,bike.health,bike.speed);
+                        if (!fell) fprintf(stderr,"Bike %s impact hp %d speed %.2f\n",role,int(bike.health),bike.speed);
                         fell=true;
                         assert(!session.riding && !bike.occupied);
                         if (!driver) assert(!bike.coast);
@@ -9351,7 +9613,7 @@ static void driveTest() {
                     if (fell && pc_actor_motion()==PC_GETUP_FRONT) rose=true;
                     if (rose && !player::isDown()) break;
                 }
-                fprintf(stderr,"Bike %s hp %d seat %u fell %d rose %d\n",role,bike.health,session.riding,fell,rose);
+                fprintf(stderr,"Bike %s hp %d seat %u fell %d rose %d\n",role,int(bike.health),session.riding,fell,rose);
                 assert(bike.health<1000 && fell && rose && !player::isDown());
                 for (int i=0;i<30;i++) step({});
                 fprintf(stderr,"Bike rollout OK\n");
@@ -10862,7 +11124,7 @@ static void driveTest() {
             largestLoss=fmaxf(largestLoss,before-a.speed);
         }
         assert(largestLoss>.5f && largestLoss<2);
-        fprintf(stderr,"Crate: x %.2f speed %.2f health %d\n",a.x,a.speed,a.health);
+        fprintf(stderr,"Crate: x %.2f speed %.2f health %d\n",a.x,a.speed,int(a.health));
         assert(pc_prop_pose(testBox,pose) && pose[0]<-.5f);
         assert(a.x<2486 && a.speed>10.5f && a.health==1000);
         capture("crate");
@@ -12475,7 +12737,7 @@ static void driveTest() {
                 aim.attack=1;
                 pc_play_move(&view,&aim,0,0,0,1.f/60);
                 fprintf(stderr,"Air aim weapon %d, pitch %.1f deg, helicopter HP %d\n",
-                    p.weaponType,view.pitch*57.29578f,target.health);
+                    p.weaponType,view.pitch*57.29578f,int(target.health));
                 assert(p.fired && target.health<1000 && target.health>0);
                 target={};
             }

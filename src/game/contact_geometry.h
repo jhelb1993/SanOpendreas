@@ -4,6 +4,16 @@
 
 namespace contacts {
 
+struct Vec {
+    float x,y,z;
+    Vec operator+(Vec v) const { return {x+v.x,y+v.y,z+v.z}; }
+    Vec operator-(Vec v) const { return {x-v.x,y-v.y,z-v.z}; }
+    Vec operator*(float k) const { return {x*k,y*k,z*k}; }
+    float dot(Vec v) const { return x*v.x+y*v.y+z*v.z; }
+    Vec cross(Vec v) const { return {y*v.z-z*v.y,z*v.x-x*v.z,x*v.y-y*v.x}; }
+    float length() const { return sqrtf(dot(*this)); }
+};
+
 // Closest squared distance between a vertical body capsule's centre line
 // and a box, in box coordinates. Split at face crossings: each interval
 // has a quadratic distance with at most one interior minimum.

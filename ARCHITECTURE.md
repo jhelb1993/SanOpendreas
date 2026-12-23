@@ -524,9 +524,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   checks reject stale aim. A 16-bit mask tracks the preceding 16 bullet
   serials across wrap. For 150 ms after the newest shot, unseen older
   rounds can still hit once without restarting recoil or changing aim.
-  Integer SCM health
-  carries fractional damage forward until spawn or a server health/armour
-  update. InitGame instagib applies to peer firearm hits after team checks.
+  Multiplayer keeps fractional health and armour corrections. Weapon damage
+  retains its existing point accumulator until spawn or a server correction.
+  SCM integer queries continue to truncate values. InitGame instagib applies to peer firearm hits after team checks.
   Aim and bullet sequence checks preserve newer aim and reload state across
   reordering. On foot, outgoing offsets use the displayed peer transform.
   Incoming damage checks the original ray against loaded static map geometry
@@ -999,8 +999,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   The shared firearm trace tests streamed peers and map collision. Aim
   (203), bullets (206), on-foot keys and damage reports (115) drive remote
   weapon poses and hits. Visible peers within 55 m get names and bars.
-  RPCs 14 and 66 set health and armour. Incoming bullets use the armour-first
-  0851 host path. If a mode sends a lethal health correction within 1.2 s
+  RPCs 14 and 66 preserve floating-point health and armour in the
+  0–255 sync range. A positive fractional health value produces at least
+  one in the outgoing health byte. Death checks use the actual health.
+  Local bullet damage follows the armour-first rule of 0851, with the
+  existing point accumulator and float balance. If a mode sends a lethal health correction within 1.2 s
   of a hit, RPC 53 attributes it to that shooter. A positive correction,
   disconnect or spawn clears attribution. RPC 55 adds server death notices.
   The local death state retains the online scene and chat, clears seats and
@@ -1259,8 +1262,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   RPCs 83 and 134 update TextDraw focus separately from dialog selection.
   The HUD measures up to four tab columns across all rows. For non-list
   styles it wraps text to the viewport and stores eight visible spans.
-  List replies use the zero-based data row and the first cell without
-  colour tags. Input and password replies retain literal braces. Replacing
+  List replies use the zero-based visible row, omitting empty item lines.
+  Tab lists send the first cell without colour tags. Plain lists retain
+  tabs in their reply. Input and password replies retain literal braces
+  and include the current draft on cancellation when the platform supplies it.
+  CDialog::Close sends RPC 62 on reliable ordered channel 0. Replacing
   or closing the dialog invalidates the input revision and clears the draft.
   SAMPFUNCS 0B47–0B49, 0B4C–0B4E and 0B54 route through the PC host to
   that same dialog on Linux, Vita and 3DS. They expose selection and
@@ -1637,6 +1643,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   via the same branch as 04D7. Vehicle physics continues with no input.
   RPC 90 applies to the free walker. Only the driver applies linear and
   angular RPC 91 updates, scoped to the current seat and vehicle.
+  Pending vehicle velocity waits up to two seconds for the matching
+  occupied chassis. Seat replacement discards it. The shared angular
+  solver still bounds exceptionally large turn rates.
   RPC 159 preserves road vehicle orientation. For train engines (449, 537,
   538), RailPose uses the SCM 07C7 nearest-track search and samples the
   same two bogies as mission trains. The local driver steps at 60 Hz.
@@ -1654,7 +1663,9 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   and trailer link. Packets 200, 209 and 210 share the vehicle's 16-bit
   sequence check with these corrections. Its two-second expiry uses a
   separate timestamp so a yaw change cannot extend the prediction window.
-  RPC 147 corrects health. Manual car entry sends RPC 26 at the
+  RPC 147 preserves fractional vehicle HP through the network pool and
+  physical chassis. Outgoing driver and unoccupied health fields retain
+  floats. Incoming compressed driver sync still has integer precision. Manual car entry sends RPC 26 at the
   start of the approach. Passenger input searches within eight metres
   of vehicle centres and routes directly to a free passenger seat, even
   on an occupied motorcycle. Successful requests holster weapon 46.
@@ -1901,7 +1912,7 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Run tools/tests/mp_vehicle.pwn on port 17777, build/multiplayer-test
   --traffic and the Linux walk test with PC_TEST_DRIVE=1 PC_TEST_JOIN=1
   PC_TEST_MP_CAR=1 PC_TEST_MP_TOW=1 to check both network directions.
-  Local armour RPC 66 uses the same host as 035F. Offline 09C7 switches
+  Local armour RPC 66 retains server values above the ordinary 035F limit up to the wire maximum. Offline 09C7 switches
   resident models for unarmed locomotion. 07DE checks loaded ped models only.
   See the roadmap for the optional build tables.
 - The shared open.mp receiver tracks 32 ordered and 32 sequenced channels
@@ -2686,10 +2697,20 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   Gravity continues past full suspension travel. A longer ground query
   tracks the landing surface and limits falls into unloaded geometry.
   Pitch and roll wrap through full turns. Motion uses up to 32 collision
-  substeps per tick based on linear speed and the angular travel of
-  the hull about the centre of mass. ApplyTurnSpeed
+  substeps per tick based on linear speed and angular travel about the
+  centre of mass. CVehicle::SpecialEntityCalcCollisionSteps informs the
+  0.2 m player-car and 0.15 m player-bike spacing. The solver also limits
+  spacing using the smaller body spheres. The remaining time is divided
+  again after a change in velocity, including retry after a glancing hit.
+  An extreme scripted impulse can exhaust the step budget and discard
+  the remaining time in that tick. ApplyTurnSpeed
   rotates the entire basis about the centre of mass using Rodrigues'
   formula. The renderer and camera use the closest equivalent Euler heading.
+  Specialized vehicles check the interpolated body pose along their
+  proposed translation and rotation against other vehicles. The sweep
+  retains world-space velocity and angular velocity and stops at the
+  first centre ray world hit. It is limited to 32 samples. Existing
+  wheel, nose and ground probes remain responsible for terrain contact.
   02F8 and 02F9 use the horizontal components of the pitched forward axis.
   Resting bodies probe one extra COL unit below the hull to bridge rounding
   gaps. Sphere contacts approximate the body. Buoyancy is unsupported.
@@ -2761,8 +2782,11 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   passing a parked or slow car. They steer back after 7 m of clearance.
 - Desktop vehicle contacts project relative velocity onto the collision
   normal. Mass, turn mass and contact offsets determine the linear and
-  angular impulses. When several cars overlap the proposed pose, the
-  solver selects the fastest closing contact and ignores separating pairs.
+  angular impulses. One broad phase retains up to four overlapping
+  chassis contacts, ranked by initial closing speed. After the first
+  impulse the solver updates the closing speeds of the remaining pairs
+  and resolves each approaching pair once. Separating pairs are skipped.
+  Repeated sphere contacts within one pair are averaged as before.
   Automobile restitution is 0.05 and tapers below 3 m/s for car pairs.
   SCM 01EC doubles the effective linear and angular mass in vehicle pairs.
   06A3 still returns the handling mass in kilograms. 099A disables body,
@@ -2770,9 +2794,14 @@ PC install --engine/original_world.c--> platform/pc/ OpenGL runtime (SDL on foot
   scripted velocity and angular motion without gravity or driver input.
   CPhysical::ApplyFriction uses the relative
   velocity of the contact points after impact, including spin. Opposing
-  tangential impulses are capped at 25% of the normal impulse and at the
-  impulse needed to cancel slip. Map contacts use the same calculation
-  against a stationary surface. A blocked substep retries once with the
+  tangential impulses are capped by the impulse needed to cancel slip
+  and by a material-dependent fraction of the normal impulse. Chassis
+  pairs use the 25% baseline calibrated for HARD/HARD. Map contacts
+  scale that baseline by the original surface.dat adhesion matrix for
+  CAR (HARD) against the hit surface, bounded to 0.8. The body sphere
+  representation does not retain individual material IDs. Held vehicles
+  contribute zero inverse mass to the friction calculation, like an
+  immovable surface. The normalization retains the previous solver scale. A blocked substep retries once with the
   outgoing velocity to preserve travel along the other body.
   Parked cars coast after a hit and traffic temporarily
   suspends route steering. Above 3 m/s, CAutomobile::VehicleDamage converts
@@ -4207,10 +4236,44 @@ and checks timed IDE visibility. See [LINUX-TODO.md](LINUX-TODO.md).
   of visibility. 0382 drops recorded contacts immediately when disabled.
   Segment and sphere tests check the live collision flag even before the
   next near-list rebuild. Gate rendering stays independent of collision.
-  Descending props sweep a lower support point, using the resident COL
-  base or a 25 cm fallback. An extra vertical margin covers rounding at low speed.
-  Rising props sweep their origin. Contacts damp tangential speed and spin,
-  reflect up to 3/8 of normal speed and stop slow props on the floor. Damage is estimated from normal speed. Collision recording
+  Dynamic props sweep the face centres and corners of their scaled, oriented
+  resident COL bounds, with a 25 cm lower-point fallback. The adaptive substeps
+  target 30 cm of translational and rotational tip travel, bounded by 20 ms
+  per ordinary step and 32 steps per frame. A vertical margin covers shallow
+  floor overlap and COL quantisation. The earliest contact limits both
+  translation and rotation. Coplanar, simultaneous probe hits form a contact
+  centroid, so a flat landing does not arbitrarily choose a corner. Normal
+  and tangential impulses use contact velocity (linear speed plus angular speed
+  cross lever arm) and inverse effective mass from SCM mass/turn mass.
+  Restitution is 0.25 above 0.5 m/s closing speed and zero below that threshold.
+  Tangential impulse is limited by the normalized surface.dat adhesion matrix
+  and the post-normal slip speed. The world uses its actual COL hit material;
+  props use the representative material from their resident COL record (first
+  triangle, box or sphere, with HARD fallback). Slow floor contacts settle
+  only once angular tip travel is also small. Damage uses contact-point closing
+  speed. Solid SCM props
+  that move by script or animation can carry CJ using a local foot anchor in
+  the same basis used for their collision placement. The anchor is cleared on
+  removal, loss of support, excessive displacement or movement reset. Before
+  a local VM tick, nearby pedestrians and vehicles record their contact with
+  a solid SCM prop. Cars require the same object under every contacting tyre.
+  After the tick, the saved local anchor and heading are transformed with the
+  updated pose. A deleted/reused support, independently moved rider, frozen
+  entity or excessive displacement cancels the transfer. Car ground height
+  and the occupied player's position follow the transferred chassis. The
+  collision window refreshes after transfer. Dynamic props remain outside the
+  solid world COL list and advance on a shared, bounded time axis. Each pair
+  is checked once per substep using a swept separating-axis test over their
+  oriented bounds, with the end orientation held over the short interval.
+  The first translational contact limits travel. Facing support features
+  supply an approximate common contact point for the same effective-mass and
+  friction solver, with equal and opposite linear impulses and torque about
+  each object's origin. Existing overlaps are separated by inverse mass. Two
+  bounded velocity-only passes revisit active pairs after the initial impulses
+  without additional restitution or duplicate damage within the substep.
+  Actual mesh contact manifolds, object-specific elasticity, exact reference
+  friction time-step scaling and complex stack behavior still need comparison.
+  Collision recording
   latches until reset. Health zero hides the prop and drops collision while
   retaining its handle for queries. 0716 compares the nearest matching script prop,
   streamed placement and retained fallen street prop before testing the requested

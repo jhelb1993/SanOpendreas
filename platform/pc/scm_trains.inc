@@ -54,7 +54,7 @@
         c.contacts=15;
         c.scriptMotion=true;
     }
-    void positionTrain(Train& t) {
+    bool positionTrain(Train& t,bool sweep=false) {
         const auto& track=rails.tracks[t.track];
         float sign=t.control.reverse ? -1.f : 1.f;
         float d=t.distance,tail=0;
@@ -65,8 +65,15 @@
             const auto& body=modelFor(c.type).body;
             if (n) d-=sign*fmaxf(1,body.upper[1]-tail+.35f);
             tail=body.lower[1];
+            const Car before=c;
             placeRailCar(c,track,d,sign,t.speed);
+            if (sweep && sweepContact(before,c,c)) {
+                const float remaining=c.speed/(50*fmaxf(.25f,cosf(c.pitch)));
+                t.speed=t.speed*remaining>0 ? copysignf(fminf(fabsf(t.speed),fabsf(remaining)),t.speed) : 0.f;
+                return false;
+            }
         }
+        return true;
     }
     int createTrain(int type,float x,float y,float z,bool forward) override {
         if (mp_playing() || unsigned(type)>15 || !isfinite(x+y+z)) return 0;
@@ -185,8 +192,13 @@
                 if (gap<=fabsf(t.speed)*50/60) { trainStation(t.head,true); return; }
             }
         }
+        const float previous=t.distance;
         t.distance=track.wrap(t.distance+(t.control.reverse ? -t.speed : t.speed)*50/60);
-        positionTrain(t);
+        if (!positionTrain(t,true)) {
+            t.distance=previous;
+            positionTrain(t);
+            return;
+        }
         if (fabsf(t.speed)<.44f) { t.bend=0; return; }
         auto a=track.at(t.distance-15),b=track.at(t.distance+15),p=track.at(t.distance);
         float bend=(a.x+b.x-2*p.x)*cosf(c.heading)+(a.y+b.y-2*p.y)*sinf(c.heading);

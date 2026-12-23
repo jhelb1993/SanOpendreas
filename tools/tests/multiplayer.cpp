@@ -1931,6 +1931,28 @@ static void physicsChecks() {
     assert(!g.riding && !g.launch.pending && !g.linear.pending && !g.angular.pending);
     auto& target=g.cars[0];
     target={11,411}; g.carSlot[11]=1;
+    float fractional=.75f;
+    send(14,&fractional,4);
+    assert(g.health==.75f && !g.dead());
+    fractional=125.5f;
+    send(66,&fractional,4);
+    assert(g.armour==125.5f);
+    fractional=150.5f;
+    send(14,&fractional,4);
+    assert(g.health==150.5f);
+    float invalidHealth=NAN;
+    send(14,&invalidHealth,4);
+    assert(g.health==150.5f);
+    fractional=100;
+    send(14,&fractional,4);
+    fractional=0;
+    send(66,&fractional,4);
+    uint8_t condition[6]={11,0};
+    fractional=999.75f;
+    memcpy(condition+2,&fractional,4);
+    send(147,condition,6);
+    assert(target.hp==999.75f);
+
     uint8_t warp[]={11,0,1};
     target.hp=0;
     send(70,warp,3);
@@ -2922,6 +2944,9 @@ static int interfaceTest() {
                 assert(g.dialog.input());
                 g.respond(true,"Tester");
                 input=true;
+            } else if (g.dialog.id==44) {
+                assert(g.dialog.input());
+                g.respond(false,"Draft");
             } else if (g.selecting && !selected) {
                 assert(g.focus>=0 && !strcmp(g.labels[g.focus].text,"Select me"));
                 assert(g.checkpoints[0].radius==2.5f && g.checkpoints[1].radius==3);
@@ -3229,7 +3254,7 @@ static int teamTest(const char* port,bool shooter) {
         if (passed) break;
         usleep(10000);
     }
-    printf("%s team=%u health=%d sameSince=%u vehicleFF=%d %s\n",cfg.nick,g.team,g.health,together,g.vehicleFriendlyFire,passed ? "OK" : "FAILED");
+    printf("%s team=%u health=%d sameSince=%u vehicleFF=%d %s\n",cfg.nick,g.team,int(g.health),together,g.vehicleFriendlyFire,passed ? "OK" : "FAILED");
     g.leave();
     return passed ? 0 : 1;
 }
@@ -3303,7 +3328,7 @@ static int vehicleHitTest(const char* port,bool driver) {
         passed=passed && probes>1;
     }
     if (mode && !teammateSeen) passed=false;
-    printf("%s vehicle hp=%d team=%u vehicleFF=%d %s\n",cfg.nick,v ? v->hp : -1,g.team,g.vehicleFriendlyFire,passed ? "OK" : "FAILED");
+    printf("%s vehicle hp=%d team=%u vehicleFF=%d %s\n",cfg.nick,v ? int(v->hp) : -1,g.team,g.vehicleFriendlyFire,passed ? "OK" : "FAILED");
     g.leave();
     return passed ? 0 : 1;
 }
@@ -3515,7 +3540,7 @@ static int combatTest(bool shooter) {
             if (g.dead() && g.spectating) g.spectatorSync(g.spawn,16);
             if (g.respawned) { g.respawned=false; ++spawns; }
             if (old!=g.health) {
-                printf("%s hp=%d weapon=%d spawn=%u\n",cfg.nick,g.health,g.gear.selected,spawns);
+                printf("%s hp=%d weapon=%d spawn=%u\n",cfg.nick,int(g.health),g.gear.selected,spawns);
                 if (g.health<100) hit=true;
                 old=g.health;
             }

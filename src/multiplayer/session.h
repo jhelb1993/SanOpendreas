@@ -46,7 +46,7 @@ struct VehicleDamage {
 struct Vehicle {
     unsigned id{},model{};
     Spawn pos{};
-    int hp=1000;
+    float hp=1000;
     uint32_t updated{};
     bool correction{};
     uint8_t primary{},secondary{};
@@ -552,6 +552,7 @@ class Session {
         float x{},y{},z{};
         unsigned vehicle{};
         bool pending{};
+        uint32_t received{};
     } launch,linear,angular;
     struct Blast {
         float x,y,z,radius;
@@ -591,7 +592,7 @@ class Session {
     uint32_t seatChanged{};
     int previousSeat=-1;
     bool manualSeat{};
-    void motion(unsigned number,const Spawn&,const float* velocity,const float* turn,int hp,bool trailer,bool final=false);
+    void motion(unsigned number,const Spawn&,const float* velocity,const float* turn,float hp,bool trailer,bool final=false);
     int boardingDriver=-1;
     bool canBoard(unsigned number,unsigned place,int driver=-1);
     bool startBoard(unsigned number,unsigned place,int driver=-1);
@@ -599,7 +600,7 @@ class Session {
     void exitCar();
     void sampleKeys(KeySample keys);
     void resetKeys() { edgeCount=0; sampled=false; heldKeys={}; }
-    void drive(const Spawn&,const float* velocity,int hp,int steering,int keys);
+    void drive(const Spawn&,const float* velocity,float hp,int steering,int keys);
     bool knifeDeath{};
     void impact(int attacker,int target,int type,float amount,int part=3,bool stealth=false);
     void attack() { if (!wasted && !spectating) trigger=true; }
@@ -666,7 +667,7 @@ class Session {
     unsigned bodyPart(int player,const float* local,bool crouched) const;
     void (*recordHit)(int attacker,int weapon)=nullptr;
     void (*playerQuit)(unsigned player)=nullptr;
-    void (*applyHit)(int& hp,int& shield,int amount)=nullptr;
+    void (*applyHit)(float& hp,float& shield,int amount)=nullptr;
     bool moved{}, turned{};
     struct Line {
         char timestamp[12]{};
@@ -681,7 +682,7 @@ class Session {
     unsigned lines{};
     bool chat(const char* text);
     void notice(const char* text);
-    int health = 100, armour = 0;
+    float health = 100, armour = 0;
     static constexpr unsigned MaxRemote=entity_limits::Players;
     Remote peers[MaxRemote]{};
     // Actor IDs and player IDs can overlap. Keep a separate handle range.

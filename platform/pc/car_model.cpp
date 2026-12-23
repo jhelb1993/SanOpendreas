@@ -1464,10 +1464,16 @@ int loading;
 bool surfacesLoaded;
 struct Surface { float dry,wet; int skid,group; };
 Surface surfaces[256];
+float bodyFrictionByGroup[6][6]={
+    {.25f,.25f,.25f,.25f,.25f,.25f}, {.25f,.25f,.25f,.25f,.25f,.25f},
+    {.25f,.25f,.25f,.25f,.25f,.25f}, {.25f,.25f,.25f,.25f,.25f,.25f},
+    {.25f,.25f,.25f,.25f,.25f,.25f}, {.25f,.25f,.25f,.25f,.25f,.25f}
+};
 
-// CSurfaceInfos. Keep only the rubber row of the adhesion table.
+// CSurfaceInfos. Keep tyre grip and the car-body (HARD) material ratios.
 void loadSurfaces(original_world& world) {
     for (auto& s:surfaces) s={4.5f,0,0,2};
+    for (auto& row:bodyFrictionByGroup) for (float& friction:row) friction=.25f;
     uint8_t *limits=nullptr,*info=nullptr;
     size_t nl=0,ni=0,count=0;
     vehparse_surface* entries=nullptr;
@@ -1475,6 +1481,18 @@ void loadSurfaces(original_world& world) {
     if (gamefiles_read_file(&world.files,"data/surface.dat",&limits,&nl) &&
         gamefiles_read_file(&world.files,"data/surfinfo.dat",&info,&ni) &&
         vehparse_surfaces((char*)limits,nl,(char*)info,ni,adhesion,&entries,&count)) {
+        // Body spheres do not retain individual COL material IDs. Use CAR
+        // (HARD) as the first material and the world contact's actual group.
+        // Normalize to HARD/HARD to preserve the existing solver's impulse scale.
+        constexpr unsigned hard=1;
+        const double baseline=adhesion[hard*6+hard];
+        if (baseline>0 && std::isfinite(baseline)) {
+            for (unsigned first=0;first<6;++first) for (unsigned second=0;second<6;++second) {
+                const double value=adhesion[first*6+second];
+                if (value>=0 && std::isfinite(value))
+                    bodyFrictionByGroup[first][second]=float(fmin(.8,.25*value/baseline));
+            }
+        }
         for (size_t i=0;i<count && i<256;i++) {
             const auto& e=entries[i];
             if (unsigned(e.group)<6 && adhesion[e.group]>0)
@@ -1538,6 +1556,13 @@ bool looseBikeSurface(uint8_t surface) {
     return group==3 || group==4;
 }
 bool sandSurface(uint8_t surface) { return surfaces[surface].group==4; }
+
+float bodyFriction(uint8_t surface) {
+    return bodyFrictionByGroup[surfaces[surface].group][1];
+}
+float bodyFriction(uint8_t first,uint8_t second) {
+    return bodyFrictionByGroup[surfaces[first].group][surfaces[second].group];
+}
 
 float tyreGrip(uint8_t surface,float wet,unsigned flags) {
     const auto& s=surfaces[surface];

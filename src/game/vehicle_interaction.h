@@ -61,8 +61,8 @@ template<class T> inline bool mark(T& mask,unsigned bits) {
 template<class T> inline bool puncture(T& mask,unsigned bits,bool protectedTyres=false) {
     return !protectedTyres && mark(mask,bits&15u);
 }
-constexpr int afterHit(int hp,int loss) {
-    return !hp || loss<=0 ? hp : loss>=hp ? 1 : hp-loss;
+template<class Health> constexpr Health afterHit(Health hp,int loss) {
+    return !hp || loss<=0 ? hp : loss>=hp ? Health(1) : hp-loss;
 }
 
 // CAutomobile::ProcessCarOnFireAndExplode. Keep one HP during the fuse.

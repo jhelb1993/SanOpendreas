@@ -92,6 +92,9 @@ template<class F> void actors(F f) {
 void damage(const Projectile& b,int wreck=0) {
     const bool flame=b.type==37;
     const float radius=b.radius>0 ? b.radius : 8;
+    const float source[]={b.pos.x,b.pos.y,b.pos.z};
+    const float blastForce=300.f;
+    if (!flame && !mp_playing()) pc_scm::blastObjects(source[0],source[1],source[2],radius,blastForce,b.owner==1);
     auto power=[&](Vec pos) {
         Vec d=pos-b.pos;
         float r=d.length();
@@ -151,6 +154,7 @@ void damage(const Projectile& b,int wreck=0) {
         int hp=flame ? int(strength*3) : vehicle_action::blastDamage(strength);
         if (!hp) continue;
         if (mp_playing()) { mp_game::heavyCar(i,hp,b.owner); continue; }
+        if (!flame) pc_car::blastTurn(c,source,radius,blastForce);
         // Fire and secondary vehicle blasts ignite nearby engines.
         // Never recurse through a whole row of parked cars in one frame.
         c.health=c.health>hp ? c.health-hp : (flame || wreck ? 1 : 0);
@@ -250,7 +254,18 @@ void vehicleBlast(int car) {
     event.pos=center(c);
     event.radius=vehicle_action::BlastRadius; // CExplosion::AddExplosion, EXPLOSION_CAR (4)
     event.owner=!mp_playing() && c.playerDamage ? 1 : 0;
+    if (!mp_playing() && !event.owner) {
+        const auto& history=pc_scm::runtime().damage;
+        for (int actor=2;actor<pc_police::Officer+pc_police::Capacity;++actor)
+            if (pc_ped::lookup(actor) && history.matches(scm::Parent::Car,car,scm::Parent::Char,actor)) {
+                event.owner=actor; break;
+            }
+    }
     event.type=scm::Blast;
+    if (!mp_playing()) {
+        const float source[]={event.pos.x,event.pos.y,event.pos.z};
+        pc_car::blastTurn(pc_car::cars[car-1],source,event.radius,300.f,true);
+    }
     event.life=18;
     pc_scm::runtime().effects.recordExplosion(c.x,c.y,c.z,4,world::area());
     if (!mp_playing() || !mp_spectating()) damage(event,car);

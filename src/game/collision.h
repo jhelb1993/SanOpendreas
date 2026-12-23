@@ -78,7 +78,7 @@ bool pendingAt(float x, float y);
 
 // First front-facing hit from a to b (SA world).
 bool castCamera(const float a[3], const float b[3], Hit& hit);
-bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings=true, bool objects=true, int ignoredObject = 0);
+bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings=true, bool objects=true, int ignoredObject = 0, uint16_t ignoredObjects = 0);
 // CWorld::ProcessVerticalLine: highest surface below zTop down to zBottom.
 bool groundAt(float x, float y, float zTop, float zBottom, Hit& hit, int ignoredObject = 0);
 // Sphere at (x, y, z) radius r vs walls (faces with |n.z| < 0.6), boxes and

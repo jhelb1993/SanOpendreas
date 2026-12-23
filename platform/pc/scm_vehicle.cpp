@@ -40,6 +40,7 @@
 #include "game/waterlevel.h"
 #include "game/collision.h"
 #include "game/collision_types.h"
+#include "game/collision_internal.h"
 #include "game/zones.h"
 #include "platform/pc/population.h"
 #include "game/hospitals.h"
@@ -54,6 +55,7 @@ extern "C" {
 #include <stdlib.h>
 #include "game/scm_host.h"
 #include "platform/pc/scm.h"
+#include "platform/pc/surf_pose.h"
 #include "game/weather.h"
 #include "mem/mem.h"
 #include <platform/files.h>
@@ -110,6 +112,18 @@ struct VehicleHost final : scm::Host {
         air=!c.contacts && !c.supported;
         return selected+1;
     }
+    static const StockObjectPhysics* objectPhysics(int model) {
+        const int id=modelId(model);
+        const auto* end=stockObjectPhysicsIds+sizeof stockObjectPhysicsIds/sizeof *stockObjectPhysicsIds;
+        const auto* found=std::lower_bound(stockObjectPhysicsIds,end,id,[](const auto& row,int value) { return row[0]<value; });
+        return found!=end && (*found)[0]==id ? &stockObjectPhysics[(*found)[1]] : nullptr;
+    }
+    void initObjectPhysics(scm::Object& o) override {
+        if (const auto* physics=objectPhysics(o.model)) {
+            o.mass=physics->mass;
+            o.turnMass=physics->turnMass;
+        }
+    }
     uint32_t pickupMinutes() override { return scene ? scene->clock.minutes_passed : 0; }
     bool heldBone(int h,int node,scm::ObjectPose& out) override {
         return mp_game::scriptBone(h,node,out);
@@ -145,7 +159,10 @@ struct VehicleHost final : scm::Host {
         animstore::release(objectClips[h-1]);
         objectClips[h-1]=nullptr;
     }
+    unsigned propGeneration[scm::ObjectPool::Capacity]{};
     void deleteObject(int h) override {
+        if (h>0 && h<=scm::ObjectPool::Capacity) ++propGeneration[h-1];
+        pc_scm::clearObjectSupport(h);
         radar.detach(Radar::Object,h);
         Host::deleteObject(h);
         col::invalidateObjects();
@@ -1561,14 +1578,14 @@ struct VehicleHost final : scm::Host {
         player::g.health=fminf(player::g.health,player::g.maxHealth);
     }
     bool doesCharExist(int h) override { return h==1 || (mp_playing() ? mp_game::remote(h) : pc_ped::lookup(h)); }
-    bool isPlayerDead() override { return getPlayerHealth()<=0; }
+    bool isPlayerDead() override { return player::g.health<=0; }
     int getCharHealth(int h) override {
         if (mp_playing() && h!=1) { auto* s=mp_game::remote(h); return s ? s->health : 0; }
         if (h==1) return getPlayerHealth();
         auto* p=pc_ped::lookup(h);
         return p ? p->health : 0;
     }
-    bool isCharDead(int h) override { return getCharHealth(h)<=0; }
+    bool isCharDead(int h) override { return h==1 ? isPlayerDead() : getCharHealth(h)<=0; }
     void setCharHealth(int h,int hp) override {
         if (h==1) setPlayerHealth(hp);
         else pc_ped::setHealth(h,hp);
@@ -2243,60 +2260,464 @@ static void scriptBlocks() {
     }
 }
 
-// CPhysical::ProcessCollision. Integrate in small steps so a slow frame
-// cannot move a prop through the ground. The near list includes the prop.
-static void stepObjects(unsigned ms) {
+// Capture riders before running the VM so its moving platforms can be
+// resolved against the old collision placement. A script teleport takes precedence.
+struct PropRider {
+    int handle=0;
+    unsigned generation=0;
+    float position[3]{}, anchor[3]{}, heading=0;
+    bool capture(int object,float x,float y,float z) {
+        scm::ObjectPose pose;
+        if (!pc_scm::supportPose(object,pose)) return false;
+        handle=object; generation=host.propGeneration[object-1];
+        position[0]=x; position[1]=y; position[2]=z;
+        mp_game::supportOffset(pose,x,y,z,anchor);
+        heading=pose.heading;
+        return true;
+    }
+    bool carry(float& x,float& y,float& z,float& yaw,const scm::ObjectPose& before) const {
+        scm::ObjectPose pose;
+        if (!handle || generation!=host.propGeneration[handle-1] ||
+            x!=position[0] || y!=position[1] || z!=position[2] ||
+            !pc_scm::supportPose(handle,pose)) return false;
+        if (!memcmp(pose.pos,before.pos,sizeof pose.pos) &&
+            !memcmp(pose.basis,before.basis,sizeof pose.basis)) return false;
+        float nx,ny,nz;
+        mp_game::supportPoint(pose,anchor,nx,ny,nz);
+        if (hypotf(nx-x,ny-y)>6 || fabsf(nz-z)>4) return false;
+        x=nx; y=ny; z=nz;
+        yaw=remainderf(yaw+(pose.heading-heading)/Deg,6.283185307f);
+        return true;
+    }
+};
+struct PropRiders {
+    PropRider peds[scm::DamageHistory::StreetActors], vehicles[Capacity];
+    scm::ObjectPose poses[scm::ObjectPool::Capacity]{};
+    void capture() {
+        if (mp_playing() || mp_connecting()) return;
+        struct NearbyProp { float x,y,z,radius; } nearby[scm::ObjectPool::Capacity];
+        int count=0;
+        for (int i=1;i<=scm::ObjectPool::Capacity;++i) {
+            auto& pose=poses[i-1];
+            if (!pc_scm::supportPose(i,pose)) continue;
+            float bounds[6]{};
+            host.objectBounds(host.objects.slots[i-1],bounds);
+            float radiusSquared=0;
+            for (int k=0;k<3;++k) {
+                const float extent=fmaxf(fabsf(bounds[k]),fabsf(bounds[k+3]));
+                radiusSquared+=extent*extent;
+            }
+            if (radiusSquared>0) nearby[count++]={pose.pos[0],pose.pos[1],pose.pos[2],sqrtf(radiusSquared)};
+        }
+        if (!count) return;
+        auto nearProp=[&](float x,float y,float z,float margin) {
+            for (int i=0;i<count;++i) {
+                const auto& prop=nearby[i];
+                const float reach=prop.radius+margin;
+                if (fabsf(x-prop.x)<=reach && fabsf(y-prop.y)<=reach && fabsf(z-prop.z)<=reach) return true;
+            }
+            return false;
+        };
+        for (int i=0;i<scm::DamageHistory::StreetActors;++i) {
+            auto* p=pc_ped::scriptActor(i+2);
+            if (!p || p->car || p->frozen || p->skipCollision || p->launch.active || p->jetFall || p->special==2 || !nearProp(p->x,p->y,p->z,.25f)) continue;
+            col::Hit floor;
+            if (col::groundAt(p->x,p->y,p->z+.12f,p->z-.12f,floor) && floor.nz>.55f)
+                peds[i].capture(floor.object,p->x,p->y,p->z);
+        }
+        for (int i=0;i<Capacity;++i) {
+            const auto& c=cars[i];
+            if (!c.exists || !c.contacts || c.held() || c.noCollision || fabsf(c.vertical)>2) continue;
+            const auto& m=modelFor(c.type);
+            if (!nearProp(c.x,c.y,c.z,fmaxf(2.f,m.wheelbase))) continue;
+            int object=0;
+            bool supported=true;
+            // Require every contacting tyre to share the same platform.
+            for (int w=0;w<4;++w) if (c.contacts&(1<<w)) {
+                float x,y,z;
+                const float wheel[]={m.wheel[w][0],m.wheel[w][1],m.wheel[w][2]};
+                deckPoint(c,wheel,x,y,z);
+                col::Hit floor;
+                const float radius=.5f*(w<2 ? m.ide.wheel_front : m.ide.wheel_rear);
+                if (!col::groundAt(x,y,z+.25f,z-radius-.45f,floor) || floor.nz<.55f ||
+                    !floor.object || (object && object!=floor.object)) { supported=false; break; }
+                object=floor.object;
+            }
+            if (supported) vehicles[i].capture(object,c.x,c.y,c.z);
+        }
+    }
+    bool carry() const {
+        bool moved=false;
+        for (int i=0;i<scm::DamageHistory::StreetActors;++i) if (peds[i].handle) {
+            auto* p=pc_ped::scriptActor(i+2);
+            if (p && !p->car && !p->frozen && !p->skipCollision && !p->launch.active)
+                moved|=peds[i].carry(p->x,p->y,p->z,p->heading,poses[peds[i].handle-1]);
+        }
+        for (int i=0;i<Capacity;++i) if (vehicles[i].handle) {
+            auto& c=cars[i];
+            const float z=c.z;
+            if (c.exists && !c.held() && !c.noCollision && vehicles[i].carry(c.x,c.y,c.z,c.heading,poses[vehicles[i].handle-1])) {
+                moved=true;
+                c.groundZ+=c.z-z;
+                if (c.occupied) {
+                    player::g.x=c.x; player::g.y=c.y; player::g.z=c.z; player::g.heading=c.heading;
+                }
+            }
+        }
+        return moved;
+    }
+};
+
+using contacts::Vec;
+static Vec propVector(const float* v) { return {v[0],v[1],v[2]}; }
+
+// CPhysical::GetSpeed, GetMass and ApplyForce. Object SCM angular rates
+// are in degrees/sec while contact velocities and inertia use radians.
+struct PropContact {
+    scm::Object& object;
+    Vec arm;
+    float invMass() const { return 1.f/fmaxf(.01f,object.mass); }
+    float invTurnMass() const { return 1.f/fmaxf(.01f,object.turnMass); }
+    Vec velocity() const {
+        return propVector(object.velocity)+(propVector(object.angular)*(1.f/Deg)).cross(arm);
+    }
+    float inverse(Vec direction) const {
+        const Vec lever=arm.cross(direction);
+        return invMass()+lever.dot(lever)*invTurnMass();
+    }
+    void apply(Vec impulse) {
+        const Vec linear=impulse*invMass(), angular=arm.cross(impulse)*(invTurnMass()*Deg);
+        object.velocity[0]+=linear.x; object.velocity[1]+=linear.y; object.velocity[2]+=linear.z;
+        object.angular[0]+=angular.x; object.angular[1]+=angular.y; object.angular[2]+=angular.z;
+    }
+};
+
+// CPhysical::ApplyCollision / ApplyFriction. Recompute the tangential
+// slip after the normal reaction and limit friction by the normal impulse.
+// The gravity impulse supplies the normal load of a resting floor contact.
+static float propImpulse(PropContact a,Vec normal,float friction,float elasticity,PropContact* b=nullptr) {
+    const auto velocity=[&] { return a.velocity()-(b ? b->velocity() : Vec{}); };
+    const auto inverse=[&](Vec dir) { return a.inverse(dir)+(b ? b->inverse(dir) : 0.f); };
+    const auto apply=[&](Vec impulse) { a.apply(impulse); if (b) b->apply(impulse*(-1.f)); };
+    const float closing=-velocity().dot(normal);
+    if (closing<=0) return 0;
+    const float restitution=closing>.5f ? elasticity : 0.f;
+    const float normalImpulse=(1.f+restitution)*closing/inverse(normal);
+    apply(normal*normalImpulse);
+    const Vec relative=velocity(), slip=relative-normal*relative.dot(normal);
+    const float speed=slip.length();
+    if (speed>.0001f) {
+        const Vec tangent=slip*(1.f/speed);
+        apply(tangent*(-fminf(speed/inverse(tangent),friction*normalImpulse)));
+    }
+    return closing;
+}
+
+// CPhysical::ProcessCollision. Advance all dynamic props on the same
+// time axis so pair sweeps compare matching intervals.
+struct PropMotion {
+    scm::ObjectPose before{};
+    float bounds[6]{},radius=0, centreZ=0, air=1, elasticity=.25f;
+    uint8_t surface=63,response=0;
+    bool tracked=false,active=false;
+};
+static void advanceProp(scm::Object& o,int h,const PropMotion& motion,float dt,uint16_t dynamicMask) {
+    const auto& before=motion.before;
+    const auto& bounds=motion.bounds;
+    // CPhysical::ApplyAirResistance uses 50 Hz game time and movement
+    // in metres per tick. Keep our velocity in metres per second.
+    const float dragBase=motion.air<=.1f ? fmaxf(0.f,1.f-propVector(o.velocity).length()*motion.air/50.f) : motion.air;
+    const float drag=powf(dragBase,dt*50.f);
+    const float turnDrag=motion.air<=.1f ? powf(.99f,dt*50.f) : drag;
+    for (int i=0;i<3;++i) { o.velocity[i]*=drag; o.angular[i]*=turnDrag; }
+    o.turn(dt);
+    if (motion.response==9) o.velocity[2]=0; // COL_SPECIAL_RESPONSE_OB_COL_POOLBALL
+    else if (o.mass<99998.f) o.velocity[2]-=9.81f*dt;
+    for (int i=0;i<3;++i)
+        o.pos[i]+=o.velocity[i]*dt+motion.centreZ*(before.basis[2][i]-o.basis[2][i]);
+
+    col::Hit hit{};
+    float contactOffset[3]{}, contactPoint[3]{};
+    unsigned contacts=0;
+    bool blocked=false;
+    if (o.collision && col::available()) {
+        auto sweep=[&](const float local[3]) {
+            float a[3],b[3],delta[3];
+            for (int i=0;i<3;++i) {
+                a[i]=before.pos[i]; b[i]=o.pos[i];
+                for (int j=0;j<3;++j) {
+                    a[i]+=local[j]*before.basis[j][i];
+                    b[i]+=local[j]*o.basis[j][i];
+                }
+                delta[i]=b[i]-a[i];
+            }
+            // Recover shallow floor overlap and allow for COL quantisation.
+            if (delta[2]<0) a[2]+=.04f;
+            col::Hit candidate;
+            if (!col::castSegment(a,b,candidate,true,true,h,dynamicMask)) return;
+            const float closing=delta[0]*candidate.nx+delta[1]*candidate.ny+delta[2]*candidate.nz;
+            if (closing>=-1.e-6f) return;
+            const bool same=blocked && candidate.object==hit.object && candidate.model==hit.model &&
+                candidate.surface==hit.surface && fabsf(candidate.t-hit.t)<.0001f &&
+                candidate.nx*hit.nx+candidate.ny*hit.ny+candidate.nz*hit.nz>.999f;
+            if (!same && blocked && candidate.t>=hit.t) return;
+            if (!same) {
+                hit=candidate;
+                contacts=0;
+                memset(contactOffset,0,sizeof contactOffset);
+                memset(contactPoint,0,sizeof contactPoint);
+            }
+            // Simultaneous coplanar probes form a contact patch. Using its
+            // centroid avoids a spurious torque from a flat, centred landing.
+            hit.t=fminf(hit.t,candidate.t);
+            const float point[]={candidate.x,candidate.y,candidate.z};
+            for (int i=0;i<3;++i) { contactOffset[i]+=local[i]; contactPoint[i]+=point[i]; }
+            ++contacts;
+            blocked=true;
+        };
+        // Sweep face centres and corners of the oriented COL bounds.
+        // In particular, top and side contacts must precede the origin.
+        const float centre[]={.5f*(bounds[0]+bounds[3]),.5f*(bounds[1]+bounds[4]),.5f*(bounds[2]+bounds[5])};
+        for (int axis=0;axis<3;++axis) for (int side=0;side<2;++side) {
+            float local[]={centre[0],centre[1],centre[2]};
+            local[axis]=bounds[axis+3*side];
+            sweep(local);
+        }
+        for (int corner=0;corner<8;++corner) {
+            const float local[]={bounds[(corner&1)?3:0],bounds[(corner&2)?4:1],bounds[(corner&4)?5:2]};
+            sweep(local);
+        }
+    }
+    if (blocked) {
+        const Vec normal{hit.nx,hit.ny,hit.nz};
+        const Vec n=normal*(1.f/normal.length());
+        static_cast<scm::ObjectPose&>(o)=before;
+        o.turn(dt*hit.t);
+        const Vec point=propVector(contactPoint)*(1.f/contacts);
+        Vec arm{};
+        for (int j=0;j<3;++j) arm=arm+propVector(o.basis[j])*(contactOffset[j]/contacts);
+        const Vec position=point+n*.01f-arm;
+        o.pos[0]=position.x; o.pos[1]=position.y; o.pos[2]=position.z;
+        const float closing=propImpulse({o,arm-propVector(o.basis[2])*motion.centreZ},n,bodyFriction(motion.surface,hit.surface),motion.elasticity);
+        o.impact(closing);
+        if (auto* other=host.objects.get(hit.object)) other->impact(closing);
+        if (!o.health || (hit.nz>.65f && propVector(o.velocity).length()<.25f &&
+            propVector(o.angular).length()*motion.radius/Deg<.25f)) o.rest();
+    }
+}
+
+// Use the centre of the facing support feature, clamped toward the
+// other body on axes tangent to the separating plane.
+static Vec propFeature(const scm::Object& o,const PropMotion& m,Vec direction,Vec target) {
+    const Vec origin=propVector(o.pos);
+    Vec point=origin;
+    for (int k=0;k<3;++k) {
+        const Vec axis=propVector(o.basis[k]);
+        const float facing=axis.dot(direction);
+        const float local=facing>.001f ? m.bounds[k+3] : facing<-.001f ? m.bounds[k] :
+            fminf(m.bounds[k+3],fmaxf(m.bounds[k],(target-origin).dot(axis)));
+        point=point+axis*local;
+    }
+    return point;
+}
+static Vec propCentre(const scm::Object& o,const PropMotion& m) {
+    Vec point=propVector(o.pos);
+    for (int k=0;k<3;++k) point=point+propVector(o.basis[k])*(.5f*(m.bounds[k]+m.bounds[k+3]));
+    return point;
+}
+
+// Swept separating axes for two oriented COL bounds. The final basis is
+// held over this short substep, with the local centre translated from its
+// previous pose. Return the first contact or separate an existing overlap.
+struct PropPairContact {
+    Vec normal{};
+    bool impacted=false;
+    int first=0,second=0;
+};
+static void collideProps(scm::Object& a,scm::Object& b,const PropMotion& ma,const PropMotion& mb,PropPairContact& contact) {
+    if (!a.health || !b.health || !a.collision || !b.collision || (!a.dynamic && !b.dynamic)) return;
+    float start[3]{},end[3]{},half[2][3]{};
+    const scm::Object* objects[]={&a,&b};
+    const PropMotion* motions[]={&ma,&mb};
+    for (int i=0;i<2;++i) {
+        const auto& o=*objects[i];
+        const auto& m=*motions[i];
+        const float sign=i==0 ? 1.f : -1.f;
+        for (int j=0;j<3;++j) half[i][j]=.5f*(m.bounds[j+3]-m.bounds[j]);
+        for (int k=0;k<3;++k) {
+            float from=m.before.pos[k],to=o.pos[k];
+            for (int j=0;j<3;++j) {
+                const float centre=.5f*(m.bounds[j+3]+m.bounds[j]);
+                from+=centre*m.before.basis[j][k]; to+=centre*o.basis[j][k];
+            }
+            start[k]+=sign*from; end[k]+=sign*to;
+        }
+    }
+    const float radius=ma.radius+mb.radius;
+    for (int k=0;k<3;++k)
+        if (fminf(start[k],end[k])>radius || fmaxf(start[k],end[k])< -radius) return;
+    float enter=-1.e10f,leave=1,depth=1.e10f,normal[3]{},overlapNormal[3]{};
+    auto axisTest=[&](float x,float y,float z) {
+        const float len=sqrtf(x*x+y*y+z*z);
+        if (len<1.e-5f) return true;
+        const float axis[]={x/len,y/len,z/len};
+        float reach=0,from=0,to=0;
+        for (int k=0;k<3;++k) {
+            from+=axis[k]*start[k]; to+=axis[k]*end[k];
+            for (int i=0;i<2;++i) {
+                const auto& row=objects[i]->basis[k];
+                reach+=half[i][k]*fabsf(axis[0]*row[0]+axis[1]*row[1]+axis[2]*row[2]);
+            }
+        }
+        const float overlap=reach-fabsf(to);
+        if (overlap<depth) {
+            depth=overlap;
+            for (int k=0;k<3;++k) overlapNormal[k]=axis[k]*(to<0 ? -1.f : 1.f);
+        }
+        const float delta=to-from;
+        if (fabsf(delta)<1.e-6f) return fabsf(from)<=reach;
+        const float lo=(-reach-from)/delta,hi=(reach-from)/delta;
+        const float first=fminf(lo,hi);
+        if (first>enter) {
+            enter=first;
+            for (int k=0;k<3;++k) normal[k]=axis[k]*(delta>0 ? -1.f : 1.f);
+        }
+        leave=fminf(leave,fmaxf(lo,hi));
+        return enter<=leave;
+    };
+    for (int k=0;k<3;++k) {
+        if (!axisTest(a.basis[k][0],a.basis[k][1],a.basis[k][2]) ||
+            !axisTest(b.basis[k][0],b.basis[k][1],b.basis[k][2])) return;
+    }
+    for (const auto& u:a.basis) for (const auto& v:b.basis)
+        if (!axisTest(u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0])) return;
+    if (enter<0 && depth<=0) return;
+    if (enter<0) memcpy(normal,overlapNormal,sizeof normal);
+    const float invA=1.f/fmaxf(.01f,a.mass),invB=1.f/fmaxf(.01f,b.mass),invSum=invA+invB;
+    if (enter>0) for (int k=0;k<3;++k) {
+        a.pos[k]=ma.before.pos[k]+(a.pos[k]-ma.before.pos[k])*enter;
+        b.pos[k]=mb.before.pos[k]+(b.pos[k]-mb.before.pos[k])*enter;
+    }
+    const Vec n=propVector(normal);
+    contact.normal=n;
+    const Vec point=(propFeature(a,ma,n*(-1.f),propCentre(b,mb))+propFeature(b,mb,n,propCentre(a,ma)))*.5f;
+    const float shift=(enter>=0 ? .01f : fminf(.3f,fmaxf(0.f,depth))+.01f)/invSum;
+    for (int k=0;k<3;++k) {
+        a.pos[k]+=normal[k]*shift*invA; b.pos[k]-=normal[k]*shift*invB;
+    }
+    PropContact first{a,point-propVector(a.pos)-propVector(a.basis[2])*ma.centreZ},
+                second{b,point-propVector(b.pos)-propVector(b.basis[2])*mb.centreZ};
+    const float closing=propImpulse(first,n,bodyFriction(ma.surface,mb.surface),.5f*(ma.elasticity+mb.elasticity),&second);
+    if (closing<=0) return;
+    contact.impacted=true;
+    a.impact(closing); b.impact(closing);
+    if (a.health) a.dynamic=a.dirty=true;
+    if (b.health) b.dynamic=b.dirty=true;
+}
+
+static bool stepObjects(unsigned ms) {
     bool changed=false;
-    for (auto& o:host.objects.slots) {
+    PropMotion motions[scm::ObjectPool::Capacity]{};
+    uint16_t dynamicMask=0;
+    auto& objects=host.objects.slots;
+    auto moving=[](const scm::Object& o) {
+        return o.used && o.dynamic && o.health && !o.frozen && !o.locked && o.parent==scm::Parent::None &&
+               world::visibleInArea(o.area,world::area());
+    };
+    for (int i=0;i<scm::ObjectPool::Capacity;++i) {
+        auto& o=objects[i];
         if (!o.used) continue;
         if (o.dirty) {
-            if (!o.dynamic || o.frozen) changed=true;
+            changed|=!o.dynamic || o.frozen;
             o.dirty=false;
         }
-        if (!o.dynamic || !o.health || o.frozen || o.locked || o.parent!=scm::Parent::None ||
-            !world::visibleInArea(o.area,world::area())) continue;
-        const int h=int(&o-host.objects.slots)+1;
-        float bounds[]={0,0,-.25f,0,0,0};
-        host.objectBounds(o,bounds);
-        const float foot=fminf(1.f,fmaxf(0.f,-bounds[2]*o.scale));
-        for (unsigned left=ms>100 ? 100 : ms;left && o.dynamic && o.health;) {
-            const unsigned step=left>20 ? 20 : left;
-            left-=step;
-            const float dt=step*.001f;
-            o.turn(dt);
-            o.velocity[2]-=9.81f*dt;
-            float a[3],b[3];
-            for (int i=0;i<3;++i) {
-                a[i]=o.pos[i];
-                b[i]=a[i]+o.velocity[i]*dt;
-            }
-            const float shift=o.velocity[2]<=0 ? foot : 0.f;
-            a[2]-=shift-.04f;
-            b[2]-=shift;
-            col::Hit hit;
-            if (o.collision && col::available() && col::castSegment(a,b,hit,true,true,h)) {
-                const float n[]={hit.nx,hit.ny,hit.nz};
-                const float dot=n[0]*o.velocity[0]+n[1]*o.velocity[1]+n[2]*o.velocity[2];
-                o.impact(fabsf(dot));
-                if (auto* other=host.objects.get(hit.object)) other->impact(fabsf(dot));
-                const bool floor=hit.nz>.65f;
-                const float slide=floor ? .81f : .92f;
-                for (int i=0;i<3;i++) {
-                    o.velocity[i]=slide*(o.velocity[i]-1.25f*dot*n[i]);
-                    o.angular[i]*=.65f;
+        if (!moving(o)) continue;
+        auto& m=motions[i];
+        m.bounds[2]=-.25f;
+        host.objectBounds(o,m.bounds);
+        const int model=mp_game::collisionModel(o.model);
+        if (const auto* shape=model>=0 ? col::residentModel(model) : nullptr) {
+            const auto geometry=col::internal::view(shape);
+            if (shape->numFaces) m.surface=geometry.face[0].surface;
+            else if (shape->numBoxes) m.surface=geometry.box[0].surface;
+            else if (shape->numSpheres) m.surface=geometry.sph[0].surface;
+        }
+        float radiusSquared=0;
+        for (int k=0;k<3;++k) {
+            m.bounds[k]*=o.scale; m.bounds[k+3]*=o.scale;
+            const float extent=fmaxf(fabsf(m.bounds[k]),fabsf(m.bounds[k+3]));
+            radiusSquared+=extent*extent;
+        }
+        m.radius=sqrtf(radiusSquared);
+        if (const auto* data=host.objectPhysics(o.model)) {
+            m.air=fmaxf(0.f,fminf(1.f,data->air));
+            m.elasticity=fmaxf(0.f,fminf(1.f,data->elasticity));
+            m.response=data->response;
+            // CObjectData::SetObjectData / CObject::Init use a lower COM
+            // for hanging models and tree/palm objects that sway in wind.
+            if (data->sway && o.mass<99998.f) m.centreZ=m.bounds[2]+.2f*(m.bounds[5]-m.bounds[2]);
+            else if (m.response==8) m.centreZ=.8f*m.bounds[2];
+        }
+        m.tracked=true;
+        dynamicMask|=contacts::Log::bit(i+1);
+    }
+    float remaining=fminf(float(ms),100.f)*.001f;
+    for (int steps=0;remaining>1.e-6f && steps<32;++steps) {
+        float travel=0;
+        bool any=false;
+        for (int i=0;i<scm::ObjectPool::Capacity;++i) {
+            auto& o=objects[i]; auto& m=motions[i];
+            m.active=m.tracked && o.health;
+            if (!m.active) continue;
+            m.before=o;
+            if (!moving(o)) continue;
+            any=true;
+            const float speed=hypotf(hypotf(o.velocity[0],o.velocity[1]),o.velocity[2]);
+            const float spin=hypotf(hypotf(o.angular[0],o.angular[1]),o.angular[2]);
+            travel=fmaxf(travel,speed+m.radius*spin*.01745329252f+9.81f*remaining);
+        }
+        if (!any) break;
+        const float dt=fminf(remaining,fmaxf(remaining/(32-steps),fminf(.02f,.3f/fmaxf(travel,.01f))));
+        remaining-=dt;
+        for (int i=0;i<scm::ObjectPool::Capacity;++i) if (motions[i].active && moving(objects[i])) {
+            advanceProp(objects[i],i+1,motions[i],dt,dynamicMask);
+            changed=true;
+        }
+        constexpr int capacity=scm::ObjectPool::Capacity;
+        PropPairContact pairs[capacity*(capacity-1)/2];
+        int count=0;
+        for (int i=0;i<capacity;++i) if (motions[i].active)
+            for (int j=i+1;j<capacity;++j) if (motions[j].active) {
+                PropPairContact contact{};
+                collideProps(objects[i],objects[j],motions[i],motions[j],contact);
+                if (contact.normal.dot(contact.normal)>.5f) {
+                    contact.first=i; contact.second=j;
+                    pairs[count++]=contact;
                 }
-                if (!floor || fabsf(dot)>1.25f) { b[0]=hit.x; b[1]=hit.y; }
-                b[2]=hit.z;
-                for (int i=0;i<3;i++) b[i]+=.001f*n[i];
-                if (!o.health || (floor && fabsf(o.velocity[0])+fabsf(o.velocity[1])+fabsf(o.velocity[2])<.25f))
-                    o.rest();
             }
-            b[2]+=shift;
-            memcpy(o.pos,b,sizeof b);
-            if (!o.dynamic) changed=true;
+        // A later pair can push a body back into an earlier contact. Revisit
+        // the active constraints without rewinding positions or adding bounce.
+        for (int pass=0;pass<2;++pass) for (int k=0;k<count;++k) {
+            auto& pair=pairs[k];
+            auto& a=objects[pair.first]; auto& b=objects[pair.second];
+            if (!a.health || !b.health || !a.collision || !b.collision) continue;
+            const auto& ma=motions[pair.first]; const auto& mb=motions[pair.second];
+            const Vec n=pair.normal;
+            const Vec pa=propFeature(a,ma,n*(-1.f),propCentre(b,mb));
+            const Vec pb=propFeature(b,mb,n,propCentre(a,ma));
+            if ((pa-pb).dot(n)>.04f) continue;
+            const Vec point=(pa+pb)*.5f;
+            PropContact first{a,point-propVector(a.pos)-propVector(a.basis[2])*ma.centreZ},
+                second{b,point-propVector(b.pos)-propVector(b.basis[2])*mb.centreZ};
+            const float closing=propImpulse(first,n,bodyFriction(ma.surface,mb.surface),0.f,&second);
+            if (closing<=0) continue;
+            if (!pair.impacted) { a.impact(closing); b.impact(closing); pair.impacted=true; }
+            if (a.health) a.dynamic=a.dirty=true;
+            if (b.health) b.dynamic=b.dirty=true;
         }
     }
     if (changed) col::invalidateObjects();
+    return changed;
 }
 
 // CTaskSimpleGoToPoint uses the normal on-foot solver even with input disabled.
@@ -2487,6 +2908,8 @@ void updateScript(unsigned ms) {
         else host.introWait-=ms;
     }
     host.serviceScene();
+    PropRiders riders{};
+    if (ms) riders.capture();
     vm.update(ms);
     if (ms && !mp_playing() && !mp_connecting()) host.walkDoors();
     if (ryderShop()==RyderShop::Barber) vm.enterBarber(1);
@@ -2497,7 +2920,10 @@ void updateScript(unsigned ms) {
         if (!vm.rules().processWorld || vm.tripBusy()) return;
         host.stepVehicles(ms);
         if (host.linked) host.updateAttachments();
-        stepObjects(ms);
+        const bool movedProps=stepObjects(ms);
+        const bool carried=riders.carry();
+        if ((movedProps || carried) && !vm.rules().skipPlayerCollisionLoad)
+            col::update(player::g.x,player::g.y,player::g.z);
     }
     updateJump(ms);
     host.trackBlips();
@@ -2765,7 +3191,7 @@ bool objectIgnoresVehicle(int h,int vehicle) {
 bool objectSolid(int h) {
     const auto* o=pc_car::host.objects.get(h);
     return o && o->collision && o->health && !o->removal && !o->detail &&
-           o->parent==scm::Parent::None && (!o->dynamic || o->frozen) &&
+           o->parent==scm::Parent::None &&
            world::visibleInArea(o->area,world::area()) && !mp_playing() && !mp_connecting();
 }
 bool objectContact(int h,int body,float speed,int vx,int vy) {
@@ -2780,8 +3206,8 @@ bool objectContact(int h,int body,float speed,int vx,int vy) {
         if (!o->uprooted || o->locked || o->frozen || speed<1) return false;
         const float transfer=(50.f/4096)*750/(1000+fmaxf(1,o->mass));
         const float x=vx*transfer,y=vy*transfer;
-        o->setMotion(false,false,x,y,fminf(speed*.18f,4));
-        o->setMotion(true,false,-y*36,x*36,0);
+        o->setMotion(false,o->dynamic,x,y,fminf(speed*.18f,4));
+        o->setMotion(true,true,-y*36,x*36,0);
     }
     col::invalidateObjects();
     return true;
@@ -2802,6 +3228,61 @@ static scm::ObjectPose propPose(int i) {
     }
     pose.compose(o,local);
     return pose;
+}
+
+void blastObjects(float x,float y,float z,float radius,float force,bool byPlayer) {
+    if (!(radius>0 && force>0)) return;
+    col::blastProps(x,y,z,radius,force);
+    for (auto& o:pc_car::host.objects.slots) {
+        if (!o.used || !o.health || !world::visibleInArea(o.area,world::area()) ||
+            !o.rules.allows(scm::EntityRules::Explosion,byPlayer)) continue;
+        const contacts::Vec offset{o.pos[0]-x,o.pos[1]-y,o.pos[2]-z};
+        const float distance=offset.length();
+        if (distance>=radius) continue;
+        const float falloff=fminf(1.f,2.f*(radius-distance)/radius);
+        o.hit(int(falloff*300.f),scm::EntityRules::Explosion,scm::Blast,byPlayer);
+        const auto* data=pc_car::host.objectPhysics(o.model);
+        const bool uproot=data ? force>data->uproot : o.uprooted;
+        if (!o.health || !o.collision || o.frozen || o.locked || o.parent!=scm::Parent::None ||
+            o.mass>=99998.f || (data && data->response==9) || (!o.dynamic && !uproot)) continue;
+        contacts::Vec direction=offset*(1.f/fmaxf(.01f,distance));
+        if (direction.z<.1f) direction.z=.2f;
+        // CWorld::TriggerExplosionSectorList. Convert force from original
+        // 50 Hz velocity units and reduce it for a prop already moving away.
+        float impulse=o.mass/1400.f*falloff*force;
+        const float moving=pc_car::propVector(o.velocity).dot(direction)*o.mass/50.f;
+        if (moving>4*impulse) impulse=fmaxf(0.f,impulse-moving);
+        direction=direction*(impulse*50.f);
+        const float invMass=1.f/fmaxf(.01f,o.mass);
+        const contacts::Vec linear=direction*invMass;
+        float bounds[6]{}; pc_car::host.objectBounds(o,bounds);
+        float radiusSquared=0;
+        for (int k=0;k<3;++k) {
+            const float extent=fmaxf(fabsf(bounds[k]),fabsf(bounds[k+3]))*o.scale;
+            radiusSquared+=extent*extent;
+        }
+        const contacts::Vec turn=contacts::Vec{0,0,.5f*sqrtf(radiusSquared)}.cross(direction)*
+            (fminf(1.f,o.turnMass*invMass)*57.2957795f/fmaxf(.01f,o.turnMass));
+        o.setMotion(false,true,linear.x,linear.y,linear.z);
+        o.setMotion(true,true,turn.x,turn.y,turn.z);
+    }
+    col::invalidateObjects();
+}
+
+bool coupledRail(const pc_car::Car& first,const pc_car::Car& second) {
+    if (!pc_car::modelFor(first.type).train() || !pc_car::modelFor(second.type).train()) return false;
+    int a=-1,b=-1;
+    for (int i=0;i<pc_car::Capacity;++i) {
+        if (&pc_car::cars[i]==&first) a=i;
+        if (&pc_car::cars[i]==&second) b=i;
+    }
+    return a>=0 && b>=0 && pc_car::host.trains[a].head && pc_car::host.trains[a].head==pc_car::host.trains[b].head;
+}
+
+bool supportPose(int handle,scm::ObjectPose& pose) {
+    if (!scm_host::objectSolid(handle)) return false;
+    pose=propPose(handle-1);
+    return true;
 }
 
 int objectSectors(world::SectorView* out,int capacity) {
@@ -3123,24 +3604,26 @@ void applyGear(const scm::Inventory& gear,bool reset) {
     }
     h.setCharWeapon(1,gear.selected);
 }
-void applyHit(int& hp,int& armour,int damage) {
-    // 0223, 035F and the armour-first 0851 path without local crime events.
-    auto& h=pc_car::host;
+void applyHit(float& hp,float& armour,int damage) {
+    // Multiplayer owns damage and death reporting. Preserve the server's
+    // fractional values when applying the same armour-first rule as 0851.
+    const float absorbed=fminf(armour,damage);
+    armour-=absorbed;
+    const float old=hp;
+    hp=fmaxf(0,hp-(damage-absorbed));
     player::g.health=hp;
     setPlayerArmour(armour);
-    h.Host::damageChar(1,damage,true);
-    hp=h.getPlayerHealth();
-    armour=h.charArmour(1);
+    if (hp<old) pc_ped::playerHit();
 }
-void setPlayerArmour(int value) {
-    auto& h=pc_car::host;
-    h.addArmour(1,value-h.charArmour(1));
+void setPlayerArmour(float value) {
+    auto& p=player::g;
+    p.armour=fmaxf(0,fminf(mp_playing() ? 255.f : p.maxArmour,value));
 }
-void placePlayer(float x,float y,float z,float degrees,int health) {
+void placePlayer(float x,float y,float z,float degrees,float health) {
     auto& h=pc_car::host;
     h.setCharHeading(1,degrees);
     h.setCharCentre(1,x,y,z);
-    h.setCharHealth(1,health);
+    player::g.health=fmaxf(0,health);
 }
 int remoteCar() { return pc_car::host.remoteCar(); }
 void remoteWreck(int h) {

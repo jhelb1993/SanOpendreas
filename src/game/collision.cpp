@@ -332,7 +332,7 @@ float modelDepth(const Model* model,const float from[3],const float to[3]) {
 	return hit.t/65536.f;
 }
 
-static bool segmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject, [[maybe_unused]] bool camera) {
+static bool segmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool buildings, bool objects, int ignoredObject, [[maybe_unused]] bool camera, uint16_t ignoredObjects=0) {
 	const perf::Tick t0 = perf::ticks();
 	LocalHit best = { 1 << 16, { 0, 0, 0 }, 0, 0 };
 	const Near* bestN = nullptr;
@@ -355,7 +355,7 @@ static bool segmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool
         // The cached near list can outlive a script collision change.
         if (online) {
             if (!objects) return;
-        } else if (n.object ? (!objects || n.object==ignoredObject || !scm_host::objectSolid(n.object)) : !buildings) return;
+        } else if (n.object ? (!objects || n.object==ignoredObject || (ignoredObjects & contacts::Log::bit(n.object)) || !scm_host::objectSolid(n.object)) : !buildings) return;
 		int32_t O[3], E[3];
 #ifdef ARM9
 		colLocalPair(&n, wa, O, wb, E);
@@ -405,7 +405,7 @@ bool castSegmentCu(const int32_t wa[3], const int32_t wb[3], HitCu& hit, bool bu
 	return segmentCu(wa,wb,hit,buildings,objects,ignoredObject,false);
 }
 
-static bool segment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject, bool camera) {
+static bool segment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject, bool camera, uint16_t ignoredObjects=0) {
 #ifdef ARM9
 	int32_t wa[3], wb[3];
 	colRayCu(a, b, wa, wb);
@@ -413,7 +413,7 @@ static bool segment(const float a[3], const float b[3], Hit& hit, bool buildings
 	const int32_t wa[3] = { cu(a[0]), cu(a[1]), cu(a[2]) }, wb[3] = { cu(b[0]), cu(b[1]), cu(b[2]) };
 #endif
 	HitCu h;
-	if (!segmentCu(wa, wb, h, buildings, objects, ignoredObject, camera)) return false;
+	if (!segmentCu(wa, wb, h, buildings, objects, ignoredObject, camera, ignoredObjects)) return false;
 	const float t = (float)h.t * (1.0f / 65536.0f);
 	hit.t = t;
 	hit.x = a[0] + (b[0] - a[0]) * t;
@@ -432,8 +432,8 @@ static bool segment(const float a[3], const float b[3], Hit& hit, bool buildings
 	return true;
 }
 
-bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject) {
-	return segment(a,b,hit,buildings,objects,ignoredObject,false);
+bool castSegment(const float a[3], const float b[3], Hit& hit, bool buildings, bool objects, int ignoredObject, uint16_t ignoredObjects) {
+	return segment(a,b,hit,buildings,objects,ignoredObject,false,ignoredObjects);
 }
 
 bool castCamera(const float a[3], const float b[3], Hit& hit) {

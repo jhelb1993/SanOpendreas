@@ -902,8 +902,10 @@ struct Host {
 		o.spawn[0]=x; o.spawn[1]=y; o.spawn[2]=z;
 		o.pos[0] = x; o.pos[1] = y; o.pos[2] = z;
 		o.rotate(0, 0, 0);
+		initObjectPhysics(o);
 		return h;
 	}
+	virtual void initObjectPhysics(Object&) {}
 	virtual int bindObjectClip(int, const char*, const char*) { return 0; }
 	virtual void releaseObjectClip(int) {}
 	void setObjectCollision(int h,bool enabled) {

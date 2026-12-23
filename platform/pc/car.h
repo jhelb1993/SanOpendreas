@@ -11,6 +11,8 @@ extern "C" {
 #include "tools/portable/vehparse.h"
 }
 
+namespace col { struct Hit; }
+
 namespace pc_car {
 constexpr bool emergencyVehicle(unsigned model) {
     switch (model) {
@@ -57,7 +59,7 @@ struct Car {
     int type,paint;
     int primaryColor=-1,secondaryColor=-1;
     int driverSkin=-1;
-    int health=1000;
+    float health=1000;
     float flooding{},rotorRPM{},scriptThrottle=-1;
     unsigned rotorCooldown{};
     float rotorLimit() const {
@@ -147,6 +149,8 @@ struct Car {
 using Gear=handling::Gear;
 int skidSurface(uint8_t surface);
 float tyreGrip(uint8_t surface,float wet,unsigned flags=0);
+float bodyFriction(uint8_t surface);
+float bodyFriction(uint8_t first,uint8_t second);
 bool sandSurface(uint8_t surface);
 float sandSink(uint8_t surface,float radius,float speed,float wet,unsigned flags);
 void softGroundResistance(Car& car,float wet);
@@ -204,6 +208,9 @@ void trafficStep(bool lowEnd);
 bool closestRoad(float x,float y,float z,int rank,float* out);
 bool recoverOnRoad(int slot,int nodes);
 bool contact(const Car& candidate,Car& moving);
+bool sweepContact(const Car& start,const Car& end,Car& moving,float fraction=1.f);
+bool sweepWorldHull(const Car& start,const Car& end,col::Hit& hit);
+
 void repair(Car& car);
 void setDoor(Car& car,int index,float ratio);
 void detachPart(const Car& car,unsigned bit);
@@ -213,6 +220,7 @@ void removePart(Car& car,unsigned bit,bool debris);
 bool burning(const Car& car);
 bool flashPhase();
 void explode(Car& c);
+void blastTurn(Car& c,const float* source,float radius,float strength,bool victim=false);
 void stepDamage();
 bool reportImpact(Car& victim,const Car* source,bool& visual);
 void resetDamage(int slot);
