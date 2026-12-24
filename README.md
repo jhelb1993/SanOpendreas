@@ -23,7 +23,7 @@ in the main menu on PC, Android, PS Vita, Nintendo Switch or Nintendo 3DS.
 | Linux x86 Low-End | `make -j4 linux-lowend` | `build/linux-x86-lowend/` |
 | [PortMaster ARM64](platform/portmaster/README.md) | `make -j4 portmaster` | Copy `build/portmaster/sd/ports/` contents to the device's `ports/` folder |
 | Raspberry Pi AArch64 | `make -j4 rpi` | `build/linux-aarch64-rpi/` |
-| OpenBSD (untested) | `gmake -j4 openbsd` | `build/openbsd/` |
+| OpenBSD | `gmake -j4 openbsd` | `build/openbsd/` |
 | [PS Vita](platform/vita/README.md#build-and-install) | `make -j4 vita` | VPK, world.vw and game/ in `build/vita/` |
 | [Nintendo 3DS](platform/3ds/README.md) | `make -j4 3ds` | Copy the contents of `build/3ds/sd/` to the SD root |
 | [Android ARM64](#android-arm64-experimental) | `make -j4 android` | `build/android/SanOpendreas.apk` |

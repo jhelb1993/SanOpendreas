@@ -5,6 +5,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#ifdef __OpenBSD__
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#endif
+
 namespace mp {
 namespace {
 class Socket final : public Transport {

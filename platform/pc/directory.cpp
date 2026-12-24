@@ -20,6 +20,7 @@ namespace mp { bool initNetwork(); }
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <netinet/in.h>
 #endif
 
 namespace mp::directory {
@@ -225,6 +226,13 @@ void startLan(unsigned port) {
         to.sin_port=sceNetHtons(p);
         to.sin_addr.s_addr=SCE_NET_INADDR_BROADCAST;
         sceNetSendto(fd,msg,sizeof msg,0,reinterpret_cast<SceNetSockaddr*>(&to),sizeof to);
+#elif __OpenBSD__
+	struct sockaddr_in to{};
+	to.sin_len = sizeof(to);
+	to.sin_family=AF_INET;
+	to.sin_port=htons(p);
+	to.sin_addr.s_addr=htonl(INADDR_BROADCAST);
+	sendto(fd,msg,sizeof msg,0,reinterpret_cast<sockaddr*>(&to),sizeof to);
 #else
         sockaddr_in to{};
         to.sin_family=AF_INET;

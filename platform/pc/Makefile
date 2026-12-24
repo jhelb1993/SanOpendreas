@@ -22,7 +22,7 @@ endif
 ifeq ($(origin CXX),default)
 SDL_CXX := c++
 endif
-SDL_CXX_LIB := -lc++
+SDL_CXX_LIB := -lc++ -lc++abi
 SDL_FLAGS := -I/usr/local/include -I/usr/X11R6/include
 SDL_LDFLAGS := -L/usr/local/lib -L/usr/X11R6/lib
 else ifeq ($(SDL_PROFILE),linux-x86-lowend)
